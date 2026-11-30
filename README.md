@@ -20,6 +20,8 @@ One bad prompt and an agent loop in CI will burn a weekend of tokens, hit endpoi
 - **Two streams, no parser.** NDJSON events go to stdout and tracing JSON to stderr. Pipe stdout into `jq`, Splunk, or Datadog as-is. The streams never cross.
 - **A GitHub Action you pin like any other.** Put `DoctorMozg/orno@v0.3.0` in the workflow, add a secrets file alongside, done.
 
+<p align="center"><img src="assets/gifs/contract.gif" alt="A pipeline.yaml policy typed line by line, each key lighting up one of the five strictness dimensions" width="100%"></p>
+
 ## The five strictness dimensions
 
 Every `agent` node enforces all five at runtime. A breach terminates the node with the corresponding event on the log.
@@ -33,6 +35,8 @@ Every `agent` node enforces all five at runtime. A breach terminates the node wi
 | Bounded non-determinism  | Every LLM call recorded; replay is exact        | `orno run --record-bundle` / `orno replay`                                                           |
 
 Wall-clock deadlines are a node-level attribute (`timeout:`) and apply uniformly to agent and shell nodes.
+
+<p align="center"><img src="assets/gifs/guardrail.gif" alt="An agent calls Read and passes the policy gate, calls Bash and is denied by allow_mutations false, then hits max_iterations and is terminated with iteration_limit_exceeded" width="100%"></p>
 
 ## Quickstart
 
@@ -91,6 +95,8 @@ export OPENROUTER_API_KEY=sk-or-v1-...
 cargo run -p orno-cli -- run examples/hello/pipeline.yaml
 ```
 
+<p align="center"><img src="assets/gifs/terminal-run.gif" alt="Terminal running orno run on examples/hello/pipeline.yaml and printing the NDJSON event types, then exit code 0" width="100%"></p>
+
 `examples/hello/pipeline.yaml` in full:
 
 ```yaml
@@ -121,6 +127,8 @@ nodes:
     initial_prompt: "Say hello to {{ vars.target }} in one sentence."
 ```
 
+<p align="center"><img src="assets/gifs/record-replay.gif" alt="orno run with record-bundle writes bundle.ndjson, then orno replay serves the same events from it with the LLM and tools cut off" width="100%"></p>
+
 ## Pipeline YAML shape
 
 A pipeline declares `vars`, named `agents`, optional `mcp_servers`, and a list of `nodes` that form a DAG. There are two node kinds. `kind: agent` runs the strict loop against a named agent, and downstream nodes read its final assistant message as `nodes.<id>.output`. `kind: shell` is a deterministic subprocess. Its output splits into `nodes.<id>.stdout`, `.stderr`, and `.exit_code`, and nothing about it goes through agent policy.
@@ -138,6 +146,8 @@ Templates are MiniJinja. They see three namespaces: `vars.*` for declared variab
 - **`orno completions <shell>`**: emit shell completions (bash, zsh, fish, elvish, powershell).
 
 Both `orno run` streams carry RFC 3339 UTC timestamps, so joining them on wall clock is a one-liner. Exit code is `0` on success, non-zero if the pipeline failed to load or any node failed.
+
+<p align="center"><img src="assets/gifs/two-streams.gif" alt="orno sends NDJSON events on stdout to jq, Splunk or Datadog and tracing JSON on stderr to a log file, on separate lanes that never cross" width="100%"></p>
 
 ## Documentation
 
