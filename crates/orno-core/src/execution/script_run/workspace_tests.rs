@@ -1,7 +1,7 @@
 //! `{ workspace }` on agent and command calls, against real git and a
 //! scripted model.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -337,7 +337,52 @@ fn binding_an_agent_replaces_the_first_root_and_mounts_the_worktree() {
         .collect();
     assert_eq!(roots, ["/wt/a", "/extra"]);
     let rw = &request.policy.sandbox.expect("sandbox").rw;
-    assert!(rw.iter().any(|p| p == Path::new("/wt/a")), "{rw:?}");
+    assert_eq!(
+        rw,
+        &[PathBuf::from("/wt/a")],
+        "the main checkout is no longer writable"
+    );
+}
+
+#[test]
+fn binding_moves_sandbox_mounts_from_the_main_checkout_into_the_worktree() {
+    let main = tempfile::tempdir().expect("main");
+    let wt = tempfile::tempdir().expect("worktree");
+    let other = tempfile::tempdir().expect("other");
+    let (main_dir, wt_dir) = (
+        main.path().canonicalize().expect("canonical"),
+        wt.path().canonicalize().expect("canonical"),
+    );
+    for dir in [
+        main_dir.join("out"),
+        main_dir.join("docs"),
+        wt_dir.join("out"),
+    ] {
+        std::fs::create_dir(dir).expect("mkdir");
+    }
+    let other_dir = other.path().canonicalize().expect("canonical");
+    let mut value = spec();
+    value["agents"]["coder"]["policy"]["roots"] = json!([main_dir]);
+    value["agents"]["coder"]["allowed_tools"] = json!(["Write", "Bash"]);
+    value["agents"]["coder"]["policy"]["allow_network"] = json!(true);
+    value["agents"]["coder"]["policy"]["allowed_domains"] = json!(["example.com"]);
+    value["agents"]["coder"]["policy"]["sandbox"] = json!({
+        "ro": [main_dir.join("docs"), other_dir],
+        "rw": [main_dir, main_dir.join("out")],
+        "network": false,
+    });
+    let s = script(&value, "return 1;");
+    let mut request =
+        AgentNodeRequest::for_call("coder", String::new(), &s.spec.agents["coder"], None)
+            .expect("request");
+
+    request.bind_workspace(&wt_dir);
+
+    let sandbox = request.policy.sandbox.expect("sandbox");
+    assert_eq!(sandbox.rw, [wt_dir.clone(), wt_dir.join("out")]);
+    // `docs` is missing from the worktree, so its mount is dropped; the
+    // mount outside the main checkout stays as declared.
+    assert_eq!(sandbox.ro, [other_dir]);
 }
 
 #[cfg(target_os = "linux")]

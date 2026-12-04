@@ -105,17 +105,44 @@ impl AgentNodeRequest {
 
     /// Point the call at a worktree: it becomes the working root and, when
     /// the agent has a sandbox, a writable mount. Any other roots stay.
+    /// Sandbox mounts under the old working root move to the same relative
+    /// path in the worktree, so the call cannot write the main checkout.
     pub fn bind_workspace(&mut self, dir: &Path) {
-        match self.policy.roots.first_mut() {
-            Some(first) => *first = dir.to_path_buf(),
-            None => self.policy.roots.push(dir.to_path_buf()),
+        let old_root = if let Some(first) = self.policy.roots.first_mut() {
+            Some(std::mem::replace(first, dir.to_path_buf()))
+        } else {
+            self.policy.roots.push(dir.to_path_buf());
+            None
+        };
+        let Some(sandbox) = self.policy.sandbox.as_mut() else {
+            return;
+        };
+        if let Some(old_root) = old_root {
+            // Mounts were canonicalized at run start; roots may still be relative.
+            let old_root = old_root
+                .canonicalize()
+                .unwrap_or_else(|_| std::path::absolute(&old_root).unwrap_or(old_root));
+            sandbox.rw = rebase_mounts(&sandbox.rw, &old_root, dir);
+            sandbox.ro = rebase_mounts(&sandbox.ro, &old_root, dir);
         }
-        if let Some(sandbox) = self.policy.sandbox.as_mut()
-            && !sandbox.rw.iter().any(|path| path == dir)
-        {
+        sandbox.ro.retain(|path| path != dir);
+        if !sandbox.rw.iter().any(|path| path == dir) {
             sandbox.rw.push(dir.to_path_buf());
         }
     }
+}
+
+/// Moves mounts under `old_root` to the same place in `dir`, dropping those
+/// the worktree lacks: bwrap refuses to mount a missing path.
+fn rebase_mounts(mounts: &[PathBuf], old_root: &Path, dir: &Path) -> Vec<PathBuf> {
+    mounts
+        .iter()
+        .filter_map(|path| match path.strip_prefix(old_root) {
+            Ok(rel) if rel.as_os_str().is_empty() => Some(dir.to_path_buf()),
+            Ok(rel) => Some(dir.join(rel)).filter(|moved| moved.exists()),
+            Err(_) => Some(path.clone()),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
