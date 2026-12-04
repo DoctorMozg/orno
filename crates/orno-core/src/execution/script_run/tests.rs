@@ -276,6 +276,21 @@ fn normalized(sink: &InMemorySink, script: &Script) -> Vec<Value> {
         .collect()
 }
 
+/// The events without `run_finished.kept_worktrees`, which reports what one
+/// run left on disk; a replay creates nothing, so it never lists any.
+pub(super) fn without_kept_worktrees(events: &[Value]) -> Vec<Value> {
+    events
+        .iter()
+        .cloned()
+        .map(|mut envelope| {
+            if let Some(event) = envelope["event"].as_object_mut() {
+                event.remove("kept_worktrees");
+            }
+            envelope
+        })
+        .collect()
+}
+
 fn event_types(done: &Finished) -> Vec<(String, String)> {
     done.events
         .iter()

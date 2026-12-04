@@ -31,10 +31,12 @@ Each one is on its own branch, `orno/<run_id>/<name>`, cut from `HEAD` when the 
 
 ## Cleanup
 
-- A run that finishes ok removes every worktree and every `orno/<run_id>/<name>` branch.
-- A run that fails keeps them, so you can look at what the agents did. The `run_finished` event lists the paths in `kept_worktrees`.
+- A run that finishes ok removes every worktree and `orno/<run_id>/<name>` branch whose work is safe elsewhere: merged into `into`, or never changed. A worktree with uncommitted changes, or a branch with commits no other branch has, stays.
+- A run that fails keeps them all, so you can look at what the agents did.
 
-The script throws when any branch is not `merged`. That is on purpose: a clean return would clean up, and the branch that conflicted would be gone. The error message carries the per-branch results. Each result has a `status`: `merged`, `conflict` or `verify_failed`. A conflict or a failed check does not stop the queue, so the other branches still land in `into`.
+Either way, the `run_finished` event lists the paths that stayed in `kept_worktrees`.
+
+The script throws when any branch is not `merged`, so the run fails and CI goes red. The error message carries the per-branch results. Each result has a `status`: `merged`, `conflict` or `verify_failed`. A conflict or a failed check does not stop the queue, so the other branches still land in `into`.
 
 ## Inputs
 

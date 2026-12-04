@@ -152,6 +152,35 @@ impl WorktreeExecutor {
         Ok(())
     }
 
+    /// True when removing the worktree would lose work: uncommitted changes,
+    /// or commits on its branch that no other ref holds (an unmerged branch).
+    /// A failed check counts as work, since keeping is the safe mistake.
+    async fn holds_unlanded_work(&self, run_id: &str, name: &str, path: &Path) -> bool {
+        let branch = branch_of(run_id, name);
+        let exclude = format!("--exclude={branch}");
+        let dirty = git::checked(path, &["status", "--porcelain"]).await;
+        // Not `--all`: it counts every worktree's HEAD, including this one's.
+        let unique = self
+            .git(&[
+                "rev-list",
+                "--max-count=1",
+                &branch,
+                "--not",
+                &exclude,
+                "--branches",
+                "--tags",
+                "--remotes",
+            ])
+            .await;
+        match (dirty, unique) {
+            (Ok(dirty), Ok(unique)) => !dirty.is_empty() || !unique.is_empty(),
+            (Err(error), _) | (_, Err(error)) => {
+                warn!(worktree.name = %name, %error, "cannot tell whether the worktree holds work; keeping it");
+                true
+            },
+        }
+    }
+
     /// The staging worktree `ctx.merge` builds `into` in: made on the first
     /// merge into it and reused after, so later merges build on earlier ones.
     /// A missing `into` is created at `base_sha`.
@@ -357,8 +386,9 @@ impl NodeExecutor for WorktreeExecutor {
             })
     }
 
-    /// A good run's worktrees go away; a failed run keeps them for the
-    /// operator and for `--resume`. Returns the paths still on disk.
+    /// A good run's worktrees go away unless they hold work nothing else has;
+    /// a failed run keeps them all for the operator and for `--resume`.
+    /// Returns the paths still on disk.
     async fn end_run(&self, run_id: &str, run_ok: bool) -> Vec<String> {
         if !run_ok {
             return self.kept(run_id).await;
@@ -373,6 +403,11 @@ impl NodeExecutor for WorktreeExecutor {
         };
         let mut kept = Vec::new();
         for (name, path) in list_worktrees(&dir) {
+            if !is_staging(&name) && self.holds_unlanded_work(run_id, &name, &path).await {
+                info!(worktree.name = %name, worktree.path = %path.display(), "worktree holds work no other ref has; keeping it");
+                kept.push(path.to_string_lossy().into_owned());
+                continue;
+            }
             if let Err(error) = self.remove(run_id, &name, &path).await {
                 warn!(worktree.name = %name, worktree.path = %path.display(), %error, "worktree cleanup failed; keeping it");
                 kept.push(path.to_string_lossy().into_owned());
@@ -465,6 +500,42 @@ mod tests {
             ),
             "{}",
             made.path
+        );
+    }
+
+    #[tokio::test]
+    async fn a_good_run_keeps_only_worktrees_whose_work_would_be_lost() {
+        let repo = test_repo::init();
+        let exec = executor(repo.path());
+        let mut made = std::collections::BTreeMap::new();
+        for name in ["clean", "dirty", "landed", "unmerged"] {
+            made.insert(
+                name,
+                exec.create("run_x", name, "HEAD")
+                    .await
+                    .expect("created")
+                    .path,
+            );
+        }
+        let commit = |name: &str| {
+            let dir = Path::new(&made[name]);
+            std::fs::write(dir.join(format!("{name}.txt")), name).expect("write");
+            test_repo::git(dir, &["add", "-A"]);
+            test_repo::git(dir, &["commit", "-q", "-m", name]);
+        };
+        std::fs::write(Path::new(&made["dirty"]).join("wip.txt"), "wip").expect("write");
+        commit("unmerged");
+        commit("landed");
+        test_repo::git(repo.path(), &["branch", "orno/target", "orno/run_x/landed"]);
+
+        let kept = exec.end_run("run_x", true).await;
+
+        assert_eq!(kept, [made["dirty"].clone(), made["unmerged"].clone()]);
+        assert!(!Path::new(&made["clean"]).exists() && !Path::new(&made["landed"]).exists());
+        let branches = test_repo::git(repo.path(), &["branch", "--list", "orno/run_x/*"]);
+        assert!(
+            branches.contains("orno/run_x/unmerged") && !branches.contains("landed"),
+            "{branches}"
         );
     }
 

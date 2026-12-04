@@ -74,8 +74,8 @@ export async function run(ctx) {
     summary: replies[i].text,
   }));
 
-  // A thrown error ends the run as failed, which keeps the worktrees on disk.
-  // A clean return would delete the branches that did not merge.
+  // Fail the run so CI goes red when a branch did not land; its worktree is
+  // kept either way, because it holds commits no other branch has.
   const unmerged = results.filter((r) => r.status !== "merged");
   if (unmerged.length > 0) {
     const names = unmerged.map((r) => `${r.name} (${r.status})`).join(", ");

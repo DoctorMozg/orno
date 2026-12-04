@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::tests::{
     FakeTransport, Finished, Script, TapeSetup, run_script_with, script, text_reply,
+    without_kept_worktrees,
 };
 use super::worktree_tests::Fixture;
 use super::*;
@@ -267,7 +268,10 @@ async fn replay_serves_bound_calls_without_the_repository() {
     .await;
 
     assert_eq!(replayed.outcome.output, recorded.outcome.output);
-    assert_eq!(replayed.events, recorded.events);
+    assert_eq!(
+        without_kept_worktrees(&replayed.events),
+        without_kept_worktrees(&recorded.events)
+    );
     assert!(!repo.exists(), "replay recreated nothing");
 }
 
