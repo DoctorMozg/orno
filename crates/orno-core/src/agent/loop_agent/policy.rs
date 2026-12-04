@@ -3,7 +3,7 @@
 //! Effect-based denials are non-terminal: the denial string goes back
 //! to the model as a `ToolResult` and the loop continues.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -264,27 +264,25 @@ impl LoopAgent {
         }
     }
 
-    /// Run `check_policy_and_invoke` with a single parse-error retry per
-    /// `call_id`, honoring `AgentPolicy.on_parse_error`. `RetryOnce` feeds
-    /// the `InvalidArgs` message back as a tool result; a second breach on
-    /// the same `call_id` terminates with [`AgentError::ParseFailed`].
+    /// Run `check_policy_and_invoke` honoring `AgentPolicy.on_parse_error`.
+    /// `RetryOnce` allows one parse-error retry per agent run: the first
+    /// `InvalidArgs` is fed back as a tool result and sets `parse_retry_spent`;
+    /// the second parse error anywhere in the run terminates with
+    /// [`AgentError::ParseFailed`].
     pub(super) async fn invoke_with_parse_retry(
         &self,
         call: &ToolCall<'_>,
         inv: ToolInvocation<'_>,
-        retried: &mut HashSet<String>,
+        parse_retry_spent: &mut bool,
     ) -> Result<String, AgentError> {
-        let tool_call = call.tool_call;
         match self.check_policy_and_invoke(call, inv).await {
             Ok(s) => Ok(s),
             Err(AgentError::Tool {
                 name,
                 source: ToolError::InvalidArgs { message, .. },
             }) => match call.policy.on_parse_error {
-                crate::pipeline::OnParseError::RetryOnce
-                    if !retried.contains(&tool_call.call_id) =>
-                {
-                    retried.insert(tool_call.call_id.clone());
+                crate::pipeline::OnParseError::RetryOnce if !*parse_retry_spent => {
+                    *parse_retry_spent = true;
                     Ok(format!("tool args invalid: {message}"))
                 },
                 _ => Err(AgentError::ParseFailed {

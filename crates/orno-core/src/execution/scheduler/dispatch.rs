@@ -402,6 +402,11 @@ mod tests {
         // An `exit_code: null` payload is a contract violation (the key
         // is present but unusable) — must surface as failure rather than
         // being silently treated as success the way an absent key is.
+        // Holds the capture lock: its WARN would leak into
+        // `signal_killed_shell_does_not_warn_about_exit_code`'s global capture.
+        let _capture_lock = crate::util::trace_capture::TRACE_CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(!node_response_ok(
             &shell_kind(),
             &resp(json!({"exit_code": null, "stdout": "", "stderr": ""})),

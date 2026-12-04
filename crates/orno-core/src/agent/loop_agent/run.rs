@@ -1,7 +1,7 @@
 //! [`Agent`] implementation for [`LoopAgent`]: the iteration loop,
 //! tool dispatch and final-answer assembly.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -53,6 +53,8 @@ pub(super) struct RunState<'a> {
     system_excerpt: Option<String>,
     pub(super) history: History,
     budget: Arc<BudgetScope>,
+    /// The `on_parse_error: retry_once` allowance is one per run, not per turn.
+    parse_retry_spent: bool,
 }
 
 #[async_trait]
@@ -120,6 +122,24 @@ impl LoopAgent {
                 return Err(AgentError::UnknownToolCalled { name: name.clone() });
             }
         }
+
+        // The model calls tools by wire name, so two YAML names sharing one
+        // would make the dispatch target ambiguous.
+        let mut by_wire: HashMap<String, &str> = HashMap::new();
+        for name in &req.allowed_tools {
+            let wire = wire_name_from_yaml(name);
+            match by_wire.get(&wire) {
+                Some(&first) if first != name => {
+                    return Err(AgentError::InvalidPolicy(format!(
+                        "allowed_tools `{first}` and `{name}` both map to wire name `{wire}`"
+                    )));
+                },
+                Some(_) => {},
+                None => {
+                    by_wire.insert(wire, name);
+                },
+            }
+        }
         Ok(())
     }
 
@@ -168,6 +188,7 @@ impl LoopAgent {
                 req.policy.max_tool_calls,
                 req.parent_budget.clone(),
             ),
+            parse_retry_spent: false,
         }
     }
 
@@ -193,11 +214,8 @@ impl LoopAgent {
         st.history.push(OrnoChatMessage::ToolCalls {
             calls: response.tool_calls.clone(),
         });
-        // One parse retry per `call_id`, scoped to the turn that issued it.
-        let mut retried_parse_errors = HashSet::new();
         for tool_call in &response.tool_calls {
-            self.dispatch_tool(st, tool_call, &mut retried_parse_errors)
-                .await?;
+            self.dispatch_tool(st, tool_call).await?;
         }
         // After every result is in, so a multi-call turn is never cut
         // between a call and its result.
@@ -318,11 +336,11 @@ impl LoopAgent {
             st.budget
                 .charge_tokens(u64::from(usage.total_tokens))
                 .map_err(|kind| AgentError::BudgetExceeded { kind })?;
-        } else if st.req.policy.max_total_tokens > 0 {
-            // Without a usage block the cap cannot be charged for this
-            // response; warn so operators spot transports that omit it.
+        } else if let Some(remaining) = st.budget.tokens_remaining() {
+            // Checks the whole chain: an uncapped child still spends its
+            // parent's budget, which this response cannot be charged against.
             warn!(
-                policy.max_total_tokens = st.req.policy.max_total_tokens,
+                budget.tokens_remaining = remaining,
                 llm.provider = %st.req.provider,
                 llm.model = %st.req.model,
                 "provider returned no usage; token budget enforcement is degraded for this response",
@@ -347,7 +365,6 @@ impl LoopAgent {
         &self,
         st: &mut RunState<'_>,
         tool_call: &OrnoChatToolCall,
-        retried: &mut HashSet<String>,
     ) -> Result<(), AgentError> {
         st.budget
             .charge_tool_call()
@@ -366,9 +383,16 @@ impl LoopAgent {
             });
         }
 
-        let result_content = match self.subagent_depth_denial(st, yaml_name).await {
-            Some(denial) => denial,
-            None => self.invoke_tool(st, yaml_name, tool_call, retried).await?,
+        let result_content = if let Some(denial) = self.subagent_depth_denial(st, yaml_name).await {
+            denial
+        } else {
+            // Copied out because `invoke_tool` already borrows `st`.
+            let mut parse_retry_spent = st.parse_retry_spent;
+            let content = self
+                .invoke_tool(st, yaml_name, tool_call, &mut parse_retry_spent)
+                .await;
+            st.parse_retry_spent = parse_retry_spent;
+            content?
         };
 
         self.config
@@ -435,7 +459,7 @@ impl LoopAgent {
         st: &RunState<'_>,
         yaml_name: &str,
         tool_call: &OrnoChatToolCall,
-        retried: &mut HashSet<String>,
+        parse_retry_spent: &mut bool,
     ) -> Result<String, AgentError> {
         let handler =
             self.find_handler(yaml_name)
@@ -462,6 +486,7 @@ impl LoopAgent {
             policy: &st.req.policy,
             wire_to_yaml: &st.wire_to_yaml,
         };
-        self.invoke_with_parse_retry(&call, inv, retried).await
+        self.invoke_with_parse_retry(&call, inv, parse_retry_spent)
+            .await
     }
 }

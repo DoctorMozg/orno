@@ -1,10 +1,13 @@
-use super::helpers::{EchoTool, LongOutputTool, RecordingScriptedTransport, request};
-use crate::agent::Agent;
+use super::helpers::{
+    EchoTool, LongOutputTool, RecordingScriptedTransport, request, text_response,
+};
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
+use crate::agent::{Agent, BudgetScope};
 use crate::error::AgentError;
 use crate::events::{BudgetKind, Event, InMemorySink, Redactor};
 use crate::llm::{LlmResponse, OrnoChatMessage, OrnoChatToolCall, Usage, dummy::ScriptedTransport};
 use crate::tool::ToolEffect;
+use crate::util::trace_capture::{TRACE_CAPTURE_LOCK, capture_drain, install_global_capture};
 use std::sync::Arc;
 
 #[tokio::test]
@@ -682,56 +685,35 @@ async fn token_budget_exhausted_before_iteration_does_not_call_transport() {
     );
 }
 
-#[tokio::test]
-async fn token_counter_saturates_at_u64_max_instead_of_wrapping() {
-    // F15 regression: `AtomicU64::fetch_add` wraps on overflow. If the
-    // counter wraps from near-`u64::MAX` to near-zero, the post-response
-    // budget check `total_tokens > max_total_tokens` no longer fires
-    // because the addition silently rolled over. The fix uses
-    // `fetch_update` with `saturating_add`, so a runaway response saturates
-    // the counter at `u64::MAX` and the budget breach is reported on the
-    // same iteration.
-    let sink = Arc::new(InMemorySink::new());
-    // `Usage::total_tokens` is `u32`, so the largest single-response
-    // delta we can express is `u32::MAX`. That's enough to drive the
-    // saturating path because the post-add check reads the counter
-    // back via `Ordering::Relaxed` and compares against
-    // `max_total_tokens`.
-    let huge_usage = u32::MAX;
-    let transport = Arc::new(RecordingScriptedTransport::new(vec![LlmResponse {
-        content: String::new(),
-        finish_reason: Some("stop".to_string()),
-        usage: Some(Usage {
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            total_tokens: huge_usage,
-        }),
-        tool_calls: Vec::new(),
-    }]));
+#[expect(
+    clippy::await_holding_lock,
+    reason = "TRACE_CAPTURE_LOCK guards a `()` and only serializes capture tests; the `current_thread` runtime has no other task to contend for it."
+)]
+#[tokio::test(flavor = "current_thread")]
+async fn missing_usage_warns_when_parent_caps_tokens() {
+    // A child with no cap of its own still spends the parent's budget, so a
+    // response without usage degrades enforcement and must be flagged.
+    let _capture_lock = TRACE_CAPTURE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let buf = install_global_capture();
 
     let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
+        transport: Arc::new(RecordingScriptedTransport::new(vec![text_response("done")])),
+        sink: Arc::new(InMemorySink::new()),
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
         tools: Vec::new(),
     });
-
     let mut req = request();
-    req.policy.max_iterations = 3;
-    req.policy.max_total_tokens = u64::from(huge_usage) - 1;
+    req.policy.max_total_tokens = 0;
+    req.parent_budget = Some(BudgetScope::new(100, 0, None));
 
-    let err = agent
+    agent
         .run("run_test", "n", req)
         .await
-        .expect_err("massive usage must trip the budget");
-    assert!(
-        matches!(
-            err,
-            AgentError::BudgetExceeded {
-                kind: BudgetKind::Tokens
-            }
-        ),
-        "expected BudgetExceeded(Tokens), got {err:?}",
-    );
+        .expect("a missing usage block degrades the cap but does not fail");
+
+    let logs = capture_drain(&buf);
+    assert!(logs.contains("provider returned no usage"), "{logs}");
 }

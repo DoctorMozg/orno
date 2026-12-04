@@ -1,5 +1,6 @@
 use super::helpers::{
-    DottedEchoTool, RecordingScriptedTransport, request, text_response, tool_calls_response,
+    AlwaysInvalid, DottedEchoTool, RecordingScriptedTransport, request, text_response,
+    tool_calls_response,
 };
 use crate::agent::Agent;
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
@@ -719,4 +720,45 @@ async fn rendered_child_root_outside_the_parent_roots_is_rejected(#[case] child_
         1,
         "the child loop must never start",
     );
+}
+
+#[tokio::test]
+async fn child_run_gets_its_own_parse_retry() {
+    // The parent spends its retry before delegating; the child is a separate
+    // run and must still get one of its own.
+    let mut child = child_agent_config();
+    child.allowed_tools = vec!["AlwaysInvalid".into()];
+    child.policy.on_parse_error = OnParseError::RetryOnce;
+    child.policy.max_iterations = 3;
+    child.policy.max_subagent_depth = 0;
+
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_calls_response(&[("c1", "AlwaysInvalid", serde_json::json!({}))]),
+        tool_calls_response(&[("c2", "subagent_child", serde_json::json!({"prompt": "go"}))]),
+        tool_calls_response(&[("c3", "AlwaysInvalid", serde_json::json!({}))]),
+        text_response("child done"),
+        text_response("parent done"),
+    ]));
+    let sink = Arc::new(InMemorySink::new());
+    let agent = agent_with_subagents(
+        transport.clone(),
+        sink.clone(),
+        vec![("child", child)],
+        vec![Arc::new(AlwaysInvalid)],
+    );
+
+    let mut req = request();
+    req.policy.on_parse_error = OnParseError::RetryOnce;
+    req.policy.max_iterations = 5;
+    req.policy.max_subagent_depth = 1;
+    req.allowed_tools = vec!["AlwaysInvalid".into(), "subagent.child".into()];
+
+    let out = agent
+        .run("run_test", "n", req)
+        .await
+        .expect("the child's first parse error must be fed back, not terminate");
+
+    assert_eq!(out.content, "parent done");
+    assert_eq!(transport.max_tokens_seen().len(), 5);
+    assert!(completed_depth(&sink.snapshot(), "child").is_some());
 }

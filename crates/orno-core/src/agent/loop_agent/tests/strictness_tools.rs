@@ -200,3 +200,35 @@ async fn set_state_call_surfaces_in_agent_output_state() {
         .expect("state must be present after a SetState call");
     assert_eq!(state["plan"]["status"], "ready");
 }
+
+#[tokio::test]
+async fn colliding_wire_names_are_invalid_policy() {
+    // `a.b` and `a_b` both reach the model as `a_b`, so a call to it could
+    // dispatch to either handler; the request must be rejected up front.
+    let tool = |name| {
+        Arc::new(EchoTool {
+            name,
+            ..EchoTool::new(ToolEffect::ReadOnly, "ok")
+        })
+    };
+    let agent = LoopAgent::new(LoopAgentConfig {
+        transport: Arc::new(ScriptedTransport::new(vec![
+            ScriptedTransport::text_response("done"),
+        ])),
+        sink: Arc::new(InMemorySink::new()),
+        redactor: Arc::new(Redactor::default()),
+        body_excerpt_max_bytes: 256,
+        tools: vec![tool("a.b"), tool("a_b")],
+    });
+    let mut req = request();
+    req.allowed_tools = vec!["a.b".into(), "a_b".into()];
+
+    let err = agent
+        .run("run_test", "n", req)
+        .await
+        .expect_err("two allowed tools sharing a wire name must be rejected");
+    match err {
+        AgentError::InvalidPolicy(msg) => assert!(msg.contains("a_b"), "{msg}"),
+        other => panic!("expected InvalidPolicy, got {other:?}"),
+    }
+}

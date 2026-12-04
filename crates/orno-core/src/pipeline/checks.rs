@@ -1,12 +1,13 @@
 //! Semantic checks behind [`super::load::validate`]. Every function appends
 //! to a shared error list so one run reports every problem at once.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::Component;
 
 use serde_json::Value;
 
+use crate::agent::loop_agent::wire_name_from_yaml;
 use crate::error::PipelineError;
 use crate::tool::builtin_effect;
 use crate::tool::net_guard::{is_blocked_ip, literal_ip};
@@ -156,6 +157,7 @@ pub(super) fn validate_agents(pipeline: &Pipeline, errors: &mut Vec<String>) {
         validate_budgets(name, config, errors);
         validate_roots_have_no_parent_dir(name, config, errors);
         validate_bash_confinement(name, config, errors);
+        validate_wire_name_collisions(name, config, errors);
         for tool in &config.allowed_tools {
             validate_tool(name, config, tool, pipeline, errors);
         }
@@ -212,6 +214,24 @@ fn validate_bash_confinement(name: &str, config: &AgentConfig, errors: &mut Vec<
              any host and path, so the confinement would not hold. Drop `Bash` or set \
              `unconfined_shell: true` to accept that",
         ));
+    }
+}
+
+// The model calls tools by wire name, so two YAML names that share one
+// would make the dispatch target ambiguous at run time.
+fn validate_wire_name_collisions(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
+    let mut by_wire: BTreeMap<String, &str> = BTreeMap::new();
+    for tool in &config.allowed_tools {
+        let wire = wire_name_from_yaml(tool);
+        match by_wire.get(&wire) {
+            Some(&first) if first != tool => errors.push(format!(
+                "agent `{name}` allowed_tools: `{first}` and `{tool}` both map to tool name `{wire}`"
+            )),
+            Some(_) => {},
+            None => {
+                by_wire.insert(wire, tool);
+            },
+        }
     }
 }
 

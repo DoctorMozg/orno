@@ -986,6 +986,23 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::split_across_servers(&["srv", "srv_a"], ["mcp.srv.a_b", "mcp.srv_a.b"])]
+    #[case::dotted_tool_on_one_server(&["srv"], ["mcp.srv.a.b", "mcp.srv.a_b"])]
+    fn load_rejects_colliding_wire_names(#[case] servers: &[&str], #[case] tools: [&str; 2]) {
+        let mut p = pipeline(vec![shell_node("n", &[])]);
+        for server in servers {
+            p.mcp_servers
+                .insert((*server).to_string(), stdio_mcp_server());
+        }
+        p.agents.insert(
+            "a".to_string(),
+            agent_config(tools.iter().map(|t| (*t).to_string()).collect(), true, true),
+        );
+        let msg = validation_message(&p);
+        assert!(msg.contains("both map to tool name `mcp_srv_a_b`"), "{msg}");
+    }
+
     #[test]
     fn dormant_domain_list_warns_without_failing() {
         let mut policy = base_policy(false, false);

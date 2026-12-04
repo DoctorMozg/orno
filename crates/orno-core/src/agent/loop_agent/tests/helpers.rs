@@ -172,6 +172,36 @@ impl ToolHandler for DottedMutationTool {
     }
 }
 
+/// Handler whose every call fails argument parsing, so each call spends
+/// (or trips) the `on_parse_error: retry_once` allowance.
+pub(super) struct AlwaysInvalid;
+
+#[async_trait]
+impl ToolHandler for AlwaysInvalid {
+    fn name(&self) -> &str {
+        "AlwaysInvalid"
+    }
+    fn description(&self) -> &str {
+        "Always returns InvalidArgs."
+    }
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+    async fn invoke(
+        &self,
+        _inv: ToolInvocation<'_>,
+        _args: serde_json::Value,
+    ) -> Result<String, ToolError> {
+        Err(ToolError::InvalidArgs {
+            name: "AlwaysInvalid".into(),
+            message: "bad schema".into(),
+        })
+    }
+}
+
 /// Transport stub that records each request's `max_tokens` field in declaration
 /// order before returning the next scripted response. Used by regression tests
 /// to assert the budget is decremented across iterations rather than re-sent at
