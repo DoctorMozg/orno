@@ -4,7 +4,7 @@
 //! descendant and the walker surfaces those skips in causal order.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap};
 
 use crate::error::PipelineError;
 use crate::events::SkipReason;
@@ -98,7 +98,8 @@ impl<'p> DagWalker<'p> {
     /// `Ready`. On failure, marks every transitive downstream node
     /// as `Skipped { reason: DependencyFailed { upstream: id } }`
     /// and returns the newly-skipped ids with their reasons in
-    /// causal (BFS) order — the caller emits those as `NodeSkipped`
+    /// topological order of the skipped subgraph, ties broken by
+    /// declaration order — the caller emits those as `NodeSkipped`
     /// events before pulling the next ready node.
     ///
     /// The `upstream` on every skip reason names the originating
@@ -139,13 +140,27 @@ impl<'p> DagWalker<'p> {
 
         self.state[idx] = NodeState::Failed;
 
-        let mut skipped: Vec<(String, SkipReason)> = Vec::new();
-        let mut bfs: VecDeque<usize> = VecDeque::new();
-        bfs.extend(self.dependents[idx].iter().copied());
-        while let Some(cur) = bfs.pop_front() {
-            if !matches!(self.state[cur], NodeState::Pending | NodeState::Ready) {
-                continue;
+        let in_skip_set = self.collect_skip_set(idx);
+
+        // In-degrees count only edges inside the skip set: edges from the
+        // failed node or from nodes outside it never block a skip.
+        let mut indeg = vec![0usize; self.nodes.len()];
+        for s in (0..self.nodes.len()).filter(|&s| in_skip_set[s]) {
+            for &t in &self.dependents[s] {
+                if in_skip_set[t] {
+                    indeg[t] += 1;
+                }
             }
+        }
+
+        // Kahn's algorithm with a min-heap on declaration index: a node
+        // declared before its dependency is still skipped after it.
+        let mut frontier: BinaryHeap<Reverse<usize>> = (0..self.nodes.len())
+            .filter(|&s| in_skip_set[s] && indeg[s] == 0)
+            .map(Reverse)
+            .collect();
+        let mut skipped: Vec<(String, SkipReason)> = Vec::new();
+        while let Some(Reverse(cur)) = frontier.pop() {
             let reason = SkipReason::DependencyFailed {
                 upstream: id.to_string(),
             };
@@ -154,7 +169,12 @@ impl<'p> DagWalker<'p> {
             };
             skipped.push((self.nodes[cur].id.clone(), reason));
             for &next in &self.dependents[cur] {
-                bfs.push_back(next);
+                if in_skip_set[next] {
+                    indeg[next] -= 1;
+                    if indeg[next] == 0 {
+                        frontier.push(Reverse(next));
+                    }
+                }
             }
         }
 
@@ -167,6 +187,21 @@ impl<'p> DagWalker<'p> {
         }
 
         skipped
+    }
+
+    /// Mark every `Pending | Ready` node reachable downstream of `failed`.
+    /// Terminal or `Running` nodes stop the walk.
+    fn collect_skip_set(&self, failed: usize) -> Vec<bool> {
+        let mut in_set = vec![false; self.nodes.len()];
+        let mut stack: Vec<usize> = self.dependents[failed].clone();
+        while let Some(cur) = stack.pop() {
+            if in_set[cur] || !matches!(self.state[cur], NodeState::Pending | NodeState::Ready) {
+                continue;
+            }
+            in_set[cur] = true;
+            stack.extend(self.dependents[cur].iter().copied());
+        }
+        in_set
     }
 
     /// True when every node has reached a terminal state
@@ -393,6 +428,56 @@ mod tests {
             let SkipReason::DependencyFailed { upstream } = reason;
             assert_eq!(upstream, "a");
         }
+    }
+
+    /// Fails root `a` and returns the skipped ids in emission order,
+    /// asserting every skip names `a` as its upstream.
+    fn skip_order_after_root_failure(spec: &[(&str, &[&str])]) -> Vec<String> {
+        let pipeline = pipeline_with_shell_nodes(spec);
+        let mut walker = DagWalker::new(&pipeline).expect("valid DAG");
+        assert_eq!(walker.next_ready().expect("a is ready").id, "a");
+
+        let skipped = walker.complete("a", false);
+        for (skipped_id, reason) in &skipped {
+            let SkipReason::DependencyFailed { upstream } = reason;
+            assert_eq!(upstream, "a", "skip of `{skipped_id}` must name root `a`");
+        }
+        skipped.into_iter().map(|(id, _)| id).collect()
+    }
+
+    #[test]
+    fn skip_order_respects_forward_declared_dependency() {
+        // `x` needs `y`, which is declared after it: `y` must be skipped first.
+        let ids = skip_order_after_root_failure(&[
+            ("a", &[]),
+            ("x", &["a", "y"]),
+            ("y", &["a"]),
+            ("z", &["x"]),
+        ]);
+        assert_eq!(ids, ["y", "x", "z"]);
+    }
+
+    #[test]
+    fn diamond_skip_order_is_topological() {
+        let ids = skip_order_after_root_failure(&[
+            ("a", &[]),
+            ("b", &["a"]),
+            ("c", &["a"]),
+            ("d", &["b", "c"]),
+        ]);
+        assert_eq!(ids, ["b", "c", "d"]);
+    }
+
+    #[test]
+    fn skip_order_ties_break_by_declaration() {
+        // After `p`, both `q` (index 2) and `r` (index 3) are free; `q` wins.
+        let ids = skip_order_after_root_failure(&[
+            ("a", &[]),
+            ("p", &["a"]),
+            ("q", &["p"]),
+            ("r", &["a"]),
+        ]);
+        assert_eq!(ids, ["p", "q", "r"]);
     }
 
     #[test]

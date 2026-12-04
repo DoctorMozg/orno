@@ -1,5 +1,5 @@
 use super::helpers::{
-    EchoTool, LongOutputTool, RecordingScriptedTransport, request, text_response,
+    EchoTool, LongOutputTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
 };
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::agent::{Agent, BudgetScope};
@@ -23,13 +23,7 @@ async fn max_total_tokens_zero_sends_no_cap() {
         ScriptedTransport::text_response("done"),
     ]));
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: Vec::new(),
-    });
+    let agent = agent_with_tools(transport.clone(), sink, Vec::new());
 
     let mut req = request();
     req.policy.max_iterations = 1;
@@ -63,13 +57,7 @@ async fn tool_call_budget_exceeded() {
         ScriptedTransport::text_response("done"),
     ]);
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(Arc::new(transport), sink, vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 5;
@@ -99,13 +87,7 @@ async fn token_budget_breach_still_emits_llm_response_received() {
     // first response.
     let transport = ScriptedTransport::new(vec![ScriptedTransport::text_response("over cap")]);
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: Vec::new(),
-    });
+    let agent = agent_with_tools(Arc::new(transport), sink.clone(), Vec::new());
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -175,13 +157,7 @@ async fn max_tokens_decrements_across_iterations() {
     };
     let transport = Arc::new(RecordingScriptedTransport::new(vec![first, second]));
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(transport.clone(), sink, vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -235,13 +211,7 @@ async fn tool_output_truncated_in_conversation_history() {
     };
     let transport = Arc::new(RecordingScriptedTransport::new(vec![first, second]));
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(transport.clone(), sink, vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -368,13 +338,7 @@ async fn message_history_cap_truncates_oldest_messages() {
         final_text_response(),
     ]));
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(transport.clone(), sink, vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 5;
@@ -434,13 +398,7 @@ async fn message_history_cap_disabled_lets_history_grow() {
         final_text_response(),
     ]));
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(transport.clone(), sink, vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 5;
@@ -490,13 +448,7 @@ async fn tool_output_under_cap_passes_through_unchanged() {
     };
     let transport = Arc::new(RecordingScriptedTransport::new(vec![first, second]));
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(transport.clone(), sink, vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -552,13 +504,7 @@ async fn history_cap_evicts_multiple_messages_in_single_pass() {
     responses.push(final_text_response());
 
     let transport = Arc::new(RecordingScriptedTransport::new(responses));
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(transport.clone(), sink, vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 6;
@@ -598,13 +544,7 @@ async fn history_cap_keeps_at_least_two_messages() {
         final_text_response(),
     ]));
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(transport.clone(), sink, vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -649,13 +589,7 @@ async fn token_budget_exhausted_before_iteration_does_not_call_transport() {
     }]));
 
     let tool = Arc::new(EchoTool::new(ToolEffect::ReadOnly, "ok"));
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: transport.clone(),
-        sink,
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(transport.clone(), sink, vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -698,13 +632,11 @@ async fn missing_usage_warns_when_parent_caps_tokens() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let buf = install_global_capture();
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(RecordingScriptedTransport::new(vec![text_response("done")])),
-        sink: Arc::new(InMemorySink::new()),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: Vec::new(),
-    });
+    let agent = agent_with_tools(
+        Arc::new(RecordingScriptedTransport::new(vec![text_response("done")])),
+        Arc::new(InMemorySink::new()),
+        Vec::new(),
+    );
     let mut req = request();
     req.policy.max_total_tokens = 0;
     req.parent_budget = Some(BudgetScope::new(100, 0, None));

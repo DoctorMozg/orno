@@ -1,5 +1,6 @@
 use super::*;
 use crate::events::{InMemorySink, NodeFailure};
+use crate::node::shell::ShellExecutor;
 use crate::pipeline::schema::{Node, NodeKind, Pipeline, ShellNode};
 
 /// Build a `Pipeline` carrying the given nodes and no vars/env/secrets.
@@ -29,6 +30,24 @@ fn shell_node(id: &str, command: &str, needs: &[&str]) -> Node {
     }
 }
 
+/// Engine over `registry` with a fresh in-memory sink to snapshot.
+fn engine(registry: NodeRegistry, config: EngineConfig) -> (Engine, Arc<InMemorySink>) {
+    let sink = Arc::new(InMemorySink::new());
+    let engine = Engine::new(
+        sink.clone(),
+        Arc::new(registry),
+        Arc::new(TemplateEngine::new()),
+        config,
+    );
+    (engine, sink)
+}
+
+fn shell_registry() -> NodeRegistry {
+    let mut reg = NodeRegistry::new();
+    reg.register("shell", Arc::new(ShellExecutor::default()));
+    reg
+}
+
 use crate::util::trace_capture::{TRACE_CAPTURE_LOCK, capture_drain, install_global_capture};
 
 #[tokio::test]
@@ -39,10 +58,7 @@ async fn missing_executor_surfaces_failure() {
     // Also asserts the wire `failure` carries
     // `NoExecutorRegistered { node_kind }` so consumers know *why*.
     let pipeline = pipeline_of(vec![shell_node("lonely", "echo", &[])]);
-    let sink = Arc::new(InMemorySink::new());
-    let registry = Arc::new(NodeRegistry::new());
-    let templates = Arc::new(TemplateEngine::new());
-    let engine = Engine::new(sink.clone(), registry, templates, EngineConfig::default());
+    let (engine, sink) = engine(NodeRegistry::new(), EngineConfig::default());
 
     engine
         .run("run_test", &pipeline, RunInputs::default())
@@ -80,8 +96,6 @@ async fn missing_executor_surfaces_failure() {
 
 #[tokio::test]
 async fn stderr_tail_redacts_secret_cut_by_truncation_window() {
-    use crate::node::shell::ShellExecutor;
-
     let secret = "supersecretvalue";
     let mut node = shell_node("leaky", "sh", &[]);
     if let NodeKind::Shell(shell) = &mut node.kind {
@@ -90,20 +104,12 @@ async fn stderr_tail_redacts_secret_cut_by_truncation_window() {
             format!("printf '%050d%s' 0 {secret} >&2; exit 1"),
         ];
     }
-    let sink = Arc::new(InMemorySink::new());
-    let mut reg = NodeRegistry::new();
-    reg.register("shell", Arc::new(ShellExecutor::default()));
     let config = EngineConfig {
         // The 10-byte tail window starts inside the secret.
         max_output_bytes: 10,
         ..EngineConfig::default()
     };
-    let engine = Engine::new(
-        sink.clone(),
-        Arc::new(reg),
-        Arc::new(TemplateEngine::new()),
-        config,
-    );
+    let (engine, sink) = engine(shell_registry(), config);
     let inputs = RunInputs {
         secrets: BTreeMap::from([("TOKEN".to_string(), secret.to_string())]),
         ..RunInputs::default()
@@ -134,8 +140,6 @@ async fn independent_success_does_not_rescue_run_ok() {
     // sibling must still run (sibling_failure_does_not_skip_independent
     // covers the walker half of this invariant); the aggregate run
     // must report ok:false because `run_ok` is latched by any failure.
-    use crate::node::shell::ShellExecutor;
-
     let pipeline = pipeline_of(vec![
         shell_node(
             "fail",
@@ -144,12 +148,7 @@ async fn independent_success_does_not_rescue_run_ok() {
         ),
         shell_node("ok", "true", &[]),
     ]);
-    let sink = Arc::new(InMemorySink::new());
-    let mut reg = NodeRegistry::new();
-    reg.register("shell", Arc::new(ShellExecutor::default()));
-    let registry = Arc::new(reg);
-    let templates = Arc::new(TemplateEngine::new());
-    let engine = Engine::new(sink.clone(), registry, templates, EngineConfig::default());
+    let (engine, sink) = engine(shell_registry(), EngineConfig::default());
 
     engine
         .run("run_test", &pipeline, RunInputs::default())
@@ -189,8 +188,6 @@ async fn run_finished_aggregates_failed_and_skipped_in_causal_order() {
     // stream. "Causal order" means stream-emission order — the
     // failed node first, then each transitively-skipped descendant
     // in the order the walker surfaced them.
-    use crate::node::shell::ShellExecutor;
-
     let pipeline = pipeline_of(vec![
         shell_node(
             "fail",
@@ -202,12 +199,7 @@ async fn run_finished_aggregates_failed_and_skipped_in_causal_order() {
         // Independent sibling: must NOT appear in either vector.
         shell_node("indep", "true", &[]),
     ]);
-    let sink = Arc::new(InMemorySink::new());
-    let mut reg = NodeRegistry::new();
-    reg.register("shell", Arc::new(ShellExecutor::default()));
-    let registry = Arc::new(reg);
-    let templates = Arc::new(TemplateEngine::new());
-    let engine = Engine::new(sink.clone(), registry, templates, EngineConfig::default());
+    let (engine, sink) = engine(shell_registry(), EngineConfig::default());
 
     engine
         .run("run_test", &pipeline, RunInputs::default())
@@ -248,18 +240,11 @@ async fn run_finished_aggregates_are_empty_on_clean_run() {
     // A fully-green run must report empty vectors so a downstream
     // tool can branch on `failed_nodes.is_empty() && skipped_nodes.is_empty()`
     // without special-casing the absence of the keys.
-    use crate::node::shell::ShellExecutor;
-
     let pipeline = pipeline_of(vec![
         shell_node("a", "true", &[]),
         shell_node("b", "true", &["a"]),
     ]);
-    let sink = Arc::new(InMemorySink::new());
-    let mut reg = NodeRegistry::new();
-    reg.register("shell", Arc::new(ShellExecutor::default()));
-    let registry = Arc::new(reg);
-    let templates = Arc::new(TemplateEngine::new());
-    let engine = Engine::new(sink.clone(), registry, templates, EngineConfig::default());
+    let (engine, sink) = engine(shell_registry(), EngineConfig::default());
 
     engine
         .run("run_test", &pipeline, RunInputs::default())
@@ -290,8 +275,6 @@ async fn shell_nonzero_exit_emits_node_payload_failure_on_wire() {
     // carry exit_code and a stderr_tail when the shell exits non-zero.
     // The tail must surface the actual stderr substring so a UI can
     // display it without parsing tracing JSON.
-    use crate::node::shell::ShellExecutor;
-
     let pipeline = pipeline_of(vec![Node {
         id: "fail".to_string(),
         kind: NodeKind::Shell(ShellNode {
@@ -306,12 +289,7 @@ async fn shell_nonzero_exit_emits_node_payload_failure_on_wire() {
         needs: Vec::new(),
         timeout: None,
     }]);
-    let sink = Arc::new(InMemorySink::new());
-    let mut reg = NodeRegistry::new();
-    reg.register("shell", Arc::new(ShellExecutor::default()));
-    let registry = Arc::new(reg);
-    let templates = Arc::new(TemplateEngine::new());
-    let engine = Engine::new(sink.clone(), registry, templates, EngineConfig::default());
+    let (engine, sink) = engine(shell_registry(), EngineConfig::default());
 
     engine
         .run("run_test", &pipeline, RunInputs::default())
@@ -352,8 +330,6 @@ async fn shell_failure_payload_still_lands_in_context_for_downstream() {
     // Even when a shell node fails, its `stderr` and `exit_code` flow
     // into Context under `node.<id>.*`, so a recovery template
     // (`{{ node.fail.exit_code }}`) can read them.
-    use crate::node::shell::ShellExecutor;
-
     let pipeline = pipeline_of(vec![
         Node {
             id: "fail".to_string(),
@@ -374,12 +350,7 @@ async fn shell_failure_payload_still_lands_in_context_for_downstream() {
         // entry exists; we read it via the snapshot below.
         shell_node("recover", "true", &[]),
     ]);
-    let sink = Arc::new(InMemorySink::new());
-    let mut reg = NodeRegistry::new();
-    reg.register("shell", Arc::new(ShellExecutor::default()));
-    let registry = Arc::new(reg);
-    let templates = Arc::new(TemplateEngine::new());
-    let engine = Engine::new(sink.clone(), registry, templates, EngineConfig::default());
+    let (engine, sink) = engine(shell_registry(), EngineConfig::default());
 
     engine
         .run("run_test", &pipeline, RunInputs::default())
@@ -411,7 +382,6 @@ async fn shell_failure_payload_still_lands_in_context_for_downstream() {
 )]
 #[tokio::test(flavor = "current_thread")]
 async fn shell_nonzero_exit_emits_warn_with_exit_code_and_stderr_tail() {
-    use crate::node::shell::ShellExecutor;
     // A shell that runs and exits non-zero must surface its
     // stderr/exit_code in a structured WARN for log pipelines.
     let _capture_lock = TRACE_CAPTURE_LOCK
@@ -432,12 +402,7 @@ async fn shell_nonzero_exit_emits_warn_with_exit_code_and_stderr_tail() {
         needs: Vec::new(),
         timeout: None,
     }]);
-    let sink = Arc::new(InMemorySink::new());
-    let mut reg = NodeRegistry::new();
-    reg.register("shell", Arc::new(ShellExecutor::default()));
-    let registry = Arc::new(reg);
-    let templates = Arc::new(TemplateEngine::new());
-    let engine = Engine::new(sink, registry, templates, EngineConfig::default());
+    let (engine, _sink) = engine(shell_registry(), EngineConfig::default());
 
     let buf = install_global_capture();
 
@@ -479,10 +444,7 @@ async fn walker_construction_failure_emits_warn_before_propagating() {
         shell_node("a", "true", &["b"]),
         shell_node("b", "true", &["a"]),
     ]);
-    let sink = Arc::new(InMemorySink::new());
-    let registry = Arc::new(NodeRegistry::new());
-    let templates = Arc::new(TemplateEngine::new());
-    let engine = Engine::new(sink, registry, templates, EngineConfig::default());
+    let (engine, _sink) = engine(NodeRegistry::new(), EngineConfig::default());
 
     let buf = install_global_capture();
 
@@ -515,8 +477,6 @@ async fn walker_construction_failure_emits_warn_before_propagating() {
 )]
 #[tokio::test(flavor = "current_thread")]
 async fn shell_node_timeout_fires_and_emits_node_timed_out_and_failure() {
-    use crate::node::shell::ShellExecutor;
-
     let pipeline = pipeline_of(vec![Node {
         id: "slow".to_string(),
         kind: NodeKind::Shell(ShellNode {
@@ -528,12 +488,7 @@ async fn shell_node_timeout_fires_and_emits_node_timed_out_and_failure() {
         needs: Vec::new(),
         timeout: Some(1),
     }]);
-    let sink = Arc::new(InMemorySink::new());
-    let mut reg = NodeRegistry::new();
-    reg.register("shell", Arc::new(ShellExecutor::default()));
-    let registry = Arc::new(reg);
-    let templates = Arc::new(TemplateEngine::new());
-    let engine = Engine::new(sink.clone(), registry, templates, EngineConfig::default());
+    let (engine, sink) = engine(shell_registry(), EngineConfig::default());
 
     engine
         .run("run_test", &pipeline, RunInputs::default())
@@ -593,8 +548,6 @@ async fn shell_node_timeout_fires_and_emits_node_timed_out_and_failure() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn shell_node_timeout_keeps_partial_output() {
-    use crate::node::shell::ShellExecutor;
-
     let pipeline = pipeline_of(vec![Node {
         id: "slow".to_string(),
         kind: NodeKind::Shell(ShellNode {
@@ -609,15 +562,7 @@ async fn shell_node_timeout_keeps_partial_output() {
         needs: Vec::new(),
         timeout: Some(1),
     }]);
-    let sink = Arc::new(InMemorySink::new());
-    let mut reg = NodeRegistry::new();
-    reg.register("shell", Arc::new(ShellExecutor::default()));
-    let engine = Engine::new(
-        sink.clone(),
-        Arc::new(reg),
-        Arc::new(TemplateEngine::new()),
-        EngineConfig::default(),
-    );
+    let (engine, sink) = engine(shell_registry(), EngineConfig::default());
 
     let started = std::time::Instant::now();
     engine
@@ -656,8 +601,6 @@ async fn shell_node_timeout_keeps_partial_output() {
 
 #[tokio::test]
 async fn timeout_none_lets_node_run_to_completion() {
-    use crate::node::shell::ShellExecutor;
-
     let pipeline = pipeline_of(vec![Node {
         id: "quick".to_string(),
         kind: NodeKind::Shell(ShellNode {
@@ -669,12 +612,7 @@ async fn timeout_none_lets_node_run_to_completion() {
         needs: Vec::new(),
         timeout: None,
     }]);
-    let sink = Arc::new(InMemorySink::new());
-    let mut reg = NodeRegistry::new();
-    reg.register("shell", Arc::new(ShellExecutor::default()));
-    let registry = Arc::new(reg);
-    let templates = Arc::new(TemplateEngine::new());
-    let engine = Engine::new(sink.clone(), registry, templates, EngineConfig::default());
+    let (engine, sink) = engine(shell_registry(), EngineConfig::default());
 
     engine
         .run("run_test", &pipeline, RunInputs::default())
@@ -707,7 +645,6 @@ async fn pipeline_vars_are_rendered_against_env_before_node_dispatch() {
     // the literal six-token template source instead of the env
     // value. The test runs a real `ShellExecutor` with `printf` so
     // the captured stdout proves the value made the round trip.
-    use crate::node::shell::ShellExecutor;
     use crate::pipeline::schema::ShellNode;
 
     let mut vars = BTreeMap::new();
@@ -728,12 +665,7 @@ async fn pipeline_vars_are_rendered_against_env_before_node_dispatch() {
     }]);
     pipeline.vars = vars;
 
-    let sink = Arc::new(InMemorySink::new());
-    let mut reg = NodeRegistry::new();
-    reg.register("shell", Arc::new(ShellExecutor::default()));
-    let registry = Arc::new(reg);
-    let templates = Arc::new(TemplateEngine::new());
-    let engine = Engine::new(sink.clone(), registry, templates, EngineConfig::default());
+    let (engine, sink) = engine(shell_registry(), EngineConfig::default());
 
     let mut env = BTreeMap::new();
     env.insert("RELEASE_TAG".to_string(), "v0.1.1".to_string());
@@ -773,7 +705,6 @@ async fn missing_env_in_pipeline_var_surfaces_template_error() {
     // the offending var name. The early failure is preferable to a
     // mid-DAG render error because the user gets a single, scoped
     // diagnostic instead of a cascade.
-    use crate::node::shell::ShellExecutor;
     use crate::pipeline::schema::ShellNode;
 
     let mut vars = BTreeMap::new();
@@ -794,12 +725,7 @@ async fn missing_env_in_pipeline_var_surfaces_template_error() {
     }]);
     pipeline.vars = vars;
 
-    let sink = Arc::new(InMemorySink::new());
-    let mut reg = NodeRegistry::new();
-    reg.register("shell", Arc::new(ShellExecutor::default()));
-    let registry = Arc::new(reg);
-    let templates = Arc::new(TemplateEngine::new());
-    let engine = Engine::new(sink.clone(), registry, templates, EngineConfig::default());
+    let (engine, _sink) = engine(shell_registry(), EngineConfig::default());
 
     let err = engine
         .run("run_test", &pipeline, RunInputs::default())
@@ -871,15 +797,9 @@ nodes:
 async fn agent_node_failure(err: crate::error::AgentError, inputs: RunInputs) -> NodeFailure {
     let pipeline = crate::pipeline::load::load_from_str(ONE_AGENT_NODE_PIPELINE)
         .expect("fixture pipeline parses");
-    let sink = Arc::new(InMemorySink::new());
     let mut reg = NodeRegistry::new();
     reg.register("agent", FailingAgentExecutor::new(err));
-    let engine = Engine::new(
-        sink.clone(),
-        Arc::new(reg),
-        Arc::new(TemplateEngine::new()),
-        EngineConfig::default(),
-    );
+    let (engine, sink) = engine(reg, EngineConfig::default());
     engine
         .run("run_test", &pipeline, inputs)
         .await

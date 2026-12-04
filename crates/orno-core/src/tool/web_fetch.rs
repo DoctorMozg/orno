@@ -508,19 +508,6 @@ mod tests {
         assert!(!msg.contains("s3cret"), "error leaked userinfo: {msg}");
     }
 
-    #[tokio::test]
-    #[ignore = "requires network — run with: cargo test -- --ignored"]
-    async fn fetches_real_url() {
-        let handler = WebFetchHandler::default();
-        let args = json!({ "url": "https://example.com" });
-        let out = handler
-            .invoke(ToolInvocation::for_test("call-1"), args)
-            .await
-            .unwrap();
-        assert!(out.starts_with("status: 200"));
-        assert!(out.contains("content-type:"));
-    }
-
     /// Maps every hostname to one fixed address.
     #[derive(Debug)]
     struct FixedResolver(IpAddr);

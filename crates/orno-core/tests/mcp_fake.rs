@@ -80,11 +80,18 @@ for raw in sys.stdin:
         pass
 "#;
 
-fn python3_available() -> bool {
-    std::process::Command::new("python3")
+/// True when ``bin --version`` succeeds. Under CI a missing tool is a hard
+/// failure, so these tests cannot pass there by silently skipping.
+fn tool_available(bin: &str) -> bool {
+    let found = std::process::Command::new(bin)
         .arg("--version")
         .output()
-        .is_ok_and(|o| o.status.success())
+        .is_ok_and(|o| o.status.success());
+    assert!(
+        found || std::env::var_os("CI").is_none(),
+        "{bin} is required when CI is set"
+    );
+    found
 }
 
 fn fake_server_config() -> McpStdioConfig {
@@ -101,7 +108,7 @@ fn fake_server_config() -> McpStdioConfig {
 
 #[tokio::test]
 async fn rmcp_client_initialize_returns_tools() {
-    if !python3_available() {
+    if !tool_available("python3") {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
@@ -122,7 +129,7 @@ async fn rmcp_client_initialize_returns_tools() {
 
 #[tokio::test]
 async fn rmcp_client_call_tool_returns_content() {
-    if !python3_available() {
+    if !tool_available("python3") {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
@@ -156,7 +163,7 @@ fn extra_tools_config(call_timeout_secs: Option<u64>) -> McpStdioConfig {
 
 #[tokio::test]
 async fn rmcp_client_non_object_args_return_error() {
-    if !python3_available() {
+    if !tool_available("python3") {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
@@ -181,7 +188,7 @@ async fn rmcp_client_non_object_args_return_error() {
 
 #[tokio::test]
 async fn rmcp_client_image_only_result_yields_placeholder() {
-    if !python3_available() {
+    if !tool_available("python3") {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
@@ -202,7 +209,7 @@ async fn rmcp_client_image_only_result_yields_placeholder() {
 
 #[tokio::test]
 async fn rmcp_client_repeated_initialize_returns_cached_tools() {
-    if !python3_available() {
+    if !tool_available("python3") {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
@@ -222,7 +229,7 @@ async fn rmcp_client_repeated_initialize_returns_cached_tools() {
 
 #[tokio::test]
 async fn rmcp_client_call_timeout_is_configurable() {
-    if !python3_available() {
+    if !tool_available("python3") {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
@@ -464,7 +471,7 @@ mod http_transport {
 // MS9: an MCP server's helpers must die with it on every client exit path.
 #[cfg(unix)]
 mod grandchild {
-    use super::{fake_server_config, python3_available};
+    use super::{fake_server_config, tool_available};
     use orno_core::error::McpError;
     use orno_core::mcp::{McpClient, RmcpClient};
     use orno_core::pipeline::schema::McpStdioConfig;
@@ -531,7 +538,7 @@ mod grandchild {
 
     #[tokio::test]
     async fn stdio_shutdown_kills_grandchild() {
-        if !python3_available() {
+        if !tool_available("python3") {
             eprintln!("skipping mcp_fake: python3 not available");
             return;
         }
@@ -554,7 +561,7 @@ mod grandchild {
 
     #[tokio::test]
     async fn dropped_client_kills_grandchild() {
-        if !python3_available() {
+        if !tool_available("python3") {
             eprintln!("skipping mcp_fake: python3 not available");
             return;
         }
@@ -578,7 +585,7 @@ mod grandchild {
 
     #[tokio::test]
     async fn handshake_failure_kills_grandchild() {
-        if !python3_available() {
+        if !tool_available("python3") {
             eprintln!("skipping mcp_fake: python3 not available");
             return;
         }

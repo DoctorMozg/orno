@@ -27,11 +27,18 @@ fn init_test_tracing() {
     );
 }
 
-fn npx_available() -> bool {
-    std::process::Command::new("npx")
+/// True when ``bin --version`` succeeds. Under CI a missing tool is a hard
+/// failure, so these tests cannot pass there by silently skipping.
+fn tool_available(bin: &str) -> bool {
+    let found = std::process::Command::new(bin)
         .arg("--version")
         .output()
-        .is_ok_and(|o| o.status.success())
+        .is_ok_and(|o| o.status.success());
+    assert!(
+        found || std::env::var_os("CI").is_none(),
+        "{bin} is required when CI is set"
+    );
+    found
 }
 
 fn filesystem_server_config(allowed_dir: &str) -> McpStdioConfig {
@@ -51,7 +58,7 @@ fn filesystem_server_config(allowed_dir: &str) -> McpStdioConfig {
 #[ignore = "requires Node.js + @modelcontextprotocol/server-filesystem; run with --ignored"]
 async fn real_filesystem_server_initialize_returns_tools() {
     init_test_tracing();
-    if !npx_available() {
+    if !tool_available("npx") {
         eprintln!("skipping: npx not available");
         return;
     }
@@ -84,7 +91,7 @@ async fn real_filesystem_server_initialize_returns_tools() {
 #[ignore = "requires Node.js + @modelcontextprotocol/server-filesystem; run with --ignored"]
 async fn real_filesystem_server_list_directory() {
     init_test_tracing();
-    if !npx_available() {
+    if !tool_available("npx") {
         eprintln!("skipping: npx not available");
         return;
     }

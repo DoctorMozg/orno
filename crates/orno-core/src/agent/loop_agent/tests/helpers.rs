@@ -1,6 +1,8 @@
 use crate::agent::AgentRequest;
+use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::error::LlmError;
 use crate::error::ToolError;
+use crate::events::{EventSink, Redactor};
 use crate::llm::LlmTransport;
 use crate::llm::{LlmRequest, LlmResponse, OrnoChatMessage};
 use crate::pipeline::{AgentPolicy, OnHistoryOverflow, OnParseError};
@@ -9,7 +11,7 @@ use crate::tool::net_guard::HostResolver;
 use crate::tool::{ToolEffect, ToolInvocation};
 use async_trait::async_trait;
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Transport stub that returns a caller-chosen `LlmError`. Lives in the test
 /// module because production code never wants a transport that always fails —
@@ -58,13 +60,28 @@ pub(super) fn policy() -> AgentPolicy {
     }
 }
 
+/// Agent with no secrets to redact and the default 256-byte excerpt cap.
+pub(super) fn agent_with_tools(
+    transport: Arc<dyn LlmTransport>,
+    sink: Arc<dyn EventSink>,
+    tools: Vec<Arc<dyn ToolHandler>>,
+) -> LoopAgent {
+    LoopAgent::new(LoopAgentConfig {
+        transport,
+        sink,
+        redactor: Arc::new(Redactor::default()),
+        body_excerpt_max_bytes: 256,
+        tools,
+    })
+}
+
 pub(super) fn request() -> AgentRequest {
     AgentRequest {
         agent_name: "greeter".into(),
-        initial_prompt: std::sync::Arc::from("say hi"),
+        initial_prompt: Arc::from("say hi"),
         system: None,
-        provider: std::sync::Arc::from("openai"),
-        model: std::sync::Arc::from("gpt-5"),
+        provider: Arc::from("openai"),
+        model: Arc::from("gpt-5"),
         policy: policy(),
         allowed_tools: Vec::new(),
         depth: 0,
@@ -323,8 +340,8 @@ impl ToolHandler for LongOutputTool {
 pub(super) struct FixedResolver(pub(super) std::net::IpAddr);
 
 impl FixedResolver {
-    pub(super) fn public() -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self(std::net::IpAddr::from([93, 184, 216, 34])))
+    pub(super) fn public() -> Arc<Self> {
+        Arc::new(Self(std::net::IpAddr::from([93, 184, 216, 34])))
     }
 }
 
