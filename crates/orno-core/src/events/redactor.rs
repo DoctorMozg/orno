@@ -6,10 +6,10 @@
 //! The redactor is value-based (not key-based): we substitute raw
 //! secret strings inside prompts, node outputs, and other payloads,
 //! because the sensitive content flows by value once templates have
-//! been rendered. An Aho-Corasick automaton matches every secret in a
-//! single linear scan of the haystack — `leftmost-longest` semantics
-//! guarantee that a secret which is a substring of a longer secret
-//! cannot sneak through by being matched first.
+//! been rendered. An Aho-Corasick automaton finds every match, overlapping
+//! ones included, in a single linear scan; overlapping matches merge into
+//! one redacted span, so neither a substring secret nor two secrets that
+//! share bytes can leave a fragment visible.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -48,7 +48,7 @@ pub(crate) enum Keep {
 /// offsets 1 and 2 so a secret embedded in a larger blob matches),
 /// lower/upper hex, percent-encoding and the JSON-escaped form. Each
 /// line of a multi-line secret is its own pattern. All patterns feed one
-/// Aho-Corasick automaton with `LeftmostLongest` semantics.
+/// Aho-Corasick automaton whose overlapping matches are merged.
 #[derive(Default)]
 pub struct Redactor {
     /// Patterns registered with the automaton; `Debug` reports their count.
@@ -119,12 +119,12 @@ impl Redactor {
         let ac = if values.is_empty() {
             None
         } else {
-            // Longest-wins keeps a shorter substring secret from slicing a
-            // longer one mid-token. Build only fails on state-id exhaustion,
-            // far beyond a pipeline's handful of secrets.
+            // `Standard` is the only kind that reports overlapping matches.
+            // Build only fails on state-id exhaustion, far beyond a
+            // pipeline's handful of secrets.
             Some(
                 AhoCorasick::builder()
-                    .match_kind(MatchKind::LeftmostLongest)
+                    .match_kind(MatchKind::Standard)
                     .build(&values)
                     .expect("Redactor: Aho-Corasick build failed on valid UTF-8 secret values"),
             )
@@ -142,22 +142,40 @@ impl Redactor {
     /// single scan. Returns `Borrowed` when nothing matched.
     #[must_use]
     pub fn redact<'a>(&self, s: &'a str) -> Cow<'a, str> {
-        let Some(ac) = self.ac.as_ref() else {
-            return Cow::Borrowed(s);
-        };
-        let mut matches = ac.find_iter(s).peekable();
-        if matches.peek().is_none() {
+        let spans = self.secret_spans(s);
+        if spans.is_empty() {
             return Cow::Borrowed(s);
         }
         let mut out = String::with_capacity(s.len());
         let mut last = 0;
-        for mat in matches {
-            out.push_str(&s[last..mat.start()]);
+        for (start, end) in spans {
+            out.push_str(&s[last..start]);
             out.push_str(REDACTION_MARKER);
-            last = mat.end();
+            last = end;
         }
         out.push_str(&s[last..]);
         Cow::Owned(out)
+    }
+
+    /// Byte ranges to redact, ascending. Overlapping matches merge into one
+    /// range; adjacent ones stay separate so each secret keeps its marker.
+    fn secret_spans(&self, s: &str) -> Vec<(usize, usize)> {
+        let Some(ac) = self.ac.as_ref() else {
+            return Vec::new();
+        };
+        let mut matches: Vec<(usize, usize)> = ac
+            .find_overlapping_iter(s)
+            .map(|m| (m.start(), m.end()))
+            .collect();
+        matches.sort_unstable();
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(matches.len());
+        for (start, end) in matches {
+            match spans.last_mut() {
+                Some(last) if start < last.1 => last.1 = last.1.max(end),
+                _ => spans.push((start, end)),
+            }
+        }
+        spans
     }
 
     /// Redact first, then bound the length. Bounding first could cut a
@@ -190,13 +208,15 @@ impl Redactor {
             return out;
         }
         let mut cut = s.floor_char_boundary(cap);
-        if let Some(ac) = self.ac.as_ref() {
-            // Only a match starting before the cap may extend the cut;
-            // anything else past the cap is dropped before redaction so
-            // marker shrinkage cannot pull it into the bounded output.
-            for m in ac.find_iter(s).take_while(|m| m.start() < cap) {
-                cut = cut.max(m.end());
-            }
+        // Only a span starting before the cap may extend the cut; anything
+        // else past the cap is dropped before redaction so marker shrinkage
+        // cannot pull it into the bounded output.
+        for (_, end) in self
+            .secret_spans(s)
+            .into_iter()
+            .take_while(|(start, _)| *start < cap)
+        {
+            cut = cut.max(end);
         }
         let mut redacted = self.redact(&s[..cut]).into_owned();
         redacted.truncate(redacted.floor_char_boundary(cap));
@@ -342,14 +362,35 @@ mod tests {
 
     #[test]
     fn longer_secret_wins_over_substring() {
-        // `MatchKind::LeftmostLongest` semantics: when two registered secrets
-        // overlap at the same start position, the longer one must be the
-        // single match. Otherwise the shorter substring would slice the
-        // longer secret in half and emit two adjacent markers.
+        // A secret nested inside a longer one merges into the longer span,
+        // so the output carries one marker, not two adjacent ones.
         let r = redactor_with(&[("short", "api"), ("long", "api_key_secret")]);
         let out = r.redact("see api_key_secret here").into_owned();
         assert_eq!(out, "see *** here");
         assert_eq!(out.matches("***").count(), 1);
+    }
+
+    #[rstest]
+    #[case::shared_middle("abcXYZ123", "XYZ123def", "key=abcXYZ123def;", "key=***;")]
+    #[case::second_starts_first("XYZ123def", "abcXYZ123", "key=abcXYZ123def;", "key=***;")]
+    #[case::adjacent_stay_separate("abcXYZ123", "def456ghi", "abcXYZ123def456ghi", "******")]
+    fn overlapping_secrets_leave_no_fragment(
+        #[case] first: &str,
+        #[case] second: &str,
+        #[case] input: &str,
+        #[case] expected: &str,
+    ) {
+        let out = redactor_with(&[("a", first), ("b", second)])
+            .redact(input)
+            .into_owned();
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn redact_capped_extends_cut_over_overlapping_secrets() {
+        let r = redactor_with(&[("a", "abcXYZ123"), ("b", "XYZ123def")]);
+        let out = r.redact_capped("0123abcXYZ123def tail", 6);
+        assert_eq!(out, "0123**");
     }
 
     #[test]
