@@ -140,17 +140,28 @@
     else entry.reject(new OrnoError(value));
   };
 
+  // Only the shape is checked here; the host decides whether the worktree is
+  // one this run made.
+  const checkWorkspace = (where, workspace) => {
+    if (workspace === undefined) return undefined;
+    const ok = workspace !== null && typeof workspace === "object" &&
+      typeof workspace.name === "string" && typeof workspace.path === "string";
+    if (!ok) throw new TypeError(`${where}: workspace must be the object ctx.worktree.create returned`);
+    return { name: workspace.name, path: workspace.path };
+  };
+
   const agentCall = (name) => async (prompt, opts) => {
     const where = `ctx.agent.${name}`;
     if (typeof prompt !== "string") throw new TypeError(`${where}: prompt must be a string`);
-    const o = checkOpts(where, opts, ["input", "timeout_secs"]);
+    const o = checkOpts(where, opts, ["input", "timeout_secs", "workspace"]);
+    const workspace = checkWorkspace(where, o.workspace);
     let text = prompt;
     if (o.input !== undefined) {
       const json = JSON.stringify(o.input);
       if (json === undefined) throw new TypeError(`${where}: input is not JSON-serializable`);
       text = `${prompt}\n\n${host.fence(json)}`;
     }
-    return dispatch("agent", name, { prompt: text, timeout_secs: o.timeout_secs });
+    return dispatch("agent", name, { prompt: text, timeout_secs: o.timeout_secs, workspace });
   };
 
   const cmdCall = (name) => async (args, opts) => {
@@ -158,7 +169,8 @@
     if (args !== undefined && !(Array.isArray(args) && args.every((a) => typeof a === "string"))) {
       throw new TypeError(`${where}: args must be an array of strings`);
     }
-    const o = checkOpts(where, opts, ["stdin", "env", "timeout_secs"]);
+    const o = checkOpts(where, opts, ["stdin", "env", "timeout_secs", "workspace"]);
+    const workspace = checkWorkspace(where, o.workspace);
     if (o.stdin !== undefined && typeof o.stdin !== "string") {
       throw new TypeError(`${where}: stdin must be a string`);
     }
@@ -171,6 +183,7 @@
       stdin: o.stdin,
       env: o.env,
       timeout_secs: o.timeout_secs,
+      workspace,
     });
   };
 

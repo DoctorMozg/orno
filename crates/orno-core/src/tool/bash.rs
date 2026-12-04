@@ -170,7 +170,9 @@ impl ToolHandler for BashHandler {
         // used by Read / Write / Edit. When `roots` is empty there is
         // no jail boundary — accepting a raw `cwd` would let the LLM
         // chdir anywhere on the host, so the request is denied instead.
-        let mut workdir: Option<PathBuf> = None;
+        // Without an explicit `cwd` the shell starts in the first root, so a
+        // call bound to a worktree works there and not in the main checkout.
+        let mut workdir: Option<PathBuf> = inv.roots.first().cloned();
         if let Some(dir) = &cwd {
             let cwd_path: PathBuf = if let Some(root) = inv.roots.first() {
                 jail_path(std::slice::from_ref(root), dir).await?
@@ -666,5 +668,23 @@ mod tests {
             wait_until_gone(pid).await,
             "grandchild {pid} survived the timeout"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn without_a_cwd_the_shell_starts_in_the_first_root() {
+        let root = TempDir::new().expect("tempdir");
+        let roots = [root.path().to_path_buf()];
+
+        let out = BashHandler::default()
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "command": "pwd -P" }),
+            )
+            .await
+            .expect("pwd runs");
+
+        let want = root.path().canonicalize().expect("canonical");
+        assert!(out.contains(&want.to_string_lossy().to_string()), "{out}");
     }
 }

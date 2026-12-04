@@ -13,6 +13,7 @@ pub mod worktree;
 pub use registry::NodeRegistry;
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -101,6 +102,20 @@ impl AgentNodeRequest {
             parent_budget,
         })
     }
+
+    /// Point the call at a worktree: it becomes the working root and, when
+    /// the agent has a sandbox, a writable mount. Any other roots stay.
+    pub fn bind_workspace(&mut self, dir: &Path) {
+        match self.policy.roots.first_mut() {
+            Some(first) => *first = dir.to_path_buf(),
+            None => self.policy.roots.push(dir.to_path_buf()),
+        }
+        if let Some(sandbox) = self.policy.sandbox.as_mut()
+            && !sandbox.rw.iter().any(|path| path == dir)
+        {
+            sandbox.rw.push(dir.to_path_buf());
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +140,9 @@ pub struct ShellNodeRequest {
     /// been built with `bwrap`; the run refuses to start otherwise.
     #[serde(default)]
     pub sandbox: Option<SandboxSpec>,
+    /// Directory the child starts in; the process's own when `None`.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
 }
 
 /// A `ctx.worktree.create` call. `name` is checked by the executor, not
@@ -161,5 +179,20 @@ pub trait NodeExecutor: Send + Sync {
     /// Returns what it left in place, as paths, for `run_finished`.
     async fn end_run(&self, _run_id: &str, _run_ok: bool) -> Vec<String> {
         Vec::new()
+    }
+
+    /// The directory of workspace `name` for `run_id`, when `path` is where
+    /// this run created it and it still exists. Only the executor that makes
+    /// workspaces answers; every other kind refuses.
+    async fn workspace(
+        &self,
+        _run_id: &str,
+        name: &str,
+        _path: &str,
+    ) -> Result<PathBuf, NodeError> {
+        Err(NodeError::Execution {
+            id: name.to_string(),
+            source: "this executor has no workspaces".into(),
+        })
     }
 }

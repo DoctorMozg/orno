@@ -222,6 +222,10 @@ pub enum WorktreeError {
         stderr: String,
     },
 
+    /// A call named a workspace this run did not create, or one that is gone.
+    #[error("workspace `{name}` {reason}")]
+    NotAWorkspace { name: String, reason: String },
+
     /// `git` could not be started, or the filesystem refused.
     #[error("{context}")]
     Io {

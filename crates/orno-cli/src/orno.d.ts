@@ -58,6 +58,8 @@ interface AgentCallOptions {
   input?: unknown;
   /** Wall-clock limit for this call, in seconds. */
   timeout_secs?: number;
+  /** Run in this worktree: its path becomes the agent's working root (and `Bash` directory). Needs a `git` block. */
+  workspace?: Worktree;
 }
 
 interface CmdCallOptions {
@@ -65,6 +67,8 @@ interface CmdCallOptions {
   /** Extra environment for the child, on top of the command's own `env`. */
   env?: Record<string, string>;
   timeout_secs?: number;
+  /** Run with this worktree as the working directory. Needs a `git` block. */
+  workspace?: Worktree;
 }
 
 interface WorktreeCreateOptions {

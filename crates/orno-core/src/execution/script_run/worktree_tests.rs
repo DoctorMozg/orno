@@ -16,18 +16,18 @@ use crate::util::git::test_repo;
 const RUN_ID: &str = "run_test";
 
 /// A scratch repository and the spec that points a run at it.
-struct Fixture {
+pub(super) struct Fixture {
     repo: TempDir,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             repo: test_repo::init(),
         }
     }
 
-    fn path(&self) -> PathBuf {
+    pub(super) fn path(&self) -> PathBuf {
         self.repo.path().canonicalize().expect("repo path")
     }
 

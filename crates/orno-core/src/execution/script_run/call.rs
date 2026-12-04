@@ -2,6 +2,7 @@
 //! the outcome into what the script and the event stream each see.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -87,7 +88,12 @@ impl CallEnv {
             HostKind::Cmd => &self.plan_value["commands"][&call.name],
             HostKind::Worktree => &self.plan_value["git"]["repo"],
         };
-        let request = json!([call.kind.as_str(), call.name, call.payload, config]);
+        let request = json!([
+            call.kind.as_str(),
+            call.name,
+            portable_payload(&call.payload),
+            config
+        ]);
         blake3::hash(canonical_json(&request).as_bytes())
             .to_hex()
             .to_string()
@@ -187,15 +193,21 @@ impl CallEnv {
             .as_str()
             .unwrap_or_default()
             .to_string();
-        let request =
+        let mut request =
             match AgentNodeRequest::for_call(&call.name, prompt, cfg, Some(Arc::clone(&spent))) {
-                Ok(request) => NodeRequest::Agent(Box::new(request)),
+                Ok(request) => request,
                 Err(err) => {
                     return CallOutput::rejected(NodeFailure::ExecutorError {
                         error: err.to_string(),
                     });
                 },
             };
+        match self.workspace_of(call, node_id).await {
+            Ok(Some(dir)) => request.bind_workspace(&dir),
+            Ok(None) => {},
+            Err(failure) => return CallOutput::rejected(failure),
+        }
+        let request = NodeRequest::Agent(Box::new(request));
 
         let result = match self.execute_agent(call, node_id, exec, request).await {
             Ok(result) => result,
@@ -249,6 +261,7 @@ impl CallEnv {
     fn shell_request(
         &self,
         call: &HostCall,
+        cwd: Option<PathBuf>,
     ) -> Result<(NodeRequest, Option<Duration>), NodeFailure> {
         let spec = self
             .spec
@@ -274,8 +287,13 @@ impl CallEnv {
             }
         }
         let limit = timeout_of(&call.payload).or(spec.timeout_secs.map(Duration::from_secs));
+        let mut sandbox = spec.sandbox.clone();
+        if let (Some(sandbox), Some(dir)) = (sandbox.as_mut(), &cwd) {
+            sandbox.rw.push(dir.clone());
+        }
         let request = NodeRequest::Shell(ShellNodeRequest {
-            sandbox: spec.sandbox.clone(),
+            sandbox,
+            cwd,
             command: program,
             args: argv,
             stdin: call.payload["stdin"].as_str().map(str::to_string),
@@ -291,7 +309,11 @@ impl CallEnv {
         node_id: &str,
         exec: &Arc<dyn NodeExecutor>,
     ) -> CallOutput {
-        let (request, limit) = match self.shell_request(call) {
+        let cwd = match self.workspace_of(call, node_id).await {
+            Ok(dir) => dir,
+            Err(failure) => return CallOutput::rejected(failure),
+        };
+        let (request, limit) = match self.shell_request(call, cwd) {
             Ok(pair) => pair,
             Err(failure) => return CallOutput::rejected(failure),
         };
@@ -346,6 +368,30 @@ impl CallEnv {
             failure,
             js: Ok(result),
             usage: CallUsage::default(),
+        }
+    }
+
+    /// The worktree directory a call is bound to, checked against what this
+    /// run created. Replay never gets here: a recorded answer needs no disk.
+    async fn workspace_of(
+        &self,
+        call: &HostCall,
+        node_id: &str,
+    ) -> Result<Option<PathBuf>, NodeFailure> {
+        let workspace = &call.payload["workspace"];
+        if workspace.is_null() {
+            return Ok(None);
+        }
+        let Some(exec) = self.registry.get("worktree") else {
+            return Err(NodeFailure::ExecutorError {
+                error: "`workspace` needs a `git` block in the spec".to_string(),
+            });
+        };
+        let name = workspace["name"].as_str().unwrap_or_default();
+        let path = workspace["path"].as_str().unwrap_or_default();
+        match exec.workspace(&self.run_id, name, path).await {
+            Ok(dir) => Ok(Some(dir)),
+            Err(err) => Err(self.executor_failure(node_id, "workspace", &err)),
         }
     }
 
@@ -421,6 +467,18 @@ fn unknown(what: &str, name: &str) -> NodeFailure {
     NodeFailure::ExecutorError {
         error: format!("the spec declares no {what} named `{name}`"),
     }
+}
+
+/// The payload with its workspace reduced to the name: the path differs
+/// between machines, and a recording must match across them.
+fn portable_payload(payload: &Value) -> Value {
+    let mut payload = payload.clone();
+    if let Some(workspace) = payload.get_mut("workspace")
+        && let Some(name) = workspace.get("name").cloned()
+    {
+        *workspace = name;
+    }
+    payload
 }
 
 fn timeout_of(payload: &Value) -> Option<Duration> {

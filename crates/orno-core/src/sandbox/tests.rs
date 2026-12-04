@@ -233,6 +233,7 @@ mod linux {
             env,
             timeout,
             sandbox,
+            cwd: None,
         });
         exec.execute("run_test", "n", request)
             .await

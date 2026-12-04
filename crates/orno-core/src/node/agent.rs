@@ -371,6 +371,7 @@ mod tests {
         let exec = AgentExecutor::with_defaults(Arc::new(DummyTransport), sink);
         let req = NodeRequest::Shell(ShellNodeRequest {
             sandbox: None,
+            cwd: None,
             command: "echo".into(),
             args: Vec::new(),
             stdin: None,

@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::*;
+use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::error::LlmError;
 use crate::events::InMemorySink;
 use crate::llm::{LlmRequest, LlmResponse, LlmTransport, Usage};
@@ -149,6 +150,8 @@ pub(super) struct TapeSetup {
     pub(super) bwrap: Option<Arc<crate::sandbox::Bwrap>>,
     /// Registers a worktree executor over this repository.
     pub(super) repo: Option<std::path::PathBuf>,
+    /// Gives agents the builtin tools; without it they can only converse.
+    pub(super) builtin_tools: bool,
 }
 
 fn test_recorder(path: &std::path::Path, inner: Arc<InMemorySink>) -> Arc<TapeRecorder> {
@@ -163,6 +166,45 @@ fn test_recorder(path: &std::path::Path, inner: Arc<InMemorySink>) -> Arc<TapeRe
         env: BTreeMap::new(),
     };
     TapeRecorder::create(path, header, inner).expect("recording is created")
+}
+
+fn test_registry(
+    transport: Arc<FakeTransport>,
+    sink: &Arc<dyn EventSink>,
+    setup: &TapeSetup,
+) -> NodeRegistry {
+    let mut registry = NodeRegistry::new();
+    registry.register(
+        "shell",
+        Arc::new(ShellExecutor::default().with_sandbox(setup.bwrap.clone())),
+    );
+    let tools = if setup.builtin_tools {
+        crate::tool::builtin_handlers(&Arc::new(Redactor::default()), 2048, None)
+    } else {
+        Vec::new()
+    };
+    registry.register(
+        "agent",
+        Arc::new(AgentExecutor::from_agent(Arc::new(LoopAgent::new(
+            LoopAgentConfig {
+                transport,
+                sink: Arc::clone(sink),
+                redactor: Arc::new(Redactor::default()),
+                body_excerpt_max_bytes: 2048,
+                tools,
+            },
+        )))),
+    );
+    if let Some(repo) = setup.repo.clone() {
+        registry.register(
+            "worktree",
+            Arc::new(crate::node::worktree::WorktreeExecutor::new(
+                repo,
+                Arc::clone(sink),
+            )),
+        );
+    }
+    registry
 }
 
 pub(super) async fn run_script_with(
@@ -180,24 +222,7 @@ pub(super) async fn run_script_with(
         Some(recorder) => recorder.clone(),
         None => memory.clone(),
     };
-    let mut registry = NodeRegistry::new();
-    registry.register(
-        "shell",
-        Arc::new(ShellExecutor::default().with_sandbox(setup.bwrap)),
-    );
-    registry.register(
-        "agent",
-        Arc::new(AgentExecutor::with_defaults(transport, sink.clone())),
-    );
-    if let Some(repo) = setup.repo {
-        registry.register(
-            "worktree",
-            Arc::new(crate::node::worktree::WorktreeExecutor::new(
-                repo,
-                sink.clone(),
-            )),
-        );
-    }
+    let registry = test_registry(transport, &sink, &setup);
     let config = RunnerConfig {
         max_parallel_calls: max_parallel,
         ..RunnerConfig::default()

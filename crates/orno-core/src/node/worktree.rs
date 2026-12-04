@@ -130,6 +130,30 @@ impl WorktreeExecutor {
         })
     }
 
+    /// The directory of worktree `name`, checked against what this run would
+    /// have created: a valid name, the path `create` returned, still on disk.
+    async fn locate(&self, run_id: &str, name: &str, path: &str) -> Result<PathBuf, WorktreeError> {
+        check_name(name)?;
+        let _held = self.add_lock.lock().await;
+        let expected = self.run_dir(run_id).await?.join(name);
+        let refuse = |reason: String| WorktreeError::NotAWorkspace {
+            name: name.to_string(),
+            reason,
+        };
+        if Path::new(path) != expected {
+            return Err(refuse(format!(
+                "is not at `{path}`; this run keeps it at `{}`",
+                expected.display()
+            )));
+        }
+        if !expected.is_dir() {
+            return Err(refuse(
+                "does not exist in this run (never created, or already removed)".to_string(),
+            ));
+        }
+        Ok(expected)
+    }
+
     /// Drop the worktree and its branch.
     async fn remove(&self, run_id: &str, name: &str, path: &Path) -> Result<(), WorktreeError> {
         self.git(&["worktree", "remove", "--force", &path.to_string_lossy()])
@@ -250,6 +274,15 @@ impl NodeExecutor for WorktreeExecutor {
                 "base_sha": made.base_sha,
             }),
         })
+    }
+
+    async fn workspace(&self, run_id: &str, name: &str, path: &str) -> Result<PathBuf, NodeError> {
+        self.locate(run_id, name, path)
+            .await
+            .map_err(|source| NodeError::Execution {
+                id: name.to_string(),
+                source: Box::new(source),
+            })
     }
 
     /// A good run's worktrees go away; a failed run keeps them for the

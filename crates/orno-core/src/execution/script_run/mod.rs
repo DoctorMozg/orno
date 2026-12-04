@@ -506,4 +506,6 @@ mod tape_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod workspace_tests;
+#[cfg(test)]
 mod worktree_tests;

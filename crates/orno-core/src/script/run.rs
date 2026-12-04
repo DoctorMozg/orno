@@ -48,8 +48,9 @@ pub struct HostCall {
     pub name: String,
     /// 1-based position among the calls made to `name`, in JS call order.
     pub seq: u32,
-    /// What the script passed: `{ prompt, timeout_secs? }` for an agent,
-    /// `{ args, stdin?, env?, timeout_secs? }` for a command,
+    /// What the script passed: `{ prompt, timeout_secs?, workspace? }` for an
+    /// agent, `{ args, stdin?, env?, timeout_secs?, workspace? }` for a
+    /// command (`workspace` is `{ name, path }`),
     /// `{ name, base }` for a worktree.
     pub payload: Value,
     reply: Replier,
