@@ -34,6 +34,8 @@ Every agent call enforces all five at runtime. A breach terminates the call with
 
 On top of the per-agent policy, the spec's `budget` caps the whole run: agent calls, command calls, tokens, cost and wall clock. Per-call deadlines are the `timeout_secs` option on a call, and apply to agent and command calls alike.
 
+<p align="center"><img src="assets/gifs/guardrail.gif" alt="An agent calls Read and passes the policy gate, calls Bash and is denied by allow_mutations false, then hits max_iterations and is terminated with iteration_limit_exceeded" width="100%"></p>
+
 ## Quickstart
 
 ### Install
@@ -149,6 +151,8 @@ A pipeline is one JavaScript file. `plan()` returns the spec: a run `budget`, na
 - **`orno completions <shell>`**: emit shell completions (bash, zsh, fish, elvish, powershell).
 
 Both `orno run` streams carry RFC 3339 UTC timestamps, so joining them on wall clock is a one-liner. Exit code is `0` on success, non-zero if the pipeline failed to load or the run failed. See [exit codes](docs/reference/exit-codes.md).
+
+<p align="center"><img src="assets/gifs/two-streams.gif" alt="orno sends NDJSON events on stdout to jq, Splunk or Datadog and tracing JSON on stderr to a log file, on separate lanes that never cross" width="100%"></p>
 
 ## Documentation
 

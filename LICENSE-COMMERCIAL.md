@@ -71,10 +71,11 @@ offering and is not itself a contract.
 
 ## Contributions
 
-Contributions to orno are accepted under a Contributor License Agreement
-(CLA) that permits the project to continue offering this dual-license
-arrangement. Contact the address above if you plan to contribute
-non-trivial changes and have not yet signed the CLA.
+Contributions to orno are accepted under the [Contributor License
+Agreement](CLA.md) (CLA), which lets the project keep offering this
+dual-license arrangement. Contributors sign it once by commenting on their
+first pull request; [`CONTRIBUTING.md`](CONTRIBUTING.md) describes the steps.
+Contact the address above to sign on behalf of a legal entity.
 
 ---
 
