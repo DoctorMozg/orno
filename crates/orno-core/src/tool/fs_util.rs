@@ -20,7 +20,7 @@ pub(super) fn open_nofollow(name: &str, path: &Path) -> Result<std::fs::File, To
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
             .open(path)
             .map_err(|e| {
-                if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                if e.raw_os_error().is_some_and(is_symlink_refusal) {
                     tracing::warn!(tool.name = name, file.path = %path.display(), "refused symlink at open");
                     ToolError::Denied {
                         reason: format!("refusing to follow a symlink at `{}`", path.display()),
@@ -35,6 +35,20 @@ pub(super) fn open_nofollow(name: &str, path: &Path) -> Result<std::fs::File, To
         std::fs::File::open(path)
             .map_err(|e| ToolError::from_io(name, &path.display().to_string(), e))
     }
+}
+
+/// The errno `open` returns when `O_NOFOLLOW` meets a symlink: `ELOOP` per
+/// POSIX, `EMLINK` on `freebsd` and `dragonfly`, `EFTYPE` on `netbsd`.
+#[cfg(unix)]
+fn is_symlink_refusal(raw: i32) -> bool {
+    use rustix::io::Errno;
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+    let platform = Errno::MLINK;
+    #[cfg(target_os = "netbsd")]
+    let platform = Errno::FTYPE;
+    #[cfg(not(any(target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd")))]
+    let platform = Errno::LOOP;
+    raw == Errno::LOOP.raw_os_error() || raw == platform.raw_os_error()
 }
 
 /// Run blocking filesystem work on the blocking pool so a slow disk or
