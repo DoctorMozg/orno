@@ -154,9 +154,9 @@ impl LlmFailure {
     /// `Event::LlmRequestFailed`. Lives here next to the type so the
     /// classifier evolves with the variant set rather than drifting in
     /// a sibling module. `body_excerpt_max_bytes` bounds the body
-    /// captured into `ApiError` — pass the engine's
-    /// `EngineConfig.max_output_bytes` so the truncation policy
-    /// matches shell stderr tails. Every free-text field passes
+    /// captured into `ApiError` and the `Transport` error text — pass
+    /// the engine's `EngineConfig.max_output_bytes` so the truncation
+    /// policy matches shell stderr tails. Every free-text field passes
     /// through `redactor` first: provider bodies and transport errors
     /// can echo request headers.
     #[must_use]
@@ -176,7 +176,11 @@ impl LlmFailure {
                 body_excerpt: redactor.redact_bounded(body, body_excerpt_max_bytes, Keep::Head),
             },
             LlmError::Transport(source) => Self::Transport {
-                error: clean(&format!("{source:#}")),
+                error: redactor.redact_bounded(
+                    &format!("{source:#}"),
+                    body_excerpt_max_bytes,
+                    Keep::Head,
+                ),
             },
             LlmError::ConfigError(message) => Self::ConfigError {
                 message: clean(message),
@@ -344,6 +348,28 @@ mod tests {
                 assert_eq!(body_excerpt, "bad key ***");
             },
             other => panic!("expected ApiError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn transport_error_is_bounded() {
+        // A transport error can carry a whole HTML error page; the wire
+        // field must honor the same cap as `ApiError.body_excerpt`.
+        let f = LlmFailure::from_llm_error(
+            &LlmError::Transport(Box::new(std::io::Error::other("x".repeat(10_000)))),
+            &Redactor::default(),
+            64,
+        );
+        match f {
+            LlmFailure::Transport { error } => {
+                assert!(error.starts_with('x'), "head not kept: {error}");
+                assert!(
+                    error.len() <= 64,
+                    "error larger than cap: {} bytes",
+                    error.len()
+                );
+            },
+            other => panic!("expected Transport, got {other:?}"),
         }
     }
 
