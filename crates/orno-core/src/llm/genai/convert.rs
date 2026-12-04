@@ -6,6 +6,7 @@
 //! [`build_client`]. Isolating them here lets `super::mod.rs` contain
 //! only the trait impl + struct without a wall of conversion glue.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use genai::adapter::AdapterKind;
@@ -63,27 +64,59 @@ fn resolve_auth(env_name: &str, secrets: &BTreeMap<String, String>) -> AuthData 
     }
 }
 
-/// Normalize an `OLLAMA_HOST` value (or fall back to the local default)
-/// into the base URL genai's native Ollama adapter expects. Accepts:
+/// Port Ollama listens on, and the one the `ollama` CLI assumes for a
+/// schemeless `OLLAMA_HOST` without a port.
+const OLLAMA_DEFAULT_PORT: u16 = 11434;
+
+/// Normalize an `OLLAMA_HOST` value into the base URL genai's native
+/// Ollama adapter expects, following the `ollama` CLI's own parsing:
 ///
-/// - `None` → `http://localhost:11434/`
-/// - `host:port` → prepends `http://`
-/// - `http(s)://host:port[/path]` → scheme and path kept
+/// - unset, empty or blank → `http://localhost:11434/`
+/// - `host` → `http://host:11434/`; `host:port` → `http://host:port/`
+/// - `http(s)://host[:port][/path]` → kept, so a missing port means 80/443
 /// - a trailing `/v1` (the `OpenAI`-compatible prefix) → stripped
 ///
 /// The result always ends in exactly one `/`: the adapter appends
 /// `api/chat`, so a leftover `/v1/` would hit the wrong route and 404.
 pub(super) fn ollama_endpoint(host: Option<&str>) -> String {
-    let raw = host.unwrap_or("http://localhost:11434");
+    let raw = host
+        .map(|h| h.trim().trim_matches(|c| c == '"' || c == '\''))
+        .filter(|h| !h.is_empty());
+    let Some(raw) = raw else {
+        return format!("http://localhost:{OLLAMA_DEFAULT_PORT}/");
+    };
     let (scheme, rest) = match raw.split_once("://") {
-        Some((scheme @ ("http" | "https"), rest)) => (scheme, rest),
-        _ => ("http", raw),
+        Some((scheme @ ("http" | "https"), rest)) => (scheme, Cow::Borrowed(rest)),
+        _ => ("http", with_default_port(raw)),
     };
     let mut base = rest.trim_end_matches('/');
     if let Some(stripped) = base.strip_suffix("/v1") {
         base = stripped.trim_end_matches('/');
     }
     format!("{scheme}://{base}/")
+}
+
+/// Append Ollama's port to a schemeless `host[/path]` that names none.
+fn with_default_port(raw: &str) -> Cow<'_, str> {
+    let (host, path) = raw.split_once('/').map_or((raw, ""), |(h, p)| (h, p));
+    let host = if host.starts_with('[') {
+        if host.contains("]:") {
+            return Cow::Borrowed(raw);
+        }
+        format!("{host}:{OLLAMA_DEFAULT_PORT}")
+    } else {
+        match host.matches(':').count() {
+            0 => format!("{host}:{OLLAMA_DEFAULT_PORT}"),
+            1 => return Cow::Borrowed(raw),
+            // An unbracketed IPv6 literal cannot carry a port.
+            _ => format!("[{host}]:{OLLAMA_DEFAULT_PORT}"),
+        }
+    };
+    if path.is_empty() {
+        Cow::Owned(host)
+    } else {
+        Cow::Owned(format!("{host}/{path}"))
+    }
 }
 
 /// Emit an operator-visible warning when `OLLAMA_HOST` points anywhere
@@ -93,26 +126,17 @@ pub(super) fn ollama_endpoint(host: Option<&str>) -> String {
 /// into shipping every prompt across the wire to a different machine.
 /// Loud once at client construction is the right balance — silent is
 /// dangerous, per-request is noise.
-fn warn_if_ollama_remote(host: Option<&str>) {
-    let Some(raw) = host else { return };
-    let parse_target = if raw.starts_with("http://") || raw.starts_with("https://") {
-        raw.to_string()
-    } else {
-        format!("http://{raw}")
-    };
-    let Ok(url) = reqwest::Url::parse(&parse_target) else {
-        // Don't warn on a parse failure here — `ollama_endpoint`
-        // already formats the URL and genai will surface the malformed
-        // value at request time. Suppressing the warning avoids
-        // double-noise on the same misconfiguration.
+fn warn_if_ollama_remote(endpoint: &str) {
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        // genai surfaces the malformed value at request time; warning
+        // here too would double the noise on one misconfiguration.
         return;
     };
-    let is_loopback = url
-        .host_str()
-        .is_some_and(|h| matches!(h, "localhost" | "127.0.0.1" | "::1" | "[::1]"));
-    if !is_loopback {
+    let Some(host) = url.host_str() else { return };
+    if !matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
+        // Host only: the raw value may carry `user:password@`.
         tracing::warn!(
-            llm.ollama_host = %raw,
+            llm.ollama_host = %host,
             "OLLAMA_HOST points to a non-loopback address; \
              prompts and tool-call payloads will leave this machine in cleartext",
         );
@@ -186,8 +210,10 @@ pub(super) fn build_client(
     } else {
         None
     };
-    warn_if_ollama_remote(ollama_host.as_deref());
     let (endpoint, auth, adapter) = provider_target(provider, secrets, ollama_host.as_deref())?;
+    if adapter == AdapterKind::Ollama {
+        warn_if_ollama_remote(endpoint.base_url());
+    }
     Ok(pinned_client(&endpoint, &auth, adapter))
 }
 
@@ -474,7 +500,15 @@ mod tests {
 
     #[rstest::rstest]
     #[case::unset(None, "http://localhost:11434/")]
+    #[case::empty(Some(""), "http://localhost:11434/")]
+    #[case::blank_quoted(Some(" \"\" "), "http://localhost:11434/")]
     #[case::bare_host(Some("ollama.internal:11434"), "http://ollama.internal:11434/")]
+    #[case::bare_host_no_port(Some("ollama.internal"), "http://ollama.internal:11434/")]
+    #[case::bare_host_path(Some("gpu-box/v1"), "http://gpu-box:11434/")]
+    #[case::bare_ipv6(Some("[::1]"), "http://[::1]:11434/")]
+    #[case::bare_ipv6_port(Some("[::1]:9000"), "http://[::1]:9000/")]
+    #[case::unbracketed_ipv6(Some("fd00::5"), "http://[fd00::5]:11434/")]
+    #[case::http_no_port_is_80(Some("http://ollama.local"), "http://ollama.local/")]
     #[case::https_kept(Some("https://ollama.example.com"), "https://ollama.example.com/")]
     #[case::v1_stripped(Some("http://ollama.local:11434/v1"), "http://ollama.local:11434/")]
     #[case::v1_slash_stripped(Some("http://ollama.local:11434/v1/"), "http://ollama.local:11434/")]
@@ -487,6 +521,28 @@ mod tests {
         // The native Ollama adapter appends `api/chat` to the base URL, so a
         // `/v1/` suffix would route to the OpenAI-compat path and 404.
         assert_eq!(ollama_endpoint(host), expected);
+    }
+
+    #[test]
+    fn remote_ollama_warning_logs_host_without_credentials() {
+        use crate::util::trace_capture::{
+            TRACE_CAPTURE_LOCK, capture_drain, install_global_capture,
+        };
+        let _capture_lock = TRACE_CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let buf = install_global_capture();
+
+        warn_if_ollama_remote(&ollama_endpoint(Some(
+            "http://user:s3cret@gpu.example:11434",
+        )));
+
+        let logs = capture_drain(&buf);
+        assert!(logs.contains("gpu.example"), "{logs}");
+        assert!(
+            !logs.contains("s3cret") && !logs.contains("user:"),
+            "{logs}"
+        );
     }
 
     #[test]

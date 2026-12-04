@@ -21,18 +21,19 @@ Provider keys are **not** part of the `secrets.*` template namespace: `{{ secret
 
 ### `OLLAMA_HOST`
 
-Base address of the Ollama server for `provider: ollama`. Defaults to `http://localhost:11434`.
+Base address of the Ollama server for `provider: ollama`. Defaults to `http://localhost:11434`. The value is read the way the `ollama` CLI reads it: without a scheme, a missing port means 11434; with `http://` or `https://`, it means 80 or 443.
 
 | Value                              | Endpoint used                    |
 | ---------------------------------- | -------------------------------- |
-| unset                              | `http://localhost:11434/`        |
-| `ollama.internal:11434`            | `http://ollama.internal:11434/`  |
+| unset or empty                     | `http://localhost:11434/`        |
+| `ollama.internal`                  | `http://ollama.internal:11434/`  |
+| `ollama.internal:9000`             | `http://ollama.internal:9000/`   |
 | `https://ollama.example.com`       | `https://ollama.example.com/`    |
 | `http://host:11434/v1`             | `http://host:11434/`             |
 
 orno talks to Ollama's native `/api/chat` route, so a trailing `/v1` (the OpenAI-compatible prefix) is stripped. Any other path is kept.
 
-A non-loopback host logs a warning at client construction: prompts and tool-call payloads leave the machine, and over plain `http://` they travel in cleartext. A 404 from the server counts as "model not found" only when the body mentions the model, so a wrong `OLLAMA_HOST` shows up as an API error.
+A non-loopback host logs a warning at client construction (the host name only, never userinfo): prompts and tool-call payloads leave the machine, and over plain `http://` they travel in cleartext. A 404 from the server counts as "model not found" only when the body mentions the model, so a wrong `OLLAMA_HOST` shows up as an API error.
 
 ## Tracing
 
