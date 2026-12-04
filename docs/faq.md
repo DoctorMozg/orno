@@ -4,58 +4,82 @@
 
 CI workflows that need to invoke an LLM agent under a contract a reviewer can audit before authorizing spend. The five strictness dimensions (iteration, tool surface, effects, resources, non-determinism) are runtime guarantees, not defaults. The hero surfaces `orno plan` and `orno replay` exist so a pipeline can be reviewed and re-run without spending tokens.
 
-## Why YAML?
+## Why JavaScript?
 
-Pipelines are read more often than written, and they are the artifact a reviewer audits before a run. YAML is also what every other CI tool the pipeline lives next to (GitHub Actions, GitLab CI, Argo) uses, so authors don't have to learn a second declarative dialect.
+Real pipelines need loops, conditionals and data shaping: retry a step with more context, fan out over a list of files, pick the next agent from the last one's JSON answer. In a declarative format each of those grew its own mini-language. In a script they are `for`, `if` and `Promise.all`.
+
+What stays declarative is the part a reviewer cares about. `plan()` returns the budget, agents, tools and policies as a plain object, and `orno plan` prints it as JSON before anything runs. The script can't widen it: it has no `fetch`, timers, filesystem or `process`, and it can only call agents and commands that `plan()` declared. See [Pipeline JS](reference/pipeline-js.md).
+
+## Can I still use YAML pipelines?
+
+No. As of 2.0.0 `orno run`, `validate` and `plan` take a JavaScript file, and any other file, a YAML pipeline included, is refused before it is read. There is no compatibility layer. The CHANGELOG has a table that maps each YAML construct (`nodes`, `needs`, `vars`, `pass_env`, templates) to its JavaScript counterpart.
 
 ## Why does an agent need a policy block?
 
-Because the runtime contract is enforced from it. Every effect class (mutation, network, domain reach, context-self writes) is gated by an explicit policy field, and every breach produces a typed event a reviewer can grep for. Defaulting to "anything goes" is exactly what orno is designed not to be.
+Because the runtime contract is enforced from it. Every effect class (mutation, network, domain reach, state writes) is gated by an explicit policy field, and every breach produces a typed event a reviewer can grep for. Defaulting to "anything goes" is exactly what orno is designed not to be.
 
 ## How is "multi-agent" different from peer-to-peer agents?
 
-orno's multi-agent model is recursive single-agent loops. A parent calls a child via the synthetic `subagent.<name>` tool, the child runs its own bounded loop, and returns its final assistant message to the parent like any other tool result. There are no chat channels between siblings. The flat list under `agents:` defines named agents. The DAG under `nodes:` decides which run as top-level nodes. The `subagent.<name>` tool decides which can be invoked as children.
+orno's multi-agent model is recursive single-agent loops. A parent calls a child via the synthetic `subagent.<name>` tool, the child runs its own bounded loop, and returns its final answer to the parent like any other tool result. There are no chat channels between siblings. The `agents` map in `plan()` defines named agents. `run()` decides which ones it calls directly. The `subagent.<name>` entry in `allowed_tools` decides which can be invoked as children.
 
 ## Why OpenRouter as the default provider?
 
-A single API key (`OPENROUTER_API_KEY`) unlocks OpenAI, Anthropic, Google, and open-weight models behind one OpenAI-compatible endpoint. Agents pick the upstream by giving the OpenRouter route as `model:` (`openai/gpt-5`, `anthropic/claude-sonnet-4.5`, etc.) without per-vendor plumbing. Direct-vendor providers remain valid identifiers but require the matching vendor key.
+A single API key (`OPENROUTER_API_KEY`) unlocks OpenAI, Anthropic, Google, and open-weight models behind one OpenAI-compatible endpoint. Agents pick the upstream by giving the OpenRouter route as `model` (`openai/gpt-5`, `anthropic/claude-sonnet-4.5`, etc.) without per-vendor plumbing. The `openai`, `anthropic` and `ollama` providers take their own key (Ollama needs none), and an agent's `base_url` points any of them at a proxy or gateway.
 
 ## How are secrets redacted?
 
-Classification is name-based. Provider-known names (e.g. `OPENROUTER_API_KEY` when an agent's `provider:` is `openrouter`) are auto-classified. User-declared names go in `secrets: [NAMES]` at the top level. Either way, values are replaced with `***` in every event body, tracing line, and replay tape. Putting an `OPENROUTER_API_KEY=sk-...` line in `.env.inputs` doesn't downgrade it. orno still routes it into `secrets.*`.
+A pipeline declares the credentials it uses in `export const secrets` and references them with `secret("NAME")` handles, which are accepted in credential fields only (agent and MCP `headers`, MCP `env` and `auth`, command `env`). The script never sees the value. Provider API keys (`OPENROUTER_API_KEY` and friends) are read from the process environment and redacted automatically for the providers a pipeline uses, declared or not.
+
+Either way, values are replaced with `***` in every event body, tracing line, recording and in `run()`'s output. Putting `OPENROUTER_API_KEY=sk-...` in an `--env-file` doesn't downgrade it: when the name is declared in `secrets`, orno routes it there. See [Pass secrets](how-to/pass-secrets.md).
+
+## Why does my command not see my environment variables?
+
+A command starts with a cleared environment: `PATH`, `HOME`, `USER`, `TMPDIR`, `LANG`, `LC_ALL` and `TERM`, plus the `env` declared on that command. To pass a value on, declare it in `export const env` and hand it over explicitly: `env: { TICKET: ctx.env.TICKET }`. MCP stdio servers get `PATH` plus their own `env`.
 
 ## Can a child agent be more permissive than its parent?
 
-No. A child's `allow_mutations` / `allow_network` cannot exceed its parent's. Enforced at pipeline load (`orno validate`). The intent is that a read-only parent cannot launder a privileged operation through a mutating child.
+No. A child's `allow_*` flags, roots and subagent depth can't exceed its parent's. `orno validate` enforces it. The intent is that a read-only parent cannot launder a privileged operation through a mutating child.
 
 ## Why isn't `WebSearch` a builtin?
 
-There is no provider-neutral web search. Whether the right backend is Tavily, Brave, Bing, or a private index depends entirely on the operator. The shipped surface is what every install can rely on out of the box. Web search returns when there is a stable provider trait to host it on. In the meantime, MCP servers fill the gap.
+There is no provider-neutral web search. Whether the right backend is Tavily, Brave, Bing, or a private index depends entirely on the operator. The shipped surface is what every install can rely on out of the box. MCP servers fill the gap.
 
-## What happens if my replay bundle is missing an LLM call?
+## What happens if my recording is missing a call?
 
-The replay transport returns `LlmError::ReplayMiss`, which surfaces as an `llm_request_failed` event with `failure.kind: replay_miss`, then a `node_finished` event with `ok: false`. `orno replay` exits `1`, the same as a failed node in `orno run`. A tape miss is never silently filled by a live call.
+`orno replay` ends the run with `run_finished.error.kind: "replay_miss"` and exits `1`. That happens when the script makes a call the recording doesn't hold, or holds with a different request: a changed prompt, model, system prompt or argv is a different request. A miss is never filled by a live call. If the script itself changed, replay refuses to start because the BLAKE3 hash differs from the recorded one.
+
+To keep the recorded prefix and run the rest live, use `orno run --resume run.ndjson` instead. See [Recording, replay and resume](reference/pipeline-js.md#recording-replay-and-resume).
 
 ## Why are stdout and stderr separate?
 
-stdout is the user-facing event log: NDJSON envelopes meant for downstream tools. stderr is internal observability: tracing JSON for log pipelines. Both timestamps are RFC 3339 UTC so the streams join trivially on wall clock. Mixing them would force every consumer to filter, and would let observability noise accidentally cross into the contract surface a reviewer audits.
+stdout is the user-facing event log: NDJSON envelopes meant for downstream tools. stderr is internal observability: tracing JSON for log pipelines, including the script's `console.log` output. Both timestamps are RFC 3339 UTC so the streams join trivially on wall clock. Mixing them would force every consumer to filter, and would let observability noise accidentally cross into the contract surface a reviewer audits.
 
-## Can I parallelise nodes in the DAG?
+## Can I run calls in parallel?
 
-Today, the engine schedules nodes serially. Disjoint branches still execute (a failure in one branch does not skip nodes in another), but they execute one node at a time. Parallel scheduling is on the work list and won't change the user-facing pipeline shape when it lands.
+Yes. Calls start when the script makes them, so `Promise.all([ctx.agent.a(x), ctx.agent.b(y)])` fans out. At most `--max-parallel` calls (default 4) run at once and the rest queue in call order. Each call is a node with the id `<name>#<n>` (`a#1`, `b#1`), the same on every run of the same script, which is what a recording keys on. Tool calls inside one agent loop still run serially, in the order the model declared them.
 
 ## Can an agent overwrite its own state mid-loop?
 
-`SetState` writes single-level keys under `nodes.<self>.state.*`. A second call with the same key overwrites the prior value wholesale. The whole state tree is size-capped at the engine's `max_output_bytes`. Oversize writes become a typed error and roll back, so the state buffer never holds a half-written value. Secret-valued leaves are redacted before storage.
+`SetState` writes single-level keys on the call's own `state`, which the script reads as `result.state`. A second call with the same key overwrites the prior value wholesale. The whole state is capped by `--stderr-tail-bytes` (default 2 KB). An oversize write fails the call and is rolled back, so the buffer never holds a half-written value. Secret values are redacted before storage. `SetState` needs `policy.allow_context_writes: true`. For typed answers, `output_schema` is often the better tool: see [Pass state between calls](how-to/pass-state-between-calls.md).
 
 ## How do I see what a pipeline will do without running it?
 
-Run `orno plan <pipeline.yaml>`. It prints one `plan_node` line per node and one `plan_summary` line for the whole pipeline. No LLM calls, no network, no tool execution. Exit code is `0` iff the pipeline loads, validates, and is spendable. A reviewer audits the worst-case ceiling before authorizing spend.
+Run `orno plan <pipeline.js>`. It prints the validated spec as JSON: defaults filled in, secrets as handles, no LLM calls, no network, no tool execution. Exit code is `0` iff the file loads and the spec validates. A reviewer audits the worst-case ceiling before authorizing spend. `orno validate` does the same check and prints a one-line summary instead.
+
+Neither command calls `run()`, so they can't show which calls the script will make. They also can't see problems that only appear at run time: an unknown `provider`, file tools without `roots`, a missing secret value, a missing `bwrap`.
 
 ## How do I run a pipeline without an API key?
 
-Two options. For deterministic smoke testing, build with `--features test-transport` and set `ORNO_TEST_LLM_TRANSPORT=dummy` (for example `cargo run -p orno-cli --features test-transport -- run ...`). The dummy transport returns canned responses. Release binaries ignore the variable. For replay-only execution against a previously recorded run, use `orno replay <bundle.ndjson>`. It never calls the live API and never touches the network.
+Two options. For deterministic smoke testing, build with `--features test-transport` and set `ORNO_TEST_LLM_TRANSPORT=dummy` (for example `cargo run -p orno --features test-transport -- run ...`). The dummy transport returns canned responses. Release binaries ignore the variable. For replay-only execution against a previously recorded run, use `orno replay <recording.ndjson>`. It never calls the live API and never touches the network.
 
-## Can I declare an agent inline at the node level?
+## Does the sandbox work on macOS or Windows?
 
-No. Every agent configuration lives under the top-level `agents:` block so the agent shape is reviewable in one place. A node references the agent by name (`agent: <name>`).
+No. `sandbox` is bubblewrap, so Linux only. A run that declares a sandbox refuses to start when `bwrap` is missing or the platform isn't Linux, while `validate` and `plan` work anywhere. See [Security](security.md#bubblewrap-sandbox).
+
+## Can I split a pipeline across files?
+
+Yes, with relative imports. A specifier such as `./prompts.js` loads when it resolves, symlinks followed, inside the directory of the pipeline file and ends in `.js` or `.mjs`. Bare names, `node:` builtins, URLs and `.json` files are rejected. Read text and JSON next to the pipeline with `file("x.md")` and `file.json("x.json")` from the `orno` module, typically in `plan()`.
+
+## Can I declare an agent inline in `run()`?
+
+No. Every agent configuration lives under `agents` in the object `plan()` returns so the agent shape is reviewable in one place, before the script runs. `run()` calls an agent by name: `ctx.agent.<name>(prompt)`.

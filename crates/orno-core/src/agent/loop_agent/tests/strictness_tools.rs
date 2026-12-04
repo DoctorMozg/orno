@@ -232,3 +232,91 @@ async fn colliding_wire_names_are_invalid_policy() {
         other => panic!("expected InvalidPolicy, got {other:?}"),
     }
 }
+
+fn search_agent(transport: ScriptedTransport) -> LoopAgent {
+    LoopAgent::new(LoopAgentConfig {
+        transport: Arc::new(transport),
+        sink: Arc::new(InMemorySink::new()),
+        redactor: Arc::new(Redactor::default()),
+        body_excerpt_max_bytes: 256,
+        tools: vec![
+            Arc::new(crate::tool::ReadHandler),
+            Arc::new(crate::tool::GrepHandler),
+            Arc::new(crate::tool::GlobHandler),
+        ],
+    })
+}
+
+#[rstest::rstest]
+#[case::grep("Grep")]
+#[case::glob("Glob")]
+#[tokio::test]
+async fn search_tools_without_roots_fail_with_invalid_policy(#[case] tool: &str) {
+    let agent = search_agent(ScriptedTransport::new(vec![]));
+    let mut req = request();
+    req.allowed_tools = vec![tool.into()];
+
+    let err = agent
+        .run("run_test", "n", req)
+        .await
+        .expect_err("search tools need a jail");
+    match err {
+        AgentError::InvalidPolicy(msg) => assert!(msg.contains("roots"), "{msg}"),
+        other => panic!("expected InvalidPolicy, got {other:?}"),
+    }
+}
+
+#[rstest::rstest]
+#[case::grep("Grep", serde_json::json!({"pattern": "x"}))]
+#[case::glob("Glob", serde_json::json!({"pattern": "*"}))]
+#[tokio::test]
+async fn search_tool_outside_allowed_tools_is_unknown_tool_called(
+    #[case] tool: &str,
+    #[case] args: serde_json::Value,
+) {
+    let root = tempfile::TempDir::new().unwrap();
+    let agent = search_agent(ScriptedTransport::new(vec![
+        ScriptedTransport::tool_call_response("c1", tool, args),
+    ]));
+    let mut req = request();
+    req.policy.max_iterations = 3;
+    req.policy.max_tool_calls = 5;
+    req.policy.roots = vec![root.path().to_path_buf()];
+    req.allowed_tools = vec!["Read".into()];
+
+    let err = agent
+        .run("run_test", "n", req)
+        .await
+        .expect_err("unlisted search tool must terminate");
+    match err {
+        AgentError::UnknownToolCalled { name } => assert_eq!(name, tool),
+        other => panic!("expected UnknownToolCalled, got {other:?}"),
+    }
+}
+
+#[rstest::rstest]
+#[case::grep("Grep", serde_json::json!({"pattern": "needle"}))]
+#[case::glob("Glob", serde_json::json!({"pattern": "*.txt"}))]
+#[tokio::test]
+async fn search_tools_run_under_a_read_only_policy(
+    #[case] tool: &str,
+    #[case] args: serde_json::Value,
+) {
+    let root = tempfile::TempDir::new().unwrap();
+    std::fs::write(root.path().join("a.txt"), "needle\n").unwrap();
+    let agent = search_agent(ScriptedTransport::new(vec![
+        ScriptedTransport::tool_call_response("c1", tool, args),
+        ScriptedTransport::text_response("found it"),
+    ]));
+    let mut req = request();
+    req.policy.max_iterations = 3;
+    req.policy.max_tool_calls = 5;
+    req.policy.roots = vec![root.path().to_path_buf()];
+    req.allowed_tools = vec![tool.into()];
+
+    let out = agent
+        .run("run_test", "n", req)
+        .await
+        .expect("ReadOnly tool needs no effect flags");
+    assert_eq!(out.content, "found it");
+}

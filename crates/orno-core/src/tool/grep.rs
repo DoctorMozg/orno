@@ -1,0 +1,539 @@
+//! `Grep` tool — regex search over file contents. Read-only effect.
+
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+
+use async_trait::async_trait;
+use regex::bytes::{Regex, RegexBuilder};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::Value;
+use tracing::{debug, instrument};
+
+use super::fs_util::{MAX_FILE_BYTES, open_nofollow, run_blocking};
+use super::path_guard::jail_path;
+use super::search_util::{PathMatcher, canonical_primary_root, display_path, walk_files};
+use super::{ToolEffect, ToolHandler, ToolInvocation};
+use crate::error::ToolError;
+
+const DEFAULT_MAX_RESULTS: u32 = 200;
+const HARD_MAX_RESULTS: u32 = 2000;
+/// A minified bundle is one huge line; clipping keeps one match from
+/// consuming the whole output budget.
+const MAX_LINE_BYTES: usize = 500;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct GrepArgs {
+    #[schemars(description = "Regular expression (Rust regex syntax) to search for.")]
+    pattern: String,
+    #[schemars(
+        description = "File or directory to search. Defaults to the first root. Relative paths resolve against the first root."
+    )]
+    path: Option<String>,
+    #[schemars(
+        description = "Only search files matching this glob, e.g. `*.rs` (any depth) or `src/**/*.rs`."
+    )]
+    glob: Option<String>,
+    #[schemars(description = "Match case-insensitively. Default false.")]
+    case_insensitive: Option<bool>,
+    #[schemars(description = "Maximum matching lines to return. Default 200, at most 2000.")]
+    max_results: Option<u32>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct GrepHandler;
+
+#[async_trait]
+impl ToolHandler for GrepHandler {
+    fn name(&self) -> &str {
+        "Grep"
+    }
+    fn description(&self) -> &str {
+        "Search file contents with a regular expression. Returns `path:line:text` lines. \
+         Respects .gitignore, skips hidden and binary files."
+    }
+    fn schema(&self) -> Value {
+        serde_json::to_value(schemars::schema_for!(GrepArgs)).expect("static schema")
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
+    fn requires_jail(&self) -> bool {
+        true
+    }
+
+    #[instrument(skip(self, args), fields(tool.name = "Grep", tool.call_id = %inv.call_id))]
+    async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
+        let GrepArgs {
+            pattern,
+            path,
+            glob,
+            case_insensitive,
+            max_results,
+        } = serde_json::from_value(args).map_err(|e| invalid_args(e.to_string()))?;
+
+        let regex = compile_regex(&pattern, case_insensitive.unwrap_or(false))?;
+        let matcher = glob
+            .as_deref()
+            .map(|g| PathMatcher::new("Grep", g, true))
+            .transpose()?;
+        let limit = effective_limit(max_results)?;
+
+        let search_root = jail_path(inv.roots, path.as_deref().unwrap_or(".")).await?;
+        let primary_root = canonical_primary_root("Grep", inv.roots)?;
+        debug!(search.root = %search_root.display(), search.limit = limit, "grep started");
+
+        run_blocking("Grep", move || {
+            Ok(search(
+                &regex,
+                matcher.as_ref(),
+                &search_root,
+                &primary_root,
+                limit,
+            ))
+        })
+        .await
+    }
+}
+
+fn invalid_args(message: String) -> ToolError {
+    ToolError::InvalidArgs {
+        name: "Grep".to_string(),
+        message,
+    }
+}
+
+fn compile_regex(pattern: &str, case_insensitive: bool) -> Result<Regex, ToolError> {
+    if pattern.is_empty() {
+        return Err(invalid_args("`pattern` must not be empty".to_string()));
+    }
+    RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .build()
+        .map_err(|e| invalid_args(format!("invalid regex `{pattern}`: {e}")))
+}
+
+fn effective_limit(requested: Option<u32>) -> Result<usize, ToolError> {
+    match requested {
+        Some(0) => Err(invalid_args("`max_results` must be at least 1".to_string())),
+        Some(n) => Ok(n.min(HARD_MAX_RESULTS) as usize),
+        None => Ok(DEFAULT_MAX_RESULTS as usize),
+    }
+}
+
+fn search(
+    regex: &Regex,
+    matcher: Option<&PathMatcher>,
+    search_root: &Path,
+    primary_root: &Path,
+    limit: usize,
+) -> String {
+    let mut out = String::new();
+    let mut found = 0usize;
+
+    for file in walk_files(search_root) {
+        if matcher.is_some_and(|m| !m.is_match(search_root, &file)) {
+            continue;
+        }
+        let shown = display_path(&file, primary_root);
+        // One match past the limit proves the output is truncated.
+        for (line_no, text) in matching_lines(regex, &file, limit + 1 - found) {
+            if found == limit {
+                let _ = writeln!(
+                    out,
+                    "[truncated: showing first {limit} matches; narrow `pattern`, `path` or `glob`]"
+                );
+                return out;
+            }
+            let _ = writeln!(out, "{shown}:{line_no}:{text}");
+            found += 1;
+        }
+    }
+
+    if found == 0 {
+        return "No matches found.".to_string();
+    }
+    out
+}
+
+/// Up to `room` matching `(line_number, text)` pairs from one file; empty
+/// for unreadable, oversized or binary files.
+fn matching_lines(regex: &Regex, file: &Path, room: usize) -> Vec<(usize, String)> {
+    let mut hits = Vec::new();
+    let Some(mut reader) = open_text_candidate(file) else {
+        return hits;
+    };
+    let mut buf = Vec::new();
+    let mut line_no = 0usize;
+    while hits.len() < room {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {},
+            Err(error) => {
+                debug!(file.path = %file.display(), %error, "grep stopped reading file");
+                break;
+            },
+        }
+        line_no += 1;
+        // NUL anywhere means a binary file; drop the rest like ripgrep.
+        if buf.contains(&0) {
+            break;
+        }
+        let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if regex.is_match(line) {
+            hits.push((line_no, clip_line(line)));
+        }
+    }
+    hits
+}
+
+/// Reader positioned at the start of a file worth scanning, or `None` when
+/// it is unreadable, oversized, or binary by its first buffer.
+fn open_text_candidate(file: &Path) -> Option<BufReader<File>> {
+    // Oversized files are almost always generated or data blobs; scanning
+    // them would stall the call.
+    let opened = open_nofollow("Grep", file).and_then(|f| {
+        let len = f
+            .metadata()
+            .map_err(|e| ToolError::from_io("Grep", &file.display().to_string(), e))?
+            .len();
+        Ok((f, len))
+    });
+    let (handle, len) = match opened {
+        Ok(pair) => pair,
+        Err(error) => {
+            debug!(file.path = %file.display(), %error, "grep skipped unreadable file");
+            return None;
+        },
+    };
+    if len > MAX_FILE_BYTES {
+        debug!(file.path = %file.display(), file.bytes = len, "grep skipped oversized file");
+        return None;
+    }
+    let mut reader = BufReader::new(handle);
+    match reader.fill_buf() {
+        Ok(head) if head.contains(&0) => None,
+        Ok(_) => Some(reader),
+        Err(error) => {
+            debug!(file.path = %file.display(), %error, "grep skipped unreadable file");
+            None
+        },
+    }
+}
+
+fn clip_line(line: &[u8]) -> String {
+    let text = String::from_utf8_lossy(line);
+    if text.len() <= MAX_LINE_BYTES {
+        return text.into_owned();
+    }
+    let cut = (0..=MAX_LINE_BYTES)
+        .rev()
+        .find(|i| text.is_char_boundary(*i))
+        .unwrap_or(0);
+    format!("{}... [line truncated]", &text[..cut])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use rstest::{fixture, rstest};
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::tool::search_util::fixtures::{roots_of, sample_tree};
+
+    #[fixture]
+    fn tree() -> TempDir {
+        sample_tree()
+    }
+
+    async fn grep(roots: &[PathBuf], args: Value) -> Result<String, ToolError> {
+        GrepHandler
+            .invoke(ToolInvocation::for_test_with_roots("call-1", roots), args)
+            .await
+    }
+
+    #[rstest]
+    #[case::case_sensitive_skips_ignored_hidden_binary(
+        json!({"pattern": "needle"}),
+        "a.rs:2:let needle = 1;\n"
+    )]
+    #[case::case_insensitive(
+        json!({"pattern": "needle", "case_insensitive": true}),
+        "a.rs:2:let needle = 1;\nsub/b.rs:1:Needle here\n"
+    )]
+    #[case::extension_glob_matches_any_depth(
+        json!({"pattern": "(?i)needle|nothing", "glob": "*.txt"}),
+        "sub/c.txt:1:nothing\n"
+    )]
+    #[case::path_glob(
+        json!({"pattern": "(?i)needle", "glob": "sub/*.rs"}),
+        "sub/b.rs:1:Needle here\n"
+    )]
+    #[case::subdirectory_paths_stay_root_relative(
+        json!({"pattern": "(?i)needle", "path": "sub"}),
+        "sub/b.rs:1:Needle here\n"
+    )]
+    #[case::single_file(
+        json!({"pattern": "main", "path": "a.rs"}),
+        "a.rs:1:fn main() {}\n"
+    )]
+    #[case::no_match(json!({"pattern": "zzz-absent"}), "No matches found.")]
+    #[tokio::test]
+    async fn searches_the_tree(tree: TempDir, #[case] args: Value, #[case] expected: &str) {
+        let out = grep(&roots_of(&[&tree]), args).await.unwrap();
+        assert_eq!(out, expected);
+    }
+
+    #[rstest]
+    #[case::under_limit(10, 10, false)]
+    #[case::over_limit(3, 10, true)]
+    #[tokio::test]
+    async fn limit_truncates_with_a_note(
+        #[case] max_results: u32,
+        #[case] lines_in_file: usize,
+        #[case] truncated: bool,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("many.txt"), "hit\n".repeat(lines_in_file)).unwrap();
+
+        let out = grep(
+            &roots_of(&[&tmp]),
+            json!({"pattern": "hit", "max_results": max_results}),
+        )
+        .await
+        .unwrap();
+
+        let hits = out.lines().filter(|l| l.starts_with("many.txt:")).count();
+        assert_eq!(hits, (max_results as usize).min(lines_in_file));
+        assert_eq!(out.contains("[truncated:"), truncated, "{out}");
+    }
+
+    #[tokio::test]
+    async fn requested_limit_is_clamped_to_the_hard_cap() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("many.txt"), "hit\n".repeat(2100)).unwrap();
+
+        let out = grep(
+            &roots_of(&[&tmp]),
+            json!({"pattern": "hit", "max_results": 50_000}),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            out.lines().filter(|l| l.starts_with("many.txt:")).count(),
+            2000
+        );
+        assert!(out.contains("[truncated: showing first 2000"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn default_limit_is_200() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("many.txt"), "hit\n".repeat(250)).unwrap();
+
+        let out = grep(&roots_of(&[&tmp]), json!({"pattern": "hit"}))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            out.lines().filter(|l| l.starts_with("many.txt:")).count(),
+            200
+        );
+        assert!(out.contains("[truncated: showing first 200"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn very_long_lines_are_clipped() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("min.js"), format!("{}\n", "x".repeat(5000))).unwrap();
+
+        let out = grep(&roots_of(&[&tmp]), json!({"pattern": "x"}))
+            .await
+            .unwrap();
+
+        assert!(out.len() < 700, "line not clipped: {} bytes", out.len());
+        assert!(out.contains("[line truncated]"));
+    }
+
+    #[tokio::test]
+    async fn crlf_is_stripped_and_invalid_utf8_decoded_lossily() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("w.txt"), b"win line\r\nok\xffend\n").unwrap();
+
+        let out = grep(&roots_of(&[&tmp]), json!({"pattern": "win|ok"}))
+            .await
+            .unwrap();
+
+        assert_eq!(out, "w.txt:1:win line\nw.txt:2:ok\u{fffd}end\n");
+    }
+
+    #[tokio::test]
+    async fn binary_marker_after_the_first_buffer_stops_the_scan() {
+        let tmp = TempDir::new().unwrap();
+        let mut body = "needle\n".repeat(2000).into_bytes();
+        body.extend_from_slice(b"\0tail\n");
+        std::fs::write(tmp.path().join("late.bin"), body).unwrap();
+
+        let out = grep(&roots_of(&[&tmp]), json!({"pattern": "tail"}))
+            .await
+            .unwrap();
+
+        assert_eq!(out, "No matches found.");
+    }
+
+    #[rstest]
+    #[case::bad_regex(json!({"pattern": "("}), "invalid regex")]
+    #[case::empty_pattern(json!({"pattern": ""}), "must not be empty")]
+    #[case::zero_limit(json!({"pattern": "a", "max_results": 0}), "at least 1")]
+    #[case::bad_glob(json!({"pattern": "a", "glob": "[z-a"}), "invalid glob")]
+    #[case::missing_pattern(json!({}), "pattern")]
+    #[case::unknown_field(json!({"pattern": "a", "nope": 1}), "nope")]
+    #[tokio::test]
+    async fn malformed_arguments_are_invalid_args(
+        tree: TempDir,
+        #[case] args: Value,
+        #[case] needle: &str,
+    ) {
+        let err = grep(&roots_of(&[&tree]), args).await.unwrap_err();
+        match err {
+            ToolError::InvalidArgs { name, message } => {
+                assert_eq!(name, "Grep");
+                assert!(message.contains(needle), "{message}");
+            },
+            other => panic!("expected InvalidArgs, got {other:?}"),
+        }
+    }
+
+    #[rstest]
+    #[case::parent_dir("..")]
+    #[case::nested_parent_dir("sub/../..")]
+    #[case::absolute_outside("/etc")]
+    #[tokio::test]
+    async fn escaping_paths_are_denied(tree: TempDir, #[case] path: &str) {
+        let err = grep(&roots_of(&[&tree]), json!({"pattern": "x", "path": path}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_dir_pointing_outside_is_denied_as_a_path() {
+        let tree = sample_tree();
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "needle\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), tree.path().join("link")).unwrap();
+
+        let err = grep(
+            &roots_of(&[&tree]),
+            json!({"pattern": "needle", "path": "link"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn walk_does_not_follow_symlinks_out_of_the_root() {
+        let tree = sample_tree();
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "needle\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), tree.path().join("linkdir")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            tree.path().join("linkfile.txt"),
+        )
+        .unwrap();
+
+        let out = grep(&roots_of(&[&tree]), json!({"pattern": "needle"}))
+            .await
+            .unwrap();
+
+        assert_eq!(out, "a.rs:2:let needle = 1;\n");
+    }
+
+    #[tokio::test]
+    async fn empty_roots_is_denied() {
+        let err = grep(&[], json!({"pattern": "x"})).await.unwrap_err();
+        assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn second_root_is_searchable_by_absolute_path_and_shown_absolute() {
+        let first = sample_tree();
+        let second = TempDir::new().unwrap();
+        std::fs::write(second.path().join("extra.rs"), "needle two\n").unwrap();
+        let roots = roots_of(&[&first, &second]);
+
+        let out = grep(
+            &roots,
+            json!({"pattern": "needle", "path": second.path().to_str().unwrap()}),
+        )
+        .await
+        .unwrap();
+
+        let shown = second.path().canonicalize().unwrap().join("extra.rs");
+        assert_eq!(out, format!("{}:1:needle two\n", shown.display()));
+    }
+
+    #[tokio::test]
+    async fn default_search_dir_is_the_first_root_only() {
+        let first = sample_tree();
+        let second = TempDir::new().unwrap();
+        std::fs::write(second.path().join("extra.rs"), "needle two\n").unwrap();
+
+        let out = grep(&roots_of(&[&first, &second]), json!({"pattern": "needle"}))
+            .await
+            .unwrap();
+
+        assert_eq!(out, "a.rs:2:let needle = 1;\n");
+    }
+
+    #[tokio::test]
+    async fn path_outside_every_root_is_denied_naming_all_roots() {
+        let first = sample_tree();
+        let second = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+
+        let err = grep(
+            &roots_of(&[&first, &second]),
+            json!({"pattern": "x", "path": outside.path().to_str().unwrap()}),
+        )
+        .await
+        .unwrap_err();
+
+        match err {
+            ToolError::Denied { reason } => {
+                assert!(
+                    reason.contains(&second.path().display().to_string()),
+                    "{reason}"
+                );
+            },
+            other => panic!("expected Denied, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn handler_metadata_matches_the_contract() {
+        assert_eq!(GrepHandler.name(), "Grep");
+        assert_eq!(GrepHandler.effect(), ToolEffect::ReadOnly);
+        assert!(GrepHandler.requires_jail());
+        let schema = GrepHandler.schema();
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["required"], json!(["pattern"]));
+        for field in ["pattern", "path", "glob", "case_insensitive", "max_results"] {
+            assert!(schema["properties"][field].is_object(), "missing {field}");
+        }
+    }
+}

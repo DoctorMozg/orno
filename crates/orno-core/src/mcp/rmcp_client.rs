@@ -32,6 +32,7 @@ use tracing::instrument;
 
 use crate::error::McpError;
 use crate::pipeline::schema::{McpAuthConfig, McpHttpConfig, McpStdioConfig};
+use crate::pipeline::secret::SecretString;
 
 use super::{McpClient, McpTool, McpToolCallResult};
 
@@ -54,8 +55,32 @@ struct StdioConfig {
 
 struct HttpConfig {
     url: String,
-    auth: Option<McpAuthConfig>,
+    auth: Option<HttpAuth>,
     headers: BTreeMap<String, String>,
+}
+
+/// The auth the transport can apply; `Basic` is accepted by the schema but
+/// refused at connect time.
+enum HttpAuth {
+    Bearer(String),
+    Basic,
+}
+
+fn expose<'a>(server: &str, text: &'a SecretString) -> Result<&'a str, McpError> {
+    text.expose().map_err(|e| McpError::HandshakeFailed {
+        server: server.to_string(),
+        source: Box::new(e),
+    })
+}
+
+fn expose_all(
+    server: &str,
+    values: &BTreeMap<String, SecretString>,
+) -> Result<BTreeMap<String, String>, McpError> {
+    values
+        .iter()
+        .map(|(key, text)| Ok((key.clone(), expose(server, text)?.to_string())))
+        .collect()
 }
 
 enum State {
@@ -81,7 +106,7 @@ enum Config {
 /// MCP client backed by `rmcp`. The concrete transport (stdio or HTTP) is
 /// selected at construction time; connecting is deferred to
 /// [`initialize`][McpClient::initialize] so callers can construct the client
-/// before the engine starts and then open connections as a batch.
+/// before the runner starts and then open connections as a batch.
 pub struct RmcpClient {
     server: String,
     call_timeout: Duration,
@@ -107,15 +132,19 @@ impl std::fmt::Debug for RmcpClient {
 
 impl RmcpClient {
     /// Construct for a stdio-transport server. Spawning is deferred to `initialize`.
-    pub fn new_stdio(server: String, cfg: &McpStdioConfig) -> Self {
-        Self {
+    ///
+    /// Errors: `McpError::HandshakeFailed` when an `env` value is a secret
+    /// reference that was never resolved.
+    pub fn new_stdio(server: String, cfg: &McpStdioConfig) -> Result<Self, McpError> {
+        let env = expose_all(&server, &cfg.env)?;
+        Ok(Self {
             server,
             call_timeout: call_timeout(cfg.call_timeout_secs),
             state: State::Pending(Config::Stdio(StdioConfig {
                 command: cfg.command.clone(),
-                env: cfg.env.clone(),
+                env,
             })),
-        }
+        })
     }
 
     /// Construct for an HTTP-transport server. Connection is deferred to
@@ -123,16 +152,27 @@ impl RmcpClient {
     /// transport — SSE-only is gone). Bearer auth and custom headers are
     /// applied via the rmcp transport config; `Basic` auth still returns
     /// `McpError::UnsupportedTransport` at initialize time (deferred).
-    pub fn new_http(server: String, cfg: &McpHttpConfig) -> Self {
-        Self {
+    ///
+    /// Errors: `McpError::HandshakeFailed` when a header or the auth token
+    /// is a secret reference that was never resolved.
+    pub fn new_http(server: String, cfg: &McpHttpConfig) -> Result<Self, McpError> {
+        let headers = expose_all(&server, &cfg.headers)?;
+        let auth = match &cfg.auth {
+            Some(McpAuthConfig::Bearer { token }) => {
+                Some(HttpAuth::Bearer(expose(&server, token)?.to_string()))
+            },
+            Some(McpAuthConfig::Basic { .. }) => Some(HttpAuth::Basic),
+            Some(McpAuthConfig::None) | None => None,
+        };
+        Ok(Self {
             server,
             call_timeout: call_timeout(cfg.call_timeout_secs),
             state: State::Pending(Config::Http(HttpConfig {
                 url: cfg.url.clone(),
-                auth: cfg.auth.clone(),
-                headers: cfg.headers.clone(),
+                auth,
+                headers,
             })),
-        }
+        })
     }
 }
 
@@ -543,15 +583,15 @@ async fn connect_http_client(
     let mut transport_cfg = StreamableHttpClientTransportConfig::with_uri(cfg.url.as_str());
 
     match &cfg.auth {
-        Some(McpAuthConfig::Bearer { token }) => {
+        Some(HttpAuth::Bearer(token)) => {
             transport_cfg = transport_cfg.auth_header(token.clone());
         },
-        Some(McpAuthConfig::Basic { .. }) => {
+        Some(HttpAuth::Basic) => {
             return Err(McpError::UnsupportedTransport {
                 transport: "http (`auth: basic` is not supported on the streamable-HTTP transport; use bearer or a custom Authorization header)".to_string(),
             });
         },
-        Some(McpAuthConfig::None) | None => {},
+        None => {},
     }
 
     if !cfg.headers.is_empty() {
@@ -623,18 +663,19 @@ mod tests {
 
     #[tokio::test]
     async fn basic_auth_error_does_not_echo_url() {
-        // A rendered URL can carry userinfo or a templated secret, and this error lands on events.
+        // A URL can carry userinfo, and this error lands on events.
         let cfg = McpHttpConfig {
             url: "https://u:tok3n@mcp.example/x".to_string(),
             auth: Some(McpAuthConfig::Basic {
                 user: "u".to_string(),
-                password: "p".to_string(),
+                password: "p".into(),
             }),
             headers: BTreeMap::new(),
             call_timeout_secs: None,
         };
 
         let err = RmcpClient::new_http("s".to_string(), &cfg)
+            .expect("secrets are literal")
             .initialize()
             .await
             .expect_err("basic auth is rejected before any network call");

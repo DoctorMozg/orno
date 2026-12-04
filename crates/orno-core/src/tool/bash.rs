@@ -2,7 +2,8 @@
 //! `allow_mutations` and `allow_network`.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,7 +15,8 @@ use tracing::{debug, instrument, warn};
 
 use super::path_guard::jail_path;
 use super::{ToolEffect, ToolHandler, ToolInvocation};
-use crate::error::{RecoverableKind, ToolError};
+use crate::error::{RecoverableKind, SandboxError, ToolError};
+use crate::sandbox::Bwrap;
 use crate::util::child_guard::{ChildGuard, Collected, Finished};
 
 /// Default `timeout_secs` when the caller omits the field.
@@ -26,7 +28,7 @@ const MIN_TIMEOUT_SECS: u64 = 1;
 
 /// Upper bound on `timeout_secs`. Ten minutes is the longest the loop
 /// will wait for a single shell invocation; longer running work belongs
-/// in a dedicated `kind: shell` node where the universal node-level
+/// in a dedicated shell calls where the universal node-level
 /// `timeout:` attribute applies.
 const MAX_TIMEOUT_SECS: u64 = 600;
 
@@ -58,8 +60,60 @@ struct BashArgs {
     cwd: Option<String>,
 }
 
+/// The `Bash` builtin. Calls run in the agent's `sandbox` when its policy
+/// sets one, which needs the `bwrap` this handler was built with.
 #[derive(Debug, Default, Clone)]
-pub struct BashHandler;
+pub struct BashHandler {
+    bwrap: Option<Arc<Bwrap>>,
+}
+
+impl BashHandler {
+    /// A handler whose sandboxed calls run through `bwrap`.
+    #[must_use]
+    pub fn with_sandbox(bwrap: Option<Arc<Bwrap>>) -> Self {
+        Self { bwrap }
+    }
+
+    /// The command for one call: `/bin/sh -c`, wrapped in bubblewrap when the
+    /// agent's policy sets a sandbox. A sandbox without `bwrap` is denied
+    /// rather than run unconfined.
+    fn command(
+        &self,
+        inv: &ToolInvocation<'_>,
+        script: &str,
+        workdir: Option<&Path>,
+    ) -> Result<Command, ToolError> {
+        let Some(spec) = inv.sandbox else {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg(script);
+            if let Some(dir) = workdir {
+                cmd.current_dir(dir);
+            }
+            return Ok(cmd);
+        };
+        let denied = |e: SandboxError| ToolError::Denied {
+            reason: format!("sandboxed Bash cannot start: {e}"),
+        };
+        let bwrap = self
+            .bwrap
+            .as_ref()
+            .ok_or_else(|| denied(SandboxError::NotPrepared))?;
+        // A sandbox must start somewhere it mounts: the agent's first root
+        // is the one place its policy already points at.
+        let start = match workdir.or_else(|| inv.roots.first().map(PathBuf::as_path)) {
+            Some(dir) => dir.to_path_buf(),
+            None => std::env::current_dir().map_err(|e| ToolError::from_io("Bash", "cwd", e))?,
+        };
+        bwrap
+            .wrap(
+                spec,
+                &start,
+                "/bin/sh",
+                &["-c".to_string(), script.to_string()],
+            )
+            .map_err(denied)
+    }
+}
 
 #[async_trait]
 impl ToolHandler for BashHandler {
@@ -110,9 +164,28 @@ impl ToolHandler for BashHandler {
         }
         let timeout_secs = timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS);
 
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").arg(&command);
+        // Jail the requested `cwd` against the agent's first declared
+        // root so the LLM cannot `cd` outside the policy-allowed tree
+        // and run commands from there. Mirrors the path-guard contract
+        // used by Read / Write / Edit. When `roots` is empty there is
+        // no jail boundary — accepting a raw `cwd` would let the LLM
+        // chdir anywhere on the host, so the request is denied instead.
+        let mut workdir: Option<PathBuf> = None;
+        if let Some(dir) = &cwd {
+            let cwd_path: PathBuf = if let Some(root) = inv.roots.first() {
+                jail_path(std::slice::from_ref(root), dir).await?
+            } else {
+                // cwd without a jail boundary is unsafe — deny rather than allow unrestricted chdir.
+                return Err(ToolError::Denied {
+                    reason: "Bash `cwd` requires a non-empty `roots` list; \
+                             no jail boundary is configured for this agent"
+                        .to_string(),
+                });
+            };
+            workdir = Some(cwd_path);
+        }
 
+        let mut cmd = self.command(&inv, &command, workdir.as_deref())?;
         // Drop every host environment variable, then re-export only the
         // entries on the safe allowlist. Without this the spawned shell
         // would inherit provider API keys (`OPENAI_API_KEY`, etc.) and
@@ -124,26 +197,6 @@ impl ToolHandler for BashHandler {
             if let Ok(val) = std::env::var(name) {
                 cmd.env(name, val);
             }
-        }
-
-        // Jail the requested `cwd` against the agent's first declared
-        // root so the LLM cannot `cd` outside the policy-allowed tree
-        // and run commands from there. Mirrors the path-guard contract
-        // used by Read / Write / Edit. When `roots` is empty there is
-        // no jail boundary — accepting a raw `cwd` would let the LLM
-        // chdir anywhere on the host, so the request is denied instead.
-        if let Some(dir) = &cwd {
-            let cwd_path: PathBuf = if let Some(root) = inv.roots.first() {
-                jail_path(root, dir).await?
-            } else {
-                // cwd without a jail boundary is unsafe — deny rather than allow unrestricted chdir.
-                return Err(ToolError::Denied {
-                    reason: "Bash `cwd` requires a non-empty `roots` list; \
-                             no jail boundary is configured for this agent"
-                        .to_string(),
-                });
-            };
-            cmd.current_dir(&cwd_path);
         }
 
         debug!(
@@ -261,7 +314,7 @@ mod tests {
 
     #[tokio::test]
     async fn runs_simple_command_and_captures_stdout() {
-        let handler = BashHandler;
+        let handler = BashHandler::default();
         let out = handler
             .invoke(
                 ToolInvocation::for_test("call-1"),
@@ -279,7 +332,7 @@ mod tests {
 
     #[tokio::test]
     async fn captures_stderr_output() {
-        let handler = BashHandler;
+        let handler = BashHandler::default();
         let out = handler
             .invoke(
                 ToolInvocation::for_test("call-1"),
@@ -294,7 +347,7 @@ mod tests {
 
     #[tokio::test]
     async fn returns_nonzero_exit_code_in_output_not_as_error() {
-        let handler = BashHandler;
+        let handler = BashHandler::default();
         let out = handler
             .invoke(
                 ToolInvocation::for_test("call-1"),
@@ -311,7 +364,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_command_arg_returns_invalid_args() {
-        let handler = BashHandler;
+        let handler = BashHandler::default();
         let err = handler
             .invoke(ToolInvocation::for_test("call-1"), json!({}))
             .await
@@ -328,7 +381,7 @@ mod tests {
 
     #[test]
     fn schema_contains_expected_fields() {
-        let schema = BashHandler.schema();
+        let schema = BashHandler::default().schema();
 
         assert_eq!(
             schema["type"].as_str(),
@@ -369,7 +422,7 @@ mod tests {
     #[tokio::test]
     async fn cwd_denied_when_roots_is_empty() {
         let tmp = TempDir::new().expect("create tempdir");
-        let handler = BashHandler;
+        let handler = BashHandler::default();
         let result = handler
             .invoke(
                 ToolInvocation::for_test("call-1"),
@@ -394,7 +447,7 @@ mod tests {
         // the deny check outside the `if let Some(dir) = &cwd` branch
         // and silently break every agent that runs Bash in its default
         // working directory.
-        let handler = BashHandler;
+        let handler = BashHandler::default();
         let out = handler
             .invoke(
                 ToolInvocation::for_test("call-1"),
@@ -419,7 +472,7 @@ mod tests {
         let outside = TempDir::new().expect("create outside");
         let roots = vec![root.path().to_path_buf()];
 
-        let handler = BashHandler;
+        let handler = BashHandler::default();
         let err = handler
             .invoke(
                 ToolInvocation::for_test_with_roots("call-1", &roots),
@@ -443,7 +496,7 @@ mod tests {
         let root = TempDir::new().expect("create root");
         let roots = vec![root.path().to_path_buf()];
 
-        let err = BashHandler
+        let err = BashHandler::default()
             .invoke(
                 ToolInvocation::for_test_with_roots("call-1", &roots),
                 json!({ "command": "pwd", "cwd": "../" }),
@@ -462,7 +515,7 @@ mod tests {
         let canonical = root.path().canonicalize().expect("canonicalize");
         let roots = vec![root.path().to_path_buf()];
 
-        let handler = BashHandler;
+        let handler = BashHandler::default();
         let out = handler
             .invoke(
                 ToolInvocation::for_test_with_roots("call-1", &roots),
@@ -487,7 +540,7 @@ mod tests {
     /// captured output verbatim.
     #[tokio::test]
     async fn bash_join_drains_both_pipes_on_eof() {
-        let handler = BashHandler;
+        let handler = BashHandler::default();
         let out = handler
             .invoke(
                 ToolInvocation::for_test("call-1"),
@@ -518,7 +571,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bash_process_group_is_set() {
-        let handler = BashHandler;
+        let handler = BashHandler::default();
         let out = handler
             .invoke(
                 ToolInvocation::for_test("call-1"),
@@ -559,7 +612,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn background_grandchild_does_not_hang_the_tool() {
-        let call = BashHandler.invoke(
+        let handler = BashHandler::default();
+        let call = handler.invoke(
             ToolInvocation::for_test("call-1"),
             json!({ "command": "sleep 100 & echo hi" }),
         );
@@ -573,7 +627,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn timeout_is_recoverable_and_keeps_partial_output() {
-        let err = BashHandler
+        let err = BashHandler::default()
             .invoke(
                 ToolInvocation::for_test("call-1"),
                 json!({ "command": "echo started; sleep 100", "timeout_secs": 1 }),
@@ -598,7 +652,7 @@ mod tests {
         let pid_file = tmp.path().join("pid");
         let command = format!("sleep 100 & echo $! > {}; wait", pid_file.display());
 
-        let err = BashHandler
+        let err = BashHandler::default()
             .invoke(
                 ToolInvocation::for_test("call-1"),
                 json!({ "command": command, "timeout_secs": 1 }),

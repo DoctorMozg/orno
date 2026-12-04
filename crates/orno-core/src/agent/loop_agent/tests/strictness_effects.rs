@@ -114,11 +114,11 @@ async fn mutations_denied_feeds_back_as_tool_result_and_loop_continues() {
 }
 
 #[tokio::test]
-async fn tool_denied_emits_yaml_name_for_dotted_subagent() {
-    // When a dotted YAML name (`subagent.child`) is sanitized
+async fn tool_denied_emits_declared_name_for_dotted_subagent() {
+    // When a dotted declared name (`subagent.child`) is sanitized
     // to wire form (`subagent_child`) at the schema boundary, a policy denial
-    // must still surface the YAML form operators wrote in their pipeline.
-    // Otherwise an event reader grepping for the tool name in their YAML
+    // must still surface the declared form operators wrote in their pipeline.
+    // Otherwise an event reader grepping for the tool name in their allowed_tools
     // cannot find the matching `ToolDenied` and the feed-back string back to
     // the model uses a name that does not appear anywhere in the
     // operator-authored config.
@@ -156,7 +156,7 @@ async fn tool_denied_emits_yaml_name_for_dotted_subagent() {
     {
         assert_eq!(
             tool_name, "subagent.child",
-            "ToolDenied.tool_name must be the YAML form, not the wire form `subagent_child`",
+            "ToolDenied.tool_name must be the declared form, not the wire form `subagent_child`",
         );
         assert!(
             reason.contains("allow_mutations=false"),
@@ -166,8 +166,8 @@ async fn tool_denied_emits_yaml_name_for_dotted_subagent() {
         panic!("unexpected event type");
     }
 
-    // The feed-back string back to the model must also use the YAML form so
-    // the model sees consistent naming with the pipeline YAML the operator wrote.
+    // The feed-back string back to the model must also use the declared form so
+    // the model sees consistent naming with the `allowed_tools` the operator wrote.
     let recorded = events
         .iter()
         .find(|e| matches!(e.event, Event::ToolCallRecorded { .. }))
@@ -175,7 +175,7 @@ async fn tool_denied_emits_yaml_name_for_dotted_subagent() {
     if let Event::ToolCallRecorded { output_excerpt, .. } = &recorded.event {
         assert!(
             output_excerpt.starts_with("denied: tool `subagent.child`"),
-            "feed-back string must use the YAML form: {output_excerpt:?}",
+            "feed-back string must use the declared form: {output_excerpt:?}",
         );
     }
 }
@@ -396,7 +396,7 @@ async fn bash_with_allowed_domains_and_allow_network_is_permitted() {
     use crate::tool::BashHandler;
 
     let sink = Arc::new(InMemorySink::new());
-    let handler: Arc<dyn ToolHandler> = Arc::new(BashHandler);
+    let handler: Arc<dyn ToolHandler> = Arc::new(BashHandler::default());
 
     let transport = ScriptedTransport::new(vec![
         ScriptedTransport::tool_call_response(

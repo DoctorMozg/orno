@@ -1,169 +1,228 @@
 # Record and replay a run
 
-This tutorial covers orno's hero feature: recording a run into a self-contained bundle, then replaying that bundle offline with no LLM calls and no network. By the end you'll have a `bundle.ndjson` file you can rerun any time, on any machine, with no API key.
+This tutorial records a run into one file, replays it offline with no model, network or commands, and resumes a half-finished run from it. By the end you'll have a `rec.ndjson` you can replay on any machine without an API key.
 
-**Time:** 15 minutes. **Prerequisites:** Completed [Your first pipeline](first-pipeline.md). An `OPENROUTER_API_KEY` for the live recording (replay needs no key).
+**Time:** 15 minutes. **Prerequisites:** [Your first pipeline](first-pipeline.md) and a source checkout of orno. Every step below runs offline with the dummy LLM transport, so you need no API key. Against a real model the commands are identical, minus the `ORNO_TEST_LLM_TRANSPORT` variable.
 
-## Why record and replay matters
+## Why record and replay
 
-A live run depends on:
+A live run depends on the model answering the same way, on commands behaving the same way, and on tokens being available. A model won't answer the same way twice.
 
-- The LLM being available and returning the same content. It won't, because models are non-deterministic.
-- Tool side-effects reproducing: file system state, network responses, MCP server availability.
-- API tokens being available and not exhausted.
+A replayed run depends on none of that. The recording holds the answer to every call the script made, so replay reproduces the run's event stream and output exactly, apart from timestamps. Use it for:
 
-A replayed run depends on **none of that**. The bundle is a self-contained tape of every external interaction, and replay serves every recorded LLM and tool result from it, so the event stream is reproducible. Use it for:
+- **Postmortems.** See what an agent saw and did without re-spending tokens.
+- **Regression tests.** Re-run a known-good pipeline in CI and assert on its events.
+- **Crash recovery.** Pick a killed run up where it stopped instead of paying for the finished calls again.
 
-- **Postmortems.** Examine what an agent saw and did without re-spending tokens.
-- **Integration testing.** Re-run a known-good pipeline in CI as a regression test.
-- **Audit trails.** A replayable bundle is a verifiable record of one run's behavior.
+## Step 1: Write a pipeline with something worth recording
 
-## Step 1: Pick a pipeline with external interactions
+A pipeline with no calls gives you nothing to capture. This one has a command whose output changes on every run (a nanosecond timestamp) and an agent that sees it. Save it as `record-demo.js` in the root of your orno checkout:
 
-A pipeline with no LLM call or tool call gives you nothing to capture. We'll use `examples/mcp-http-demo/pipeline.yaml`, which talks to a public, no-auth MCP server (GitMCP) and produces a one-paragraph documentation summary.
+```js
+export function plan() {
+  return {
+    budget: { max_agent_calls: 1, max_cmd_calls: 1, timeout_secs: 120 },
+    agents: {
+      summarizer: {
+        model: "openai/gpt-5",
+        provider: "openrouter",
+        system: "You write one-line summaries.",
+        allowed_tools: [],
+        policy: {
+          max_iterations: 1,
+          max_total_tokens: 1000,
+          max_tool_calls: 0,
+          max_subagent_depth: 0,
+          allow_mutations: false,
+          allow_network: false,
+          on_parse_error: "fail",
+        },
+      },
+    },
+    commands: {
+      stamp: { argv: ["date", "+%s%N"], timeout_secs: 5 },
+    },
+  };
+}
 
-```bash
-cd <path-to-orno>
-ls examples/mcp-http-demo/
+export async function run(ctx) {
+  const stamp = await ctx.cmd.stamp();
+  const reply = await ctx.agent.summarizer(
+    `Summarize in one line: orno records every call. Run stamp ${stamp.stdout.trim()}.`,
+  );
+  return { stamp: stamp.stdout.trim(), summary: reply.text };
+}
 ```
 
-You'll see:
-
-- `pipeline.yaml`: the agent and MCP server config.
-- `record-replay.sh`: a three-phase walkthrough script (we'll do the steps by hand).
-- `bundle.ndjson`: a pre-recorded bundle, safe to commit.
-
-Open `pipeline.yaml`. The relevant bits:
-
-- `mcp_servers.gitmcp` is configured with `transport: http`, `url: https://gitmcp.io/...`, and `auth.kind: none`.
-- `agents.doc_summarizer` has `allowed_tools: ["mcp.gitmcp.*"]`, a wildcard that expands at run start against the server's advertised tools.
-- A single node, `summarize`, runs the agent.
-
-## Step 2: Run live (one-time spend)
-
-Export your key (orno reads the provider key from the environment and redacts it) and execute the pipeline normally:
-
 ```bash
-export OPENROUTER_API_KEY=sk-or-v1-...
-orno run examples/mcp-http-demo/pipeline.yaml
+orno validate record-demo.js
 ```
 
-This is a regular run. You'll see `run_started`, `mcp_server_starting` / `mcp_server_handshaked`, an `llm_response_received` with a content excerpt, an `mcp_tool_call_sent` / `mcp_tool_call_completed` pair, another `llm_response_received`, and `run_finished` with `ok: true`.
-
-That output is your reference. Save it for comparison:
-
-```bash
-orno run examples/mcp-http-demo/pipeline.yaml \
-  > live-events.ndjson 2> live-trace.log
+```text
+ok: agents=1 mcp_servers=0 commands=1
 ```
 
-## Step 3: Run again, this time with `--record-bundle`
+## Step 2: Record a run
 
-The flag tells orno to capture every external interaction into a bundle file:
-
-```bash
-orno run examples/mcp-http-demo/pipeline.yaml \
-  --record-bundle bundle.ndjson
-```
-
-Execution is identical to step 2: same LLM call, same MCP exchanges, same outputs. The only difference is that orno also writes `bundle.ndjson` alongside its stdout event stream.
-
-Inspect it:
+Add `--record <file>`. The shell variable below selects the dummy transport, which only a build with `--features test-transport` honors:
 
 ```bash
-wc -l bundle.ndjson
-head -1 bundle.ndjson | jq '.type'          # "bundle_header"
-grep -c '"type":"llm_entry"' bundle.ndjson
+export ORNO_TEST_LLM_TRANSPORT=dummy
+alias orno='cargo run -q -p orno --features test-transport --'
+
+orno run record-demo.js --record rec.ndjson > live.ndjson
+jq -c 'select(.event.type == "run_finished").event.output' live.ndjson
 ```
 
-A bundle is one JSON object per line, tagged on `type`. It opens with a `bundle_header` (`format_version: 2`), then one `pipeline_yaml` line with the pipeline text and one `run_inputs` line (rendered `vars`, `env`, and secret names with masked values). After those come the `llm_entry` and `tool_entry` lines, each `{key, seq, outcome}`, and a closing `bundle_trailer` with a BLAKE3 digest. An entry whose `outcome.kind` is `cancelled` marks a call dropped by a node `timeout:` or an interrupt; replay holds that call open, so the node's own `timeout:` reproduces the recorded `timed_out`, and without a `timeout:` replay waits until interrupted. The event log isn't in there, because replay regenerates it. Secret values never enter the bundle: entries are recorded with secrets masked as `***`, and literal MCP credentials in the embedded pipeline YAML become `<REDACTED>`.
+```json
+{"stamp":"1796386949745642932","summary":"[dummy] model=openai/gpt-5 prompt=\"Summarize in one line: orno records ever\""}
+```
 
-## Step 4: Replay offline
-
-Now run the bundle through `orno replay`:
+Your `stamp` will differ. Look at what was written:
 
 ```bash
-orno replay bundle.ndjson
+wc -l rec.ndjson
+jq -c '[.type, .node_id]' rec.ndjson
 ```
 
-What just happened:
+```text
+3 rec.ndjson
+["header",null]
+["call","stamp#1"]
+["call","summarizer#1"]
+```
 
-- No LLM call. The model's responses came from the bundle's recorded LLM tapes.
-- No network. The MCP server is **not** spawned, and its responses came from the recorded MCP tapes.
-- No `OPENROUTER_API_KEY` required. Replay needs no credentials.
+The recording is one NDJSON line per finished call, written as each call ends, so a killed run still leaves a usable file. The header holds the format version, the script's path and BLAKE3 hash, the run id, the clock the script saw, and the declared `env`. Each `call` line holds the node id, a hash of the request, how the call settled, the tokens and cost charged, and every event the call emitted.
 
-The output is the same NDJSON event stream as the live run, apart from two things that change every run by design:
+`orno run` creates the file with mode `0600` and refuses to overwrite one:
 
-1. `run_id`, a fresh ULID per run.
-2. Wall-clock `timestamp` fields, because replay records replay time, not original time.
+```text
+error: creating recording `rec.ndjson`: recording `rec.ndjson`: File exists (os error 17)
+```
 
-Everything else matches the live run: `seq`, `content_excerpt`, tool arguments, tool results, errors, exit code.
+No secret value is in the file. Events are redacted as they're emitted, and results and `env` pass the redactor before they're written. See [Recording, replay and resume](../reference/pipeline-js.md#recording-replay-and-resume).
 
-## Step 5: Verify the determinism
-
-Compare the live and replayed event streams, ignoring the two known differences:
+## Step 3: Replay offline
 
 ```bash
-orno replay bundle.ndjson > replay-events.ndjson
-
-# Strip run_id and timestamp before diffing.
-jq -c 'del(.timestamp, .event.run_id)' live-events.ndjson > live-stripped.ndjson
-jq -c 'del(.timestamp, .event.run_id)' replay-events.ndjson > replay-stripped.ndjson
-
-diff live-stripped.ndjson replay-stripped.ndjson
+sleep 1
+orno replay rec.ndjson > replay.ndjson
+jq -c 'select(.event.type == "run_finished").event.output' replay.ndjson
 ```
 
-A clean diff (no output) confirms every other field matches.
+```json
+{"stamp":"1796386949745642932","summary":"[dummy] model=openai/gpt-5 prompt=\"Summarize in one line: orno records ever\""}
+```
 
-## Step 6: Try a tape miss
+The `stamp` is the one from the recording, even though `date` would now print a later value. Replay did not run the command, call the model, or start any MCP server, and it needed no credentials. It ran `run()` again and answered each call from the file.
 
-What happens if you replay a bundle after changing the pipeline? Edit `pipeline.yaml` to add a new agent or change the prompt, then replay the original bundle:
+Replay also reuses the recorded run id and the recorded clock, so `Date`, `Math.random()` and the `fence` nonce come out the same as in the original run.
+
+## Step 4: Verify the determinism
+
+Compare the two event streams, ignoring timestamps:
 
 ```bash
-# Add a fictitious second tool to the agent or change the initial_prompt.
-orno replay bundle.ndjson
+diff <(jq -c 'del(.timestamp)' live.ndjson) <(jq -c 'del(.timestamp)' replay.ndjson) && echo identical
 ```
 
-The first iteration that diverges from the recorded tape fails with an `llm_request_failed` carrying `failure.kind: replay_miss` (or a tool-tape-miss error). The node finishes `ok: false` and `orno replay` exits `1`. This is intentional: a tape miss is a **hard error**, not a fallback to the live API.
+```text
+identical
+```
 
-A soft fallback would quietly turn an audit replay into a re-run and erase the determinism guarantee. Failing loudly forces the operator to reconcile the difference.
+Timestamps are the only difference: replay stamps its own wall clock. The run id, `seq`, prompts, excerpts and output all match.
 
-## Step 7: Use the bundle in CI
+## Step 5: Edit the script, then replay
 
-A replayable bundle is about the simplest integration test an agent pipeline can have:
+A recording is tied to the script that made it. Change the prompt in a copy and try to replay the original recording against it:
+
+```bash
+sed 's/one line/two lines/' record-demo.js > record-demo2.js
+orno replay rec.ndjson --script record-demo2.js
+```
+
+```text
+error: `record-demo2.js` changed since it was recorded (recorded fb623abe..., found 78d392ca...); replay the recording with the script it was made from, or use `orno run --resume`
+```
+
+Replay refuses before it runs anything. The hash check is the guard: a replay that quietly accepted a different script would answer new questions with old answers. `--script` is also how you point at the right file when it moved. The recording stores the path it was made from, which is rarely the same on another machine.
+
+Replay fails differently when the recording lacks a call the script makes. Cut the last line off a copy:
+
+```bash
+head -2 rec.ndjson > rec-trunc.ndjson
+orno replay rec-trunc.ndjson
+```
+
+```text
+error: run failed: replay cannot answer call `summarizer#1`: the recording has no such call
+```
+
+The `run_finished` event on stdout says the same, with `"error":{"kind":"replay_miss","node_id":"summarizer#1",...}`, and the exit code is `1`. Replay never falls back to a live call. A silent fallback would turn an audit replay into a fresh run and erase the guarantee.
+
+## Step 6: Resume a run
+
+`rec-trunc.ndjson` looks exactly like the recording of a run that was killed after its first call. Resume it:
+
+```bash
+orno run record-demo.js --resume rec-trunc.ndjson --record rec-full.ndjson \
+  | jq -c 'select(.event.type == "run_finished").event.output'
+```
+
+```json
+{"stamp":"1796386949745642932","summary":"[dummy] model=openai/gpt-5 prompt=\"Summarize in one line: orno records ever\""}
+```
+
+`stamp#1` was answered from the file: the stamp is the old one. `summarizer#1` was not in the file, so it ran live. `rec-full.ndjson` holds the replayed call followed by the live one, so the combined run can be replayed or resumed again.
+
+Resume answers calls from the recording while each call's id and request hash match, then goes live from the first miss, and **every call after the first miss runs live as well**, even one that still matches. A later call may read what the live call changed, such as a test command that runs after a rewritten fix. A change to a prompt, model, system prompt or `argv` changes the request hash, so editing the script is also a way to force a call to run live:
+
+```bash
+orno run record-demo2.js --resume rec.ndjson --record rec-edit.ndjson \
+  | jq -c 'select(.event.type == "run_finished").event.output'
+```
+
+```json
+{"stamp":"1796386949745642932","summary":"[dummy] model=openai/gpt-5 prompt=\"Summarize in two lines: orno records eve\""}
+```
+
+The old stamp, replayed, and a summary of the edited prompt, live. Under `Promise.all`, if a killed run finished calls 1 and 3 but not 2, resuming runs 2 and 3 again.
+
+Replayed calls spend their recorded tokens and cost against the run's budget, so a resumed run is bounded the same way as a fresh one.
+
+## Step 7: Use a recording in CI
+
+Replay makes a cheap integration test for an agent pipeline:
 
 ```yaml
-# .github/workflows/agent-test.yml — sketch
-- name: Regression-test the pipeline
+# .github/workflows/agent-test.yml (sketch)
+- name: Replay the recorded run
   run: |
-    orno replay tests/fixtures/agent-bundle.ndjson > /tmp/replay-events.ndjson
-    # Assert on specific events, e.g. final node ok status:
+    orno replay tests/fixtures/run.ndjson --script pipeline.js > /tmp/replay-events.ndjson
     jq -e 'select(.event.type == "run_finished") | .event.ok' /tmp/replay-events.ndjson
 ```
 
-Check the bundle in next to the pipeline. A code change that breaks the pipeline (renames a tool, changes the agent's surface) breaks the replay test. A change that doesn't affect agent behavior, like a style fix or a refactor, leaves it passing.
+Commit the recording next to the pipeline. A change to the script fails the hash check and tells you to re-record, and a change that doesn't touch the script leaves the test green.
 
-## Tape portability constraints
+## What a recording is tied to
 
-A bundle is a deterministic record of one specific (provider × model × orno build) combination. It is **not** a portable transcript you can replay across tooling boundaries. Concretely:
+- **The script.** A BLAKE3 hash of the file is in the header. Replay fails if it differs. Resume doesn't check it, and instead compares each call.
+- **The request.** The hash covers the call's payload and its `agents` or `commands` entry from `plan()`, with secrets as handles. Change a prompt, a model, a system prompt, a tool list or a command's `argv`, and that call no longer matches.
+- **The orno version.** The header carries a `format_version`, currently `1`.
 
-- **Per-provider.** The tool-tape key is `blake3(tool_name : call_id : args)`, and `call_id` values come from the LLM provider. Anthropic and OpenAI use different ID formats for the same logical call, so an Anthropic-recorded bundle replayed against an OpenAI-configured pipeline will surface cascading `ReplayMiss` errors. Re-record per provider instead of swapping.
-- **Per-orno-version.** Bundles carry a `format_version` field in the `bundle_header` line (currently `2`). Each bump of `CURRENT_BUNDLE_VERSION` marks an incompatible change to the wire format or to the tape-key derivation. A bundle of any other version, including version 1, is rejected up front with `BundleError::IncompatibleVersion` naming both versions, so the contents are never silently misread. Re-record after upgrading orno across a format boundary.
-- **Pipeline-fingerprint sensitivity.** The LLM tape key is `provider:model:` plus a BLAKE3 hash of the canonical JSON form of the request with secrets masked, including the tool list, the system prompt, and any sampling parameters. Any pipeline change that alters those fields invalidates every existing tape entry. That covers adding a tool, editing the system prompt, or switching to a different sampling temperature. The replay then surfaces a `replay_miss` failure on the first iteration that diverges.
-
-The format-version gate is deliberate. It turns what would be a silent misreading into a structured error the operator can act on. Treat the bundle as a per-pipeline, per-build artifact, and re-record whenever you cross one of the boundaries above.
+Re-record after changing the script, the agent configuration or crossing a format boundary.
 
 ## What you've learned
 
-- `orno run --record-bundle <file>` captures a run into a bundle.
-- `orno replay <file>` re-executes the pipeline from the bundle with no LLM and no network.
-- Tape misses are hard errors, not soft fallbacks.
-- Replays differ from live runs only on `run_id` and timestamps. `kind: shell` nodes cannot be replayed.
-- Bundles are useful for postmortems, regression tests, and audit trails.
-- Bundles are per-provider, per-orno-version, and per-pipeline-fingerprint, so re-record across any of those boundaries.
+- `orno run --record <file>` writes one line per finished call, with mode `0600`, and refuses to overwrite.
+- `orno replay <file>` runs `run()` again against the recording, with no model, command or network.
+- A script that changed since recording fails the hash check. A call the recording lacks fails with `replay_miss`. Neither falls back to a live call.
+- `orno run --resume <file>` replays the matching prefix and goes live from the first miss, for that call and every call after it.
+- Replay and live runs differ only in timestamps.
 
 ## Next steps
 
-- [Multi-agent PR review](multi-agent-pr-review.md): using `subagent.<name>` for delegation.
-- [Pipeline YAML › record/replay flags](../reference/cli.md#orno-run): every flag of `orno run` and `orno replay`.
-- [Strict agentic loops › Bounded non-determinism](../explanation/strict-agentic-loops.md#5-bounded-non-determinism): why replay is load-bearing for the contract.
+- [Multi-agent PR review](multi-agent-pr-review.md): delegation with `subagent.<name>`.
+- [`examples/mcp-http-demo`](../../examples/mcp-http-demo/README.md): a live, record and replay walkthrough against an MCP server.
+- [CLI reference](../reference/cli.md#orno-run): every flag of `orno run` and `orno replay`.
+- [Strict agentic loops: bounded non-determinism](../explanation/strict-agentic-loops.md#5-bounded-non-determinism): why replay is load-bearing for the contract.

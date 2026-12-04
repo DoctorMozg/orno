@@ -1,4 +1,4 @@
-//! Kind-keyed executor registry. The scheduler resolves `NodeRequest` to
+//! Kind-keyed executor registry. The script runner resolves `NodeRequest` to
 //! an executor through here.
 
 use std::collections::HashMap;

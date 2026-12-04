@@ -7,7 +7,7 @@
 //!
 //! Layout: `event.rs` holds the `Event` enum; `failure.rs` holds the
 //! typed failure payloads (`NodeFailure`, `LlmFailure`) plus
-//! `SkipReason` / `BudgetKind`. `mod.rs` owns the `EventEnvelope` wire
+//! `BudgetKind`. `mod.rs` owns the `EventEnvelope` wire
 //! format, the schema version constant, and the `truncate_excerpt`
 //! helper shared by the failure classifier and the agent loop's
 //! excerpt emission.
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 pub use event::Event;
-pub use failure::{BudgetKind, LlmFailure, NodeFailure, SkipReason};
+pub use failure::{BudgetKind, LlmFailure, NodeFailure, RunFailure};
 pub use in_memory_sink::InMemorySink;
 pub use redactor::Redactor;
 pub use sink::EventSink;
@@ -51,7 +51,7 @@ pub struct EventEnvelope {
 impl EventEnvelope {
     /// Build an envelope with the current schema version and a freshly
     /// captured UTC timestamp. The caller owns `seq` because the
-    /// scheduler is the only component authoritative for emission
+    /// script runner is the only component authoritative for emission
     /// order.
     #[must_use]
     pub fn new(seq: u64, event: Event) -> Self {
@@ -64,11 +64,13 @@ impl EventEnvelope {
     }
 }
 
-/// Wire-format version, bumped on any change that breaks readers. Version 4
-/// renamed `NodeOutputTruncated.captured_bytes` to `total_bytes` and removed
-/// `Event::BudgetExceeded`; budget breaches now surface as a failed node
-/// with a typed `NodeFailure`.
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+/// Wire-format version, bumped on any change that breaks readers. Version 5
+/// added `RunFinished.output` / `error`, `NodeFailure::Cancelled`, and the
+/// call ids `<name>#<n>` with kinds `agent` and `cmd`. Version 6 removed
+/// `Event::NodeSkipped`, `RunFinished.skipped_nodes` and
+/// `NodeFailure::TemplateRenderFailed` along with the pipeline format that
+/// produced them.
+pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 
 /// Keep the head of a string on a UTF-8 boundary, suffixed with `"…"`
 /// when truncation occurred; the result, marker included, fits `max_bytes`.
@@ -152,5 +154,25 @@ mod tests {
             head_cut.len()
         );
         assert!(tail_cut.len() <= cap, "tail {} > cap {cap}", tail_cut.len());
+    }
+
+    #[rstest]
+    #[case::priced(Some(0.25), true)]
+    #[case::unpriced(None, false)]
+    fn cost_is_on_the_wire_only_when_known(#[case] cost_usd: Option<f64>, #[case] present: bool) {
+        let event = super::Event::LlmResponseReceived {
+            run_id: "run_1".into(),
+            node_id: "n".into(),
+            finish_reason: None,
+            usage: None,
+            cost_usd,
+            content_excerpt: String::new(),
+        };
+        let wire = serde_json::to_value(&event).expect("serializes");
+        assert_eq!(wire.get("cost_usd").is_some(), present, "{wire}");
+        let back: super::Event = serde_json::from_value(wire).expect("round-trips");
+        assert!(
+            matches!(back, super::Event::LlmResponseReceived { cost_usd: c, .. } if c == cost_usd)
+        );
     }
 }

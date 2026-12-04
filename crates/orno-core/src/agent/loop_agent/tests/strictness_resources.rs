@@ -639,7 +639,7 @@ async fn missing_usage_warns_when_parent_caps_tokens() {
     );
     let mut req = request();
     req.policy.max_total_tokens = 0;
-    req.parent_budget = Some(BudgetScope::new(100, 0, None));
+    req.parent_budget = Some(BudgetScope::new(100, None, 0, None));
 
     agent
         .run("run_test", "n", req)

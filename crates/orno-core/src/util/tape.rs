@@ -1,11 +1,8 @@
-//! Shared NDJSON tape I/O for the LLM and tool record/replay layers.
+//! NDJSON tape I/O for run recordings.
 //!
 //! Recording appends one JSON line per entry to a [`TapeFile`]; replay
-//! loads the lines with [`read_tape`] and serves them from a
-//! [`TapeIndex`], which hands out entries per `(key, seq)` so repeated
-//! identical requests come back in the order they were made.
+//! loads the lines with [`read_tape`].
 
-use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -52,16 +49,6 @@ impl TapeFile {
             writer: Mutex::new(BufWriter::new(file)),
             path,
         })
-    }
-
-    /// Wrap an already-open file with no buffering, so a failing write
-    /// device surfaces on the first `append`.
-    #[cfg(test)]
-    pub(crate) fn from_unbuffered(file: File, path: PathBuf) -> Self {
-        Self {
-            writer: Mutex::new(BufWriter::with_capacity(0, file)),
-            path,
-        }
     }
 
     /// Path the tape is being written to.
@@ -134,89 +121,6 @@ pub fn read_tape<T: DeserializeOwned>(path: impl AsRef<Path>) -> std::io::Result
         }
     }
     Ok(entries)
-}
-
-/// Recording side: numbers the calls made with each key so replay can
-/// tell identical requests apart even when completion order differs
-/// from call order.
-#[derive(Debug, Default)]
-pub struct SeqCounter {
-    next: Mutex<HashMap<String, u32>>,
-}
-
-impl SeqCounter {
-    /// Take the next sequence number for `key`, starting at 0.
-    pub fn next(&self, key: &str) -> u32 {
-        let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
-        let slot = next.entry(key.to_string()).or_insert(0);
-        let seq = *slot;
-        *slot += 1;
-        seq
-    }
-}
-
-/// Two tape entries claimed the same `(key, seq)` slot.
-#[derive(Debug, thiserror::Error)]
-#[error("duplicate tape entry for key `{key}` seq {seq}")]
-pub struct DuplicateTapeEntry {
-    /// Key shared by both entries.
-    pub key: String,
-    /// Sequence number shared by both entries.
-    pub seq: u32,
-}
-
-/// Replay side: entries indexed by `(key, seq)`. The n-th call with a
-/// key takes the entry recorded with seq n, and every entry is served
-/// at most once.
-#[derive(Debug)]
-pub struct TapeIndex<V> {
-    state: Mutex<IndexState<V>>,
-}
-
-#[derive(Debug)]
-struct IndexState<V> {
-    entries: HashMap<(String, u32), V>,
-    next: HashMap<String, u32>,
-}
-
-impl<V> TapeIndex<V> {
-    /// Index `(key, seq, value)` triples; a repeated `(key, seq)` is an error.
-    pub fn new(
-        entries: impl IntoIterator<Item = (String, u32, V)>,
-    ) -> Result<Self, DuplicateTapeEntry> {
-        let mut map = HashMap::new();
-        for (key, seq, value) in entries {
-            if map.contains_key(&(key.clone(), seq)) {
-                return Err(DuplicateTapeEntry { key, seq });
-            }
-            map.insert((key, seq), value);
-        }
-        Ok(Self {
-            state: Mutex::new(IndexState {
-                entries: map,
-                next: HashMap::new(),
-            }),
-        })
-    }
-
-    /// Take the entry for the next call made with `key`, or `None` when
-    /// the tape holds no entry for that call.
-    pub fn take(&self, key: &str) -> Option<V> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let slot = state.next.entry(key.to_string()).or_insert(0);
-        let seq = *slot;
-        *slot += 1;
-        state.entries.remove(&(key.to_string(), seq))
-    }
-
-    /// Number of entries not yet served.
-    pub fn remaining(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entries
-            .len()
-    }
 }
 
 #[cfg(test)]
@@ -328,34 +232,5 @@ mod tests {
         assert!(err.to_string().contains("tape serialize failed"), "{err}");
         tape.flush().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
-    }
-
-    #[test]
-    fn index_serves_entries_by_call_order_not_file_order() {
-        // Recorded in completion order: the second call finished first.
-        let index = TapeIndex::new([
-            ("k".to_string(), 1, "second"),
-            ("k".to_string(), 0, "first"),
-        ])
-        .unwrap();
-
-        assert_eq!(index.take("k"), Some("first"));
-        assert_eq!(index.take("k"), Some("second"));
-        assert_eq!(index.take("k"), None);
-        assert_eq!(index.take("other"), None);
-    }
-
-    #[test]
-    fn index_rejects_duplicate_slot() {
-        let err = TapeIndex::new([("k".to_string(), 0, 1), ("k".to_string(), 0, 2)]).unwrap_err();
-        assert_eq!((err.key.as_str(), err.seq), ("k", 0));
-    }
-
-    #[test]
-    fn seq_counter_numbers_each_key_independently() {
-        let counter = SeqCounter::default();
-        assert_eq!(counter.next("a"), 0);
-        assert_eq!(counter.next("a"), 1);
-        assert_eq!(counter.next("b"), 0);
     }
 }

@@ -1,65 +1,51 @@
 # Exit codes
 
-`orno` follows the Unix convention: exit `0` on success, non-zero on failure. The exact non-zero value depends on the subcommand and the failure category.
+`orno` exits `0` on success and non-zero on failure. The value depends on the subcommand and the failure.
 
-## `orno run`
+## orno run
 
-| Exit code | Condition                                                                                                                                                                          |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `0`       | Pipeline loaded and executed; the final `run_finished` event reports `ok: true`.                                                                                                   |
-| `1`       | One or more nodes reported `ok: false`; the pipeline failed to load or validate (`PipelineError`); env or secrets resolution failed; or the engine returned `Err`. |
-| `130`     | Run interrupted by SIGINT (Ctrl-C). A `run_finished` envelope with `ok: false` and `failed_nodes: ["<interrupted>"]` is emitted, record tapes are flushed and the `--record-bundle` file is assembled best-effort, and MCP servers are drained (bounded at 5 seconds) before the process exits. |
-| `143`     | Run terminated by SIGTERM (CI runners and container runtimes send it to stop a job); same drain path as SIGINT. |
+| Exit code | Condition                                                                                                                                              |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `0`       | `run()` returned (or resolved to nothing) within budget: the final `run_finished` has `ok: true`.                                                       |
+| `1`       | Anything else: `run()` threw, returned non-JSON, or broke a run budget (`run_finished.error` says why). The pipeline failed to load, `plan()` threw, or the spec failed validation. Env or secrets resolution failed. A sandbox cannot be set up (`bwrap` missing). The `--record` target exists. An MCP server failed to start or handshake. Stdout closed mid-run. |
+| `2`       | Command-line usage error (missing argument, unknown flag), printed by clap.                                                                            |
+| `130`     | SIGINT. Emits `run_finished` with `ok: false` and `failed_nodes: ["<interrupted>"]`, aborts the script, and drains MCP servers (bounded at 5 s) before exiting. |
+| `143`     | SIGTERM, which CI runners and container runtimes send to stop a job. Same path as SIGINT.                                                              |
 
-A second SIGINT or SIGTERM during the drain skips the rest of the graceful shutdown: `orno` stops waiting for MCP servers, kills their process groups, and exits at once. The exit code still comes from the first signal. With `--record-bundle`, an interrupted run writes the bundle from the tapes flushed so far before the MCP drain starts, so a second signal does not lose it.
+A run exits `0` when `run()` returns, even if calls it caught with `try`/`catch` failed (`failed_nodes` is then non-empty) or a command it checked itself exited non-zero.
 
-When a run has started, `run_finished` is emitted for every outcome above, including MCP handshake failures and `vars:` render failures. Failures that happen before the run starts (the file cannot be read, the YAML does not parse or validate, secrets do not resolve, a `--record-tape` or `--record-tool-tape` target already exists) emit no events: stdout stays empty and the error goes to stderr.
+A second SIGINT or SIGTERM during the drain stops the wait for MCP servers, kills their process groups, and exits at once. The exit code still comes from the first signal.
 
-`--record-tape` and `--record-tool-tape` create the file with `create_new`: an existing path is an error, not overwritten. A run that fails or is interrupted before the engine starts removes the record files it created, so a rerun does not trip over them. (The `--help` text says "creates or truncates", but that wording is out of date.)
+Once the run has started, `run_finished` is emitted for every outcome above, including an MCP handshake failure (then without `error`). Failures before that emit no events: stdout stays empty and the message goes to stderr as `error: ...`. `--record` creates its file with `create_new`, so an existing path is an error and nothing is overwritten.
 
-## `orno replay`
+## orno replay
 
-| Exit code | Condition                                                                                              |
-| --------- | ------------------------------------------------------------------------------------------------------ |
-| `0`       | Bundle loaded and replay completed; the final `run_finished` event reports `ok: true`.                  |
-| non-zero  | Bundle file missing or malformed, or replay encountered a tape miss. Tape misses are **never** a fallback to the live API — they always surface as failures.   |
+| Exit code | Condition                                                                                                                       |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `0`       | The recording replayed to `run_finished` with `ok: true`.                                                                       |
+| `1`       | The recording is missing or malformed, the script's hash differs from the recorded one, or a call has no match (`run_finished.error.kind: "replay_miss"`). Replay never falls back to a live call. |
+| `130`, `143` | Interrupted, as for `run`.                                                                                                   |
 
-Per-node replay-miss failures surface on `node_finished` events **and** on the process exit code (exit `1`), the same as in `orno run`.
+## orno validate and orno plan
 
-## `orno validate`
+| Exit code | Condition                                                                                                  |
+| --------- | ---------------------------------------------------------------------------------------------------------- |
+| `0`       | The pipeline loaded, `plan()` returned, and the spec passed validation. `plan` also printed the spec.     |
+| `1`       | The file is unreadable, an import is rejected, `plan()` threw or timed out, a declared `env` name has no value, or validation failed. Nothing is printed to stdout. |
+| `2`       | Usage error.                                                                                               |
 
-| Exit code | Condition                                                                                              |
-| --------- | ------------------------------------------------------------------------------------------------------ |
-| `0`       | Pipeline loaded and passed semantic validation.                                                        |
-| non-zero  | Any `PipelineError` — file not found, YAML parse error, validation failure, undefined agent reference. |
+`validate` is a pre-flight check. Warnings print to stderr and do not change the exit code. It cannot see failures that only happen when the run starts: an unknown `provider`, file tools without `roots`, a missing `run` export, a missing secret value, a missing `bwrap`.
 
-`orno validate` is a quick pre-flight check. Pair it with `orno plan` for a fuller pre-spend audit.
+## orno schema, types and completions
 
-## `orno plan`
-
-| Exit code | Condition                                                                                                                                                |
-| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `0`       | Pipeline loaded, validated, and is spendable. One `plan_node` line per node and a single `plan_summary` line have been emitted on stdout.                 |
-| non-zero  | Pipeline failed to load or validate. No `plan_*` lines are emitted on a non-zero exit.                                                                    |
-
-`orno plan` performs no LLM calls, no network, and no tool execution, so a `0` exit is a clean signal that the pipeline is *structurally* approvable. Whether the *intent* is approvable is what the human reviewer decides.
-
-## `orno schema`
-
-| Exit code | Condition                                                  |
-| --------- | ---------------------------------------------------------- |
-| `0`       | JSON Schema written to stdout.                             |
-| non-zero  | Internal serialization failure (should not occur).         |
-
-## `orno completions`
-
-| Exit code | Condition                                                                            |
-| --------- | ------------------------------------------------------------------------------------ |
-| `0`       | Completion script written to stdout.                                                 |
-| non-zero  | Unknown shell argument; clap will print a usage message before the non-zero exit.    |
+| Exit code | Condition                                                            |
+| --------- | -------------------------------------------------------------------- |
+| `0`       | Output written to stdout.                                            |
+| `2`       | `completions` got an unknown shell, and clap prints a usage message. |
+| `1`       | Internal serialization failure (should not occur).                   |
 
 ## See also
 
-- [CLI](cli.md): every subcommand and its flags.
-- [Events](events.md): the wire format that carries node-level pass/fail beyond the process exit code.
-- [Errors](errors.md): typed error enums behind non-zero exits.
+- [CLI](cli.md): every subcommand and flag.
+- [Events](events.md): per-call pass or fail beyond the exit code.
+- [Errors](errors.md): the typed errors behind non-zero exits.

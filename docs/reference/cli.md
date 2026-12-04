@@ -1,6 +1,6 @@
 # CLI reference
 
-The `orno` binary has six subcommands. Every subcommand exits `0` on success and non-zero on failure. See [exit codes](exit-codes.md) for what each non-zero value means.
+The `orno` binary has seven subcommands. Every subcommand exits `0` on success and non-zero on failure. See [exit codes](exit-codes.md).
 
 ```
 orno <COMMAND> [OPTIONS]
@@ -8,134 +8,145 @@ orno <COMMAND> [OPTIONS]
 
 `orno --help` and `orno <command> --help` print the same surface this page documents.
 
-## `orno run`
+| Command                       | Purpose                                                        |
+| ----------------------------- | -------------------------------------------------------------- |
+| [`run`](#orno-run)            | Execute a pipeline.                                            |
+| [`replay`](#orno-replay)      | Re-run a recorded run with no model, network or commands.      |
+| [`validate`](#orno-validate)  | Evaluate `plan()` and check the spec.                          |
+| [`plan`](#orno-plan)          | Print the validated spec as JSON.                              |
+| [`schema`](#orno-schema)      | Print the JSON Schema of the spec.                             |
+| [`types`](#orno-types)        | Print TypeScript declarations for pipeline scripts.            |
+| [`completions`](#orno-completions) | Print shell completions.                                  |
 
-Execute a pipeline.
+The `<PIPELINE>` argument is a [JS pipeline](pipeline-js.md). It must end in `.js` or `.mjs`. Any other path, a YAML pipeline included, is refused before it is read.
+
+## orno run
+
+Load the pipeline, call `plan()`, validate the spec, then call `run()`.
 
 ```
 orno run <PIPELINE> [OPTIONS]
 ```
 
-| Argument     | Required | Description                                                                                                          |
-| ------------ | -------- | -------------------------------------------------------------------------------------------------------------------- |
-| `<PIPELINE>` | yes      | Path to the pipeline YAML file. Loaded, validated, and executed.                                                     |
+| Flag                              | Value     | Description                                                                                                                                                              |
+| --------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `-e`, `--env <KEY=VAL>`           | `KEY=VAL` | Value for a name in the script's `export const env`. Repeatable, and the last flag wins. Refused for names in `export const secrets`, because argv leaks into shell history. A name the script does not declare is ignored. |
+| `--env-file <PATH>`               | path      | Dotenv file with values for the declared `env` names. Repeatable, and later files shadow earlier ones. A binding whose name is declared in `secrets` is routed there instead. |
+| `--secrets-file <PATH>`           | path      | Dotenv file with values for the declared secrets. Repeatable, and later files shadow earlier ones. A key that is not declared in `secrets` is an error.                       |
+| `-v`, `--verbose`                 | flag      | Bumps tracing to `debug` (unless `RUST_LOG` is set) and lifts the default `--stderr-tail-bytes` from 2 KB to 64 KB.                                                      |
+| `--stderr-tail-bytes <BYTES>`     | integer   | Cap on captured stderr in failure diagnostics, and on similar bounded excerpts (event excerpts, `SetState` payloads, error text). Default `2048`, `65536` with `--verbose`. An explicit value always wins. |
+| `--max-node-output-bytes <BYTES>` | integer   | Cap on a command's captured `stdout` and `stderr`, per stream. Default 8 MiB. Past the cap the prefix is kept, the child keeps running, and one `node_output_truncated` event is emitted per stream. |
+| `--max-parallel <N>`              | integer   | Most `ctx.agent` / `ctx.cmd` calls in flight at once, and the rest wait in call order. Default 4. `0` is treated as 1.                                                      |
+| `--record <PATH>`                 | path      | Write every agent and command call to this file for `orno replay` and `--resume`. Fails if the file exists. The file is created with mode 0600.                          |
+| `--resume <PATH>`                 | path      | Answer calls from this recording while each call's id and request hash match, then run live from the first miss. Keeps the recorded run id and clock. Add `--record` to save the combined run. |
 
-| Flag                                | Value     | Description                                                                                                                                                                                                                                                                                                                       |
-| ----------------------------------- | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `-e`, `--env <KEY=VAL>`             | `KEY=VAL` | Inline binding for the `env.*` template namespace. Repeatable, and the last flag wins on a duplicate key. Refused for names declared in the pipeline's `secrets:` block, because `argv` leaks into shell history. Use `--secrets-file` for credentials.                                                                           |
-| `--env-file <PATH>`                 | path      | Dotenv file merged into the `env.*` template namespace. Repeatable, and later files shadow earlier ones. A binding whose name appears in the pipeline's `secrets:` block is routed into `secrets.*` instead. Name-based classification cannot be downgraded by source.                                                          |
-| `--secrets-file <PATH>`             | path      | Dotenv file merged into the `secrets.*` template namespace. Repeatable, and later files shadow earlier ones.                                                                                                                                                                                                                      |
-| `-v`, `--verbose`                   | flag      | Verbose diagnostics. Bumps tracing to `debug` (unless `RUST_LOG` is already set) and lifts the default `--stderr-tail-bytes` cap from 2 KB to 64 KB.                                                                                                                                                                              |
-| `--stderr-tail-bytes <BYTES>`       | integer   | Cap on captured stderr in failure diagnostics. It also bounds similar payloads: `LlmFailure.body_excerpt`, MCP excerpts, `SetState` payloads. Default `2048` in normal mode, `65536` with `--verbose`. An explicit value here always wins.                                                                                       |
-| `--max-node-output-bytes <BYTES>`   | integer   | Cap on a `kind: shell` node's captured `stdout` and `stderr`, per stream. Default 8 MiB. Past the cap the captured prefix is kept, the child keeps running, and one `node_output_truncated` event is emitted per overflowed stream. Distinct from `--stderr-tail-bytes`, which caps log excerpts. |
-| `--record-tape <PATH>`              | path      | Write every LLM request/response pair to a tape file for later replay. Creates the file and fails if it already exists. Mutually exclusive with `--replay-tape` and `--record-bundle`.                                                                                                                                                                       |
-| `--replay-tape <PATH>`              | path      | Replay LLM calls from a tape instead of hitting the live API. A tape miss is a hard error, with no live-API fallback. Mutually exclusive with `--record-tape` and `--record-bundle`.                                                                                                                                                  |
-| `--record-tool-tape <PATH>`         | path      | Write every tool/MCP call result to a tape file. Creates the file and fails if it already exists. Mutually exclusive with `--replay-tool-tape` and `--record-bundle`.                                                                                                                                                                                        |
-| `--replay-tool-tape <PATH>`         | path      | Replay tool/MCP calls from a tape instead of executing them live. A tape miss is a hard error. Mutually exclusive with `--record-tool-tape` and `--record-bundle`.                                                                                                                                                                |
-| `--record-bundle <PATH>`            | path      | Record the full run (LLM tape + tool tape + the pipeline YAML itself) into a single bundle for replay with `orno replay`. Mutually exclusive with the four individual tape flags.                                                                                                                                                 |
+Dotenv files (`--env-file`, `--secrets-file`) must not be readable by group or others on Unix: use `chmod 600`. The dialect is `KEY=VAL` lines, `#` comments, an optional `export ` prefix, and single or double quotes with no escape processing and no `$VAR` expansion.
+
+Order of work: load and `plan()`, validate, resolve secrets, check agent endpoints, prepare sandboxes (needs `bwrap`), open `--resume` and create `--record`, build the LLM transport, start MCP servers, run. A failure up to the MCP step emits no events: stdout stays empty and the error goes to stderr. After that the run emits `run_started` ... `run_finished`.
 
 ### Streams
 
-`orno run` writes to two streams:
+- **stdout**: [`EventEnvelope`](events.md) NDJSON. Downstream tools consume this.
+- **stderr**: `tracing` JSON logs, including the script's `console.*` output, plus a final `error: ...` line on failure.
 
-- **stdout**: `EventEnvelope` NDJSON, the user-facing event log. Downstream tools consume this.
-- **stderr**: `tracing` JSON, internal observability. Log pipelines consume this.
-
-Both streams use RFC 3339 UTC timestamps, so you can join them on wall clock without parsing `seq`. Don't pipe stderr into the same consumer as stdout, because the two have different schemas.
+Both use RFC 3339 UTC timestamps, so they join on wall clock. Do not feed them to one consumer: the schemas differ.
 
 ### Examples
 
 ```bash
-# basic run with a pipeline argument
-orno run examples/hello/pipeline.yaml
+# run a pipeline with an env binding and a secrets file
+orno run examples/hello/pipeline.js -e TICKET=482 --secrets-file .env.secrets
 
-# pass an env binding and a secrets file
-orno run pipeline.yaml -e PR_NUMBER=482 --secrets-file .env.secrets
+# record a run, then resume after a crash and save the combined run
+orno run pipeline.js --record run.ndjson
+orno run pipeline.js --resume run.ndjson --record run2.ndjson
 
-# record a bundle for later replay
-orno run pipeline.yaml --record-bundle run.ndjson
-
-# verbose diagnostics
-orno run pipeline.yaml -v
+# two calls at a time, verbose diagnostics
+orno run pipeline.js --max-parallel 2 -v
 ```
 
-## `orno replay`
+## orno replay
 
-Re-execute a recorded run from a bundle. No live LLM calls, no network, no MCP server spawning. Every external interaction is served from the bundle's tapes.
+Re-run a recorded run. No LLM calls, no network, no MCP servers, no commands: every call is answered from the recording.
 
 ```
-orno replay <BUNDLE>
+orno replay <RECORDING> [--script <PATH>]
 ```
 
-| Argument   | Required | Description                                                  |
-| ---------- | -------- | ------------------------------------------------------------ |
-| `<BUNDLE>` | yes      | Bundle file written by a prior `orno run --record-bundle`.   |
+| Argument / flag   | Required | Description                                                                                                       |
+| ----------------- | -------- | ----------------------------------------------------------------------------------------------------------------- |
+| `<RECORDING>`     | yes      | A file written by `orno run --record`.                                                                            |
+| `--script <PATH>` | no       | The pipeline file, when it is not at the path the recording names. Its BLAKE3 hash must equal the recorded one.   |
 
-A tape miss during replay produces `LlmFailure::ReplayMiss` (for LLM calls) or `ToolError::Invocation` (for tool/MCP calls), surfaces as `node_finished { ok: false }`, and exits non-zero. There is no fallback to the live API.
+The recorded `env` values are used, secrets are masked, and the recorded run id and clock are reused. A call the recording cannot answer ends the run with `run_finished.error.kind: "replay_miss"` and exit `1`. Replay never falls back to a live call. See [Recording, replay and resume](pipeline-js.md#recording-replay-and-resume).
 
 ```bash
 orno replay run.ndjson
 ```
 
-## `orno validate`
+## orno validate
 
-Load and validate a pipeline without executing it. Checks tool names against the registered set, agent and MCP server references, budget fields, and the DAG structure.
-
-```
-orno validate <PIPELINE>
-```
-
-| Argument     | Required | Description                            |
-| ------------ | -------- | -------------------------------------- |
-| `<PIPELINE>` | yes      | Path to the pipeline YAML file.        |
-
-Exits `0` if the pipeline is loadable and structurally valid, non-zero on any `PipelineError`. No events are emitted, and failures print to stderr.
-
-## `orno plan`
-
-Static preview of a pipeline. No LLM calls, no network, no tool execution. Emits one `plan_node` line per node, then a single `plan_summary` line, all on stdout as NDJSON.
+Evaluate `plan()` and run the full spec validation without running anything.
 
 ```
-orno plan <PIPELINE>
+orno validate <PIPELINE> [-e KEY=VAL]... [--env-file PATH]...
 ```
 
-| Argument     | Required | Description                            |
-| ------------ | -------- | -------------------------------------- |
-| `<PIPELINE>` | yes      | Path to the pipeline YAML file.        |
+`-e` and `--env-file` behave as in [`orno run`](#orno-run) and are the only options. On success it prints `ok: agents=<n> mcp_servers=<n> commands=<n>` to stdout. Warnings print to stderr as `warning: ...`. On failure it prints the errors to stderr and exits `1`. No events are emitted, no secret needs a value, and `bwrap` is not needed.
 
-A reviewer can audit the worst-case ceiling (declared tools, declared effects, max tokens, max tool calls, MCP dependencies) before any spend is authorized. The exit code is `0` if and only if the pipeline loads, validates, and is spendable.
+A declared `env` name with no value is an error, since `plan()` may read it. What `validate` cannot see: unknown `provider` names, missing `roots` for file tools, and a missing `run` export. Those fail at run time.
+
+## orno plan
+
+Write the validated spec that `plan()` returned.
+
+```
+orno plan <PIPELINE> [-e KEY=VAL]... [--env-file PATH]...
+```
+
+Same options as `validate`. Stdout is one pretty-printed JSON document: keys sorted, defaults filled in, secrets shown as `{"$secret": "NAME"}`, never as values. Two runs print the same bytes, so the output is safe to diff or snapshot. No LLM call, network or tool execution happens. A reviewer can read the declared tools, effects, token and call ceilings, and MCP dependencies before any spend is authorized.
 
 ```bash
-orno plan examples/hello/pipeline.yaml
+orno plan examples/hello/pipeline.js
 ```
 
-## `orno schema`
+## orno schema
 
-Print the pipeline JSON Schema (the canonical wire-format spec) to stdout.
+The JSON Schema of the spec `plan()` returns, on stdout.
 
 ```
 orno schema
 ```
 
-It takes no arguments. The output is the JSON Schema generated from the in-tree types, and it is the source of truth for the YAML grammar. When it disagrees with [`pipeline-yaml.md`](pipeline-yaml.md), the schema wins.
-
-The repository's `schemas/pipeline.schema.json` is regenerated from this command:
+It takes no arguments. The output is generated from the in-tree types and is the source of truth for field shapes. The repository copy is regenerated with:
 
 ```bash
-cargo run -p orno-cli -- schema > schemas/pipeline.schema.json
+cargo run -p orno -- schema > schemas/pipeline.schema.json
 ```
 
-## `orno completions`
+## orno types
 
-Emit shell completions to stdout.
+Emit the TypeScript declarations for pipeline scripts.
+
+```
+orno types
+```
+
+```bash
+orno types > orno.d.ts
+```
+
+The file declares the `orno` module, `PlanCtx`, `RunCtx`, `AgentResult`, `CmdResult`, `OrnoError` and every spec type. See [Editor support](pipeline-js.md#editor-support).
+
+## orno completions
+
+Print shell completions to stdout.
 
 ```
 orno completions <SHELL>
 ```
 
-| Argument  | Required | Description                                                                |
-| --------- | -------- | -------------------------------------------------------------------------- |
-| `<SHELL>` | yes      | One of `bash`, `zsh`, `fish`, `elvish`, `powershell`.                      |
+`<SHELL>` is one of `bash`, `elvish`, `fish`, `powershell`, `zsh`.
 
 ```bash
 orno completions bash > /etc/bash_completion.d/orno
@@ -145,7 +156,5 @@ orno completions fish > ~/.config/fish/completions/orno.fish
 
 ## See also
 
-- [Exit codes](exit-codes.md): what each non-zero exit means.
-- [Environment variables](env-vars.md): variables `orno` reads.
-- [Events](events.md): wire format of the NDJSON stream emitted by `orno run`.
-- [Pipeline YAML](pipeline-yaml.md): the input grammar for `<PIPELINE>` arguments.
+- [Pipeline JS](pipeline-js.md): the file format `<PIPELINE>` takes.
+- [Exit codes](exit-codes.md), [environment variables](env-vars.md), [events](events.md).

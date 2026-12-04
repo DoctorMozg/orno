@@ -8,7 +8,7 @@ pub mod tape;
 #[cfg(test)]
 pub(crate) mod trace_capture;
 
-pub use tape::{DuplicateTapeEntry, SeqCounter, TapeFile, TapeIndex, read_tape};
+pub use tape::{TapeFile, read_tape};
 
 /// Serialize a `serde_json::Value` with object keys sorted at every level.
 /// Tape keys hash this form, so a `schemars` bump that reorders tool-schema

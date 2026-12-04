@@ -16,6 +16,7 @@ use tracing_subscriber::fmt::time::UtcTime;
 
 use crate::cli::{Cli, Command};
 use crate::commands::Interrupted;
+use orno_core::execution::{DEFAULT_MAX_PARALLEL_CALLS, RunnerConfig};
 
 /// Default cap on captured stderr in failure WARNs when `--verbose`
 /// is passed without an explicit `--stderr-tail-bytes`. Verbose mode
@@ -23,19 +24,11 @@ use crate::commands::Interrupted;
 /// surface; the higher cap matches the intent.
 const VERBOSE_DEFAULT_TAIL_BYTES: usize = 65_536;
 
-/// Default per-stream cap on a `kind: shell` node's captured stdout
-/// or stderr when the operator does not pass `--max-node-output-bytes`.
-/// Mirrors `EngineConfig::default().max_node_output_bytes`. Kept here
-/// so the CLI can distinguish "operator passed `0` to disable the cap"
-/// (still surfaced as `0` to the engine) from "operator omitted the
-/// flag" (use this default).
-const DEFAULT_MAX_NODE_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
-
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
     let args = Cli::parse();
 
-    // Verbose flag is read once here so tracing init and the engine
+    // Verbose flag is read once here so tracing init and the runner
     // config see the same value. Other subcommands ignore it.
     let verbose = matches!(&args.command, Command::Run { verbose: true, .. });
     init_tracing(verbose);
@@ -70,36 +63,40 @@ async fn dispatch(args: Cli) -> Result<()> {
             verbose,
             stderr_tail_bytes,
             max_node_output_bytes,
-            record_tape,
-            replay_tape,
-            record_tool_tape,
-            replay_tool_tape,
-            record_bundle,
+            max_parallel,
+            record,
+            resume,
         } => {
             let flags = commands::run::RunFlags {
                 inline_env: env,
                 env_files: env_file,
                 secrets_files: secrets_file,
-                verbose,
                 max_output_bytes: stderr_tail_bytes.unwrap_or(if verbose {
                     VERBOSE_DEFAULT_TAIL_BYTES
                 } else {
                     2048
                 }),
                 max_node_output_bytes: max_node_output_bytes
-                    .unwrap_or(DEFAULT_MAX_NODE_OUTPUT_BYTES),
-                record_tape,
-                replay_tape,
-                record_tool_tape,
-                replay_tool_tape,
-                record_bundle,
+                    .unwrap_or(RunnerConfig::default().max_node_output_bytes),
+                max_parallel_calls: max_parallel.map_or(DEFAULT_MAX_PARALLEL_CALLS, |n| {
+                    usize::try_from(n).unwrap_or(usize::MAX)
+                }),
+                record,
+                resume,
             };
-            commands::run::run(&pipeline, flags).await
+            commands::run::run_script(&pipeline, flags).await
         },
-        Command::Replay { bundle } => commands::replay::run(&bundle).await,
-        Command::Validate { pipeline } => commands::validate::run(&pipeline),
-        Command::Plan { pipeline } => commands::plan::run(&pipeline),
+        Command::Replay { recording, script } => {
+            commands::replay::run(&recording, script.as_deref()).await
+        },
+        Command::Validate { pipeline, env } => {
+            commands::validate::run(&pipeline, &commands::run::RunFlags::from(env))
+        },
+        Command::Plan { pipeline, env } => {
+            commands::plan::run(&pipeline, &commands::run::RunFlags::from(env))
+        },
         Command::Schema => commands::schema::run(),
+        Command::Types => commands::types::run(),
         Command::Completions { shell } => commands::completions::run(shell),
     }
 }

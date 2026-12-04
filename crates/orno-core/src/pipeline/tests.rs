@@ -1,0 +1,480 @@
+//! Cross-field validation of a `plan()` result, driven through
+//! `PipelineSpec::from_plan_value` so each case reads like a pipeline.
+
+#![allow(clippy::needless_pass_by_value)] // json! literals are cheapest to pass by value
+
+use rstest::rstest;
+use serde_json::{Value, json};
+
+use super::{PipelineSpec, checks};
+
+fn policy() -> Value {
+    json!({
+        "max_iterations": 3, "max_total_tokens": 1000, "max_tool_calls": 5,
+        "max_subagent_depth": 0, "allow_mutations": false, "allow_network": false,
+        "on_parse_error": "fail"
+    })
+}
+
+fn agent(tools: &[&str]) -> Value {
+    json!({ "model": "m", "provider": "openai", "allowed_tools": tools, "policy": policy() })
+}
+
+fn agent_with(tools: &[&str], policy_patch: Value) -> Value {
+    let mut cfg = agent(tools);
+    for (key, value) in policy_patch.as_object().expect("patch is an object") {
+        cfg["policy"][key] = value.clone();
+    }
+    cfg
+}
+
+fn spec(agents: Value, mcp_servers: Value) -> Value {
+    json!({
+        "budget": { "max_agent_calls": 2, "timeout_secs": 60 },
+        "agents": agents,
+        "mcp_servers": mcp_servers,
+    })
+}
+
+fn stdio() -> Value {
+    json!({ "transport": "stdio", "command": ["srv"] })
+}
+
+fn check(value: Value) -> Result<PipelineSpec, String> {
+    PipelineSpec::from_plan_value(value, &[]).map_err(|e| e.to_string())
+}
+
+fn rejection(value: Value) -> String {
+    check(value).expect_err("spec must be rejected")
+}
+
+#[rstest]
+#[case::stdio_without_command(
+    json!({ "transport": "stdio", "command": [] }),
+    "stdio transport requires a non-empty `command:` argv"
+)]
+#[case::stdio_zero_timeout(
+    json!({ "transport": "stdio", "command": ["srv"], "call_timeout_secs": 0 }),
+    "`call_timeout_secs` must be greater than zero"
+)]
+#[case::http_zero_timeout(
+    json!({ "transport": "http", "url": "https://mcp.example", "call_timeout_secs": 0 }),
+    "`call_timeout_secs` must be greater than zero"
+)]
+#[case::plain_http_remote(
+    json!({ "transport": "http", "url": "http://mcp.example" }),
+    "only allowed for loopback"
+)]
+#[case::unsupported_scheme(
+    json!({ "transport": "http", "url": "ftp://mcp.example" }),
+    "scheme `ftp` not permitted"
+)]
+#[case::https_to_metadata_ip(
+    json!({ "transport": "http", "url": "https://169.254.169.254/" }),
+    "blocked range"
+)]
+fn bad_mcp_server_is_rejected_by_name(#[case] server: Value, #[case] needle: &str) {
+    let err = rejection(spec(json!({}), json!({ "broken": server })));
+    assert!(
+        err.contains("mcp_servers.`broken`") && err.contains(needle),
+        "{err}"
+    );
+}
+
+#[rstest]
+#[case::loopback_http("http://localhost:8080/mcp")]
+#[case::loopback_ip("http://127.0.0.1:8080/mcp")]
+#[case::remote_https("https://mcp.example/mcp")]
+fn acceptable_mcp_urls_pass(#[case] url: &str) {
+    check(spec(
+        json!({}),
+        json!({ "ok": { "transport": "http", "url": url } }),
+    ))
+    .expect("url is acceptable");
+}
+
+#[rstest]
+#[case::webfetch_needs_network("WebFetch", (false, false, false), "allow_network is false")]
+#[case::edit_needs_mutations("Edit", (false, false, false), "allow_mutations is false")]
+#[case::bash_needs_network("Bash", (true, false, false), "allow_network is false")]
+#[case::setstate_needs_context_writes("SetState", (false, false, false), "allow_context_writes is false")]
+#[case::unknown_tool("Teleport", (true, true, true), "not a known builtin")]
+#[case::mcp_tool_needs_mutations("mcp.srv.x", (false, true, false), "allow_mutations is false")]
+#[case::mcp_tool_needs_network("mcp.srv.x", (true, false, false), "allow_network is false")]
+fn tool_gates_and_names_are_checked(
+    #[case] tool: &str,
+    #[case] (mutations, network, context_writes): (bool, bool, bool),
+    #[case] expected: &str,
+) {
+    let cfg = agent_with(
+        &[tool],
+        json!({
+            "allow_mutations": mutations, "allow_network": network,
+            "allow_context_writes": context_writes, "unconfined_shell": true,
+        }),
+    );
+    let err = rejection(spec(json!({ "a": cfg }), json!({ "srv": stdio() })));
+    assert!(
+        err.contains(&format!("`{tool}`")) && err.contains(expected),
+        "{err}"
+    );
+}
+
+#[rstest]
+#[case::empty_tool("mcp.srv.")]
+#[case::empty_server("mcp..x")]
+#[case::missing_tool("mcp.srv")]
+#[case::empty_inner_segment("mcp.srv..x")]
+fn malformed_mcp_reference_is_rejected(#[case] tool: &str) {
+    let cfg = agent_with(
+        &[tool],
+        json!({ "allow_mutations": true, "allow_network": true }),
+    );
+    let err = rejection(spec(json!({ "a": cfg }), json!({ "srv": stdio() })));
+    assert!(err.contains(tool), "{err}");
+}
+
+#[test]
+fn mcp_tool_naming_an_undeclared_server_is_rejected() {
+    let cfg = agent_with(
+        &["mcp.ghost.x"],
+        json!({ "allow_mutations": true, "allow_network": true }),
+    );
+    let err = rejection(spec(json!({ "a": cfg }), json!({})));
+    assert!(err.contains("undeclared MCP server `ghost`"), "{err}");
+}
+
+#[test]
+fn mcp_tool_names_may_contain_dots() {
+    let cfg = agent_with(
+        &["mcp.srv.a.b"],
+        json!({ "allow_mutations": true, "allow_network": true }),
+    );
+    check(spec(json!({ "a": cfg }), json!({ "srv": stdio() }))).expect("dotted tool name");
+}
+
+#[rstest]
+#[case::iterations("max_iterations", 0, "max_iterations must be > 0")]
+#[case::tokens("max_total_tokens", 0, "max_total_tokens must be > 0")]
+fn zero_budgets_are_rejected(#[case] field: &str, #[case] value: u64, #[case] expected: &str) {
+    let cfg = agent_with(&[], json!({ field: value }));
+    let err = rejection(spec(json!({ "a": cfg }), json!({})));
+    assert!(err.contains("agent `a`") && err.contains(expected), "{err}");
+}
+
+#[test]
+fn tools_with_a_zero_tool_call_budget_are_rejected() {
+    let cfg = agent_with(&["Read"], json!({ "max_tool_calls": 0 }));
+    let err = rejection(spec(json!({ "a": cfg }), json!({})));
+    assert!(err.contains("max_tool_calls is 0"), "{err}");
+}
+
+#[test]
+fn every_problem_is_reported_in_one_run() {
+    let cfg = agent_with(&["Teleport"], json!({ "max_iterations": 0 }));
+    let err = rejection(spec(
+        json!({ "a": cfg }),
+        json!({ "bad": { "transport": "stdio", "command": [] } }),
+    ));
+    assert!(err.contains("3 errors:"), "{err}");
+}
+
+#[rstest]
+#[case::summarize_without_cap("summarize", None, true)]
+#[case::summarize_with_cap("summarize", Some(1000), false)]
+#[case::truncate_without_cap("truncate", None, false)]
+fn summarize_needs_a_history_cap(
+    #[case] strategy: &str,
+    #[case] cap: Option<u64>,
+    #[case] rejected: bool,
+) {
+    let patch = json!({ "on_history_overflow": strategy, "max_message_history_bytes": cap });
+    let result = check(spec(json!({ "a": agent_with(&[], patch) }), json!({})));
+    match (result, rejected) {
+        (Err(err), true) => assert!(
+            err.contains("`a`") && err.contains("max_message_history_bytes"),
+            "{err}"
+        ),
+        (Ok(_), false) => {},
+        (other, _) => panic!("unexpected result: {other:?}"),
+    }
+}
+
+#[rstest]
+#[case::domains(json!({ "allowed_domains": ["api.test"] }), Some("`allowed_domains`"))]
+#[case::roots(json!({ "roots": ["."] }), Some("`roots`"))]
+#[case::both(json!({ "allowed_domains": ["api.test"], "roots": ["."] }), Some("`allowed_domains` and `roots`"))]
+#[case::acknowledged(json!({ "allowed_domains": ["api.test"], "roots": ["."], "unconfined_shell": true }), None)]
+#[case::no_confinement(json!({}), None)]
+fn bash_next_to_confinement_needs_unconfined_shell(
+    #[case] patch: Value,
+    #[case] rejected_for: Option<&str>,
+) {
+    let mut patch = patch;
+    patch["allow_mutations"] = json!(true);
+    patch["allow_network"] = json!(true);
+    let result = check(spec(
+        json!({ "a": agent_with(&["Bash"], patch) }),
+        json!({}),
+    ));
+    match (result, rejected_for) {
+        (Ok(_), None) => {},
+        (Err(err), Some(what)) => assert!(
+            err.contains("`a`") && err.contains(what) && err.contains("unconfined_shell"),
+            "{err}"
+        ),
+        (other, _) => panic!("unexpected result: {other:?}"),
+    }
+}
+
+#[rstest]
+#[case::read("Read")]
+#[case::write("Write")]
+#[case::edit("Edit")]
+#[case::bash("Bash")]
+fn several_roots_are_accepted_for_the_jailed_tools(#[case] tool: &str) {
+    let cfg = agent_with(
+        &[tool],
+        json!({ "roots": ["/a", "/b"], "allow_mutations": true, "allow_network": true, "unconfined_shell": true }),
+    );
+    check(spec(json!({ "a": cfg }), json!({}))).expect("every root is enforced");
+}
+
+#[rstest]
+#[case::escape("/work/../etc")]
+#[case::relative("../outside")]
+fn parent_dir_in_roots_is_rejected(#[case] root: &str) {
+    let cfg = agent_with(&[], json!({ "roots": [root] }));
+    let err = rejection(spec(json!({ "a": cfg }), json!({})));
+    assert!(err.contains("contains `..`"), "{err}");
+}
+
+#[rstest]
+#[case::split_across_servers(&["srv", "srv_a"], ["mcp.srv.a_b", "mcp.srv_a.b"])]
+#[case::dotted_tool_on_one_server(&["srv"], ["mcp.srv.a.b", "mcp.srv.a_b"])]
+fn colliding_wire_names_are_rejected(#[case] servers: &[&str], #[case] tools: [&str; 2]) {
+    let mcp: serde_json::Map<String, Value> = servers
+        .iter()
+        .map(|s| ((*s).to_string(), stdio()))
+        .collect();
+    let cfg = agent_with(
+        &tools,
+        json!({ "allow_mutations": true, "allow_network": true }),
+    );
+    let err = rejection(spec(json!({ "a": cfg }), Value::Object(mcp)));
+    assert!(err.contains("both map to tool name"), "{err}");
+}
+
+#[test]
+fn server_names_where_one_prefixes_the_other_are_rejected() {
+    let err = rejection(spec(
+        json!({}),
+        json!({ "foo": stdio(), "foo_bar": stdio() }),
+    ));
+    assert!(err.contains("underscore-prefix"), "{err}");
+}
+
+mod delegation {
+    use super::*;
+
+    fn parent_and_child(parent_patch: Value, child_patch: Value, child_roots: Value) -> Value {
+        let mut parent_patch = parent_patch;
+        parent_patch["max_subagent_depth"] = parent_patch
+            .get("max_subagent_depth")
+            .cloned()
+            .unwrap_or(json!(2));
+        let mut child_patch = child_patch;
+        if !child_roots.is_null() {
+            child_patch["roots"] = child_roots;
+        }
+        spec(
+            json!({
+                "parent": agent_with(&["subagent.child"], parent_patch),
+                "child": agent_with(&[], child_patch),
+            }),
+            json!({}),
+        )
+    }
+
+    #[test]
+    fn unknown_child_is_rejected() {
+        let cfg = agent_with(&["subagent.ghost"], json!({ "max_subagent_depth": 1 }));
+        let err = rejection(spec(json!({ "a": cfg }), json!({})));
+        assert!(err.contains("undeclared agent `ghost`"), "{err}");
+    }
+
+    #[rstest]
+    #[case::mutations(json!({ "allow_mutations": true }), "allow_mutations")]
+    #[case::network(json!({ "allow_network": true }), "allow_network")]
+    #[case::context_writes(json!({ "allow_context_writes": true }), "allow_context_writes")]
+    fn a_more_permissive_child_is_rejected(#[case] child: Value, #[case] flag: &str) {
+        let err = rejection(parent_and_child(json!({}), child, Value::Null));
+        assert!(
+            err.contains(&format!("({flag}=false) cannot delegate to `child`")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_equal_or_stricter_child_is_accepted() {
+        check(parent_and_child(
+            json!({ "allow_mutations": true }),
+            json!({ "max_subagent_depth": 1 }),
+            Value::Null,
+        ))
+        .expect("child is stricter");
+    }
+
+    #[test]
+    fn child_roots_must_sit_inside_the_parent_roots() {
+        let err = rejection(parent_and_child(
+            json!({ "roots": ["/work"] }),
+            json!({ "max_subagent_depth": 1 }),
+            json!(["/elsewhere"]),
+        ));
+        assert!(
+            err.contains("`child`") && err.contains("is not a subdirectory"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn child_depth_must_drop_below_the_parent() {
+        let err = rejection(parent_and_child(
+            json!({ "max_subagent_depth": 1 }),
+            json!({ "max_subagent_depth": 1 }),
+            Value::Null,
+        ));
+        assert!(err.contains("max_subagent_depth"), "{err}");
+    }
+}
+
+mod cost {
+    use super::*;
+
+    #[test]
+    fn a_cost_cap_needs_a_price_on_every_agent() {
+        let mut value = spec(json!({ "a": agent(&[]) }), json!({}));
+        value["budget"]["max_cost_usd"] = json!(1.0);
+        let err = rejection(value);
+        assert!(
+            err.contains("agents.a") && err.contains("no `price`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_priced_agent_satisfies_the_cost_cap() {
+        let mut cfg = agent(&[]);
+        cfg["price"] = json!({ "input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0 });
+        let mut value = spec(json!({ "a": cfg }), json!({}));
+        value["budget"]["max_cost_usd"] = json!(1.0);
+        check(value).expect("priced");
+    }
+}
+
+mod output_schema {
+    use super::*;
+
+    #[test]
+    fn a_schema_that_does_not_compile_is_rejected() {
+        let mut cfg = agent(&[]);
+        cfg["output_schema"] = json!({ "type": "nonsense" });
+        let err = rejection(spec(json!({ "a": cfg }), json!({})));
+        assert!(err.contains("agent `a`"), "{err}");
+    }
+}
+
+mod endpoints {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::pipeline::SecretString;
+
+    fn headers(entries: &[(&str, SecretString)]) -> BTreeMap<String, SecretString> {
+        entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect()
+    }
+
+    #[rstest]
+    #[case::remote_http("http://api.example", "base_url")]
+    #[case::bad_scheme("ftp://api.example", "scheme `ftp`")]
+    fn a_bad_base_url_is_rejected_without_quoting_it(#[case] url: &str, #[case] needle: &str) {
+        let err = checks::check_endpoint("a", Some(url), &BTreeMap::new())
+            .expect_err("url must be rejected")
+            .to_string();
+        assert!(err.contains("agent `a`") && err.contains(needle), "{err}");
+        assert!(!err.contains(url), "the url may carry a secret: {err}");
+    }
+
+    #[test]
+    fn a_bad_header_name_or_value_is_rejected_without_quoting_the_value() {
+        let err = checks::check_endpoint(
+            "a",
+            None,
+            &headers(&[
+                ("Bad Header", "v".into()),
+                ("X-Ok", SecretString::from("line\nbreak")),
+            ]),
+        )
+        .expect_err("headers must be rejected")
+        .to_string();
+        assert!(
+            err.contains("`Bad Header` is not a valid header name"),
+            "{err}"
+        );
+        assert!(
+            err.contains("header `X-Ok`") && !err.contains("break"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_unresolved_secret_header_is_not_checked_yet() {
+        checks::check_endpoint(
+            "a",
+            Some("https://api.example"),
+            &headers(&[("Authorization", SecretString::secret("TOKEN"))]),
+        )
+        .expect("a reference has no text to check");
+    }
+}
+
+mod warnings {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn agents_of(value: &Value) -> BTreeMap<String, super::super::AgentConfig> {
+        serde_json::from_value(value.clone()).expect("agents parse")
+    }
+
+    #[test]
+    fn a_domain_list_without_network_warns_without_failing() {
+        let cfg = agent_with(&[], json!({ "allowed_domains": ["api.test"] }));
+        let agents = json!({ "a": cfg });
+        check(spec(agents.clone(), json!({}))).expect("only a warning");
+        let warnings = checks::warnings(&agents_of(&agents));
+        assert!(
+            warnings.iter().any(|w| w.contains("will never apply")),
+            "{warnings:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::roots(json!({ "roots": ["/w"] }))]
+    #[case::domains(json!({ "allowed_domains": ["x.test"], "allow_network": true }))]
+    fn mcp_next_to_roots_or_domains_warns(#[case] patch: Value) {
+        let mut patch = patch;
+        patch["allow_mutations"] = json!(true);
+        patch["allow_network"] = json!(true);
+        let agents = json!({ "a": agent_with(&["mcp.srv.x"], patch) });
+        let warnings = checks::warnings(&agents_of(&agents));
+        assert!(
+            warnings.iter().any(|w| w.contains("lists MCP tools")),
+            "{warnings:?}"
+        );
+    }
+}

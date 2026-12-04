@@ -1,186 +1,187 @@
 # How to add an MCP server
 
-orno can spawn local MCP servers over stdio or connect to remote MCP servers over streamable-HTTP. Both are declared in the `mcp_servers:` block. Any agent that lists a server's tools in `allowed_tools` can call them as `mcp.<server>.<tool>`.
+Give an agent the tools of a local or remote MCP server. orno starts or connects to the server before `run()`, lets the agent call its tools as `mcp.<server>.<tool>`, and shuts the server down after `run()`.
 
-## When to use stdio vs. HTTP
+## Quick start
 
-| Transport | Use when                                                                  | Trade-off                                                  |
-| --------- | ------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `stdio`   | The MCP server is a local executable (`npx`, a binary on `$PATH`).        | orno spawns and manages the process; one server per run.    |
-| `http`    | The MCP server is hosted (a SaaS product, internal service, public demo). | orno makes HTTP requests; supports auth, custom headers.    |
+A pipeline with one stdio server and one http server with bearer auth:
 
-The deciding question is where the server runs. If it's on the same machine as orno, prefer `stdio`. If it's across a network boundary, use `http`.
+```js
+import { secret } from "orno";
 
-## Recipe 1: stdio MCP server
+export const secrets = ["SCANNER_TOKEN"];
 
-```yaml
-mcp_servers:
-  filesystem:
-    transport: stdio
-    command: ["npx", "@modelcontextprotocol/server-filesystem", "/workspace"]
+export function plan() {
+  return {
+    budget: { max_agent_calls: 1, timeout_secs: 300 },
+    mcp_servers: {
+      filesystem: {
+        transport: "stdio",
+        command: ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/workspace"],
+      },
+      scanner: {
+        transport: "http",
+        url: "https://api.example.com/mcp",
+        auth: { kind: "bearer", token: secret("SCANNER_TOKEN") },
+        call_timeout_secs: 60,
+      },
+    },
+    agents: {
+      auditor: {
+        model: "anthropic/claude-haiku-4.5",
+        provider: "openrouter",
+        allowed_tools: [
+          "mcp.filesystem.read_file",
+          "mcp.filesystem.list_directory",
+          "mcp.scanner.*",
+        ],
+        policy: {
+          max_iterations: 8,
+          max_total_tokens: 30000,
+          max_tool_calls: 15,
+          max_subagent_depth: 0,
+          // Every MCP tool counts as both mutating and networked.
+          allow_mutations: true,
+          allow_network: true,
+          on_parse_error: "fail",
+        },
+      },
+    },
+  };
+}
 
-agents:
-  reader:
-    model: openai/gpt-5
-    provider: openrouter
-    allowed_tools:
-      - "mcp.filesystem.read_file"
-      - "mcp.filesystem.list_directory"
-    policy:
-      max_iterations: 10
-      max_total_tokens: 50000
-      max_tool_calls: 20
-      max_subagent_depth: 0
-      allow_mutations: true       # required for any MCP call
-      allow_network: true         # required for any MCP call
-      on_parse_error: fail
+export async function run(ctx) {
+  const r = await ctx.agent.auditor("List /workspace, then scan the largest file.");
+  return r.text;
+}
 ```
-
-What happens at run start:
-
-1. orno spawns `npx @modelcontextprotocol/server-filesystem /workspace` as a child process with stdio piped.
-2. orno performs the MCP handshake (`initialize`) and asks for `tools/list`.
-3. orno expands `allowed_tools` against the advertised list and registers each handler.
-4. The agent can now call `mcp.filesystem.read_file` and the rest as if they were builtins.
-5. At run end, orno sends shutdown and reaps the child process.
-
-Two requirements you can't skip:
-
-- **`allow_mutations: true` and `allow_network: true`.** Every MCP tool is classified as `MutationsAndNetwork`, whatever the server advertises. orno can't inspect a remote server's per-tool semantics, so it assumes the worst case. The operator has to grant both before any MCP call lands.
-- **The `command:` array must be a real executable.** That means `npx`, a binary on `$PATH`, or an absolute path. orno doesn't interpret the string as a shell command. It spawns directly.
-
-## Recipe 2: streamable-HTTP MCP server
-
-```yaml
-mcp_servers:
-  gitmcp:
-    transport: http
-    url: "https://gitmcp.io/modelcontextprotocol/python-sdk"
-    auth:
-      kind: none
-    headers: {}
-
-agents:
-  doc_reader:
-    model: anthropic/claude-haiku-4.5
-    provider: openrouter
-    allowed_tools:
-      - "mcp.gitmcp.*"            # wildcard expansion
-    policy:
-      max_iterations: 4
-      max_total_tokens: 8000
-      max_tool_calls: 3
-      max_subagent_depth: 0
-      allow_mutations: true
-      allow_network: true
-      allowed_domains: ["gitmcp.io"]
-      on_parse_error: fail
-```
-
-The wildcard `mcp.gitmcp.*` expands at run start against the server's advertised `tools/list`. Each advertised tool name becomes an entry like `mcp.gitmcp.fetch_modelcontextprotocol_python_sdk_documentation`. This helps when the server exposes many similar tools, or when tool names embed identifiers, like the GitMCP repo slug.
-
-## Recipe 3: HTTP server with bearer auth
-
-When the server requires a bearer token, pull the token from a secret:
-
-```yaml
-secrets:
-  - SCANNER_TOKEN
-
-mcp_servers:
-  scanner:
-    transport: http
-    url: "https://api.example.com/mcp"
-    auth:
-      kind: bearer
-      token: "{{ secrets.SCANNER_TOKEN }}"
-```
-
-Then provide the secret at run time:
 
 ```bash
-echo 'SCANNER_TOKEN=tok_...' > .env.secrets
-orno run pipeline.yaml --secrets-file .env.secrets
+orno validate pipeline.js
+printf 'SCANNER_TOKEN=tok_...\n' > .env.secrets && chmod 600 .env.secrets
+orno run pipeline.js --secrets-file .env.secrets
 ```
 
-The token is rendered into the `Authorization: Bearer <token>` header of MCP requests. It's redacted from every event body and from any recorded bundle. A replay does **not** re-fetch the token, because the recorded bundle has it stripped.
+`orno validate` checks the shape, the tool names and the policy. It does not start the servers, so the tools a server advertises show up only in a run.
 
-## Recipe 4: HTTP server with custom headers
+## Choose a transport
 
-Some MCP servers expect API keys in custom headers, not `Authorization`:
+| Transport | Use when                                                  | Notes                                                         |
+| --------- | --------------------------------------------------------- | ------------------------------------------------------------- |
+| `stdio`   | The server is a local executable (`npx`, a binary).       | orno spawns it, and the child gets `PATH` plus its own `env`. |
+| `http`    | The server is hosted: a service, or a public endpoint.    | `https`, or `http` to a loopback host. Takes `headers` and `auth`. |
 
-```yaml
-secrets:
-  - GITHUB_TOKEN
+If the server runs on the same machine as orno, use `stdio`. Across a network boundary, use `http`.
 
-mcp_servers:
-  github_mcp:
-    transport: http
-    url: "https://api.githubcopilot.com/mcp"
-    auth:
-      kind: none
-    headers:
-      X-GitHub-Token: "{{ secrets.GITHUB_TOKEN }}"
-      X-Custom-Source: "orno-ci"
+Fields per transport, from [Pipeline JS › mcp_servers](../reference/pipeline-js.md#mcp_servers):
+
+- `stdio`: `command` (argv array, never passed through a shell), `env`.
+- `http`: `url`, `headers`, `auth`.
+- Both: `call_timeout_secs` (per `tools/call`, default 30). The handshake allows 30 s.
+
+A server name is used inside tool names, and two names where one is an underscore-prefix of the other (`a` and `a_b`) are rejected because wire names would be ambiguous.
+
+## Allow the tools
+
+An agent reaches a server through `allowed_tools`:
+
+| Entry                   | Meaning                                              |
+| ----------------------- | ---------------------------------------------------- |
+| `mcp.<server>.<tool>`   | One tool, named exactly as the server advertises it. |
+| `mcp.<server>.*`        | Every tool the server advertises at the handshake.   |
+
+Only a whole `*` segment is a wildcard: `mcp.<server>.read_*` is not expanded. To allow a subset, list each tool. A wildcard against a server that advertises nothing is not an error, and the agent gets no tools from it.
+
+The model sees a different name: provider APIs reject dots, so each dot becomes `_` (`mcp_filesystem_read_file`). Two entries that map to the same model-facing name, such as `mcp.a.b_c` and `mcp.a.b.c`, are rejected.
+
+To find tool names on a new server, run once with the wildcard and read the events:
+
+```bash
+orno run pipeline.js > events.ndjson
+jq -c 'select(.event.type | IN("mcp_server_handshaked", "mcp_tool_call_sent")) | .event' events.ndjson
 ```
 
-`headers:` values are template-rendered and pass through the redactor. Static values (no template) are preserved verbatim.
+`mcp_server_handshaked` carries `tool_count`. `mcp_tool_call_sent` carries the `tool` the model used. Then pin the exact names you want in place of the wildcard.
 
-## Tool naming and wildcards
+## Grant both effects
 
-An MCP tool is referenced in `allowed_tools` as `mcp.<server>.<tool>`, where `<tool>` is the name exactly as the server advertises it in `tools/list`. orno doesn't rewrite it, so a server tool `read.file-v2` is listed as `mcp.<server>.read.file-v2`.
+The policy above sets `allow_mutations: true` and `allow_network: true`. Every MCP tool has the effect class `MutationsAndNetwork` whatever the server advertises, because orno cannot inspect a server's per-tool behavior. Without both flags, validation rejects the `mcp.*` entry.
 
-The name the model sees is a different form. Provider APIs don't accept dots in tool names, so every dot becomes `_`: the tool above reaches the model as `mcp_<server>_read_file-v2`. Two references that map to the same model-facing name (`mcp.a.b_c` and `mcp.a.b.c`, say) are rejected: at load for listed names, when the agent starts for names a wildcard expanded to.
+Narrow the grant with the entry list, not the flags: name the specific tools, not a wildcard. A model that calls a tool outside `allowed_tools` ends the call with an error. See [tools](../reference/tools.md#mcpservertool).
 
-One wildcard form exists: `mcp.<server>.*` matches every tool the server advertises. There are no partial wildcards; `mcp.<server>.read_*` is not expanded. To allow a subset, list each tool.
+`roots` and `allowed_domains` do not confine an MCP server, which runs outside them. Only URLs inside a tool's arguments are checked, and `orno validate` warns when you combine the two:
 
-Wildcards are expanded once, at run start. If a server adds a tool mid-run, the new tool isn't exposed. The next run picks it up.
-
-## Sandboxing and trust
-
-Don't trust a remote MCP server's claim that a tool is "read-only" or "non-mutating." orno classifies every MCP tool as `MutationsAndNetwork` as a defensive default. If you trust a server but want to deny all MCP calls except a narrow allowlist, do it at the `allowed_tools` level: list the specific tools, not a wildcard.
-
-For high-trust scenarios (a server you control), the bearer-auth + domain-filter combination is the strictest:
-
-```yaml
-secrets:
-  - INTERNAL_MCP_TOKEN
-
-mcp_servers:
-  internal:
-    transport: http
-    url: "https://internal-mcp.company.com/mcp"
-    auth:
-      kind: bearer
-      token: "{{ secrets.INTERNAL_MCP_TOKEN }}"
-
-agents:
-  trusted_caller:
-    allowed_tools:
-      - "mcp.internal.specific_tool_a"
-      - "mcp.internal.specific_tool_b"
-    policy:
-      allow_mutations: true
-      allow_network: true
-      allowed_domains: ["internal-mcp.company.com"]
-      blocked_domains: []
+```
+warning: agent `auditor` lists MCP tools but declares `roots`/`allowed_domains`; MCP servers run out of process and only URLs in their arguments are gated
 ```
 
-If a model emits a call to a different MCP tool, it gets `AgentError::UnknownToolCalled` and the node terminates. If it makes an unauthorized HTTP request to a different host (via a separate `WebFetch` call, say), the request is denied. A `tool_denied` event is emitted and the loop continues.
+## Pass credentials
+
+Declare the name in `export const secrets` and place the handle where the server needs it. See [pass secrets](pass-secrets.md) for how values are supplied and redacted.
+
+**Bearer or basic token on an http server:**
+
+```js
+auth: { kind: "bearer", token: secret("SCANNER_TOKEN") },
+```
+
+**A custom header on an http server:**
+
+```js
+headers: { "X-API-Key": secret("SCANNER_TOKEN"), "X-Source": "orno-ci" },
+```
+
+Static header values are kept as written, but a literal credential belongs behind a handle.
+
+**An environment variable for a stdio server:**
+
+```js
+env: { GITHUB_TOKEN: secret("GITHUB_TOKEN") },
+```
+
+The child gets `PATH` and these entries and nothing else, so list every variable the server needs.
+
+A handle replaces the whole value, so use `auth.kind: "bearer"` and let orno add the `Bearer` prefix. `auth: { kind: "basic", ... }` passes validation but fails at the handshake, since it is not supported yet.
+
+## Run behavior
+
+At run start, before `run()`:
+
+1. orno spawns the process, or connects, and sends `initialize` then `tools/list`.
+2. It resolves each agent's wildcard against that list once. A tool the server adds mid-run is not exposed. The next run picks it up.
+3. At run end it shuts the server down, and reaps a stdio child's process group.
+
+Events show it: `mcp_server_starting`, `mcp_server_handshaked`, then per call `mcp_tool_call_sent` and `mcp_tool_call_completed`, and at the end `mcp_server_shutting_down` and `mcp_server_exited`. Shutdown events can follow `run_finished`. See [events](../reference/events.md#mcp-events).
 
 ## Failure modes
 
-| Failure                          | What it looks like in the event stream                                  |
-| -------------------------------- | ----------------------------------------------------------------------- |
-| Server fails to spawn (stdio)    | `mcp_server_starting`, then `mcp_server_crashed` with the spawn error; the run ends with `run_started` / `run_finished { ok: false }`. |
-| Handshake fails                  | `mcp_server_crashed` with the handshake error; no node runs.             |
-| Tool reports `isError: true`     | `mcp_tool_call_completed { ok: false }`; the model sees `error: ...` and the loop continues. |
-| Call times out (`call_timeout_secs`, default 30) or the transport fails | `mcp_tool_call_completed { ok: false }`; the call fails as `McpError::CallFailed`. |
-| Wildcard expansion finds zero    | `mcp_server_handshaked` with `tool_count: 0`; agent has no MCP tools.    |
+| Failure                                     | What you see                                                                                           |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| A server fails to spawn or handshake        | The run ends before `run()` with `run_finished.ok: false` and no `error`, exit code `1`. Read stderr and the `mcp_server_*` events to see which server. |
+| A server crashes mid-run                    | An `mcp_server_crashed` event with the `reason`. The calling agent fails.                              |
+| A tool reports `isError: true`              | `mcp_tool_call_completed` with `ok: false`. The model gets `error: ...` and the loop continues.        |
+| A call gets no reply in `call_timeout_secs`, or the transport drops | `mcp_tool_call_completed` with `ok: false`. The call fails, and `run()` catches an `OrnoError` with `kind: "executor_error"`. |
+| `auth: { kind: "basic" }`                   | Validates, then fails at the handshake.                                                                |
+| A blocked `url` (non-loopback `http`, or a literal private, link-local or metadata IP) | Validation error. |
+
+To handle a flaky server in the script, catch the call's `OrnoError`:
+
+```js
+try {
+  report = await ctx.agent.auditor(prompt);
+} catch (e) {
+  if (e.kind !== "executor_error") throw e;
+  console.warn("auditor failed:", e.error);
+}
+```
+
+## Trust
+
+A server's own claim that a tool is read-only is not trusted. If you do not trust a server, do not declare it: orno will not start it. A server under your control with bearer auth, plus a short explicit tool list, is the strictest setup. See [Security › MCP server trust](../security.md#mcp-server-trust).
 
 ## See also
 
-- [Pipeline YAML › `mcp_servers`](../reference/pipeline-yaml.md#mcp_servers): every field of the `mcp_servers` block.
-- [Tools › Effect classes](../reference/tools.md#effect-classes): why MCP tools are `MutationsAndNetwork`.
-- [Security › MCP server trust](../security.md#mcp-server-trust): threat model around external MCP servers.
-- [`examples/mcp-http-demo`](../../examples/mcp-http-demo/): runnable HTTP MCP example with record/replay.
+- [Pipeline JS › mcp_servers](../reference/pipeline-js.md#mcp_servers): every field.
+- [Tools › `mcp.<server>.<tool>`](../reference/tools.md#mcpservertool), and [effect classes](../reference/tools.md#effect-classes).
+- [Pass secrets](pass-secrets.md).
+- [`examples/mcp-http-demo`](../../examples/mcp-http-demo/README.md): an http server with `--record` and `orno replay`.

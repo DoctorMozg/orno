@@ -52,17 +52,7 @@ impl ToolHandler for ReadHandler {
                 message: e.to_string(),
             })?;
 
-        let resolved: PathBuf = if let Some(root) = inv.roots.first() {
-            jail_file(root, &path).await?
-        } else {
-            // Empty roots means no jail boundary — refuse rather than
-            // allowing unrestricted host filesystem access.
-            return Err(ToolError::Denied {
-                reason: "Read tool requires a non-empty `roots` list; \
-                         no jail boundary is configured for this agent"
-                    .to_string(),
-            });
-        };
+        let resolved: PathBuf = jail_file(inv.roots, &path).await?;
 
         run_blocking("Read", move || read_capped_lossy(&resolved)).await
     }
@@ -266,5 +256,24 @@ mod tests {
             },
             other => panic!("expected Denied, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn reads_a_file_inside_a_later_root() {
+        let first = tempfile::TempDir::new().unwrap();
+        let second = tempfile::TempDir::new().unwrap();
+        let path = second.path().join("doc.txt");
+        std::fs::write(&path, "from second root").unwrap();
+        let roots = vec![first.path().to_path_buf(), second.path().to_path_buf()];
+
+        let out = ReadHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": path.to_str().unwrap() }),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out, "from second root");
     }
 }

@@ -1,0 +1,264 @@
+// TypeScript declarations for orno pipeline scripts. Print them with
+// `orno types > orno.d.ts` and reference the file from your editor or tsconfig.
+//
+// A pipeline is one `.js` / `.mjs` file that exports `plan()` and `run()`, and
+// optionally `env` and `secrets`:
+//
+//   import { file, secret } from "orno";
+//   export const env = ["TICKET"];
+//   export const secrets = ["API_TOKEN"];
+//   export function plan(ctx: PlanContext): PlanSpec { ... }
+//   export async function run(ctx: RunContext) { ... }
+
+declare module "orno" {
+  /** A reference to a secret declared in `export const secrets`. */
+  export interface SecretRef {
+    readonly $secret: string;
+  }
+
+  /**
+   * Reads a UTF-8 text file. The path is relative to the pipeline file's
+   * directory and may not leave it. Call it inside `plan()`.
+   */
+  export const file: {
+    (path: string): string;
+    /** Reads and parses a JSON file under the same rules as `file()`. */
+    json<T = unknown>(path: string): T;
+  };
+
+  /**
+   * A handle to the secret `name`, which must be listed in
+   * `export const secrets`. Only credential fields accept a handle: agent
+   * `headers`, MCP server `env`, `headers` and `auth`, and command `env`. Call
+   * it inside `plan()`.
+   */
+  export function secret(name: string): SecretRef;
+
+  /**
+   * Wraps untrusted text in a per-run random delimiter so the model can tell
+   * it from your instructions. `ctx.agent.<name>(prompt, { input })` does
+   * this for you.
+   */
+  export function fence(text: string): string;
+}
+
+/** Literal text, or a secret handle from `secret()`. */
+type SecretString = string | import("orno").SecretRef;
+
+/** What `plan()` receives: the values of the names in `export const env`. */
+interface PlanContext {
+  readonly env: Readonly<Record<string, string>>;
+  readonly run: { readonly id: string };
+}
+
+interface AgentCallOptions {
+  /** JSON-serializable data, appended to the prompt inside a fence. */
+  input?: unknown;
+  /** Wall-clock limit for this call, in seconds. */
+  timeout_secs?: number;
+}
+
+interface CmdCallOptions {
+  stdin?: string;
+  /** Extra environment for the child, on top of the command's own `env`. */
+  env?: Record<string, string>;
+  timeout_secs?: number;
+}
+
+interface TokenUsage {
+  /** Input tokens across the call and its subagents. */
+  input_tokens: number;
+  /** Output tokens across the call and its subagents. */
+  output_tokens: number;
+  /** Spend in USD; present when the agent has a `price`. */
+  cost_usd?: number;
+}
+
+/** What `ctx.agent.<name>(...)` resolves with. */
+interface AgentResult {
+  /** The model's final answer. */
+  text: string;
+  /** The validated answer, when the agent declares `output_schema`. */
+  json?: unknown;
+  /** What the agent wrote with the `SetState` tool; `{}` when it wrote nothing. */
+  state: Record<string, unknown>;
+  usage: TokenUsage;
+  finish_reason: string | null;
+}
+
+/**
+ * What `ctx.cmd.<name>(...)` resolves with. A command that exits non-zero
+ * still resolves: check `ok`.
+ */
+interface CmdResult {
+  /** `true` when the command exited with status 0 and did not time out. */
+  ok: boolean;
+  /** `null` when a signal killed the process or the call timed out. */
+  exit_code: number | null;
+  /** The signal number that killed the process, on Unix. */
+  signal: number | null;
+  timed_out: boolean;
+  stdout: string;
+  stderr: string;
+}
+
+type BudgetKind =
+  | "tokens"
+  | "tool_calls"
+  | "cost"
+  | "agent_calls"
+  | "cmd_calls"
+  | "wall_clock";
+
+/**
+ * Why an agent or command call rejected, by `kind`. Its `name` is
+ * `"OrnoError"`; the class itself is not exported, so test `e.kind`.
+ */
+interface OrnoError extends Error {
+  name: "OrnoError";
+  kind:
+    | "no_executor_registered"
+    | "executor_error"
+    | "node_payload_failure"
+    | "iteration_limit_exceeded"
+    | "budget_exceeded"
+    | "tool_denied"
+    | "output_schema_violation"
+    | "timed_out"
+    | "cancelled";
+  /** `executor_error`: the error chain. */
+  error?: string;
+  /** `node_payload_failure`: the exit status, or `null` after a signal. */
+  exit_code?: number | null;
+  signal?: number | null;
+  /** `node_payload_failure` and `timed_out`: the end of stderr. */
+  stderr_tail?: string | null;
+  /** `iteration_limit_exceeded`. */
+  max_iterations?: number;
+  /** `budget_exceeded`. */
+  budget_kind?: BudgetKind;
+  /** `tool_denied`. */
+  tool_name?: string;
+  reason?: string;
+  /** `output_schema_violation`: the last attempt's violations. */
+  errors?: string[];
+  /** `timed_out`. */
+  limit_secs?: number;
+}
+
+/** What `run()` receives. */
+interface RunContext {
+  readonly env: Readonly<Record<string, string>>;
+  readonly run: { readonly id: string };
+  /** One function per agent declared in `plan()`. */
+  readonly agent: Readonly<
+    Record<string, (prompt: string, options?: AgentCallOptions) => Promise<AgentResult>>
+  >;
+  /** One function per command declared in `plan()`. */
+  readonly cmd: Readonly<
+    Record<string, (args?: string[], options?: CmdCallOptions) => Promise<CmdResult>>
+  >;
+}
+
+interface SandboxSpec {
+  /** Share the host network instead of a loopback-only namespace. */
+  network: boolean;
+  /** Paths mounted read-only; relative paths resolve against the pipeline directory. */
+  ro?: string[];
+  /** Paths mounted read-write. */
+  rw?: string[];
+}
+
+interface Price {
+  input_usd_per_mtok: number;
+  output_usd_per_mtok: number;
+}
+
+interface AgentPolicy {
+  max_iterations: number;
+  max_total_tokens: number;
+  max_tool_calls: number;
+  max_subagent_depth: number;
+  allow_mutations: boolean;
+  allow_network: boolean;
+  on_parse_error: "fail" | "retry_once";
+  max_cost_usd?: number | null;
+  max_tool_output_bytes?: number | null;
+  /** Gates the `SetState` tool. */
+  allow_context_writes?: boolean;
+  allowed_domains?: string[];
+  blocked_domains?: string[];
+  /** Directories the file tools may reach; the first is the working root. */
+  roots?: string[];
+  /** Cap on the conversation history; `null` leaves it unbounded. */
+  max_message_history_bytes?: number | null;
+  on_history_overflow?: "truncate" | "summarize";
+  /** Accepts a `Bash` tool next to `roots` or `allowed_domains` without a sandbox. */
+  unconfined_shell?: boolean;
+  sandbox?: SandboxSpec | null;
+}
+
+interface AgentConfig {
+  model: string;
+  provider: string;
+  policy: AgentPolicy;
+  system?: string | null;
+  /**
+   * `Bash`, `Read`, `Edit`, `Write`, `Grep`, `Glob`, `WebFetch`, `SetState`,
+   * `mcp.<server>.<tool>`, `mcp.<server>.*` and `subagent.<agent>`.
+   */
+  allowed_tools?: string[];
+  /** A JSON Schema object the final answer must satisfy. */
+  output_schema?: Record<string, unknown>;
+  /** Replaces the provider's default endpoint. */
+  base_url?: string | null;
+  headers?: Record<string, SecretString>;
+  price?: Price | null;
+}
+
+interface CommandSpec {
+  /** Program and fixed leading arguments; never passed through a shell. */
+  argv: string[];
+  env?: Record<string, SecretString>;
+  timeout_secs?: number | null;
+  sandbox?: SandboxSpec | null;
+}
+
+type McpAuthConfig =
+  | { kind: "bearer"; token: SecretString }
+  | { kind: "basic"; user: string; password: SecretString }
+  | { kind: "none" };
+
+type McpServerConfig =
+  | {
+      transport: "stdio";
+      command: string[];
+      env?: Record<string, SecretString>;
+      call_timeout_secs?: number | null;
+    }
+  | {
+      transport: "http";
+      url: string;
+      headers?: Record<string, SecretString>;
+      auth?: McpAuthConfig | null;
+      call_timeout_secs?: number | null;
+    };
+
+interface SpecBudget {
+  /** Most agent calls the run may start. */
+  max_agent_calls: number;
+  /** Wall-clock limit for the whole run, in seconds. */
+  timeout_secs: number;
+  max_cmd_calls?: number | null;
+  max_total_tokens?: number | null;
+  /** Needs a `price` on every agent. */
+  max_cost_usd?: number | null;
+}
+
+/** What `plan()` returns. */
+interface PlanSpec {
+  budget: SpecBudget;
+  agents?: Record<string, AgentConfig>;
+  commands?: Record<string, CommandSpec>;
+  mcp_servers?: Record<string, McpServerConfig>;
+}

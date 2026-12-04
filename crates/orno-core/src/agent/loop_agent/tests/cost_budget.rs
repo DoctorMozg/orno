@@ -1,0 +1,194 @@
+use super::helpers::{RecordingScriptedTransport, request, text_response, tool_calls_response};
+use super::subagent::{agent_with_subagents, child_agent_config};
+use crate::agent::Agent;
+use crate::error::AgentError;
+use crate::events::{BudgetKind, Event, InMemorySink};
+use crate::llm::{LlmResponse, Usage};
+use crate::pipeline::Price;
+use std::sync::Arc;
+
+/// 10 USD per million input tokens and 20 per million output tokens.
+const PRICE: Price = Price {
+    input_usd_per_mtok: 10.0,
+    output_usd_per_mtok: 20.0,
+};
+
+/// A call of 10k prompt and 5k completion tokens costs exactly 0.20 USD at `PRICE`.
+fn billed(mut response: LlmResponse) -> LlmResponse {
+    response.usage = Some(Usage {
+        prompt_tokens: 10_000,
+        completion_tokens: 5_000,
+        total_tokens: 15_000,
+    });
+    response
+}
+
+/// Parent delegates to `child`, the child answers, then the parent answers;
+/// each of the three calls costs 0.20 USD.
+fn delegation_script() -> Vec<LlmResponse> {
+    vec![
+        billed(tool_calls_response(&[(
+            "c1",
+            "subagent_child",
+            serde_json::json!({"prompt": "go"}),
+        )])),
+        billed(text_response("child done")),
+        billed(text_response("parent done")),
+    ]
+}
+
+fn parent_request(max_cost_usd: f64) -> crate::agent::AgentRequest {
+    let mut req = request();
+    req.policy.max_iterations = 4;
+    req.policy.max_total_tokens = 1_000_000;
+    req.policy.max_tool_calls = 4;
+    req.policy.max_subagent_depth = 1;
+    req.policy.max_cost_usd = Some(max_cost_usd);
+    req.allowed_tools = vec!["subagent.child".into()];
+    req.price = Some(PRICE);
+    req
+}
+
+fn priced_child() -> crate::pipeline::AgentConfig {
+    let mut child = child_agent_config();
+    child.price = Some(PRICE);
+    child.policy.max_total_tokens = 1_000_000;
+    child
+}
+
+fn response_costs(sink: &InMemorySink) -> Vec<Option<f64>> {
+    sink.snapshot()
+        .into_iter()
+        .filter_map(|e| match e.event {
+            Event::LlmResponseReceived { cost_usd, .. } => Some(cost_usd),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn child_spend_accumulates_into_the_parent_total() {
+    let sink = Arc::new(InMemorySink::new());
+    let transport = Arc::new(RecordingScriptedTransport::new(delegation_script()));
+    let agent = agent_with_subagents(
+        transport,
+        sink.clone(),
+        vec![("child", priced_child())],
+        vec![],
+    );
+
+    let out = agent
+        .run("run_test", "n", parent_request(1.0))
+        .await
+        .expect("0.60 USD fits a 1.00 USD limit");
+
+    let total = out.total_cost_usd.expect("a priced agent reports its cost");
+    assert!(
+        (total - 0.6).abs() < 1e-9,
+        "parent + child + parent = 0.60, got {total}"
+    );
+    let costs = response_costs(&sink);
+    assert_eq!(costs.len(), 3);
+    for cost in costs {
+        assert!((cost.expect("every call is priced") - 0.2).abs() < 1e-9);
+    }
+}
+
+#[tokio::test]
+async fn limit_is_breached_by_the_sum_across_the_tree() {
+    // Each loop alone stays under 0.50 USD; only the tree total crosses it.
+    let sink = Arc::new(InMemorySink::new());
+    let transport = Arc::new(RecordingScriptedTransport::new(delegation_script()));
+    let agent = agent_with_subagents(
+        transport,
+        sink.clone(),
+        vec![("child", priced_child())],
+        vec![],
+    );
+
+    let err = agent
+        .run("run_test", "n", parent_request(0.5))
+        .await
+        .expect_err("0.60 USD must trip a 0.50 USD limit");
+
+    assert!(
+        matches!(
+            err,
+            AgentError::BudgetExceeded {
+                kind: BudgetKind::Cost
+            }
+        ),
+        "expected BudgetExceeded(Cost), got {err:?}",
+    );
+}
+
+#[tokio::test]
+async fn a_spent_limit_stops_the_next_call_before_it_is_made() {
+    // The parent's and the child's 0.20 USD each spend the 0.40 USD limit
+    // exactly; the parent must not send its closing request.
+    let sink = Arc::new(InMemorySink::new());
+    let transport = Arc::new(RecordingScriptedTransport::new(delegation_script()));
+    let agent = agent_with_subagents(
+        transport.clone(),
+        sink.clone(),
+        vec![("child", priced_child())],
+        vec![],
+    );
+
+    let err = agent
+        .run("run_test", "n", parent_request(0.4))
+        .await
+        .expect_err("0.40 USD is spent after two calls");
+
+    assert!(
+        matches!(
+            err,
+            AgentError::BudgetExceeded {
+                kind: BudgetKind::Cost
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        transport.max_tokens_seen().len(),
+        2,
+        "no third request may be sent once the limit is spent",
+    );
+}
+
+#[tokio::test]
+async fn unpriced_agent_reports_no_cost() {
+    let sink = Arc::new(InMemorySink::new());
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![billed(
+        text_response("hi"),
+    )]));
+    let agent = agent_with_subagents(transport, sink.clone(), vec![], vec![]);
+    let mut req = request();
+    req.policy.max_total_tokens = 1_000_000;
+
+    let out = agent
+        .run("run_test", "n", req)
+        .await
+        .expect("no limit, no price");
+
+    assert_eq!(out.total_cost_usd, None);
+    assert_eq!(response_costs(&sink), vec![None]);
+}
+
+#[tokio::test]
+async fn missing_usage_leaves_the_response_unmetered() {
+    let sink = Arc::new(InMemorySink::new());
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![text_response("hi")]));
+    let agent = agent_with_subagents(transport, sink.clone(), vec![], vec![]);
+    let mut req = request();
+    req.policy.max_cost_usd = Some(0.1);
+    req.price = Some(PRICE);
+
+    let out = agent
+        .run("run_test", "n", req)
+        .await
+        .expect("without a usage block nothing can be charged");
+
+    assert_eq!(out.total_cost_usd, Some(0.0));
+    assert_eq!(response_costs(&sink), vec![None]);
+}

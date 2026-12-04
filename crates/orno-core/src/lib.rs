@@ -18,18 +18,19 @@ pub mod llm;
 pub mod mcp;
 pub mod node;
 pub mod pipeline;
-pub mod plan;
+pub mod sandbox;
+pub mod script;
 pub mod tool;
 pub mod util;
 
 pub use error::{
-    AgentError, CoreError, LlmError, McpError, NodeError, PipelineError, RecoverableKind, ToolError,
+    AgentError, CoreError, LlmError, McpError, NodeError, PipelineError, RecoverableKind,
+    SandboxError, ScriptError, TapeError, ToolError,
 };
 
-/// Render the pipeline JSON Schema as a pretty-printed string. Used by the
-/// `orno schema` subcommand; IDEs can reference the committed file via a
-/// `# yaml-language-server: $schema=...` comment.
+/// Render the JSON Schema of the `PipelineSpec` a pipeline's `plan()` returns
+/// as a pretty-printed string. Used by the `orno schema` subcommand.
 pub fn pipeline_json_schema_string() -> Result<String, serde_json::Error> {
-    let schema = schemars::schema_for!(pipeline::Pipeline);
+    let schema = schemars::schema_for!(pipeline::PipelineSpec);
     serde_json::to_string_pretty(&schema)
 }

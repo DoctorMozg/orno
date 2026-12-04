@@ -1,275 +1,279 @@
 # How to tighten the budget
 
-Budget knobs bound cost before any spend happens. This guide covers how to size each knob, how to spot a breach early, and how to pin a runaway pipeline to a known ceiling.
+Bound what a pipeline can spend before it runs, and find out which limit tripped when one does.
 
-## The four budget knobs
+## Three layers of limits
 
-Every agent has four budget-related fields under `policy:`:
+Limits live at three levels. The inner ones fail one call. The outer ones end the run.
 
-| Knob                  | Bounds                                                  | Breach event                          |
-| --------------------- | ------------------------------------------------------- | ------------------------------------- |
-| `max_iterations`      | Loop turns (model → tools → loop)                       | `IterationLimitExceeded`              |
-| `max_total_tokens`    | Sum of all LLM token usage across the agent and its subagent tree | `BudgetExceeded { kind: Tokens }`     |
-| `max_tool_calls`      | Count of every attempted tool call (incl. denied ones, and every subagent's) | `BudgetExceeded { kind: ToolCalls }`  |
-| `max_subagent_depth`  | Remaining delegation levels for `subagent.<name>` calls | `SubagentDepthExceeded` (denial)      |
+| Layer     | Where                                          | Bounds                                                                 | A breach                                             |
+| --------- | ---------------------------------------------- | ---------------------------------------------------------------------- | ---------------------------------------------------- |
+| Run       | `plan().budget`                                | Agent calls, command calls, tokens, USD, wall clock for the whole run | Ends the run. `run()` is never answered.             |
+| Agent     | `agents.<name>.policy`                         | Iterations, tokens, tool calls, USD, subagent depth for one call and its subagents | Fails that call. `run()` can catch it. |
+| Call      | `{ timeout_secs }` on `ctx.agent`/`ctx.cmd`, or on a command | Wall clock for one call                                | Fails that call with `timed_out`.                    |
 
-A fifth, related knob lives at the **node** level:
+All of them are checked and enforced by orno, not by the model. The fields are in [Pipeline JS › budget](../reference/pipeline-js.md#budget) and [policy](../reference/pipeline-js.md#policy).
 
-| Knob       | Bounds                                                  | Breach event   |
-| ---------- | ------------------------------------------------------- | -------------- |
-| `timeout:` | Wall-clock deadline (applies to agent and shell nodes)  | `NodeTimedOut` |
+## A budgeted pipeline
 
-## Step 1: Use `orno plan` to see the worst case
+```js
+export function plan() {
+  return {
+    budget: {
+      max_agent_calls: 3,
+      max_cmd_calls: 2,
+      max_total_tokens: 60000,
+      max_cost_usd: 0.25,
+      timeout_secs: 600,
+    },
+    agents: {
+      reviewer: {
+        model: "anthropic/claude-haiku-4.5",
+        provider: "openrouter",
+        price: { input_usd_per_mtok: 1.0, output_usd_per_mtok: 5.0 },
+        allowed_tools: ["Read", "Grep"],
+        policy: {
+          max_iterations: 8,
+          max_total_tokens: 30000,
+          max_tool_calls: 15,
+          max_subagent_depth: 0,
+          max_cost_usd: 0.1,
+          allow_mutations: false,
+          allow_network: false,
+          roots: ["."],
+          on_parse_error: "retry_once",
+        },
+      },
+    },
+    commands: {
+      tests: { argv: ["cargo", "test", "--quiet"], timeout_secs: 300 },
+    },
+  };
+}
 
-Before running anything, get a worst-case ceiling for the whole pipeline:
-
-```bash
-orno plan pipeline.yaml | jq '.'
-```
-
-The `plan_summary` line gives totals across all nodes:
-
-```json
-{
-  "type": "plan_summary",
-  "total_nodes": 4,
-  "agent_nodes": 3,
-  "max_iterations_total": 30,
-  "max_tokens_total": 130000,
-  "max_tool_calls_total": 47,
-  "mcp_servers": ["filesystem"],
-  "dag_is_valid": true
+export async function run(ctx) {
+  const review = await ctx.agent.reviewer("Review the change.", { timeout_secs: 120 });
+  console.log("review usage", JSON.stringify(review.usage));
+  return review.text;
 }
 ```
 
-That's the ceiling. A real run spends less and never more, so use `max_tokens_total` as the upper bound when you estimate cost.
+`max_cost_usd` needs a `price` on every agent: orno has no built-in price table, so the numbers are yours and cannot go stale. Prices are USD per million tokens, and `price` also makes `result.usage.cost_usd` appear. An agent-level `policy.max_cost_usd` needs a `price` on that agent and on every agent it can reach through `subagent.*`.
 
-## Step 2: Size each knob
+## Step 1: Read the ceiling with `orno plan`
 
-Set each bound slightly above the peak you've observed. If you haven't observed anything yet, these starting points work by agent shape.
-
-### Cheap, tool-free agent (greeter, classifier, summarizer)
-
-```yaml
-policy:
-  max_iterations: 1
-  max_total_tokens: 5_000
-  max_tool_calls: 0
-  max_subagent_depth: 0
-```
-
-One turn, no tools. The most it can spend is a single LLM round-trip.
-
-### Read-only agent with WebFetch / Read
-
-```yaml
-policy:
-  max_iterations: 6
-  max_total_tokens: 30_000
-  max_tool_calls: 15
-  max_subagent_depth: 0
-```
-
-Up to six turns, with at most a handful of reads or fetches per turn. That leaves room for a few false starts.
-
-### Mutating agent (Edit, Write, Bash)
-
-```yaml
-policy:
-  max_iterations: 20
-  max_total_tokens: 200_000
-  max_tool_calls: 80
-  max_subagent_depth: 0
-```
-
-Coding workloads need more iterations. The model often probes the codebase for several turns before it commits to a change.
-
-### Parent reviewer with subagents
-
-```yaml
-policy:
-  max_iterations: 10
-  max_total_tokens: 50_000
-  max_tool_calls: 12
-  max_subagent_depth: 1
-```
-
-`max_total_tokens` and `max_tool_calls` cover the whole subagent tree. A child's spend and tool calls count against the parent and every ancestor, and the child's own cap applies on top. Iterations stay per loop.
-
-## Step 3: Watch the actual spend
-
-During a run, every `llm_response_received` envelope carries that call's `usage`. Pull the per-call numbers with `jq`:
+`orno plan` prints the validated spec as JSON, and calls no model. It is the review artifact: everything you can spend is in it.
 
 ```bash
-orno run pipeline.yaml --secrets-file .env.secrets \
-  | jq -c 'select(.event.type == "llm_response_received") | {node: .event.node_id, tokens: .event.usage.total_tokens}'
+orno plan pipeline.js | jq -c '.budget'
 ```
-
-`usage` is `null` when the provider omits token counts. The token budget can't charge such a response, and orno logs a warning.
-
-The output shows the trajectory:
 
 ```json
-{"node":"review","tokens":2150}
-{"node":"review","tokens":2832}
-{"node":"review","tokens":3141}
+{"max_agent_calls":3,"max_cmd_calls":2,"max_cost_usd":0.25,"max_total_tokens":60000,"timeout_secs":600}
 ```
 
-If it climbs faster than you expected, the bound will trip eventually. Decide whether to raise the bound or fix the prompt.
-
-## Step 4: Read a budget breach
-
-When a budget trips, the loop terminates and the node ends with a typed failure:
+Two numbers worth computing. Each agent call can spend up to that agent's `policy.max_total_tokens`, so a loose upper bound on tokens is the most expensive agent times `max_agent_calls`:
 
 ```bash
-orno run pipeline.yaml --secrets-file .env.secrets \
-  | jq -c 'select(.event.type == "node_finished" and .event.ok == false)'
+orno plan pipeline.js | jq '.budget.max_agent_calls as $n
+  | ([.agents[].policy.max_total_tokens] | max) * $n'
+# 90000
 ```
 
-Output:
+The run's own `max_total_tokens` (60000 above) and `max_cost_usd` cut that down, which is the point of having them. Set at least one of the two, or the ceiling is only as tight as the product above.
+
+## Step 2: Size the knobs
+
+Set each limit a bit above the peak you have seen. Without data, start from the agent's shape.
+
+**Tool-free agent** (classifier, summarizer):
+
+```js
+policy: { max_iterations: 1, max_total_tokens: 5000, max_tool_calls: 0, max_subagent_depth: 0, /* ... */ }
+```
+
+One turn and no tools: the most it can spend is one round trip.
+
+**Read-only agent** (`Read`, `Grep`, `WebFetch`):
+
+```js
+policy: { max_iterations: 6, max_total_tokens: 30000, max_tool_calls: 15, max_subagent_depth: 0, /* ... */ }
+```
+
+**Mutating agent** (`Edit`, `Write`, `Bash`):
+
+```js
+policy: { max_iterations: 20, max_total_tokens: 200000, max_tool_calls: 80, max_subagent_depth: 0, /* ... */ }
+```
+
+Coding agents probe for several turns before they commit to a change.
+
+**Parent with subagents**:
+
+```js
+policy: { max_iterations: 10, max_total_tokens: 160000, max_tool_calls: 130, max_subagent_depth: 1, /* ... */ }
+```
+
+Size a parent to hold every child's caps plus its own turns, because the children's tokens and tool calls are charged to it. These numbers fit three read-only children at 40k tokens and 40 calls each.
+
+Each snippet is the budget part of a `policy`. The required `allow_*` and `on_parse_error` fields still apply.
+
+Rules that decide the numbers:
+
+- `max_iterations` is per loop. A subagent has its own.
+- `max_total_tokens` and `max_tool_calls` cover the agent and its whole subagent tree. A child's spend counts against the parent and every ancestor, and the child's own cap applies on top.
+- `max_tool_calls` must be at least 1 when the agent has tools or an `output_schema`, since `Respond` counts as a call.
+- `max_subagent_depth` is the number of delegation levels left below the agent. A child needs a strictly smaller depth than its parent.
+
+## Step 3: Watch the real spend
+
+Every `llm_response_received` event carries that request's usage, and `cost_usd` when the agent has a `price`:
+
+```bash
+orno run pipeline.js --record run.ndjson 2> trace.log \
+  | jq -c 'select(.event.type == "llm_response_received")
+           | {node: .event.node_id, tokens: .event.usage.total_tokens, usd: .event.cost_usd}'
+```
 
 ```json
-{
-  "event": {
-    "type": "node_finished",
-    "run_id": "run_...",
-    "node_id": "review",
-    "node_kind": "agent",
-    "ok": false,
-    "failure": {
-      "kind": "budget_exceeded",
-      "budget_kind": "tokens"
-    }
-  }
+{"node":"reviewer#1","tokens":2150,"usd":0.0031}
+{"node":"reviewer#1","tokens":2832,"usd":0.0039}
+```
+
+`usage` is `null` when a provider omits token counts. The token cap cannot charge such a response, so orno logs a warning and the cap is weaker for that call.
+
+In the script, `result.usage` is `{ input_tokens, output_tokens, cost_usd? }` for the call and its subagents. Log it, or sum it to keep your own limit:
+
+```js
+let spent = 0;
+for (const file of files) {
+  const r = await ctx.agent.reviewer("Review this file.", { input: file });
+  spent += r.usage.cost_usd ?? 0;
+  if (spent > 0.05) break;
 }
 ```
 
-`budget_kind` is either `tokens` or `tool_calls`. A downstream alerting system can branch on it without parsing the human-readable error message.
+`run()` cannot read the run's total directly, so a loop like this is where you keep a limit softer than `budget.max_cost_usd`.
 
-For `IterationLimitExceeded`:
+## Step 4: Read a breach
+
+Find what tripped:
+
+```bash
+jq -c 'select(.event.type == "node_finished" and .event.ok == false) | .event' events.ndjson
+jq -c 'select(.event.type == "run_finished") | .event' events.ndjson
+```
+
+An agent-level breach fails the call:
 
 ```json
 {
-  "event": {
-    "type": "node_finished",
-    "run_id": "run_...",
-    "node_id": "review",
-    "node_kind": "agent",
-    "ok": false,
-    "failure": {
-      "kind": "iteration_limit_exceeded",
-      "max_iterations": 10
-    }
-  }
+  "type": "node_finished",
+  "node_id": "reviewer#1",
+  "node_kind": "agent",
+  "ok": false,
+  "failure": { "kind": "budget_exceeded", "budget_kind": "tokens" }
 }
 ```
 
-## Step 5: Tighten an over-provisioned bound
+`budget_kind` is `tokens`, `tool_calls` or `cost` here. Running out of loop turns is its own kind, `iteration_limit_exceeded` with `max_iterations`. The script sees both as an `OrnoError` with the same `kind`, so it can handle them:
 
-Once you have a few representative runs, tighten the bounds. A rule of thumb:
-
-```
-new_bound = ceil(observed_p99 × 1.2)
-```
-
-Twenty percent over the p99 absorbs ordinary variance and leaves little slack for a runaway model to use.
-
-Say your reviewer never spent more than 24,000 tokens across 50 representative runs:
-
-```yaml
-policy:
-  max_total_tokens: 30_000      # ceil(24_000 * 1.2) = 28_800, round up
+```js
+try {
+  review = await ctx.agent.reviewer(prompt, { input: diff });
+} catch (e) {
+  if (e.kind !== "budget_exceeded" && e.kind !== "iteration_limit_exceeded") throw e;
+  review = null; // decide: skip, retry with a smaller input, or fail
+}
 ```
 
-A run that suddenly spends 50,000 tokens trips the budget and terminates instead of completing. That's what you want: cost stays bounded, and you can investigate the spike afterward.
+A run-level breach is different. `agent_calls`, `cmd_calls` and `wall_clock` stop the run without starting the call or answering the script, and a call that crosses the run's token or cost cap ends the run the same way. No `catch` sees it. The cause is `run_finished.error`:
 
-## Step 6: Wall-clock as a separate dimension
-
-`policy` has no `max_wall_clock` field, by design. Wall-clock is a node-level attribute:
-
-```yaml
-nodes:
-  - id: review
-    kind: agent
-    agent: reviewer
-    timeout: 300         # seconds; applies to agent and shell nodes alike
+```json
+{ "kind": "budget_exceeded", "budget_kind": "cost" }
 ```
 
-Why separate? Wall-clock is an executor concern, not an agent-loop concern. Shell nodes can time out too, so the field lives on the node, not the policy.
+The run exits `1`, and calls still in flight finish `ok: false` with `cancelled`. The full list of `budget_kind` values: `tokens`, `tool_calls`, `cost`, `agent_calls`, `cmd_calls`, `wall_clock`.
 
-A timeout fires `Event::NodeTimedOut` and ends the node with `ok: false`. The deadline wraps the whole node, so it also cuts off an LLM call or tool call still in flight, and it kills a shell node's process group. A timed-out shell node still reports the tail of its stderr in `failure.stderr_tail`.
+## Step 5: Tighten what is too loose
 
-## Step 7: Counting denied calls
+After a few representative runs, set each limit to the observed p99 plus 20 percent:
 
-`max_tool_calls` includes denied calls. A model that emits 20 forbidden tool names burns 20 tool-call budget entries even though none of them ran. This is intentional. A malicious or confused model can't exhaust the budget by spamming denied calls for free.
+```
+new_limit = ceil(observed_p99 * 1.2)
+```
 
-If you see budget breaches with no successful tool calls, look for denials:
+If a reviewer never used more than 24,000 tokens over 50 runs, `max_total_tokens: 30000` leaves room for ordinary variance and little for a runaway. A run that suddenly needs 50,000 trips the cap, and you investigate the spike with the recording instead of paying for it.
+
+To measure, sum `usage.total_tokens` per node from the `llm_response_received` events of a few runs, or log `result.usage` from the script.
+
+## Step 6: Wall clock
+
+Wall clock is not an agent policy field. Three places set it:
+
+- `budget.timeout_secs` bounds the whole run, and is also the deadline for `run()`. A script stuck in `while (true) {}` is interrupted at the deadline.
+- `timeout_secs` on a call: `ctx.agent.x(prompt, { timeout_secs: 120 })` or `ctx.cmd.x(args, { timeout_secs: 300 })`.
+- `timeout_secs` on a command in `plan()`, as the default for its calls. A call's own value wins.
+
+A call timeout emits `node_timed_out`, then fails the call with `timed_out` and `limit_secs`. It cancels an LLM request or tool call still in flight and kills a command's process group. A timed-out command carries the tail of its stderr in `stderr_tail`. Bash has its own cap inside the loop: `timeout_secs` from 1 to 600, default 60. See [tools](../reference/tools.md#limits-at-a-glance).
+
+## Step 7: Denied calls count
+
+Every tool call is charged to `max_tool_calls` before the policy checks it, denied ones included. A model that emits 20 forbidden calls uses 20 entries even though none ran, so spamming denials is not free.
+
+If a call breaches `tool_calls` with few successes, look for denials:
 
 ```bash
-orno run pipeline.yaml --secrets-file .env.secrets \
-  | jq -c 'select(.event.type == "tool_denied")'
+jq -c 'select(.event.type == "tool_denied") | .event' events.ndjson
 ```
 
-The model is calling forbidden tools, usually because the prompt didn't say which tools it has or because the tool surface is misconfigured. Fix the prompt or the surface, not the budget.
+The model is reaching for tools it does not have, or ones whose effect the policy forbids. Fix the prompt or the tool surface instead of raising the cap.
 
-## Step 8: Subagent budget composition
+## Step 8: Subagent budgets
 
-A subagent's spend **does** count against its parent. Tokens and tool calls are charged up the whole chain, so grandchild spend lands on the root. The tightest limit up the chain applies to each request.
+Spend is charged up the chain, so a grandchild's tokens land on the root, and the tightest cap on the chain applies to each request. A child's `policy` limits that child, and the root's `max_total_tokens` bounds the tree. `policy.max_cost_usd` works the same way and needs a `price` on every agent in the tree.
 
-The root's `max_total_tokens` therefore bounds the tree's total spend, and each child's own cap still bounds that child. `orno plan` reports `max_tokens_total` as the sum across agents, which is a looser ceiling than the root's cap.
+`orno plan` shows each agent's own caps. The sum across agents is a looser figure than the root's cap, so read the root's.
 
-## Recipe 1: emergency lockdown
+## Recipes
 
-You suspect a runaway agent. Cut its budget to the minimum:
+**Emergency lockdown.** A call is looping. Cut the agent down to the minimum and see whether it still trips:
 
-```yaml
-policy:
-  max_iterations: 2
-  max_total_tokens: 5_000
-  max_tool_calls: 3
-  max_subagent_depth: 0
+```js
+policy: { max_iterations: 2, max_total_tokens: 5000, max_tool_calls: 3, max_subagent_depth: 0, /* ... */ }
 ```
 
-That leaves the agent one or two productive turns. If it still trips the budget, the problem is the prompt, not the agent. Re-prompt or re-architect.
+If it still does, the prompt is the problem.
 
-## Recipe 2: exploration session
+**Exploration.** You are iterating on a prompt and don't know the numbers. Give a generous agent cap and a hard run cap, then tighten to p99 plus 20 percent after five to ten runs:
 
-You're iterating on a prompt and don't know the right bounds yet. Allow generous headroom and watch:
-
-```yaml
-policy:
-  max_iterations: 50
-  max_total_tokens: 500_000
-  max_tool_calls: 200
-  max_subagent_depth: 0
-on_parse_error: retry_once
+```js
+budget: { max_agent_calls: 20, max_total_tokens: 500000, max_cost_usd: 2, timeout_secs: 900 },
+// agent policy: max_iterations 50, max_total_tokens 200000, max_tool_calls 100
 ```
 
-After 5–10 runs, tighten to the observed p99 + 20%.
-
-## Recipe 3: cost-capped CI run
-
-A scheduled CI job needs a hard cost ceiling. Get the worst-case token count from `orno plan`:
+**Cost-capped CI run.** Set `budget.max_cost_usd` and a `price` on each agent. The run ends when a call crosses the cap, and the exit code is `1`. Check the cap before spending with `orno plan`, then keep a recording so a failed run can be read, or resumed after a fix, for free:
 
 ```bash
-orno plan pipeline.yaml | jq -r 'select(.type == "plan_summary") | .max_tokens_total'
-# 130000
+orno plan pipeline.js | jq '.budget'
+orno run pipeline.js --record "run-$(date +%s).ndjson"
 ```
 
-At ~$0.001 per 1000 tokens for a cheap model, that's $0.13 worst-case. To go lower, edit the policy fields and re-plan.
+## Summary of failures
 
-## Failure modes summary
-
-| Failure                          | What you should do                                                |
-| -------------------------------- | ------------------------------------------------------------------ |
-| `BudgetExceeded { kind: Tokens }` | If unexpected, examine the token trajectory; usually a runaway loop. |
-| `BudgetExceeded { kind: ToolCalls }` | Check for `tool_denied` storms — model is calling forbidden tools.   |
-| `IterationLimitExceeded`         | The loop didn't converge; tighten the prompt or raise iterations.    |
-| `SubagentDepthExceeded`          | Tree is too deep; recompose into a flatter shape.                    |
-| `NodeTimedOut`                   | Wall-clock too tight, or the LLM provider is slow; raise `timeout:`. |
+| What you see                                      | What to do                                                                     |
+| ------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `budget_exceeded`, `budget_kind: tokens`          | Read the token trajectory. Usually a loop re-reading the same file.            |
+| `budget_exceeded`, `budget_kind: tool_calls`      | Check for `tool_denied` storms.                                                |
+| `iteration_limit_exceeded`                        | The agent did not converge. Fix the prompt before raising the limit.           |
+| `budget_exceeded`, `agent_calls` or `cmd_calls`   | The script makes more calls than planned. Look for a loop in `run()`.          |
+| `budget_exceeded`, `cost`                         | A price is wrong, or spend really is higher. Check `usd` per call.             |
+| `timed_out`                                       | The limit is too tight, or the provider is slow. Raise `timeout_secs`.         |
+| `wall_clock`                                      | `budget.timeout_secs` is shorter than the work. Raise it, or reduce the work.  |
 
 ## See also
 
-- [Pipeline YAML › `policy` semantics](../reference/pipeline-yaml.md#policy-semantics): every policy field with its default.
-- [Events › `llm_response_received`](../reference/events.md#llm_response_received): the schema you read for usage telemetry.
-- [Strict agentic loops › Bounded resources](../explanation/strict-agentic-loops.md#4-bounded-resources): rationale.
+- [Pipeline JS › budget](../reference/pipeline-js.md#budget), [policy](../reference/pipeline-js.md#policy) and [run budget](../reference/pipeline-js.md#run-budget).
+- [Events › `llm_response_received`](../reference/events.md#llm_response_received) and [NodeFailure](../reference/events.md#nodefailure).
+- [Strict agentic loops › Bounded resources](../explanation/strict-agentic-loops.md#4-bounded-resources): why the limits are enforced by the runtime.
+- [Debug a failed run](debug-failure.md).

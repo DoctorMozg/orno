@@ -30,19 +30,18 @@ use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::agent::{Agent, AgentRequest, LoopAgent};
 use crate::error::ToolError;
 use crate::events::{Event, EventSink};
-use crate::node::render_agent_templates;
 use crate::pipeline::{AgentConfig, AgentPolicy};
 
 #[derive(Clone)]
 pub struct SubagentHandler {
-    /// YAML-facing tool name, e.g. `subagent.contributor_vibes`. This
+    /// declared tool name, e.g. `subagent.contributor_vibes`. This
     /// is what `ToolHandler::name()` returns and what appears in a
     /// parent agent's `allowed_tools` list. `LoopAgent` translates to
     /// the wire-safe form (dots → underscores) when presenting the
     /// tool schema to the LLM.
-    yaml_name: String,
+    tool_name: String,
     /// Name of the child agent — the key in `Pipeline.agents` this
-    /// handler delegates to. Carried separately from `yaml_name` so
+    /// handler delegates to. Carried separately from `tool_name` so
     /// `Event::SubagentStarted / Completed / Failed` can surface the
     /// raw agent identifier without re-parsing the dotted form.
     child_agent_name: String,
@@ -78,7 +77,7 @@ impl std::fmt::Debug for SubagentHandler {
         // the second is a trait-object with no useful `Debug`. The
         // `finish_non_exhaustive` form says so explicitly.
         f.debug_struct("SubagentHandler")
-            .field("yaml_name", &self.yaml_name)
+            .field("tool_name", &self.tool_name)
             .field("child_agent_name", &self.child_agent_name)
             .field("parent_alive", &(self.parent.strong_count() > 0))
             .finish_non_exhaustive()
@@ -87,13 +86,13 @@ impl std::fmt::Debug for SubagentHandler {
 
 impl SubagentHandler {
     /// Build a handler that dispatches to the named child agent
-    /// through the supplied `LoopAgent`. `yaml_name` must match the
+    /// through the supplied `LoopAgent`. `tool_name` must match the
     /// `allowed_tools` entry exactly — the CLI builds it as
     /// `format!("subagent.{child_agent_name}")` so the two forms stay
     /// aligned.
     #[must_use]
     pub fn new(
-        yaml_name: String,
+        tool_name: String,
         child_agent_name: String,
         child_config: AgentConfig,
         parent: Weak<LoopAgent>,
@@ -101,7 +100,7 @@ impl SubagentHandler {
     ) -> Self {
         let declared_effect = effect_from_policy(&child_config.policy);
         Self {
-            yaml_name,
+            tool_name,
             child_agent_name,
             child_config,
             declared_effect,
@@ -110,58 +109,43 @@ impl SubagentHandler {
         }
     }
 
-    /// Render the child's templated `system` and `roots` against the
-    /// parent node's scope, then check the roots still sit inside the
-    /// parent's. The load-time compose-down check only saw template text.
-    fn render_child(
-        &self,
-        inv: &ToolInvocation<'_>,
-    ) -> Result<(Option<String>, AgentPolicy), ToolError> {
-        let (system, policy) = match inv.render_scope {
-            Some(scope) => render_agent_templates(&self.child_config, scope).map_err(|e| {
-                ToolError::Invocation {
-                    name: self.yaml_name.clone(),
-                    source: Box::new(e),
-                }
-            })?,
-            None => (
-                self.child_config.system.clone(),
-                self.child_config.policy.clone(),
-            ),
-        };
+    /// Refuse a child whose roots are not inside the calling parent's. Spec
+    /// validation checks this too; this guards a spec built in code.
+    fn check_child_roots(&self, inv: &ToolInvocation<'_>) -> Result<(), ToolError> {
         // An unjailed parent does not constrain its children.
-        if !inv.roots.is_empty() {
-            for root in &policy.roots {
-                let escapes = root.components().any(|c| c == Component::ParentDir)
-                    || !inv.roots.iter().any(|parent| root.starts_with(parent));
-                if escapes {
-                    warn!(
-                        subagent.child = %self.child_agent_name,
-                        subagent.root = %root.display(),
-                        "rendered subagent root is outside the parent's roots",
-                    );
-                    return Err(ToolError::Denied {
-                        reason: format!(
-                            "subagent `{}` root `{}` is not inside any parent root",
-                            self.child_agent_name,
-                            root.display(),
-                        ),
-                    });
-                }
+        if inv.roots.is_empty() {
+            return Ok(());
+        }
+        for root in &self.child_config.policy.roots {
+            let escapes = root.components().any(|c| c == Component::ParentDir)
+                || !inv.roots.iter().any(|parent| root.starts_with(parent));
+            if escapes {
+                warn!(
+                    subagent.child = %self.child_agent_name,
+                    subagent.root = %root.display(),
+                    "subagent root is outside the parent's roots",
+                );
+                return Err(ToolError::Denied {
+                    reason: format!(
+                        "subagent `{}` root `{}` is not inside any parent root",
+                        self.child_agent_name,
+                        root.display(),
+                    ),
+                });
             }
         }
-        Ok((system, policy))
+        Ok(())
     }
 }
 
 #[async_trait]
 impl ToolHandler for SubagentHandler {
     fn name(&self) -> &str {
-        &self.yaml_name
+        &self.tool_name
     }
     fn description(&self) -> &str {
         // Static phrasing keeps the prompt-surface deterministic. The
-        // child agent name is captured in the YAML tool identifier the
+        // child agent name is captured in the tool identifier the
         // LLM already sees, so it does not need to be repeated here.
         "Delegate a sub-task to a child agent. Provide `prompt` describing the task."
     }
@@ -188,7 +172,7 @@ impl ToolHandler for SubagentHandler {
     #[instrument(
         skip(self, args),
         fields(
-            tool.name = %self.yaml_name,
+            tool.name = %self.tool_name,
             subagent.child = %self.child_agent_name,
             subagent.depth = inv.depth + 1,
             tool.call_id = %inv.call_id,
@@ -199,20 +183,27 @@ impl ToolHandler for SubagentHandler {
             .get("prompt")
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::InvalidArgs {
-                name: self.yaml_name.clone(),
+                name: self.tool_name.clone(),
                 message: "missing or non-string `prompt`".to_string(),
             })?
             .to_string();
 
         let parent = self.parent.upgrade().ok_or_else(|| ToolError::Invocation {
-            name: self.yaml_name.clone(),
+            name: self.tool_name.clone(),
             source: Box::new(std::io::Error::other(
                 "parent LoopAgent was dropped before subagent dispatch — this is a construction bug",
             )),
         })?;
 
         let child_depth = inv.depth + 1;
-        let (system, policy) = self.render_child(&inv)?;
+        self.check_child_roots(&inv)?;
+        let endpoint = self
+            .child_config
+            .endpoint()
+            .map_err(|e| ToolError::Invocation {
+                name: self.tool_name.clone(),
+                source: Box::new(e),
+            })?;
 
         self.sink
             .record(Event::SubagentStarted {
@@ -226,16 +217,18 @@ impl ToolHandler for SubagentHandler {
         let child_req = AgentRequest {
             agent_name: self.child_agent_name.clone(),
             initial_prompt: Arc::from(prompt),
-            system: system.map(Arc::from),
+            system: self.child_config.system.clone().map(Arc::from),
             provider: Arc::from(self.child_config.provider.as_str()),
             model: Arc::from(self.child_config.model.as_str()),
-            policy,
+            policy: self.child_config.policy.clone(),
             allowed_tools: self.child_config.allowed_tools.clone(),
             depth: child_depth,
             // Charging the parent's scope is what makes token and tool-call
             // limits hold across the whole subagent tree.
             parent_budget: inv.budget.clone(),
-            render_scope: inv.render_scope.cloned(),
+            output_schema: self.child_config.output_schema.clone(),
+            endpoint,
+            price: self.child_config.price,
         };
 
         debug!(
@@ -304,6 +297,7 @@ mod tests {
         AgentPolicy {
             max_iterations: 1,
             max_total_tokens: 1_000,
+            max_cost_usd: None,
             max_tool_calls: 1,
             max_subagent_depth: 0,
             max_tool_output_bytes: None,
@@ -317,6 +311,7 @@ mod tests {
             max_message_history_bytes: None,
             on_history_overflow: OnHistoryOverflow::Truncate,
             unconfined_shell: false,
+            sandbox: None,
         }
     }
 

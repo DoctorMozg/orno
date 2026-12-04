@@ -80,15 +80,20 @@ async fn subagent_depth_gate_denies_when_child_depth_exceeds_max_and_emits_event
     }
 }
 
-fn child_agent_config() -> AgentConfig {
+pub(super) fn child_agent_config() -> AgentConfig {
     AgentConfig {
         model: "gpt-5".into(),
         provider: "openai".into(),
         system: None,
         allowed_tools: Vec::new(),
+        output_schema: None,
+        base_url: None,
+        headers: std::collections::BTreeMap::new(),
+        price: None,
         policy: AgentPolicy {
             max_iterations: 1,
             max_total_tokens: 1_000,
+            max_cost_usd: None,
             max_tool_calls: 0,
             max_subagent_depth: 0,
             max_tool_output_bytes: None,
@@ -102,6 +107,7 @@ fn child_agent_config() -> AgentConfig {
             max_message_history_bytes: None,
             on_history_overflow: OnHistoryOverflow::Truncate,
             unconfined_shell: false,
+            sandbox: None,
         },
     }
 }
@@ -315,7 +321,7 @@ async fn parent_token_budget_breach_on_subagent_overrun() {
 }
 
 #[rstest::rstest]
-#[case::dotted_yaml_name("subagent.child")]
+#[case::dotted_declared_name("subagent.child")]
 #[case::wire_name("subagent_child")]
 #[tokio::test]
 async fn unlisted_subagent_call_terminates_with_unknown_tool(#[case] called: &str) {
@@ -378,7 +384,7 @@ impl ToolHandler for CountingTool {
 
 /// Parent loop wired with a `SubagentHandler` per `(name, config)` pair, the
 /// same way the CLI does it.
-fn agent_with_subagents(
+pub(super) fn agent_with_subagents(
     transport: Arc<dyn LlmTransport>,
     sink: Arc<dyn EventSink>,
     children: Vec<(&'static str, AgentConfig)>,
@@ -608,24 +614,17 @@ async fn child_tool_calls_count_against_the_parent_limit() {
     );
 }
 
-fn templated_child(roots: Vec<std::path::PathBuf>) -> AgentConfig {
+fn child_with_roots(roots: Vec<std::path::PathBuf>) -> AgentConfig {
     let mut child = child_agent_config();
-    child.system = Some("You are {{ vars.name }}".into());
+    child.system = Some("You are alpha".into());
     child.allowed_tools = vec!["Read".into()];
     child.policy.max_iterations = 3;
     child.policy.roots = roots;
     child
 }
 
-fn render_scope(vars: &serde_json::Value) -> crate::pipeline::template::RenderScope {
-    crate::pipeline::template::RenderScope::new(
-        Arc::new(crate::pipeline::template::TemplateEngine::new()),
-        Arc::new(serde_json::json!({ "vars": vars })),
-    )
-}
-
 #[tokio::test]
-async fn child_system_and_roots_are_rendered_against_the_parent_scope() {
+async fn child_gets_its_own_system_prompt_and_roots() {
     let tmp = tempfile::TempDir::new().unwrap();
     std::fs::create_dir(tmp.path().join("sub")).unwrap();
     std::fs::write(tmp.path().join("sub/hello.txt"), "hello contents").unwrap();
@@ -640,7 +639,7 @@ async fn child_system_and_roots_are_rendered_against_the_parent_scope() {
     let agent = agent_with_subagents(
         transport.clone(),
         Arc::new(InMemorySink::new()),
-        vec![("child", templated_child(vec!["{{ vars.root }}/sub".into()]))],
+        vec![("child", child_with_roots(vec![root.join("sub")]))],
         vec![Arc::new(crate::tool::ReadHandler)],
     );
 
@@ -649,9 +648,6 @@ async fn child_system_and_roots_are_rendered_against_the_parent_scope() {
     req.policy.max_subagent_depth = 1;
     req.policy.roots = vec![root.clone()];
     req.allowed_tools = vec!["subagent.child".into()];
-    req.render_scope = Some(render_scope(
-        &serde_json::json!({ "name": "alpha", "root": root }),
-    ));
 
     let out = agent.run("run_test", "n", req).await.expect("run succeeds");
 
@@ -659,7 +655,7 @@ async fn child_system_and_roots_are_rendered_against_the_parent_scope() {
     assert_eq!(
         transport.systems_seen()[1].as_deref(),
         Some("You are alpha"),
-        "child system prompt must be rendered",
+        "the child runs under its own system prompt",
     );
     let child_second_request = &transport.messages_seen()[2];
     assert!(
@@ -667,17 +663,22 @@ async fn child_system_and_roots_are_rendered_against_the_parent_scope() {
             m,
             crate::llm::OrnoChatMessage::ToolResult { content, .. } if content == "hello contents"
         )),
-        "the rendered root must let the child read inside it: {child_second_request:?}",
+        "the child's own root must let it read inside it: {child_second_request:?}",
     );
 }
 
 #[rstest::rstest]
-#[case::sibling_directory("{{ vars.outside }}")]
-#[case::parent_dir_component("{{ vars.root }}/../escape")]
+#[case::sibling_directory(false)]
+#[case::parent_dir_component(true)]
 #[tokio::test]
-async fn rendered_child_root_outside_the_parent_roots_is_rejected(#[case] child_root: &str) {
+async fn child_root_outside_the_parent_roots_is_rejected(#[case] dotdot: bool) {
     let parent_dir = tempfile::TempDir::new().unwrap();
     let outside = tempfile::TempDir::new().unwrap();
+    let child_root = if dotdot {
+        parent_dir.path().join("../escape")
+    } else {
+        outside.path().to_path_buf()
+    };
 
     let transport = Arc::new(RecordingScriptedTransport::new(vec![tool_calls_response(
         &[("c1", "subagent_child", serde_json::json!({"prompt": "go"}))],
@@ -685,7 +686,7 @@ async fn rendered_child_root_outside_the_parent_roots_is_rejected(#[case] child_
     let agent = agent_with_subagents(
         transport.clone(),
         Arc::new(InMemorySink::new()),
-        vec![("child", templated_child(vec![child_root.into()]))],
+        vec![("child", child_with_roots(vec![child_root]))],
         vec![Arc::new(crate::tool::ReadHandler)],
     );
 
@@ -694,11 +695,6 @@ async fn rendered_child_root_outside_the_parent_roots_is_rejected(#[case] child_
     req.policy.max_subagent_depth = 1;
     req.policy.roots = vec![parent_dir.path().to_path_buf()];
     req.allowed_tools = vec!["subagent.child".into()];
-    req.render_scope = Some(render_scope(&serde_json::json!({
-        "name": "alpha",
-        "root": parent_dir.path(),
-        "outside": outside.path(),
-    })));
 
     let err = agent
         .run("run_test", "n", req)

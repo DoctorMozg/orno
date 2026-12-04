@@ -23,7 +23,7 @@ use crate::mcp::McpClient;
 pub struct McpToolHandlerConfig {
     /// Tool name as the LLM sees it: `mcp.<server>.<tool>`. Built by the
     /// caller with `format!("mcp.{server}.{tool}")`.
-    pub yaml_name: String,
+    pub tool_name: String,
     /// MCP server name — the key in `Pipeline.mcp_servers`. Echoed verbatim
     /// in `McpToolCallSent / Completed` events for correlation.
     pub server: String,
@@ -34,7 +34,7 @@ pub struct McpToolHandlerConfig {
     /// JSON Schema received from the server's `tools/list` response.
     pub schema: Value,
     /// How many bytes of input/output JSON to include in excerpt events.
-    /// Shared from the engine's `max_output_bytes` cap.
+    /// Shared from the runner's `max_output_bytes` cap.
     pub body_excerpt_max_bytes: usize,
     /// Scrubs secrets from the excerpts before they reach the event stream.
     pub redactor: Arc<Redactor>,
@@ -55,7 +55,7 @@ pub struct McpToolHandler {
 impl std::fmt::Debug for McpToolHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpToolHandler")
-            .field("yaml_name", &self.config.yaml_name)
+            .field("tool_name", &self.config.tool_name)
             .field("server", &self.config.server)
             .field("tool", &self.config.tool)
             .finish_non_exhaustive()
@@ -87,7 +87,7 @@ impl McpToolHandler {
 #[async_trait]
 impl ToolHandler for McpToolHandler {
     fn name(&self) -> &str {
-        &self.config.yaml_name
+        &self.config.tool_name
     }
 
     fn description(&self) -> &str {
@@ -144,7 +144,7 @@ impl ToolHandler for McpToolHandler {
                     Ok(result.content)
                 } else {
                     Err(ToolError::Recoverable {
-                        name: self.config.yaml_name.clone(),
+                        name: self.config.tool_name.clone(),
                         kind: RecoverableKind::ToolReported,
                         message: result.content,
                     })
@@ -164,7 +164,7 @@ impl ToolHandler for McpToolHandler {
                     })
                     .await;
                 Err(ToolError::Invocation {
-                    name: self.config.yaml_name.clone(),
+                    name: self.config.tool_name.clone(),
                     source: Box::new(e),
                 })
             },
@@ -285,7 +285,7 @@ mod tests {
         let sink = Arc::new(InMemorySink::new());
         let handler = McpToolHandler::new(
             McpToolHandlerConfig {
-                yaml_name: "mcp.fs.read_file".to_string(),
+                tool_name: "mcp.fs.read_file".to_string(),
                 server: "fs".to_string(),
                 tool: "read_file".to_string(),
                 description: "Read a file".to_string(),
@@ -378,7 +378,7 @@ mod tests {
         let sink = Arc::new(InMemorySink::new());
         let handler = McpToolHandler::new(
             McpToolHandlerConfig {
-                yaml_name: "mcp.fs.read_file".to_string(),
+                tool_name: "mcp.fs.read_file".to_string(),
                 server: "fs".to_string(),
                 tool: "read_file".to_string(),
                 description: String::new(),

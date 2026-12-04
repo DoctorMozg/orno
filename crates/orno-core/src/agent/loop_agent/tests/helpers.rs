@@ -44,6 +44,7 @@ pub(super) fn policy() -> AgentPolicy {
     AgentPolicy {
         max_iterations: 1,
         max_total_tokens: 1000,
+        max_cost_usd: None,
         max_tool_calls: 0,
         max_subagent_depth: 0,
         max_tool_output_bytes: None,
@@ -57,6 +58,7 @@ pub(super) fn policy() -> AgentPolicy {
         max_message_history_bytes: None,
         on_history_overflow: OnHistoryOverflow::Truncate,
         unconfined_shell: false,
+        sandbox: None,
     }
 }
 
@@ -86,7 +88,9 @@ pub(super) fn request() -> AgentRequest {
         allowed_tools: Vec::new(),
         depth: 0,
         parent_budget: None,
-        render_scope: None,
+        output_schema: None,
+        endpoint: None,
+        price: None,
     }
 }
 
@@ -134,7 +138,7 @@ impl ToolHandler for EchoTool {
 /// Dotted-name handler used to exercise the wire-name translation path without
 /// a full `SubagentHandler` dispatch. Returns a fixed string — the assertion
 /// is that the LLM's wire-form tool call (`subagent_child`) routes back to
-/// this handler whose YAML name contains a dot.
+/// this handler whose declared name contains a dot.
 pub(super) struct DottedEchoTool;
 
 #[async_trait]
@@ -161,8 +165,8 @@ impl ToolHandler for DottedEchoTool {
 }
 
 /// Dotted-name handler with `Mutations` effect — used to exercise the
-/// policy-gate denial path on a dotted YAML name. The `deny()` helper must
-/// surface the YAML form (`subagent.child`) on both the `ToolDenied` event
+/// policy-gate denial path on a dotted declared name. The `deny()` helper must
+/// surface the declared form (`subagent.child`) on both the `ToolDenied` event
 /// and the feed-back string, not the wire form (`subagent_child`) the LLM saw.
 pub(super) struct DottedMutationTool;
 
@@ -229,6 +233,7 @@ pub(super) struct RecordingScriptedTransport {
     pub(super) messages_seen: Mutex<Vec<Vec<OrnoChatMessage>>>,
     pub(super) systems_seen: Mutex<Vec<Option<String>>>,
     pub(super) prompts_seen: Mutex<Vec<String>>,
+    pub(super) tools_seen: Mutex<Vec<Vec<String>>>,
 }
 
 impl RecordingScriptedTransport {
@@ -239,7 +244,16 @@ impl RecordingScriptedTransport {
             messages_seen: Mutex::new(Vec::new()),
             systems_seen: Mutex::new(Vec::new()),
             prompts_seen: Mutex::new(Vec::new()),
+            tools_seen: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Names of the tools offered on each request.
+    pub(super) fn tools_seen(&self) -> Vec<Vec<String>> {
+        self.tools_seen
+            .lock()
+            .expect("RecordingScriptedTransport mutex poisoned")
+            .clone()
     }
 
     pub(super) fn prompts_seen(&self) -> Vec<String> {
@@ -286,6 +300,10 @@ impl LlmTransport for RecordingScriptedTransport {
             .lock()
             .expect("RecordingScriptedTransport mutex poisoned")
             .push(req.prompt.to_string());
+        self.tools_seen
+            .lock()
+            .expect("RecordingScriptedTransport mutex poisoned")
+            .push(req.tools.iter().map(|t| t.name.clone()).collect());
         self.messages_seen
             .lock()
             .expect("RecordingScriptedTransport mutex poisoned")

@@ -1,41 +1,52 @@
 //! Env and secrets resolution: dotenv parsing, inline `-e KEY=VAL`
-//! handling, and the `resolve_inputs` function that builds the two
-//! disjoint namespaces the engine receives.
+//! handling, and `resolve_declared`, which builds the two disjoint value
+//! maps a script run receives.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use orno_core::execution::RunInputs;
-use orno_core::pipeline::Pipeline;
+use orno_core::pipeline::PipelineSpec;
 
 use super::RunFlags;
 
+/// Values for the names a script declares in `export const env` and
+/// `export const secrets`.
+#[derive(Debug, Default)]
+pub(crate) struct ResolvedInputs {
+    pub env: BTreeMap<String, String>,
+    pub secrets: BTreeMap<String, String>,
+}
+
 /// Resolve `env` and `secrets` per the documented precedence order.
 ///
-/// - `env.*`: `pass_env:` (process env) < `--env-file` (later files
-///   shadow earlier) < `-e KEY=VAL` (last flag wins).
-/// - `secrets.*`: process env for names in `secrets:` <
+/// - `env`: the process environment for `env_names` < `--env-file` (later
+///   files shadow earlier) < `-e KEY=VAL` (last flag wins).
+/// - `secrets`: the process environment for `secret_names` <
 ///   `--secrets-file` (later files shadow earlier).
 ///
-/// Classification is by name. A binding whose key is declared in the
-/// pipeline's `secrets:` block always lands in `secrets.*`, even when
-/// it arrives via an env file. A secret on `-e` is refused outright —
-/// `argv` leaks into `HISTFILE` and `ps`.
-pub(super) fn resolve_inputs(pipeline: &Pipeline, flags: &RunFlags) -> Result<RunInputs> {
-    let declared_secrets: HashSet<&str> = pipeline.secrets.iter().map(String::as_str).collect();
+/// Classification is by name. A binding whose key is declared in
+/// `secret_names` always lands in `secrets`, even when it arrives via an
+/// env file. A secret on `-e` is refused outright: `argv` leaks into
+/// `HISTFILE` and `ps`.
+pub(crate) fn resolve_declared(
+    env_names: &[String],
+    secret_names: &[String],
+    flags: &RunFlags,
+) -> Result<ResolvedInputs> {
+    let declared_secrets: HashSet<&str> = secret_names.iter().map(String::as_str).collect();
 
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     let mut secrets: BTreeMap<String, String> = BTreeMap::new();
 
-    for name in &pipeline.pass_env {
+    for name in env_names {
         if let Ok(val) = std::env::var(name) {
             env.insert(name.clone(), val);
         }
     }
 
-    for name in &pipeline.secrets {
+    for name in secret_names {
         if let Ok(val) = std::env::var(name) {
             secrets.insert(name.clone(), val);
         }
@@ -56,7 +67,7 @@ pub(super) fn resolve_inputs(pipeline: &Pipeline, flags: &RunFlags) -> Result<Ru
             if !declared_secrets.contains(k.as_str()) {
                 bail!(
                     "`--secrets-file` `{}` contains key `{k}` which is not declared \
-                     in the pipeline `secrets:` block; add `{k}` to `secrets:` \
+                     in the script's `export const secrets`; add `{k}` there \
                      or remove it from the secrets file",
                     file.display(),
                 );
@@ -73,10 +84,7 @@ pub(super) fn resolve_inputs(pipeline: &Pipeline, flags: &RunFlags) -> Result<Ru
         env.insert(k, v);
     }
 
-    let mut inputs = RunInputs::default();
-    inputs.env = env;
-    inputs.secrets = secrets;
-    Ok(inputs)
+    Ok(ResolvedInputs { env, secrets })
 }
 
 fn parse_inline_env(s: &str) -> Result<(String, String)> {
@@ -92,16 +100,19 @@ fn parse_inline_env(s: &str) -> Result<(String, String)> {
     Ok((k.to_string(), v.to_string()))
 }
 
-/// Declared secrets plus the API keys of the providers this pipeline uses,
-/// read from the process env, so keys that were never listed under
-/// `secrets:` are still redacted. Used for redaction only, never for
-/// template rendering.
+/// Declared secrets, the API keys of the providers this pipeline uses
+/// (read from the process env) and the literal agent header values, so
+/// credentials that were never declared as secrets are still redacted.
 pub(super) fn redaction_values(
-    pipeline: &Pipeline,
+    spec: &PipelineSpec,
     secrets: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    let providers = pipeline.agents.values().map(|a| a.provider.as_str());
-    provider_key_values(secrets, providers, |name| std::env::var(name).ok())
+    let providers = spec.agents.values().map(|a| a.provider.as_str());
+    let mut out = provider_key_values(secrets, providers, |name| std::env::var(name).ok());
+    for (key, value) in spec.literal_credentials() {
+        out.entry(key).or_insert(value);
+    }
+    out
 }
 
 fn provider_key_values<'a>(
@@ -158,7 +169,7 @@ pub(super) fn parse_dotenv(path: &Path) -> Result<Vec<(String, String)>> {
     // Strip a leading UTF-8 BOM (`U+FEFF`). Some Windows editors prepend
     // one when saving a file as UTF-8; leaving it in front of the first
     // line would make the first key parse as `\u{FEFF}KEY`, which the
-    // engine then routes to the wrong env entry.
+    // runner then routes to the wrong env entry.
     let stripped = contents.strip_prefix('\u{FEFF}').unwrap_or(&contents);
 
     let mut out = Vec::new();
@@ -450,29 +461,67 @@ mod provider_key_tests {
 }
 
 #[cfg(test)]
-mod resolve_inputs_tests {
+mod header_redaction_tests {
     use super::*;
-    use std::collections::BTreeMap;
+
+    fn spec_with_headers(headers: &[(&str, serde_json::Value)]) -> PipelineSpec {
+        let headers: serde_json::Map<String, serde_json::Value> = headers
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect();
+        let value = serde_json::json!({
+            "budget": { "max_agent_calls": 1, "timeout_secs": 60 },
+            "agents": { "a": {
+                "model": "m", "provider": "ollama", "headers": headers,
+                "policy": {
+                    "max_iterations": 1, "max_total_tokens": 1, "max_tool_calls": 0,
+                    "max_subagent_depth": 0, "allow_mutations": false,
+                    "allow_network": false, "on_parse_error": "fail"
+                }
+            } }
+        });
+        PipelineSpec::from_plan_value(value, &["TENANT".to_string()]).expect("spec is valid")
+    }
+
+    #[test]
+    fn literal_agent_header_values_join_the_redaction_set() {
+        let spec = spec_with_headers(&[
+            ("X-Literal", serde_json::json!("literal-hdr-value")),
+            ("X-Ref", serde_json::json!({ "$secret": "TENANT" })),
+        ]);
+
+        let values = redaction_values(&spec, &BTreeMap::new());
+
+        assert!(values.values().any(|v| v == "literal-hdr-value"));
+        assert!(
+            !values.keys().any(|k| k.contains("X-Ref")),
+            "a reference is covered through the secret it names: {values:?}"
+        );
+    }
+
+    #[test]
+    fn redactor_scrubs_a_literal_header_value_from_event_text() {
+        let spec = spec_with_headers(&[("X-Literal", serde_json::json!("literal-hdr-value"))]);
+        let redactor = orno_core::events::Redactor::new(&redaction_values(&spec, &BTreeMap::new()));
+
+        let redacted = redactor.redact("upstream said: bad header literal-hdr-value");
+
+        assert!(!redacted.contains("literal-hdr-value"), "{redacted}");
+    }
+}
+
+#[cfg(test)]
+mod resolve_declared_tests {
+    use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
 
-    /// Build a minimal `Pipeline` declaring exactly the given secret names.
-    /// `nodes` is empty — `resolve_inputs` only reads `pass_env` and
-    /// `secrets`, so the DAG content is irrelevant here.
-    fn pipeline_with_secrets(names: &[&str]) -> Pipeline {
-        Pipeline {
-            version: 1,
-            vars: BTreeMap::new(),
-            pass_env: Vec::new(),
-            secrets: names.iter().map(|s| (*s).to_string()).collect(),
-            agents: BTreeMap::new(),
-            mcp_servers: BTreeMap::new(),
-            nodes: Vec::new(),
-        }
+    fn names(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
     }
 
-    /// Write `body` to a fresh `NamedTempFile`. `tempfile` creates files
-    /// with mode 0600 on Unix, which `parse_dotenv` requires.
+    /// `tempfile` creates files with mode 0600 on Unix, which
+    /// `parse_dotenv` requires.
     fn write_secrets_file(body: &str) -> NamedTempFile {
         let mut tmp = NamedTempFile::new().expect("temp file");
         tmp.write_all(body.as_bytes()).expect("write");
@@ -481,16 +530,15 @@ mod resolve_inputs_tests {
 
     #[test]
     fn secrets_file_undeclared_key_bails() {
-        // `EXTRA` is not in `secrets:`; `--secrets-file` carrying it must
-        // be rejected so a typo cannot silently widen the secret surface.
-        let pipeline = pipeline_with_secrets(&["DECLARED"]);
+        // A typo in the secrets file must not silently widen the secret surface.
         let tmp = write_secrets_file("EXTRA=value\nDECLARED=real\n");
         let flags = RunFlags {
             secrets_files: vec![tmp.path().to_path_buf()],
             ..RunFlags::default()
         };
 
-        let err = resolve_inputs(&pipeline, &flags).expect_err("must reject undeclared key");
+        let err = resolve_declared(&[], &names(&["DECLARED"]), &flags)
+            .expect_err("must reject undeclared key");
         let msg = format!("{err:#}");
         assert!(msg.contains("EXTRA"), "must name the offending key: {msg}");
         assert!(
@@ -501,16 +549,13 @@ mod resolve_inputs_tests {
 
     #[test]
     fn secrets_file_declared_key_succeeds() {
-        // Same shape as the previous test, but the file only contains the
-        // declared key — resolution must succeed and route it to `secrets`.
-        let pipeline = pipeline_with_secrets(&["DECLARED"]);
         let tmp = write_secrets_file("DECLARED=real\n");
         let flags = RunFlags {
             secrets_files: vec![tmp.path().to_path_buf()],
             ..RunFlags::default()
         };
 
-        let inputs = resolve_inputs(&pipeline, &flags).expect("must succeed");
+        let inputs = resolve_declared(&[], &names(&["DECLARED"]), &flags).expect("must succeed");
         assert_eq!(
             inputs.secrets.get("DECLARED").map(String::as_str),
             Some("real"),
@@ -520,5 +565,17 @@ mod resolve_inputs_tests {
             "declared secret must not leak into env: {:?}",
             inputs.env,
         );
+    }
+
+    #[test]
+    fn a_secret_on_the_command_line_is_refused() {
+        let flags = RunFlags {
+            inline_env: vec!["DECLARED=real".to_string()],
+            ..RunFlags::default()
+        };
+
+        let err = resolve_declared(&[], &names(&["DECLARED"]), &flags)
+            .expect_err("argv must not carry a secret");
+        assert!(format!("{err:#}").contains("--secrets-file"), "{err:#}");
     }
 }

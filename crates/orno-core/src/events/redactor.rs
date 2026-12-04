@@ -1,12 +1,12 @@
-//! Secret-value redactor for event emission. Rendered `secrets.*`
-//! values must not reach the event log; the scheduler constructs a
+//! Secret-value redactor for event emission. Resolved secret
+//! values must not reach the event log; the script runner constructs a
 //! `Redactor` from the run's secret map and runs every user-visible
 //! string through it before handing the envelope to a sink.
 //!
 //! The redactor is value-based (not key-based): we substitute raw
 //! secret strings inside prompts, node outputs, and other payloads,
-//! because the sensitive content flows by value once templates have
-//! been rendered. An Aho-Corasick automaton finds every match, overlapping
+//! because the sensitive content flows by value once secrets are
+//! resolved. An Aho-Corasick automaton finds every match, overlapping
 //! ones included, in a single linear scan; overlapping matches merge into
 //! one redacted span, so neither a substring secret nor two secrets that
 //! share bytes can leave a fragment visible.
@@ -39,7 +39,7 @@ pub(crate) enum Keep {
 /// Replaces every occurrence of a known secret value with `"***"`.
 ///
 /// Build once per run from the resolved secret map and share across
-/// the engine's emission sites. Empty-valued secrets are dropped; an
+/// the runner's emission sites. Empty-valued secrets are dropped; an
 /// empty-string match would replace every zero-width position in the
 /// haystack, which is worse than not redacting at all.
 ///
@@ -67,7 +67,7 @@ fn lower_hex(bytes: &[u8]) -> String {
 }
 
 impl Redactor {
-    /// Build a redactor from the run's `secrets.*` namespace. Duplicate
+    /// Build a redactor from the run's secret values. Duplicate
     /// values collapse to one entry; empty values are dropped because a
     /// zero-width match would corrupt every position in the haystack.
     #[must_use]

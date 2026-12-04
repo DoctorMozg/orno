@@ -1,142 +1,140 @@
 # Event reference
 
-`orno run` emits a stream of NDJSON events on **stdout**, one envelope per line. The stream is the public, versioned wire format. Internal `tracing` JSON goes to **stderr** under a separate, unversioned schema, so don't pipe the two into the same consumer.
+`orno run` and `orno replay` emit NDJSON events on **stdout**, one envelope per line. The stream is the public, versioned wire format. Internal `tracing` JSON goes to **stderr** under a separate, unversioned schema, so don't feed the two to one consumer.
 
 This page documents the envelope, every `Event` variant, and the typed failure payloads.
 
 ## Envelope
 
-Every event is wrapped in:
-
 ```json
 {
-  "schema_version": 4,
-  "seq": 0,
+  "schema_version": 6,
+  "seq": 1,
   "timestamp": "2026-04-21T15:30:00.123456789Z",
   "event": { "type": "...", ... }
 }
 ```
 
-| Field            | Type        | Description                                                                                          |
-| ---------------- | ----------- | ---------------------------------------------------------------------------------------------------- |
-| `schema_version` | integer     | Currently `4`. Bumped on backwards-incompatible event-schema changes.                                |
-| `seq`            | integer     | Monotonic emission order, starting at `0` for `run_started`. Use this as the strict-ordering key.    |
-| `timestamp`      | string      | RFC 3339 UTC instant (`time::serde::rfc3339`). Joinable with stderr `tracing` lines on wall clock.   |
-| `event`          | object      | Internally-tagged variant — `event.type` discriminates.                                              |
+| Field            | Type    | Description                                                                                      |
+| ---------------- | ------- | ------------------------------------------------------------------------------------------------ |
+| `schema_version` | integer | Currently `6`. Bumped when an existing variant's shape changes.                                  |
+| `seq`            | integer | Strictly increasing emission order, starting at `1`. The ordering key.                           |
+| `timestamp`      | string  | RFC 3339 UTC instant. Joinable with stderr `tracing` lines on wall clock.                        |
+| `event`          | object  | Internally tagged: `event.type` discriminates.                                                   |
 
-`Event` is `#[non_exhaustive]`, so replay consumers must tolerate unknown `type` values rather than rejecting the stream. New variants land in minor releases without bumping `schema_version`. The version increments only when an existing variant's shape changes.
+`Event` is `#[non_exhaustive]`: consumers must tolerate unknown `type` values. New variants land without a version bump.
+
+Version history: 5 added `run_finished.output` / `error`, the `cancelled` failure and the `<name>#<n>` node ids with kinds `agent` and `cmd`. 6 removed `node_skipped`, `run_finished.skipped_nodes` and the `template_render_failed` failure with the YAML pipeline format.
+
+## Nodes
+
+Each `ctx.agent.<name>(...)` or `ctx.cmd.<name>(...)` call is a node with the id `<name>#<n>`, where `n` counts calls of that name from 1 in the order the script made them. Ids are the same on every run of the same script and inputs. Nodes start in call order, and with `Promise.all` their later events interleave. A command that exits non-zero finishes `ok: false` with a `node_payload_failure`, although the script still receives its result. A call the script never makes, or that an unknown name or bad argument rejects before dispatch, emits nothing.
 
 ## Lifecycle events
 
 ### `run_started`
 
-The first event once a run has started, emitted before any node-level event. A failure while loading the pipeline or resolving env and secrets happens earlier and emits no events at all: stdout stays empty and the error goes to stderr.
+The first event of a run. A failure before the run starts (file unreadable, `plan()` error, validation, secrets, sandbox setup, an existing `--record` target) emits no events: stdout stays empty and the error goes to stderr.
 
 ```json
 { "type": "run_started", "run_id": "run_01J5K9..." }
 ```
 
-| Field    | Type   | Description                                                                |
-| -------- | ------ | -------------------------------------------------------------------------- |
-| `run_id` | string | Run identifier. Format `run_<26-char Crockford ULID>`.                     |
+`run_id` is `run_` plus a 26-character Crockford ULID. A resumed run reuses the recorded id.
 
 ### `run_finished`
 
-Emitted after every node settles. Once a run has started it is always emitted, with `ok: false` when the run fails before or between nodes (the `vars:` render fails, the DAG walker fails, an MCP server fails its handshake, or SIGINT or SIGTERM arrives).
-
-It is the last node-level event, not strictly the last line: MCP shutdown events (`mcp_server_shutting_down`, `mcp_server_exited`) follow it, because servers are drained after the engine returns.
+Emitted once the run ends, for every outcome after the run started: success, `run()` throwing, a budget breach, an MCP handshake failure, SIGINT or SIGTERM. MCP shutdown events (`mcp_server_shutting_down`, `mcp_server_exited`) can follow it because servers are drained after the run, so read the `run_finished` line, not the last line.
 
 ```json
 {
   "type": "run_finished",
   "run_id": "run_01J5K9...",
-  "ok": true,
-  "failed_nodes": [],
-  "skipped_nodes": []
+  "ok": false,
+  "failed_nodes": ["lens#2"],
+  "error": { "kind": "exception", "message": "boom", "stack_tail": "    at run (pipeline.js:12:9)" }
 }
 ```
 
-| Field           | Type            | Description                                                                                              |
-| --------------- | --------------- | -------------------------------------------------------------------------------------------------------- |
-| `run_id`        | string          | Same `run_id` as `run_started`.                                                                          |
-| `ok`            | boolean         | `true` iff every node finished `ok: true`.                                                               |
-| `failed_nodes`  | array of string | Node ids that finished `ok: false`, in causal order.                                                     |
-| `skipped_nodes` | array of string | Node ids that emitted `node_skipped`, in causal order.                                                   |
+| Field          | Type            | Description                                                                                                  |
+| -------------- | --------------- | ------------------------------------------------------------------------------------------------------------ |
+| `run_id`       | string          | Same as `run_started`.                                                                                       |
+| `ok`           | boolean         | `true` when `run()` returned a JSON value (or nothing) within budget. Failed calls the script caught do not make it `false`. |
+| `failed_nodes` | array of string | Calls that finished `ok: false`, in the order they finished, including ones the script caught. Can be non-empty with `ok: true`. |
+| `output`       | any, optional   | What `run()` returned, redacted. Absent for `undefined`, `null` and failed runs.                             |
+| `error`        | RunFailure, optional | Why the run failed. Absent on success, on an interrupt, and when an MCP server failed its handshake.    |
 
-On SIGINT or SIGTERM, `failed_nodes` is the sentinel `["<interrupted>"]`. See [exit codes](exit-codes.md#orno-run).
+On SIGINT or SIGTERM `failed_nodes` is the sentinel `["<interrupted>"]` and `error` is absent. See [exit codes](exit-codes.md#orno-run).
 
-`run_finished` summarizes the run's failure footprint without folding the full envelope log. Read the last `run_finished` line, not the last line of the stream.
+#### RunFailure
+
+Internally tagged on `kind`, `#[non_exhaustive]`. Free text is redacted and bounded.
+
+| `kind`            | Fields                  | Cause                                                                                              |
+| ----------------- | ----------------------- | -------------------------------------------------------------------------------------------------- |
+| `exception`       | `message`, `stack_tail` | `run()` threw or rejected and nothing caught it. `stack_tail` is the last 8 lines of the JS stack. |
+| `budget_exceeded` | `budget_kind`           | A run-level limit broke. In-flight calls were cancelled. A script that outlives `timeout_secs` is `wall_clock`. |
+| `invalid_output`  | `reason`                | `run()` returned something that is not JSON (a `BigInt`, a cycle).                                 |
+| `memory_limit`    | `limit_bytes`           | The script exceeded the 64 MiB VM heap.                                                            |
+| `internal`        | `message`               | The VM or host failed for a reason that is not the script's, such as a missing `run` export.       |
+| `replay_miss`     | `node_id`, `reason`     | `orno replay` reached a call its recording does not hold, or holds with a different request. The call never starts. |
 
 ### `node_started`
 
-Emitted just before a node's executor is invoked.
+Emitted just before a call runs. For a replayed call, just before its recorded events.
 
 ```json
-{ "type": "node_started", "run_id": "run_...", "node_id": "review", "node_kind": "agent" }
+{ "type": "node_started", "run_id": "run_...", "node_id": "review#1", "node_kind": "agent" }
 ```
 
-### `node_finished`
+`node_kind` is `"agent"` or `"cmd"`.
 
-Emitted after a node's executor returns, with success or failure.
+### `node_finished`
 
 ```json
 {
   "type": "node_finished",
   "run_id": "run_...",
-  "node_id": "review",
+  "node_id": "review#1",
   "node_kind": "agent",
   "ok": true,
   "failure": null
 }
 ```
 
-| Field       | Type            | Description                                                                                |
-| ----------- | --------------- | ------------------------------------------------------------------------------------------ |
-| `node_kind` | string          | Discriminator mirroring `NodeKind`'s serde tag (`"agent"` or `"shell"`). Added in `schema_version: 2`. |
-| `ok`        | boolean         | `true` iff the executor's payload reported success.                                        |
-| `failure`   | NodeFailure?    | Populated **only** when `ok: false`. Internally tagged on `kind`. See [NodeFailure](#nodefailure). |
+| Field       | Type        | Description                                                                          |
+| ----------- | ----------- | ------------------------------------------------------------------------------------ |
+| `node_kind` | string      | `"agent"` or `"cmd"`.                                                                |
+| `ok`        | boolean     | `false` for any failure, including a command that exits non-zero.                    |
+| `failure`   | NodeFailure | Populated only when `ok: false`, and `null` otherwise. See [NodeFailure](#nodefailure).  |
 
-### `node_skipped`
-
-Emitted for every transitively-dependent node when an upstream fails. Disjoint branches keep running.
-
-```json
-{
-  "type": "node_skipped",
-  "run_id": "run_...",
-  "node_id": "publish",
-  "node_kind": "shell",
-  "reason": { "kind": "dependency_failed", "upstream": "review" }
-}
-```
-
-`reason.upstream` names the **originating** failure, not the direct parent. `reason` is internally tagged on `kind` and `#[non_exhaustive]`.
+Every `node_started` gets a `node_finished`: calls aborted at run end finish with `cancelled`.
 
 ### `node_timed_out`
 
-Emitted when a node's `timeout:` budget elapses before the executor returns.
+Emitted when a call's `timeout_secs` elapses before it returns.
 
 ```json
 {
   "type": "node_timed_out",
   "run_id": "run_...",
-  "node_id": "long_query",
+  "node_id": "slow#1",
   "limit_secs": 30,
   "elapsed_ms": 30042
 }
 ```
 
-Paired with a subsequent `node_finished { ok: false, failure: { kind: "timed_out", limit_secs } }`. For a shell node the failure also carries `stderr_tail`, the redacted tail of what the command wrote to stderr before it was killed.
+Paired with a subsequent `node_finished { ok: false, failure: { kind: "timed_out", limit_secs } }`. For a command the failure also carries `stderr_tail`, the redacted tail of what it wrote to stderr before it was killed (`""` when nothing).
 
 ### `node_output_truncated`
 
-Emitted when a `kind: shell` node's captured `stdout` or `stderr` exceeded the engine's `max_node_output_bytes` cap (default 8 MiB, tunable via `--max-node-output-bytes`). The captured prefix is preserved in `nodes.<id>.{stdout,stderr}`. The child keeps running so it does not block on a full pipe buffer, and the overflow is drained to `/dev/null`. One envelope per truncated stream.
+Emitted when a command call's `stdout` or `stderr` exceeded `--max-node-output-bytes` (default 8 MiB). The captured prefix is what `CmdResult.stdout` / `stderr` hold. The child keeps running so it does not block on a full pipe buffer, and the overflow is drained to `/dev/null`. One envelope per truncated stream.
 
 ```json
 {
   "type": "node_output_truncated",
   "run_id": "run_...",
-  "node_id": "noisy_build",
+  "node_id": "build#1",
   "node_kind": "shell",
   "stream": "stdout",
   "total_bytes": 12582912,
@@ -146,11 +144,11 @@ Emitted when a `kind: shell` node's captured `stdout` or `stderr` exceeded the e
 
 | Field            | Type    | Description                                                                                |
 | ---------------- | ------- | ------------------------------------------------------------------------------------------ |
-| `node_id`        | string  | The shell node whose stream overflowed.                                                    |
-| `node_kind`      | string  | Always `"shell"` today. Carried for symmetry with the rest of the per-node envelopes.      |
+| `node_id`        | string  | The command call whose stream overflowed.                                                  |
+| `node_kind`      | string  | Always `"shell"`, although `node_started` / `node_finished` call the same node `"cmd"`.    |
 | `stream`         | string  | `"stdout"` or `"stderr"`.                                                                  |
 | `total_bytes`    | integer | Total bytes the child wrote on the stream before exiting. Always `>= cap_bytes`.           |
-| `cap_bytes`      | integer | The cap that fired. Echoes `EngineConfig.max_node_output_bytes` for the run.               |
+| `cap_bytes`      | integer | The cap that fired. Echoes the run's `--max-node-output-bytes`.               |
 
 Added in `schema_version: 3`. The `total_bytes` field was named `captured_bytes` before `schema_version: 4`.
 
@@ -164,7 +162,7 @@ Emitted at the start of each agent loop turn, before the LLM transport is called
 {
   "type": "agent_iteration_started",
   "run_id": "run_...",
-  "node_id": "review",
+  "node_id": "review#1",
   "node_kind": "agent",
   "iteration": 0
 }
@@ -180,7 +178,7 @@ Emitted immediately before the transport is called. Carries provider and model i
 {
   "type": "llm_request_started",
   "run_id": "run_...",
-  "node_id": "review",
+  "node_id": "review#1",
   "provider": "openrouter",
   "model": "anthropic/claude-sonnet-4.5",
   "prompt_excerpt": "Review the diff for...",
@@ -190,7 +188,7 @@ Emitted immediately before the transport is called. Carries provider and model i
 
 `system_excerpt` is `null` (not `""`) when the agent declared no system prompt.
 
-Excerpts are bounded by the engine's excerpt cap and pass through the per-run redactor, so `secrets.*` values never reach the wire.
+Excerpts are bounded by the engine's excerpt cap and pass through the per-run redactor, so secret values never reach the wire.
 
 ### `llm_response_received`
 
@@ -200,14 +198,15 @@ Emitted immediately after a successful transport call.
 {
   "type": "llm_response_received",
   "run_id": "run_...",
-  "node_id": "review",
+  "node_id": "review#1",
   "finish_reason": "stop",
   "usage": { "prompt_tokens": 412, "completion_tokens": 178, "total_tokens": 590 },
+  "cost_usd": 0.0039,
   "content_excerpt": "The diff looks correct..."
 }
 ```
 
-`finish_reason` is the provider-normalized value (`stop`, `length`, `tool_calls`, etc.) or `null` when the provider did not return one. `usage` is `null` when the provider did not return token counts.
+`finish_reason` is the provider-normalized value (`stop`, `length`, `tool_calls`, etc.) or `null` when the provider did not return one. `usage` is `null` when the provider did not return token counts. `cost_usd` is the call's cost from the agent's [`price`](pipeline-js.md#agents). The key is absent when the agent has no price or `usage` is `null`.
 
 ### `llm_request_failed`
 
@@ -217,7 +216,7 @@ Emitted when the transport returned `Err`. Always paired with the preceding `llm
 {
   "type": "llm_request_failed",
   "run_id": "run_...",
-  "node_id": "review",
+  "node_id": "review#1",
   "provider": "openrouter",
   "model": "anthropic/claude-sonnet-4.5",
   "failure": { "kind": "rate_limited" }
@@ -234,7 +233,7 @@ Emitted after each successful or denied tool call within an agent iteration.
 {
   "type": "tool_call_recorded",
   "run_id": "run_...",
-  "node_id": "review",
+  "node_id": "review#1",
   "tool_name": "Read",
   "call_id": "toolu_01ABC...",
   "input_excerpt": "{\"path\":\"src/main.rs\"}",
@@ -252,7 +251,7 @@ Emitted when a tool call is denied by the policy gate (mutation/network/context-
 {
   "type": "tool_denied",
   "run_id": "run_...",
-  "node_id": "review",
+  "node_id": "review#1",
   "tool_name": "Bash",
   "reason": "allow_mutations is false"
 }
@@ -268,7 +267,7 @@ Emitted when an agent's conversation history went over `max_message_history_byte
 {
   "type": "history_compacted",
   "run_id": "run_...",
-  "node_id": "review",
+  "node_id": "review#1",
   "strategy": "summarize",
   "evicted_messages": 6,
   "bytes_before": 152340,
@@ -297,7 +296,7 @@ Emitted before entering a child agent loop.
 {
   "type": "subagent_started",
   "run_id": "run_...",
-  "parent_node_id": "review",
+  "parent_node_id": "review#1",
   "child_agent": "security_lens",
   "depth": 1
 }
@@ -313,7 +312,7 @@ Emitted when a subagent dispatch returns successfully.
 {
   "type": "subagent_completed",
   "run_id": "run_...",
-  "parent_node_id": "review",
+  "parent_node_id": "review#1",
   "child_agent": "security_lens",
   "depth": 1,
   "iterations": 4,
@@ -329,10 +328,10 @@ Emitted when a subagent dispatch returns `AgentError`. The `error` field is the 
 {
   "type": "subagent_failed",
   "run_id": "run_...",
-  "parent_node_id": "review",
+  "parent_node_id": "review#1",
   "child_agent": "security_lens",
   "depth": 1,
-  "error": "BudgetExceeded { kind: Tokens, used: 5012, limit: 5000 }: ..."
+  "error": "agent exceeded budget: Tokens"
 }
 ```
 
@@ -346,7 +345,7 @@ Emitted when an agent whose `max_subagent_depth` is 0 attempts a subagent dispat
 {
   "type": "subagent_depth_exceeded",
   "run_id": "run_...",
-  "parent_node_id": "review",
+  "parent_node_id": "review#1",
   "attempted_child_agent": "deep_lens",
   "depth_attempted": 2,
   "max_depth": 0
@@ -453,51 +452,53 @@ Emitted when a server exited mid-run unexpectedly. The owning agent terminates w
 
 ## NodeFailure
 
-Carried on `node_finished.failure` exactly when `ok: false`. Internally tagged on `kind`, `#[non_exhaustive]`.
+Carried on `node_finished.failure` exactly when `ok: false`, and copied onto the script's [`OrnoError`](pipeline-js.md#ornoerror). Internally tagged on `kind`, `#[non_exhaustive]`.
 
-| `kind`                    | Fields                                                  | Cause                                                                                                                                |
-| ------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `no_executor_registered`  | `node_kind: string`                                     | The node's `kind:` had no registered executor — configuration mismatch between YAML and the embedder's registry.                     |
-| `template_render_failed`  | `error: string`                                         | MiniJinja rendering of the node's request failed (unknown variable, malformed expression, type mismatch).                            |
-| `executor_error`          | `error: string`                                         | The executor returned `Err`. Process spawn, transport error, etc.                                                                    |
-| `node_payload_failure`    | `exit_code: int?`, `signal: int?`, `stderr_tail: string?` | The executor returned `Ok` but the payload signaled failure (today, only shell with non-zero exit). A normal exit sets `exit_code` and leaves `signal` null; a process killed by a signal (Unix) sets `signal` (e.g. `9`) and leaves `exit_code` null. `stderr_tail` is bounded. |
-| `iteration_limit_exceeded`| `max_iterations: int`                                   | Agent reached `max_iterations` without converging on a `stop` finish reason.                                                         |
-| `budget_exceeded`         | `budget_kind: "tokens" \| "tool_calls"`                 | Running budget breached.                                                                                                             |
-| `tool_denied`             | `tool_name: string`, `reason: string`                   | A tool hit a terminal denial (file path outside the roots, Bash `cwd` outside the roots) and the agent loop ended. `reason` is redacted and bounded. Effect and domain denials are non-terminal: they are fed back to the model and logged as a [`tool_denied`](#tool_denied) event. |
-| `timed_out`               | `limit_secs: int`, `stderr_tail: string?` (shell only)   | Node did not return before its `timeout:` elapsed. Paired with the preceding `node_timed_out` envelope.                              |
+| `kind`                     | Fields                                                     | Cause                                                                                                                                      |
+| -------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `no_executor_registered`   | `node_kind`                                                | No executor is registered for the call's kind. An embedder misconfiguration.                                                                |
+| `executor_error`           | `error`                                                    | The executor returned `Err`: spawn failure, LLM transport error, MCP failure, invalid policy, any agent error without a typed kind. Redacted, bounded. |
+| `node_payload_failure`     | `exit_code?`, `signal?`, `stderr_tail?`                    | A command exited non-zero or was killed. A normal exit sets `exit_code` and `signal` is null. A Unix signal sets `signal` and leaves `exit_code` null. |
+| `iteration_limit_exceeded` | `max_iterations`                                           | The agent used every iteration without a `stop` finish.                                                                                     |
+| `budget_exceeded`          | `budget_kind`                                              | A limit broke. From an agent: `tokens`, `tool_calls`, `cost`. Run-level kinds also appear here when a call crosses the run cap.            |
+| `tool_denied`              | `tool_name`, `reason`                                      | A tool hit a terminal denial (path outside `roots`, `Bash` `cwd` outside the roots) and the loop ended. Effect and domain denials are non-terminal: see the [`tool_denied`](#tool_denied) event. |
+| `output_schema_violation`  | `errors`                                                   | The agent never delivered a `Respond` call matching `output_schema` within the correction budget. Last attempt's violations.               |
+| `timed_out`                | `limit_secs`, `stderr_tail?` (commands)                    | The call's `timeout_secs` elapsed. Preceded by a `node_timed_out` event.                                                                    |
+| `cancelled`                | `reason`                                                   | The call was in flight when the run ended (budget breach, uncaught throw, `run()` returning, interrupt) and was aborted.                    |
 
-The field is `node_kind` (not `kind`) on `no_executor_registered`, and `budget_kind` on `budget_exceeded`, because `kind` is the serde tag discriminator on `NodeFailure` itself.
+The field is `node_kind` on `no_executor_registered` and `budget_kind` on `budget_exceeded` because `kind` is the serde tag.
+
+`budget_kind` values: `tokens`, `tool_calls`, `cost`, `agent_calls`, `cmd_calls`, `wall_clock`.
 
 ## LlmFailure
 
-Carried on `llm_request_failed.failure`. Internally tagged on `kind`, `#[non_exhaustive]`. Mirrors the typed variants of [`LlmError`](errors.md#llmerror) so downstream alerting can branch on failure class without regex-matching error strings.
+Carried on `llm_request_failed.failure`. Internally tagged on `kind`, `#[non_exhaustive]`. Mirrors [`LlmError`](errors.md#llmerror).
 
-| `kind`            | Fields                                       | Cause                                                                                                            |
-| ----------------- | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `auth_failed`     | none                                         | HTTP 401/403 or pre-flight auth check failed. Provider is on the parent envelope.                                 |
-| `rate_limited`    | none                                         | HTTP 429.                                                                                                        |
-| `model_not_found` | none                                         | HTTP 404 on the chat endpoint. Usually a model-name typo.                                                        |
-| `api_error`       | `status: int`, `body_excerpt: string`        | Any other HTTP failure. `body_excerpt` is head-truncated.                                                        |
-| `transport`       | `error: string`                              | Network/timeout/transport problem from the underlying client.                                                    |
-| `config_error`    | `message: string`                            | Pre-flight misconfiguration caught before any network call.                                                      |
-| `parse_error`     | `message: string`                            | Provider returned a payload the adapter could not parse.                                                         |
-| `replay_miss`     | `key: string`                                | Replay tape miss. The caller is replaying against an incompatible tape.                                          |
-| `other`           | `message: string`                            | Catch-all for legacy and future variants. Carries the rendered error chain so the cause is not lost.             |
+| `kind`            | Fields                            | Cause                                                                                  |
+| ----------------- | --------------------------------- | -------------------------------------------------------------------------------------- |
+| `auth_failed`     | none                              | HTTP 401/403. The provider is on the parent envelope.                                  |
+| `rate_limited`    | none                              | HTTP 429, after the transport's retries.                                               |
+| `model_not_found` | none                              | HTTP 404 whose body mentions the model.                                                |
+| `api_error`       | `status`, `body_excerpt`          | Any other HTTP failure. `body_excerpt` is head-truncated.                              |
+| `transport`       | `error`                           | Network, timeout or other client problem.                                              |
+| `config_error`    | `message`                         | Misconfiguration caught before any request: unknown provider, missing API key.         |
+| `parse_error`     | `message`                         | The provider returned a payload the adapter could not parse.                           |
+| `other`           | `message`                         | Catch-all that keeps the rendered error chain.                                         |
 
 ## Excerpt and redaction rules
 
-Every excerpt field on the wire is processed in this order before emission:
+Every excerpt field is processed in this order before emission:
 
-1. **Redaction.** `secrets.*` values that appear in the rendered text are replaced with `***`. Redaction is name-based, so anything classified as a secret is redacted regardless of source. The redactor is per-run and applied in the agent loop before the event leaves the process.
-2. **Truncation.** Bodies are head-truncated at the engine's `max_output_bytes` cap (default 2 KB, or 64 KB with `--verbose`). An explicit `--stderr-tail-bytes` always wins. The truncated form carries a single `…` marker on a UTF-8 boundary, and the marker counts against the cap, so an excerpt is never longer than the cap. A cap smaller than the 3-byte marker yields an unmarked cut.
+1. **Redaction.** Secret values (declared secrets, the provider API keys of the agents in use, literal agent header values) are replaced with `***`, along with their base64, hex, percent-encoded and JSON-escaped forms.
+2. **Truncation.** Bodies are bounded at `--stderr-tail-bytes` (default 2 KB, 64 KB with `--verbose`). A truncated value carries one `…` marker on a UTF-8 boundary, and the marker counts against the cap.
 
-The cap applies to: prompt and system excerpts on `llm_request_started`, content excerpts on `llm_response_received`, input/output excerpts on `tool_call_recorded` and `mcp_tool_call_sent`/`completed`, `body_excerpt` on `llm_request_failed` (`failure.kind: api_error`), and shell `stderr_tail` on `node_payload_failure`.
+The cap applies to prompt and system excerpts on `llm_request_started`, content on `llm_response_received`, excerpts on `tool_call_recorded` and `mcp_tool_call_sent` / `completed`, `body_excerpt` on `api_error`, and stderr tails.
 
-Stderr tails truncate from the **front** (the relevant signal sits at the end of stderr). HTTP error bodies and prompt/response excerpts truncate from the **back** (the actionable signal sits at the start of those payloads).
+Stderr tails keep the **end** of the text (the cause sits there). HTTP bodies and prompt or response excerpts keep the **start**.
 
 ## See also
 
-- [CLI › `orno run`](cli.md#orno-run): how to capture and replay event streams.
-- [Errors](errors.md): typed error enums that mirror `NodeFailure` and `LlmFailure` on the internal API.
-- [Exit codes](exit-codes.md): process exit code semantics and how `run_finished.ok` maps to them.
-- [Tools](tools.md): what fires `tool_call_recorded`, `tool_denied`, and the MCP envelope variants.
+- [CLI › `orno run`](cli.md#orno-run): capturing the stream, and [`--record`](pipeline-js.md#recording-replay-and-resume) for replayable runs.
+- [Errors](errors.md): the typed enums that `NodeFailure` and `LlmFailure` mirror.
+- [Exit codes](exit-codes.md): how `run_finished.ok` maps to the process exit.
+- [Tools](tools.md): what fires `tool_call_recorded`, `tool_denied` and the MCP events.

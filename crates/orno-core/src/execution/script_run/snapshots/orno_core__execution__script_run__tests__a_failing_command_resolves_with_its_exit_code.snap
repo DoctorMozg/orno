@@ -1,0 +1,48 @@
+---
+source: crates/orno-core/src/execution/script_run/tests.rs
+expression: done.events
+---
+- event:
+    run_id: run_test
+    type: run_started
+  schema_version: 6
+  seq: 1
+  timestamp: "<timestamp>"
+- event:
+    node_id: "fail#1"
+    node_kind: cmd
+    run_id: run_test
+    type: node_started
+  schema_version: 6
+  seq: 2
+  timestamp: "<timestamp>"
+- event:
+    failure:
+      exit_code: 3
+      kind: node_payload_failure
+      signal: ~
+      stderr_tail: "oops\n"
+    node_id: "fail#1"
+    node_kind: cmd
+    ok: false
+    run_id: run_test
+    type: node_finished
+  schema_version: 6
+  seq: 3
+  timestamp: "<timestamp>"
+- event:
+    failed_nodes:
+      - "fail#1"
+    ok: true
+    output:
+      exit_code: 3
+      ok: false
+      signal: ~
+      stderr: "oops\n"
+      stdout: ""
+      timed_out: false
+    run_id: run_test
+    type: run_finished
+  schema_version: 6
+  seq: 4
+  timestamp: "<timestamp>"

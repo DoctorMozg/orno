@@ -28,11 +28,11 @@ pub struct StreamingSink {
     inner: Mutex<Inner>,
     /// Set the first time a write to the underlying stream fails.
     /// `record` returns `()`, so a downstream EPIPE (operator closed
-    /// the consumer of `orno run | jq …`) cannot reach the engine
-    /// in-band — but the CLI checks this flag after `engine.run` so
+    /// the consumer of `orno run | jq …`) cannot reach the runner
+    /// in-band — but the CLI checks this flag after the run so
     /// the process can exit non-zero instead of silently swallowing
     /// the failure. `Ordering::Relaxed` is enough because the CLI
-    /// reads it strictly after `engine.run` awaits to completion,
+    /// reads it strictly after the run completes,
     /// which already provides happens-before through the runtime.
     broken: AtomicBool,
 }
@@ -91,7 +91,7 @@ impl EventSink for StreamingSink {
             Ok(line) => line,
             Err(e) => {
                 // Serialization failure is a bug in the event shape,
-                // not a runtime condition the engine can recover from
+                // not a runtime condition the runner can recover from
                 // per-event. Log and drop — `EventSink::record` returns
                 // `()` so we cannot surface it to the caller. The
                 // tentative seq is discarded so the next call reuses it.
@@ -118,7 +118,7 @@ impl EventSink for StreamingSink {
             tracing::warn!(error = %e, "failed to write event envelope to stream");
             // Latch the broken flag so the CLI can bail after the run
             // completes. `Relaxed` is fine: the CLI reads strictly
-            // after `engine.run().await`, which carries its own
+            // after the run future resolves, which carries its own
             // happens-before barrier.
             self.broken.store(true, Ordering::Relaxed);
         }

@@ -1,0 +1,123 @@
+---
+source: crates/orno-core/src/execution/script_run/tests.rs
+expression: done.events
+---
+- event:
+    run_id: run_test
+    type: run_started
+  schema_version: 6
+  seq: 1
+  timestamp: "<timestamp>"
+- event:
+    node_id: "lens#1"
+    node_kind: agent
+    run_id: run_test
+    type: node_started
+  schema_version: 6
+  seq: 2
+  timestamp: "<timestamp>"
+- event:
+    iteration: 0
+    node_id: "lens#1"
+    node_kind: agent
+    run_id: run_test
+    type: agent_iteration_started
+  schema_version: 6
+  seq: 3
+  timestamp: "<timestamp>"
+- event:
+    model: m
+    node_id: "lens#1"
+    prompt_excerpt: a
+    provider: openai
+    run_id: run_test
+    system_excerpt: be brief
+    type: llm_request_started
+  schema_version: 6
+  seq: 4
+  timestamp: "<timestamp>"
+- event:
+    content_excerpt: "echo: a"
+    finish_reason: stop
+    node_id: "lens#1"
+    run_id: run_test
+    type: llm_response_received
+    usage:
+      completion_tokens: 5
+      prompt_tokens: 10
+      total_tokens: 15
+  schema_version: 6
+  seq: 5
+  timestamp: "<timestamp>"
+- event:
+    failure: ~
+    node_id: "lens#1"
+    node_kind: agent
+    ok: true
+    run_id: run_test
+    type: node_finished
+  schema_version: 6
+  seq: 6
+  timestamp: "<timestamp>"
+- event:
+    node_id: "lens#2"
+    node_kind: agent
+    run_id: run_test
+    type: node_started
+  schema_version: 6
+  seq: 7
+  timestamp: "<timestamp>"
+- event:
+    iteration: 0
+    node_id: "lens#2"
+    node_kind: agent
+    run_id: run_test
+    type: agent_iteration_started
+  schema_version: 6
+  seq: 8
+  timestamp: "<timestamp>"
+- event:
+    model: m
+    node_id: "lens#2"
+    prompt_excerpt: b
+    provider: openai
+    run_id: run_test
+    system_excerpt: be brief
+    type: llm_request_started
+  schema_version: 6
+  seq: 9
+  timestamp: "<timestamp>"
+- event:
+    content_excerpt: "echo: b"
+    finish_reason: stop
+    node_id: "lens#2"
+    run_id: run_test
+    type: llm_response_received
+    usage:
+      completion_tokens: 5
+      prompt_tokens: 10
+      total_tokens: 15
+  schema_version: 6
+  seq: 10
+  timestamp: "<timestamp>"
+- event:
+    failure: ~
+    node_id: "lens#2"
+    node_kind: agent
+    ok: true
+    run_id: run_test
+    type: node_finished
+  schema_version: 6
+  seq: 11
+  timestamp: "<timestamp>"
+- event:
+    failed_nodes: []
+    ok: true
+    output:
+      - "echo: a"
+      - "echo: b"
+    run_id: run_test
+    type: run_finished
+  schema_version: 6
+  seq: 12
+  timestamp: "<timestamp>"

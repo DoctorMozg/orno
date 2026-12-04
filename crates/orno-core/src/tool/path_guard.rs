@@ -1,5 +1,5 @@
-//! Filesystem root-jail for the `Read` / `Write` / `Edit` builtin tools
-//! and the `Bash` `cwd`.
+//! Filesystem root-jail for the `Read` / `Write` / `Edit` / `Grep` / `Glob`
+//! builtin tools and the `Bash` `cwd`.
 //!
 //! The jail sits inside the handler, distinct from the effect-based
 //! policy gate in `LoopAgent::check_policy_and_invoke`. A path-traversal
@@ -36,14 +36,11 @@ fn normalize_path(path: &Path) -> PathBuf {
         .collect()
 }
 
-/// Resolve `requested` against `root` and verify the result stays inside
-/// it. Returns the canonical absolute path; `ToolError::Denied` on
-/// rejection. Relative inputs are joined to the canonical root (never the
-/// process cwd). The target and intermediate directories need not exist.
-pub(super) fn resolve_in_root(root: &Path, requested: &str) -> Result<PathBuf, ToolError> {
-    let req_path = Path::new(requested);
-
-    if req_path.components().any(|c| c == Component::ParentDir) {
+fn reject_malformed(requested: &str) -> Result<(), ToolError> {
+    if Path::new(requested)
+        .components()
+        .any(|c| c == Component::ParentDir)
+    {
         return Err(denied(format!(
             "path contains `..` components: {requested}"
         )));
@@ -53,6 +50,16 @@ pub(super) fn resolve_in_root(root: &Path, requested: &str) -> Result<PathBuf, T
             "path has no file-name component: empty path".to_string(),
         ));
     }
+    Ok(())
+}
+
+/// Resolve `requested` against `root` and verify the result stays inside
+/// it. Returns the canonical absolute path; `ToolError::Denied` on
+/// rejection. Relative inputs are joined to the canonical root (never the
+/// process cwd). The target and intermediate directories need not exist.
+pub(super) fn resolve_in_root(root: &Path, requested: &str) -> Result<PathBuf, ToolError> {
+    reject_malformed(requested)?;
+    let req_path = Path::new(requested);
 
     let canon_root = root.canonicalize().map_err(io_err)?;
     let joined = normalize_path(&canon_root.join(req_path));
@@ -87,6 +94,44 @@ pub(super) fn resolve_in_root(root: &Path, requested: &str) -> Result<PathBuf, T
     Ok(canon_existing.join(tail))
 }
 
+/// Resolve `requested` against the declared `roots`. A relative path is
+/// joined to `roots[0]`; an absolute path may land inside any root. Empty
+/// `roots` is a denial, never an unrestricted pass.
+pub(super) fn resolve_in_roots(roots: &[PathBuf], requested: &str) -> Result<PathBuf, ToolError> {
+    let Some((first, rest)) = roots.split_first() else {
+        return Err(denied(
+            "no jail boundary is configured: `roots` is empty".to_string(),
+        ));
+    };
+    reject_malformed(requested)?;
+    if rest.is_empty() || !Path::new(requested).is_absolute() {
+        return resolve_in_root(first, requested);
+    }
+
+    let first_failure = match resolve_in_root(first, requested) {
+        Ok(resolved) => return Ok(resolved),
+        Err(e) => e,
+    };
+    for root in rest {
+        if let Ok(resolved) = resolve_in_root(root, requested) {
+            return Ok(resolved);
+        }
+    }
+    // Every root refused the path. Name them all so the model sees the
+    // full allowed set instead of only `roots[0]`.
+    match first_failure {
+        ToolError::Denied { .. } => Err(denied(format!(
+            "path `{requested}` is outside the allowed roots [{}]",
+            roots
+                .iter()
+                .map(|r| r.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+        ))),
+        other => Err(other),
+    }
+}
+
 /// Reject an existing target that is not a regular file (FIFO, device,
 /// directory). Opening a FIFO blocks forever, so this must run before any
 /// open. A missing target is fine.
@@ -102,17 +147,17 @@ fn ensure_regular_file(path: &Path) -> Result<(), ToolError> {
     }
 }
 
-/// Resolve a directory-or-file path inside `root` off the async runtime.
-pub(super) async fn jail_path(root: &Path, requested: &str) -> Result<PathBuf, ToolError> {
-    let (root, requested) = (root.to_path_buf(), requested.to_string());
-    run_blocking("path_guard", move || resolve_in_root(&root, &requested)).await
+/// Resolve a directory-or-file path inside `roots` off the async runtime.
+pub(super) async fn jail_path(roots: &[PathBuf], requested: &str) -> Result<PathBuf, ToolError> {
+    let (roots, requested) = (roots.to_vec(), requested.to_string());
+    run_blocking("path_guard", move || resolve_in_roots(&roots, &requested)).await
 }
 
 /// Like [`jail_path`], additionally rejecting non-regular existing targets.
-pub(super) async fn jail_file(root: &Path, requested: &str) -> Result<PathBuf, ToolError> {
-    let (root, requested) = (root.to_path_buf(), requested.to_string());
+pub(super) async fn jail_file(roots: &[PathBuf], requested: &str) -> Result<PathBuf, ToolError> {
+    let (roots, requested) = (roots.to_vec(), requested.to_string());
     run_blocking("path_guard", move || {
-        let resolved = resolve_in_root(&root, &requested)?;
+        let resolved = resolve_in_roots(&roots, &requested)?;
         ensure_regular_file(&resolved)?;
         Ok(resolved)
     })
@@ -325,7 +370,7 @@ mod tests {
         fs::create_dir(root.path().join("dir")).expect("mkdir");
 
         for name in ["pipe", "dir"] {
-            let err = jail_file(root.path(), name)
+            let err = jail_file(&[root.path().to_path_buf()], name)
                 .await
                 .expect_err("non-regular file must be rejected");
             match err {
@@ -333,5 +378,96 @@ mod tests {
                 other => panic!("expected Denied, got {other:?}"),
             }
         }
+    }
+
+    fn dirs(n: usize) -> Vec<tempfile::TempDir> {
+        (0..n)
+            .map(|_| tempfile::TempDir::new().expect("create root"))
+            .collect()
+    }
+
+    fn paths(dirs: &[tempfile::TempDir]) -> Vec<PathBuf> {
+        dirs.iter().map(|d| d.path().to_path_buf()).collect()
+    }
+
+    #[test]
+    fn absolute_path_in_a_later_root_is_accepted() {
+        let roots = dirs(2);
+        let target = roots[1].path().join("f.txt");
+        fs::write(&target, b"x").expect("seed");
+
+        let resolved = resolve_in_roots(&paths(&roots), target.to_str().unwrap()).expect("ok");
+
+        assert_eq!(resolved, target.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn relative_path_resolves_against_the_first_root_only() {
+        let roots = dirs(2);
+        fs::write(roots[1].path().join("only-second.txt"), b"x").expect("seed");
+
+        let resolved = resolve_in_roots(&paths(&roots), "only-second.txt").expect("ok");
+
+        assert_eq!(
+            resolved,
+            roots[0]
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("only-second.txt"),
+            "relative paths never fall through to roots[1]"
+        );
+    }
+
+    #[test]
+    fn absolute_path_outside_every_root_is_denied_listing_the_roots() {
+        let roots = dirs(2);
+        let outside = tempfile::TempDir::new().expect("create outside");
+
+        let err = resolve_in_roots(&paths(&roots), outside.path().to_str().unwrap())
+            .expect_err("must reject");
+
+        match err {
+            ToolError::Denied { reason } => {
+                for root in &roots {
+                    assert!(
+                        reason.contains(&root.path().display().to_string()),
+                        "{reason}"
+                    );
+                }
+            },
+            other => panic!("expected Denied, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dotdot_is_denied_even_when_the_prefix_is_a_later_root() {
+        let roots = dirs(2);
+        let sneaky = format!("{}/../x", roots[1].path().display());
+
+        let err = resolve_in_roots(&paths(&roots), &sneaky).expect_err("must reject `..`");
+
+        assert!(matches!(err, ToolError::Denied { ref reason } if reason.contains("..")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_in_a_later_root_cannot_reach_outside_all_roots() {
+        let roots = dirs(2);
+        let outside = tempfile::TempDir::new().expect("create outside");
+        fs::write(outside.path().join("s.txt"), b"x").expect("seed");
+        let link = roots[1].path().join("link");
+        std::os::unix::fs::symlink(outside.path(), &link).expect("symlink");
+
+        let err = resolve_in_roots(&paths(&roots), link.join("s.txt").to_str().unwrap())
+            .expect_err("symlink escape must be denied");
+
+        assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn empty_roots_deny_everything() {
+        let err = resolve_in_roots(&[], "a.txt").expect_err("no roots, no access");
+        assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
     }
 }

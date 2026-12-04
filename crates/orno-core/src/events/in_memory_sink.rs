@@ -1,6 +1,6 @@
 //! In-memory `EventSink` used by tests. A
 //! feature-gated `SqliteSink` plugs in alongside this impl without
-//! touching the scheduler or the trait.
+//! touching the script runner or the trait.
 
 use std::sync::{Arc, Mutex};
 

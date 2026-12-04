@@ -1,0 +1,200 @@
+//! The bubblewrap backend: locating `bwrap` and building its command line.
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
+use tokio::process::Command;
+use tracing::debug;
+
+use super::SandboxSpec;
+use crate::error::SandboxError;
+
+/// Host paths that make up the read-only system view. A symlink on the host
+/// (merged `/usr`: `/bin -> usr/bin`) is recreated as a symlink so the
+/// layout inside matches the host without mounting the target twice.
+const SYSTEM_DIRS: &[&str] = &[
+    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc",
+];
+
+/// Where `resolv.conf` points on systemd-resolved hosts; without it a
+/// networked sandbox has a dangling `/etc/resolv.conf`.
+const RESOLVED_DIR: &str = "/run/systemd/resolve";
+
+/// A located `bwrap` executable.
+#[derive(Debug, Clone)]
+pub struct Bwrap {
+    program: PathBuf,
+}
+
+impl Bwrap {
+    /// Find `bwrap` in the directories of the `PATH` variable of this process.
+    ///
+    /// Errors: `SandboxError::UnsupportedPlatform` off Linux,
+    /// `SandboxError::BwrapNotFound` when `PATH` holds no `bwrap`.
+    pub fn locate() -> Result<Self, SandboxError> {
+        Self::locate_in(std::env::var_os("PATH").as_deref())
+    }
+
+    /// Like [`Bwrap::locate`], over an explicit `PATH` value.
+    pub fn locate_in(path_var: Option<&OsStr>) -> Result<Self, SandboxError> {
+        require_linux()?;
+        let found = path_var.and_then(|paths| {
+            std::env::split_paths(paths)
+                .map(|dir| dir.join("bwrap"))
+                .find(|candidate| candidate.is_file())
+        });
+        found
+            .map(|program| Self { program })
+            .ok_or_else(|| SandboxError::BwrapNotFound {
+                searched: "searched `PATH`".to_string(),
+            })
+    }
+
+    /// Use the `bwrap` at `program`.
+    ///
+    /// Errors: as [`Bwrap::locate`], with the path in the message.
+    pub fn at(program: &Path) -> Result<Self, SandboxError> {
+        require_linux()?;
+        if program.is_file() {
+            Ok(Self {
+                program: program.to_path_buf(),
+            })
+        } else {
+            Err(SandboxError::BwrapNotFound {
+                searched: format!("no file at `{}`", program.display()),
+            })
+        }
+    }
+
+    /// The executable this handle runs.
+    #[must_use]
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    /// The command that runs `program args...` inside `sandbox`, starting in
+    /// `cwd`. The caller sets the environment on the returned command: it is
+    /// inherited by the child through bubblewrap, so no value ever appears on
+    /// the command line.
+    ///
+    /// Errors: `SandboxError::Workdir` when `cwd` cannot be resolved,
+    /// `SandboxError::WorkdirNotMounted` when it lies in no `ro` or `rw` path,
+    /// `SandboxError::InvalidPath` for a relative sandbox path.
+    pub fn wrap(
+        &self,
+        sandbox: &SandboxSpec,
+        cwd: &Path,
+        program: &str,
+        args: &[String],
+    ) -> Result<Command, SandboxError> {
+        let cwd = cwd.canonicalize().map_err(|source| SandboxError::Workdir {
+            cwd: cwd.display().to_string(),
+            source,
+        })?;
+        let mut cmd = Command::new(&self.program);
+        cmd.args(sandbox_args(sandbox, &cwd)?);
+        cmd.arg("--").arg(program).args(args);
+        debug!(
+            sandbox.network = sandbox.network,
+            sandbox.ro = sandbox.ro.len(),
+            sandbox.rw = sandbox.rw.len(),
+            cwd = %cwd.display(),
+            "wrapping command in bwrap",
+        );
+        Ok(cmd)
+    }
+}
+
+fn require_linux() -> Result<(), SandboxError> {
+    if cfg!(target_os = "linux") {
+        Ok(())
+    } else {
+        Err(SandboxError::UnsupportedPlatform {
+            os: std::env::consts::OS,
+        })
+    }
+}
+
+/// Everything before the `--` that separates bubblewrap's options from the
+/// command. `cwd` must already be canonical.
+pub(super) fn sandbox_args(
+    sandbox: &SandboxSpec,
+    cwd: &Path,
+) -> Result<Vec<OsString>, SandboxError> {
+    for (field, path) in sandbox
+        .ro
+        .iter()
+        .map(|p| ("ro", p))
+        .chain(sandbox.rw.iter().map(|p| ("rw", p)))
+    {
+        if !path.is_absolute() {
+            return Err(SandboxError::InvalidPath {
+                path: path.display().to_string(),
+                field,
+                reason: "is not absolute; resolve the sandbox before wrapping".to_string(),
+            });
+        }
+    }
+    if !sandbox
+        .ro
+        .iter()
+        .chain(&sandbox.rw)
+        .any(|m| cwd.starts_with(m))
+    {
+        return Err(SandboxError::WorkdirNotMounted {
+            cwd: cwd.display().to_string(),
+        });
+    }
+
+    // `--new-session` keeps the child off the caller's controlling terminal;
+    // `--die-with-parent` ties its life to bubblewrap, which the process-group
+    // kill reaches.
+    let mut args: Vec<OsString> = ["--die-with-parent", "--new-session", "--unshare-all"]
+        .map(OsString::from)
+        .into();
+    if sandbox.network {
+        args.push("--share-net".into());
+    }
+    for dir in SYSTEM_DIRS {
+        system_mount(Path::new(dir), &mut args);
+    }
+    if sandbox.network && Path::new(RESOLVED_DIR).is_dir() {
+        bind("--ro-bind", Path::new(RESOLVED_DIR), &mut args);
+    }
+    args.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"].map(OsString::from));
+    for path in &sandbox.ro {
+        bind("--ro-bind", path, &mut args);
+    }
+    for path in &sandbox.rw {
+        bind("--bind", path, &mut args);
+    }
+    args.extend(["--chdir".into(), cwd.as_os_str().to_os_string()]);
+    Ok(args)
+}
+
+fn bind(flag: &str, path: &Path, args: &mut Vec<OsString>) {
+    args.extend([
+        OsString::from(flag),
+        path.as_os_str().to_os_string(),
+        path.as_os_str().to_os_string(),
+    ]);
+}
+
+/// Mount one system path read-only, recreate it as a symlink when the host
+/// has a symlink, or leave it out when the host lacks it.
+fn system_mount(path: &Path, args: &mut Vec<OsString>) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        if let Ok(target) = std::fs::read_link(path) {
+            args.extend([
+                OsString::from("--symlink"),
+                target.into_os_string(),
+                path.as_os_str().to_os_string(),
+            ]);
+        }
+    } else {
+        bind("--ro-bind", path, args);
+    }
+}

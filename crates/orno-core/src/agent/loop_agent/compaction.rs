@@ -122,6 +122,7 @@ impl LoopAgent {
             max_tokens: Self::completion_cap(st, Some(ceiling))?,
             messages: Arc::new(Vec::new()),
             tools: Arc::new(Vec::new()),
+            endpoint: st.req.endpoint.clone(),
         };
         let response = self
             .send_llm(

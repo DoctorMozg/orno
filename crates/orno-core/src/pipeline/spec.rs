@@ -1,0 +1,830 @@
+//! The value a JS pipeline's `plan()` returns, as typed Rust.
+//!
+//! A secret handle (`{"$secret": "NAME"}`) parses into a [`SecretString`]
+//! and stays one until `resolve_secrets` swaps in the value, so printing a
+//! spec shows handles and never values.
+
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::PipelineError;
+use crate::sandbox::{SandboxSite, SandboxSpec};
+
+use super::checks;
+use super::schema::{AgentConfig, McpAuthConfig, McpServerConfig};
+use super::secret::SecretString;
+
+const HANDLE_KEY: &str = "$secret";
+
+/// A validated `plan()` result.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineSpec {
+    pub budget: SpecBudget,
+    /// Named agent configurations, called from `run()` as `ctx.agent.<name>`.
+    #[serde(default)]
+    pub agents: BTreeMap<String, AgentConfig>,
+    /// MCP servers spawned at run start, torn down at run end.
+    #[serde(default)]
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    /// Named external commands, called from `run()` as `ctx.cmd.<name>`.
+    #[serde(default)]
+    pub commands: BTreeMap<String, CommandSpec>,
+}
+
+/// Run-level limits. The two required fields bound every run.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpecBudget {
+    /// Most agent calls the run may start.
+    pub max_agent_calls: u32,
+    /// Wall-clock limit for the whole run, in seconds.
+    pub timeout_secs: u64,
+    /// Most command calls the run may start. `None` leaves them unbounded.
+    #[serde(default)]
+    pub max_cmd_calls: Option<u32>,
+    /// Tokens across every agent call. `None` leaves them unbounded.
+    #[serde(default)]
+    pub max_total_tokens: Option<u64>,
+    /// Spend in USD across every agent call. Needs a `price` on every agent.
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
+}
+
+/// An external program the script may run. `argv` is never passed through
+/// a shell.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CommandSpec {
+    /// Program and fixed leading arguments.
+    pub argv: Vec<String>,
+    /// Environment overrides for the child, on top of the safe allowlist.
+    /// A value may be a secret handle.
+    #[serde(default)]
+    pub env: BTreeMap<String, SecretString>,
+    /// Per-call wall-clock limit in seconds.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Runs the command inside bubblewrap (Linux only). It starts in the
+    /// working directory of the orno process, which must lie inside a `ro`
+    /// or `rw` path. The run refuses to start when `bwrap` is missing.
+    #[serde(default)]
+    pub sandbox: Option<SandboxSpec>,
+}
+
+impl PipelineSpec {
+    /// Build a spec from `plan()`'s JSON result.
+    ///
+    /// The shape is validated against the schema so errors carry the JSON
+    /// field path, then every secret handle is checked against
+    /// `declared_secrets`, then the semantic checks run.
+    ///
+    /// Errors: `PipelineError::Validation` listing every problem found.
+    pub fn from_plan_value(
+        value: Value,
+        declared_secrets: &[String],
+    ) -> Result<Self, PipelineError> {
+        checks::collect_errors(schema_violations(&value))?;
+        let spec: Self = serde_json::from_value(value)
+            .map_err(|e| PipelineError::Validation(format!("plan() result: {e}")))?;
+        checks::collect_errors(undeclared_secrets(&spec, declared_secrets))?;
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Every sandbox the spec declares, for [`crate::sandbox::prepare`] at
+    /// run start.
+    pub fn sandbox_sites(&mut self) -> impl Iterator<Item = SandboxSite<'_>> {
+        let commands = self
+            .commands
+            .values_mut()
+            .filter_map(|cmd| cmd.sandbox.as_mut())
+            .map(|spec| SandboxSite { spec, roots: None });
+        commands.chain(agent_sandbox_sites(&mut self.agents, true))
+    }
+
+    /// The semantic checks: budgets, commands, MCP servers and agents.
+    ///
+    /// Errors: `PipelineError::Validation` listing every problem found.
+    pub fn validate(&self) -> Result<(), PipelineError> {
+        let mut errors = Vec::new();
+        validate_budget(&self.budget, &self.agents, &mut errors);
+        validate_commands(&self.commands, &mut errors);
+        checks::validate_mcp_servers(&self.mcp_servers, &mut errors);
+        checks::validate_agents(&self.agents, &self.mcp_servers, &mut errors);
+        checks::collect_errors(errors)
+    }
+
+    /// A copy with every secret reference replaced by its value, for use at
+    /// run time.
+    ///
+    /// Errors: `PipelineError::Validation` naming each referenced secret
+    /// that has no value.
+    pub fn resolve_secrets(
+        &self,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<Self, PipelineError> {
+        let mut resolved = self.clone();
+        let mut missing = Vec::new();
+        for text in resolved.secret_strings_mut() {
+            match text.resolved(secrets) {
+                Some(value) => *text = value,
+                None => missing.extend(text.secret_name().map(str::to_string)),
+            }
+        }
+        missing.sort();
+        missing.dedup();
+        checks::collect_errors(
+            missing
+                .into_iter()
+                .map(|name| {
+                    format!(
+                        "secret `{name}` has no value; set it in the process environment \
+                         or pass it with `--secrets-file`"
+                    )
+                })
+                .collect(),
+        )?;
+        Ok(resolved)
+    }
+
+    /// The spec as JSON with secrets shown as handles, never as values.
+    pub fn to_plan_value(&self) -> Result<Value, serde_json::Error> {
+        serde_json::to_value(self)
+    }
+
+    /// Every field that accepts a secret handle, with its path: agent
+    /// headers, MCP env, headers and auth, and command env.
+    fn secret_strings(&self) -> Vec<(String, &SecretString)> {
+        let mut out: Vec<(String, &SecretString)> = Vec::new();
+        for (agent, cfg) in &self.agents {
+            for (header, value) in &cfg.headers {
+                out.push((format!("agents.{agent}.headers.{header}"), value));
+            }
+        }
+        for (name, server) in &self.mcp_servers {
+            let at = format!("mcp_servers.{name}");
+            match server {
+                McpServerConfig::Stdio(stdio) => {
+                    for (key, value) in &stdio.env {
+                        out.push((format!("{at}.env.{key}"), value));
+                    }
+                },
+                McpServerConfig::Http(http) => {
+                    for (header, value) in &http.headers {
+                        out.push((format!("{at}.headers.{header}"), value));
+                    }
+                    match &http.auth {
+                        Some(McpAuthConfig::Bearer { token }) => {
+                            out.push((format!("{at}.auth.token"), token));
+                        },
+                        Some(McpAuthConfig::Basic { password, .. }) => {
+                            out.push((format!("{at}.auth.password"), password));
+                        },
+                        _ => {},
+                    }
+                },
+            }
+        }
+        for (name, cmd) in &self.commands {
+            for (key, value) in &cmd.env {
+                out.push((format!("commands.{name}.env.{key}"), value));
+            }
+        }
+        out
+    }
+
+    /// [`Self::secret_strings`], mutably.
+    fn secret_strings_mut(&mut self) -> Vec<&mut SecretString> {
+        let mut out: Vec<&mut SecretString> = Vec::new();
+        out.extend(
+            self.agents
+                .values_mut()
+                .flat_map(|a| a.headers.values_mut()),
+        );
+        for server in self.mcp_servers.values_mut() {
+            match server {
+                McpServerConfig::Stdio(stdio) => out.extend(stdio.env.values_mut()),
+                McpServerConfig::Http(http) => {
+                    out.extend(http.headers.values_mut());
+                    match &mut http.auth {
+                        Some(McpAuthConfig::Bearer { token }) => out.push(token),
+                        Some(McpAuthConfig::Basic { password, .. }) => out.push(password),
+                        _ => {},
+                    }
+                },
+            }
+        }
+        out.extend(self.commands.values_mut().flat_map(|c| c.env.values_mut()));
+        out
+    }
+
+    /// Names of the literal credential text in the spec, keyed by where it
+    /// sits, for the run's `Redactor`. References are covered through the
+    /// secret values they name.
+    #[must_use]
+    pub fn literal_credentials(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for (agent, cfg) in &self.agents {
+            for (header, value) in &cfg.headers {
+                if let Some(text) = value.literal() {
+                    out.insert(format!("agents.{agent}.headers.{header}"), text.to_string());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The sandboxes of `agents`. With `bind_rw_to_roots`, an agent that
+/// confines its file tools to `roots` and relies on its sandbox for `Bash`
+/// has its `rw` paths held inside those roots.
+pub fn agent_sandbox_sites(
+    agents: &mut BTreeMap<String, AgentConfig>,
+    bind_rw_to_roots: bool,
+) -> impl Iterator<Item = SandboxSite<'_>> {
+    agents.values_mut().filter_map(move |cfg| {
+        let AgentConfig {
+            policy,
+            allowed_tools,
+            ..
+        } = cfg;
+        let confined = bind_rw_to_roots
+            && !policy.unconfined_shell
+            && !policy.roots.is_empty()
+            && allowed_tools.iter().any(|t| t == "Bash");
+        let roots = confined.then_some(policy.roots.as_slice());
+        policy
+            .sandbox
+            .as_mut()
+            .map(|spec| SandboxSite { spec, roots })
+    })
+}
+
+fn validate_budget(
+    budget: &SpecBudget,
+    agents: &BTreeMap<String, AgentConfig>,
+    errors: &mut Vec<String>,
+) {
+    if budget.max_agent_calls == 0 {
+        errors.push("budget.max_agent_calls must be greater than zero".to_string());
+    }
+    if budget.timeout_secs == 0 {
+        errors.push("budget.timeout_secs must be greater than zero".to_string());
+    }
+    if budget.max_cmd_calls == Some(0) {
+        errors.push("budget.max_cmd_calls must be greater than zero when set".to_string());
+    }
+    if budget.max_total_tokens == Some(0) {
+        errors.push("budget.max_total_tokens must be greater than zero when set".to_string());
+    }
+    if let Some(max) = budget.max_cost_usd {
+        if !(max.is_finite() && max > 0.0) {
+            errors
+                .push("budget.max_cost_usd must be a finite number greater than zero".to_string());
+        }
+        // A call the run cannot price would silently escape the cap.
+        errors.extend(
+            agents
+                .iter()
+                .filter(|(_, cfg)| cfg.price.is_none())
+                .map(|(name, _)| {
+                    format!("budget.max_cost_usd is set but agents.{name} has no `price`")
+                }),
+        );
+    }
+}
+
+fn validate_commands(commands: &BTreeMap<String, CommandSpec>, errors: &mut Vec<String>) {
+    for (name, cmd) in commands {
+        let at = format!("commands.{name}");
+        if name.is_empty() {
+            errors.push("commands: a command name must not be empty".to_string());
+        }
+        match cmd.argv.first() {
+            None => errors.push(format!("{at}.argv must not be empty")),
+            Some(program) if program.is_empty() => {
+                errors.push(format!("{at}.argv[0] (the program) must not be empty"));
+            },
+            Some(_) => {},
+        }
+        if cmd.argv.iter().any(|arg| arg.contains('\0')) {
+            errors.push(format!("{at}.argv must not contain NUL bytes"));
+        }
+        if cmd.timeout_secs == Some(0) {
+            errors.push(format!("{at}.timeout_secs must be greater than zero"));
+        }
+        if let Some(sandbox) = &cmd.sandbox {
+            sandbox.check(&format!("{at}.sandbox"), errors);
+        }
+        for (key, value) in &cmd.env {
+            if key.is_empty() || key.contains(['=', '\0']) {
+                errors.push(format!("{at}.env: `{key}` is not a valid variable name"));
+            }
+            if value.literal().is_some_and(|text| text.contains('\0')) {
+                errors.push(format!("{at}.env.{key} must not contain NUL bytes"));
+            }
+        }
+    }
+}
+
+/// Names the environment can carry and `secret("NAME")` can refer to.
+pub fn is_secret_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// One error per reference to a secret the script did not declare in
+/// `export const secrets`.
+fn undeclared_secrets(spec: &PipelineSpec, declared: &[String]) -> Vec<String> {
+    spec.secret_strings()
+        .into_iter()
+        .filter_map(|(path, text)| Some((path, text.secret_name()?)))
+        .filter(|(_, name)| !declared.iter().any(|d| d == name))
+        .map(|(path, name)| {
+            format!("{path}: secret `{name}` is not declared in `export const secrets`")
+        })
+        .collect()
+}
+
+fn spec_validator() -> &'static jsonschema::Validator {
+    static VALIDATOR: OnceLock<jsonschema::Validator> = OnceLock::new();
+    VALIDATOR.get_or_init(|| {
+        let schema = schemars::schema_for!(PipelineSpec);
+        jsonschema::validator_for(schema.as_value())
+            .expect("the schema generated from PipelineSpec compiles")
+    })
+}
+
+/// A oneOf error reports the enclosing entry, so the handle can sit deeper.
+fn holds_handle(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.contains_key(HANDLE_KEY) || map.values().any(holds_handle),
+        Value::Array(items) => items.iter().any(holds_handle),
+        _ => false,
+    }
+}
+
+/// Shape errors, sorted so the output is stable, each with its field path.
+fn schema_violations(value: &Value) -> Vec<String> {
+    let mut found: Vec<String> = spec_validator()
+        .iter_errors(value)
+        .map(|e| {
+            let pointer = e.instance_path().to_string();
+            let path = pointer.trim_start_matches('/').replace('/', ".");
+            let hint = if holds_handle(e.instance()) {
+                "; secret handles go in agent headers, MCP env, headers and auth, and command env"
+            } else {
+                ""
+            };
+            if path.is_empty() {
+                format!("plan() result: {e}{hint}")
+            } else {
+                format!("{path}: {e}{hint}")
+            }
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn policy() -> Value {
+        json!({
+            "max_iterations": 3, "max_total_tokens": 1000, "max_tool_calls": 0,
+            "max_subagent_depth": 0, "allow_mutations": false, "allow_network": false,
+            "on_parse_error": "fail"
+        })
+    }
+
+    fn agent() -> Value {
+        json!({ "model": "m", "provider": "openai", "policy": policy() })
+    }
+
+    fn minimal() -> Value {
+        json!({ "budget": { "max_agent_calls": 2, "timeout_secs": 60 } })
+    }
+
+    fn parse(value: Value) -> Result<PipelineSpec, String> {
+        PipelineSpec::from_plan_value(value, &["TOKEN".to_string()]).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn minimal_spec_is_valid() {
+        let spec = parse(minimal()).expect("valid");
+        assert_eq!(spec.budget.max_agent_calls, 2);
+        assert!(spec.agents.is_empty() && spec.commands.is_empty());
+    }
+
+    #[test]
+    fn secret_handle_round_trips_through_the_spec() {
+        let mut value = minimal();
+        value["commands"] = json!({
+            "run": { "argv": ["tool"], "env": { "API": { "$secret": "TOKEN" } } }
+        });
+        let spec = parse(value).expect("valid");
+        assert_eq!(spec.commands["run"].env["API"].secret_name(), Some("TOKEN"));
+        let out = spec.to_plan_value().expect("serializes");
+        assert_eq!(
+            out["commands"]["run"]["env"]["API"],
+            json!({ "$secret": "TOKEN" })
+        );
+    }
+
+    #[test]
+    fn resolving_secrets_replaces_references_and_leaves_literal_braces_alone() {
+        let mut value = minimal();
+        let mut cfg = agent();
+        cfg["system"] = json!("literal {{ secrets.TOKEN }} stays");
+        cfg["headers"] = json!({ "x-key": { "$secret": "TOKEN" } });
+        value["agents"] = json!({ "a": cfg });
+        value["commands"] = json!({
+            "run": { "argv": ["echo", "{{ x }}"], "env": { "K": { "$secret": "TOKEN" } } }
+        });
+        let spec = parse(value).expect("valid");
+
+        let resolved = spec
+            .resolve_secrets(&BTreeMap::from([("TOKEN".into(), "s3cret".into())]))
+            .expect("resolves");
+
+        assert_eq!(
+            resolved.agents["a"].headers["x-key"].expose().unwrap(),
+            "s3cret"
+        );
+        assert_eq!(
+            resolved.commands["run"].env["K"].expose().unwrap(),
+            "s3cret"
+        );
+        assert_eq!(resolved.commands["run"].argv, ["echo", "{{ x }}"]);
+        assert_eq!(
+            resolved.agents["a"].system.as_deref(),
+            Some("literal {{ secrets.TOKEN }} stays")
+        );
+    }
+
+    #[test]
+    fn resolving_a_secret_without_a_value_names_it() {
+        let mut value = minimal();
+        value["commands"] =
+            json!({ "run": { "argv": ["t"], "env": { "A": { "$secret": "TOKEN" } } } });
+        let spec = parse(value).expect("valid");
+
+        let err = spec
+            .resolve_secrets(&BTreeMap::new())
+            .expect_err("no value for TOKEN")
+            .to_string();
+
+        assert!(err.contains("`TOKEN`") && err.contains("no value"), "{err}");
+    }
+
+    #[test]
+    fn handle_is_accepted_in_every_secret_spot() {
+        let mut value = minimal();
+        let mut cfg = agent();
+        cfg["headers"] = json!({ "x-api-key": { "$secret": "TOKEN" } });
+        value["agents"] = json!({ "a": cfg });
+        value["mcp_servers"] = json!({
+            "s": { "transport": "http", "url": "https://mcp.example",
+                   "headers": { "X": { "$secret": "TOKEN" } },
+                   "auth": { "kind": "bearer", "token": { "$secret": "TOKEN" } } },
+            "t": { "transport": "stdio", "command": ["srv"],
+                   "env": { "K": { "$secret": "TOKEN" } } },
+            "u": { "transport": "http", "url": "https://mcp2.example",
+                   "auth": { "kind": "basic", "user": "bob", "password": { "$secret": "TOKEN" } } }
+        });
+        parse(value).expect("handles are valid in every spot");
+    }
+
+    #[rstest::rstest]
+    #[case::system_prompt("agents.a.system", "agents.a.system")]
+    #[case::argv("commands.run.argv.0", "commands.run.argv")]
+    // The transport `oneOf` reports the whole server entry, not the url field.
+    #[case::mcp_url("mcp_servers.s.url", "mcp_servers.s")]
+    fn handle_outside_a_secret_spot_is_rejected(#[case] path: &str, #[case] reported: &str) {
+        let mut value = minimal();
+        let mut cfg = agent();
+        cfg["system"] = json!("x");
+        value["agents"] = json!({ "a": cfg });
+        value["commands"] = json!({ "run": { "argv": ["tool"] } });
+        value["mcp_servers"] =
+            json!({ "s": { "transport": "http", "url": "https://mcp.example" } });
+        let mut pointer = String::new();
+        for segment in path.split('.') {
+            pointer.push('/');
+            pointer.push_str(segment);
+        }
+        *value.pointer_mut(&pointer).expect("path exists") = json!({ "$secret": "TOKEN" });
+        let err = parse(value).expect_err("handle must be rejected");
+        assert!(
+            err.contains(reported) && err.contains("secret handles go in"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn undeclared_secret_is_rejected_with_its_path() {
+        let mut value = minimal();
+        value["commands"] =
+            json!({ "run": { "argv": ["t"], "env": { "A": { "$secret": "OTHER" } } } });
+        let err = parse(value).expect_err("undeclared secret");
+        assert!(
+            err.contains("commands.run.env.A") && err.contains("`OTHER`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn braces_in_a_secret_spot_are_literal_text() {
+        let mut value = minimal();
+        value["commands"] =
+            json!({ "run": { "argv": ["t"], "env": { "A": "{{ secrets.TOKEN }}" } } });
+        let spec = parse(value).expect("no template layer reads it");
+        assert_eq!(
+            spec.commands["run"].env["A"].literal(),
+            Some("{{ secrets.TOKEN }}")
+        );
+    }
+
+    #[test]
+    fn malformed_handle_is_rejected() {
+        let mut value = minimal();
+        value["commands"] = json!({
+            "run": { "argv": ["t"], "env": { "A": { "$secret": "TOKEN", "extra": 1 } } }
+        });
+        let err = parse(value).expect_err("extra key");
+        assert!(err.contains("commands.run.env.A"), "{err}");
+    }
+
+    #[rstest::rstest]
+    #[case::missing_budget(json!({}), "budget")]
+    #[case::missing_required(json!({"budget": {"max_agent_calls": 1}}), "timeout_secs")]
+    #[case::unknown_top_level(
+        { let mut v = minimal(); v["nodes"] = json!([]); v },
+        "nodes"
+    )]
+    #[case::wrong_type(
+        json!({"budget": {"max_agent_calls": "two", "timeout_secs": 1}}),
+        "budget.max_agent_calls"
+    )]
+    fn shape_errors_name_the_field(#[case] value: Value, #[case] needle: &str) {
+        let err = parse(value).expect_err("shape error");
+        assert!(err.contains(needle), "{err}");
+    }
+
+    #[test]
+    fn nested_shape_error_carries_the_full_path() {
+        let mut value = minimal();
+        let mut cfg = agent();
+        cfg["policy"]["max_iterations"] = json!("many");
+        value["agents"] = json!({ "triage": cfg });
+        let err = parse(value).expect_err("wrong type");
+        assert!(err.contains("agents.triage.policy.max_iterations"), "{err}");
+    }
+
+    #[rstest::rstest]
+    #[case::zero_agent_calls(json!({"max_agent_calls": 0, "timeout_secs": 1}), "max_agent_calls")]
+    #[case::zero_timeout(json!({"max_agent_calls": 1, "timeout_secs": 0}), "timeout_secs")]
+    #[case::zero_cmd_calls(
+        json!({"max_agent_calls": 1, "timeout_secs": 1, "max_cmd_calls": 0}),
+        "max_cmd_calls"
+    )]
+    #[case::zero_tokens(
+        json!({"max_agent_calls": 1, "timeout_secs": 1, "max_total_tokens": 0}),
+        "max_total_tokens"
+    )]
+    #[case::negative_cost(
+        json!({"max_agent_calls": 1, "timeout_secs": 1, "max_cost_usd": -1.0}),
+        "max_cost_usd"
+    )]
+    fn bad_budget_is_rejected(#[case] budget: Value, #[case] field: &str) {
+        let err = parse(json!({ "budget": budget })).expect_err("bad budget");
+        assert!(err.contains(&format!("budget.{field}")), "{err}");
+    }
+
+    #[test]
+    fn run_cost_cap_requires_a_price_on_every_agent() {
+        let mut value = minimal();
+        value["budget"]["max_cost_usd"] = json!(5.0);
+        value["agents"] = json!({ "a": agent() });
+        let err = parse(value.clone()).expect_err("unpriced agent");
+        assert!(err.contains("agents.a") && err.contains("price"), "{err}");
+
+        value["agents"]["a"]["price"] =
+            json!({ "input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0 });
+        parse(value).expect("priced agent satisfies the cap");
+    }
+
+    #[rstest::rstest]
+    #[case::empty_argv(json!({"argv": []}), "argv must not be empty")]
+    #[case::empty_program(json!({"argv": [""]}), "argv[0]")]
+    #[case::zero_timeout(json!({"argv": ["t"], "timeout_secs": 0}), "timeout_secs")]
+    #[case::bad_env_name(json!({"argv": ["t"], "env": {"A=B": "x"}}), "not a valid variable name")]
+    fn bad_command_is_rejected(#[case] cmd: Value, #[case] needle: &str) {
+        let mut value = minimal();
+        value["commands"] = json!({ "run": cmd });
+        let err = parse(value).expect_err("bad command");
+        assert!(
+            err.contains("commands.run") && err.contains(needle),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn semantic_checks_apply_to_agents_and_mcp_servers() {
+        let mut value = minimal();
+        let mut cfg = agent();
+        cfg["policy"]["max_iterations"] = json!(0);
+        cfg["allowed_tools"] = json!(["mcp.ghost.tool", "subagent.nobody"]);
+        value["agents"] = json!({ "a": cfg });
+        value["mcp_servers"] = json!({
+            "foo": { "transport": "stdio", "command": ["x"] },
+            "foo_bar": { "transport": "stdio", "command": ["y"] }
+        });
+        let err = parse(value).expect_err("semantic errors");
+        for needle in [
+            "max_iterations must be > 0",
+            "undeclared MCP server `ghost`",
+            "undeclared agent `nobody`",
+            "underscore-prefix",
+        ] {
+            assert!(err.contains(needle), "missing `{needle}` in {err}");
+        }
+    }
+
+    #[test]
+    fn all_problems_are_reported_together() {
+        let mut value = minimal();
+        value["budget"] = json!({ "max_agent_calls": 0, "timeout_secs": 0 });
+        value["commands"] = json!({ "run": { "argv": [] } });
+        let err = parse(value).expect_err("several errors");
+        assert!(
+            err.starts_with("pipeline validation failed: 3 errors"),
+            "{err}"
+        );
+    }
+
+    /// An agent that lists `Bash` with the given confinement and sandbox.
+    fn bash_agent(roots: &[&str], domains: &[&str], sandbox: Option<Value>) -> Value {
+        let mut cfg = agent();
+        cfg["allowed_tools"] = json!(["Bash"]);
+        cfg["policy"]["max_tool_calls"] = json!(5);
+        cfg["policy"]["allow_mutations"] = json!(true);
+        cfg["policy"]["allow_network"] = json!(true);
+        cfg["policy"]["roots"] = json!(roots);
+        cfg["policy"]["allowed_domains"] = json!(domains);
+        if let Some(sandbox) = sandbox {
+            cfg["policy"]["sandbox"] = sandbox;
+        }
+        json!({ "a": cfg })
+    }
+
+    fn with_agents(agents: Value) -> Value {
+        let mut value = minimal();
+        value["agents"] = agents;
+        value
+    }
+
+    #[rstest::rstest]
+    #[case::sandbox_covers_roots(
+        &["/work"], &[], Some(json!({ "rw": ["/work/out"], "network": false })), None
+    )]
+    #[case::sandbox_covers_domains(
+        &[], &["api.test"], Some(json!({ "network": false })), None
+    )]
+    #[case::sandbox_covers_both(
+        &["/work"], &["api.test"],
+        Some(json!({ "ro": ["/etc/ssl"], "rw": ["/work"], "network": false })), None
+    )]
+    #[case::no_rw_is_inside_every_root(
+        &["/work"], &[], Some(json!({ "ro": ["/opt"], "network": true })), None
+    )]
+    #[case::rw_outside_roots(
+        &["/work"], &[], Some(json!({ "rw": ["/data"], "network": false })), Some("`roots`")
+    )]
+    #[case::rw_beside_roots_sharing_a_prefix(
+        &["/work"], &[], Some(json!({ "rw": ["/workshop"], "network": false })), Some("`roots`")
+    )]
+    #[case::relative_rw_has_no_location_yet(
+        &["/work"], &[], Some(json!({ "rw": ["out"], "network": false })), Some("`roots`")
+    )]
+    #[case::network_next_to_domains(
+        &[], &["api.test"], Some(json!({ "network": true })), Some("`allowed_domains`")
+    )]
+    #[case::network_with_no_domains_is_fine(
+        &[], &[], Some(json!({ "network": true })), None
+    )]
+    #[case::both_uncovered(
+        &["/work"], &["api.test"], Some(json!({ "rw": ["/data"], "network": true })),
+        Some("`allowed_domains` and `roots`")
+    )]
+    fn sandbox_replaces_unconfined_shell_only_where_it_confines(
+        #[case] roots: &[&str],
+        #[case] domains: &[&str],
+        #[case] sandbox: Option<Value>,
+        #[case] uncovered: Option<&str>,
+    ) {
+        let result = parse(with_agents(bash_agent(roots, domains, sandbox)));
+
+        match (result, uncovered) {
+            (Ok(_), None) => {},
+            (Err(err), Some(what)) => {
+                assert!(
+                    err.contains("`a`") && err.contains(what) && err.contains("unconfined_shell"),
+                    "{err}"
+                );
+                assert!(
+                    err.contains("`sandbox`"),
+                    "the hint should name the sandbox: {err}"
+                );
+            },
+            (other, expected) => panic!("expected {expected:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unconfined_shell_still_accepts_an_uncovered_sandbox() {
+        let mut agents = bash_agent(&["/work"], &["api.test"], Some(json!({ "network": true })));
+        agents["a"]["policy"]["unconfined_shell"] = json!(true);
+
+        parse(with_agents(agents)).expect("the escape hatch is explicit");
+    }
+
+    #[test]
+    fn sandbox_needs_bash_to_apply_to() {
+        let mut agents = bash_agent(&[], &[], Some(json!({ "network": false })));
+        agents["a"]["allowed_tools"] = json!([]);
+
+        let err = parse(with_agents(agents)).expect_err("dead config");
+
+        assert!(
+            err.contains("sets `sandbox` but does not list `Bash`"),
+            "{err}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::parent_dir(json!({ "ro": ["/a/../b"], "network": false }), "`..`")]
+    #[case::root(json!({ "rw": ["/"], "network": false }), "file system root")]
+    #[case::empty(json!({ "rw": [""], "network": false }), "is empty")]
+    fn sandbox_paths_are_checked_for_commands_and_agents(
+        #[case] sandbox: Value,
+        #[case] expected: &str,
+    ) {
+        let mut value = with_agents(bash_agent(&[], &[], Some(sandbox.clone())));
+        value["commands"] = json!({ "run": { "argv": ["t"], "sandbox": sandbox } });
+
+        let err = parse(value).expect_err("unusable path");
+
+        assert!(err.contains("commands.run.sandbox"), "{err}");
+        assert!(err.contains("agent `a` sandbox"), "{err}");
+        assert!(err.contains(expected), "{err}");
+    }
+
+    #[test]
+    fn relative_sandbox_paths_are_valid_for_a_command() {
+        let mut value = minimal();
+        value["commands"] = json!({
+            "run": { "argv": ["t"], "sandbox": { "ro": ["src"], "rw": ["./out"], "network": false } }
+        });
+
+        parse(value).expect("they resolve against the pipeline directory at run start");
+    }
+
+    #[test]
+    fn sandbox_must_state_its_network_choice() {
+        let mut value = minimal();
+        value["commands"] = json!({ "run": { "argv": ["t"], "sandbox": { "rw": ["/w"] } } });
+
+        let err = parse(value).expect_err("network is required");
+
+        assert!(err.contains("commands.run.sandbox"), "{err}");
+    }
+
+    #[test]
+    fn sandbox_survives_the_plan_round_trip() {
+        let mut value = minimal();
+        value["commands"] = json!({
+            "run": { "argv": ["t"], "sandbox": { "ro": ["/a"], "rw": ["/b"], "network": true } }
+        });
+        let spec = parse(value).expect("valid");
+
+        let out = spec.to_plan_value().expect("serializes");
+
+        assert_eq!(
+            out["commands"]["run"]["sandbox"],
+            json!({ "ro": ["/a"], "rw": ["/b"], "network": true })
+        );
+    }
+}

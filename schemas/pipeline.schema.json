@@ -1,13 +1,25 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Pipeline",
+  "title": "PipelineSpec",
+  "description": "A validated `plan()` result.",
   "type": "object",
   "properties": {
     "agents": {
-      "description": "Named agent configurations, referenced from `kind: agent` nodes\nby `agent: <name>`.",
+      "description": "Named agent configurations, called from `run()` as `ctx.agent.<name>`.",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/AgentConfig"
+      },
+      "default": {}
+    },
+    "budget": {
+      "$ref": "#/$defs/SpecBudget"
+    },
+    "commands": {
+      "description": "Named external commands, called from `run()` as `ctx.cmd.<name>`.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/CommandSpec"
       },
       "default": {}
     },
@@ -18,72 +30,66 @@
         "$ref": "#/$defs/McpServerConfig"
       },
       "default": {}
-    },
-    "nodes": {
-      "type": "array",
-      "items": {
-        "$ref": "#/$defs/Node"
-      }
-    },
-    "pass_env": {
-      "description": "Names pulled from the process environment into the `env.*`\ntemplate namespace at run start. Opt-in only — the\nprocess environment is not auto-inherited. Names not present via\n`pass_env`, `-e`, or `--env-file` are a template-render error.",
-      "type": "array",
-      "default": [],
-      "items": {
-        "type": "string"
-      }
-    },
-    "secrets": {
-      "description": "User-declared credential names, routed into the redacted\n`secrets.*` template namespace. Provider-known names\n(e.g. `OPENROUTER_API_KEY`) are auto-pulled by the transport and\ndo not need to appear here; this list is for additional secrets\nsuch as MCP server tokens.",
-      "type": "array",
-      "default": [],
-      "items": {
-        "type": "string"
-      }
-    },
-    "vars": {
-      "type": "object",
-      "additionalProperties": true,
-      "default": {}
-    },
-    "version": {
-      "description": "Schema version. Incremented whenever the schema changes in a\nbackwards-incompatible way.",
-      "type": "integer",
-      "format": "uint32",
-      "default": 1,
-      "minimum": 0
     }
   },
   "additionalProperties": false,
   "required": [
-    "nodes"
+    "budget"
   ],
   "$defs": {
     "AgentConfig": {
-      "description": "Named agent configuration. Referenced by `kind: agent` nodes and by\n`subagent.<name>` entries in another agent's `allowed_tools`.",
+      "description": "Named agent configuration. Called from `run()` as `ctx.agent.<name>` and\ndelegated to through `subagent.<name>` entries in another agent's\n`allowed_tools`.",
       "type": "object",
       "properties": {
         "allowed_tools": {
-          "description": "Tool allowlist. Builtin names (`Bash`, `Read`, `Edit`, `Write`,\n`WebFetch`), `mcp.<server>.<tool>` / `mcp.<server>.*`, and\n`subagent.<agent-name>`. Empty list means the agent has no tools.",
+          "description": "Tool allowlist. Builtin names (`Bash`, `Read`, `Edit`, `Write`,\n`Grep`, `Glob`, `WebFetch`, `SetState`), `mcp.<server>.<tool>` / `mcp.<server>.*`, and\n`subagent.<agent-name>`. Empty list means the agent has no tools.",
           "type": "array",
           "default": [],
           "items": {
             "type": "string"
           }
         },
+        "base_url": {
+          "description": "Endpoint that replaces the provider's default (`openai`,\n`anthropic`, `openrouter`), or `OLLAMA_HOST` for `ollama`. Same\nrule as an MCP http url: `https`, or `http` to a loopback host; a\nliteral blocked IP is rejected. With it set, the\nvendor API-key variable is optional, so auth can come from `headers`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "headers": {
+          "description": "Extra request headers. A value may be a secret handle; every value is\nredacted from logs, events and recordings like a secret. A\nheader named like the provider's auth header (`Authorization`,\n`x-api-key`) replaces the one built from the API key.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretString"
+          }
+        },
         "model": {
           "description": "Provider-side model identifier. For `OpenRouter` this is the\nslash-prefixed route (`openai/gpt-5`); for direct-vendor\nproviders this is the vendor's own model name.",
           "type": "string"
         },
+        "output_schema": {
+          "description": "JSON Schema (an object schema) the agent's final answer must\nsatisfy. When set, the agent finishes by calling the synthetic\n`Respond` tool, whose parameters are this schema; the validated\nvalue is returned as `AgentResult.json`. Remote `$ref`s are not\nresolved."
+        },
         "policy": {
           "$ref": "#/$defs/AgentPolicy"
+        },
+        "price": {
+          "description": "What the model costs; required to meter this agent's spend against\n`policy.max_cost_usd`. There is no built-in price table, because\nprices go stale.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Price"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "provider": {
           "description": "`LlmTransport` provider key. Default in v0.1 is `openrouter`.",
           "type": "string"
         },
         "system": {
-          "description": "Optional system prompt. Rendered with the same template context\nas `initial_prompt`.",
+          "description": "Optional system prompt.",
           "type": [
             "string",
             "null"
@@ -99,7 +105,7 @@
       ]
     },
     "AgentPolicy": {
-      "description": "Agent-loop strictness knobs. Every field is required in Rust\nconstruction; defaults belong in docs and examples, not silently\nin code. `allow_context_writes` gets `#[serde(default)]` so YAML\npipelines that don't opt into `SetState` keep deserializing — the\ndefault `false` matches the behavior of \"no mutable context.\"\nWall-clock is **not** here — `timeout:` is a universal node-level\nattribute applicable to every `NodeKind`.",
+      "description": "Agent-loop strictness knobs. Every field is required in Rust\nconstruction; defaults belong in docs and examples, not silently\nin code. Wall-clock is **not** here: the run-level `budget.timeout_secs`\nand the per-call `timeout_secs` option bound it.",
       "type": "object",
       "properties": {
         "allow_context_writes": {
@@ -126,6 +132,15 @@
           "items": {
             "type": "string"
           }
+        },
+        "max_cost_usd": {
+          "description": "Spend cap in USD across the whole subagent tree, like\n`max_total_tokens`. Needs a `price` on this agent and on every\nsubagent reachable from it. `None` leaves cost unbounded.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
         },
         "max_iterations": {
           "type": "integer",
@@ -176,12 +191,24 @@
           "$ref": "#/$defs/OnParseError"
         },
         "roots": {
-          "description": "Filesystem roots the `Read` / `Write` / `Edit` builtins are\njailed to. When the agent's `allowed_tools` list contains any\nof those names, this list must be non-empty — `LoopAgent`\nrejects with `AgentError::InvalidPolicy` at run start.\nCurrently only `roots[0]` is consulted; multi-root agents are\na v0.2+ extension.\n\nEach entry is rendered through the template engine at dispatch\ntime (the same context as `initial_prompt` and `system`), so\n`\"{{ env.WORKSPACE }}\"` is valid and resolves to the current\nvalue of that variable.",
+          "description": "Filesystem roots the `Read` / `Write` / `Edit` / `Grep` / `Glob`\nbuiltins are jailed to. When the agent's `allowed_tools` list\ncontains any of those names, this list must be non-empty —\n`LoopAgent` rejects with `AgentError::InvalidPolicy` at run start.\nAn absolute path must sit inside some root; a relative path\nresolves against `roots[0]`, which is also the default search\ndirectory for `Grep` / `Glob` and the base for Bash `cwd`.",
           "type": "array",
           "default": [],
           "items": {
             "type": "string"
           }
+        },
+        "sandbox": {
+          "description": "Runs `Bash` inside bubblewrap (Linux only): system directories\nread-only, `ro` / `rw` paths mounted as listed, no network unless\n`network` is true. With every `rw` path inside `roots` and no network\nnext to `allowed_domains`, `Bash` no longer needs `unconfined_shell`.\nThe run refuses to start when `bwrap` is missing.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SandboxSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "unconfined_shell": {
           "description": "Acknowledges that `Bash` escapes `allowed_domains` and `roots`:\na shell can open any connection and touch any path orno cannot\nsee. Pipeline validation rejects an agent that lists `Bash`\nnext to either confinement unless this is `true`.",
@@ -200,6 +227,53 @@
         "on_parse_error"
       ]
     },
+    "CommandSpec": {
+      "description": "An external program the script may run. `argv` is never passed through\na shell.",
+      "type": "object",
+      "properties": {
+        "argv": {
+          "description": "Program and fixed leading arguments.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "description": "Environment overrides for the child, on top of the safe allowlist.\nA value may be a secret handle.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretString"
+          },
+          "default": {}
+        },
+        "sandbox": {
+          "description": "Runs the command inside bubblewrap (Linux only). It starts in the\nworking directory of the orno process, which must lie inside a `ro`\nor `rw` path. The run refuses to start when `bwrap` is missing.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SandboxSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "timeout_secs": {
+          "description": "Per-call wall-clock limit in seconds.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "argv"
+      ]
+    },
     "McpAuthConfig": {
       "description": "MCP HTTP authentication. `bearer` takes a single token; `basic`\ntakes `user`/`password`; `none` is the absence-of-auth sentinel and\nis equivalent to omitting the `auth` block.",
       "oneOf": [
@@ -211,7 +285,7 @@
               "const": "bearer"
             },
             "token": {
-              "type": "string"
+              "$ref": "#/$defs/SecretString"
             }
           },
           "additionalProperties": false,
@@ -228,7 +302,7 @@
               "const": "basic"
             },
             "password": {
-              "type": "string"
+              "$ref": "#/$defs/SecretString"
             },
             "user": {
               "type": "string"
@@ -282,7 +356,7 @@
             "env": {
               "type": "object",
               "additionalProperties": {
-                "type": "string"
+                "$ref": "#/$defs/SecretString"
               },
               "default": {}
             },
@@ -324,7 +398,7 @@
             "headers": {
               "type": "object",
               "additionalProperties": {
-                "type": "string"
+                "$ref": "#/$defs/SecretString"
               },
               "default": {}
             },
@@ -340,113 +414,6 @@
           "required": [
             "transport",
             "url"
-          ]
-        }
-      ]
-    },
-    "Node": {
-      "type": "object",
-      "oneOf": [
-        {
-          "description": "Agent node — references a named entry in `Pipeline.agents`. Inline\nagent configuration at the node level is a v0.2+ convenience and is\nnot in the schema.",
-          "type": "object",
-          "properties": {
-            "agent": {
-              "description": "Name of an entry in the top-level `agents` map.",
-              "type": "string"
-            },
-            "id": {
-              "type": "string"
-            },
-            "initial_prompt": {
-              "description": "First user message sent to the agent loop. Rendered with the\n`nodes.<id>.*` / `vars.*` / `env.*` template context.",
-              "type": "string"
-            },
-            "kind": {
-              "const": "agent"
-            },
-            "needs": {
-              "type": "array",
-              "default": [],
-              "items": {
-                "type": "string"
-              }
-            },
-            "timeout": {
-              "type": [
-                "integer",
-                "null"
-              ],
-              "format": "uint64",
-              "default": null,
-              "minimum": 0
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "agent",
-            "initial_prompt",
-            "kind",
-            "id"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "args": {
-              "type": "array",
-              "default": [],
-              "items": {
-                "type": "string"
-              }
-            },
-            "command": {
-              "type": "string"
-            },
-            "env": {
-              "description": "Environment variable overrides for the spawned child. The\nexecutor clears the inherited environment, restores a small\nallowlist of safe variables (`PATH`, `HOME`, etc.), then\napplies these entries on top so per-node values shadow the\nallowlist. Values are rendered through the template engine\n(the same context as `command`, `args`, and `stdin`); keys\nare not rendered — they are identifiers.",
-              "type": "object",
-              "additionalProperties": {
-                "type": "string"
-              },
-              "default": {}
-            },
-            "id": {
-              "type": "string"
-            },
-            "kind": {
-              "const": "shell"
-            },
-            "needs": {
-              "type": "array",
-              "default": [],
-              "items": {
-                "type": "string"
-              }
-            },
-            "stdin": {
-              "description": "Content to pipe into the child's stdin. Rendered through the\nsame template context as `command` and `args`. When `None`,\nstdin is closed (default) — matching the pre-stdin behavior so\nexisting pipelines keep working. When `Some`, even an empty\nstring is delivered so the child sees a pipe that closes at\nEOF rather than a closed handle.",
-              "type": [
-                "string",
-                "null"
-              ],
-              "default": null
-            },
-            "timeout": {
-              "type": [
-                "integer",
-                "null"
-              ],
-              "format": "uint64",
-              "default": null,
-              "minimum": 0
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "command",
-            "kind",
-            "id"
           ]
         }
       ]
@@ -479,6 +446,134 @@
           "type": "string",
           "const": "retry_once"
         }
+      ]
+    },
+    "Price": {
+      "description": "Model prices in USD per million tokens. Cache reads are reported inside\nthe prompt token count, so they are charged at the input price.",
+      "type": "object",
+      "properties": {
+        "input_usd_per_mtok": {
+          "type": "number",
+          "format": "double"
+        },
+        "output_usd_per_mtok": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "input_usd_per_mtok",
+        "output_usd_per_mtok"
+      ]
+    },
+    "SandboxSpec": {
+      "description": "What a sandboxed child can reach. The system directories (`/usr`, `/etc`,\n`/bin`, `/lib*`) are always mounted read-only; everything else on the host\nis invisible unless listed here.",
+      "type": "object",
+      "properties": {
+        "network": {
+          "description": "Whether the child shares the host network. `false` leaves it with a\nloopback-only network namespace.",
+          "type": "boolean"
+        },
+        "ro": {
+          "description": "Paths mounted read-only. A relative path resolves against the\ndirectory of the pipeline file.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "rw": {
+          "description": "Paths mounted writable. Defaults to none. Resolved like `ro`.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "network"
+      ]
+    },
+    "SecretRef": {
+      "description": "The handle form of a secret reference.",
+      "type": "object",
+      "properties": {
+        "$secret": {
+          "description": "Name declared in `export const secrets`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "$secret"
+      ]
+    },
+    "SecretString": {
+      "description": "Literal text, or the name of a secret whose value is supplied at run\nstart.",
+      "anyOf": [
+        {
+          "description": "`{\"$secret\": \"NAME\"}`.",
+          "$ref": "#/$defs/SecretRef"
+        },
+        {
+          "description": "Plain text, used as is.",
+          "type": "string"
+        }
+      ]
+    },
+    "SpecBudget": {
+      "description": "Run-level limits. The two required fields bound every run.",
+      "type": "object",
+      "properties": {
+        "max_agent_calls": {
+          "description": "Most agent calls the run may start.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_cmd_calls": {
+          "description": "Most command calls the run may start. `None` leaves them unbounded.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "max_cost_usd": {
+          "description": "Spend in USD across every agent call. Needs a `price` on every agent.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
+        "max_total_tokens": {
+          "description": "Tokens across every agent call. `None` leaves them unbounded.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "timeout_secs": {
+          "description": "Wall-clock limit for the whole run, in seconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "max_agent_calls",
+        "timeout_secs"
       ]
     }
   }

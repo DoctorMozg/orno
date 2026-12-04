@@ -17,7 +17,7 @@ use genai::{Client, ModelIden, ServiceTarget};
 use crate::error::LlmError;
 use crate::llm::{OrnoChatMessage, OrnoChatTool, Usage};
 
-/// Providers known in v0.1. Kept explicit so a typo in a pipeline YAML
+/// Providers known in v0.1. Kept explicit so a typo in an agent config
 /// surfaces as `ConfigError` at run start, not a confusing genai
 /// adapter-mapping error mid-run.
 const OPENAI_KEY_ENV: &str = "OPENAI_API_KEY";
@@ -52,7 +52,7 @@ pub(super) const KNOWN_PROVIDERS: &[&str] = &["openai", "anthropic", "ollama", "
 const MAX_API_ERR_BODY_BYTES: usize = 512;
 
 /// Pick the `AuthData` the resolver will hand genai for a given
-/// provider. CLI-resolved secrets (the `secrets.*` namespace) take
+/// provider. CLI-resolved secrets (the resolved secret map) take
 /// precedence; absent keys fall back to `AuthData::from_env(...)` so
 /// shell-export and CI workflows keep working. The fallback is
 /// genai-native — an `ApiKeyEnvNotFound` error from the adapter is
@@ -199,6 +199,76 @@ fn provider_target(
             )));
         },
     })
+}
+
+/// Endpoint, auth and adapter for an agent that sets `base_url`. The
+/// vendor key is optional here (a proxy may authenticate through headers):
+/// a declared secret wins, then the environment, then an empty key, which
+/// the adapters still need to build a request. `lookup` reads the env.
+fn override_target(
+    provider: &str,
+    base_url: &str,
+    secrets: &BTreeMap<String, String>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<(Endpoint, AuthData, AdapterKind), LlmError> {
+    let (_, default_auth, adapter) = provider_target(provider, secrets, None)?;
+    let auth = match provider_api_key_env(provider) {
+        Some(env) => AuthData::from_single(
+            secrets
+                .get(env)
+                .cloned()
+                .or_else(|| lookup(env))
+                .unwrap_or_default(),
+        ),
+        None => default_auth,
+    };
+    let endpoint = if adapter == AdapterKind::Ollama {
+        ollama_endpoint(Some(base_url))
+    } else {
+        // genai appends the route without a separator.
+        format!("{}/", base_url.trim_end_matches('/'))
+    };
+    Ok((Endpoint::from_owned(endpoint), auth, adapter))
+}
+
+/// Client for an agent whose `base_url` replaces the provider default.
+pub(super) fn build_override_client(
+    provider: &str,
+    base_url: &str,
+    secrets: &BTreeMap<String, String>,
+) -> Result<Client, LlmError> {
+    let (endpoint, auth, adapter) =
+        override_target(provider, base_url, secrets, |name| std::env::var(name).ok())?;
+    Ok(pinned_client(&endpoint, &auth, adapter))
+}
+
+/// Header the adapter builds from the API key, which a user header of the
+/// same name (in any case) must replace rather than sit beside.
+fn auth_header_name(provider: &str) -> Option<&'static str> {
+    match provider {
+        "openai" | "openrouter" => Some("Authorization"),
+        "anthropic" => Some("x-api-key"),
+        _ => None,
+    }
+}
+
+/// Request headers in the casing genai keys its own, so the merge replaces
+/// the auth header instead of sending both.
+pub(super) fn request_headers(
+    provider: &str,
+    headers: &BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    let auth = auth_header_name(provider);
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let name = match auth {
+                Some(canonical) if name.eq_ignore_ascii_case(canonical) => canonical.to_string(),
+                _ => name.clone(),
+            };
+            (name, value.clone())
+        })
+        .collect()
 }
 
 pub(super) fn build_client(
@@ -791,6 +861,97 @@ mod tests {
         assert_eq!(
             genai_tool.description.as_deref(),
             Some("Looks up the current weather"),
+        );
+    }
+
+    fn endpoint_of(provider: &str, base_url: &str, env_key: Option<&str>) -> (String, AuthData) {
+        let lookup = |_: &str| env_key.map(str::to_string);
+        let (endpoint, auth, _) =
+            override_target(provider, base_url, &BTreeMap::new(), lookup).expect("known provider");
+        (endpoint.base_url().to_string(), auth)
+    }
+
+    #[rstest::rstest]
+    #[case::bare("openai", "https://proxy.example/v1", "https://proxy.example/v1/")]
+    #[case::trailing_slash("openrouter", "https://proxy.example/v1/", "https://proxy.example/v1/")]
+    #[case::many_slashes(
+        "anthropic",
+        "https://proxy.example/v1///",
+        "https://proxy.example/v1/"
+    )]
+    #[case::ollama_keeps_native_root("ollama", "http://localhost:9000", "http://localhost:9000/")]
+    #[case::ollama_strips_openai_prefix(
+        "ollama",
+        "http://localhost:9000/v1",
+        "http://localhost:9000/"
+    )]
+    fn base_url_is_normalized_for_genai_route_joining(
+        #[case] provider: &str,
+        #[case] base_url: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(endpoint_of(provider, base_url, None).0, expected);
+    }
+
+    #[test]
+    fn base_url_replaces_ollama_host_env() {
+        let host = Some("remote-box:11434");
+        let default = provider_target("ollama", &BTreeMap::new(), host).unwrap().0;
+        assert_eq!(default.base_url(), "http://remote-box:11434/");
+
+        assert_eq!(
+            endpoint_of("ollama", "http://localhost:9000", None).0,
+            "http://localhost:9000/"
+        );
+    }
+
+    #[test]
+    fn vendor_key_is_optional_when_base_url_is_set() {
+        match endpoint_of("openai", "https://proxy.example", None).1 {
+            AuthData::Key(key) => assert!(key.is_empty(), "no key anywhere falls back to empty"),
+            other => panic!("expected AuthData::Key, got {other:?}"),
+        }
+        match endpoint_of("openai", "https://proxy.example", Some("sk-env")).1 {
+            AuthData::Key(key) => assert_eq!(key, "sk-env"),
+            other => panic!("expected AuthData::Key, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn declared_secret_beats_env_for_an_overridden_endpoint() {
+        let secrets = BTreeMap::from([("OPENAI_API_KEY".to_string(), "sk-secret".to_string())]);
+        let (_, auth, _) = override_target("openai", "https://p.example", &secrets, |_| {
+            Some("sk-env".to_string())
+        })
+        .unwrap();
+        match auth {
+            AuthData::Key(key) => assert_eq!(key, "sk-secret"),
+            other => panic!("expected AuthData::Key, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn override_for_unknown_provider_is_a_config_error() {
+        let err = override_target("nope", "https://p.example", &BTreeMap::new(), |_| None)
+            .expect_err("unknown provider");
+        assert!(matches!(err, LlmError::ConfigError(msg) if msg.contains("nope")));
+    }
+
+    #[rstest::rstest]
+    #[case::openai_lowercase("openai", "authorization", "Authorization")]
+    #[case::openrouter_upper("openrouter", "AUTHORIZATION", "Authorization")]
+    #[case::anthropic_mixed("anthropic", "X-Api-Key", "x-api-key")]
+    #[case::unrelated_header_untouched("openai", "x-api-key", "x-api-key")]
+    #[case::ollama_untouched("ollama", "authorization", "authorization")]
+    fn auth_header_is_renamed_so_it_replaces_the_key_header(
+        #[case] provider: &str,
+        #[case] given: &str,
+        #[case] sent: &str,
+    ) {
+        let headers = BTreeMap::from([(given.to_string(), "v".to_string())]);
+        assert_eq!(
+            request_headers(provider, &headers),
+            vec![(sent.to_string(), "v".to_string())]
         );
     }
 }

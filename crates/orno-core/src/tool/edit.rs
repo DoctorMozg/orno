@@ -59,16 +59,7 @@ impl ToolHandler for EditHandler {
             message: e.to_string(),
         })?;
 
-        let resolved: PathBuf = if let Some(root) = inv.roots.first() {
-            jail_file(root, &path).await?
-        } else {
-            // Fail closed when roots is empty — no boundary, no edit.
-            return Err(ToolError::Denied {
-                reason: "Edit tool requires a non-empty `roots` list; \
-                         no jail boundary is configured for this agent"
-                    .to_string(),
-            });
-        };
+        let resolved: PathBuf = jail_file(inv.roots, &path).await?;
 
         let target = resolved.clone();
         run_blocking("Edit", move || {
@@ -423,5 +414,28 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().len(), MAX_FILE_BYTES);
         let updated = std::fs::read(&path).expect("read back");
         assert!(updated.starts_with(b"howdy"), "hello was not replaced");
+    }
+
+    #[tokio::test]
+    async fn edits_a_file_inside_a_later_root() {
+        let first = TempDir::new().expect("create tempdir");
+        let second = TempDir::new().expect("create tempdir");
+        let path = second.path().join("doc.txt");
+        std::fs::write(&path, "hello world").expect("seed file");
+        let roots = vec![first.path().to_path_buf(), second.path().to_path_buf()];
+
+        EditHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({
+                    "path": path.to_str().unwrap(),
+                    "old_string": "world",
+                    "new_string": "there",
+                }),
+            )
+            .await
+            .expect("edit succeeds");
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello there");
     }
 }
