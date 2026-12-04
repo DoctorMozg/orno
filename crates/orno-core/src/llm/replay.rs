@@ -49,6 +49,13 @@ impl ReplayTransport {
             .map_err(|e| LlmError::ConfigError(e.to_string()))?;
         Ok(Self { index })
     }
+
+    /// Number of tape entries not yet served. Nonzero after a run means
+    /// the replay diverged and skipped recorded LLM calls.
+    #[must_use]
+    pub fn remaining(&self) -> usize {
+        self.index.remaining()
+    }
 }
 
 #[async_trait]
@@ -405,5 +412,16 @@ mod tests {
             calls_before_replay,
             "replay must not invoke the inner transport",
         );
+    }
+
+    #[tokio::test]
+    async fn remaining_counts_unserved_entries() {
+        let replay =
+            ReplayTransport::from_entries(vec![ok_entry("a", 0, "x"), ok_entry("b", 0, "y")])
+                .unwrap();
+
+        replay.complete(req("a")).await.unwrap();
+
+        assert_eq!(replay.remaining(), 1);
     }
 }

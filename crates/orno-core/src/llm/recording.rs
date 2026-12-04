@@ -167,8 +167,12 @@ impl RecordingTransport {
     fn write_entry(&self, entry: &TapeEntry) -> Result<(), LlmError> {
         let mut line =
             serde_json::to_value(entry).map_err(|e| LlmError::ParseError(e.to_string()))?;
-        if let Some(outcome) = line.get_mut("outcome") {
-            self.redactor.redact_json(outcome);
+        // `tools` carries MCP descriptions and schemas that `orno replay`
+        // rebuilds stubs from, so it leaks secrets into bundles otherwise.
+        for field in ["outcome", "tools"] {
+            if let Some(value) = line.get_mut(field) {
+                self.redactor.redact_json(value);
+            }
         }
         self.tape
             .append(&line)
@@ -552,5 +556,47 @@ mod tests {
             .collect();
         assert_eq!(entries[0].tools.len(), 1);
         assert!(entries[1].tools.is_empty(), "already recorded");
+    }
+
+    #[tokio::test]
+    async fn tool_definitions_are_redacted_on_tape() {
+        // `orno replay` rebuilds MCP stubs from `tools`, so a secret in a
+        // tool description would otherwise leak into the bundle.
+        use std::collections::BTreeMap;
+
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let path = tmp_dir.path().join("tape.ndjson");
+        let secrets = BTreeMap::from([("token".to_string(), "sekrit".to_string())]);
+        let rec = RecordingTransport::create(
+            Arc::new(DummyTransport),
+            &path,
+            Arc::new(Redactor::new(&secrets)),
+        )
+        .unwrap();
+        let req_with_description = |description: &str| {
+            LlmRequest::from_prompt("openai", "gpt-5", "hi").with_tools(vec![OrnoChatTool {
+                name: "t".into(),
+                description: description.into(),
+                schema: serde_json::json!({"type": "object"}),
+            }])
+        };
+        rec.complete(req_with_description("uses sekrit"))
+            .await
+            .unwrap();
+        rec.flush().unwrap();
+        drop(rec);
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !contents.contains("sekrit"),
+            "tape leaks the secret: {contents}"
+        );
+        assert!(contents.contains("***"), "{contents}");
+
+        crate::llm::ReplayTransport::load(&path)
+            .unwrap()
+            .complete(req_with_description("uses ***"))
+            .await
+            .expect("redacted tool definition must hit the recorded key");
     }
 }

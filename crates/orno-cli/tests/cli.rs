@@ -657,6 +657,97 @@ fn replay_renders_env_vars_and_secret_prompts_without_the_original_env() {
     );
 }
 
+const SET_STATE_PIPELINE: &str = r#"
+version: 1
+agents:
+  writer:
+    model: openai/gpt-5
+    provider: openrouter
+    allowed_tools: [SetState]
+    policy:
+      max_iterations: 3
+      max_total_tokens: 10000
+      max_tool_calls: 2
+      max_subagent_depth: 0
+      allow_mutations: false
+      allow_network: false
+      allow_context_writes: true
+      on_parse_error: fail
+  reader:
+    model: openai/gpt-5
+    provider: openrouter
+    allowed_tools: []
+    policy:
+      max_iterations: 1
+      max_total_tokens: 1000
+      max_tool_calls: 0
+      max_subagent_depth: 0
+      allow_mutations: false
+      allow_network: false
+      on_parse_error: fail
+nodes:
+  - id: a
+    kind: agent
+    agent: writer
+    initial_prompt: "store it"
+  - id: b
+    kind: agent
+    agent: reader
+    needs: [a]
+    initial_prompt: "value={{ nodes.a.state.k }}"
+"#;
+
+#[test]
+fn replay_restores_set_state_for_downstream_agent() {
+    // Node `b` renders `a`'s state into its prompt, so replay must apply
+    // the recorded SetState or `b` hashes to a key that was never recorded.
+    let pipeline = write_pipeline(SET_STATE_PIPELINE);
+    let usage =
+        serde_json::json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15});
+    let tape = write_pipeline(
+        &serde_json::json!([
+            {
+                "content": "",
+                "finish_reason": "tool_calls",
+                "usage": usage,
+                "tool_calls": [{"call_id": "c1", "fn_name": "SetState",
+                    "fn_arguments": {"key": "k", "value": "v42"}}]
+            },
+            {"content": "a done", "finish_reason": "stop", "usage": usage},
+            {"content": "b done", "finish_reason": "stop", "usage": usage}
+        ])
+        .to_string(),
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundle = dir.path().join("bundle.ndjson");
+
+    orno_with_scripted_transport(tape.path())
+        .args([
+            "run",
+            pipeline.path().to_str().unwrap(),
+            "--record-bundle",
+            bundle.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let output = orno()
+        .args(["replay", bundle.to_str().unwrap()])
+        .output()
+        .expect("spawn orno replay");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let b_prompt = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|env| env["event"]["type"] == "llm_request_started" && env["event"]["node_id"] == "b")
+        .and_then(|env| env["event"]["prompt_excerpt"].as_str().map(str::to_owned));
+    assert!(
+        b_prompt.as_deref().is_some_and(|p| p.contains("value=v42")),
+        "node b must see the replayed state, got {b_prompt:?}: {stdout}",
+    );
+    assert!(output.status.success(), "replay failed: {stdout}");
+}
+
 #[test]
 fn replay_missing_bundle_exits_nonzero() {
     // A non-existent bundle path is a hard error — the CLI must exit

@@ -52,10 +52,12 @@ pub async fn run(bundle_path: &Path) -> Result<()> {
 
     // A tape miss surfaces as `LlmError::ReplayMiss`; there is no fallback
     // to the live API.
-    let transport: Arc<dyn LlmTransport> = Arc::new(
+    // Typed handle so unconsumed entries can be counted after the run.
+    let replay_transport = Arc::new(
         ReplayTransport::from_entries(bundle.llm_entries)
             .context("indexing LLM entries from bundle")?,
     );
+    let transport: Arc<dyn LlmTransport> = replay_transport.clone();
 
     // `secrets.*` is never resolved on replay, so the redactor is a no-op.
     let redactor = Arc::new(Redactor::default());
@@ -102,6 +104,14 @@ pub async fn run(bundle_path: &Path) -> Result<()> {
         res = engine.run(&run_id, &pipeline, inputs) => res?,
     };
 
+    let remaining = replay_transport.remaining();
+    if remaining > 0 {
+        tracing::warn!(
+            tape.remaining = remaining,
+            "replay finished with unconsumed LLM tape entries"
+        );
+    }
+
     super::finalize_run(&streaming_sink, &outcome, "replay")
 }
 
@@ -121,7 +131,8 @@ fn replay_tools(
     };
 
     let mut tools = Vec::new();
-    for handler in builtin_handlers(redactor, REPLAY_BODY_EXCERPT_BYTES) {
+    // Uncapped: a recorded `StateTooLarge` replays from the tape, never live.
+    for handler in builtin_handlers(redactor, usize::MAX) {
         tools.push(wrap(handler)?);
     }
 

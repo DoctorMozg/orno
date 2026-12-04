@@ -118,11 +118,10 @@ fn count_event_type(stdout: &str, event_type: &str) -> usize {
 
 #[test]
 fn validate_pr_review_yaml_succeeds() {
-    // Exercises: MCP server allowlist cross-check: each `mcp.*`
-    // tool referenced in an agent must name a server declared in
-    // `mcp_servers`. Subagent compose-down enforcement: a child agent
-    // may not have broader `allow_mutations`/`allow_network` than its
-    // parent. Both checks are in `pipeline::load::validate()`.
+    // Smoke test: the shipped example passes `orno validate`. Compose-down
+    // rejection (a child agent with broader `allow_mutations`/`allow_network`
+    // than its parent) is covered by the `subagent_more_permissive_*_is_rejected`
+    // tests in `orno-core/src/pipeline/load.rs`.
     orno()
         .args(["validate", "../../examples/pr-review/pipeline.yaml"])
         .assert()
@@ -244,14 +243,16 @@ fn replay_tape_miss_is_reported_as_node_failure() {
          got {failures}: {stdout}",
     );
 
-    // The tape-miss failure must be reflected via llm_request_failed or a
-    // matching error string. Both surfacing forms are acceptable.
-    let has_failure_signal = stdout.contains(r#""type":"llm_request_failed""#)
-        || stdout.contains("replay")
-        || stdout.contains("ReplayMiss");
+    let has_replay_miss = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .any(|env| {
+            env["event"]["type"] == "llm_request_failed"
+                && env["event"]["failure"]["kind"] == "replay_miss"
+        });
     assert!(
-        has_failure_signal,
-        "expected a replay-miss signal in the event stream: {stdout}",
+        has_replay_miss,
+        "expected an llm_request_failed envelope with failure.kind replay_miss: {stdout}",
     );
 }
 

@@ -1,16 +1,21 @@
 //! `ReplayToolHandler` — load a tape written by
 //! [`super::record::RecordingToolHandler`] and return tool results
-//! deterministically without invoking the inner handler. A tape miss
-//! is a hard error: replay never falls through to a live call, which
-//! is what makes it usable as the bounded-non-determinism guarantee
-//! in the strictness contract.
+//! deterministically. A tape miss is a hard error: replay never falls
+//! through to a live call, which is what makes it usable as the
+//! bounded-non-determinism guarantee in the strictness contract.
+//!
+//! The one exception is a [`ToolEffect::ContextSelf`] tool whose
+//! recorded outcome is `Ok`: its only effect is the node's own state
+//! buffer, which downstream templates read, so the inner handler runs
+//! again to reapply it. Recorded failures replay from the tape without
+//! touching state.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tracing::instrument;
+use tracing::{debug, instrument};
 
 use super::record::{ToolTapeEntry, ToolTapeOutcome, tool_tape_key};
 use super::{ToolEffect, ToolHandler, ToolInvocation};
@@ -18,8 +23,9 @@ use crate::error::ToolError;
 use crate::util::{TapeIndex, read_tape};
 
 /// Wraps any `ToolHandler` for metadata but intercepts every `invoke`
-/// call, returning the result stored in the loaded tape instead of
-/// calling the real handler. A tape miss is a hard error.
+/// call, returning the result stored in the loaded tape. Only a recorded
+/// `Ok` on a `ContextSelf` tool reaches the inner handler. A tape miss is
+/// a hard error.
 pub struct ReplayToolHandler {
     inner: Arc<dyn ToolHandler>,
     // Served per `(key, seq)`: an agent that calls the same tool twice
@@ -84,6 +90,12 @@ impl ToolHandler for ReplayToolHandler {
                 "tool tape miss for key `{key}` — was this call recorded?"
             ))),
         })?;
+        if self.inner.effect() == ToolEffect::ContextSelf
+            && matches!(outcome, ToolTapeOutcome::Ok { .. })
+        {
+            debug!("reapplying recorded context-self call to node state");
+            return self.inner.invoke(inv, args).await;
+        }
         outcome.into_result(self.inner.name())
     }
 }
@@ -149,7 +161,7 @@ impl ToolHandler for ReplayMcpStubHandler {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use serde_json::json;
 
@@ -157,7 +169,7 @@ mod tests {
     use crate::error::RecoverableKind;
     use crate::events::Redactor;
     use crate::tool::record::RecordingToolHandler;
-    use crate::tool::{ToolInvocation, record::ToolTapeEntry};
+    use crate::tool::{SetStateHandler, StateHandle, ToolInvocation, record::ToolTapeEntry};
 
     struct EchoHandler;
 
@@ -528,5 +540,75 @@ mod tests {
             },
             other => panic!("expected ToolError::Invocation, got {other:?}"),
         }
+    }
+
+    fn set_state_replay(outcome: ToolTapeOutcome, args: &Value) -> ReplayToolHandler {
+        let entry = ToolTapeEntry {
+            key: tool_tape_key("SetState", "c1", args, None),
+            seq: 0,
+            outcome,
+        };
+        let inner = Arc::new(SetStateHandler::new(Arc::new(Redactor::default()), 4096));
+        ReplayToolHandler::from_entries(inner, vec![entry]).unwrap()
+    }
+
+    fn invocation_with_state(buf: &Mutex<Value>) -> ToolInvocation<'_> {
+        ToolInvocation {
+            state_handle: Some(StateHandle::new(buf)),
+            ..ToolInvocation::for_test("c1")
+        }
+    }
+
+    #[tokio::test]
+    async fn context_self_replay_applies_state() {
+        // Downstream templates read `nodes.<id>.state`, so a replayed
+        // SetState must write the buffer, not only return the tape text.
+        let args = json!({"key": "k", "value": "v"});
+        let replay = set_state_replay(
+            ToolTapeOutcome::Ok {
+                content: "ok".into(),
+            },
+            &args,
+        );
+        let buf = Mutex::new(json!({}));
+
+        replay
+            .invoke(invocation_with_state(&buf), args)
+            .await
+            .expect("recorded Ok replays as Ok");
+
+        assert_eq!(*buf.lock().unwrap(), json!({"k": "v"}));
+    }
+
+    #[tokio::test]
+    async fn context_self_recorded_error_leaves_state() {
+        // A call that failed when recorded must not mutate state on replay.
+        let args = json!({"key": "k", "value": "v"});
+        let replay = set_state_replay(
+            ToolTapeOutcome::StateTooLarge {
+                bytes: 9999,
+                cap: 10,
+            },
+            &args,
+        );
+        let buf = Mutex::new(json!({}));
+
+        let err = replay
+            .invoke(invocation_with_state(&buf), args)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ToolError::StateTooLarge {
+                    bytes: 9999,
+                    cap: 10,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(*buf.lock().unwrap(), json!({}));
     }
 }
