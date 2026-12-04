@@ -14,7 +14,8 @@
 //!
 //! Depth enforcement lives in `LoopAgent` (where policy lives), not
 //! here — the handler is a single-purpose dispatcher. A parent that
-//! gates a subagent call on `max_subagent_depth` emits
+//! gates a subagent call on `max_subagent_depth` (the remaining levels of
+//! delegation; a call is allowed while it is >= 1) emits
 //! `Event::SubagentDepthExceeded` and never reaches
 //! [`SubagentHandler::invoke`].
 

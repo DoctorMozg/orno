@@ -408,8 +408,10 @@ impl LoopAgent {
     async fn subagent_depth_denial(&self, st: &RunState<'_>, yaml_name: &str) -> Option<String> {
         let child_agent = yaml_name.strip_prefix(SUBAGENT_PREFIX)?;
         let child_depth = st.req.depth.saturating_add(1);
+        // `max_subagent_depth` counts the levels of delegation still allowed
+        // below this agent, so it is compared with 1, not with the absolute depth.
         let max_depth = st.req.policy.max_subagent_depth;
-        if child_depth <= max_depth {
+        if max_depth >= 1 {
             return None;
         }
         self.config

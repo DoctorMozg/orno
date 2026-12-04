@@ -340,7 +340,7 @@ The parent loop still feeds the failure back to its LLM as a denial-style `ToolR
 
 ### `subagent_depth_exceeded`
 
-Emitted when a subagent dispatch attempt would exceed `max_subagent_depth`. The child is **never entered**.
+Emitted when an agent whose `max_subagent_depth` is 0 attempts a subagent dispatch. `max_subagent_depth` counts the remaining levels of delegation: a call is allowed while it is at least 1, and each child must declare at most its parent's value minus 1. The child is **never entered**.
 
 ```json
 {
@@ -348,8 +348,8 @@ Emitted when a subagent dispatch attempt would exceed `max_subagent_depth`. The 
   "run_id": "run_...",
   "parent_node_id": "review",
   "attempted_child_agent": "deep_lens",
-  "depth_attempted": 4,
-  "max_depth": 3
+  "depth_attempted": 2,
+  "max_depth": 0
 }
 ```
 

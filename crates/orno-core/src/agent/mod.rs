@@ -56,8 +56,9 @@ pub struct AgentRequest {
     pub allowed_tools: Vec<String>,
     /// Subagent recursion depth this request executes at. The root
     /// `kind: agent` node runs at `0`; a subagent tool call entered
-    /// from a depth `N` agent dispatches the child at `N + 1`. Bounded
-    /// by `policy.max_subagent_depth`. Serialized with a default so old
+    /// from a depth `N` agent dispatches the child at `N + 1`. Delegation
+    /// is gated by `policy.max_subagent_depth`, the remaining levels of
+    /// delegation. Serialized with a default so old
     /// in-memory construction sites stay source-compatible.
     #[serde(default)]
     pub depth: u32,
