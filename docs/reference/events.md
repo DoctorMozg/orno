@@ -463,7 +463,7 @@ Carried on `node_finished.failure` exactly when `ok: false`. Internally tagged o
 | `node_payload_failure`    | `exit_code: int?`, `signal: int?`, `stderr_tail: string?` | The executor returned `Ok` but the payload signaled failure (today, only shell with non-zero exit). A normal exit sets `exit_code` and leaves `signal` null; a process killed by a signal (Unix) sets `signal` (e.g. `9`) and leaves `exit_code` null. `stderr_tail` is bounded. |
 | `iteration_limit_exceeded`| `max_iterations: int`                                   | Agent reached `max_iterations` without converging on a `stop` finish reason.                                                         |
 | `budget_exceeded`         | `budget_kind: "tokens" \| "tool_calls"`                 | Running budget breached.                                                                                                             |
-| `tool_denied`             | `tool_name: string`, `reason: string`                   | Reserved for future strict-mode use. Today, denials are non-terminal and fed back to the model.                                      |
+| `tool_denied`             | `tool_name: string`, `reason: string`                   | A tool hit a terminal denial (file path outside the roots, Bash `cwd` outside the roots) and the agent loop ended. `reason` is redacted and bounded. Effect and domain denials are non-terminal: they are fed back to the model and logged as a [`tool_denied`](#tool_denied) event. |
 | `timed_out`               | `limit_secs: int`, `stderr_tail: string?` (shell only)   | Node did not return before its `timeout:` elapsed. Paired with the preceding `node_timed_out` envelope.                              |
 
 The field is `node_kind` (not `kind`) on `no_executor_registered`, and `budget_kind` on `budget_exceeded`, because `kind` is the serde tag discriminator on `NodeFailure` itself.
@@ -489,7 +489,7 @@ Carried on `llm_request_failed.failure`. Internally tagged on `kind`, `#[non_exh
 Every excerpt field on the wire is processed in this order before emission:
 
 1. **Redaction.** `secrets.*` values that appear in the rendered text are replaced with `***`. Redaction is name-based, so anything classified as a secret is redacted regardless of source. The redactor is per-run and applied in the agent loop before the event leaves the process.
-2. **Truncation.** Bodies are head-truncated at the engine's `max_output_bytes` cap (default 2 KB, or 64 KB with `--verbose`). An explicit `--stderr-tail-bytes` always wins. The truncated form is suffixed with a single `…` character on a UTF-8 boundary.
+2. **Truncation.** Bodies are head-truncated at the engine's `max_output_bytes` cap (default 2 KB, or 64 KB with `--verbose`). An explicit `--stderr-tail-bytes` always wins. The truncated form carries a single `…` marker on a UTF-8 boundary, and the marker counts against the cap, so an excerpt is never longer than the cap. A cap smaller than the 3-byte marker yields an unmarked cut.
 
 The cap applies to: prompt and system excerpts on `llm_request_started`, content excerpts on `llm_response_received`, input/output excerpts on `tool_call_recorded` and `mcp_tool_call_sent`/`completed`, `body_excerpt` on `llm_request_failed` (`failure.kind: api_error`), and shell `stderr_tail` on `node_payload_failure`.
 

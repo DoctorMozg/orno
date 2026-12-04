@@ -3,6 +3,8 @@
 
 pub(crate) mod child_guard;
 pub mod tape;
+#[cfg(test)]
+pub(crate) mod trace_capture;
 
 pub use tape::{DuplicateTapeEntry, SeqCounter, TapeFile, TapeIndex, read_tape};
 

@@ -38,9 +38,9 @@ pub enum BudgetKind {
 
 /// Why a node finished with `ok: false`. Carried on
 /// `Event::NodeFinished` so downstream consumers see the cause without
-/// reconstructing it from stderr or `tracing` JSON. Strict-loop
-/// dimensions (`BudgetExceeded`, `IterationLimitExceeded`,
-/// `ToolDenied`, …) land here as those subsystems come online.
+/// reconstructing it from stderr or `tracing` JSON. Agent strictness
+/// terminations (`IterationLimitExceeded`, `BudgetExceeded`, `ToolDenied`)
+/// get typed variants; every other agent error is an `ExecutorError`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -80,18 +80,21 @@ pub enum NodeFailure {
     },
     /// The agent exhausted `max_iterations` without reaching a `stop`
     /// finish reason. The final LLM call returned a tool-call turn and
-    /// the loop could not continue.
+    /// the loop could not continue. Emitted for
+    /// `AgentError::IterationLimitExceeded`.
     IterationLimitExceeded { max_iterations: u32 },
     /// A running budget (`max_total_tokens` or `max_tool_calls`) was
     /// exceeded. `budget_kind` discriminates which dimension breached.
     /// The field is `budget_kind` (not `kind`) because `kind` is the
     /// serde tag discriminator on this enum, mirroring the
-    /// `NoExecutorRegistered { node_kind }` convention above.
+    /// `NoExecutorRegistered { node_kind }` convention above. Emitted for
+    /// `AgentError::BudgetExceeded`.
     BudgetExceeded { budget_kind: BudgetKind },
-    /// A tool call was denied by the policy gate (`allow_mutations`,
-    /// `allow_network`, domain lists). Effect-based denials are fed
-    /// back to the model as a tool-result string; this variant is
-    /// available for future strict-mode use.
+    /// A tool returned the terminal `ToolError::Denied` (file-handler path
+    /// jail, Bash `cwd` outside the roots), ending the agent loop. Effect and
+    /// domain denials stay non-terminal: the model sees them as a tool result
+    /// and the stream carries `Event::ToolDenied`. `reason` is redacted and
+    /// head-truncated to the node output cap.
     ToolDenied { tool_name: String, reason: String },
     /// The node did not return before `Node.timeout` elapsed.
     /// `limit_secs` echoes the declared budget; the preceding
@@ -314,8 +317,8 @@ mod tests {
                     "marker missing: {body_excerpt}"
                 );
                 assert!(
-                    body_excerpt.len() <= 64 + '…'.len_utf8(),
-                    "excerpt larger than cap+marker: {} bytes",
+                    body_excerpt.len() <= 64,
+                    "excerpt larger than cap: {} bytes",
                     body_excerpt.len(),
                 );
             },
@@ -342,6 +345,38 @@ mod tests {
             },
             other => panic!("expected ApiError, got {other:?}"),
         }
+    }
+
+    #[rstest::rstest]
+    #[case::replay_miss(
+        LlmError::ReplayMiss { key: "k".into() },
+        |f: &LlmFailure| matches!(f, LlmFailure::ReplayMiss { key } if key == "k"),
+    )]
+    #[case::transport(
+        LlmError::Transport(Box::new(std::io::Error::other("boom hunter2"))),
+        |f: &LlmFailure| matches!(
+            f,
+            LlmFailure::Transport { error } if error.contains("boom") && !error.contains("hunter2")
+        ),
+    )]
+    #[case::config(
+        LlmError::ConfigError("cfg hunter2".into()),
+        |f: &LlmFailure| matches!(f, LlmFailure::ConfigError { message } if message == "cfg ***"),
+    )]
+    #[case::parse(
+        LlmError::ParseError("bad hunter2".into()),
+        |f: &LlmFailure| matches!(f, LlmFailure::ParseError { message } if message == "bad ***"),
+    )]
+    fn from_llm_error_covers_replay_transport_config_parse(
+        #[case] err: LlmError,
+        #[case] expected: fn(&LlmFailure) -> bool,
+    ) {
+        let redactor = Redactor::new(&std::collections::BTreeMap::from([(
+            "S".to_string(),
+            "hunter2".to_string(),
+        )]));
+        let failure = LlmFailure::from_llm_error(&err, &redactor, 512);
+        assert!(expected(&failure), "unexpected classification: {failure:?}");
     }
 
     #[test]

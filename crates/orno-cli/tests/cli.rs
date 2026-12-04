@@ -284,6 +284,73 @@ nodes:
         failures >= 2,
         "expected at least 2 ok:false occurrences (node + run), got {failures}: {stdout}",
     );
+    let failure = node_finished_failure(&stdout, "bad_template");
+    assert_eq!(failure["kind"], "template_render_failed", "{failure}");
+    let error = failure["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("ORNO_TEST_UNSET_VAR") || error.contains("undefined"),
+        "render error must carry the minijinja cause: {error}",
+    );
+}
+
+/// The `event.failure` object of the `node_finished` envelope for `node_id`.
+fn node_finished_failure(stdout: &str, node_id: &str) -> serde_json::Value {
+    stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|env| env["event"]["type"] == "node_finished" && env["event"]["node_id"] == node_id)
+        .map_or_else(
+            || panic!("no node_finished for `{node_id}`: {stdout}"),
+            |env| env["event"]["failure"].clone(),
+        )
+}
+
+#[test]
+fn agent_iteration_limit_reports_typed_failure() {
+    // A strictness termination must reach the wire as its typed failure,
+    // not the generic `executor_error` fallback.
+    let yaml = r#"
+version: 1
+agents:
+  a:
+    model: openai/gpt-5
+    provider: openrouter
+    allowed_tools: [SetState]
+    policy:
+      max_iterations: 1
+      max_total_tokens: 10000
+      max_tool_calls: 5
+      max_subagent_depth: 0
+      allow_mutations: false
+      allow_network: false
+      allow_context_writes: true
+      on_parse_error: fail
+nodes:
+  - id: n
+    kind: agent
+    agent: a
+    initial_prompt: "loop"
+"#;
+    let pipeline = write_pipeline(yaml);
+    let tape = write_pipeline(
+        &serde_json::json!([{
+            "content": "",
+            "finish_reason": "tool_calls",
+            "usage": null,
+            "tool_calls": [{"call_id": "c1", "fn_name": "SetState",
+                "fn_arguments": {"key": "a", "value": 1}}]
+        }])
+        .to_string(),
+    );
+
+    let assert = orno_with_scripted_transport(tape.path())
+        .args(["run", pipeline.path().to_str().unwrap()])
+        .assert()
+        .failure();
+    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    let failure = node_finished_failure(&stdout, "n");
+    assert_eq!(failure["kind"], "iteration_limit_exceeded", "{failure}");
+    assert_eq!(failure["max_iterations"], 1, "{failure}");
 }
 
 #[test]

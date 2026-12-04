@@ -34,7 +34,7 @@ Failures discovered while loading or validating a pipeline YAML.
 
 ## `NodeError`
 
-Failures from the node executor's dispatch path. They surface as `NodeFailure::ExecutorError` on the event log.
+Failures from the node executor's dispatch path. They surface as `NodeFailure::ExecutorError` on the event log, except three agent terminations that get typed failures: `AgentError::IterationLimitExceeded` becomes `iteration_limit_exceeded`, `AgentError::BudgetExceeded` becomes `budget_exceeded`, and `AgentError::Tool` wrapping `ToolError::Denied` becomes `tool_denied`. Every other `AgentError` stays `executor_error`.
 
 | Variant          | Fields                                                              | Cause                                                                                                         |
 | ---------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |

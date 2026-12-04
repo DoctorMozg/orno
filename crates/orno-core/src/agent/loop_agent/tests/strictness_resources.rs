@@ -265,19 +265,19 @@ async fn tool_output_truncated_in_conversation_history() {
         })
         .expect("second request must contain the tool-result message");
 
-    // 10 bytes of 'a' + the 3-byte UTF-8 ellipsis '…'.
+    // The 3-byte ellipsis counts against the 10-byte cap: 7 bytes of 'a' + '…'.
     assert_eq!(
         result_msg.len(),
-        10 + '…'.len_utf8(),
-        "truncated content must equal cap + ellipsis byte length",
+        10,
+        "truncated content including the marker must fit the cap",
     );
     assert!(
         result_msg.ends_with('…'),
         "truncated content must end with the ellipsis marker, got {result_msg:?}",
     );
     assert!(
-        result_msg.starts_with("aaaaaaaaaa"),
-        "truncated content must keep the first `cap` bytes",
+        result_msg.starts_with("aaaaaaa"),
+        "truncated content must keep the head of the output",
     );
 }
 

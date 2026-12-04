@@ -29,69 +29,7 @@ fn shell_node(id: &str, command: &str, needs: &[&str]) -> Node {
     }
 }
 
-// One global subscriber captures WARN+ into a shared buffer and a mutex
-// serializes the tests reading it. A per-test thread-local default came
-// back empty under CI load when sibling tests scheduled their own
-// subscribers across tokio workers.
-use std::io::Write;
-use std::sync::{Mutex, OnceLock};
-use tracing_subscriber::fmt::MakeWriter;
-
-static TRACE_CAPTURE_LOCK: Mutex<()> = Mutex::new(());
-static TRACE_BUFFER: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
-static TRACE_INIT: OnceLock<()> = OnceLock::new();
-
-#[derive(Clone)]
-struct BufferWriter(Arc<Mutex<Vec<u8>>>);
-
-impl<'a> MakeWriter<'a> for BufferWriter {
-    type Writer = BufferGuard;
-    fn make_writer(&'a self) -> Self::Writer {
-        BufferGuard(self.0.clone())
-    }
-}
-
-struct BufferGuard(Arc<Mutex<Vec<u8>>>);
-
-impl Write for BufferGuard {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("buffer mutex").write(buf)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Install the global JSON-capturing tracing subscriber on first
-/// call, return the shared buffer on every call. Caller MUST hold
-/// `TRACE_CAPTURE_LOCK` for the duration of its capture window —
-/// otherwise concurrent capture tests will see each other's events.
-/// The buffer is cleared on every entry so each test starts clean.
-fn install_global_capture() -> Arc<Mutex<Vec<u8>>> {
-    let buf = TRACE_BUFFER
-        .get_or_init(|| Arc::new(Mutex::new(Vec::new())))
-        .clone();
-    TRACE_INIT.get_or_init(|| {
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(BufferWriter(buf.clone()))
-            .with_max_level(tracing::Level::WARN)
-            .json()
-            .finish();
-        // `set_global_default` is the only sound way to share one
-        // subscriber across every test thread without per-thread
-        // races. It can only be called once per process, hence the
-        // `OnceLock`.
-        tracing::subscriber::set_global_default(subscriber)
-            .expect("global tracing subscriber installed exactly once");
-    });
-    buf.lock().expect("buffer mutex").clear();
-    buf
-}
-
-fn capture_drain(buf: &Arc<Mutex<Vec<u8>>>) -> String {
-    String::from_utf8(buf.lock().expect("buffer mutex").clone())
-        .expect("captured tracing output is valid UTF-8")
-}
+use crate::util::trace_capture::{TRACE_CAPTURE_LOCK, capture_drain, install_global_capture};
 
 #[tokio::test]
 async fn missing_executor_surfaces_failure() {
@@ -873,5 +811,147 @@ async fn missing_env_in_pipeline_var_surfaces_template_error() {
             assert_eq!(name, "vars.tag", "error must name the offending var");
         },
         other => panic!("expected PipelineError::Template, got {other:?}"),
+    }
+}
+
+/// Executor that fails once with a preset `AgentError`, standing in for
+/// `AgentExecutor` so the scheduler's failure classification is tested alone.
+struct FailingAgentExecutor(std::sync::Mutex<Option<crate::error::AgentError>>);
+
+impl FailingAgentExecutor {
+    fn new(err: crate::error::AgentError) -> Arc<Self> {
+        Arc::new(Self(std::sync::Mutex::new(Some(err))))
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::node::NodeExecutor for FailingAgentExecutor {
+    async fn execute(
+        &self,
+        _run_id: &str,
+        id: &str,
+        _req: crate::node::NodeRequest,
+    ) -> Result<crate::node::NodeResponse, crate::error::NodeError> {
+        let err = self
+            .0
+            .lock()
+            .expect("executor mutex")
+            .take()
+            .expect("FailingAgentExecutor is called once");
+        Err(crate::error::NodeError::Execution {
+            id: id.to_string(),
+            source: Box::new(err),
+        })
+    }
+}
+
+const ONE_AGENT_NODE_PIPELINE: &str = r#"
+version: 1
+agents:
+  w:
+    model: openai/gpt-5
+    provider: openrouter
+    allowed_tools: []
+    policy:
+      max_iterations: 3
+      max_total_tokens: 1000
+      max_tool_calls: 1
+      max_subagent_depth: 0
+      allow_mutations: false
+      allow_network: false
+      on_parse_error: fail
+nodes:
+  - id: a
+    kind: agent
+    agent: w
+    initial_prompt: "go"
+"#;
+
+/// Run the one-agent pipeline against `err` and return the node's wire failure.
+async fn agent_node_failure(err: crate::error::AgentError, inputs: RunInputs) -> NodeFailure {
+    let pipeline = crate::pipeline::load::load_from_str(ONE_AGENT_NODE_PIPELINE)
+        .expect("fixture pipeline parses");
+    let sink = Arc::new(InMemorySink::new());
+    let mut reg = NodeRegistry::new();
+    reg.register("agent", FailingAgentExecutor::new(err));
+    let engine = Engine::new(
+        sink.clone(),
+        Arc::new(reg),
+        Arc::new(TemplateEngine::new()),
+        EngineConfig::default(),
+    );
+    engine
+        .run("run_test", &pipeline, inputs)
+        .await
+        .expect("engine::run returns Ok even when a node fails");
+    sink.snapshot()
+        .into_iter()
+        .find_map(|e| match e.event {
+            Event::NodeFinished {
+                node_id, failure, ..
+            } if node_id == "a" => failure,
+            _ => None,
+        })
+        .expect("failed NodeFinished for `a` carries a failure")
+}
+
+#[rstest::rstest]
+#[case::iteration_limit(
+    crate::error::AgentError::IterationLimitExceeded { max: 3 },
+    |f: &NodeFailure| matches!(f, NodeFailure::IterationLimitExceeded { max_iterations: 3 }),
+)]
+#[case::budget_tokens(
+    crate::error::AgentError::BudgetExceeded { kind: crate::events::BudgetKind::Tokens },
+    |f: &NodeFailure| matches!(
+        f,
+        NodeFailure::BudgetExceeded { budget_kind: crate::events::BudgetKind::Tokens }
+    ),
+)]
+#[case::tool_denied(
+    crate::error::AgentError::Tool {
+        name: "Read".to_string(),
+        source: crate::error::ToolError::Denied { reason: "path outside root".to_string() },
+    },
+    |f: &NodeFailure| matches!(
+        f,
+        NodeFailure::ToolDenied { tool_name, reason }
+            if tool_name == "Read" && reason.contains("outside")
+    ),
+)]
+#[case::unknown_tool_stays_executor_error(
+    crate::error::AgentError::UnknownToolCalled { name: "X".to_string() },
+    |f: &NodeFailure| matches!(
+        f,
+        NodeFailure::ExecutorError { error } if error.contains("unknown tool")
+    ),
+)]
+#[tokio::test]
+async fn agent_errors_map_to_typed_node_failures(
+    #[case] err: crate::error::AgentError,
+    #[case] expected: fn(&NodeFailure) -> bool,
+) {
+    // Strictness terminations must reach the wire as their typed
+    // `NodeFailure`, not the generic `ExecutorError` fallback.
+    let failure = agent_node_failure(err, RunInputs::default()).await;
+    assert!(expected(&failure), "unexpected failure: {failure:?}");
+}
+
+#[tokio::test]
+async fn tool_denied_reason_is_redacted() {
+    // A denial reason can quote a rendered path that embeds a secret.
+    let mut inputs = RunInputs::default();
+    inputs.secrets.insert("S".into(), "hunter2".into());
+    let err = crate::error::AgentError::Tool {
+        name: "Read".to_string(),
+        source: crate::error::ToolError::Denied {
+            reason: "hunter2 escaped".to_string(),
+        },
+    };
+    match agent_node_failure(err, inputs).await {
+        NodeFailure::ToolDenied { reason, .. } => {
+            assert!(reason.contains("***"), "reason not redacted: {reason}");
+            assert!(!reason.contains("hunter2"), "secret leaked: {reason}");
+        },
+        other => panic!("expected ToolDenied, got {other:?}"),
     }
 }
