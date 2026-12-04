@@ -30,7 +30,13 @@ pub(crate) struct GitOutput {
 /// Errors: `std::io::Error` when `git` cannot be started or supervised.
 pub(crate) async fn run(dir: &Path, args: &[&str]) -> std::io::Result<GitOutput> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(dir).args(args).env_clear();
+    // A relative `core.hooksPath` puts hooks inside the worktree an agent
+    // writes, so orno's own commits and merges would run its code unsandboxed.
+    cmd.arg("-C")
+        .arg(dir)
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .env_clear();
     // `GIT_DIR` and friends from an outer hook would redirect `-C`, so the
     // environment is rebuilt from the same allowlist commands get.
     for name in SAFE_ENV_VARS {
@@ -112,5 +118,47 @@ pub(crate) mod test_repo {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::test_repo;
+
+    #[tokio::test]
+    async fn hooks_from_the_work_tree_never_run() {
+        let repo = test_repo::init();
+        let marker = repo.path().join("hook-ran");
+        let hooks = repo.path().join(".hooks");
+        std::fs::create_dir(&hooks).expect("mkdir");
+        let hook = hooks.join("pre-commit");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display()))
+            .expect("write hook");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        test_repo::git(repo.path(), &["config", "core.hooksPath", ".hooks"]);
+        std::fs::write(repo.path().join("b.txt"), "two\n").expect("write");
+
+        super::checked(repo.path(), &["add", "-A"])
+            .await
+            .expect("add");
+        super::checked(repo.path(), &["commit", "-q", "-m", "second"])
+            .await
+            .expect("commit");
+
+        test_repo::git(
+            repo.path(),
+            &["commit", "-q", "--allow-empty", "-m", "control"],
+        );
+        assert!(marker.exists(), "control: plain git runs the hook");
+        std::fs::remove_file(&marker).expect("rm");
+        super::checked(
+            repo.path(),
+            &["commit", "-q", "--allow-empty", "-m", "third"],
+        )
+        .await
+        .expect("commit");
+        assert!(!marker.exists(), "orno's git must not run work-tree hooks");
     }
 }
