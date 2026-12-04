@@ -116,21 +116,28 @@ impl AgentNodeRequest {
             self.policy.roots.push(dir.to_path_buf());
             None
         };
-        let Some(sandbox) = self.policy.sandbox.as_mut() else {
-            return;
-        };
-        if let Some(old_root) = old_root {
-            // Mounts were canonicalized at run start; roots may still be relative.
-            let old_root = old_root
-                .canonicalize()
-                .unwrap_or_else(|_| std::path::absolute(&old_root).unwrap_or(old_root));
-            sandbox.rw = rebase_mounts(&sandbox.rw, &old_root, dir);
-            sandbox.ro = rebase_mounts(&sandbox.ro, &old_root, dir);
+        if let Some(sandbox) = self.policy.sandbox.as_mut() {
+            move_sandbox_into(sandbox, old_root.as_deref(), dir);
         }
-        sandbox.ro.retain(|path| path != dir);
-        if !sandbox.rw.iter().any(|path| path == dir) {
-            sandbox.rw.push(dir.to_path_buf());
-        }
+    }
+}
+
+/// Make `dir` the sandbox's writable working tree. Mounts under `old_root`
+/// (the directory the call would otherwise work in) move to the same
+/// relative path in `dir`, so a bound call cannot write the main checkout.
+pub(crate) fn move_sandbox_into(sandbox: &mut SandboxSpec, old_root: Option<&Path>, dir: &Path) {
+    if let Some(old_root) = old_root {
+        // Mounts were canonicalized at run start; a root may still be relative.
+        let old_root = old_root
+            .canonicalize()
+            .or_else(|_| std::path::absolute(old_root))
+            .unwrap_or_else(|_| old_root.to_path_buf());
+        sandbox.rw = rebase_mounts(&sandbox.rw, &old_root, dir);
+        sandbox.ro = rebase_mounts(&sandbox.ro, &old_root, dir);
+    }
+    sandbox.ro.retain(|path| path != dir);
+    if !sandbox.rw.iter().any(|path| path == dir) {
+        sandbox.rw.push(dir.to_path_buf());
     }
 }
 

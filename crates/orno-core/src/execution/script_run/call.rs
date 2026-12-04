@@ -355,7 +355,9 @@ impl CallEnv {
         let limit = timeout_of(payload).or(spec.timeout_secs.map(Duration::from_secs));
         let mut sandbox = spec.sandbox.clone();
         if let (Some(sandbox), Some(dir)) = (sandbox.as_mut(), &cwd) {
-            sandbox.rw.push(dir.clone());
+            // An unbound command works in orno's directory; its mounts there move.
+            let here = std::env::current_dir().ok();
+            crate::node::move_sandbox_into(sandbox, here.as_deref(), dir);
         }
         let request = ShellNodeRequest {
             sandbox,
