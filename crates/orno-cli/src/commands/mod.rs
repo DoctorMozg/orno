@@ -11,16 +11,126 @@ pub mod run;
 pub mod schema;
 pub mod validate;
 
-/// Conventional Unix exit code for "process terminated by SIGINT"
-/// (128 + signal number 2). `main` translates [`Interrupted`] into
-/// this value via `ExitCode::from`.
-pub const SIGINT_EXIT_CODE: u8 = 130;
+/// A signal that asks `orno run` / `orno replay` to shut down gracefully.
+// No #[non_exhaustive]: binary-private (orno-cli, never re-exported); add it if that changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownSignal {
+    /// SIGINT (Ctrl-C).
+    Interrupt,
+    /// SIGTERM, sent by CI runners and container runtimes to stop a job.
+    Terminate,
+}
 
-/// Sentinel error returned by `orno run` / `orno replay` when the
-/// process received SIGINT mid-run. `main` downcasts to this type and
-/// translates it to exit code [`SIGINT_EXIT_CODE`]. A wrapping shell
-/// can then distinguish operator cancellation from a normal pipeline
-/// failure (which exits `1` via the anyhow surface).
+impl ShutdownSignal {
+    /// Conventional Unix exit code for "terminated by this signal"
+    /// (128 + signal number).
+    pub fn exit_code(self) -> u8 {
+        match self {
+            Self::Interrupt => 130,
+            Self::Terminate => 143,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Interrupt => "SIGINT",
+            Self::Terminate => "SIGTERM",
+        }
+    }
+}
+
+/// Shutdown-signal listeners. Installed as the first step of `run` and
+/// `replay` so a signal that lands during setup is queued, not fatal.
+pub struct ShutdownSignals {
+    #[cfg(unix)]
+    interrupt: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    terminate: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignals {
+    /// Register SIGINT and SIGTERM handlers (Ctrl-C only off Unix). A
+    /// registration failure is logged; that signal then never fires.
+    pub fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::SignalKind;
+            Self {
+                interrupt: register(SignalKind::interrupt(), ShutdownSignal::Interrupt),
+                terminate: register(SignalKind::terminate(), ShutdownSignal::Terminate),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    /// Wait for the next shutdown signal and log a WARN naming it, with the
+    /// same wording for `run` and `replay` so log pipelines grep one string.
+    pub async fn recv(&mut self) -> ShutdownSignal {
+        let signal = self.next().await;
+        match signal {
+            ShutdownSignal::Interrupt => tracing::warn!(
+                signal = signal.name(),
+                "SIGINT received, attempting graceful shutdown"
+            ),
+            ShutdownSignal::Terminate => tracing::warn!(
+                signal = signal.name(),
+                "SIGTERM received, attempting graceful shutdown"
+            ),
+        }
+        signal
+    }
+
+    #[cfg(unix)]
+    async fn next(&mut self) -> ShutdownSignal {
+        tokio::select! {
+            () = wait_for(self.interrupt.as_mut()) => ShutdownSignal::Interrupt,
+            () = wait_for(self.terminate.as_mut()) => ShutdownSignal::Terminate,
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn next(&mut self) -> ShutdownSignal {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::warn!(signal = "SIGINT", error = %e, "signal handler install failed");
+            std::future::pending::<()>().await;
+        }
+        ShutdownSignal::Interrupt
+    }
+}
+
+#[cfg(unix)]
+fn register(
+    kind: tokio::signal::unix::SignalKind,
+    signal: ShutdownSignal,
+) -> Option<tokio::signal::unix::Signal> {
+    match tokio::signal::unix::signal(kind) {
+        Ok(stream) => Some(stream),
+        Err(e) => {
+            tracing::warn!(signal = signal.name(), error = %e, "signal handler install failed");
+            None
+        },
+    }
+}
+
+/// Resolve on the next delivery; never resolve when the handler is missing
+/// or its stream has ended.
+#[cfg(unix)]
+async fn wait_for(stream: Option<&mut tokio::signal::unix::Signal>) {
+    if let Some(stream) = stream
+        && stream.recv().await.is_some()
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
+/// Sentinel error returned by `orno run` / `orno replay` when a shutdown
+/// signal arrived mid-run. `main` downcasts to this type and exits with
+/// [`ShutdownSignal::exit_code`], so a wrapping shell can tell operator
+/// cancellation from a pipeline failure (exit `1`).
 ///
 /// Sentinel-via-error is used here instead of `std::process::exit`
 /// because clippy's `disallowed-methods` policy refuses `process::exit`
@@ -29,33 +139,15 @@ pub const SIGINT_EXIT_CODE: u8 = 130;
 /// `RunFinished { ok: false }`, flushed any recording tapes, and (in
 /// `run`) drained MCP servers under a 5s timeout.
 #[derive(Debug)]
-pub struct Interrupted;
+pub struct Interrupted(pub ShutdownSignal);
 
 impl std::fmt::Display for Interrupted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("interrupted by SIGINT")
+        write!(f, "interrupted by {}", self.0.name())
     }
 }
 
 impl std::error::Error for Interrupted {}
-
-/// Block until the process receives SIGINT, then log a single WARN
-/// line. Used inside `tokio::select!` arms so both `orno run` and
-/// `orno replay` log the cancellation event with identical wording —
-/// downstream log pipelines can grep for one substring instead of two.
-pub async fn sigint_with_warning() {
-    // `tokio::signal::ctrl_c()` returns `io::Result<()>`; on the
-    // platforms orno targets the install never fails, but the
-    // signature still forces us to acknowledge the result. A failed
-    // install means we silently lose SIGINT handling — the WARN below
-    // is suppressed only if the future itself returns an error, which
-    // is the right behavior.
-    if let Err(e) = tokio::signal::ctrl_c().await {
-        tracing::warn!(error = %e, "SIGINT handler install failed");
-        return;
-    }
-    tracing::warn!("SIGINT received, attempting graceful shutdown");
-}
 
 /// Sentinel in `RunFinished.failed_nodes` on SIGINT, so a stream reader
 /// can tell an interrupted run from a node failure without the exit code.

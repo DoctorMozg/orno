@@ -15,7 +15,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::time::UtcTime;
 
 use crate::cli::{Cli, Command};
-use crate::commands::{Interrupted, SIGINT_EXIT_CODE};
+use crate::commands::Interrupted;
 
 /// Default cap on captured stderr in failure WARNs when `--verbose`
 /// is passed without an explicit `--stderr-tail-bytes`. Verbose mode
@@ -43,13 +43,13 @@ async fn main() -> ExitCode {
     match dispatch(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            // SIGINT path: `run` / `replay` already emitted a sentinel
+            // Signal path: `run` / `replay` already emitted a sentinel
             // `RunFinished { ok: false }` and (for `run`) drained MCP
-            // servers. Surface exit code 130 silently — printing
-            // "error: interrupted by SIGINT" would noise up CI logs
-            // for a user-initiated cancellation.
-            if err.downcast_ref::<Interrupted>().is_some() {
-                return ExitCode::from(SIGINT_EXIT_CODE);
+            // servers. Exit 130/143 silently — printing "error:
+            // interrupted by SIGINT" would noise up CI logs for a
+            // deliberate cancellation.
+            if let Some(Interrupted(sig)) = err.downcast_ref() {
+                return ExitCode::from(sig.exit_code());
             }
             // `{:#}` walks the anyhow source chain on a single line.
             // Without it, only the top-level message reaches stderr in

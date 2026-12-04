@@ -40,6 +40,7 @@ pub async fn run(bundle_path: &Path) -> Result<()> {
 
     let mut pipeline = pipeline::load::load_from_str(&bundle.pipeline_yaml)
         .with_context(|| "parsing pipeline from bundle")?;
+    let mut signals = super::ShutdownSignals::install();
 
     // Lifted before the entries move into the transport: the stubs need
     // each tool's recorded description and schema.
@@ -93,13 +94,13 @@ pub async fn run(bundle_path: &Path) -> Result<()> {
     inputs.secrets = bundle.run_inputs.secrets;
     inputs.rendered_vars = Some(bundle.run_inputs.vars);
 
-    // Nothing to flush or drain on replay, so SIGINT only closes the stream
-    // and `main` maps `Interrupted` to exit 130.
+    // Nothing to flush or drain on replay, so a signal only closes the
+    // stream and `main` maps `Interrupted` to exit 130 or 143.
     let outcome = tokio::select! {
         biased;
-        () = super::sigint_with_warning() => {
+        sig = signals.recv() => {
             super::emit_interrupted(&sink, &run_id).await;
-            return Err(super::Interrupted.into());
+            return Err(super::Interrupted(sig).into());
         }
         res = engine.run(&run_id, &pipeline, inputs) => res?,
     };

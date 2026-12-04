@@ -42,7 +42,7 @@ The first event once a run has started, emitted before any node-level event. A f
 
 ### `run_finished`
 
-Emitted after every node settles. Once a run has started it is always emitted, with `ok: false` when the run fails before or between nodes (the `vars:` render fails, the DAG walker fails, an MCP server fails its handshake, or SIGINT arrives).
+Emitted after every node settles. Once a run has started it is always emitted, with `ok: false` when the run fails before or between nodes (the `vars:` render fails, the DAG walker fails, an MCP server fails its handshake, or SIGINT or SIGTERM arrives).
 
 It is the last node-level event, not strictly the last line: MCP shutdown events (`mcp_server_shutting_down`, `mcp_server_exited`) follow it, because servers are drained after the engine returns.
 
@@ -63,7 +63,7 @@ It is the last node-level event, not strictly the last line: MCP shutdown events
 | `failed_nodes`  | array of string | Node ids that finished `ok: false`, in causal order.                                                     |
 | `skipped_nodes` | array of string | Node ids that emitted `node_skipped`, in causal order.                                                   |
 
-On SIGINT, `failed_nodes` is the sentinel `["<interrupted>"]`. See [exit codes](exit-codes.md#orno-run).
+On SIGINT or SIGTERM, `failed_nodes` is the sentinel `["<interrupted>"]`. See [exit codes](exit-codes.md#orno-run).
 
 `run_finished` summarizes the run's failure footprint without folding the full envelope log. Read the last `run_finished` line, not the last line of the stream.
 

@@ -40,7 +40,8 @@ use orno_core::util::TapeFile;
 use serde_json::Value;
 
 use agent::{
-    BuildLoopAgentArgs, assemble_builtin_tools, build_engine, build_loop_agent, wrap_tool_tape,
+    BuildLoopAgentArgs, ToolTapeSource, assemble_builtin_tools, build_engine, build_loop_agent,
+    open_tool_tape, wrap_tool_tape,
 };
 use secrets::resolve_inputs;
 use transport::build_transport;
@@ -73,9 +74,9 @@ type McpSpawn = (
     BTreeMap<String, Vec<String>>,
 );
 
-/// Maximum time spent draining MCP servers after SIGINT before the
-/// SIGINT branch returns and lets `main` translate `Interrupted` into
-/// exit code 130. Bounded so a hung MCP child cannot indefinitely
+/// Maximum time spent draining MCP servers after a shutdown signal before
+/// the signal branch returns and lets `main` translate `Interrupted` into
+/// exit code 130 or 143. Bounded so a hung MCP child cannot indefinitely
 /// delay the operator's cancel; a hung server's process group gets
 /// `SIGKILL` when the client drops.
 const MCP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -177,6 +178,7 @@ fn engine_config(flags: &RunFlags) -> EngineConfig {
 )]
 pub async fn run(path: &Path, mut flags: RunFlags) -> Result<()> {
     let (pipeline_yaml, mut pipeline) = load_pipeline(path)?;
+    let mut signals = super::ShutdownSignals::install();
 
     let bundle_paths = derive_bundle_paths(flags.record_bundle.as_ref())?;
     if let Some((_, llm_tmp, tool_tmp)) = &bundle_paths {
@@ -216,9 +218,22 @@ pub async fn run(path: &Path, mut flags: RunFlags) -> Result<()> {
     } else {
         BundleRunInputs::default()
     };
+    // Declared before the tape handles so it drops after them, once their
+    // writers have closed the files it removes.
+    let mut pre_run_files = PreRunFiles::default();
     let (transport, recording_transport) =
         build_transport(&flags, &pipeline, &inputs.secrets, &redactor)?;
-    let (mcp_clients, mcp_tools, server_tool_names) = spawn_mcp_servers(
+    if recording_transport.is_some()
+        && let Some(path) = &flags.record_tape
+    {
+        pre_run_files.paths.push(path.clone());
+    }
+    let tool_tape = open_tool_tape(&flags)?;
+    if let ToolTapeSource::Record(tape) = &tool_tape {
+        pre_run_files.paths.push(tape.path().to_path_buf());
+    }
+
+    let spawn = spawn_mcp_servers(
         &pipeline,
         &inputs,
         &sink,
@@ -227,8 +242,18 @@ pub async fn run(path: &Path, mut flags: RunFlags) -> Result<()> {
             max_bytes: body_excerpt_max_bytes,
             redactor: &redactor,
         },
-    )
-    .await?;
+    );
+    // Dropping `spawn` on a signal drops every client it started, which
+    // kills their process groups.
+    let (mcp_clients, mcp_tools, server_tool_names) = tokio::select! {
+        biased;
+        sig = signals.recv() => {
+            sink.record(Event::RunStarted { run_id: run_id.clone() }).await;
+            super::emit_interrupted(&sink, &run_id).await;
+            return Err(super::Interrupted(sig).into());
+        }
+        res = spawn => res?,
+    };
 
     // Expand `mcp.<server>.*` wildcards before agent construction so
     // the cloned `AgentConfig` each `SubagentHandler` receives carries
@@ -236,7 +261,7 @@ pub async fn run(path: &Path, mut flags: RunFlags) -> Result<()> {
     pipeline::load::expand_mcp_wildcards(&mut pipeline, &server_tool_names);
 
     let builtin_tools = assemble_builtin_tools(&redactor, body_excerpt_max_bytes, mcp_tools);
-    let (builtin_tools, tool_tape_to_flush) = wrap_tool_tape(builtin_tools, &flags, &redactor)?;
+    let (builtin_tools, tool_tape_to_flush) = wrap_tool_tape(builtin_tools, tool_tape, &redactor)?;
     let loop_agent = build_loop_agent(BuildLoopAgentArgs {
         transport,
         builtin_tools,
@@ -252,9 +277,10 @@ pub async fn run(path: &Path, mut flags: RunFlags) -> Result<()> {
     ));
     let engine = build_engine(sink.clone(), loop_agent, shell, engine_config);
 
+    pre_run_files.commit();
     let run_result = tokio::select! {
         biased;
-        () = super::sigint_with_warning() => {
+        sig = signals.recv() => {
             handle_sigint(
                 &sink,
                 &run_id,
@@ -262,7 +288,7 @@ pub async fn run(path: &Path, mut flags: RunFlags) -> Result<()> {
                 tool_tape_to_flush.as_ref(),
                 &mcp_clients,
             ).await;
-            return Err(super::Interrupted.into());
+            return Err(super::Interrupted(sig).into());
         }
         // Do not propagate engine errors here — cleanup must run first
         // so MCP clients drain and the recording tape flushes even when
@@ -327,6 +353,38 @@ fn finish_run(
     }
 }
 
+/// Record files this run created before the engine started. Dropping the
+/// guard removes them, so a run that fails or is interrupted during setup
+/// leaves no tape that would block a rerun with `create_new`.
+#[derive(Default)]
+struct PreRunFiles {
+    paths: Vec<PathBuf>,
+}
+
+impl PreRunFiles {
+    /// Keep the files: the engine is about to write to them.
+    fn commit(mut self) {
+        self.paths.clear();
+    }
+}
+
+impl Drop for PreRunFiles {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            match std::fs::remove_file(path) {
+                Ok(()) => {
+                    tracing::debug!(file.path = %path.display(), "removed pre-run record file");
+                },
+                Err(e) => tracing::debug!(
+                    file.path = %path.display(),
+                    error = %e,
+                    "could not remove pre-run record file"
+                ),
+            }
+        }
+    }
+}
+
 /// Derive the `(bundle, llm_tmp, tool_tmp)` paths that back
 /// `--record-bundle`. Returns `None` when bundling is disabled.
 ///
@@ -337,7 +395,7 @@ fn finish_run(
 /// placeholder `NamedTempFile` is dropped before this function returns
 /// (which deletes the on-disk file), leaving only the unique path: the
 /// downstream openers (`RecordingTransport::create` uses `O_EXCL`,
-/// `wrap_tool_tape` uses `OpenOptions`) can then create the real files
+/// `open_tool_tape` uses `TapeFile::create`) can then create the real files
 /// at those paths without colliding. The race window between drop and
 /// re-create is irrelevant because the path is unguessable.
 fn derive_bundle_paths(
@@ -587,12 +645,12 @@ fn flush_and_assemble(
     Ok(())
 }
 
-/// Run the SIGINT cleanup sequence: emit the sentinel `RunFinished`,
+/// Run the shutdown-signal cleanup sequence: emit the sentinel `RunFinished`,
 /// flush both record-mode tapes (best-effort — a flush failure here
 /// only logs a WARN), and drain MCP servers under
 /// [`MCP_SHUTDOWN_TIMEOUT`]. The caller maps this to
 /// `Err(super::Interrupted)` so `main` can translate the sentinel into
-/// exit code 130.
+/// exit code 130 or 143.
 async fn handle_sigint(
     sink: &Arc<dyn EventSink>,
     run_id: &str,
@@ -604,12 +662,12 @@ async fn handle_sigint(
     if let Some(rec) = recording_transport
         && let Err(e) = rec.flush()
     {
-        tracing::warn!(error = %e, "flushing LLM tape on SIGINT failed");
+        tracing::warn!(error = %e, "flushing LLM tape on interrupt failed");
     }
     if let Some(tape) = tool_tape_to_flush
         && let Err(e) = tape.flush()
     {
-        tracing::warn!(error = %e, "flushing tool tape on SIGINT failed");
+        tracing::warn!(error = %e, "flushing tool tape on interrupt failed");
     }
     let shutdown_fut = shutdown_mcp_servers(sink, run_id, mcp_clients);
     if tokio::time::timeout(MCP_SHUTDOWN_TIMEOUT, shutdown_fut)
@@ -618,7 +676,7 @@ async fn handle_sigint(
     {
         tracing::warn!(
             timeout_secs = MCP_SHUTDOWN_TIMEOUT.as_secs(),
-            "MCP shutdown exceeded grace window on SIGINT"
+            "MCP shutdown exceeded grace window on interrupt"
         );
     }
 }
@@ -651,7 +709,7 @@ async fn emit_run_lifecycle_failure(
 /// Drain MCP servers in declaration order, emitting the
 /// `McpServerShuttingDown` / `McpServerExited` envelope pair for each
 /// one. Used by the success path, the MCP-init crash recovery path,
-/// and the SIGINT path so all three keep the same wire-level
+/// and the signal path so all three keep the same wire-level
 /// shutdown framing — anything observing the stream sees the same
 /// shape regardless of why the run is winding down. Best-effort:
 /// a failing `shutdown()` only surfaces as a `tracing::warn!`; the

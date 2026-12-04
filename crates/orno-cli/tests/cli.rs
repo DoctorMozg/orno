@@ -1150,6 +1150,242 @@ nodes:
     );
 }
 
+/// Spawns `orno <args>` and blocks until a stdout line contains
+/// `"type":"<event_type>"`. Returns the child, the stdout read so far (the
+/// matching line included), and a reader thread that yields the rest of
+/// stdout once the child closes it. Kills the child and panics after `limit`
+/// or when stdout ends without the event.
+#[cfg(unix)]
+fn spawn_until_event(
+    args: &[&str],
+    event_type: &str,
+    limit: std::time::Duration,
+) -> (std::process::Child, String, std::thread::JoinHandle<String>) {
+    use std::io::BufRead as _;
+    use std::process::{Command as StdCommand, Stdio};
+
+    let mut cmd = StdCommand::new(assert_cmd::cargo::cargo_bin("orno"));
+    for name in PROVIDER_KEY_ENVS {
+        cmd.env_remove(name);
+    }
+    let mut child = cmd
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn orno");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let needle = format!(r#""type":"{event_type}""#);
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut lines = std::io::BufReader::new(stdout).lines();
+        let mut head = String::new();
+        for line in lines.by_ref() {
+            let line = line.expect("read orno stdout");
+            head.push_str(&line);
+            head.push('\n');
+            if line.contains(&needle) {
+                drop(seen_tx.send(std::mem::take(&mut head)));
+                break;
+            }
+        }
+        // Without a match `head` still holds everything, so the caller's
+        // panic message can show it.
+        let rest: String = lines
+            .map(|line| line.expect("read orno stdout") + "\n")
+            .collect();
+        head + &rest
+    });
+
+    match seen_rx.recv_timeout(limit) {
+        Ok(head) => (child, head, reader),
+        Err(err) => {
+            drop(child.kill());
+            drop(child.wait());
+            let stdout = reader.join().unwrap_or_default();
+            panic!("orno never emitted `{event_type}` within {limit:?} ({err}): stdout=\n{stdout}");
+        },
+    }
+}
+
+/// Pid file written by a shell node. Dropping it SIGKILLs that pid, which
+/// reaps the node's process if orno died without killing its process group.
+#[cfg(unix)]
+struct ShellPidFile(std::path::PathBuf);
+
+#[cfg(unix)]
+impl ShellPidFile {
+    /// Waits until the shell has written its pid; kills `orno` and panics
+    /// after `limit`.
+    fn wait_written(&self, orno: &mut std::process::Child, limit: std::time::Duration) {
+        let deadline = std::time::Instant::now() + limit;
+        while !std::fs::read_to_string(&self.0).is_ok_and(|pid| pid.ends_with('\n')) {
+            if std::time::Instant::now() >= deadline {
+                drop(orno.kill());
+                panic!("shell node never wrote its pid to {}", self.0.display());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShellPidFile {
+    fn drop(&mut self) {
+        if let Ok(pid) = std::fs::read_to_string(&self.0) {
+            drop(
+                std::process::Command::new("kill")
+                    .args(["-KILL", pid.trim()])
+                    .stderr(std::process::Stdio::null())
+                    .status(),
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_sigterm_exits_143_and_emits_run_finished() {
+    // CI runners and container runtimes stop jobs with SIGTERM, so it must
+    // take the same drain path as SIGINT and exit 128 + 15.
+    use std::process::Command as StdCommand;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = ShellPidFile(dir.path().join("sleep.pid"));
+    let yaml = format!(
+        r#"
+version: 1
+nodes:
+  - id: long_sleep
+    kind: shell
+    command: sh
+    args: ["-c", "echo $$ > '{}'; exec sleep 30"]
+"#,
+        pid_file.0.display()
+    );
+    let file = write_pipeline(&yaml);
+    let (mut child, head, rest) = spawn_until_event(
+        &["run", file.path().to_str().unwrap()],
+        "node_started",
+        Duration::from_secs(10),
+    );
+    // `node_started` precedes the spawn; the pid proves the node is running.
+    pid_file.wait_written(&mut child, Duration::from_secs(5));
+
+    let kill_status = StdCommand::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("invoke kill");
+    assert!(kill_status.success(), "kill -TERM must succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let exit_status = loop {
+        match child.try_wait().expect("try_wait") {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                drop(child.kill());
+                panic!("orno did not exit within 10s of SIGTERM");
+            },
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let stdout = head + &rest.join().expect("stdout reader thread");
+
+    assert_eq!(
+        exit_status.code(),
+        Some(143),
+        "expected exit 143 on SIGTERM, got {exit_status:?}: stdout=\n{stdout}",
+    );
+    assert!(
+        stdout.contains(r#""type":"run_finished""#)
+            && stdout.contains(r#""ok":false"#)
+            && stdout.contains(r#""<interrupted>""#),
+        "expected run_finished+ok:false+<interrupted>: {stdout}",
+    );
+}
+
+/// A pipeline whose only MCP server cannot be spawned, so `run` fails at MCP
+/// init unless an earlier step fails first.
+const BROKEN_MCP_PIPELINE: &str = r#"
+version: 1
+mcp_servers:
+  broken:
+    transport: stdio
+    command: ["/nonexistent-mcp-xyz"]
+nodes:
+  - id: noop
+    kind: shell
+    command: "true"
+"#;
+
+#[test]
+fn record_tool_tape_conflict_fails_before_mcp_spawn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tape = dir.path().join("tools.ndjson");
+    let original = b"{\"pre-existing\":true}\n";
+    std::fs::write(&tape, original).expect("seed tool tape");
+    let file = write_pipeline(BROKEN_MCP_PIPELINE);
+
+    let assert = orno_with_dummy_transport()
+        .args(["run", file.path().to_str().unwrap()])
+        .arg("--record-tool-tape")
+        .arg(&tape)
+        .assert()
+        .failure();
+    let output = assert.get_output();
+    let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+
+    assert!(
+        !stdout.contains(r#""type":"mcp_server_starting""#),
+        "the tape conflict must stop the run before any MCP server spawns: {stdout}",
+    );
+    assert!(
+        stderr.contains("creating tool tape"),
+        "the failure must name the tool tape: {stderr}",
+    );
+    assert_eq!(
+        std::fs::read(&tape).expect("read tool tape"),
+        original,
+        "a tape orno did not create must be left untouched",
+    );
+}
+
+#[test]
+fn record_tape_is_removed_when_mcp_init_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tape = dir.path().join("t.ndjson");
+    let file = write_pipeline(BROKEN_MCP_PIPELINE);
+    let run = || {
+        orno_with_dummy_transport()
+            .args(["run", file.path().to_str().unwrap()])
+            .arg("--record-tape")
+            .arg(&tape)
+            .assert()
+            .failure()
+    };
+
+    run();
+    assert!(
+        !tape.exists(),
+        "a run that failed before any node must not leave its record tape behind",
+    );
+
+    let second = run();
+    let output = second.get_output();
+    let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    assert!(
+        stdout.contains(r#""type":"mcp_server_crashed""#),
+        "the rerun must fail at MCP init again: {stdout}",
+    );
+    assert!(
+        !stderr.contains("creating record tape"),
+        "the rerun must not trip over a leftover tape: {stderr}",
+    );
+}
+
 #[test]
 fn validate_rejects_name_in_both_pass_env_and_secrets() {
     let file = write_pipeline(

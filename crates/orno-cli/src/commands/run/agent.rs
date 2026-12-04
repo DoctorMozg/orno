@@ -16,9 +16,10 @@ use orno_core::node::{NodeExecutor, NodeRegistry};
 use orno_core::pipeline::Pipeline;
 use orno_core::pipeline::template::TemplateEngine;
 use orno_core::tool::{
-    RecordingToolHandler, ReplayToolHandler, SubagentHandler, ToolHandler, builtin_handlers,
+    RecordingToolHandler, ReplayToolHandler, SubagentHandler, ToolHandler, ToolTapeEntry,
+    builtin_handlers,
 };
-use orno_core::util::TapeFile;
+use orno_core::util::{TapeFile, TapeIndex, read_tape};
 
 use super::{RunFlags, ToolTapePair};
 
@@ -57,43 +58,66 @@ pub(crate) fn build_engine(
     Engine::new(sink, registry, templates, engine_config)
 }
 
-/// Wrap every handler in `tools` for record/replay when the relevant
-/// tape flag is set. Returns the (possibly wrapped) handler vector and
-/// the shared tape handle that the run path flushes after the
-/// engine returns. `--record-tool-tape` and `--replay-tool-tape` are
-/// mutually exclusive at the CLI layer.
+/// Tool tape opened before any MCP server spawns, so a conflicting record
+/// path or a corrupt replay tape fails the run before side effects start.
+pub(super) enum ToolTapeSource {
+    None,
+    Record(Arc<TapeFile>),
+    Replay(Vec<ToolTapeEntry>),
+}
+
+/// Create the `--record-tool-tape` file or read and validate the
+/// `--replay-tool-tape` entries. The two flags are mutually exclusive at
+/// the CLI layer.
+pub(super) fn open_tool_tape(flags: &RunFlags) -> Result<ToolTapeSource> {
+    if let Some(path) = &flags.record_tool_tape {
+        let tape = TapeFile::create(path)
+            .with_context(|| format!("creating tool tape `{}`", path.display()))?;
+        Ok(ToolTapeSource::Record(Arc::new(tape)))
+    } else if let Some(path) = &flags.replay_tool_tape {
+        let entries: Vec<ToolTapeEntry> =
+            read_tape(path).with_context(|| format!("loading tool tape `{}`", path.display()))?;
+        TapeIndex::new(entries.iter().map(|e| (e.key.clone(), e.seq, ())))
+            .with_context(|| format!("indexing tool tape `{}`", path.display()))?;
+        Ok(ToolTapeSource::Replay(entries))
+    } else {
+        Ok(ToolTapeSource::None)
+    }
+}
+
+/// Wrap every handler in `tools` for record/replay per `source`. Returns
+/// the (possibly wrapped) handler vector and the shared record tape that
+/// the run path flushes after the engine returns.
 pub(super) fn wrap_tool_tape(
     tools: Vec<Arc<dyn ToolHandler>>,
-    flags: &RunFlags,
+    source: ToolTapeSource,
     redactor: &Arc<Redactor>,
 ) -> Result<ToolTapePair> {
-    if let Some(path) = &flags.record_tool_tape {
-        let shared = Arc::new(
-            TapeFile::create(path)
-                .with_context(|| format!("creating tool tape `{}`", path.display()))?,
-        );
-        let wrapped: Vec<Arc<dyn ToolHandler>> = tools
-            .into_iter()
-            .map(|h| {
-                Arc::new(RecordingToolHandler::with_shared_tape(
-                    h,
-                    shared.clone(),
-                    redactor.clone(),
-                )) as Arc<dyn ToolHandler>
-            })
-            .collect();
-        Ok((wrapped, Some(shared)))
-    } else if let Some(path) = &flags.replay_tool_tape {
-        let mut replay_tools = Vec::with_capacity(tools.len());
-        for h in tools {
-            let name = h.name().to_string();
-            let replay = ReplayToolHandler::load(h, path)
-                .with_context(|| format!("loading tool tape for handler `{name}`"))?;
-            replay_tools.push(Arc::new(replay) as Arc<dyn ToolHandler>);
-        }
-        Ok((replay_tools, None))
-    } else {
-        Ok((tools, None))
+    match source {
+        ToolTapeSource::None => Ok((tools, None)),
+        ToolTapeSource::Record(shared) => {
+            let wrapped: Vec<Arc<dyn ToolHandler>> = tools
+                .into_iter()
+                .map(|h| {
+                    Arc::new(RecordingToolHandler::with_shared_tape(
+                        h,
+                        shared.clone(),
+                        redactor.clone(),
+                    )) as Arc<dyn ToolHandler>
+                })
+                .collect();
+            Ok((wrapped, Some(shared)))
+        },
+        ToolTapeSource::Replay(entries) => {
+            let mut replay_tools = Vec::with_capacity(tools.len());
+            for h in tools {
+                let name = h.name().to_string();
+                let replay = ReplayToolHandler::from_entries(h, entries.clone())
+                    .with_context(|| format!("loading tool tape for handler `{name}`"))?;
+                replay_tools.push(Arc::new(replay) as Arc<dyn ToolHandler>);
+            }
+            Ok((replay_tools, None))
+        },
     }
 }
 
