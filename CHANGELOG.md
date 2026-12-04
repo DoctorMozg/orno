@@ -5,7 +5,7 @@ All notable changes to orno are recorded here. The format follows
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 once the first tagged release ships.
 
-## 2.0.0 - Unreleased
+## 2.0.0 - 2026-12-04
 
 **Breaking: YAML pipelines are removed. Pipelines are JavaScript now.**
 `orno run`, `validate` and `plan` take a `.js` / `.mjs` file only; a YAML
