@@ -25,8 +25,8 @@ jobs:
         (contains(github.event.comment.body, 'recheck') ||
          contains(github.event.comment.body, 'I have read the CLA Document and I hereby sign the CLA')))
     steps:
-      # Upstream repo is archived; v2.6.1 is the final release and still works.
-      - uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
+      # Upstream is archived on node20, which GitHub runners dropped; DataDog's fork runs on node24.
+      - uses: DataDog/contributor-assistant-github-action@627250dcdab9def82b7078665b588f5bfc6015b4 # v2.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
