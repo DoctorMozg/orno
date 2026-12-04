@@ -17,10 +17,76 @@ once the first tagged release ships.
   with the strategy, the number of messages removed and the size before and
   after.
 
+### Security
+
+- `url` is bumped to 2.5.9 for RUSTSEC-2026-0592.
+- Shell node stdout/stderr are redacted before the
+  `--max-node-output-bytes` cut, so a secret split by the cap no longer
+  leaks its head.
+- The `tools` block of an LLM tape entry is redacted like the request it
+  is keyed on.
+- `mcp_server_crashed` reasons are redacted, and the `auth: basic`
+  rejection for an HTTP MCP server no longer echoes the rendered `url`,
+  which can carry userinfo or a templated secret.
+- WebFetch redirect warnings log the source and target host instead of
+  the full URL, so userinfo and query strings stay out of the logs.
+- `Read`, `Write` and `Edit` open the final path component with
+  `O_NOFOLLOW`, so a file swapped for a symlink after the root check is
+  refused. Intermediate directories are not covered; `docs/security.md`
+  describes the residual race.
+
 ### Changed
 
 - The self-review reviewer caps its history at 150 000 bytes, so re-sent
   tool output stays inside its token budget.
+- **Breaking:** SIGTERM is handled like SIGINT: orno emits `run_finished`
+  with `failed_nodes: ["<interrupted>"]`, flushes tapes, writes the
+  `--record-bundle` file, drains MCP servers, and exits 143. Before, the
+  process died without closing the stream. Both handlers are installed
+  before MCP servers start, and a second signal during the drain kills
+  the MCP process groups and exits at once.
+- **Breaking:** an `mcp.*` tool in `allowed_tools` needs both
+  `allow_mutations` and `allow_network`, matching its
+  `MutationsAndNetwork` effect class. Malformed references such as
+  `mcp.srv.` or `mcp.a.b.c` are rejected at load.
+- **Breaking:** an agent that lists `Read`, `Write`, `Edit` or `Bash` may
+  declare only one `roots` entry. Those tools enforce only the first
+  root, so a second one gave a false sense of access.
+- **Breaking:** `max_subagent_depth` counts the delegation levels left
+  below an agent. A subagent call is allowed while it is at least 1, and
+  each child declares at most its parent's value minus 1. Before, the
+  runtime compared it with the absolute depth, so a tree reached about
+  half the depth that load validation allowed.
+- **Breaking:** `on_parse_error: retry_once` allows one parse-error retry
+  per agent run. Before, the retry was tracked per tool call id, and
+  providers issue a fresh id every turn, so it never ran out. A subagent
+  gets its own retry.
+- **Breaking:** WebFetch `timeout_secs` must be between 1 and 600; a
+  value outside the range is a terminal `InvalidArgs`. The tool
+  description changed with it, so LLM tapes and bundles recorded with
+  WebFetch in `allowed_tools` no longer match on replay. Re-record them.
+- **Breaking:** the Ollama provider talks to the native `/api/chat` route.
+  The endpoint is `http://host:port/`, and a trailing `/v1` on
+  `OLLAMA_HOST` is stripped.
+- **Breaking:** a tape entry can carry `outcome.kind: cancelled` for an
+  LLM call dropped by a node `timeout:` or an interrupt. Replay holds that
+  call open, so the node's own `timeout:` reproduces the recorded
+  `timed_out`. Older orno versions cannot read such tapes.
+- Two tool references that map to the same wire name (`a.b` and `a_b`)
+  are rejected at load.
+- An agent that lists MCP tools and declares `roots` or `allowed_domains`
+  gets a validation warning: those bounds only apply to builtins.
+- `Edit` refuses files over 10 MiB with a recoverable `invalid_data`
+  error, matching the `Read` cap.
+- Bash with a `cwd` outside `roots` ends the node with a `tool_denied`
+  failure instead of a generic executor error.
+- LLM transport retries add jitter: each backoff delay is drawn from
+  `[d/2, d]`.
+- `orno replay` warns on stderr when the LLM tape has entries left over
+  after the run.
+- New dependency: `process-wrap` (already in the tree through `rmcp`).
+  Each stdio MCP server runs as a process-group leader so shutdown reaches
+  grandchildren such as `npx` -> `node`.
 
 ### Fixed
 
@@ -32,6 +98,46 @@ once the first tagged release ships.
 - Large PR diffs are capped at 60 000 bytes (generated `Cargo.lock` and
   `*.ndjson` left out) with an explicit truncation marker, so the review
   degrades to a partial one instead of exceeding the token budget.
+- The dogfood verdict check strips markdown decoration around the last
+  line, so `## VERDICT: PASS` or `**VERDICT: PASS**` counts as a pass.
+- Agent nodes that hit `max_iterations`, a token or tool-call budget, or a
+  terminal tool denial finish with the typed `iteration_limit_exceeded`,
+  `budget_exceeded` or `tool_denied` failure. Before, every agent error
+  surfaced as `executor_error`.
+- HTTP errors from non-streaming LLM calls map to `auth_failed`,
+  `rate_limited`, `model_not_found` or `api_error` by status code instead
+  of a generic failure. The `transport` failure text is redacted and
+  capped like `body_excerpt`.
+- Ollama requests no longer 404 on `/v1/api/chat`, and Ollama tool calls
+  are kept when the model reports `done_reason: stop`.
+- Replay re-applies `SetState`, so `nodes.<id>.state` is populated on
+  replay the same way as in the recorded run.
+- An LLM call cancelled mid-flight is recorded as a `cancelled` entry
+  instead of leaving a gap in the tape sequence, which made a later replay
+  fail with `replay_miss`.
+- Tape entries reach disk as they are appended, so an interrupted run
+  keeps them. A truncated final tape line is skipped with a warning
+  instead of failing the whole read.
+- The tool tape is opened before MCP servers start, so a tape error no
+  longer leaves an event stream without `run_finished`. A run that fails
+  or is interrupted before the engine starts removes the record files it
+  created, so a rerun does not fail on an existing path.
+- Stdio MCP servers and their children are killed as a process group on
+  shutdown and on error paths instead of being left orphaned.
+- `template_render_failed` keeps the MiniJinja cause in its `error` text.
+- Excerpts (`stderr_tail`, `body_excerpt`) never exceed the byte cap; the
+  `…` marker now counts against it.
+- A shell node killed by a signal no longer logs a spurious
+  `exit_code is not an integer` warning.
+- `node_skipped` events come in topological order of the skipped
+  subgraph, with ties broken by declaration order.
+- Two JSON keys that redact to the same text keep both entries (`***`,
+  `***#2`) instead of one overwriting the other.
+- A value whose only template tag is a `{# ... #}` comment is rendered,
+  so the comment is stripped instead of reaching a shell command or MCP
+  server config verbatim.
+- The missing-`usage` warning fires whenever any budget in the agent's
+  chain caps tokens, not only the agent's own `max_total_tokens`.
 
 ## 0.3.0 - 2026-11-15
 
