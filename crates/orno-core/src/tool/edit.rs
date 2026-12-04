@@ -1,7 +1,8 @@
 //! `Edit` tool — replace a unique substring in a file.
 //! Requires `allow_mutations`.
 
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -9,7 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, instrument};
 
-use super::fs_util::{atomic_write, run_blocking};
+use super::fs_util::{MAX_FILE_BYTES, atomic_write, open_nofollow, run_blocking};
 use super::path_guard::jail_file;
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::{RecoverableKind, ToolError};
@@ -71,8 +72,7 @@ impl ToolHandler for EditHandler {
 
         let target = resolved.clone();
         run_blocking("Edit", move || {
-            let original = std::fs::read_to_string(&target)
-                .map_err(|e| ToolError::from_io("Edit", &target.display().to_string(), e))?;
+            let original = read_for_edit(&target)?;
 
             let occurrences = original.matches(&old_string).count();
             if occurrences == 0 {
@@ -106,12 +106,35 @@ impl ToolHandler for EditHandler {
     }
 }
 
+/// Load the file to edit, refusing a final-component symlink and anything
+/// over `MAX_FILE_BYTES` so the edit never holds an unbounded file in memory.
+fn read_for_edit(path: &Path) -> Result<String, ToolError> {
+    let io_failure = |e: std::io::Error| ToolError::from_io("Edit", &path.display().to_string(), e);
+    let mut file = open_nofollow("Edit", path)?;
+    let len = file.metadata().map_err(io_failure)?.len();
+    if len > MAX_FILE_BYTES {
+        return Err(ToolError::Recoverable {
+            name: "Edit".to_string(),
+            kind: RecoverableKind::InvalidData,
+            message: format!(
+                "{} is {len} bytes; Edit refuses files over {MAX_FILE_BYTES} bytes",
+                path.display(),
+            ),
+        });
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content).map_err(io_failure)?;
+    Ok(content)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use serde_json::json;
     use tempfile::TempDir;
+
+    use crate::tool::fs_util::MAX_FILE_BYTES;
 
     #[tokio::test]
     async fn replaces_unique_occurrence() {
@@ -314,5 +337,81 @@ mod tests {
             .expect("Edit must not block on a FIFO")
             .unwrap_err();
         assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_refuses_symlink_swapped_after_jail() {
+        // Simulates a swap between jail_file and the open: the jailed path
+        // is now a symlink pointing outside the root.
+        let tmp = TempDir::new().expect("create tempdir");
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).expect("create root");
+        let outside = tmp.path().join("outside.txt");
+        std::fs::write(&outside, "outside secret").expect("seed outside");
+        std::os::unix::fs::symlink(&outside, root.join("link")).expect("symlink");
+
+        let err = read_for_edit(&root.join("link")).expect_err("symlink must not be followed");
+
+        assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
+        assert_eq!(
+            std::fs::read_to_string(&outside).expect("read outside"),
+            "outside secret"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_rejects_file_over_cap() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let path = tmp.path().join("big");
+        let file = std::fs::File::create(&path).expect("create big");
+        file.set_len(MAX_FILE_BYTES + 1).expect("sparse extend");
+        let roots = vec![tmp.path().to_path_buf()];
+
+        let err = EditHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": "big", "old_string": "a", "new_string": "b" }),
+            )
+            .await
+            .expect_err("oversized file must be refused");
+
+        match err {
+            ToolError::Recoverable {
+                kind: RecoverableKind::InvalidData,
+                message,
+                ..
+            } => assert!(
+                message.contains(&MAX_FILE_BYTES.to_string()),
+                "message must name the cap: {message}"
+            ),
+            other => panic!("expected Recoverable InvalidData, got {other:?}"),
+        }
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), MAX_FILE_BYTES + 1);
+    }
+
+    #[tokio::test]
+    async fn edit_accepts_file_at_cap() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let path = tmp.path().join("at-cap");
+        std::fs::write(&path, "hello").expect("seed");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_len(MAX_FILE_BYTES))
+            .expect("pad to cap");
+        let roots = vec![tmp.path().to_path_buf()];
+
+        EditHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": "at-cap", "old_string": "hello", "new_string": "howdy" }),
+            )
+            .await
+            .expect("a file exactly at the cap is editable");
+
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), MAX_FILE_BYTES);
+        let updated = std::fs::read(&path).expect("read back");
+        assert!(updated.starts_with(b"howdy"), "hello was not replaced");
     }
 }

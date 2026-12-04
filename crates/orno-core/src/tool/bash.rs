@@ -134,12 +134,7 @@ impl ToolHandler for BashHandler {
         // chdir anywhere on the host, so the request is denied instead.
         if let Some(dir) = &cwd {
             let cwd_path: PathBuf = if let Some(root) = inv.roots.first() {
-                jail_path(root, dir)
-                    .await
-                    .map_err(|e| ToolError::Invocation {
-                        name: "Bash".to_string(),
-                        source: Box::new(std::io::Error::other(e.to_string())),
-                    })?
+                jail_path(root, dir).await?
             } else {
                 // cwd without a jail boundary is unsafe — deny rather than allow unrestricted chdir.
                 return Err(ToolError::Denied {
@@ -437,9 +432,26 @@ mod tests {
             .expect_err("cwd outside root must be denied");
 
         assert!(
-            matches!(err, ToolError::Invocation { .. }),
-            "expected Invocation (wrapping Denied), got {err:?}",
+            matches!(err, ToolError::Denied { .. }),
+            "expected Denied, got {err:?}",
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cwd_escape_is_denied_not_invocation() {
+        let root = TempDir::new().expect("create root");
+        let roots = vec![root.path().to_path_buf()];
+
+        let err = BashHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "command": "pwd", "cwd": "../" }),
+            )
+            .await
+            .expect_err("cwd escaping the root must be refused");
+
+        assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
     }
 
     #[cfg(unix)]

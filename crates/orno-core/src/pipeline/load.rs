@@ -617,6 +617,37 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::read(&["/a", "/b"], "Read", true)]
+    #[case::write(&["/a", "/b"], "Write", true)]
+    #[case::edit(&["/a", "/b"], "Edit", true)]
+    #[case::bash(&["/a", "/b"], "Bash", true)]
+    #[case::single_root(&["/a"], "Read", false)]
+    fn multiple_roots_with_file_tools_rejected(
+        #[case] roots: &[&str],
+        #[case] tool: &str,
+        #[case] rejected: bool,
+    ) {
+        let mut policy = base_policy(true, true);
+        policy.roots = roots.iter().map(Into::into).collect();
+        policy.unconfined_shell = tool == "Bash";
+        let mut p = pipeline(vec![shell_node("n", &[])]);
+        p.agents.insert(
+            "reader".to_string(),
+            agent_config_with_policy(vec![tool.to_string()], policy),
+        );
+
+        if rejected {
+            let msg = validation_message(&p);
+            assert!(
+                msg.contains("`reader`") && msg.contains("only the first entry of `roots`"),
+                "{msg}"
+            );
+        } else {
+            validate(&p).expect("a single root is enforceable");
+        }
+    }
+
+    #[rstest::rstest]
     #[case::summarize_without_cap(OnHistoryOverflow::Summarize, None, true)]
     #[case::summarize_with_cap(OnHistoryOverflow::Summarize, Some(1000), false)]
     #[case::truncate_without_cap(OnHistoryOverflow::Truncate, None, false)]

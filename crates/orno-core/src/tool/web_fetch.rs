@@ -28,13 +28,15 @@ const MAX_REDIRECTS: usize = 5;
 const MAX_BODY_BYTES: usize = 1_048_576;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
+const MIN_TIMEOUT_SECS: u64 = 1;
+const MAX_TIMEOUT_SECS: u64 = 600;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct WebFetchArgs {
     #[schemars(description = "URL to fetch.")]
     url: String,
-    #[schemars(description = "Per-request timeout in seconds. Defaults to 30.")]
+    #[schemars(description = "Per-request timeout in seconds (1-600). Defaults to 30.")]
     #[serde(default)]
     timeout_secs: Option<u64>,
 }
@@ -161,6 +163,16 @@ impl ToolHandler for WebFetchHandler {
                 message: format!("{e} (fields: {fields})"),
             })?;
 
+        if let Some(secs) = timeout_secs
+            && !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&secs)
+        {
+            return Err(ToolError::InvalidArgs {
+                name: "WebFetch".to_string(),
+                message: format!(
+                    "timeout_secs must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS}"
+                ),
+            });
+        }
         let request_timeout = timeout_secs.map_or(self.default_timeout, Duration::from_secs);
 
         let mut current_url = reqwest::Url::parse(&url).map_err(|e| ToolError::Invocation {
@@ -209,22 +221,23 @@ impl ToolHandler for WebFetchHandler {
                 .map_err(|e| ToolError::Invocation {
                     name: "WebFetch".to_string(),
                     source: Box::new(std::io::Error::other(format!(
-                        "invalid redirect URL `{location}`: {e}"
+                        "invalid redirect Location header: {e}"
                     ))),
                 })?;
 
             Self::check_url(&next_url, inv.domains).inspect_err(|err| {
+                // Hosts only: a full URL can carry userinfo or query secrets.
                 tracing::warn!(
-                    redirect.from = %current_url,
-                    redirect.to = %next_url,
+                    redirect.from_host = current_url.host_str().unwrap_or_default(),
+                    redirect.to_host = next_url.host_str().unwrap_or_default(),
                     error = %err,
                     "WebFetch redirect denied",
                 );
             })?;
 
             tracing::debug!(
-                redirect.from = %current_url,
-                redirect.to = %next_url,
+                redirect.from_host = current_url.host_str().unwrap_or_default(),
+                redirect.to_host = next_url.host_str().unwrap_or_default(),
                 redirect.hop = hops + 1,
                 "WebFetch following redirect",
             );
@@ -409,6 +422,90 @@ mod tests {
             ToolError::Invocation { name, .. } => assert_eq!(name, "WebFetch"),
             other => panic!("expected Invocation, got {other:?}"),
         }
+    }
+
+    #[rstest]
+    #[case::zero(0)]
+    #[case::above_max(601)]
+    #[case::u64_max(u64::MAX)]
+    #[tokio::test]
+    async fn timeout_secs_out_of_range_is_invalid_args(#[case] timeout_secs: u64) {
+        // Port 9 on loopback refuses fast, so a missing range check fails
+        // with a transport error rather than hanging.
+        let err = loopback_handler()
+            .invoke(
+                ToolInvocation::for_test("call-timeout"),
+                json!({ "url": "http://x.test:9/", "timeout_secs": timeout_secs }),
+            )
+            .await
+            .expect_err("out-of-range timeout must be rejected");
+        match err {
+            ToolError::InvalidArgs { name, message } => {
+                assert_eq!(name, "WebFetch");
+                assert!(message.contains("between 1 and 600"), "got: {message}");
+            },
+            other => panic!("expected InvalidArgs, got {other:?}"),
+        }
+    }
+
+    #[rstest]
+    #[case::min(1)]
+    #[case::max(600)]
+    #[tokio::test]
+    async fn timeout_secs_bounds_are_accepted(#[case] timeout_secs: u64) {
+        let err = WebFetchHandler::default()
+            .invoke(
+                ToolInvocation::for_test("call-timeout"),
+                json!({ "url": "not-a-url", "timeout_secs": timeout_secs }),
+            )
+            .await
+            .expect_err("a malformed URL still fails");
+        assert!(
+            matches!(err, ToolError::Invocation { .. }),
+            "a boundary timeout must pass validation and fail on the URL, got {err:?}",
+        );
+    }
+
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TRACE_CAPTURE_LOCK guards a `()` and serializes readers of the global capture buffer; the current_thread runtime has no other task to contend for it."
+    )]
+    #[tokio::test(flavor = "current_thread")]
+    async fn denied_redirect_log_omits_userinfo_and_query() {
+        use crate::util::trace_capture::{
+            TRACE_CAPTURE_LOCK, capture_drain, install_global_capture,
+        };
+        let _capture_lock = TRACE_CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = server_redirecting_to("http://user:s3cret@ms5-evil.example/p?token=abc").await;
+        let allowed = vec!["good.test".to_string()];
+        let mut inv = ToolInvocation::for_test("call-redirect-log");
+        inv.domains = DomainRules {
+            allowed: &allowed,
+            blocked: &[],
+        };
+        // Literal loopback IPs stay blocked, so the start host is a name the
+        // fake resolver sends to wiremock.
+        let url = format!("http://good.test:{}/start", server.address().port());
+        let buf = install_global_capture();
+
+        let err = loopback_handler()
+            .invoke(inv, json!({ "url": url }))
+            .await
+            .expect_err("redirect outside the allowlist must be denied");
+
+        let logs = capture_drain(&buf);
+        assert!(
+            logs.contains("ms5-evil.example"),
+            "denied redirect must log the target host: {logs}"
+        );
+        assert!(
+            !logs.contains("s3cret") && !logs.contains("token=abc"),
+            "redirect log leaked userinfo or query: {logs}"
+        );
+        let msg = failure_message(err);
+        assert!(!msg.contains("s3cret"), "error leaked userinfo: {msg}");
     }
 
     #[tokio::test]

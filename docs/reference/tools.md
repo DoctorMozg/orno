@@ -27,8 +27,8 @@ A tool whose effect class is not satisfied by the active `AgentPolicy` is denied
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `Bash`     | `timeout_secs` 1 to 600 (default 60); 256 KiB captured per stream (stdout, stderr); `cwd` only with non-empty `roots`.        |
 | `Read`     | 10 MiB per file; requires non-empty `roots`.                                                                                  |
-| `Edit`, `Write` | Require non-empty `roots`; keep the target's permissions.                                                                |
-| `WebFetch` | `timeout_secs` default 30; 1 MiB response body; at most 5 redirect hops.                                                      |
+| `Edit`, `Write` | Require non-empty `roots`; keep the target's permissions. `Edit` refuses files over 10 MiB.                              |
+| `WebFetch` | `timeout_secs` 1 to 600 (default 30); 1 MiB response body; at most 5 redirect hops.                                           |
 | `SetState` | Serialized `state` at most `EngineConfig.max_output_bytes`.                                                                   |
 | every tool | Output entering the conversation is capped by `policy.max_tool_output_bytes` (default 256 KiB), head-truncated with an ellipsis. |
 
@@ -91,7 +91,7 @@ Replace a unique substring in a file. Effect class **`Mutations`**. Jailed to `p
 | `old_string` | string | yes      | —       | Unique substring to find.  |
 | `new_string` | string | yes      | —       | Replacement text.          |
 
-`old_string` must occur **exactly once** in the file. Zero or multiple occurrences are a recoverable `no_match` error, returned to the model as `error: ...` while the loop continues. The file's permissions are preserved. Returns a confirmation string on success.
+`old_string` must occur **exactly once** in the file. Zero or multiple occurrences are a recoverable `no_match` error, returned to the model as `error: ...` while the loop continues. A file over 10 MiB is a recoverable `invalid_data` error and is left untouched. The file's permissions are preserved. Returns a confirmation string on success.
 
 ```json
 {
@@ -123,7 +123,7 @@ HTTP GET a URL. Effect class **`Network`**. Domain policy (`allowed_domains` / `
 | Field          | Type    | Required | Default | Description                              |
 | -------------- | ------- | -------- | ------- | ---------------------------------------- |
 | `url`          | string  | yes      | —       | Absolute `http` or `https` URL to fetch. |
-| `timeout_secs` | integer | no       | `30`    | Per-request cap.                         |
+| `timeout_secs` | integer | no       | `30`    | Per-request cap, 1 to 600. A value outside the range is a terminal `ToolError::InvalidArgs`. |
 
 Returns `status: <code>\ncontent-type: <type>\n\n<body>`. The body is capped at 1 MiB, and oversized responses get a trailing `\n[truncated at 1 MiB]` marker. A timeout is a recoverable `timeout` error. The handler does not retry and never executes JavaScript.
 

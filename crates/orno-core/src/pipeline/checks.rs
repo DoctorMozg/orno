@@ -156,6 +156,7 @@ pub(super) fn validate_agents(pipeline: &Pipeline, errors: &mut Vec<String>) {
     for (name, config) in &pipeline.agents {
         validate_budgets(name, config, errors);
         validate_roots_have_no_parent_dir(name, config, errors);
+        validate_single_root_for_jailed_tools(name, config, errors);
         validate_bash_confinement(name, config, errors);
         validate_wire_name_collisions(name, config, errors);
         for tool in &config.allowed_tools {
@@ -197,6 +198,25 @@ fn validate_roots_have_no_parent_dir(name: &str, config: &AgentConfig, errors: &
                 root.display()
             ));
         }
+    }
+}
+
+// The jailed builtins only resolve against `roots[0]`; accepting more would
+// imply a boundary that is never enforced.
+fn validate_single_root_for_jailed_tools(
+    name: &str,
+    config: &AgentConfig,
+    errors: &mut Vec<String>,
+) {
+    let uses_jailed_tool = config
+        .allowed_tools
+        .iter()
+        .any(|t| matches!(t.as_str(), "Read" | "Write" | "Edit" | "Bash"));
+    if config.policy.roots.len() > 1 && uses_jailed_tool {
+        errors.push(format!(
+            "agent `{name}`: only the first entry of `roots` is enforced by \
+             Read/Write/Edit/Bash; declare a single root"
+        ));
     }
 }
 

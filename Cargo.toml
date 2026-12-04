@@ -129,9 +129,9 @@ tempfile = "3"
 # `#[async_trait]` on every trait seam; dyn-compatible async needs it.
 async-trait = "0.1"
 
-# Process-group SIGKILL for `ChildGuard`; `unsafe_code = "forbid"` rules out
-# raw libc. Already in the tree via tempfile.
-rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+# Process-group SIGKILL for `ChildGuard` and `O_NOFOLLOW` for the file tools;
+# `unsafe_code = "forbid"` rules out raw libc. Already in the tree via tempfile.
+rustix = { version = "1.1", default-features = false, features = ["std", "process", "fs"] }
 
 # Testing
 assert_cmd = "2"
