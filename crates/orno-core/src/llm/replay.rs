@@ -13,6 +13,10 @@
 //! using the originating request's provider/model fields, so a
 //! transient API failure that drove a branching decision in the live
 //! run replays as the same failure without touching the network.
+//!
+//! A `TapeOutcome::Cancelled` entry marks a call the recorded run dropped
+//! (node timeout or interrupt). Replay holds that call open forever, so the
+//! node's own `timeout:` reproduces the recorded outcome.
 
 use std::path::Path;
 
@@ -35,6 +39,7 @@ impl ReplayTransport {
     /// with a `ConfigError` pointing at the offending line — half-
     /// readable tapes replay stale responses silently, which defeats
     /// the whole point of replay.
+    #[must_use = "dropping the loaded transport discards the tape"]
     pub fn load(path: impl AsRef<Path>) -> Result<Self, LlmError> {
         let entries = read_tape::<TapeEntry>(path.as_ref())
             .map_err(|e| LlmError::ConfigError(format!("tape parse error: {e}")))?;
@@ -44,10 +49,18 @@ impl ReplayTransport {
     /// Build a transport from entries already in memory (a bundle, or a
     /// test). Two entries claiming the same `(key, seq)` slot are a
     /// `ConfigError`.
+    #[must_use = "dropping the built transport discards the entries"]
     pub fn from_entries(entries: Vec<TapeEntry>) -> Result<Self, LlmError> {
         let index = TapeIndex::new(entries.into_iter().map(|e| (e.key, e.seq, e.outcome)))
             .map_err(|e| LlmError::ConfigError(e.to_string()))?;
         Ok(Self { index })
+    }
+
+    /// Number of tape entries not yet served. Nonzero after a run means
+    /// the replay diverged and skipped recorded LLM calls.
+    #[must_use]
+    pub fn remaining(&self) -> usize {
+        self.index.remaining()
     }
 }
 
@@ -62,6 +75,13 @@ impl LlmTransport for ReplayTransport {
         match self.index.take(&key) {
             Some(TapeOutcome::Ok { res }) => Ok(res),
             Some(TapeOutcome::Err { err }) => Err(err.to_llm_error(&req.provider, &req.model)),
+            Some(TapeOutcome::Cancelled {}) => {
+                tracing::info!(
+                    llm.key = %key,
+                    "recorded LLM call was cancelled; holding replayed call open",
+                );
+                std::future::pending().await
+            },
             None => Err(LlmError::ReplayMiss { key }),
         }
     }
@@ -405,5 +425,35 @@ mod tests {
             calls_before_replay,
             "replay must not invoke the inner transport",
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_entry_stalls_and_next_identical_call_is_served() {
+        // Holding the call open lets the node's own `timeout:` reproduce
+        // the recorded timeout instead of failing with a miss.
+        let replay = ReplayTransport::from_entries(vec![
+            entry("p", 0, TapeOutcome::Cancelled {}),
+            ok_entry("p", 1, "second"),
+        ])
+        .unwrap();
+
+        let first = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            replay.complete(req("p")),
+        )
+        .await;
+        assert!(first.is_err(), "cancelled entry must stall, got {first:?}");
+        assert_eq!(replay.complete(req("p")).await.unwrap().content, "second");
+    }
+
+    #[tokio::test]
+    async fn remaining_counts_unserved_entries() {
+        let replay =
+            ReplayTransport::from_entries(vec![ok_entry("a", 0, "x"), ok_entry("b", 0, "y")])
+                .unwrap();
+
+        replay.complete(req("a")).await.unwrap();
+
+        assert_eq!(replay.remaining(), 1);
     }
 }

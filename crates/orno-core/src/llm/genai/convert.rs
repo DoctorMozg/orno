@@ -6,6 +6,7 @@
 //! [`build_client`]. Isolating them here lets `super::mod.rs` contain
 //! only the trait impl + struct without a wall of conversion glue.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use genai::adapter::AdapterKind;
@@ -63,29 +64,58 @@ fn resolve_auth(env_name: &str, secrets: &BTreeMap<String, String>) -> AuthData 
     }
 }
 
-/// Normalize an `OLLAMA_HOST` value (or fall back to the local default)
-/// into the URL form genai's Ollama adapter expects. Accepts:
+/// Port Ollama listens on, and the one the `ollama` CLI assumes for a
+/// schemeless `OLLAMA_HOST` without a port.
+const OLLAMA_DEFAULT_PORT: u16 = 11434;
+
+/// Normalize an `OLLAMA_HOST` value into the base URL genai's native
+/// Ollama adapter expects, following the `ollama` CLI's own parsing:
 ///
-/// - `None` → `http://localhost:11434/v1/`
-/// - `host:port` → prepends `http://` and appends `/v1/`
-/// - `http(s)://host:port` → appends `/v1/`
-/// - `http(s)://host:port/v1` → appends trailing `/`
-/// - `http(s)://host:port/v1/` → kept as-is
+/// - unset, empty or blank → `http://localhost:11434/`
+/// - `host` → `http://host:11434/`; `host:port` → `http://host:port/`
+/// - `http(s)://host[:port][/path]` → kept, so a missing port means 80/443
+/// - a trailing `/v1` (the `OpenAI`-compatible prefix) → stripped
 ///
-/// Trailing slashes are normalized so the endpoint is always a clean
-/// `…/v1/` URL regardless of how the user wrote the env var.
-fn ollama_endpoint(host: Option<&str>) -> String {
-    let raw = host.unwrap_or("http://localhost:11434");
-    let with_scheme = if raw.starts_with("http://") || raw.starts_with("https://") {
-        raw.to_string()
-    } else {
-        format!("http://{raw}")
+/// The result always ends in exactly one `/`: the adapter appends
+/// `api/chat`, so a leftover `/v1/` would hit the wrong route and 404.
+pub(super) fn ollama_endpoint(host: Option<&str>) -> String {
+    let raw = host
+        .map(|h| h.trim().trim_matches(|c| c == '"' || c == '\''))
+        .filter(|h| !h.is_empty());
+    let Some(raw) = raw else {
+        return format!("http://localhost:{OLLAMA_DEFAULT_PORT}/");
     };
-    let trimmed = with_scheme.trim_end_matches('/');
-    if trimmed.ends_with("/v1") {
-        format!("{trimmed}/")
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((scheme @ ("http" | "https"), rest)) => (scheme, Cow::Borrowed(rest)),
+        _ => ("http", with_default_port(raw)),
+    };
+    let mut base = rest.trim_end_matches('/');
+    if let Some(stripped) = base.strip_suffix("/v1") {
+        base = stripped.trim_end_matches('/');
+    }
+    format!("{scheme}://{base}/")
+}
+
+/// Append Ollama's port to a schemeless `host[/path]` that names none.
+fn with_default_port(raw: &str) -> Cow<'_, str> {
+    let (host, path) = raw.split_once('/').map_or((raw, ""), |(h, p)| (h, p));
+    let host = if host.starts_with('[') {
+        if host.contains("]:") {
+            return Cow::Borrowed(raw);
+        }
+        format!("{host}:{OLLAMA_DEFAULT_PORT}")
     } else {
-        format!("{trimmed}/v1/")
+        match host.matches(':').count() {
+            0 => format!("{host}:{OLLAMA_DEFAULT_PORT}"),
+            1 => return Cow::Borrowed(raw),
+            // An unbracketed IPv6 literal cannot carry a port.
+            _ => format!("[{host}]:{OLLAMA_DEFAULT_PORT}"),
+        }
+    };
+    if path.is_empty() {
+        Cow::Owned(host)
+    } else {
+        Cow::Owned(format!("{host}/{path}"))
     }
 }
 
@@ -96,26 +126,17 @@ fn ollama_endpoint(host: Option<&str>) -> String {
 /// into shipping every prompt across the wire to a different machine.
 /// Loud once at client construction is the right balance — silent is
 /// dangerous, per-request is noise.
-fn warn_if_ollama_remote(host: Option<&str>) {
-    let Some(raw) = host else { return };
-    let parse_target = if raw.starts_with("http://") || raw.starts_with("https://") {
-        raw.to_string()
-    } else {
-        format!("http://{raw}")
-    };
-    let Ok(url) = reqwest::Url::parse(&parse_target) else {
-        // Don't warn on a parse failure here — `ollama_endpoint`
-        // already formats the URL and genai will surface the malformed
-        // value at request time. Suppressing the warning avoids
-        // double-noise on the same misconfiguration.
+fn warn_if_ollama_remote(endpoint: &str) {
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        // genai surfaces the malformed value at request time; warning
+        // here too would double the noise on one misconfiguration.
         return;
     };
-    let is_loopback = url
-        .host_str()
-        .is_some_and(|h| matches!(h, "localhost" | "127.0.0.1" | "::1" | "[::1]"));
-    if !is_loopback {
+    let Some(host) = url.host_str() else { return };
+    if !matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
+        // Host only: the raw value may carry `user:password@`.
         tracing::warn!(
-            llm.ollama_host = %raw,
+            llm.ollama_host = %host,
             "OLLAMA_HOST points to a non-loopback address; \
              prompts and tool-call payloads will leave this machine in cleartext",
         );
@@ -127,7 +148,7 @@ fn warn_if_ollama_remote(host: Option<&str>) {
 /// silently routing to `OpenAI` by genai's prefix detection. The auth is
 /// captured by clone, so the resolver never consults `std::env` at
 /// request time.
-fn pinned_client(endpoint: &Endpoint, auth: &AuthData, adapter: AdapterKind) -> Client {
+pub(super) fn pinned_client(endpoint: &Endpoint, auth: &AuthData, adapter: AdapterKind) -> Client {
     let (endpoint, auth) = (endpoint.clone(), auth.clone());
     Client::builder()
         .with_service_target_resolver(ServiceTargetResolver::from_resolver_fn(
@@ -142,30 +163,33 @@ fn pinned_client(endpoint: &Endpoint, auth: &AuthData, adapter: AdapterKind) -> 
         .build()
 }
 
-pub(super) fn build_client(
+/// Endpoint, auth and adapter a provider is pinned to. Pure apart from
+/// the inputs, so the secret-vs-env auth choice is testable without a
+/// live request; `ollama_host` is the raw `OLLAMA_HOST` value.
+fn provider_target(
     provider: &str,
     secrets: &BTreeMap<String, String>,
-) -> Result<Client, LlmError> {
+    ollama_host: Option<&str>,
+) -> Result<(Endpoint, AuthData, AdapterKind), LlmError> {
     Ok(match provider {
-        "openai" => pinned_client(
-            &Endpoint::from_static("https://api.openai.com/v1/"),
-            &resolve_auth(OPENAI_KEY_ENV, secrets),
+        "openai" => (
+            Endpoint::from_static("https://api.openai.com/v1/"),
+            resolve_auth(OPENAI_KEY_ENV, secrets),
             AdapterKind::OpenAI,
         ),
-        "anthropic" => pinned_client(
-            &Endpoint::from_static("https://api.anthropic.com/v1/"),
-            &resolve_auth(ANTHROPIC_KEY_ENV, secrets),
+        "anthropic" => (
+            Endpoint::from_static("https://api.anthropic.com/v1/"),
+            resolve_auth(ANTHROPIC_KEY_ENV, secrets),
             AdapterKind::Anthropic,
         ),
-        "ollama" => {
-            let host_env = std::env::var("OLLAMA_HOST").ok();
-            warn_if_ollama_remote(host_env.as_deref());
-            let endpoint = Endpoint::from_owned(ollama_endpoint(host_env.as_deref()));
-            pinned_client(&endpoint, &AuthData::None, AdapterKind::Ollama)
-        },
-        "openrouter" => pinned_client(
-            &Endpoint::from_static("https://openrouter.ai/api/v1/"),
-            &resolve_auth(OPENROUTER_KEY_ENV, secrets),
+        "ollama" => (
+            Endpoint::from_owned(ollama_endpoint(ollama_host)),
+            AuthData::None,
+            AdapterKind::Ollama,
+        ),
+        "openrouter" => (
+            Endpoint::from_static("https://openrouter.ai/api/v1/"),
+            resolve_auth(OPENROUTER_KEY_ENV, secrets),
             AdapterKind::OpenAI,
         ),
         other => {
@@ -175,6 +199,22 @@ pub(super) fn build_client(
             )));
         },
     })
+}
+
+pub(super) fn build_client(
+    provider: &str,
+    secrets: &BTreeMap<String, String>,
+) -> Result<Client, LlmError> {
+    let ollama_host = if provider == "ollama" {
+        std::env::var("OLLAMA_HOST").ok()
+    } else {
+        None
+    };
+    let (endpoint, auth, adapter) = provider_target(provider, secrets, ollama_host.as_deref())?;
+    if adapter == AdapterKind::Ollama {
+        warn_if_ollama_remote(endpoint.base_url());
+    }
+    Ok(pinned_client(&endpoint, &auth, adapter))
 }
 
 /// Classify a `genai::Error` as transient (worth retrying) vs
@@ -211,13 +251,20 @@ pub(super) fn is_transient_genai_error(err: &genai::Error) -> bool {
 }
 
 fn is_transient_webc_error(err: &genai::webc::Error) -> bool {
-    use genai::webc::Error as W;
+    if let Some((status, _)) = webc_status(err) {
+        return matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504);
+    }
+    matches!(err, genai::webc::Error::Reqwest(e) if e.is_connect() || e.is_timeout())
+}
+
+/// HTTP status and body of a non-2xx response, which genai reports as
+/// `ResponseFailedStatus` nested in `WebModelCall` / `WebAdapterCall`.
+fn webc_status(err: &genai::webc::Error) -> Option<(u16, &str)> {
     match err {
-        W::ResponseFailedStatus { status, .. } => {
-            matches!(status.as_u16(), 408 | 425 | 429 | 500 | 502 | 503 | 504)
+        genai::webc::Error::ResponseFailedStatus { status, body, .. } => {
+            Some((status.as_u16(), body))
         },
-        W::Reqwest(e) => e.is_connect() || e.is_timeout(),
-        _ => false,
+        _ => None,
     }
 }
 
@@ -228,6 +275,11 @@ fn is_transient_webc_error(err: &genai::webc::Error) -> bool {
 /// `Transport` / `ParseError` (local problem).
 pub(super) fn map_genai_error(provider: &str, model: &str, err: genai::Error) -> LlmError {
     use genai::Error as G;
+    if let G::WebModelCall { webc_error, .. } | G::WebAdapterCall { webc_error, .. } = &err
+        && let Some((status, body)) = webc_status(webc_error)
+    {
+        return status_to_error(provider, model, status, body);
+    }
     match err {
         G::HttpError { status, body, .. } => {
             status_to_error(provider, model, status.as_u16(), &body)
@@ -425,59 +477,71 @@ mod tests {
     }
 
     #[test]
-    fn build_client_openrouter_with_secret_does_not_defer_to_env() {
-        // Integration-style check over the build_client → closure path:
-        // a pipeline that resolves OPENROUTER_API_KEY via `--secrets-file`
-        // must construct a client whose resolver never calls into
-        // `std::env` for auth. Proving this without spawning a live
-        // request is awkward, so we check the precondition by making
-        // resolve_auth's branch observable: a secret-backed client
-        // builds the same way as one without, never erroring on
-        // construction.
-        let mut secrets = BTreeMap::new();
-        secrets.insert("OPENROUTER_API_KEY".into(), "cli-val".into());
-        assert!(build_client("openrouter", &secrets).is_ok());
-        assert!(build_client("openrouter", &BTreeMap::new()).is_ok());
+    fn provider_target_uses_cli_secret_else_env() {
+        // A `--secrets-file` value must reach genai as a literal key; only an
+        // absent secret may defer to the request-time env lookup.
+        let secrets = BTreeMap::from([("OPENROUTER_API_KEY".to_string(), "cli-val".to_string())]);
+        let (endpoint, auth, adapter) =
+            provider_target("openrouter", &secrets, None).expect("openrouter is known");
+        assert_eq!(endpoint.base_url(), "https://openrouter.ai/api/v1/");
+        assert_eq!(adapter, AdapterKind::OpenAI);
+        match auth {
+            AuthData::Key(value) => assert_eq!(value, "cli-val"),
+            other => panic!("expected AuthData::Key, got {other:?}"),
+        }
+
+        let (_, auth, _) =
+            provider_target("openrouter", &BTreeMap::new(), None).expect("openrouter is known");
+        match auth {
+            AuthData::FromEnv(name) => assert_eq!(name, "OPENROUTER_API_KEY"),
+            other => panic!("expected AuthData::FromEnv, got {other:?}"),
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::unset(None, "http://localhost:11434/")]
+    #[case::empty(Some(""), "http://localhost:11434/")]
+    #[case::blank_quoted(Some(" \"\" "), "http://localhost:11434/")]
+    #[case::bare_host(Some("ollama.internal:11434"), "http://ollama.internal:11434/")]
+    #[case::bare_host_no_port(Some("ollama.internal"), "http://ollama.internal:11434/")]
+    #[case::bare_host_path(Some("gpu-box/v1"), "http://gpu-box:11434/")]
+    #[case::bare_ipv6(Some("[::1]"), "http://[::1]:11434/")]
+    #[case::bare_ipv6_port(Some("[::1]:9000"), "http://[::1]:9000/")]
+    #[case::unbracketed_ipv6(Some("fd00::5"), "http://[fd00::5]:11434/")]
+    #[case::http_no_port_is_80(Some("http://ollama.local"), "http://ollama.local/")]
+    #[case::https_kept(Some("https://ollama.example.com"), "https://ollama.example.com/")]
+    #[case::v1_stripped(Some("http://ollama.local:11434/v1"), "http://ollama.local:11434/")]
+    #[case::v1_slash_stripped(Some("http://ollama.local:11434/v1/"), "http://ollama.local:11434/")]
+    #[case::extra_slashes(Some("http://ollama.local:11434///"), "http://ollama.local:11434/")]
+    #[case::path_kept(
+        Some("https://gw.example.com/ollama/v1"),
+        "https://gw.example.com/ollama/"
+    )]
+    fn ollama_endpoint_normalizes(#[case] host: Option<&str>, #[case] expected: &str) {
+        // The native Ollama adapter appends `api/chat` to the base URL, so a
+        // `/v1/` suffix would route to the OpenAI-compat path and 404.
+        assert_eq!(ollama_endpoint(host), expected);
     }
 
     #[test]
-    fn ollama_endpoint_defaults_to_local_when_unset() {
-        assert_eq!(ollama_endpoint(None), "http://localhost:11434/v1/");
-    }
+    fn remote_ollama_warning_logs_host_without_credentials() {
+        use crate::util::trace_capture::{
+            TRACE_CAPTURE_LOCK, capture_drain, install_global_capture,
+        };
+        let _capture_lock = TRACE_CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let buf = install_global_capture();
 
-    #[test]
-    fn ollama_endpoint_accepts_bare_host_and_prepends_http_and_v1_path() {
-        assert_eq!(
-            ollama_endpoint(Some("ollama.internal:11434")),
-            "http://ollama.internal:11434/v1/"
-        );
-    }
+        warn_if_ollama_remote(&ollama_endpoint(Some(
+            "http://user:s3cret@gpu.example:11434",
+        )));
 
-    #[test]
-    fn ollama_endpoint_preserves_https_scheme_when_provided() {
-        assert_eq!(
-            ollama_endpoint(Some("https://ollama.example.com")),
-            "https://ollama.example.com/v1/"
-        );
-    }
-
-    #[test]
-    fn ollama_endpoint_normalizes_existing_v1_path_to_trailing_slash() {
-        assert_eq!(
-            ollama_endpoint(Some("http://ollama.local:11434/v1")),
-            "http://ollama.local:11434/v1/"
-        );
-    }
-
-    #[test]
-    fn ollama_endpoint_strips_redundant_trailing_slashes() {
-        assert_eq!(
-            ollama_endpoint(Some("http://ollama.local:11434/")),
-            "http://ollama.local:11434/v1/"
-        );
-        assert_eq!(
-            ollama_endpoint(Some("http://ollama.local:11434/v1/")),
-            "http://ollama.local:11434/v1/"
+        let logs = capture_drain(&buf);
+        assert!(logs.contains("gpu.example"), "{logs}");
+        assert!(
+            !logs.contains("s3cret") && !logs.contains("user:"),
+            "{logs}"
         );
     }
 
@@ -489,6 +553,79 @@ mod tests {
         // `std::env::set_var` is forbidden by the workspace clippy
         // policy.)
         assert!(build_client("ollama", &BTreeMap::new()).is_ok());
+    }
+
+    fn assert_status_maps_to_typed_error(status: u16, err: &LlmError) {
+        match (status, err) {
+            (401, LlmError::AuthFailed { provider })
+            | (429, LlmError::RateLimited { provider }) => {
+                assert_eq!(provider, "openai");
+            },
+            (404, LlmError::ModelNotFound { model, .. }) => assert_eq!(model, "gpt-5"),
+            (
+                500,
+                LlmError::ApiError {
+                    status: 500, body, ..
+                },
+            ) => assert_eq!(body, "boom"),
+            _ => panic!("HTTP {status} mapped to {err:?}"),
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::unauthorized(reqwest::StatusCode::UNAUTHORIZED, "bad key")]
+    #[case::not_found(reqwest::StatusCode::NOT_FOUND, "model not found")]
+    #[case::rate_limited(reqwest::StatusCode::TOO_MANY_REQUESTS, "slow down")]
+    #[case::server_error(reqwest::StatusCode::INTERNAL_SERVER_ERROR, "boom")]
+    fn web_model_call_status_maps_to_typed_error(
+        #[case] status: reqwest::StatusCode,
+        #[case] body: &str,
+    ) {
+        // genai reports non-2xx responses as `WebModelCall`, not `HttpError`.
+        let err = genai::Error::WebModelCall {
+            model_iden: ModelIden::new(AdapterKind::OpenAI, "gpt-5"),
+            webc_error: genai::webc::Error::ResponseFailedStatus {
+                status,
+                body: body.to_string(),
+                headers: Box::default(),
+            },
+        };
+        let mapped = map_genai_error("openai", "gpt-5", err);
+        assert_status_maps_to_typed_error(status.as_u16(), &mapped);
+    }
+
+    #[rstest::rstest]
+    #[case::unauthorized(401, "bad key")]
+    #[case::not_found(404, "model not found")]
+    #[case::rate_limited(429, "slow down")]
+    #[case::server_error(500, "boom")]
+    #[tokio::test]
+    async fn openai_http_errors_map_through_real_client(#[case] status: u16, #[case] body: &str) {
+        use genai::chat::ChatRequest;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
+            .mount(&server)
+            .await;
+        let client = pinned_client(
+            &Endpoint::from_owned(format!("{}/v1/", server.uri())),
+            &AuthData::from_single("k"),
+            AdapterKind::OpenAI,
+        );
+
+        let err = client
+            .exec_chat(
+                "gpt-5",
+                ChatRequest::new(vec![ChatMessage::user("hi")]),
+                None,
+            )
+            .await
+            .expect_err("mock server answers with an error status");
+        assert_status_maps_to_typed_error(status, &map_genai_error("openai", "gpt-5", err));
     }
 
     #[test]

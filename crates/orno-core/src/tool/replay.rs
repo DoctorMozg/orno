@@ -1,16 +1,25 @@
 //! `ReplayToolHandler` — load a tape written by
 //! [`super::record::RecordingToolHandler`] and return tool results
-//! deterministically without invoking the inner handler. A tape miss
-//! is a hard error: replay never falls through to a live call, which
-//! is what makes it usable as the bounded-non-determinism guarantee
-//! in the strictness contract.
+//! deterministically. A tape miss is a hard error: replay never falls
+//! through to a live call, which is what makes it usable as the
+//! bounded-non-determinism guarantee in the strictness contract.
+//!
+//! The one exception is a [`ToolEffect::ContextSelf`] tool whose
+//! recorded outcome is `Ok`: its only effect is the node's own state
+//! buffer, which downstream templates read, so the inner handler runs
+//! again to reapply it. Recorded failures replay from the tape without
+//! touching state.
+//!
+//! A `ToolTapeOutcome::Cancelled` entry marks a call the recorded run
+//! dropped (node timeout or interrupt). Replay holds that call open forever,
+//! so the node's own `timeout:` reproduces the recorded outcome.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tracing::instrument;
+use tracing::{debug, info, instrument};
 
 use super::record::{ToolTapeEntry, ToolTapeOutcome, tool_tape_key};
 use super::{ToolEffect, ToolHandler, ToolInvocation};
@@ -18,8 +27,9 @@ use crate::error::ToolError;
 use crate::util::{TapeIndex, read_tape};
 
 /// Wraps any `ToolHandler` for metadata but intercepts every `invoke`
-/// call, returning the result stored in the loaded tape instead of
-/// calling the real handler. A tape miss is a hard error.
+/// call, returning the result stored in the loaded tape. Only a recorded
+/// `Ok` on a `ContextSelf` tool reaches the inner handler. A tape miss is
+/// a hard error.
 pub struct ReplayToolHandler {
     inner: Arc<dyn ToolHandler>,
     // Served per `(key, seq)`: an agent that calls the same tool twice
@@ -41,6 +51,7 @@ impl ReplayToolHandler {
     /// Load entries from a tape file. A corrupt line aborts with an
     /// `io::Error` naming the file and line so a half-read tape cannot
     /// silently replay stale data.
+    #[must_use = "dropping the loaded handler discards the tape"]
     pub fn load(
         inner: Arc<dyn ToolHandler>,
         path: impl AsRef<Path>,
@@ -50,6 +61,7 @@ impl ReplayToolHandler {
 
     /// Build a handler from entries already in memory, such as a replay
     /// bundle. Two entries claiming one `(key, seq)` slot are an error.
+    #[must_use = "dropping the built handler discards the entries"]
     pub fn from_entries(
         inner: Arc<dyn ToolHandler>,
         entries: Vec<ToolTapeEntry>,
@@ -84,6 +96,16 @@ impl ToolHandler for ReplayToolHandler {
                 "tool tape miss for key `{key}` — was this call recorded?"
             ))),
         })?;
+        if matches!(outcome, ToolTapeOutcome::Cancelled {}) {
+            info!("recorded tool call was cancelled; holding replayed call open");
+            return std::future::pending().await;
+        }
+        if self.inner.effect() == ToolEffect::ContextSelf
+            && matches!(outcome, ToolTapeOutcome::Ok { .. })
+        {
+            debug!("reapplying recorded context-self call to node state");
+            return self.inner.invoke(inv, args).await;
+        }
         outcome.into_result(self.inner.name())
     }
 }
@@ -149,7 +171,7 @@ impl ToolHandler for ReplayMcpStubHandler {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use serde_json::json;
 
@@ -157,7 +179,7 @@ mod tests {
     use crate::error::RecoverableKind;
     use crate::events::Redactor;
     use crate::tool::record::RecordingToolHandler;
-    use crate::tool::{ToolInvocation, record::ToolTapeEntry};
+    use crate::tool::{SetStateHandler, StateHandle, ToolInvocation, record::ToolTapeEntry};
 
     struct EchoHandler;
 
@@ -528,5 +550,141 @@ mod tests {
             },
             other => panic!("expected ToolError::Invocation, got {other:?}"),
         }
+    }
+
+    fn set_state_replay(outcome: ToolTapeOutcome, args: &Value) -> ReplayToolHandler {
+        let entry = ToolTapeEntry {
+            key: tool_tape_key("SetState", "c1", args, None),
+            seq: 0,
+            outcome,
+        };
+        let inner = Arc::new(SetStateHandler::new(Arc::new(Redactor::default()), 4096));
+        ReplayToolHandler::from_entries(inner, vec![entry]).unwrap()
+    }
+
+    fn invocation_with_state(buf: &Mutex<Value>) -> ToolInvocation<'_> {
+        ToolInvocation {
+            state_handle: Some(StateHandle::new(buf)),
+            ..ToolInvocation::for_test("c1")
+        }
+    }
+
+    #[tokio::test]
+    async fn context_self_replay_applies_state() {
+        // Downstream templates read `nodes.<id>.state`, so a replayed
+        // SetState must write the buffer, not only return the tape text.
+        let args = json!({"key": "k", "value": "v"});
+        let replay = set_state_replay(
+            ToolTapeOutcome::Ok {
+                content: "ok".into(),
+            },
+            &args,
+        );
+        let buf = Mutex::new(json!({}));
+
+        replay
+            .invoke(invocation_with_state(&buf), args)
+            .await
+            .expect("recorded Ok replays as Ok");
+
+        assert_eq!(*buf.lock().unwrap(), json!({"k": "v"}));
+    }
+
+    #[tokio::test]
+    async fn context_self_recorded_error_leaves_state() {
+        // A call that failed when recorded must not mutate state on replay.
+        let args = json!({"key": "k", "value": "v"});
+        let replay = set_state_replay(
+            ToolTapeOutcome::StateTooLarge {
+                bytes: 9999,
+                cap: 10,
+            },
+            &args,
+        );
+        let buf = Mutex::new(json!({}));
+
+        let err = replay
+            .invoke(invocation_with_state(&buf), args)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ToolError::StateTooLarge {
+                    bytes: 9999,
+                    cap: 10,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(*buf.lock().unwrap(), json!({}));
+    }
+
+    /// Never completes. Named "Echo" so its tape keys match `EchoHandler`,
+    /// which answers instantly if replay wrongly falls through to it.
+    #[derive(Debug)]
+    struct PendingEcho;
+
+    #[async_trait]
+    impl ToolHandler for PendingEcho {
+        fn name(&self) -> &str {
+            "Echo"
+        }
+        fn description(&self) -> &str {
+            "never answers"
+        }
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::ReadOnly
+        }
+        async fn invoke(
+            &self,
+            _inv: ToolInvocation<'_>,
+            _args: Value,
+        ) -> Result<String, ToolError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_tool_call_tombstone_round_trip() {
+        let limit = std::time::Duration::from_millis(20);
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let path = tmp_dir.path().join("tape.ndjson");
+        let rec = RecordingToolHandler::create(
+            Arc::new(PendingEcho),
+            &path,
+            Arc::new(Redactor::default()),
+        )
+        .unwrap();
+
+        tokio::time::timeout(
+            limit,
+            rec.invoke(ToolInvocation::for_test("c1"), json!({"x": 1})),
+        )
+        .await
+        .expect_err("precondition: inner tool never completes");
+        rec.flush().unwrap();
+        drop(rec);
+
+        let entries: Vec<ToolTapeEntry> = read_tape(&path).unwrap();
+        assert_eq!(entries.len(), 1, "dropped call must leave a tombstone");
+        assert_eq!(entries[0].seq, 0);
+        assert_eq!(entries[0].outcome, ToolTapeOutcome::Cancelled {});
+
+        let replay = ReplayToolHandler::load(Arc::new(EchoHandler), &path).unwrap();
+        let replayed = tokio::time::timeout(
+            limit,
+            replay.invoke(ToolInvocation::for_test("c1"), json!({"x": 1})),
+        )
+        .await;
+        assert!(
+            replayed.is_err(),
+            "cancelled call must stall, got {replayed:?}"
+        );
     }
 }

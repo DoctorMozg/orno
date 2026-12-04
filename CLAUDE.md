@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## About orno
 
-Orno is a CI-native runner for **strict agentic loops** (Rust workspace) at v0.3.0. The agent loop, tool handlers (`BashHandler`, `ReadHandler`, `EditHandler`, `WriteHandler`, `WebFetchHandler`, `SubagentHandler`, `McpHandler`), LLM transport (via `genai`), MCP client (via `rmcp`), execution scheduler, and record/replay are all implemented. Budget enforcement is **inlined** in `loop_agent/run.rs` (per-iteration token, tool-call, and subagent-depth checks) — there is no separate `BudgetEnforcer` seam.
+Orno is a CI-native runner for **strict agentic loops** (Rust workspace) at v0.3.0. The agent loop, tool handlers (`BashHandler`, `ReadHandler`, `EditHandler`, `WriteHandler`, `WebFetchHandler`, `SetStateHandler`, `SubagentHandler`, `McpHandler`), LLM transport (via `genai`), MCP client (via `rmcp`), execution scheduler, and record/replay are all implemented. Budget enforcement is **inlined** in `loop_agent/run.rs` (per-iteration token, tool-call, and subagent-depth checks) — there is no separate `BudgetEnforcer` seam.
 
 "Multi-agent" in orno means recursive single-agent loops where a parent treats a child as a tool call (Claude Code-style), not peer-to-peer messaging between agents.
 
@@ -24,8 +24,8 @@ cargo test -p orno-cli --test cli                   # single test binary
 cargo test -p orno-cli run_emits_lifecycle_events   # single test by name
 
 # Run locally
-cargo run -p orno-cli -- run examples/hello.yaml
-cargo run -p orno-cli -- validate examples/hello.yaml
+cargo run -p orno-cli -- run examples/hello/pipeline.yaml
+cargo run -p orno-cli -- validate examples/hello/pipeline.yaml
 cargo run -p orno-cli -- schema > schemas/pipeline.schema.json
 cargo run -p orno-cli -- completions bash
 
@@ -72,10 +72,10 @@ Seven traits constrain the architecture. Every executor path routes through one 
 1. **`LlmTransport`** (`orno-core/src/llm/mod.rs`) — every LLM call. Concrete impl wraps `genai`; record/replay lands as a decorator. Do NOT expose `genai` types on orno's public surface.
 2. **`NodeExecutor`** (`orno-core/src/node/mod.rs`) — every node kind. Subprocess plugins would arrive as a `transport:` axis on the existing kinds, not as a new node kind.
 3. **`EventSink`** (`orno-core/src/events/sink.rs`) — every lifecycle event. Implemented by `InMemorySink` (tests, snapshots) and `StreamingSink` (NDJSON on stdout); a new sink plugs in without scheduler changes.
-4. **`EventEnvelope { schema_version, seq, timestamp, event }`** (`orno-core/src/events/mod.rs`) with `#[non_exhaustive]` on `Event` — versioned wire format. `timestamp` is RFC 3339 UTC; `seq` stays the strict-ordering key for replay. `Event::NodeSkipped` is part of the wire format; its `reason` field is a `#[non_exhaustive]` `SkipReason` enum. `Event::NodeFinished` carries `failure: Option<NodeFailure>` populated exactly when `ok: false`; `NodeFailure` is `#[non_exhaustive]` and discriminates `NoExecutorRegistered`, `TemplateRenderFailed`, `ExecutorError`, `IterationLimitExceeded`, `BudgetExceeded`, `ToolDenied`, `TimedOut { limit_secs, stderr_tail }` (`stderr_tail` set for shell nodes), and `NodePayloadFailure { exit_code, signal, stderr_tail }` (`signal` is set when a Unix process was killed by a signal, and `exit_code` is then `None`) — eight kinds in all. On failed or timed-out shell nodes, `Engine` also records `resp.output` into `Context.nodes.<id>` so downstream templates can read the unbounded `stderr` / `exit_code`. `Event::LlmRequestFailed { failure: LlmFailure }` pairs every dangling `LlmRequestStarted` on a transport failure; `LlmFailure` is `#[non_exhaustive]` with typed variants (`AuthFailed`, `RateLimited`, `ModelNotFound`, `ApiError { status, body_excerpt }`, `Transport`, `ConfigError`, `ParseError`, `ReplayMiss`, `Other`). `Event::RunFinished` carries `failed_nodes: Vec<String>` and `skipped_nodes: Vec<String>` aggregates in causal order so a tail-line read of the stream summarizes the failure footprint without folding.
+4. **`EventEnvelope { schema_version, seq, timestamp, event }`** (`orno-core/src/events/mod.rs`) with `#[non_exhaustive]` on `Event` (`orno-core/src/events/event.rs`) — versioned wire format. `timestamp` is RFC 3339 UTC; `seq` stays the strict-ordering key for replay. `Event::NodeSkipped` is part of the wire format; its `reason` field is a `#[non_exhaustive]` `SkipReason` enum. `Event::NodeFinished` carries `failure: Option<NodeFailure>` populated exactly when `ok: false`; `NodeFailure` is `#[non_exhaustive]` and discriminates `NoExecutorRegistered`, `TemplateRenderFailed`, `ExecutorError`, `IterationLimitExceeded`, `BudgetExceeded`, `ToolDenied`, `TimedOut { limit_secs, stderr_tail }` (`stderr_tail` set for shell nodes), and `NodePayloadFailure { exit_code, signal, stderr_tail }` (`signal` is set when a Unix process was killed by a signal, and `exit_code` is then `None`) — eight kinds in all. On failed or timed-out shell nodes, `Engine` also records `resp.output` into `Context.nodes.<id>` so downstream templates can read the unbounded `stderr` / `exit_code`. `Event::LlmRequestFailed { failure: LlmFailure }` pairs every dangling `LlmRequestStarted` on a transport failure; `LlmFailure` is `#[non_exhaustive]` with typed variants (`AuthFailed`, `RateLimited`, `ModelNotFound`, `ApiError { status, body_excerpt }`, `Transport`, `ConfigError`, `ParseError`, `ReplayMiss`, `Other`). `Event::RunFinished` carries `failed_nodes: Vec<String>` and `skipped_nodes: Vec<String>` aggregates in causal order so a tail-line read of the stream summarizes the failure footprint without folding.
 
 5. **`Agent`** — agent-loop trait; `LoopAgent` implements the five strictness dimensions.
-6. **`ToolHandler`** — one impl per builtin tool (`BashHandler`, `ReadHandler`, `EditHandler`, `WriteHandler`, `WebFetchHandler`) plus `SubagentHandler` and `McpHandler`.
+6. **`ToolHandler`** — one impl per builtin tool (`BashHandler`, `ReadHandler`, `EditHandler`, `WriteHandler`, `WebFetchHandler`, `SetStateHandler`) plus `SubagentHandler` and `McpHandler`.
 7. **`McpClient`** — MCP protocol client. Wraps `rmcp`; swap without touching tool dispatch.
 
 ## The five strictness dimensions
@@ -84,7 +84,7 @@ Every `agent` node enforces these at runtime. They are user-facing guarantees, n
 
 1. **Bounded iteration** — `max_iterations` mandatory; overrun → `IterationLimitExceeded` → terminate.
 2. **Bounded tool surface** — only explicitly-listed builtins + MCP tools are callable. Unknown tool → `UnknownToolCalled` → terminate.
-3. **Bounded effects** — `allow_mutations` + `allow_network` booleans plus `allowed_domains` / `blocked_domains`. Each tool has a declared effect class.
+3. **Bounded effects** — `allow_mutations` + `allow_network` booleans plus `allowed_domains` / `blocked_domains`. Each tool has a declared effect class; `SetState` uses `ContextSelf`, which needs `allow_context_writes` and only writes `nodes.<self>.state`.
 4. **Bounded resources** — `max_total_tokens`, `max_tool_calls`, `max_tool_output_bytes`. Breach of the first two → `BudgetExceeded { kind }` → terminate. Per-call tool output that exceeds `max_tool_output_bytes` (default 256 KiB) is head-truncated with an ellipsis marker before it lands in the conversation history — the loop does not terminate, but the next LLM turn sees a bounded payload. Wall-clock is handled separately by the universal node-level `timeout:` attribute which emits `NodeTimedOut` and applies to every kind, not only agents. Token budget enforcement depends on the provider returning a `usage` block; when usage is omitted the loop emits a `tracing::warn` per response — the cap is intrinsically degraded for that response since there are no tokens to charge against the budget. `kind: shell` nodes have a separate per-stream cap, `EngineConfig.max_node_output_bytes` (default 8 MiB, exposed as `--max-node-output-bytes`), enforced by the `ShellExecutor` itself: stdout and stderr are streamed concurrently in 16 KiB chunks, the captured prefix is retained, the child keeps running so it does not block on a full pipe buffer, and an `Event::NodeOutputTruncated { stream, total_bytes, cap_bytes }` is emitted per overflowed stream. Truncation walks back to the nearest UTF-8 lead byte so the captured slice stays valid UTF-8 even when the child wrote a multi-byte character across the boundary.
 5. **Bounded non-determinism** — every LLM request and tool call recorded; replay reproduces bit-for-bit.
 
@@ -114,7 +114,7 @@ Stream separation in `orno run`:
 - **stdout**: `EventEnvelope` NDJSON (consumed by downstream tools).
 - **stderr**: `tracing` JSON logs (consumed by log pipelines).
 
-Do not cross the streams. `init_tracing` in `orno-cli/src/main.rs` enforces the split. Both streams use the same RFC 3339 UTC timestamp format so a run's stdout and stderr are trivially joinable on wall clock.
+Do not cross the streams. `init_tracing` in `orno-cli/src/main.rs` enforces the split. SIGINT and SIGTERM both end stdout with a `run_finished` envelope (`ok: false`) and exit 130 and 143 respectively. Both streams use the same RFC 3339 UTC timestamp format so a run's stdout and stderr are trivially joinable on wall clock.
 
 ## Dependency discipline
 
@@ -137,7 +137,7 @@ Use `#[error(transparent)]` on pass-through variants that wrap a foreign error (
 
 ## Rust idioms
 
-- **`async-trait` on every seam.** `orno-core` passes its trait objects as `Arc<dyn Trait>` (`LlmTransport`, `NodeExecutor`, `EventSink`, plus the planned `Agent`, `ToolHandler`, `McpClient`). Native `async fn` in traits (stable since 1.75) is not dyn-compatible, so `#[async_trait]` stays on every seam. Dropping it breaks trait-object dispatch with an opaque lifetime error — the macro is not optional here.
+- **`async-trait` on every seam.** `orno-core` passes its trait objects as `Arc<dyn Trait>` (`LlmTransport`, `NodeExecutor`, `EventSink`, `Agent`, `ToolHandler`, `McpClient`). Native `async fn` in traits (stable since 1.75) is not dyn-compatible, so `#[async_trait]` stays on every seam. Dropping it breaks trait-object dispatch with an opaque lifetime error — the macro is not optional here.
 - **`#[non_exhaustive]` on every public enum.** Already on `Event`, `NodeKind`, `NodeRequest`, and each error enum. Adding a variant must stay non-breaking. Internal-only enums may skip it; enums reachable through serde or the public API must carry it.
 - **Map-shaped variants only on tag-serialized enums.** Serde internal tagging (`tag = "type"`, `tag = "kind"`) needs each variant to serialize as a map. Named-field struct variants (`RunStarted { run_id }`) and newtype variants wrapping a struct (`Agent(AgentNode)`) both qualify; plain multi-field tuple variants do not. `Event` uses the first form, `NodeKind` / `NodeRequest` use the second.
 - **Borrow in parameters, own in fields.** `&str` / `&Path` in function signatures, `String` / `PathBuf` in storage. Tool-handler return types are the exception: they own their output strings because they cross async boundaries.

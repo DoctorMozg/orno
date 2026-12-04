@@ -1,9 +1,10 @@
-use super::helpers::{EchoTool, FixedResolver, request};
+use super::helpers::{EchoTool, FixedResolver, agent_with_tools, request};
 use crate::agent::Agent;
-use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
-use crate::events::{Event, InMemorySink, Redactor};
+use crate::agent::loop_agent::LoopAgent;
+use crate::events::{Event, InMemorySink};
 use crate::llm::dummy::ScriptedTransport;
-use crate::tool::ToolEffect;
+use crate::tool::{ToolEffect, ToolHandler, WebFetchHandler};
+use rstest::rstest;
 use std::sync::Arc;
 
 #[tokio::test]
@@ -21,13 +22,7 @@ async fn context_writes_denied_feeds_back_as_tool_result_and_loop_continues() {
         ScriptedTransport::text_response("noted — state writes disabled"),
     ]);
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(Arc::new(transport), sink.clone(), vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -81,13 +76,7 @@ async fn mutations_denied_feeds_back_as_tool_result_and_loop_continues() {
         ScriptedTransport::text_response("understood, I cannot mutate"),
     ]);
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(Arc::new(transport), sink.clone(), vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -126,7 +115,7 @@ async fn mutations_denied_feeds_back_as_tool_result_and_loop_continues() {
 
 #[tokio::test]
 async fn tool_denied_emits_yaml_name_for_dotted_subagent() {
-    // M3 regression: when a dotted YAML name (`subagent.child`) is sanitized
+    // When a dotted YAML name (`subagent.child`) is sanitized
     // to wire form (`subagent_child`) at the schema boundary, a policy denial
     // must still surface the YAML form operators wrote in their pipeline.
     // Otherwise an event reader grepping for the tool name in their YAML
@@ -143,13 +132,7 @@ async fn tool_denied_emits_yaml_name_for_dotted_subagent() {
         ScriptedTransport::text_response("acknowledging mutation denial"),
     ]);
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![dotted],
-    });
+    let agent = agent_with_tools(Arc::new(transport), sink.clone(), vec![dotted]);
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -207,13 +190,7 @@ async fn network_denied_feeds_back_as_tool_result_and_loop_continues() {
         ScriptedTransport::text_response("understood, I cannot reach network"),
     ]);
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(Arc::new(transport), sink.clone(), vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -260,10 +237,8 @@ async fn network_denied_feeds_back_as_tool_result_and_loop_continues() {
 
 #[tokio::test]
 async fn domain_blocked_feeds_back_and_emits_tool_denied_event() {
-    use crate::tool::WebFetchHandler;
-
     let sink = Arc::new(InMemorySink::new());
-    let handler: Arc<dyn crate::tool::ToolHandler> = Arc::new(WebFetchHandler::default());
+    let handler: Arc<dyn ToolHandler> = Arc::new(WebFetchHandler::default());
 
     let transport = ScriptedTransport::new(vec![
         ScriptedTransport::tool_call_response(
@@ -274,13 +249,7 @@ async fn domain_blocked_feeds_back_and_emits_tool_denied_event() {
         ScriptedTransport::text_response("acknowledging domain denial"),
     ]);
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![handler],
-    });
+    let agent = agent_with_tools(Arc::new(transport), sink.clone(), vec![handler]);
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -327,416 +296,6 @@ async fn domain_blocked_feeds_back_and_emits_tool_denied_event() {
 }
 
 #[tokio::test]
-async fn allowed_domains_allowlist_denies_host_not_in_list() {
-    use crate::tool::WebFetchHandler;
-
-    let sink = Arc::new(InMemorySink::new());
-    let handler: Arc<dyn crate::tool::ToolHandler> = Arc::new(WebFetchHandler::default());
-
-    let transport = ScriptedTransport::new(vec![
-        ScriptedTransport::tool_call_response(
-            "c1",
-            "WebFetch",
-            serde_json::json!({ "url": "https://random.example/data" }),
-        ),
-        ScriptedTransport::text_response("ok"),
-    ]);
-
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![handler],
-    });
-
-    let mut req = request();
-    req.policy.max_iterations = 3;
-    req.policy.allow_network = true;
-    req.policy.allowed_domains = vec!["api.trusted.com".into()];
-    req.allowed_tools = vec!["WebFetch".into()];
-
-    agent
-        .run("run_test", "n", req)
-        .await
-        .expect("allowlist denial must feed back, not terminate");
-
-    let events = sink.snapshot();
-    let reason = events
-        .iter()
-        .find_map(|e| match &e.event {
-            Event::ToolDenied { reason, .. } => Some(reason.clone()),
-            _ => None,
-        })
-        .expect("ToolDenied must fire when host is not on allowlist");
-    assert!(
-        reason.contains("allowed_domains"),
-        "reason should name the gate: {reason:?}",
-    );
-    assert!(
-        reason.contains("random.example"),
-        "reason should name the rejected host: {reason:?}",
-    );
-}
-
-#[tokio::test]
-async fn blocked_domains_matches_subdomain_by_suffix() {
-    // Suffix matching invariant: `blocked_domains: ["evil.com"]` must deny
-    // `sub.evil.com`, closing the footgun where naive equality let subdomains
-    // through.
-    use crate::tool::WebFetchHandler;
-
-    let sink = Arc::new(InMemorySink::new());
-    let handler: Arc<dyn crate::tool::ToolHandler> = Arc::new(WebFetchHandler::default());
-
-    let transport = ScriptedTransport::new(vec![
-        ScriptedTransport::tool_call_response(
-            "c1",
-            "WebFetch",
-            serde_json::json!({ "url": "https://sub.evil.com/data" }),
-        ),
-        ScriptedTransport::text_response("ok"),
-    ]);
-
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![handler],
-    });
-
-    let mut req = request();
-    req.policy.max_iterations = 3;
-    req.policy.allow_network = true;
-    req.policy.blocked_domains = vec!["evil.com".into()];
-    req.allowed_tools = vec!["WebFetch".into()];
-
-    agent
-        .run("run_test", "n", req)
-        .await
-        .expect("subdomain denial must feed back, not terminate");
-
-    let events = sink.snapshot();
-    let reason = events
-        .iter()
-        .find_map(|e| match &e.event {
-            Event::ToolDenied { reason, .. } => Some(reason.clone()),
-            _ => None,
-        })
-        .expect("ToolDenied must fire for a subdomain of a blocked domain");
-    assert!(
-        reason.contains("sub.evil.com"),
-        "reason should name the rejected host: {reason:?}",
-    );
-    assert!(
-        reason.contains("blocked_domains"),
-        "reason should name the gate: {reason:?}",
-    );
-}
-
-#[tokio::test]
-async fn blocked_domains_does_not_match_unrelated_host_with_shared_suffix() {
-    // Suffix matching must not misfire on `notevil.com` when `blocked_domains:
-    // ["evil.com"]`: the match requires either exact equality or a
-    // `.`-separated suffix, not a raw string suffix. Without this guard an
-    // attacker could register a sibling name that passes the filter.
-    //
-    // Uses `EchoTool` with `ToolEffect::Network` so the policy gate runs
-    // (examining the `url` arg) without the handler actually hitting the
-    // network; DNS goes through a fake resolver.
-    let sink = Arc::new(InMemorySink::new());
-    let tool = Arc::new(EchoTool::new(ToolEffect::Network, "ok"));
-
-    let transport = ScriptedTransport::new(vec![
-        ScriptedTransport::tool_call_response(
-            "c1",
-            "EchoTool",
-            serde_json::json!({ "url": "https://notevil.com/data" }),
-        ),
-        ScriptedTransport::text_response("ok"),
-    ]);
-
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    })
-    .with_resolver(FixedResolver::public());
-
-    let mut req = request();
-    req.policy.max_iterations = 3;
-    req.policy.allow_network = true;
-    req.policy.blocked_domains = vec!["evil.com".into()];
-    req.policy.allowed_domains = vec!["notevil.com".into()];
-    req.allowed_tools = vec!["EchoTool".into()];
-
-    agent
-        .run("run_test", "n", req)
-        .await
-        .expect("unrelated host must not terminate");
-
-    let events = sink.snapshot();
-    let denied = events.iter().find_map(|e| match &e.event {
-        Event::ToolDenied { reason, .. } => Some(reason.clone()),
-        _ => None,
-    });
-    assert!(
-        denied.is_none(),
-        "ToolDenied must NOT fire for notevil.com when only evil.com is blocked: {denied:?}",
-    );
-}
-
-#[tokio::test]
-async fn blocked_domains_still_matches_exact_host() {
-    // Suffix matching must preserve the exact-equality case: the existing
-    // `evil.com` deny-all behavior must not regress.
-    use crate::tool::WebFetchHandler;
-
-    let sink = Arc::new(InMemorySink::new());
-    let handler: Arc<dyn crate::tool::ToolHandler> = Arc::new(WebFetchHandler::default());
-
-    let transport = ScriptedTransport::new(vec![
-        ScriptedTransport::tool_call_response(
-            "c1",
-            "WebFetch",
-            serde_json::json!({ "url": "https://evil.com/data" }),
-        ),
-        ScriptedTransport::text_response("ok"),
-    ]);
-
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![handler],
-    });
-
-    let mut req = request();
-    req.policy.max_iterations = 3;
-    req.policy.allow_network = true;
-    req.policy.blocked_domains = vec!["evil.com".into()];
-    req.allowed_tools = vec!["WebFetch".into()];
-
-    agent
-        .run("run_test", "n", req)
-        .await
-        .expect("exact-host denial must feed back, not terminate");
-
-    let events = sink.snapshot();
-    let reason = events
-        .iter()
-        .find_map(|e| match &e.event {
-            Event::ToolDenied { reason, .. } => Some(reason.clone()),
-            _ => None,
-        })
-        .expect("ToolDenied must still fire on the exact blocked domain");
-    assert!(
-        reason.contains("evil.com"),
-        "reason should name the rejected host: {reason:?}",
-    );
-    assert!(
-        reason.contains("blocked_domains"),
-        "reason should name the gate: {reason:?}",
-    );
-}
-
-#[tokio::test]
-async fn allowed_domains_matches_subdomain_by_suffix() {
-    // Mirror of the blocked-domain test: `allowed_domains:
-    // ["api.trusted.com"]` must ALLOW `sub.api.trusted.com` under suffix
-    // matching. An exact-match allowlist would force operators to enumerate
-    // every subdomain.
-    //
-    // Uses `EchoTool` with `ToolEffect::Network` so the policy gate runs
-    // (examining the `url` arg) without the handler actually hitting the
-    // network; DNS goes through a fake resolver.
-    let sink = Arc::new(InMemorySink::new());
-    let tool = Arc::new(EchoTool::new(ToolEffect::Network, "ok"));
-
-    let transport = ScriptedTransport::new(vec![
-        ScriptedTransport::tool_call_response(
-            "c1",
-            "EchoTool",
-            serde_json::json!({ "url": "https://sub.api.trusted.com/data" }),
-        ),
-        ScriptedTransport::text_response("ok"),
-    ]);
-
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    })
-    .with_resolver(FixedResolver::public());
-
-    let mut req = request();
-    req.policy.max_iterations = 3;
-    req.policy.allow_network = true;
-    req.policy.allowed_domains = vec!["api.trusted.com".into()];
-    req.allowed_tools = vec!["EchoTool".into()];
-
-    agent
-        .run("run_test", "n", req)
-        .await
-        .expect("subdomain of allowlisted host must not terminate");
-
-    let events = sink.snapshot();
-    let denied = events.iter().find_map(|e| match &e.event {
-        Event::ToolDenied { reason, .. } => Some(reason.clone()),
-        _ => None,
-    });
-    assert!(
-        denied.is_none(),
-        "ToolDenied must NOT fire for sub.api.trusted.com on an api.trusted.com allowlist: {denied:?}",
-    );
-}
-
-#[tokio::test]
-async fn non_http_scheme_denied() {
-    // file://, ftp://, data:// are disallowed regardless of domain lists.
-    let sink = Arc::new(InMemorySink::new());
-    let tool = Arc::new(EchoTool::new(ToolEffect::Network, "should not reach here"));
-
-    let transport = ScriptedTransport::new(vec![
-        ScriptedTransport::tool_call_response(
-            "c1",
-            "EchoTool",
-            serde_json::json!({ "url": "file:///etc/passwd" }),
-        ),
-        ScriptedTransport::text_response("ok"),
-    ]);
-
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
-
-    let mut req = request();
-    req.policy.max_iterations = 3;
-    req.policy.allow_network = true;
-    req.allowed_tools = vec!["EchoTool".into()];
-
-    agent
-        .run("run_test", "n", req)
-        .await
-        .expect("scheme denial must feed back, not terminate");
-
-    let events = sink.snapshot();
-    let reason = events
-        .iter()
-        .find_map(|e| match &e.event {
-            Event::ToolDenied { reason, .. } => Some(reason.clone()),
-            _ => None,
-        })
-        .expect("ToolDenied must fire for non-HTTP scheme");
-    assert!(
-        reason.contains("`file`"),
-        "reason should name the disallowed scheme: {reason:?}",
-    );
-}
-
-#[tokio::test]
-async fn loopback_ip_denied() {
-    let sink = Arc::new(InMemorySink::new());
-    let tool = Arc::new(EchoTool::new(ToolEffect::Network, "should not reach here"));
-
-    let transport = ScriptedTransport::new(vec![
-        ScriptedTransport::tool_call_response(
-            "c1",
-            "EchoTool",
-            serde_json::json!({ "url": "http://127.0.0.1/secret" }),
-        ),
-        ScriptedTransport::text_response("ok"),
-    ]);
-
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
-
-    let mut req = request();
-    req.policy.max_iterations = 3;
-    req.policy.allow_network = true;
-    req.allowed_tools = vec!["EchoTool".into()];
-
-    agent
-        .run("run_test", "n", req)
-        .await
-        .expect("IP denial must feed back, not terminate");
-
-    let events = sink.snapshot();
-    let reason = events
-        .iter()
-        .find_map(|e| match &e.event {
-            Event::ToolDenied { reason, .. } => Some(reason.clone()),
-            _ => None,
-        })
-        .expect("ToolDenied must fire for loopback IP");
-    assert!(
-        reason.contains("127.0.0.1"),
-        "reason should name the IP: {reason:?}",
-    );
-}
-
-#[tokio::test]
-async fn private_ip_denied() {
-    let sink = Arc::new(InMemorySink::new());
-    let tool = Arc::new(EchoTool::new(ToolEffect::Network, "should not reach here"));
-
-    let transport = ScriptedTransport::new(vec![
-        ScriptedTransport::tool_call_response(
-            "c1",
-            "EchoTool",
-            serde_json::json!({ "url": "http://192.168.1.100/internal" }),
-        ),
-        ScriptedTransport::text_response("ok"),
-    ]);
-
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
-
-    let mut req = request();
-    req.policy.max_iterations = 3;
-    req.policy.allow_network = true;
-    req.allowed_tools = vec!["EchoTool".into()];
-
-    agent
-        .run("run_test", "n", req)
-        .await
-        .expect("private IP denial must feed back, not terminate");
-
-    let events = sink.snapshot();
-    let reason = events
-        .iter()
-        .find_map(|e| match &e.event {
-            Event::ToolDenied { reason, .. } => Some(reason.clone()),
-            _ => None,
-        })
-        .expect("ToolDenied must fire for private IP");
-    assert!(
-        reason.contains("192.168.1.100"),
-        "reason should name the IP: {reason:?}",
-    );
-}
-
-#[tokio::test]
 async fn mutations_and_network_tool_denied_when_mutations_false() {
     // `MutationsAndNetwork` is the effect class for Bash and any tool that
     // both mutates state and opens network sockets. The gate must deny when
@@ -754,13 +313,7 @@ async fn mutations_and_network_tool_denied_when_mutations_false() {
         ScriptedTransport::text_response("acknowledged mutation denial"),
     ]);
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(Arc::new(transport), sink.clone(), vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -803,13 +356,7 @@ async fn mutations_and_network_tool_denied_when_network_false() {
         ScriptedTransport::text_response("acknowledged network denial"),
     ]);
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    });
+    let agent = agent_with_tools(Arc::new(transport), sink.clone(), vec![tool]);
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -849,7 +396,7 @@ async fn bash_with_allowed_domains_and_allow_network_is_permitted() {
     use crate::tool::BashHandler;
 
     let sink = Arc::new(InMemorySink::new());
-    let handler: Arc<dyn crate::tool::ToolHandler> = Arc::new(BashHandler);
+    let handler: Arc<dyn ToolHandler> = Arc::new(BashHandler);
 
     let transport = ScriptedTransport::new(vec![
         ScriptedTransport::tool_call_response(
@@ -860,13 +407,7 @@ async fn bash_with_allowed_domains_and_allow_network_is_permitted() {
         ScriptedTransport::text_response("done"),
     ]);
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![handler],
-    });
+    let agent = agent_with_tools(Arc::new(transport), sink.clone(), vec![handler]);
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -895,6 +436,17 @@ async fn bash_with_allowed_domains_and_allow_network_is_permitted() {
         denied.is_none(),
         "ToolDenied must NOT fire for Bash when allow_network=true: {denied:?}",
     );
+    let output_excerpt = events
+        .iter()
+        .find_map(|e| match &e.event {
+            Event::ToolCallRecorded { output_excerpt, .. } => Some(output_excerpt.clone()),
+            _ => None,
+        })
+        .expect("ToolCallRecorded must fire for the permitted Bash call");
+    assert!(
+        output_excerpt.contains("hello"),
+        "Bash must actually run, not just escape the gate: {output_excerpt:?}",
+    );
 }
 
 #[tokio::test]
@@ -911,14 +463,8 @@ async fn mutations_and_network_tool_allowed_when_both_true() {
         ScriptedTransport::text_response("done"),
     ]);
 
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(transport),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    })
-    .with_resolver(FixedResolver::public());
+    let agent = agent_with_tools(Arc::new(transport), sink.clone(), vec![tool])
+        .with_resolver(FixedResolver::public());
 
     let mut req = request();
     req.policy.max_iterations = 3;
@@ -959,7 +505,7 @@ async fn mutations_and_network_tool_allowed_when_both_true() {
 }
 
 fn network_agent(
-    tool: Arc<dyn crate::tool::ToolHandler>,
+    tool: Arc<dyn ToolHandler>,
     calls: Vec<serde_json::Value>,
     name: &str,
 ) -> (LoopAgent, Arc<InMemorySink>) {
@@ -969,13 +515,11 @@ fn network_agent(
         .map(|args| ScriptedTransport::tool_call_response("c1", name, args))
         .collect();
     script.push(ScriptedTransport::text_response("done"));
-    let agent = LoopAgent::new(LoopAgentConfig {
-        transport: Arc::new(ScriptedTransport::new(script)),
-        sink: sink.clone(),
-        redactor: Arc::new(Redactor::default()),
-        body_excerpt_max_bytes: 256,
-        tools: vec![tool],
-    })
+    let agent = agent_with_tools(
+        Arc::new(ScriptedTransport::new(script)),
+        sink.clone(),
+        vec![tool],
+    )
     .with_resolver(FixedResolver::public());
     (agent, sink)
 }
@@ -988,6 +532,136 @@ fn denial_reasons(sink: &InMemorySink) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum GateTool {
+    WebFetch,
+    NetworkEcho,
+}
+
+/// Domain lists the agent policy carries for one gate case.
+struct Domains {
+    allowed: &'static [&'static str],
+    blocked: &'static [&'static str],
+}
+
+const NO_LISTS: Domains = Domains {
+    allowed: &[],
+    blocked: &[],
+};
+const BLOCK_EVIL: Domains = Domains {
+    allowed: &[],
+    blocked: &["evil.com"],
+};
+const ALLOW_TRUSTED: Domains = Domains {
+    allowed: &["api.trusted.com"],
+    blocked: &[],
+};
+
+/// `expect_denied_with`: `None` means no `ToolDenied` may fire; `Some` lists
+/// substrings the denial reason must contain.
+#[rstest]
+#[case::allowed_domains_allowlist_denies_host_not_in_list(
+    GateTool::WebFetch,
+    "https://random.example/data",
+    ALLOW_TRUSTED,
+    Some(&["allowed_domains", "random.example"][..]),
+)]
+// Suffix matching: `evil.com` must deny `sub.evil.com`.
+#[case::blocked_domains_matches_subdomain_by_suffix(
+    GateTool::WebFetch,
+    "https://sub.evil.com/data",
+    BLOCK_EVIL,
+    Some(&["sub.evil.com", "blocked_domains"][..]),
+)]
+// Suffix matching needs a `.` boundary, so a sibling name like `notevil.com` passes.
+#[case::blocked_domains_does_not_match_unrelated_host_with_shared_suffix(
+    GateTool::NetworkEcho,
+    "https://notevil.com/data",
+    Domains { allowed: &["notevil.com"], blocked: &["evil.com"] },
+    None,
+)]
+#[case::blocked_domains_still_matches_exact_host(
+    GateTool::WebFetch,
+    "https://evil.com/data",
+    BLOCK_EVIL,
+    Some(&["evil.com", "blocked_domains"][..]),
+)]
+// An exact-match allowlist would force operators to enumerate every subdomain.
+#[case::allowed_domains_matches_subdomain_by_suffix(
+    GateTool::NetworkEcho,
+    "https://sub.api.trusted.com/data",
+    ALLOW_TRUSTED,
+    None
+)]
+// Non-HTTP schemes are refused regardless of domain lists.
+#[case::non_http_scheme_denied(
+    GateTool::NetworkEcho,
+    "file:///etc/passwd",
+    NO_LISTS,
+    Some(&["`file`"][..]),
+)]
+#[case::loopback_ip_denied(
+    GateTool::NetworkEcho,
+    "http://127.0.0.1/secret",
+    NO_LISTS,
+    Some(&["127.0.0.1"][..]),
+)]
+#[case::private_ip_denied(
+    GateTool::NetworkEcho,
+    "http://192.168.1.100/internal",
+    NO_LISTS,
+    Some(&["192.168.1.100"][..]),
+)]
+#[tokio::test]
+async fn url_destination_gate(
+    #[case] gate_tool: GateTool,
+    #[case] url: &str,
+    #[case] domains: Domains,
+    #[case] expect_denied_with: Option<&[&str]>,
+) {
+    // `NetworkEcho` runs the gate on its `url` arg without touching the
+    // network; the fixed resolver keeps DNS hermetic for every case.
+    let (handler, name): (Arc<dyn ToolHandler>, &str) = match gate_tool {
+        GateTool::WebFetch => (Arc::new(WebFetchHandler::default()), "WebFetch"),
+        GateTool::NetworkEcho => (
+            Arc::new(EchoTool::new(ToolEffect::Network, "ok")),
+            "EchoTool",
+        ),
+    };
+    let (agent, sink) = network_agent(handler, vec![serde_json::json!({ "url": url })], name);
+
+    let mut req = request();
+    req.policy.max_iterations = 3;
+    req.policy.allow_network = true;
+    req.policy.allowed_domains = domains.allowed.iter().map(|d| (*d).into()).collect();
+    req.policy.blocked_domains = domains.blocked.iter().map(|d| (*d).into()).collect();
+    req.allowed_tools = vec![name.into()];
+
+    agent
+        .run("run_test", "n", req)
+        .await
+        .expect("a gate decision must feed back, not terminate");
+
+    let reasons = denial_reasons(&sink);
+    match expect_denied_with {
+        None => assert!(
+            reasons.is_empty(),
+            "ToolDenied must NOT fire for {url}: {reasons:?}",
+        ),
+        Some(needles) => {
+            let [reason] = reasons.as_slice() else {
+                panic!("exactly one ToolDenied must fire for {url}: {reasons:?}");
+            };
+            for needle in needles {
+                assert!(
+                    reason.contains(needle),
+                    "reason should contain {needle:?}: {reason:?}",
+                );
+            }
+        },
+    }
 }
 
 #[tokio::test]
@@ -1041,7 +715,7 @@ async fn subagent_prompt_that_looks_like_a_url_is_not_gated() {
 #[tokio::test]
 async fn agent_domain_lists_reach_the_handler() {
     use crate::error::ToolError;
-    use crate::tool::{ToolHandler, ToolInvocation};
+    use crate::tool::ToolInvocation;
     use std::sync::Mutex;
 
     type Seen = (Vec<String>, Vec<String>);

@@ -7,7 +7,7 @@ A parent reviewer agent delegates to three read-only lens subagents (security, p
 - Subagent delegation via `subagent.<agent-name>` in `allowed_tools`.
 - Multi-agent compose-down rule: a child cannot relax `allow_mutations` / `allow_network` past its parent.
 - DAG: shell node `collect_diff` feeds the agent's `initial_prompt` through `{{ nodes.collect_diff.stdout }}`.
-- Stdio MCP server (`@modelcontextprotocol/server-filesystem`) for read-only filesystem search.
+- Read-only lenses: each lens has only the builtin `Read`, confined to `roots`.
 - `pass_env:` for the `PR_NUMBER` input.
 
 ## Inputs
@@ -26,4 +26,5 @@ cargo run -p orno-cli -- run examples/pr-review/pipeline.yaml
 ## Notes
 
 - The parent has `max_subagent_depth: 1`, so each lens runs at depth 1 and cannot recurse further (each lens has its own `max_subagent_depth: 0`).
-- Filesystem MCP needs `npx` and a `/workspace` mount; adjust the `command:` to match your local layout.
+- The lenses read files under `vars.repo_root` (`/workspace` by default); edit `vars.repo_root` in `pipeline.yaml` to point at your checkout.
+- The lenses use no MCP tools. MCP tools are classified `MutationsAndNetwork` and need both `allow_mutations` and `allow_network`, which the compose-down rule forbids under a read-only parent. For MCP, see `mcp-http-demo/` and `flaky-test-triage/`.

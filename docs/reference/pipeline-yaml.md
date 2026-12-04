@@ -300,6 +300,8 @@ For subprocess invocations **inside** an agent loop, use the `Bash` tool (which 
 
 > **Policy note.** `kind: shell` runs entirely outside the agent strictness sandbox. It does **not** consult any agent's `allow_mutations`, `allow_network`, `allowed_domains`, `blocked_domains`, or any other tool-effect gate. Those policies apply only to tool calls dispatched by an `agent` node's loop. A shell node can read or write any path the orno process can reach, open arbitrary network sockets, and exec any program on `PATH`, subject only to the OS-level permissions of the orno process itself. Treat the `command` and `args` fields as fully privileged: render-time templating is the boundary, and a value reaching them must already be trusted (a literal, a `{{ vars.* }}` from a vetted pipeline, or a `{{ nodes.<id>.* }}` whose upstream output you control). For untrusted-input subprocesses, route them through an `agent` node with `Bash` in `allowed_tools` so the strictness contract applies.
 
+> **Quoting note.** Rendered values are spliced into `command` and `args` verbatim, with no shell quoting or escaping. Inside `sh -c "..."` a value containing `;`, `$( )`, quotes, or a newline becomes shell syntax. Do not template untrusted text (model output, fetched content, user input) into a shell command string; pass it through `stdin` or an `env` entry and read it from there (`"$VAR"`, `cat`).
+
 ## Templates
 
 MiniJinja (auto-escape disabled) renders the following strings:
@@ -363,7 +365,7 @@ Blocking behavior:
 - Every `nodes[*].agent` references an entry in `agents:`.
 - Every `subagent.<name>` in `allowed_tools` references an entry in `agents:`. Every `mcp.<server>.<tool>` and `mcp.<server>.*` references a key in `mcp_servers:`. Every other entry is a known builtin.
 - Budgets: `max_iterations > 0`, `max_total_tokens > 0`, and `max_tool_calls > 0` when `allowed_tools` is non-empty.
-- Effect gates: each builtin's required `allow_*` flag is on (see [effect classes](#effect-class-reference)).
+- Effect gates: each builtin's required `allow_*` flag is on, and every `mcp.*` tool has both `allow_mutations` and `allow_network` (see [effect classes](#effect-class-reference)).
 - `Bash` together with a non-empty `allowed_domains` or `roots` requires `unconfined_shell: true`.
 - `..` in `policy.roots` is rejected.
 - A name may not be in both `pass_env` and `secrets`.

@@ -11,7 +11,7 @@ Every agent has four budget-related fields under `policy:`:
 | `max_iterations`      | Loop turns (model → tools → loop)                       | `IterationLimitExceeded`              |
 | `max_total_tokens`    | Sum of all LLM token usage across the agent and its subagent tree | `BudgetExceeded { kind: Tokens }`     |
 | `max_tool_calls`      | Count of every attempted tool call (incl. denied ones, and every subagent's) | `BudgetExceeded { kind: ToolCalls }`  |
-| `max_subagent_depth`  | Recursion depth for `subagent.<name>` calls             | `SubagentDepthExceeded` (denial)      |
+| `max_subagent_depth`  | Remaining delegation levels for `subagent.<name>` calls | `SubagentDepthExceeded` (denial)      |
 
 A fifth, related knob lives at the **node** level:
 

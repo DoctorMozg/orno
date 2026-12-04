@@ -76,7 +76,7 @@ head -1 bundle.ndjson | jq '.type'          # "bundle_header"
 grep -c '"type":"llm_entry"' bundle.ndjson
 ```
 
-A bundle is one JSON object per line, tagged on `type`. It opens with a `bundle_header` (`format_version: 2`), then one `pipeline_yaml` line with the pipeline text and one `run_inputs` line (rendered `vars`, `env`, and secret names with masked values). After those come the `llm_entry` and `tool_entry` lines, each `{key, seq, outcome}`, and a closing `bundle_trailer` with a BLAKE3 digest. The event log isn't in there, because replay regenerates it. Secret values never enter the bundle: entries are recorded with secrets masked as `***`, and literal MCP credentials in the embedded pipeline YAML become `<REDACTED>`.
+A bundle is one JSON object per line, tagged on `type`. It opens with a `bundle_header` (`format_version: 2`), then one `pipeline_yaml` line with the pipeline text and one `run_inputs` line (rendered `vars`, `env`, and secret names with masked values). After those come the `llm_entry` and `tool_entry` lines, each `{key, seq, outcome}`, and a closing `bundle_trailer` with a BLAKE3 digest. An entry whose `outcome.kind` is `cancelled` marks a call dropped by a node `timeout:` or an interrupt; replay holds that call open, so the node's own `timeout:` reproduces the recorded `timed_out`, and without a `timeout:` replay waits until interrupted. The event log isn't in there, because replay regenerates it. Secret values never enter the bundle: entries are recorded with secrets masked as `***`, and literal MCP credentials in the embedded pipeline YAML become `<REDACTED>`.
 
 ## Step 4: Replay offline
 

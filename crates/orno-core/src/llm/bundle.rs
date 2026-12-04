@@ -49,6 +49,7 @@ use crate::events::redactor::REDACTION_MARKER;
 use crate::pipeline::Pipeline;
 use crate::pipeline::schema::{McpAuthConfig, McpServerConfig};
 use crate::tool::ToolTapeEntry;
+use crate::util::read_tape;
 
 use super::recording::TapeEntry;
 
@@ -179,9 +180,12 @@ pub struct BundleContents {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BundleError {
-    /// Underlying I/O error (file open, read, write).
-    #[error("I/O error: {0}")]
+    /// Underlying I/O error (file open, read, write, or a corrupt tape line).
+    #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// A bundle entry could not be serialized on write.
+    #[error("failed to serialize bundle entry")]
+    Serialize(#[source] serde_json::Error),
     /// A required section (`pipeline_yaml` or `run_inputs`) is absent.
     /// Replay cannot reconstruct the run without it.
     #[error("bundle is missing its `{section}` section")]
@@ -349,10 +353,7 @@ pub fn write_bundle(sources: &BundleSources<'_>, out: &Path) -> Result<(), Bundl
     // all non-trailer lines and compares against the trailer's digest).
     let (mut inner, blake3_hex) = writer.finalize().map_err(BundleError::Io)?;
     let trailer = serde_json::to_string(&BundleEntry::BundleTrailer { blake3: blake3_hex })
-        .map_err(|e| BundleError::ParseError {
-            line: 0,
-            msg: e.to_string(),
-        })?;
+        .map_err(BundleError::Serialize)?;
     writeln!(inner, "{trailer}")?;
     inner.flush()?;
     drop(inner);
@@ -684,18 +685,15 @@ impl ParsedBundle {
 
 /// Serialize one `BundleEntry` and write it as a single NDJSON line.
 fn write_entry<W: Write>(writer: &mut W, entry: &BundleEntry) -> Result<(), BundleError> {
-    let line = serde_json::to_string(entry).map_err(|e| BundleError::ParseError {
-        line: 0,
-        msg: e.to_string(),
-    })?;
+    let line = serde_json::to_string(entry).map_err(BundleError::Serialize)?;
     writeln!(writer, "{line}")?;
     Ok(())
 }
 
 /// Read a tape file (`TapeEntry` or `ToolTapeEntry` lines) and re-emit
-/// each entry as a `BundleEntry` through the supplied wrapper. Empty
-/// lines are skipped so a manually edited tape with trailing newlines
-/// still round-trips.
+/// each entry as a `BundleEntry` through the supplied wrapper. Parsing
+/// goes through [`read_tape`], so blank lines and a truncated final line
+/// are tolerated exactly as replay tolerates them.
 fn copy_tape_file<T, W: Write>(
     path: &Path,
     writer: &mut W,
@@ -704,17 +702,8 @@ fn copy_tape_file<T, W: Write>(
 where
     T: for<'de> Deserialize<'de>,
 {
-    let file = File::open(path)?;
-    for (idx, line) in BufReader::new(file).lines().enumerate() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let parsed: T = serde_json::from_str(&line).map_err(|e| BundleError::ParseError {
-            line: idx + 1,
-            msg: format!("tape `{}`: {}", path.display(), e),
-        })?;
-        write_entry(writer, &wrap(parsed))?;
+    for entry in read_tape::<T>(path)? {
+        write_entry(writer, &wrap(entry))?;
     }
     Ok(())
 }

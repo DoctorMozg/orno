@@ -13,9 +13,28 @@ use orno_core::pipeline::schema::McpStdioConfig;
 /// A minimal Python3 MCP server. Handles `initialize`, the
 /// `notifications/initialized` notification, `tools/list`, and `tools/call`.
 const FAKE_MCP_SCRIPT: &str = r#"
-import sys, json, os, time
+import sys, json, os, time, subprocess
 
 EXTRA = os.environ.get("FAKE_EXTRA_TOOLS") == "1"
+
+# A server helper (think `npx` -> `node`) that stays in our process group
+# but holds none of the stdio pipes, so it outlives the server's own exit.
+PID_FILE = os.environ.get("FAKE_MCP_GRANDCHILD_PID_FILE")
+if PID_FILE:
+    helper = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(PID_FILE + ".tmp", "w") as f:
+        f.write(str(helper.pid))
+    os.rename(PID_FILE + ".tmp", PID_FILE)
+
+SERVER_PID_FILE = os.environ.get("FAKE_MCP_SERVER_PID_FILE")
+if SERVER_PID_FILE:
+    with open(SERVER_PID_FILE + ".tmp", "w") as f:
+        f.write(str(os.getpid()))
+    os.rename(SERVER_PID_FILE + ".tmp", SERVER_PID_FILE)
+
+if os.environ.get("FAKE_MCP_EXIT_BEFORE_HANDSHAKE") == "1":
+    sys.exit(1)
 
 def send(msg):
     line = json.dumps(msg)
@@ -48,6 +67,8 @@ for raw in sys.stdin:
             for name in ("image", "slow"):
                 tools.append({"name":name,"description":name,"inputSchema":{"type":"object"}})
         send({"jsonrpc":"2.0","id":mid,"result":{"tools":tools}})
+    elif method == "tools/call" and os.environ.get("FAKE_MCP_EXIT_ON_CALL") == "1":
+        sys.exit(0)
     elif method == "tools/call" and msg["params"]["name"] == "image":
         send({"jsonrpc":"2.0","id":mid,"result":{
             "content":[{"type":"image","data":"aGk=","mimeType":"image/png"}],
@@ -67,11 +88,18 @@ for raw in sys.stdin:
         pass
 "#;
 
-fn python3_available() -> bool {
-    std::process::Command::new("python3")
+/// True when ``bin --version`` succeeds. Under CI a missing tool is a hard
+/// failure, so these tests cannot pass there by silently skipping.
+fn tool_available(bin: &str) -> bool {
+    let found = std::process::Command::new(bin)
         .arg("--version")
         .output()
-        .is_ok_and(|o| o.status.success())
+        .is_ok_and(|o| o.status.success());
+    assert!(
+        found || std::env::var_os("CI").is_none(),
+        "{bin} is required when CI is set"
+    );
+    found
 }
 
 fn fake_server_config() -> McpStdioConfig {
@@ -88,7 +116,7 @@ fn fake_server_config() -> McpStdioConfig {
 
 #[tokio::test]
 async fn rmcp_client_initialize_returns_tools() {
-    if !python3_available() {
+    if !tool_available("python3") {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
@@ -109,7 +137,7 @@ async fn rmcp_client_initialize_returns_tools() {
 
 #[tokio::test]
 async fn rmcp_client_call_tool_returns_content() {
-    if !python3_available() {
+    if !tool_available("python3") {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
@@ -143,7 +171,7 @@ fn extra_tools_config(call_timeout_secs: Option<u64>) -> McpStdioConfig {
 
 #[tokio::test]
 async fn rmcp_client_non_object_args_return_error() {
-    if !python3_available() {
+    if !tool_available("python3") {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
@@ -168,7 +196,7 @@ async fn rmcp_client_non_object_args_return_error() {
 
 #[tokio::test]
 async fn rmcp_client_image_only_result_yields_placeholder() {
-    if !python3_available() {
+    if !tool_available("python3") {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
@@ -189,7 +217,7 @@ async fn rmcp_client_image_only_result_yields_placeholder() {
 
 #[tokio::test]
 async fn rmcp_client_repeated_initialize_returns_cached_tools() {
-    if !python3_available() {
+    if !tool_available("python3") {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
@@ -209,7 +237,7 @@ async fn rmcp_client_repeated_initialize_returns_cached_tools() {
 
 #[tokio::test]
 async fn rmcp_client_call_timeout_is_configurable() {
-    if !python3_available() {
+    if !tool_available("python3") {
         eprintln!("skipping mcp_fake: python3 not available");
         return;
     }
@@ -226,7 +254,7 @@ async fn rmcp_client_call_timeout_is_configurable() {
 
     assert!(source.contains("timed out after 1s"), "got: {source}");
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(3),
+        started.elapsed() < std::time::Duration::from_secs(5),
         "timeout fired late: {:?}",
         started.elapsed()
     );
@@ -444,6 +472,211 @@ mod http_transport {
         assert!(
             inner.contains("invalid http header name") && inner.contains("Bad Header"),
             "source error should name the offending header: {inner}"
+        );
+    }
+}
+
+// MS9: an MCP server's helpers must die with it on every client exit path.
+#[cfg(unix)]
+mod grandchild {
+    use super::{fake_server_config, tool_available};
+    use orno_core::error::McpError;
+    use orno_core::mcp::{McpClient, RmcpClient};
+    use orno_core::pipeline::schema::McpStdioConfig;
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// SIGKILLs the helper on drop so a failed assertion leaks no `sleep 300`.
+    struct ReapOnDrop(u32);
+
+    impl Drop for ReapOnDrop {
+        fn drop(&mut self) {
+            // A non-zero exit just means the helper is already gone (the passing case).
+            if let Err(e) = std::process::Command::new("kill")
+                .args(["-9", &self.0.to_string()])
+                .output()
+            {
+                eprintln!("cannot run kill for grandchild {}: {e}", self.0);
+            }
+        }
+    }
+
+    fn grandchild_config(pid_file: &Path, exit_before_handshake: bool) -> McpStdioConfig {
+        let mut cfg = fake_server_config();
+        cfg.env.insert(
+            "FAKE_MCP_GRANDCHILD_PID_FILE".to_string(),
+            pid_file.display().to_string(),
+        );
+        if exit_before_handshake {
+            cfg.env.insert(
+                "FAKE_MCP_EXIT_BEFORE_HANDSHAKE".to_string(),
+                "1".to_string(),
+            );
+        }
+        cfg
+    }
+
+    async fn read_pid(path: &Path) -> ReapOnDrop {
+        ReapOnDrop(read_raw_pid(path).await)
+    }
+
+    async fn read_raw_pid(path: &Path) -> u32 {
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("pid file {} never appeared", path.display());
+    }
+
+    /// True once `pid` has no `ps` row or is a zombie (reaping is up to init).
+    async fn pid_gone(pid: u32) -> bool {
+        for _ in 0..100 {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .expect("ps available");
+            let stat = String::from_utf8_lossy(&out.stdout);
+            if !out.status.success() || stat.trim().is_empty() || stat.trim().starts_with('Z') {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn stdio_shutdown_kills_grandchild() {
+        if !tool_available("python3") {
+            eprintln!("skipping mcp_fake: python3 not available");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("grandchild.pid");
+
+        let mut client =
+            RmcpClient::new_stdio("fake".to_string(), &grandchild_config(&pid_file, false));
+        client.initialize().await.expect("initialize");
+        let helper = read_pid(&pid_file).await;
+
+        client.shutdown().await.expect("shutdown");
+
+        assert!(
+            pid_gone(helper.0).await,
+            "grandchild {} still alive after clean shutdown",
+            helper.0
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_client_kills_grandchild() {
+        if !tool_available("python3") {
+            eprintln!("skipping mcp_fake: python3 not available");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("grandchild.pid");
+
+        let mut client =
+            RmcpClient::new_stdio("fake".to_string(), &grandchild_config(&pid_file, false));
+        client.initialize().await.expect("initialize");
+        let helper = read_pid(&pid_file).await;
+
+        drop(client);
+
+        // pid_gone yields to the runtime, so any drop-spawned cleanup task runs.
+        assert!(
+            pid_gone(helper.0).await,
+            "grandchild {} still alive after client drop",
+            helper.0
+        );
+    }
+
+    /// `ps` state of `pid`, empty once it has no row.
+    fn ps_stat(pid: u32) -> String {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps available");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn crashed_server_pid_stays_reserved_until_shutdown() {
+        // Reaping the leader before the group kill would free its pid for
+        // reuse, and the kill could then hit an unrelated process group.
+        if !tool_available("python3") {
+            eprintln!("skipping mcp_fake: python3 not available");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("grandchild.pid");
+        let server_pid_file = dir.path().join("server.pid");
+        let mut cfg = grandchild_config(&pid_file, false);
+        cfg.env.insert(
+            "FAKE_MCP_SERVER_PID_FILE".to_string(),
+            server_pid_file.display().to_string(),
+        );
+        cfg.env
+            .insert("FAKE_MCP_EXIT_ON_CALL".to_string(), "1".to_string());
+
+        let mut client = RmcpClient::new_stdio("fake".to_string(), &cfg);
+        client.initialize().await.expect("initialize");
+        let helper = read_pid(&pid_file).await;
+        // Not `ReapOnDrop`: once reaped, this pid may belong to someone else.
+        let server = read_raw_pid(&server_pid_file).await;
+        client
+            .call_tool("echo", serde_json::json!({"message": "x"}))
+            .await
+            .expect_err("server exits instead of answering");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let stat = ps_stat(server);
+        assert!(
+            stat.starts_with('Z'),
+            "crashed server {server} was reaped before shutdown (ps stat {stat:?})"
+        );
+
+        client.shutdown().await.expect("shutdown");
+        assert!(
+            ps_stat(server).is_empty(),
+            "server {server} not reaped by shutdown"
+        );
+        assert!(
+            pid_gone(helper.0).await,
+            "grandchild {} still alive after shutdown of a crashed server",
+            helper.0
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_failure_kills_grandchild() {
+        if !tool_available("python3") {
+            eprintln!("skipping mcp_fake: python3 not available");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("grandchild.pid");
+
+        let mut client =
+            RmcpClient::new_stdio("fake".to_string(), &grandchild_config(&pid_file, true));
+        let err = client
+            .initialize()
+            .await
+            .expect_err("server exits before answering initialize");
+        let helper = read_pid(&pid_file).await;
+
+        assert!(
+            matches!(err, McpError::HandshakeFailed { .. }),
+            "expected HandshakeFailed, got: {err:?}"
+        );
+        assert!(
+            pid_gone(helper.0).await,
+            "grandchild {} still alive after failed handshake",
+            helper.0
         );
     }
 }

@@ -13,11 +13,6 @@ vars:
 pass_env:
   - PR_NUMBER
 
-mcp_servers:
-  filesystem:
-    transport: stdio
-    command: ["npx", "@modelcontextprotocol/server-filesystem", "/workspace"]
-
 agents:
   pr_reviewer:
     model: anthropic/claude-sonnet-4.5
@@ -65,8 +60,6 @@ agents:
       Return [] if nothing found. No prose outside the array.
     allowed_tools:
       - Read
-      - "mcp.filesystem.search_files"
-      - "mcp.filesystem.list_directory"
     policy:
       max_iterations: 12
       max_total_tokens: 30000
@@ -92,7 +85,6 @@ agents:
       Return [] if nothing found. No prose outside the array.
     allowed_tools:
       - Read
-      - "mcp.filesystem.search_files"
     policy:
       max_iterations: 12
       max_total_tokens: 30000
@@ -117,7 +109,6 @@ agents:
       Return [] if nothing found. No prose outside the array.
     allowed_tools:
       - Read
-      - "mcp.filesystem.search_files"
     policy:
       max_iterations: 8
       max_total_tokens: 20000

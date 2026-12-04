@@ -167,8 +167,8 @@ pub enum Event {
         depth: u32,
         error: String,
     },
-    /// Emitted when the parent agent attempted a subagent dispatch that
-    /// would exceed `AgentPolicy.max_subagent_depth`. The child is never
+    /// Emitted when the parent agent attempted a subagent dispatch while its
+    /// `AgentPolicy.max_subagent_depth` (remaining levels) is 0. The child is never
     /// entered; the parent's loop receives a denial-style `ToolResult`
     /// string and continues.
     SubagentDepthExceeded {

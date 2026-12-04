@@ -284,6 +284,73 @@ nodes:
         failures >= 2,
         "expected at least 2 ok:false occurrences (node + run), got {failures}: {stdout}",
     );
+    let failure = node_finished_failure(&stdout, "bad_template");
+    assert_eq!(failure["kind"], "template_render_failed", "{failure}");
+    let error = failure["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("ORNO_TEST_UNSET_VAR") || error.contains("undefined"),
+        "render error must carry the minijinja cause: {error}",
+    );
+}
+
+/// The `event.failure` object of the `node_finished` envelope for `node_id`.
+fn node_finished_failure(stdout: &str, node_id: &str) -> serde_json::Value {
+    stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|env| env["event"]["type"] == "node_finished" && env["event"]["node_id"] == node_id)
+        .map_or_else(
+            || panic!("no node_finished for `{node_id}`: {stdout}"),
+            |env| env["event"]["failure"].clone(),
+        )
+}
+
+#[test]
+fn agent_iteration_limit_reports_typed_failure() {
+    // A strictness termination must reach the wire as its typed failure,
+    // not the generic `executor_error` fallback.
+    let yaml = r#"
+version: 1
+agents:
+  a:
+    model: openai/gpt-5
+    provider: openrouter
+    allowed_tools: [SetState]
+    policy:
+      max_iterations: 1
+      max_total_tokens: 10000
+      max_tool_calls: 5
+      max_subagent_depth: 0
+      allow_mutations: false
+      allow_network: false
+      allow_context_writes: true
+      on_parse_error: fail
+nodes:
+  - id: n
+    kind: agent
+    agent: a
+    initial_prompt: "loop"
+"#;
+    let pipeline = write_pipeline(yaml);
+    let tape = write_pipeline(
+        &serde_json::json!([{
+            "content": "",
+            "finish_reason": "tool_calls",
+            "usage": null,
+            "tool_calls": [{"call_id": "c1", "fn_name": "SetState",
+                "fn_arguments": {"key": "a", "value": 1}}]
+        }])
+        .to_string(),
+    );
+
+    let assert = orno_with_scripted_transport(tape.path())
+        .args(["run", pipeline.path().to_str().unwrap()])
+        .assert()
+        .failure();
+    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    let failure = node_finished_failure(&stdout, "n");
+    assert_eq!(failure["kind"], "iteration_limit_exceeded", "{failure}");
+    assert_eq!(failure["max_iterations"], 1, "{failure}");
 }
 
 #[test]
@@ -590,6 +657,153 @@ fn replay_renders_env_vars_and_secret_prompts_without_the_original_env() {
     );
 }
 
+const SET_STATE_PIPELINE: &str = r#"
+version: 1
+agents:
+  writer:
+    model: openai/gpt-5
+    provider: openrouter
+    allowed_tools: [SetState]
+    policy:
+      max_iterations: 3
+      max_total_tokens: 10000
+      max_tool_calls: 2
+      max_subagent_depth: 0
+      allow_mutations: false
+      allow_network: false
+      allow_context_writes: true
+      on_parse_error: fail
+  reader:
+    model: openai/gpt-5
+    provider: openrouter
+    allowed_tools: []
+    policy:
+      max_iterations: 1
+      max_total_tokens: 1000
+      max_tool_calls: 0
+      max_subagent_depth: 0
+      allow_mutations: false
+      allow_network: false
+      on_parse_error: fail
+nodes:
+  - id: a
+    kind: agent
+    agent: writer
+    initial_prompt: "store it"
+  - id: b
+    kind: agent
+    agent: reader
+    needs: [a]
+    initial_prompt: "value={{ nodes.a.state.k }}"
+"#;
+
+#[test]
+fn replay_restores_set_state_for_downstream_agent() {
+    // Node `b` renders `a`'s state into its prompt, so replay must apply
+    // the recorded SetState or `b` hashes to a key that was never recorded.
+    let pipeline = write_pipeline(SET_STATE_PIPELINE);
+    let usage =
+        serde_json::json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15});
+    let tape = write_pipeline(
+        &serde_json::json!([
+            {
+                "content": "",
+                "finish_reason": "tool_calls",
+                "usage": usage,
+                "tool_calls": [{"call_id": "c1", "fn_name": "SetState",
+                    "fn_arguments": {"key": "k", "value": "v42"}}]
+            },
+            {"content": "a done", "finish_reason": "stop", "usage": usage},
+            {"content": "b done", "finish_reason": "stop", "usage": usage}
+        ])
+        .to_string(),
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundle = dir.path().join("bundle.ndjson");
+
+    orno_with_scripted_transport(tape.path())
+        .args([
+            "run",
+            pipeline.path().to_str().unwrap(),
+            "--record-bundle",
+            bundle.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let output = orno()
+        .args(["replay", bundle.to_str().unwrap()])
+        .output()
+        .expect("spawn orno replay");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let b_prompt = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|env| env["event"]["type"] == "llm_request_started" && env["event"]["node_id"] == "b")
+        .and_then(|env| env["event"]["prompt_excerpt"].as_str().map(str::to_owned));
+    assert!(
+        b_prompt.as_deref().is_some_and(|p| p.contains("value=v42")),
+        "node b must see the replayed state, got {b_prompt:?}: {stdout}",
+    );
+    assert!(output.status.success(), "replay failed: {stdout}");
+}
+
+#[test]
+fn replay_tool_tape_ignores_smaller_set_state_cap() {
+    // SetState re-runs on replay; a smaller `--stderr-tail-bytes` on the
+    // replay run must not turn a recorded write into `StateTooLarge`.
+    let pipeline = write_pipeline(SET_STATE_PIPELINE);
+    let usage =
+        serde_json::json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15});
+    let tape = write_pipeline(
+        &serde_json::json!([
+            {
+                "content": "",
+                "finish_reason": "tool_calls",
+                "usage": usage,
+                "tool_calls": [{"call_id": "c1", "fn_name": "SetState",
+                    "fn_arguments": {"key": "k", "value": "v".repeat(200)}}]
+            },
+            {"content": "a done", "finish_reason": "stop", "usage": usage},
+            {"content": "b done", "finish_reason": "stop", "usage": usage}
+        ])
+        .to_string(),
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tool_tape = dir.path().join("tools.ndjson");
+
+    orno_with_scripted_transport(tape.path())
+        .args([
+            "run",
+            pipeline.path().to_str().unwrap(),
+            "--record-tool-tape",
+        ])
+        .arg(&tool_tape)
+        .assert()
+        .success();
+
+    let output = orno_with_scripted_transport(tape.path())
+        .args([
+            "run",
+            pipeline.path().to_str().unwrap(),
+            "--replay-tool-tape",
+        ])
+        .arg(&tool_tape)
+        .args(["--stderr-tail-bytes", "16"])
+        .output()
+        .expect("spawn orno run");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success(),
+        "replayed SetState must not hit the live cap: {stdout}"
+    );
+    assert_eq!(
+        node_finished_failure(&stdout, "a"),
+        serde_json::Value::Null,
+        "{stdout}"
+    );
+}
+
 #[test]
 fn replay_missing_bundle_exits_nonzero() {
     // A non-existent bundle path is a hard error — the CLI must exit
@@ -886,63 +1100,75 @@ nodes:
     );
 }
 
+#[test]
+fn mcp_crash_event_omits_basic_auth_url() {
+    let yaml = r#"
+version: 1
+secrets: [TOKEN]
+mcp_servers:
+  remote:
+    transport: http
+    url: "https://mcp.example/{{ secrets.TOKEN }}"
+    auth:
+      kind: basic
+      user: u
+      password: p
+nodes:
+  - id: noop
+    kind: shell
+    command: "true"
+"#;
+    let file = write_pipeline(yaml);
+    let assert = orno()
+        .env("TOKEN", "s3cr3tv")
+        .args(["run", file.path().to_str().unwrap()])
+        .assert()
+        .failure();
+    let output = assert.get_output();
+    let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    assert!(
+        stdout.contains(r#""type":"mcp_server_crashed""#),
+        "the failure must come from the MCP init path: {stdout}",
+    );
+    assert!(!stdout.contains("s3cr3tv"), "stdout: {stdout}");
+    assert!(!stderr.contains("s3cr3tv"), "stderr: {stderr}");
+}
+
 #[cfg(unix)]
 #[test]
 fn run_sigint_exits_130_and_emits_run_finished() {
     // SIGINT must produce exit 130, a `RunFinished {ok:false,
-    // failed_nodes:["<interrupted>"]}` envelope on stdout, and no
-    // panic. `sleep 30` keeps the shell child alive long enough to be
-    // interrupted; the SIGINT is delivered via the platform `kill`
-    // binary so the test avoids a `nix` / `libc` dev-dep.
-    use std::io::Read as _;
-    use std::process::{Command as StdCommand, Stdio};
-    use std::time::{Duration, Instant};
+    // failed_nodes:["<interrupted>"]}` envelope on stdout, and no panic.
+    use std::time::Duration;
 
-    let yaml = r#"
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = PidFile(dir.path().join("sleep.pid"));
+    let yaml = format!(
+        r#"
 version: 1
 nodes:
   - id: long_sleep
     kind: shell
-    command: sleep
-    args: ["30"]
-"#;
-    let file = write_pipeline(yaml);
-    let bin = assert_cmd::cargo::cargo_bin("orno");
-    let mut child = StdCommand::new(&bin)
-        .args(["run", file.path().to_str().unwrap()])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn orno");
-    let pid = child.id();
-    // 500ms gives the child time to install the signal handler and
-    // enter engine.run before SIGINT lands.
-    std::thread::sleep(Duration::from_millis(500));
-    let kill_status = StdCommand::new("kill")
-        .args(["-INT", &pid.to_string()])
-        .status()
-        .expect("invoke kill");
-    assert!(kill_status.success(), "kill -INT must succeed");
+    command: sh
+    args: ["-c", "echo $$ > '{}'; exec sleep 30"]
+"#,
+        pid_file.0.display()
+    );
+    let file = write_pipeline(&yaml);
+    let (mut child, head, rest) = spawn_until_event(
+        &["run", file.path().to_str().unwrap()],
+        &[],
+        "node_started",
+        Duration::from_secs(10),
+    );
+    pid_file.wait_written(&mut child, Duration::from_secs(5));
+
+    send_signal(&child, "-INT");
 
     // 10s watchdog: ~5s MCP grace + slack. Anything above is a real bug.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let exit_status = loop {
-        match child.try_wait().expect("try_wait") {
-            Some(status) => break status,
-            None if Instant::now() >= deadline => {
-                drop(child.kill());
-                panic!("orno did not exit within 10s of SIGINT");
-            },
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    };
-    let mut stdout = String::new();
-    child
-        .stdout
-        .as_mut()
-        .expect("piped stdout")
-        .read_to_string(&mut stdout)
-        .expect("read stdout");
+    let exit_status = wait_for_exit(&mut child, Duration::from_secs(10));
+    let stdout = head + &rest.join().expect("stdout reader thread");
 
     assert_eq!(
         exit_status.code(),
@@ -954,6 +1180,260 @@ nodes:
             && stdout.contains(r#""ok":false"#)
             && stdout.contains(r#""<interrupted>""#),
         "expected run_finished+ok:false+<interrupted>: {stdout}",
+    );
+}
+
+/// Spawns `orno <args>` with extra `envs` and blocks until a stdout line contains
+/// `"type":"<event_type>"`. Returns the child, the stdout read so far (the
+/// matching line included), and a reader thread that yields the rest of
+/// stdout once the child closes it. Kills the child and panics after `limit`
+/// or when stdout ends without the event.
+#[cfg(unix)]
+fn spawn_until_event(
+    args: &[&str],
+    envs: &[(&str, &str)],
+    event_type: &str,
+    limit: std::time::Duration,
+) -> (std::process::Child, String, std::thread::JoinHandle<String>) {
+    use std::io::BufRead as _;
+    use std::process::{Command as StdCommand, Stdio};
+
+    let mut cmd = StdCommand::new(assert_cmd::cargo::cargo_bin("orno"));
+    for name in PROVIDER_KEY_ENVS {
+        cmd.env_remove(name);
+    }
+    let mut child = cmd
+        .args(args)
+        .envs(envs.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn orno");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let needle = format!(r#""type":"{event_type}""#);
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut lines = std::io::BufReader::new(stdout).lines();
+        let mut head = String::new();
+        for line in lines.by_ref() {
+            let line = line.expect("read orno stdout");
+            head.push_str(&line);
+            head.push('\n');
+            if line.contains(&needle) {
+                drop(seen_tx.send(std::mem::take(&mut head)));
+                break;
+            }
+        }
+        // Without a match `head` still holds everything, so the caller's
+        // panic message can show it.
+        let rest: String = lines
+            .map(|line| line.expect("read orno stdout") + "\n")
+            .collect();
+        head + &rest
+    });
+
+    match seen_rx.recv_timeout(limit) {
+        Ok(head) => (child, head, reader),
+        Err(err) => {
+            drop(child.kill());
+            drop(child.wait());
+            let stdout = reader.join().unwrap_or_default();
+            panic!("orno never emitted `{event_type}` within {limit:?} ({err}): stdout=\n{stdout}");
+        },
+    }
+}
+
+/// Delivers `signal` (e.g. `-INT`) via the platform `kill` binary, avoiding
+/// a `nix` / `libc` dev-dep.
+#[cfg(unix)]
+fn send_signal(child: &std::process::Child, signal: &str) {
+    let status = std::process::Command::new("kill")
+        .args([signal, &child.id().to_string()])
+        .status()
+        .expect("invoke kill");
+    assert!(status.success(), "kill {signal} must succeed");
+}
+
+/// Polls `child` until it exits; kills it and panics after `limit`.
+#[cfg(unix)]
+fn wait_for_exit(
+    child: &mut std::process::Child,
+    limit: std::time::Duration,
+) -> std::process::ExitStatus {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            return status;
+        }
+        if std::time::Instant::now() >= deadline {
+            drop(child.kill());
+            panic!("orno did not exit within {limit:?} of the signal");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Pid file written by a shell node or a test MCP server. Dropping it
+/// SIGKILLs that pid, so nothing outlives the test if orno leaked it.
+#[cfg(unix)]
+struct PidFile(std::path::PathBuf);
+
+#[cfg(unix)]
+impl PidFile {
+    /// Waits until the shell has written its pid; kills `orno` and panics
+    /// after `limit`.
+    fn wait_written(&self, orno: &mut std::process::Child, limit: std::time::Duration) {
+        let deadline = std::time::Instant::now() + limit;
+        while !std::fs::read_to_string(&self.0).is_ok_and(|pid| pid.ends_with('\n')) {
+            if std::time::Instant::now() >= deadline {
+                drop(orno.kill());
+                panic!("shell node never wrote its pid to {}", self.0.display());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PidFile {
+    fn drop(&mut self) {
+        if let Ok(pid) = std::fs::read_to_string(&self.0) {
+            drop(
+                std::process::Command::new("kill")
+                    .args(["-KILL", pid.trim()])
+                    .stderr(std::process::Stdio::null())
+                    .status(),
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_sigterm_exits_143_and_emits_run_finished() {
+    // CI runners and container runtimes stop jobs with SIGTERM, so it must
+    // take the same drain path as SIGINT and exit 128 + 15.
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = PidFile(dir.path().join("sleep.pid"));
+    let yaml = format!(
+        r#"
+version: 1
+nodes:
+  - id: long_sleep
+    kind: shell
+    command: sh
+    args: ["-c", "echo $$ > '{}'; exec sleep 30"]
+"#,
+        pid_file.0.display()
+    );
+    let file = write_pipeline(&yaml);
+    let (mut child, head, rest) = spawn_until_event(
+        &["run", file.path().to_str().unwrap()],
+        &[],
+        "node_started",
+        Duration::from_secs(10),
+    );
+    // `node_started` precedes the spawn; the pid proves the node is running.
+    pid_file.wait_written(&mut child, Duration::from_secs(5));
+
+    send_signal(&child, "-TERM");
+
+    let exit_status = wait_for_exit(&mut child, Duration::from_secs(10));
+    let stdout = head + &rest.join().expect("stdout reader thread");
+
+    assert_eq!(
+        exit_status.code(),
+        Some(143),
+        "expected exit 143 on SIGTERM, got {exit_status:?}: stdout=\n{stdout}",
+    );
+    assert!(
+        stdout.contains(r#""type":"run_finished""#)
+            && stdout.contains(r#""ok":false"#)
+            && stdout.contains(r#""<interrupted>""#),
+        "expected run_finished+ok:false+<interrupted>: {stdout}",
+    );
+}
+
+/// A pipeline whose only MCP server cannot be spawned, so `run` fails at MCP
+/// init unless an earlier step fails first.
+const BROKEN_MCP_PIPELINE: &str = r#"
+version: 1
+mcp_servers:
+  broken:
+    transport: stdio
+    command: ["/nonexistent-mcp-xyz"]
+nodes:
+  - id: noop
+    kind: shell
+    command: "true"
+"#;
+
+#[test]
+fn record_tool_tape_conflict_fails_before_mcp_spawn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tape = dir.path().join("tools.ndjson");
+    let original = b"{\"pre-existing\":true}\n";
+    std::fs::write(&tape, original).expect("seed tool tape");
+    let file = write_pipeline(BROKEN_MCP_PIPELINE);
+
+    let assert = orno_with_dummy_transport()
+        .args(["run", file.path().to_str().unwrap()])
+        .arg("--record-tool-tape")
+        .arg(&tape)
+        .assert()
+        .failure();
+    let output = assert.get_output();
+    let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+
+    assert!(
+        !stdout.contains(r#""type":"mcp_server_starting""#),
+        "the tape conflict must stop the run before any MCP server spawns: {stdout}",
+    );
+    assert!(
+        stderr.contains("creating tool tape"),
+        "the failure must name the tool tape: {stderr}",
+    );
+    assert_eq!(
+        std::fs::read(&tape).expect("read tool tape"),
+        original,
+        "a tape orno did not create must be left untouched",
+    );
+}
+
+#[test]
+fn record_tape_is_removed_when_mcp_init_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tape = dir.path().join("t.ndjson");
+    let file = write_pipeline(BROKEN_MCP_PIPELINE);
+    let run = || {
+        orno_with_dummy_transport()
+            .args(["run", file.path().to_str().unwrap()])
+            .arg("--record-tape")
+            .arg(&tape)
+            .assert()
+            .failure()
+    };
+
+    run();
+    assert!(
+        !tape.exists(),
+        "a run that failed before any node must not leave its record tape behind",
+    );
+
+    let second = run();
+    let output = second.get_output();
+    let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    assert!(
+        stdout.contains(r#""type":"mcp_server_crashed""#),
+        "the rerun must fail at MCP init again: {stdout}",
+    );
+    assert!(
+        !stderr.contains("creating record tape"),
+        "the rerun must not trip over a leftover tape: {stderr}",
     );
 }
 
@@ -1083,6 +1563,173 @@ nodes:
         "real-mcp-token-value",
         "the server must receive the rendered secret, not the template",
     );
+}
+
+/// Stdio MCP server that writes its pid to `argv[1]`, ignores SIGTERM, and
+/// lingers for 60s after stdin closes, so a graceful MCP drain always stalls.
+#[cfg(unix)]
+const STUBBORN_MCP: &str = r#"
+import sys, json, os, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(sys.argv[1], "w") as f:
+    f.write(f"{os.getpid()}\n")
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m, mid = msg.get("method", ""), msg.get("id")
+    if m == "initialize":
+        res = {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "f", "version": "0"}}
+    elif m == "tools/list":
+        res = {"tools": []}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}), flush=True)
+time.sleep(60)
+"#;
+
+#[cfg(unix)]
+#[test]
+fn second_signal_skips_graceful_drain() {
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("stubborn.py");
+    std::fs::write(&script, STUBBORN_MCP).expect("write script");
+    let mcp_pid = PidFile(dir.path().join("mcp.pid"));
+    let sleep_pid = PidFile(dir.path().join("sleep.pid"));
+    let yaml = format!(
+        r#"
+version: 1
+mcp_servers:
+  stubborn:
+    transport: stdio
+    command: ["python3", "{}", "{}"]
+nodes:
+  - id: long_sleep
+    kind: shell
+    command: sh
+    args: ["-c", "echo $$ > '{}'; exec sleep 30"]
+"#,
+        script.display(),
+        mcp_pid.0.display(),
+        sleep_pid.0.display()
+    );
+    let file = write_pipeline(&yaml);
+    let (mut child, head, rest) = spawn_until_event(
+        &["run", file.path().to_str().unwrap()],
+        &[],
+        "node_started",
+        Duration::from_secs(10),
+    );
+    mcp_pid.wait_written(&mut child, Duration::from_secs(5));
+    sleep_pid.wait_written(&mut child, Duration::from_secs(5));
+
+    let first_signal = Instant::now();
+    send_signal(&child, "-INT");
+    std::thread::sleep(Duration::from_millis(300));
+    send_signal(&child, "-INT");
+    let exit_status = wait_for_exit(&mut child, Duration::from_secs(15));
+    let elapsed = first_signal.elapsed();
+    let stdout = head + &rest.join().expect("stdout reader thread");
+
+    assert_eq!(
+        exit_status.code(),
+        Some(130),
+        "expected exit 130, got {exit_status:?}: stdout=\n{stdout}",
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "the second SIGINT must skip the MCP drain, but exit took {elapsed:?}",
+    );
+}
+
+/// Asserts `bundle` is framed by its header and trailer and that no
+/// `orno-{llm,tool}-*.tmp` tape was left next to it.
+#[cfg(unix)]
+fn assert_complete_bundle(bundle: &std::path::Path, stdout: &str) {
+    let recorded = std::fs::read_to_string(bundle)
+        .unwrap_or_else(|e| panic!("bundle must be written on interrupt ({e}): stdout=\n{stdout}"));
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert!(
+        lines
+            .first()
+            .is_some_and(|l| l.contains(r#""type":"bundle_header""#)),
+        "bundle: {recorded}",
+    );
+    assert!(
+        lines
+            .last()
+            .is_some_and(|l| l.contains(r#""type":"bundle_trailer""#)),
+        "bundle: {recorded}",
+    );
+    let leftover_tmps: Vec<String> = std::fs::read_dir(bundle.parent().expect("bundle dir"))
+        .expect("read tempdir")
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.starts_with("orno-"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "tape tmps left behind: {leftover_tmps:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sigint_with_record_bundle_writes_bundle() {
+    use std::time::Duration;
+
+    require_test_transport();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundle = dir.path().join("b.ndjson");
+    let pid_file = PidFile(dir.path().join("sleep.pid"));
+    let yaml = format!(
+        r#"
+version: 1
+agents:
+  greeter:
+    model: openai/gpt-5
+    provider: openrouter
+    allowed_tools: []
+    policy: {{max_iterations: 1, max_total_tokens: 1000, max_tool_calls: 0, max_subagent_depth: 0, allow_mutations: false, allow_network: false, on_parse_error: fail}}
+nodes:
+  - {{id: greet, kind: agent, agent: greeter, initial_prompt: "hi"}}
+  - id: long_sleep
+    kind: shell
+    needs: [greet]
+    command: sh
+    args: ["-c", "echo $$ > '{}'; exec sleep 30"]
+"#,
+        pid_file.0.display()
+    );
+    let file = write_pipeline(&yaml);
+    let (mut child, head, rest) = spawn_until_event(
+        &[
+            "run",
+            file.path().to_str().unwrap(),
+            "--record-bundle",
+            bundle.to_str().unwrap(),
+        ],
+        &[("ORNO_TEST_LLM_TRANSPORT", "dummy")],
+        "node_started",
+        Duration::from_secs(10),
+    );
+    // The pid is written only once `greet` has finished and the shell runs.
+    pid_file.wait_written(&mut child, Duration::from_secs(10));
+    send_signal(&child, "-INT");
+    let exit_status = wait_for_exit(&mut child, Duration::from_secs(10));
+    let stdout = head + &rest.join().expect("stdout reader thread");
+
+    assert_eq!(
+        exit_status.code(),
+        Some(130),
+        "expected exit 130, got {exit_status:?}: stdout=\n{stdout}",
+    );
+    assert_complete_bundle(&bundle, &stdout);
 }
 
 #[test]

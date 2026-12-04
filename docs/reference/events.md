@@ -42,7 +42,7 @@ The first event once a run has started, emitted before any node-level event. A f
 
 ### `run_finished`
 
-Emitted after every node settles. Once a run has started it is always emitted, with `ok: false` when the run fails before or between nodes (the `vars:` render fails, the DAG walker fails, an MCP server fails its handshake, or SIGINT arrives).
+Emitted after every node settles. Once a run has started it is always emitted, with `ok: false` when the run fails before or between nodes (the `vars:` render fails, the DAG walker fails, an MCP server fails its handshake, or SIGINT or SIGTERM arrives).
 
 It is the last node-level event, not strictly the last line: MCP shutdown events (`mcp_server_shutting_down`, `mcp_server_exited`) follow it, because servers are drained after the engine returns.
 
@@ -63,7 +63,7 @@ It is the last node-level event, not strictly the last line: MCP shutdown events
 | `failed_nodes`  | array of string | Node ids that finished `ok: false`, in causal order.                                                     |
 | `skipped_nodes` | array of string | Node ids that emitted `node_skipped`, in causal order.                                                   |
 
-On SIGINT, `failed_nodes` is the sentinel `["<interrupted>"]`. See [exit codes](exit-codes.md#orno-run).
+On SIGINT or SIGTERM, `failed_nodes` is the sentinel `["<interrupted>"]`. See [exit codes](exit-codes.md#orno-run).
 
 `run_finished` summarizes the run's failure footprint without folding the full envelope log. Read the last `run_finished` line, not the last line of the stream.
 
@@ -340,7 +340,7 @@ The parent loop still feeds the failure back to its LLM as a denial-style `ToolR
 
 ### `subagent_depth_exceeded`
 
-Emitted when a subagent dispatch attempt would exceed `max_subagent_depth`. The child is **never entered**.
+Emitted when an agent whose `max_subagent_depth` is 0 attempts a subagent dispatch. `max_subagent_depth` counts the remaining levels of delegation: a call is allowed while it is at least 1, and each child must declare at most its parent's value minus 1. The child is **never entered**.
 
 ```json
 {
@@ -348,8 +348,8 @@ Emitted when a subagent dispatch attempt would exceed `max_subagent_depth`. The 
   "run_id": "run_...",
   "parent_node_id": "review",
   "attempted_child_agent": "deep_lens",
-  "depth_attempted": 4,
-  "max_depth": 3
+  "depth_attempted": 2,
+  "max_depth": 0
 }
 ```
 
@@ -463,7 +463,7 @@ Carried on `node_finished.failure` exactly when `ok: false`. Internally tagged o
 | `node_payload_failure`    | `exit_code: int?`, `signal: int?`, `stderr_tail: string?` | The executor returned `Ok` but the payload signaled failure (today, only shell with non-zero exit). A normal exit sets `exit_code` and leaves `signal` null; a process killed by a signal (Unix) sets `signal` (e.g. `9`) and leaves `exit_code` null. `stderr_tail` is bounded. |
 | `iteration_limit_exceeded`| `max_iterations: int`                                   | Agent reached `max_iterations` without converging on a `stop` finish reason.                                                         |
 | `budget_exceeded`         | `budget_kind: "tokens" \| "tool_calls"`                 | Running budget breached.                                                                                                             |
-| `tool_denied`             | `tool_name: string`, `reason: string`                   | Reserved for future strict-mode use. Today, denials are non-terminal and fed back to the model.                                      |
+| `tool_denied`             | `tool_name: string`, `reason: string`                   | A tool hit a terminal denial (file path outside the roots, Bash `cwd` outside the roots) and the agent loop ended. `reason` is redacted and bounded. Effect and domain denials are non-terminal: they are fed back to the model and logged as a [`tool_denied`](#tool_denied) event. |
 | `timed_out`               | `limit_secs: int`, `stderr_tail: string?` (shell only)   | Node did not return before its `timeout:` elapsed. Paired with the preceding `node_timed_out` envelope.                              |
 
 The field is `node_kind` (not `kind`) on `no_executor_registered`, and `budget_kind` on `budget_exceeded`, because `kind` is the serde tag discriminator on `NodeFailure` itself.
@@ -489,7 +489,7 @@ Carried on `llm_request_failed.failure`. Internally tagged on `kind`, `#[non_exh
 Every excerpt field on the wire is processed in this order before emission:
 
 1. **Redaction.** `secrets.*` values that appear in the rendered text are replaced with `***`. Redaction is name-based, so anything classified as a secret is redacted regardless of source. The redactor is per-run and applied in the agent loop before the event leaves the process.
-2. **Truncation.** Bodies are head-truncated at the engine's `max_output_bytes` cap (default 2 KB, or 64 KB with `--verbose`). An explicit `--stderr-tail-bytes` always wins. The truncated form is suffixed with a single `…` character on a UTF-8 boundary.
+2. **Truncation.** Bodies are head-truncated at the engine's `max_output_bytes` cap (default 2 KB, or 64 KB with `--verbose`). An explicit `--stderr-tail-bytes` always wins. The truncated form carries a single `…` marker on a UTF-8 boundary, and the marker counts against the cap, so an excerpt is never longer than the cap. A cap smaller than the 3-byte marker yields an unmarked cut.
 
 The cap applies to: prompt and system excerpts on `llm_request_started`, content excerpts on `llm_response_received`, input/output excerpts on `tool_call_recorded` and `mcp_tool_call_sent`/`completed`, `body_excerpt` on `llm_request_failed` (`failure.kind: api_error`), and shell `stderr_tail` on `node_payload_failure`.
 

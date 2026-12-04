@@ -10,19 +10,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::instrument;
 
-use super::fs_util::run_blocking;
+use super::fs_util::{MAX_FILE_BYTES, open_nofollow, run_blocking};
 use super::path_guard::jail_file;
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::ToolError;
-
-/// Hard cap on bytes returned by a single `Read`. Larger files are
-/// truncated to this size with a marker so a runaway tool call cannot
-/// drag the next LLM request through the provider's prompt-size
-/// ceiling. Distinct from the policy-level
-/// `AgentPolicy.max_tool_output_bytes` (which truncates on the way back
-/// into conversation history); this cap fires at the source so the
-/// handler never holds the full file in memory.
-const MAX_READ_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -77,21 +68,21 @@ impl ToolHandler for ReadHandler {
     }
 }
 
-/// Read up to `MAX_READ_BYTES` and decode lossily, so invalid UTF-8
+/// Read up to `MAX_FILE_BYTES` and decode lossily, so invalid UTF-8
 /// behaves the same for small and large files.
 fn read_capped_lossy(path: &Path) -> Result<String, ToolError> {
     let io_failure = |e: std::io::Error| ToolError::from_io("Read", &path.display().to_string(), e);
-    let file = std::fs::File::open(path).map_err(io_failure)?;
+    let file = open_nofollow("Read", path)?;
     let file_len = file.metadata().map_err(io_failure)?.len();
     let mut buf = Vec::new();
-    file.take(MAX_READ_BYTES)
+    file.take(MAX_FILE_BYTES)
         .read_to_end(&mut buf)
         .map_err(io_failure)?;
     let mut content = String::from_utf8_lossy(&buf).into_owned();
-    if file_len > MAX_READ_BYTES {
+    if file_len > MAX_FILE_BYTES {
         let _ = write!(
             content,
-            "\n[truncated: file is {file_len} bytes, showing first {MAX_READ_BYTES} bytes]",
+            "\n[truncated: file is {file_len} bytes, showing first {MAX_FILE_BYTES} bytes]",
         );
     }
     Ok(content)
@@ -253,5 +244,27 @@ mod tests {
             .expect("Read must not block on a FIFO")
             .unwrap_err();
         assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_refuses_symlink_swapped_after_jail() {
+        // Simulates a swap between jail_file and the open: the jailed path
+        // is now a symlink pointing outside the root.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let outside = tmp.path().join("outside.txt");
+        std::fs::write(&outside, "outside secret").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+
+        let err = read_capped_lossy(&root.join("link")).expect_err("symlink must not be followed");
+
+        match err {
+            ToolError::Denied { reason } => {
+                assert!(reason.contains("symlink"), "unexpected reason: {reason}");
+            },
+            other => panic!("expected Denied, got {other:?}"),
+        }
     }
 }

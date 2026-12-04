@@ -128,17 +128,11 @@ mcp_servers:
 
 ## Tool naming and wildcards
 
-Tool names live in two namespaces:
+An MCP tool is referenced in `allowed_tools` as `mcp.<server>.<tool>`, where `<tool>` is the name exactly as the server advertises it in `tools/list`. orno doesn't rewrite it, so a server tool `read.file-v2` is listed as `mcp.<server>.read.file-v2`.
 
-- The `tools/list` namespace is what the MCP server advertises. It uses dots, hyphens, and any character the server picks.
-- The `allowed_tools` namespace is what orno's policy gate matches. It uses underscores only, with a dot only at the `mcp.<server>.<tool>` boundary.
+The name the model sees is a different form. Provider APIs don't accept dots in tool names, so every dot becomes `_`: the tool above reaches the model as `mcp_<server>_read_file-v2`. Two references that map to the same model-facing name (`mcp.a.b_c` and `mcp.a.b.c`, say) are rejected: at load for listed names, when the agent starts for names a wildcard expanded to.
 
-orno translates the server's tool name to the policy form by replacing `.` and `-` with `_`. A server-advertised tool `read.file-v2` is therefore callable as `mcp.<server>.read_file_v2`.
-
-Two wildcard forms exist:
-
-- `mcp.<server>.*` matches every tool the server advertises, expanded at run start.
-- `mcp.<server>.read_*` matches every tool whose translated name starts with `read_`.
+One wildcard form exists: `mcp.<server>.*` matches every tool the server advertises. There are no partial wildcards; `mcp.<server>.read_*` is not expanded. To allow a subset, list each tool.
 
 Wildcards are expanded once, at run start. If a server adds a tool mid-run, the new tool isn't exposed. The next run picks it up.
 

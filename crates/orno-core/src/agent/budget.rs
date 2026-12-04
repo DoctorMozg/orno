@@ -142,4 +142,30 @@ mod tests {
         assert!(root.charge_tokens(1).is_ok());
         assert_eq!(root.tokens_used(), u64::MAX);
     }
+
+    #[rstest::rstest]
+    #[case::unlimited(0, &[(u64::MAX - 1, true), (10, true)])]
+    #[case::bounded(
+        u64::MAX - 5,
+        &[(u64::MAX - 10, true), (10, false), (u64::MAX, false)]
+    )]
+    fn token_charge_saturates_near_u64_max(#[case] limit: u64, #[case] charges: &[(u64, bool)]) {
+        let scope = BudgetScope::new(limit, 0, None);
+        for &(delta, within) in charges {
+            let result = scope.charge_tokens(delta);
+            if within {
+                assert!(result.is_ok(), "charging {delta}: {result:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(BudgetKind::Tokens)),
+                    "charging {delta}: {result:?}"
+                );
+            }
+        }
+        assert_eq!(
+            scope.tokens_used(),
+            u64::MAX,
+            "the counter must pin, not wrap"
+        );
+    }
 }

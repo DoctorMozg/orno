@@ -30,14 +30,14 @@ use convert::{
 
 /// How many *additional* attempts the transport will make after the
 /// initial call fails on a transient error. Each retry doubles the
-/// delay, starting at [`RETRY_BASE_DELAY_MS`]. The total budget across
-/// all attempts is bounded so a 503-storm cannot block a node for
-/// longer than its declared `timeout:` would otherwise allow.
+/// nominal delay, starting at [`RETRY_BASE_DELAY_MS`]. The total budget
+/// across all attempts is bounded so a 503-storm cannot block a node
+/// for longer than its declared `timeout:` would otherwise allow.
 const LLM_RETRY_MAX_ATTEMPTS: u32 = 3;
-/// Initial backoff before the first retry. Doubled per attempt:
-/// 500 ms, 1 s, 2 s — totals 3.5 s of wall-clock retry budget on the
-/// worst case, leaving most of a per-node `timeout:` for productive
-/// work.
+/// Nominal backoff before the first retry. Doubled per attempt:
+/// 500 ms, 1 s, 2 s. Each delay `d` is jittered into `[d/2, d]` so
+/// parallel nodes hitting the same 429 do not retry in lockstep; the
+/// worst case stays at 3.5 s of wall-clock retry budget.
 const RETRY_BASE_DELAY_MS: u64 = 500;
 /// Ceiling on one `exec_chat` attempt. Reasoning models can think for
 /// minutes before the first byte, so this is generous; it exists to cut
@@ -110,42 +110,51 @@ impl LlmTransport for GenAiTransport {
         }
 
         let response = exec_chat_with_retry(client, &req, &options).await?;
+        chat_response_to_llm_response(response)
+    }
+}
 
-        let finish_reason = response.stop_reason.as_ref().map(|r| r.raw().to_string());
-        let usage = convert_usage(&response.usage);
-        let is_tool_call = matches!(response.stop_reason, Some(StopReason::ToolCall(_)));
+/// Convert a genai reply into orno's response. The tool-call branch keys
+/// off the calls themselves, not `stop_reason`: Ollama reports
+/// `done_reason: "stop"` on tool-call turns too.
+fn chat_response_to_llm_response(response: ChatResponse) -> Result<LlmResponse, LlmError> {
+    let finish_reason = response
+        .stop_reason
+        .as_ref()
+        .map(StopReason::raw)
+        .map(str::to_string);
+    let usage = convert_usage(&response.usage);
 
-        if is_tool_call {
-            // Models often explain a tool call in prose; keep it.
-            let content = response.first_text().unwrap_or_default().to_string();
-            let tool_calls = response
-                .into_tool_calls()
-                .into_iter()
-                .map(|c| OrnoChatToolCall {
-                    call_id: c.call_id,
-                    fn_name: c.fn_name,
-                    fn_arguments: c.fn_arguments,
-                })
-                .collect();
-            return Ok(LlmResponse {
-                content,
-                finish_reason,
-                usage,
-                tool_calls,
-            });
-        }
-
-        let content = response
-            .into_first_text()
-            .ok_or_else(|| LlmError::ParseError("provider returned no text content".to_string()))?;
-
-        Ok(LlmResponse {
+    if !response.tool_calls().is_empty() {
+        // Models often explain a tool call in prose; keep it.
+        let content = response.first_text().unwrap_or_default().to_string();
+        let tool_calls = response
+            .into_tool_calls()
+            .into_iter()
+            .map(|c| OrnoChatToolCall {
+                call_id: c.call_id,
+                fn_name: c.fn_name,
+                fn_arguments: c.fn_arguments,
+            })
+            .collect();
+        return Ok(LlmResponse {
             content,
             finish_reason,
             usage,
-            tool_calls: Vec::new(),
-        })
+            tool_calls,
+        });
     }
+
+    let content = response
+        .into_first_text()
+        .ok_or_else(|| LlmError::ParseError("provider returned no text content".to_string()))?;
+
+    Ok(LlmResponse {
+        content,
+        finish_reason,
+        usage,
+        tool_calls: Vec::new(),
+    })
 }
 
 fn build_chat(req: &LlmRequest) -> ChatRequest {
@@ -184,7 +193,15 @@ async fn exec_chat_with_retry(
             Err(err) => {
                 let transient = is_transient_genai_error(&err);
                 if attempt < LLM_RETRY_MAX_ATTEMPTS && transient {
-                    let delay_ms = RETRY_BASE_DELAY_MS.saturating_mul(1u64 << attempt);
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "the low 64 random bits are the intended jitter source"
+                    )]
+                    let random = ulid::Ulid::new().random() as u64;
+                    let delay_ms = jittered_delay_ms(
+                        RETRY_BASE_DELAY_MS.saturating_mul(1u64 << attempt),
+                        random,
+                    );
                     tracing::warn!(
                         llm.provider = %provider,
                         llm.model = %model,
@@ -202,6 +219,13 @@ async fn exec_chat_with_retry(
             },
         }
     }
+}
+
+/// Spread a nominal backoff `base_ms` over `[base_ms/2, base_ms]` using
+/// `random` as the entropy source.
+fn jittered_delay_ms(base_ms: u64, random: u64) -> u64 {
+    let half = base_ms / 2;
+    half + random % (half + 1)
 }
 
 /// Await `call`, turning a miss of `limit` into a transport failure.
@@ -290,5 +314,121 @@ mod tests {
     async fn call_finishing_in_time_passes_through() {
         let out = within(Duration::from_secs(5), async { 7 }).await.unwrap();
         assert_eq!(out, 7);
+    }
+
+    fn chat_response(content: genai::chat::MessageContent) -> ChatResponse {
+        let model_iden = genai::ModelIden::new(genai::adapter::AdapterKind::Ollama, "llama3");
+        ChatResponse {
+            content,
+            reasoning_content: None,
+            model_iden: model_iden.clone(),
+            provider_model_iden: model_iden,
+            stop_reason: Some(StopReason::from("stop".to_string())),
+            usage: genai::chat::Usage::default(),
+            captured_raw_body: None,
+            response_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn ollama_native_tool_call_with_stop_reason_is_kept() {
+        // Ollama reports `done_reason: "stop"` even when the turn is a tool
+        // call, so the tool-call branch must key off the calls themselves.
+        use genai::adapter::AdapterKind;
+        use genai::resolver::{AuthData, Endpoint};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use super::convert::{ollama_endpoint, pinned_client};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "llama3",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"function": {"name": "Read", "arguments": {"path": "a.txt"}}}],
+                },
+                "done": true,
+                "done_reason": "stop",
+                "prompt_eval_count": 5,
+                "eval_count": 3,
+            })))
+            .mount(&server)
+            .await;
+        let client = pinned_client(
+            &Endpoint::from_owned(ollama_endpoint(Some(&server.uri()))),
+            &AuthData::None,
+            AdapterKind::Ollama,
+        );
+
+        let response = client
+            .exec_chat(
+                "llama3",
+                ChatRequest::new(vec![ChatMessage::user("hi")]),
+                None,
+            )
+            .await
+            .expect("native /api/chat is served");
+        let out = chat_response_to_llm_response(response).expect("tool call converts");
+
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].fn_name, "Read");
+        assert_eq!(
+            out.tool_calls[0].fn_arguments,
+            serde_json::json!({"path": "a.txt"})
+        );
+        assert_eq!(out.usage.map(|u| u.total_tokens), Some(8));
+        assert_eq!(out.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn text_only_response_converts() {
+        let out = chat_response_to_llm_response(chat_response(
+            genai::chat::MessageContent::from_text("hi"),
+        ))
+        .expect("text reply converts");
+        assert_eq!(out.content, "hi");
+        assert!(out.tool_calls.is_empty());
+        assert_eq!(out.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn empty_response_is_parse_error() {
+        let err =
+            chat_response_to_llm_response(chat_response(genai::chat::MessageContent::default()))
+                .expect_err("no text and no tool calls is unusable");
+        assert!(matches!(err, LlmError::ParseError(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn tool_calls_finish_reason_without_calls_or_text_is_parse_error() {
+        // The branch keys off the calls, not `finish_reason`, so a
+        // `tool_calls` stop with nothing to run must not pass as an empty reply.
+        let mut response = chat_response(genai::chat::MessageContent::default());
+        response.stop_reason = Some(StopReason::from("tool_calls".to_string()));
+        let err = chat_response_to_llm_response(response)
+            .expect_err("tool_calls stop with no calls and no text is unusable");
+        assert!(matches!(err, LlmError::ParseError(_)), "got {err:?}");
+    }
+
+    #[rstest::rstest]
+    #[case::zero_random_hits_floor(500, 0, 250, 250)]
+    #[case::max_offset_hits_ceiling(500, 250, 500, 500)]
+    #[case::huge_random_wraps_into_band(500, u64::MAX, 250, 500)]
+    #[case::zero_base(0, 7, 0, 0)]
+    fn jittered_delay_stays_in_half_open_band(
+        #[case] base_ms: u64,
+        #[case] random: u64,
+        #[case] lo: u64,
+        #[case] hi: u64,
+    ) {
+        let delay = jittered_delay_ms(base_ms, random);
+        assert!(
+            (lo..=hi).contains(&delay),
+            "delay {delay} outside [{lo}, {hi}]"
+        );
     }
 }

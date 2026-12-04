@@ -83,6 +83,9 @@ pub enum ToolTapeOutcome {
         /// Why access was refused.
         reason: String,
     },
+    /// The call was dropped before completing (node timeout or interrupt).
+    /// Replay holds the matching call open instead of answering it.
+    Cancelled {},
 }
 
 impl ToolTapeOutcome {
@@ -139,13 +142,22 @@ impl ToolTapeOutcome {
             },
             Self::NotImplemented { feature } => Err(ToolError::NotImplemented { name, feature }),
             Self::Denied { reason } => Err(ToolError::Denied { reason }),
+            // Replay holds cancelled calls open before reaching here; this
+            // arm only guards a caller that skips that check.
+            Self::Cancelled {} => Err(ToolError::Invocation {
+                name,
+                source: Box::new(std::io::Error::other(
+                    "recorded call was cancelled before completing",
+                )),
+            }),
         }
     }
 }
 
 /// Wraps any `ToolHandler`: passes every call through, then appends the
-/// result to a shared NDJSON tape. `flush()` must be called after the run
-/// because the tape buffers its writes.
+/// result to a shared NDJSON tape. A call dropped before the inner handler
+/// returns is recorded as `Cancelled`. Call `flush()` after the run to
+/// fsync the tape.
 pub struct RecordingToolHandler {
     inner: Arc<dyn ToolHandler>,
     tape: Arc<TapeFile>,
@@ -166,6 +178,7 @@ impl RecordingToolHandler {
     /// Wrap `inner` and create the tape at `path`. The path must not
     /// already exist — `O_EXCL` forces an explicit caller decision
     /// about reusing a stale tape.
+    #[must_use = "the tape file is created on disk; dropping the handler discards the recorder"]
     pub fn create(
         inner: Arc<dyn ToolHandler>,
         path: impl Into<PathBuf>,
@@ -221,14 +234,14 @@ impl ToolHandler for RecordingToolHandler {
     #[instrument(skip(self, inv, args), fields(tool.name = %self.inner.name(), tool.call_id = %inv.call_id))]
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
         let key = tool_tape_key(self.inner.name(), inv.call_id, &args, Some(&self.redactor));
-        let seq = self.seq.next(&key);
+        let pending = PendingEntry {
+            recorder: self,
+            seq: self.seq.next(&key),
+            key: Some(key),
+        };
         let result = self.inner.invoke(inv, args).await;
 
-        let entry = ToolTapeEntry {
-            key,
-            seq,
-            outcome: ToolTapeOutcome::from_result(&result, &self.redactor),
-        };
+        let entry = pending.finish(ToolTapeOutcome::from_result(&result, &self.redactor));
         // Record/replay is a strictness dimension, so a tape-write
         // failure aborts the call rather than silently dropping the
         // entry — replay would otherwise diverge.
@@ -248,7 +261,56 @@ impl ToolHandler for RecordingToolHandler {
     }
 }
 
-/// Tool-tape key = `blake3( tool_name + ":" + call_id + ":" + canonical_json(args) )`.
+/// Tape slot claimed by an in-flight tool call. Dropping it before `finish`
+/// means the call's future was dropped, so it records a `Cancelled` entry.
+struct PendingEntry<'a> {
+    recorder: &'a RecordingToolHandler,
+    /// `None` once `finish` has taken the entry.
+    key: Option<String>,
+    seq: u32,
+}
+
+impl PendingEntry<'_> {
+    /// Disarm the guard and build the entry for the call's real outcome.
+    fn finish(mut self, outcome: ToolTapeOutcome) -> ToolTapeEntry {
+        ToolTapeEntry {
+            key: self.key.take().unwrap_or_default(),
+            seq: self.seq,
+            outcome,
+        }
+    }
+}
+
+impl Drop for PendingEntry<'_> {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let recorder = self.recorder;
+        let entry = ToolTapeEntry {
+            key,
+            seq: self.seq,
+            outcome: ToolTapeOutcome::Cancelled {},
+        };
+        tracing::debug!(
+            tool.name = recorder.inner.name(),
+            seq = entry.seq,
+            "tool call dropped before completing; recording tombstone",
+        );
+        // Drop cannot return an error, and this can run during runtime
+        // shutdown, so a failed write is only reported.
+        if let Err(error) = recorder.tape.append(&entry) {
+            tracing::warn!(
+                %error,
+                tool.name = recorder.inner.name(),
+                file.path = %recorder.tape.path().display(),
+                "failed to record cancelled tool call; replay will miss it",
+            );
+        }
+    }
+}
+
+/// Tool-tape key =`blake3( tool_name + ":" + call_id + ":" + canonical_json(args) )`.
 ///
 /// Record passes its `redactor` so the args are keyed in redacted form:
 /// replay receives them from the redacted LLM tape and has no secrets to

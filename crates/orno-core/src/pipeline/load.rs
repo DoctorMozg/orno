@@ -356,9 +356,78 @@ mod tests {
         p.mcp_servers.insert("fs".to_string(), stdio_mcp_server());
         p.agents.insert(
             "a".to_string(),
-            agent_config(vec!["mcp.fs.*".to_string()], false, true),
+            agent_config(vec!["mcp.fs.*".to_string()], true, true),
         );
         assert!(validate(&p).is_ok());
+    }
+
+    fn pipeline_with_mcp_agent(tool: &str, policy: AgentPolicy) -> Pipeline {
+        let mut p = pipeline(vec![shell_node("n", &[])]);
+        p.mcp_servers.insert("srv".to_string(), stdio_mcp_server());
+        p.agents.insert(
+            "a".to_string(),
+            agent_config_with_policy(vec![tool.to_string()], policy),
+        );
+        p
+    }
+
+    // MCP tools run out of process with unknown effects, so the load-time
+    // gate treats them like Bash: both flags must be granted.
+    #[rstest::rstest]
+    #[case::neither(false, false, &["2 errors:", "requires mutations but allow_mutations is false", "requires network but allow_network is false"])]
+    #[case::mutations_only(true, false, &["requires network but allow_network is false"])]
+    #[case::network_only(false, true, &["requires mutations but allow_mutations is false"])]
+    #[case::both(true, true, &[])]
+    fn mcp_tool_requires_mutations_and_network(
+        #[case] mutations: bool,
+        #[case] network: bool,
+        #[case] expected: &[&str],
+    ) {
+        let p = pipeline_with_mcp_agent("mcp.srv.x", base_policy(mutations, network));
+        if expected.is_empty() {
+            assert!(validate(&p).is_ok(), "{:?}", validate(&p));
+            return;
+        }
+        let msg = validation_message(&p);
+        for needle in expected {
+            assert!(msg.contains(needle), "expected `{needle}` in: {msg}");
+        }
+        assert!(
+            msg.contains("`mcp.srv.x`"),
+            "error should name the tool: {msg}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::empty_tool("mcp.srv.")]
+    #[case::empty_server("mcp..x")]
+    #[case::empty_trailing_tool_segment("mcp.srv.a.")]
+    #[case::empty_inner_tool_segment("mcp.srv..x")]
+    fn mcp_reference_with_empty_segment_rejected(#[case] tool: &str) {
+        let p = pipeline_with_mcp_agent(tool, base_policy(true, true));
+        let msg = validation_message(&p);
+        assert!(msg.contains("not a valid mcp tool reference"), "{msg}");
+    }
+
+    #[test]
+    fn mcp_dotted_tool_name_accepted() {
+        let p = pipeline_with_mcp_agent("mcp.srv.a.b", base_policy(true, true));
+        assert!(validate(&p).is_ok(), "{:?}", validate(&p));
+    }
+
+    #[rstest::rstest]
+    #[case::roots(|p: &mut AgentPolicy| p.roots = vec!["/w".into()])]
+    #[case::allowed_domains(|p: &mut AgentPolicy| p.allowed_domains = vec!["x.test".to_string()])]
+    fn mcp_with_roots_or_domains_warns(#[case] scope: fn(&mut AgentPolicy)) {
+        let mut policy = base_policy(true, true);
+        scope(&mut policy);
+        let p = pipeline_with_mcp_agent("mcp.srv.x", policy);
+        let warnings = checks::warnings(&p);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("agent `a`") && warnings[0].contains("out of process"),
+            "{warnings:?}"
+        );
     }
 
     #[test]
@@ -613,6 +682,37 @@ mod tests {
                 );
             },
             (other, expected) => panic!("expected {expected:?}, got {other:?}"),
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::read(&["/a", "/b"], "Read", true)]
+    #[case::write(&["/a", "/b"], "Write", true)]
+    #[case::edit(&["/a", "/b"], "Edit", true)]
+    #[case::bash(&["/a", "/b"], "Bash", true)]
+    #[case::single_root(&["/a"], "Read", false)]
+    fn multiple_roots_with_file_tools_rejected(
+        #[case] roots: &[&str],
+        #[case] tool: &str,
+        #[case] rejected: bool,
+    ) {
+        let mut policy = base_policy(true, true);
+        policy.roots = roots.iter().map(Into::into).collect();
+        policy.unconfined_shell = tool == "Bash";
+        let mut p = pipeline(vec![shell_node("n", &[])]);
+        p.agents.insert(
+            "reader".to_string(),
+            agent_config_with_policy(vec![tool.to_string()], policy),
+        );
+
+        if rejected {
+            let msg = validation_message(&p);
+            assert!(
+                msg.contains("`reader`") && msg.contains("only the first entry of `roots`"),
+                "{msg}"
+            );
+        } else {
+            validate(&p).expect("a single root is enforceable");
         }
     }
 
@@ -984,6 +1084,23 @@ mod tests {
             msg.contains("foo") && msg.contains("foo_bar") && msg.contains("Rename"),
             "{msg}"
         );
+    }
+
+    #[rstest::rstest]
+    #[case::split_across_servers(&["srv", "srv_a"], ["mcp.srv.a_b", "mcp.srv_a.b"])]
+    #[case::dotted_tool_on_one_server(&["srv"], ["mcp.srv.a.b", "mcp.srv.a_b"])]
+    fn load_rejects_colliding_wire_names(#[case] servers: &[&str], #[case] tools: [&str; 2]) {
+        let mut p = pipeline(vec![shell_node("n", &[])]);
+        for server in servers {
+            p.mcp_servers
+                .insert((*server).to_string(), stdio_mcp_server());
+        }
+        p.agents.insert(
+            "a".to_string(),
+            agent_config(tools.iter().map(|t| (*t).to_string()).collect(), true, true),
+        );
+        let msg = validation_message(&p);
+        assert!(msg.contains("both map to tool name `mcp_srv_a_b`"), "{msg}");
     }
 
     #[test]

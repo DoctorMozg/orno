@@ -70,11 +70,11 @@ impl EventEnvelope {
 /// with a typed `NodeFailure`.
 pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 
-/// Keep the leading `max_bytes` of a string on a UTF-8 boundary,
-/// suffixed with `"…"` when truncation occurred. HTTP error bodies put
-/// the actionable signal at the *front* (status text, JSON
-/// `error.message`); truncating from the head would drop exactly that
-/// — opposite of stderr tails where the cause sits at the end.
+/// Keep the head of a string on a UTF-8 boundary, suffixed with `"…"`
+/// when truncation occurred; the result, marker included, fits `max_bytes`.
+/// HTTP error bodies put the actionable signal at the *front* (status
+/// text, JSON `error.message`); truncating from the head would drop
+/// exactly that — opposite of stderr tails where the cause sits at the end.
 ///
 /// The same head-retention semantics apply to prompt and response
 /// excerpts on `LlmRequestStarted` / `LlmResponseReceived`:
@@ -85,23 +85,72 @@ pub(crate) fn truncate_excerpt(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut end = max_bytes;
+    // A cap too small for the marker still gets a cut, just an unmarked one.
+    let (budget, marker) = match max_bytes.checked_sub(TRUNCATION_MARKER.len()) {
+        Some(budget) => (budget, TRUNCATION_MARKER),
+        None => (max_bytes, ""),
+    };
+    let mut end = budget;
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}…", &s[..end])
+    format!("{}{marker}", &s[..end])
 }
 
-/// Keep the trailing `max_bytes` of a string on a UTF-8 boundary,
-/// prefixed with `"…"` when truncation occurred. The cause of a failed
-/// process sits at the end of its stderr, so the tail is what matters.
+/// Keep the tail of a string on a UTF-8 boundary, prefixed with `"…"`
+/// when truncation occurred; the result, marker included, fits `max_bytes`.
+/// The cause of a failed process sits at the end of its stderr, so the
+/// tail is what matters.
 pub(crate) fn truncate_tail(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut start = s.len() - max_bytes;
+    let (budget, marker) = match max_bytes.checked_sub(TRUNCATION_MARKER.len()) {
+        Some(budget) => (budget, TRUNCATION_MARKER),
+        None => (max_bytes, ""),
+    };
+    let mut start = s.len() - budget;
     while start < s.len() && !s.is_char_boundary(start) {
         start += 1;
     }
-    format!("…{}", &s[start..])
+    format!("{marker}{}", &s[start..])
+}
+
+const TRUNCATION_MARKER: &str = "…";
+
+#[cfg(test)]
+mod tests {
+    use super::{truncate_excerpt, truncate_tail};
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::small_cap("a".repeat(100), 10, "aaaaaaa…".to_string(), "…aaaaaaa".to_string())]
+    #[case::default_like_cap(
+        "a".repeat(100),
+        64,
+        format!("{}…", "a".repeat(61)),
+        format!("…{}", "a".repeat(61)),
+    )]
+    #[case::cap_fits_only_marker("a".repeat(100), 3, "…".to_string(), "…".to_string())]
+    #[case::cap_below_marker("a".repeat(100), 2, "aa".to_string(), "aa".to_string())]
+    #[case::multibyte_boundary("é".repeat(50), 9, "ééé…".to_string(), "…ééé".to_string())]
+    #[case::within_cap("short".to_string(), 10, "short".to_string(), "short".to_string())]
+    fn excerpt_never_exceeds_cap(
+        #[case] input: String,
+        #[case] cap: usize,
+        #[case] excerpt: String,
+        #[case] tail: String,
+    ) {
+        // The cap is a wire-size promise, so the marker must fit inside it.
+        let head_cut = truncate_excerpt(&input, cap);
+        let tail_cut = truncate_tail(&input, cap);
+        assert_eq!(head_cut, excerpt);
+        assert_eq!(tail_cut, tail);
+        assert!(
+            head_cut.len() <= cap,
+            "excerpt {} > cap {cap}",
+            head_cut.len()
+        );
+        assert!(tail_cut.len() <= cap, "tail {} > cap {cap}", tail_cut.len());
+    }
 }

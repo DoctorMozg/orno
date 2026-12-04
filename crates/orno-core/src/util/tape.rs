@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -37,6 +37,7 @@ impl std::fmt::Debug for TapeFile {
 
 impl TapeFile {
     /// Create a new tape at `path`, failing if the path already exists.
+    #[must_use = "the tape file is created on disk; dropping the handle discards the recorder"]
     pub fn create(path: impl Into<PathBuf>) -> std::io::Result<Self> {
         let path = path.into();
         let mut opts = OpenOptions::new();
@@ -69,17 +70,23 @@ impl TapeFile {
         &self.path
     }
 
-    /// Serialize `entry` and append it as one line. Serialization
-    /// happens before the lock is taken, so a failing entry never
-    /// leaves a partial line behind.
+    /// Serialize `entry` and append it as one line, handed to the OS
+    /// before returning. Serialization happens before the lock is taken,
+    /// so a failing entry never leaves a partial line behind.
+    ///
+    /// Synchronous by contract: recorders call it from `Drop` to tombstone
+    /// cancelled calls, where no `.await` or later `flush` is possible.
     pub fn append<T: Serialize>(&self, entry: &T) -> std::io::Result<()> {
-        let line = serde_json::to_string(entry)
+        let mut line = serde_json::to_string(entry)
             .map_err(|e| std::io::Error::other(format!("tape serialize failed: {e}")))?;
-        writeln!(self.lock(), "{line}")
+        line.push('\n');
+        let mut writer = self.lock();
+        writer.write_all(line.as_bytes())?;
+        writer.flush()
     }
 
-    /// Flush buffered bytes and fsync. `BufWriter::flush` only reaches
-    /// the page cache, which a power cut can lose.
+    /// Fsync the tape. `append` already reaches the page cache, which a
+    /// power cut can still lose.
     pub fn flush(&self) -> std::io::Result<()> {
         let mut writer = self.lock();
         writer.flush()?;
@@ -93,20 +100,38 @@ impl TapeFile {
 
 /// Load every entry of a tape file in file order. Blank lines are
 /// skipped; a line that fails to parse yields an error naming the file
-/// and the 1-indexed line.
+/// and the 1-indexed line. The one exception is an unterminated final
+/// line that fails to parse: a crash mid-append leaves exactly that, so
+/// it is skipped with a warning and the entries before it are kept.
 pub fn read_tape<T: DeserializeOwned>(path: impl AsRef<Path>) -> std::io::Result<Vec<T>> {
     let path = path.as_ref();
-    let file = File::open(path)
+    let bytes = std::fs::read(path)
         .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    let unterminated = !bytes.is_empty() && !bytes.ends_with(b"\n");
+    let lines: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
+    let last = lines.len() - 1;
     let mut entries = Vec::new();
-    for (idx, line) in BufReader::new(file).lines().enumerate() {
-        let line = line?;
-        if line.trim().is_empty() {
+    for (idx, line) in lines.into_iter().enumerate() {
+        if line.trim_ascii().is_empty() {
             continue;
         }
-        let entry = serde_json::from_str(&line)
-            .map_err(|e| std::io::Error::other(format!("{}:{}: {e}", path.display(), idx + 1)))?;
-        entries.push(entry);
+        match serde_json::from_slice(line) {
+            Ok(entry) => entries.push(entry),
+            Err(_) if unterminated && idx == last => {
+                tracing::warn!(
+                    file.path = %path.display(),
+                    line = idx + 1,
+                    "skipping truncated final tape line",
+                );
+            },
+            Err(e) => {
+                return Err(std::io::Error::other(format!(
+                    "{}:{}: {e}",
+                    path.display(),
+                    idx + 1
+                )));
+            },
+        }
     }
     Ok(entries)
 }
@@ -259,6 +284,32 @@ mod tests {
         let err = read_tape::<Entry>(&path).unwrap_err().to_string();
         assert!(err.contains(&path.display().to_string()), "{err}");
         assert!(err.contains(":4:"), "{err}");
+    }
+
+    #[test]
+    fn truncated_final_line_is_skipped() {
+        // A crash mid-append leaves an unterminated last line; the
+        // entries before it are still a valid tape.
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("tape.ndjson");
+        let good = serde_json::to_string(&entry("ok", 0)).unwrap();
+        std::fs::write(&path, format!("{good}\n{{\"key\":\"x")).unwrap();
+
+        assert_eq!(read_tape::<Entry>(&path).unwrap(), vec![entry("ok", 0)]);
+    }
+
+    #[test]
+    fn append_reaches_disk_before_flush() {
+        // Cancellation tombstones are appended from `Drop`, where no
+        // later `flush()` is guaranteed to run.
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("tape.ndjson");
+        let tape = TapeFile::create(&path).unwrap();
+
+        tape.append(&entry("a", 1)).unwrap();
+
+        let expected = format!("{}\n", serde_json::to_string(&entry("a", 1)).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
     }
 
     #[test]

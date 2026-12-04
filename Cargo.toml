@@ -88,7 +88,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 # default-features = false discipline; exact names verified at build time.
 rmcp = { version = "3.10", default-features = false, features = [
     "client",
-    "transport-child-process",
+    # stdio servers are spawned by orno itself and handed over as a pipe pair.
+    "transport-async-rw",
     # Streamable HTTP client + reqwest backend wire MCP's HTTP
     # transport. The `-reqwest` feature transitively enables `__reqwest`
     # and `reqwest?/rustls`, matching the workspace `reqwest` policy
@@ -96,6 +97,10 @@ rmcp = { version = "3.10", default-features = false, features = [
     "transport-streamable-http-client-reqwest",
     "macros",
 ] }
+
+# Runs each stdio MCP server as a process-group leader so orno's shutdown
+# signals and group SIGKILL reach grandchildren (`npx` -> `node`).
+process-wrap = { version = "10", default-features = false, features = ["tokio1", "process-group", "kill-on-drop"] }
 
 # Replay tape keying. A 256-bit hash of the rendered prompt plus the
 # provider+model pair indexes `ReplayTransport`'s in-memory map.
@@ -129,9 +134,9 @@ tempfile = "3"
 # `#[async_trait]` on every trait seam; dyn-compatible async needs it.
 async-trait = "0.1"
 
-# Process-group SIGKILL for `ChildGuard`; `unsafe_code = "forbid"` rules out
-# raw libc. Already in the tree via tempfile.
-rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+# Process-group SIGKILL for `ChildGuard` and `O_NOFOLLOW` for the file tools;
+# `unsafe_code = "forbid"` rules out raw libc. Already in the tree via tempfile.
+rustix = { version = "1.1", default-features = false, features = ["std", "process", "fs"] }
 
 # Testing
 assert_cmd = "2"

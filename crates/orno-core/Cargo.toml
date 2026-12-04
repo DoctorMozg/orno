@@ -26,6 +26,7 @@ genai = { workspace = true }
 blake3 = { workspace = true }
 reqwest = { workspace = true }
 rmcp = { workspace = true }
+process-wrap = { workspace = true }
 aho-corasick = { workspace = true }
 base64 = { workspace = true }
 lru = { workspace = true }

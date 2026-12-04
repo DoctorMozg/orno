@@ -77,6 +77,8 @@ agents:
       max_subagent_depth: 0
       allow_mutations: true
       allow_network: true
+      # These bound the builtins. MCP servers run out of process, so only
+      # URLs in their arguments are checked (`orno validate` warns about this).
       allowed_domains:
         - api.github.com
         - raw.githubusercontent.com

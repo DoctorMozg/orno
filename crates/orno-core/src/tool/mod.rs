@@ -145,8 +145,8 @@ pub struct ToolInvocation<'a> {
     pub call_id: &'a str,
     /// Subagent recursion depth of the caller. The root `kind: agent`
     /// node executes at depth `0`. A subagent call entered from a depth
-    /// `N` agent dispatches the child at depth `N + 1`, bounded by
-    /// `AgentPolicy.max_subagent_depth`.
+    /// `N` agent dispatches the child at depth `N + 1`. Delegation is gated
+    /// by the caller's `AgentPolicy.max_subagent_depth` (remaining levels).
     pub depth: u32,
     /// Writable handle to the current node's `state` buffer. `Some` for
     /// every `LoopAgent` dispatch; `SetState` is gated by

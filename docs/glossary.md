@@ -38,7 +38,7 @@ Vocabulary you will see in the docs, in the codebase, and in event logs. Terms a
 
 **Subagent.** A child agent invoked from a parent via the `subagent.<name>` tool. Runs a fresh loop with its own policy. Cannot relax its parent's `allow_mutations` / `allow_network`.
 
-**Subagent depth.** Distance from the top-level node to the current agent. Top-level agent is depth 0; its children are depth 1, etc. Capped per agent by `policy.max_subagent_depth`.
+**Subagent depth.** Distance from the top-level node to the current agent. Top-level agent is depth 0; its children are depth 1, etc. `policy.max_subagent_depth` is the number of delegation levels still allowed below an agent: a subagent call is allowed while it is at least 1, and each child must declare at most its parent's value minus 1.
 
 **`on_parse_error`.** What the loop does when the model returns malformed JSON for a tool call's arguments. `fail` terminates; `retry_once` feeds the parse error back as a tool result and loops once more.
 

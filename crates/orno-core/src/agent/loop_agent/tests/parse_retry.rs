@@ -1,4 +1,6 @@
-use super::helpers::request;
+use super::helpers::{
+    AlwaysInvalid, RecordingScriptedTransport, request, text_response, tool_calls_response,
+};
 use crate::agent::Agent;
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::error::AgentError;
@@ -79,46 +81,13 @@ async fn retry_once_feeds_invalid_args_back_as_tool_result() {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the inline `AlwaysInvalid` ToolHandler stub plus the dual-call response literal push the body past 60 lines; both stay inline so the test's intent is readable end-to-end"
-)]
 async fn retry_once_second_parse_error_on_same_call_id_terminates_with_parse_failed() {
-    struct AlwaysInvalid;
-    #[async_trait]
-    impl ToolHandler for AlwaysInvalid {
-        fn name(&self) -> &str {
-            "AlwaysInvalid"
-        }
-        fn description(&self) -> &str {
-            "Always returns InvalidArgs."
-        }
-        fn schema(&self) -> serde_json::Value {
-            serde_json::json!({})
-        }
-        fn effect(&self) -> ToolEffect {
-            ToolEffect::ReadOnly
-        }
-        async fn invoke(
-            &self,
-            _inv: ToolInvocation<'_>,
-            _args: serde_json::Value,
-        ) -> Result<String, ToolError> {
-            Err(ToolError::InvalidArgs {
-                name: "AlwaysInvalid".into(),
-                message: "bad schema".into(),
-            })
-        }
-    }
-
     let sink = Arc::new(InMemorySink::new());
     let tool = Arc::new(AlwaysInvalid);
 
-    // Both tool_calls share the same call_id and ride in ONE assistant turn so
-    // the parse-retry de-dup runs within a single iteration's tool dispatch
-    // loop. Per-iteration scope (post-M2) means a fresh `retried_parse_errors`
-    // set at the start of every iteration; the second identical-call_id call
-    // within the same iteration still terminates.
+    // Both tool_calls share one call_id and ride in ONE assistant turn. The
+    // retry allowance is one per agent run, so the second parse error ends the
+    // run whether it lands in the same turn (here) or a later one.
     let same_call = OrnoChatToolCall {
         call_id: "same".into(),
         fn_name: "AlwaysInvalid".into(),
@@ -221,4 +190,44 @@ async fn on_parse_error_fail_terminates_on_first_invalid_args() {
         AgentError::ParseFailed { tool, .. } => assert_eq!(tool, "InvalidOnce"),
         other => panic!("expected ParseFailed, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn retry_once_is_spent_per_run_across_turns() {
+    // The allowance belongs to the run, not the turn: the parse error in turn
+    // two must terminate even though turn one fed its error back.
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_calls_response(&[("c1", "AlwaysInvalid", serde_json::json!({}))]),
+        tool_calls_response(&[("c2", "AlwaysInvalid", serde_json::json!({}))]),
+        text_response("never"),
+    ]));
+    let agent = LoopAgent::new(LoopAgentConfig {
+        transport: transport.clone(),
+        sink: Arc::new(InMemorySink::new()),
+        redactor: Arc::new(Redactor::default()),
+        body_excerpt_max_bytes: 256,
+        tools: vec![Arc::new(AlwaysInvalid)],
+    });
+
+    let mut req = request();
+    req.policy.max_iterations = 5;
+    req.policy.on_parse_error = OnParseError::RetryOnce;
+    req.allowed_tools = vec!["AlwaysInvalid".into()];
+
+    let err = agent
+        .run("run_test", "n", req)
+        .await
+        .expect_err("second parse error in the run must terminate");
+    match err {
+        AgentError::ParseFailed { tool, error } => {
+            assert_eq!(tool, "AlwaysInvalid");
+            assert!(error.contains("bad schema"), "{error}");
+        },
+        other => panic!("expected ParseFailed, got {other:?}"),
+    }
+    assert_eq!(
+        transport.max_tokens_seen().len(),
+        2,
+        "the model must not get a third turn after the retry was spent",
+    );
 }

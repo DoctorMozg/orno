@@ -27,8 +27,8 @@ A tool whose effect class is not satisfied by the active `AgentPolicy` is denied
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `Bash`     | `timeout_secs` 1 to 600 (default 60); 256 KiB captured per stream (stdout, stderr); `cwd` only with non-empty `roots`.        |
 | `Read`     | 10 MiB per file; requires non-empty `roots`.                                                                                  |
-| `Edit`, `Write` | Require non-empty `roots`; keep the target's permissions.                                                                |
-| `WebFetch` | `timeout_secs` default 30; 1 MiB response body; at most 5 redirect hops.                                                      |
+| `Edit`, `Write` | Require non-empty `roots`; keep the target's permissions. `Edit` refuses files over 10 MiB.                              |
+| `WebFetch` | `timeout_secs` 1 to 600 (default 30); 1 MiB response body; at most 5 redirect hops.                                           |
 | `SetState` | Serialized `state` at most `EngineConfig.max_output_bytes`.                                                                   |
 | every tool | Output entering the conversation is capped by `policy.max_tool_output_bytes` (default 256 KiB), head-truncated with an ellipsis. |
 
@@ -41,7 +41,7 @@ A tool failure the model can act on is **recoverable**: the loop feeds it back a
 | A missing file (`not_found`) or non-UTF-8 content a tool cannot use (`invalid_data`) | Path-jail and policy denials from inside a handler (`ToolError::Denied`)       |
 | `Bash` or `WebFetch` timeout (`timeout`); the `Bash` message includes partial output | Internal failures (`ToolError::Invocation`): spawn errors, WebFetch URL, redirect and address denials |
 | `Edit` with zero or several matches (`no_match`)                                  | Oversize `SetState` (`ToolError::StateTooLarge`)                                    |
-| MCP result with `isError: true` (`tool_reported`)                                 | Malformed arguments (`ToolError::InvalidArgs`), unless `on_parse_error: retry_once` feeds the first one back |
+| MCP result with `isError: true` (`tool_reported`)                                 | Malformed arguments (`ToolError::InvalidArgs`), unless `on_parse_error: retry_once` feeds the first one back (one parse-error retry per agent run; the second parse error anywhere in the run terminates with `ParseFailed`) |
 
 Effect-class and domain denials by the loop itself are a third path: a `denied: ...` result plus `tool_denied`, never terminal. See [errors.md](errors.md#toolerror) for the types.
 
@@ -91,7 +91,7 @@ Replace a unique substring in a file. Effect class **`Mutations`**. Jailed to `p
 | `old_string` | string | yes      | —       | Unique substring to find.  |
 | `new_string` | string | yes      | —       | Replacement text.          |
 
-`old_string` must occur **exactly once** in the file. Zero or multiple occurrences are a recoverable `no_match` error, returned to the model as `error: ...` while the loop continues. The file's permissions are preserved. Returns a confirmation string on success.
+`old_string` must occur **exactly once** in the file. Zero or multiple occurrences are a recoverable `no_match` error, returned to the model as `error: ...` while the loop continues. A file over 10 MiB is a recoverable `invalid_data` error and is left untouched. The file's permissions are preserved. Returns a confirmation string on success.
 
 ```json
 {
@@ -123,7 +123,7 @@ HTTP GET a URL. Effect class **`Network`**. Domain policy (`allowed_domains` / `
 | Field          | Type    | Required | Default | Description                              |
 | -------------- | ------- | -------- | ------- | ---------------------------------------- |
 | `url`          | string  | yes      | —       | Absolute `http` or `https` URL to fetch. |
-| `timeout_secs` | integer | no       | `30`    | Per-request cap.                         |
+| `timeout_secs` | integer | no       | `30`    | Per-request cap, 1 to 600. A value outside the range is a terminal `ToolError::InvalidArgs`. |
 
 Returns `status: <code>\ncontent-type: <type>\n\n<body>`. The body is capped at 1 MiB, and oversized responses get a trailing `\n[truncated at 1 MiB]` marker. A timeout is a recoverable `timeout` error. The handler does not retry and never executes JavaScript.
 
@@ -214,7 +214,7 @@ For every model-emitted tool call, the loop runs this sequence:
 3. **Subagent depth.** A `subagent.<name>` call past `max_subagent_depth` emits `Event::SubagentDepthExceeded` and returns a denial result. The loop continues.
 4. **Effect-class gate.** Does the tool's effect class match the active `AgentPolicy`? A mismatch emits `Event::ToolDenied` with a reason, the denial is fed back to the model, and the loop continues.
 5. **Domain check** (network-capable tools only, including MCP tools). Do the URLs in the arguments pass the scheme, `allowed_domains`, `blocked_domains` and blocked-address checks? A failure emits `Event::ToolDenied` with the reason, and the loop continues.
-6. **Invoke.** Call `ToolHandler::invoke(inv, args)`. Argument-parse failures (`ToolError::InvalidArgs`) end the node as `AgentError::ParseFailed`, except that `on_parse_error: retry_once` feeds the first one per call back to the model. A recoverable error becomes an `error: ...` result, and any other error terminates the node.
+6. **Invoke.** Call `ToolHandler::invoke(inv, args)`. Argument-parse failures (`ToolError::InvalidArgs`) end the node as `AgentError::ParseFailed`, except that `on_parse_error: retry_once` allows one parse-error retry per agent run: the first is fed back to the model, and the second parse error anywhere in the run terminates with `ParseFailed`. A subagent is its own run with its own retry. A recoverable error becomes an `error: ...` result, and any other error terminates the node.
 7. **Record.** Emit `Event::ToolCallRecorded` with redacted, head-truncated excerpts. The result is then redacted and truncated to `max_tool_output_bytes` before it joins the conversation.
 
 `LoopAgent` pre-clears the effect class and domains, but handlers still enforce their own boundaries: the file tools check the root jail, `WebFetch` re-checks every redirect hop, and `Bash` confines `cwd`.

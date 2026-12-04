@@ -42,15 +42,11 @@ version: 1
 
 vars:
   pr_number: "{{ env.PR_NUMBER }}"
+  repo_root: /workspace
   base_ref: origin/main
 
 pass_env:
   - PR_NUMBER
-
-mcp_servers:
-  filesystem:
-    transport: stdio
-    command: ["npx", "@modelcontextprotocol/server-filesystem", "/workspace"]
 
 agents:
   pr_reviewer:
@@ -123,7 +119,13 @@ Now run validation:
 orno validate examples/pr-review/pipeline.yaml
 ```
 
-You'll get a typed `ChildExceedsParentPolicy` error. The parent (`pr_reviewer`) has `allow_mutations: false` but the child (`security_lens`) has `allow_mutations: true`, and pipeline load rejects that before any LLM is invoked.
+Validation fails with:
+
+```text
+pipeline validation failed: agent `pr_reviewer` (allow_mutations=false) cannot delegate to `security_lens` (allow_mutations=true)
+```
+
+The parent (`pr_reviewer`) has `allow_mutations: false` but the child (`security_lens`) has `allow_mutations: true`, and pipeline load rejects that before any LLM is invoked.
 
 Revert the change. This rule is what makes "multi-agent in CI" auditable. A reviewer reading the parent's policy knows the upper bound on what the entire tree can do, because no descendant can escape it.
 
@@ -140,18 +142,16 @@ orno run examples/pr-review/pipeline.yaml
 The event stream will show:
 
 1. `run_started` opens the run.
-2. `mcp_server_starting` and `mcp_server_handshaked`: the filesystem MCP server is spawned and its tools listed.
-3. `node_started` (id: `collect_diff`), then `node_finished`. The git diff is captured to `nodes.collect_diff.stdout`.
-4. `node_started` (id: `review`): the parent agent loop begins.
-5. The parent's first iteration: `agent_iteration_started`, `llm_request_started`, `llm_response_received`. This first turn likely emits a `subagent.security_lens` tool call.
-6. `subagent_started`: the child agent loop begins. Its own `agent_iteration_started` and `llm_*` events follow, tagged with the parent's `node_id`.
-7. `subagent_completed` returns the child's final message.
-8. The parent's next iteration consumes the child's result and emits the next subagent call.
-9. The same happens for `performance_lens` and `docs_lens`.
-10. The parent's final iteration synthesizes all three into the JSON verdict.
-11. `node_finished` (id: `review`, `ok: true`).
-12. `run_finished`.
-13. `mcp_server_shutting_down` and `mcp_server_exited`. The MCP server is drained after the engine returns, so these follow `run_finished`.
+2. `node_started` (id: `collect_diff`), then `node_finished`. The git diff is captured to `nodes.collect_diff.stdout`.
+3. `node_started` (id: `review`): the parent agent loop begins.
+4. The parent's first iteration: `agent_iteration_started`, `llm_request_started`, `llm_response_received`. This first turn likely emits a `subagent.security_lens` tool call.
+5. `subagent_started`: the child agent loop begins. Its own `agent_iteration_started` and `llm_*` events follow, tagged with the parent's `node_id`.
+6. `subagent_completed` returns the child's final message.
+7. The parent's next iteration consumes the child's result and emits the next subagent call.
+8. The same happens for `performance_lens` and `docs_lens`.
+9. The parent's final iteration synthesizes all three into the JSON verdict.
+10. `node_finished` (id: `review`, `ok: true`).
+11. `run_finished`.
 
 The parent's JSON verdict is in `nodes.review.output`, available to downstream nodes that list `review` in `needs:`.
 
@@ -200,7 +200,9 @@ jq -c 'select(.event.type | startswith("subagent_"))' events.ndjson | head
 
 You'll see `subagent_started` and `subagent_completed` envelopes for each lens, with `parent_node_id` pointing back to `review`. The `depth` field shows how deep in the recursion this child is: `1` for our lenses, one level below the root.
 
-Suppose you set `max_subagent_depth: 2` on the parent and a lens *also* delegated. That lens's call would emit `subagent_depth_exceeded` and return a denial to it as a tool result. The denial is non-terminal, so the parent can recover. Only the bound is enforced, and the child decides what to do with the denial.
+`max_subagent_depth` counts the delegation levels still available below an agent, not an absolute depth. The parent's `1` lets it call a lens, and each lens declares `0`, so it cannot delegate further. Pipeline load requires every child to declare at most its parent's value minus one. To let a lens delegate to its own helper, raise the parent to `2`, the lens to `1`, and give the helper `0`; the helper then runs at depth `2`.
+
+If an agent with `max_subagent_depth: 0` still issues a subagent call at runtime, orno emits `subagent_depth_exceeded` and returns a denial to it as a tool result. The denial is non-terminal: only the bound is enforced, and the agent decides what to do next.
 
 ## Step 7: Adjust the budget
 

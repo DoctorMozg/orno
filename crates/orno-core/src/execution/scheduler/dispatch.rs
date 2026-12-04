@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::error::NodeError;
+use crate::error::{AgentError, NodeError, ToolError};
 use crate::events::redactor::Keep;
-use crate::events::{Event, NodeFailure};
+use crate::events::{Event, NodeFailure, Redactor};
 use crate::node::{NodeExecutor, NodeRequest, NodeResponse, kind_str, render_request};
 use crate::pipeline::schema::NodeKind;
 
@@ -77,7 +77,7 @@ impl Engine {
             Err(err) => {
                 // A template error can quote the offending expression,
                 // which may include a rendered `secrets.*` value.
-                let error = run.redactor.redact(&format!("{err:#}")).into_owned();
+                let error = run.redactor.redact(&render_error_chain(&err)).into_owned();
                 tracing::warn!(
                     node.id = %node.id,
                     node.kind = kind,
@@ -180,23 +180,22 @@ impl Engine {
         node: &crate::pipeline::Node,
         kind: &str,
         err: &NodeError,
-        redactor: &crate::events::Redactor,
+        redactor: &Redactor,
     ) -> DispatchOutcome {
+        let max = self.config.max_output_bytes;
         // `Display` shows only the top-level variant, so walk the chain to
         // surface the underlying cause. Redacted and capped because a
         // transport error can carry a multi-KB body and a rendered prompt.
-        let error = redactor.redact_bounded(
-            &render_error_chain(err),
-            self.config.max_output_bytes,
-            Keep::Tail,
-        );
+        let error = redactor.redact_bounded(&render_error_chain(err), max, Keep::Tail);
         tracing::warn!(
             node.id = %node.id,
             node.kind = kind,
             error = %error,
             "node execution failed",
         );
-        DispatchOutcome::failed(NodeFailure::ExecutorError { error })
+        let failure =
+            typed_agent_failure(err, redactor, max).unwrap_or(NodeFailure::ExecutorError { error });
+        DispatchOutcome::failed(failure)
     }
 
     /// A shell node that ran and exited non-zero: emit a typed
@@ -207,7 +206,7 @@ impl Engine {
         node: &crate::pipeline::Node,
         kind: &str,
         resp: NodeResponse,
-        redactor: &crate::events::Redactor,
+        redactor: &Redactor,
     ) -> DispatchOutcome {
         let exit_code = resp.output.get("exit_code").and_then(Value::as_i64);
         // `signal` is `Some(n)` exactly when the child was killed by
@@ -256,6 +255,36 @@ impl Engine {
     }
 }
 
+/// Map an agent's strictness termination to its typed wire failure. `None`
+/// means the error has no dedicated variant and stays `ExecutorError`.
+fn typed_agent_failure(err: &NodeError, redactor: &Redactor, max: usize) -> Option<NodeFailure> {
+    // `AgentError::Llm` is transparent, so a direct downcast is enough;
+    // walking `source()` would only reach the inner `LlmError`.
+    let NodeError::Execution { source, .. } = err else {
+        return None;
+    };
+    match source.downcast_ref::<AgentError>()? {
+        AgentError::IterationLimitExceeded {
+            max: max_iterations,
+        } => Some(NodeFailure::IterationLimitExceeded {
+            max_iterations: *max_iterations,
+        }),
+        AgentError::BudgetExceeded { kind } => Some(NodeFailure::BudgetExceeded {
+            budget_kind: kind.clone(),
+        }),
+        AgentError::Tool {
+            name,
+            source: ToolError::Denied { reason },
+        } => Some(NodeFailure::ToolDenied {
+            tool_name: name.clone(),
+            // Head, unlike the error chain's tail: a denial names the
+            // offending path or cwd up front.
+            reason: redactor.redact_bounded(reason, max, Keep::Head),
+        }),
+        _ => None,
+    }
+}
+
 /// Render an error with its full `source()` chain. `thiserror`'s
 /// `Display` only emits the top-level variant — for a terminal like
 /// `NodeError::Execution { source: AgentError::BudgetExceeded {..} }`
@@ -298,6 +327,9 @@ fn node_response_ok(kind: &NodeKind, resp: &NodeResponse) -> bool {
             Some(v) => {
                 if let Some(code) = v.as_i64() {
                     code == 0
+                } else if v.is_null() && resp.output.get("signal").is_some_and(Value::is_number) {
+                    // A signal-killed child has no exit code by design.
+                    false
                 } else {
                     tracing::warn!(
                         exit_code = ?v,
@@ -370,6 +402,11 @@ mod tests {
         // An `exit_code: null` payload is a contract violation (the key
         // is present but unusable) — must surface as failure rather than
         // being silently treated as success the way an absent key is.
+        // Holds the capture lock: its WARN would leak into
+        // `signal_killed_shell_does_not_warn_about_exit_code`'s global capture.
+        let _capture_lock = crate::util::trace_capture::TRACE_CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(!node_response_ok(
             &shell_kind(),
             &resp(json!({"exit_code": null, "stdout": "", "stderr": ""})),
@@ -441,11 +478,8 @@ mod tests {
         let s: String = (0u8..100).map(|i| char::from(b'a' + (i % 26))).collect();
         let cut = truncate_tail(&s, 10);
         assert!(cut.starts_with('…'), "marker missing: {cut}");
-        assert_eq!(
-            cut.chars().count(),
-            11,
-            "expected 1 marker + 10 chars: {cut}"
-        );
+        assert!(cut.len() <= 10, "tail must fit the cap: {cut}");
+        assert_eq!(cut.chars().count(), 8, "expected 1 marker + 7 chars: {cut}");
         assert!(s.ends_with(&cut[cut.char_indices().nth(1).unwrap().0..]));
     }
 
@@ -466,5 +500,94 @@ mod tests {
         // already proof of boundary safety.
         assert!(cut.starts_with('…'));
         assert!(s.ends_with(cut.trim_start_matches('…')));
+    }
+
+    #[test]
+    fn signal_killed_shell_does_not_warn_about_exit_code() {
+        // A signal-killed child has `exit_code: null` by design; the
+        // "not an integer" contract-violation WARN is noise for it.
+        use crate::util::trace_capture::{
+            TRACE_CAPTURE_LOCK, capture_drain, install_global_capture,
+        };
+        let _capture_lock = TRACE_CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let buf = install_global_capture();
+
+        let ok = node_response_ok(
+            &shell_kind(),
+            &resp(json!({"exit_code": null, "signal": 9, "stdout": "", "stderr": ""})),
+        );
+
+        let logs = capture_drain(&buf);
+        assert!(!ok, "a signal-killed shell is still a failure");
+        assert!(
+            !logs.contains("exit_code is not an integer"),
+            "spurious contract-violation WARN for a signaled child: {logs}",
+        );
+    }
+
+    #[tokio::test]
+    async fn template_render_failure_keeps_minijinja_cause() {
+        use crate::events::InMemorySink;
+        use crate::execution::scheduler::{EngineConfig, RunInputs};
+        use crate::node::NodeRegistry;
+        use crate::node::shell::ShellExecutor;
+        use crate::pipeline::schema::{Node, Pipeline};
+        use crate::pipeline::template::TemplateEngine;
+
+        let pipeline = Pipeline {
+            version: 1,
+            vars: BTreeMap::new(),
+            pass_env: Vec::new(),
+            secrets: Vec::new(),
+            agents: BTreeMap::new(),
+            mcp_servers: BTreeMap::new(),
+            nodes: vec![Node {
+                id: "bad".to_string(),
+                kind: NodeKind::Shell(ShellNode {
+                    command: "{{ env.ORNO_TEST_UNSET_VAR }}".to_string(),
+                    args: Vec::new(),
+                    stdin: None,
+                    env: BTreeMap::new(),
+                }),
+                needs: Vec::new(),
+                timeout: None,
+            }],
+        };
+        let sink = Arc::new(InMemorySink::new());
+        let mut reg = NodeRegistry::new();
+        reg.register("shell", Arc::new(ShellExecutor::default()));
+        let engine = Engine::new(
+            sink.clone(),
+            Arc::new(reg),
+            Arc::new(TemplateEngine::new()),
+            EngineConfig::default(),
+        );
+        engine
+            .run("run_test", &pipeline, RunInputs::default())
+            .await
+            .expect("engine::run returns Ok even when a node fails");
+
+        let failure = sink
+            .snapshot()
+            .into_iter()
+            .find_map(|e| match e.event {
+                Event::NodeFinished { failure, .. } => failure,
+                _ => None,
+            })
+            .expect("NodeFinished for `bad` carries a failure");
+        match failure {
+            NodeFailure::TemplateRenderFailed { error } => {
+                // `{err:#}` on a thiserror type prints only the top
+                // variant; the minijinja cause is what the operator needs.
+                assert!(error.contains(": "), "no source chain: {error}");
+                assert!(
+                    error.contains("undefined"),
+                    "minijinja cause missing: {error}"
+                );
+            },
+            other => panic!("expected TemplateRenderFailed, got {other:?}"),
+        }
     }
 }

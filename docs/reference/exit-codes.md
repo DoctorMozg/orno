@@ -8,11 +8,14 @@
 | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `0`       | Pipeline loaded and executed; the final `run_finished` event reports `ok: true`.                                                                                                   |
 | `1`       | One or more nodes reported `ok: false`; the pipeline failed to load or validate (`PipelineError`); env or secrets resolution failed; or the engine returned `Err`. |
-| `130`     | Run interrupted by SIGINT (Ctrl-C). A `run_finished` envelope with `ok: false` and `failed_nodes: ["<interrupted>"]` is emitted, record tapes are flushed best-effort, and MCP servers are drained (bounded at 5 seconds) before the process exits. |
+| `130`     | Run interrupted by SIGINT (Ctrl-C). A `run_finished` envelope with `ok: false` and `failed_nodes: ["<interrupted>"]` is emitted, record tapes are flushed and the `--record-bundle` file is assembled best-effort, and MCP servers are drained (bounded at 5 seconds) before the process exits. |
+| `143`     | Run terminated by SIGTERM (CI runners and container runtimes send it to stop a job); same drain path as SIGINT. |
+
+A second SIGINT or SIGTERM during the drain skips the rest of the graceful shutdown: `orno` stops waiting for MCP servers, kills their process groups, and exits at once. The exit code still comes from the first signal. With `--record-bundle`, an interrupted run writes the bundle from the tapes flushed so far before the MCP drain starts, so a second signal does not lose it.
 
 When a run has started, `run_finished` is emitted for every outcome above, including MCP handshake failures and `vars:` render failures. Failures that happen before the run starts (the file cannot be read, the YAML does not parse or validate, secrets do not resolve, a `--record-tape` or `--record-tool-tape` target already exists) emit no events: stdout stays empty and the error goes to stderr.
 
-`--record-tape` and `--record-tool-tape` create the file with `create_new`: an existing path is an error, not overwritten. (The `--help` text says "creates or truncates", but that wording is out of date.)
+`--record-tape` and `--record-tool-tape` create the file with `create_new`: an existing path is an error, not overwritten. A run that fails or is interrupted before the engine starts removes the record files it created, so a rerun does not trip over them. (The `--help` text says "creates or truncates", but that wording is out of date.)
 
 ## `orno replay`
 

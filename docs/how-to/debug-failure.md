@@ -25,6 +25,7 @@ echo $?
 - `0`: pipeline succeeded.
 - `1`: pipeline failed to load or validate, or any node failed.
 - `130`: interrupted by SIGINT.
+- `143`: terminated by SIGTERM.
 
 The exit code is the first signal. Next, find which node owns the failure.
 

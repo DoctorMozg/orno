@@ -14,6 +14,7 @@
 //! identically. Nothing runs live regardless: tool calls answer from the
 //! tape, MCP servers are never spawned, and shell nodes are refused.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -40,6 +41,7 @@ pub async fn run(bundle_path: &Path) -> Result<()> {
 
     let mut pipeline = pipeline::load::load_from_str(&bundle.pipeline_yaml)
         .with_context(|| "parsing pipeline from bundle")?;
+    let mut signals = super::ShutdownSignals::install();
 
     // Lifted before the entries move into the transport: the stubs need
     // each tool's recorded description and schema.
@@ -52,10 +54,12 @@ pub async fn run(bundle_path: &Path) -> Result<()> {
 
     // A tape miss surfaces as `LlmError::ReplayMiss`; there is no fallback
     // to the live API.
-    let transport: Arc<dyn LlmTransport> = Arc::new(
+    // Typed handle so unconsumed entries can be counted after the run.
+    let replay_transport = Arc::new(
         ReplayTransport::from_entries(bundle.llm_entries)
             .context("indexing LLM entries from bundle")?,
     );
+    let transport: Arc<dyn LlmTransport> = replay_transport.clone();
 
     // `secrets.*` is never resolved on replay, so the redactor is a no-op.
     let redactor = Arc::new(Redactor::default());
@@ -91,16 +95,29 @@ pub async fn run(bundle_path: &Path) -> Result<()> {
     inputs.secrets = bundle.run_inputs.secrets;
     inputs.rendered_vars = Some(bundle.run_inputs.vars);
 
-    // Nothing to flush or drain on replay, so SIGINT only closes the stream
-    // and `main` maps `Interrupted` to exit 130.
+    // Nothing to flush or drain on replay, so a signal only closes the
+    // stream and `main` maps `Interrupted` to exit 130 or 143.
+    let engine_started = Cell::new(false);
+    let engine_run = async {
+        engine_started.set(true);
+        engine.run(&run_id, &pipeline, inputs).await
+    };
     let outcome = tokio::select! {
         biased;
-        () = super::sigint_with_warning() => {
-            super::emit_interrupted(&sink, &run_id).await;
-            return Err(super::Interrupted.into());
+        sig = signals.recv() => {
+            super::emit_interrupted(&sink, &run_id, engine_started.get()).await;
+            return Err(super::Interrupted(sig).into());
         }
-        res = engine.run(&run_id, &pipeline, inputs) => res?,
+        res = engine_run => res?,
     };
+
+    let remaining = replay_transport.remaining();
+    if remaining > 0 {
+        tracing::warn!(
+            tape.remaining = remaining,
+            "replay finished with unconsumed LLM tape entries"
+        );
+    }
 
     super::finalize_run(&streaming_sink, &outcome, "replay")
 }
@@ -121,7 +138,8 @@ fn replay_tools(
     };
 
     let mut tools = Vec::new();
-    for handler in builtin_handlers(redactor, REPLAY_BODY_EXCERPT_BYTES) {
+    // Uncapped: a recorded `StateTooLarge` replays from the tape, never live.
+    for handler in builtin_handlers(redactor, usize::MAX) {
         tools.push(wrap(handler)?);
     }
 
