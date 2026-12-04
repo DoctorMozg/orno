@@ -50,6 +50,12 @@ The script pulls `orno` from GitHub Releases and drops it into `${CARGO_HOME:-$H
 
 Supported targets: `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc` (via Git Bash).
 
+On any other platform, build it from crates.io with Rust 1.95 or newer:
+
+```bash
+cargo install orno
+```
+
 ### Use as a GitHub Action
 
 Run an orno pipeline from a workflow without bringing your own binary:

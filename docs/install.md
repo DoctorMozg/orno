@@ -20,6 +20,14 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/DoctorMo
 
 The script pulls `orno` from GitHub Releases into `${CARGO_HOME:-$HOME/.cargo}/bin`. Set `ORNO_INSTALL_DIR=/path/to/bin` to change the destination or `ORNO_VERSION=v2.0.0` to pin a version. Supported targets: `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc` (via Git Bash).
 
+## Install from crates.io
+
+```bash
+cargo install orno
+```
+
+This builds the `orno` crate with Rust 1.95 or newer and puts the binary in `${CARGO_HOME:-$HOME/.cargo}/bin`. Use it on platforms without a release binary. Add `--version 2.0.0` to pin a version.
+
 ## Build from source
 
 ```bash
