@@ -403,6 +403,17 @@ mod tests {
         assert!(matches!(err, LlmError::ParseError(_)), "got {err:?}");
     }
 
+    #[test]
+    fn tool_calls_finish_reason_without_calls_or_text_is_parse_error() {
+        // The branch keys off the calls, not `finish_reason`, so a
+        // `tool_calls` stop with nothing to run must not pass as an empty reply.
+        let mut response = chat_response(genai::chat::MessageContent::default());
+        response.stop_reason = Some(StopReason::from("tool_calls".to_string()));
+        let err = chat_response_to_llm_response(response)
+            .expect_err("tool_calls stop with no calls and no text is unusable");
+        assert!(matches!(err, LlmError::ParseError(_)), "got {err:?}");
+    }
+
     #[rstest::rstest]
     #[case::zero_random_hits_floor(500, 0, 250, 250)]
     #[case::max_offset_hits_ceiling(500, 250, 500, 500)]

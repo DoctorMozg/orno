@@ -14,6 +14,7 @@
 //! identically. Nothing runs live regardless: tool calls answer from the
 //! tape, MCP servers are never spawned, and shell nodes are refused.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -96,13 +97,18 @@ pub async fn run(bundle_path: &Path) -> Result<()> {
 
     // Nothing to flush or drain on replay, so a signal only closes the
     // stream and `main` maps `Interrupted` to exit 130 or 143.
+    let engine_started = Cell::new(false);
+    let engine_run = async {
+        engine_started.set(true);
+        engine.run(&run_id, &pipeline, inputs).await
+    };
     let outcome = tokio::select! {
         biased;
         sig = signals.recv() => {
-            super::emit_interrupted(&sink, &run_id).await;
+            super::emit_interrupted(&sink, &run_id, engine_started.get()).await;
             return Err(super::Interrupted(sig).into());
         }
-        res = engine.run(&run_id, &pipeline, inputs) => res?,
+        res = engine_run => res?,
     };
 
     let remaining = replay_transport.remaining();

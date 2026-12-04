@@ -14,6 +14,7 @@ pub(crate) mod agent;
 mod secrets;
 mod transport;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -247,8 +248,7 @@ pub async fn run(path: &Path, mut flags: RunFlags) -> Result<()> {
     let (mcp_clients, mcp_tools, server_tool_names) = tokio::select! {
         biased;
         sig = signals.recv() => {
-            sink.record(Event::RunStarted { run_id: run_id.clone() }).await;
-            super::emit_interrupted(&sink, &run_id).await;
+            super::emit_interrupted(&sink, &run_id, false).await;
             return Err(super::Interrupted(sig).into());
         }
         res = spawn => res?,
@@ -259,7 +259,14 @@ pub async fn run(path: &Path, mut flags: RunFlags) -> Result<()> {
     // the expanded list. See `pipeline::load::expand_mcp_wildcards`.
     pipeline::load::expand_mcp_wildcards(&mut pipeline, &server_tool_names);
 
-    let builtin_tools = assemble_builtin_tools(&redactor, body_excerpt_max_bytes, mcp_tools);
+    // Uncapped on replay: SetState re-runs from the tape, so a write the
+    // recording accepted must not fail against a smaller live cap.
+    let set_state_max_bytes = if matches!(tool_tape, ToolTapeSource::Replay(_)) {
+        usize::MAX
+    } else {
+        body_excerpt_max_bytes
+    };
+    let builtin_tools = assemble_builtin_tools(&redactor, set_state_max_bytes, mcp_tools);
     let (builtin_tools, tool_tape_to_flush) = wrap_tool_tape(builtin_tools, tool_tape, &redactor)?;
     let loop_agent = build_loop_agent(BuildLoopAgentArgs {
         transport,
@@ -286,6 +293,13 @@ pub async fn run(path: &Path, mut flags: RunFlags) -> Result<()> {
         pipeline_yaml: &pipeline_yaml,
         run_inputs: &bundle_inputs,
     });
+    // A signal that wins before the first poll leaves the engine without a
+    // `RunStarted`, which the interrupt path then owes.
+    let engine_started = Cell::new(false);
+    let engine_run = async {
+        engine_started.set(true);
+        engine.run(&run_id, &pipeline, inputs).await
+    };
     // The select drops the engine future, so every in-flight tape entry
     // writes its tombstone before the interrupt path flushes the tapes.
     let run_end = tokio::select! {
@@ -294,13 +308,17 @@ pub async fn run(path: &Path, mut flags: RunFlags) -> Result<()> {
         // Do not propagate engine errors here — cleanup must run first
         // so MCP clients drain and the recording tape flushes even when
         // the engine terminates with a CoreError.
-        res = engine.run(&run_id, &pipeline, inputs) => RunEnd::Finished(res),
+        res = engine_run => RunEnd::Finished(res),
     };
+    // Only the MCP drain races a further signal: the stream close, tape
+    // flush and bundle write run first so a queued signal cannot skip them.
     let run_result = match run_end {
         RunEnd::Finished(res) => res,
         RunEnd::Interrupted(first) => {
+            super::emit_interrupted(&sink, &run_id, engine_started.get()).await;
+            flush_on_interrupt(tapes, bundle.as_ref());
             tokio::select! {
-                () = handle_interrupt(&sink, &run_id, &mcp_clients, tapes, bundle.as_ref()) => {},
+                () = drain_mcp_servers(&sink, &run_id, &mcp_clients) => {},
                 second = signals.recv() => tracing::warn!(
                     signal = second.name(),
                     "second signal; skipping graceful shutdown"
@@ -310,17 +328,13 @@ pub async fn run(path: &Path, mut flags: RunFlags) -> Result<()> {
         },
     };
 
-    let cleanup = async {
-        let flush_result = flush_and_assemble(tapes, bundle.as_ref());
-        // Always drain MCP children, even when the flush failed.
-        drain_mcp_servers(&sink, &run_id, &mcp_clients).await;
-        flush_result
-    };
-    let flush_result = tokio::select! {
+    // Hold a flush error until the MCP children have drained.
+    let flush_result = flush_and_assemble(tapes, bundle.as_ref());
+    tokio::select! {
         biased;
         sig = signals.recv() => return Err(super::Interrupted(sig).into()),
-        res = cleanup => res,
-    };
+        () = drain_mcp_servers(&sink, &run_id, &mcp_clients) => {},
+    }
     finish_run(&streaming_sink, run_result, flush_result)
 }
 
@@ -527,7 +541,7 @@ async fn spawn_mcp_servers(
         ) {
             Ok(cfg) => cfg,
             Err(e) => {
-                shutdown_mcp_servers(sink, run_id, &mcp_clients).await;
+                drain_mcp_servers(sink, run_id, &mcp_clients).await;
                 emit_run_lifecycle_failure(sink, run_id, Vec::new(), Vec::new()).await;
                 return Err(anyhow::Error::from(e)
                     .context(format!("rendering MCP server `{server_name}` config")));
@@ -544,7 +558,7 @@ async fn spawn_mcp_servers(
                 // so a mid-init crash never leaks live MCP subprocesses.
                 // Reuses the same shutdown sequence as the success path
                 // at the bottom of `run()`.
-                shutdown_mcp_servers(sink, run_id, &mcp_clients).await;
+                drain_mcp_servers(sink, run_id, &mcp_clients).await;
                 // No nodes ran, and `Engine::run` never will, so the CLI
                 // owns the `RunStarted` / `RunFinished { ok: false }` pair.
                 emit_run_lifecycle_failure(sink, run_id, Vec::new(), Vec::new()).await;
@@ -679,20 +693,9 @@ fn flush_and_assemble(tapes: RecordTapes<'_>, bundle: Option<&BundleTarget<'_>>)
     Ok(())
 }
 
-/// Run the shutdown-signal cleanup sequence: emit the sentinel `RunFinished`,
-/// flush both record-mode tapes and assemble the bundle (best-effort — a
-/// failure here only logs a WARN), and drain MCP servers under
-/// [`MCP_SHUTDOWN_TIMEOUT`]. The caller maps this to
-/// `Err(super::Interrupted)` so `main` can translate the sentinel into
-/// exit code 130 or 143.
-async fn handle_interrupt(
-    sink: &Arc<dyn EventSink>,
-    run_id: &str,
-    mcp_clients: &[Arc<SharedMcpClient>],
-    tapes: RecordTapes<'_>,
-    bundle: Option<&BundleTarget<'_>>,
-) {
-    super::emit_interrupted(sink, run_id).await;
+/// Flush both record-mode tapes and assemble the bundle after a shutdown
+/// signal. Best-effort: a failure here only logs a WARN.
+fn flush_on_interrupt(tapes: RecordTapes<'_>, bundle: Option<&BundleTarget<'_>>) {
     let mut flushed = true;
     if let Some(rec) = tapes.llm
         && let Err(e) = rec.flush()
@@ -719,7 +722,6 @@ async fn handle_interrupt(
         },
         None => {},
     }
-    drain_mcp_servers(sink, run_id, mcp_clients).await;
 }
 
 /// [`shutdown_mcp_servers`] bounded by [`MCP_SHUTDOWN_TIMEOUT`]. A server

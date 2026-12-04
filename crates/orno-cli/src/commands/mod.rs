@@ -153,8 +153,15 @@ impl std::error::Error for Interrupted {}
 /// can tell an interrupted run from a node failure without the exit code.
 const INTERRUPTED_FAILED_NODE: &str = "<interrupted>";
 
-/// Emit the `RunFinished` that closes the stream of an interrupted run.
-pub(crate) async fn emit_interrupted(sink: &Arc<dyn EventSink>, run_id: &str) {
+/// Emit the `RunFinished` that closes the stream of an interrupted run,
+/// preceded by `RunStarted` when the engine never got to emit one.
+pub(crate) async fn emit_interrupted(sink: &Arc<dyn EventSink>, run_id: &str, run_started: bool) {
+    if !run_started {
+        sink.record(Event::RunStarted {
+            run_id: run_id.to_string(),
+        })
+        .await;
+    }
     sink.record(Event::RunFinished {
         run_id: run_id.to_string(),
         ok: false,
@@ -187,4 +194,39 @@ pub(crate) fn finalize_run(
         bail!("{command} failed: nodes [{names}] reported ok:false");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod emit_interrupted_tests {
+    use orno_core::events::InMemorySink;
+
+    use super::*;
+
+    async fn interrupted_events(run_started: bool) -> Vec<Event> {
+        let sink = Arc::new(InMemorySink::new());
+        let dyn_sink: Arc<dyn EventSink> = sink.clone();
+        emit_interrupted(&dyn_sink, "run_x", run_started).await;
+        sink.snapshot().into_iter().map(|env| env.event).collect()
+    }
+
+    #[tokio::test]
+    async fn interrupt_before_engine_start_opens_the_stream() {
+        let events = interrupted_events(false).await;
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(matches!(events[0], Event::RunStarted { .. }), "{events:?}");
+        assert!(
+            matches!(events[1], Event::RunFinished { ok: false, .. }),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupt_after_engine_start_only_closes_the_stream() {
+        let events = interrupted_events(true).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            matches!(events[0], Event::RunFinished { ok: false, .. }),
+            "{events:?}"
+        );
+    }
 }

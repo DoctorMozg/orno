@@ -749,6 +749,62 @@ fn replay_restores_set_state_for_downstream_agent() {
 }
 
 #[test]
+fn replay_tool_tape_ignores_smaller_set_state_cap() {
+    // SetState re-runs on replay; a smaller `--stderr-tail-bytes` on the
+    // replay run must not turn a recorded write into `StateTooLarge`.
+    let pipeline = write_pipeline(SET_STATE_PIPELINE);
+    let usage =
+        serde_json::json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15});
+    let tape = write_pipeline(
+        &serde_json::json!([
+            {
+                "content": "",
+                "finish_reason": "tool_calls",
+                "usage": usage,
+                "tool_calls": [{"call_id": "c1", "fn_name": "SetState",
+                    "fn_arguments": {"key": "k", "value": "v".repeat(200)}}]
+            },
+            {"content": "a done", "finish_reason": "stop", "usage": usage},
+            {"content": "b done", "finish_reason": "stop", "usage": usage}
+        ])
+        .to_string(),
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tool_tape = dir.path().join("tools.ndjson");
+
+    orno_with_scripted_transport(tape.path())
+        .args([
+            "run",
+            pipeline.path().to_str().unwrap(),
+            "--record-tool-tape",
+        ])
+        .arg(&tool_tape)
+        .assert()
+        .success();
+
+    let output = orno_with_scripted_transport(tape.path())
+        .args([
+            "run",
+            pipeline.path().to_str().unwrap(),
+            "--replay-tool-tape",
+        ])
+        .arg(&tool_tape)
+        .args(["--stderr-tail-bytes", "16"])
+        .output()
+        .expect("spawn orno run");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success(),
+        "replayed SetState must not hit the live cap: {stdout}"
+    );
+    assert_eq!(
+        node_finished_failure(&stdout, "a"),
+        serde_json::Value::Null,
+        "{stdout}"
+    );
+}
+
+#[test]
 fn replay_missing_bundle_exits_nonzero() {
     // A non-existent bundle path is a hard error — the CLI must exit
     // non-zero and surface a readable diagnostic mentioning either the
