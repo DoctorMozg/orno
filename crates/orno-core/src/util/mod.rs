@@ -2,6 +2,7 @@
 //! to warrant their own module.
 
 pub(crate) mod child_guard;
+pub(crate) mod process_group;
 pub mod tape;
 #[cfg(test)]
 pub(crate) mod trace_capture;

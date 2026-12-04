@@ -13,9 +13,22 @@ use orno_core::pipeline::schema::McpStdioConfig;
 /// A minimal Python3 MCP server. Handles `initialize`, the
 /// `notifications/initialized` notification, `tools/list`, and `tools/call`.
 const FAKE_MCP_SCRIPT: &str = r#"
-import sys, json, os, time
+import sys, json, os, time, subprocess
 
 EXTRA = os.environ.get("FAKE_EXTRA_TOOLS") == "1"
+
+# A server helper (think `npx` -> `node`) that stays in our process group
+# but holds none of the stdio pipes, so it outlives the server's own exit.
+PID_FILE = os.environ.get("FAKE_MCP_GRANDCHILD_PID_FILE")
+if PID_FILE:
+    helper = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(PID_FILE + ".tmp", "w") as f:
+        f.write(str(helper.pid))
+    os.rename(PID_FILE + ".tmp", PID_FILE)
+
+if os.environ.get("FAKE_MCP_EXIT_BEFORE_HANDSHAKE") == "1":
+    sys.exit(1)
 
 def send(msg):
     line = json.dumps(msg)
@@ -444,6 +457,150 @@ mod http_transport {
         assert!(
             inner.contains("invalid http header name") && inner.contains("Bad Header"),
             "source error should name the offending header: {inner}"
+        );
+    }
+}
+
+// MS9: an MCP server's helpers must die with it on every client exit path.
+#[cfg(unix)]
+mod grandchild {
+    use super::{fake_server_config, python3_available};
+    use orno_core::error::McpError;
+    use orno_core::mcp::{McpClient, RmcpClient};
+    use orno_core::pipeline::schema::McpStdioConfig;
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// SIGKILLs the helper on drop so a failed assertion leaks no `sleep 300`.
+    struct ReapOnDrop(u32);
+
+    impl Drop for ReapOnDrop {
+        fn drop(&mut self) {
+            // A non-zero exit just means the helper is already gone (the passing case).
+            if let Err(e) = std::process::Command::new("kill")
+                .args(["-9", &self.0.to_string()])
+                .output()
+            {
+                eprintln!("cannot run kill for grandchild {}: {e}", self.0);
+            }
+        }
+    }
+
+    fn grandchild_config(pid_file: &Path, exit_before_handshake: bool) -> McpStdioConfig {
+        let mut cfg = fake_server_config();
+        cfg.env.insert(
+            "FAKE_MCP_GRANDCHILD_PID_FILE".to_string(),
+            pid_file.display().to_string(),
+        );
+        if exit_before_handshake {
+            cfg.env.insert(
+                "FAKE_MCP_EXIT_BEFORE_HANDSHAKE".to_string(),
+                "1".to_string(),
+            );
+        }
+        cfg
+    }
+
+    async fn read_pid(path: &Path) -> ReapOnDrop {
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse()
+            {
+                return ReapOnDrop(pid);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("grandchild pid file {} never appeared", path.display());
+    }
+
+    /// True once `pid` has no `ps` row or is a zombie (reaping is up to init).
+    async fn pid_gone(pid: u32) -> bool {
+        for _ in 0..100 {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .expect("ps available");
+            let stat = String::from_utf8_lossy(&out.stdout);
+            if !out.status.success() || stat.trim().is_empty() || stat.trim().starts_with('Z') {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn stdio_shutdown_kills_grandchild() {
+        if !python3_available() {
+            eprintln!("skipping mcp_fake: python3 not available");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("grandchild.pid");
+
+        let mut client =
+            RmcpClient::new_stdio("fake".to_string(), &grandchild_config(&pid_file, false));
+        client.initialize().await.expect("initialize");
+        let helper = read_pid(&pid_file).await;
+
+        client.shutdown().await.expect("shutdown");
+
+        assert!(
+            pid_gone(helper.0).await,
+            "grandchild {} still alive after clean shutdown",
+            helper.0
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_client_kills_grandchild() {
+        if !python3_available() {
+            eprintln!("skipping mcp_fake: python3 not available");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("grandchild.pid");
+
+        let mut client =
+            RmcpClient::new_stdio("fake".to_string(), &grandchild_config(&pid_file, false));
+        client.initialize().await.expect("initialize");
+        let helper = read_pid(&pid_file).await;
+
+        drop(client);
+
+        // pid_gone yields to the runtime, so any drop-spawned cleanup task runs.
+        assert!(
+            pid_gone(helper.0).await,
+            "grandchild {} still alive after client drop",
+            helper.0
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_failure_kills_grandchild() {
+        if !python3_available() {
+            eprintln!("skipping mcp_fake: python3 not available");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("grandchild.pid");
+
+        let mut client =
+            RmcpClient::new_stdio("fake".to_string(), &grandchild_config(&pid_file, true));
+        let err = client
+            .initialize()
+            .await
+            .expect_err("server exits before answering initialize");
+        let helper = read_pid(&pid_file).await;
+
+        assert!(
+            matches!(err, McpError::HandshakeFailed { .. }),
+            "expected HandshakeFailed, got: {err:?}"
+        );
+        assert!(
+            pid_gone(helper.0).await,
+            "grandchild {} still alive after failed handshake",
+            helper.0
         );
     }
 }

@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
-use tracing::{debug, warn};
+use tracing::warn;
 
 /// Pipe drain buffer size. Fits a typical pipe buffer (64 KiB on Linux,
 /// 16 KiB on macOS) so the child rarely blocks waiting for the reader.
@@ -167,17 +167,8 @@ impl ChildGuard {
 
     #[cfg(unix)]
     fn kill_group(&self) {
-        let Some(pgid) = self.pgid else { return };
-        // ESRCH just means every member already exited.
-        if let Err(err) = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL)
-            && err != rustix::io::Errno::SRCH
-        {
-            warn!(process.pgid = pgid.as_raw_nonzero().get(), error = %err, "killing process group failed");
-        } else {
-            debug!(
-                process.pgid = pgid.as_raw_nonzero().get(),
-                "sent SIGKILL to process group"
-            );
+        if let Some(pgid) = self.pgid {
+            super::process_group::kill_process_group(pgid);
         }
     }
 

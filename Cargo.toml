@@ -97,6 +97,11 @@ rmcp = { version = "3.10", default-features = false, features = [
     "macros",
 ] }
 
+# Runs each stdio MCP server as a process-group leader so rmcp's shutdown
+# signals and orno's group SIGKILL reach grandchildren (`npx` -> `node`).
+# Already in the tree via rmcp; this adds no new version.
+process-wrap = { version = "10", default-features = false, features = ["tokio1", "process-group", "kill-on-drop"] }
+
 # Replay tape keying. A 256-bit hash of the rendered prompt plus the
 # provider+model pair indexes `ReplayTransport`'s in-memory map.
 blake3 = "1"

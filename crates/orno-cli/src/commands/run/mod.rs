@@ -76,8 +76,8 @@ type McpSpawn = (
 /// Maximum time spent draining MCP servers after SIGINT before the
 /// SIGINT branch returns and lets `main` translate `Interrupted` into
 /// exit code 130. Bounded so a hung MCP child cannot indefinitely
-/// delay the operator's cancel; the OS reaps any stragglers when the
-/// parent exits.
+/// delay the operator's cancel; a hung server's process group gets
+/// `SIGKILL` when the client drops.
 const MCP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Mutex-guarded wrapper that lets the orchestrator hold a single MCP
