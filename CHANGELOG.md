@@ -25,6 +25,8 @@ once the first tagged release ships.
   leaks its head.
 - The `tools` block of an LLM tape entry is redacted like the request it
   is keyed on.
+- Two secrets that share bytes (one ends where the other begins) are
+  redacted as one span; before, the second one's tail stayed visible.
 - `mcp_server_crashed` reasons are redacted, and the `auth: basic`
   rejection for an HTTP MCP server no longer echoes the rendered `url`,
   which can carry userinfo or a templated secret.
@@ -67,7 +69,10 @@ once the first tagged release ships.
   WebFetch in `allowed_tools` no longer match on replay. Re-record them.
 - **Breaking:** the Ollama provider talks to the native `/api/chat` route.
   The endpoint is `http://host:port/`, and a trailing `/v1` on
-  `OLLAMA_HOST` is stripped.
+  `OLLAMA_HOST` is stripped. `OLLAMA_HOST` is read like the `ollama` CLI
+  reads it: an empty value means the default, and a schemeless host
+  without a port gets 11434 instead of 80. The remote-host warning logs
+  the host name only, never userinfo from the value.
 - **Breaking:** a tape entry can carry `outcome.kind: cancelled` for an
   LLM call dropped by a node `timeout:` or an interrupt. Replay holds that
   call open, so the node's own `timeout:` reproduces the recorded
@@ -84,8 +89,9 @@ once the first tagged release ships.
   `[d/2, d]`.
 - `orno replay` warns on stderr when the LLM tape has entries left over
   after the run.
-- New dependency: `process-wrap` (already in the tree through `rmcp`).
-  Each stdio MCP server runs as a process-group leader so shutdown reaches
+- New direct dependency: `process-wrap`, which `rmcp`'s child-process
+  transport pulled in before; orno now spawns stdio servers itself. Each
+  stdio MCP server runs as a process-group leader so shutdown reaches
   grandchildren such as `npx` -> `node`.
 
 ### Fixed
@@ -123,7 +129,12 @@ once the first tagged release ships.
   or is interrupted before the engine starts removes the record files it
   created, so a rerun does not fail on an existing path.
 - Stdio MCP servers and their children are killed as a process group on
-  shutdown and on error paths instead of being left orphaned.
+  shutdown and on error paths instead of being left orphaned. A server that
+  exits mid-run stays unreaped until its group is killed at shutdown, so the
+  kill cannot reach an unrelated process that reused its pid. On shutdown a
+  server gets 1 s to exit after its stdin closes and 1 s after `SIGTERM`.
+- On FreeBSD, DragonFly and NetBSD, a symlink refused at open is a
+  `Denied` tool error, as on Linux and macOS, not an I/O error.
 - `template_render_failed` keeps the MiniJinja cause in its `error` text.
 - Excerpts (`stderr_tail`, `body_excerpt`) never exceed the byte cap; the
   `…` marker now counts against it.
