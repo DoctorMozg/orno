@@ -192,9 +192,17 @@ The canonical JSON Schema lives at `schemas/pipeline.schema.json` and is regener
 
 ## License
 
-orno is licensed AGPL-3.0-only. Contributions are accepted under the same license. By submitting a PR you agree your contribution is licensed under AGPL-3.0-only and that you have the right to submit it.
+orno is dual-licensed: AGPL-3.0-only for everyone, plus a commercial license sold by the maintainer (see [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md)).
 
-For commercial licensing, see [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md).
+To keep the commercial option possible, every contributor signs the [Contributor License Agreement](CLA.md) once before their first PR is merged. You keep the copyright in your work; the CLA grants the maintainer a license to distribute it under the AGPL-3.0 and under other terms, including the commercial license.
+
+Signing happens on the PR itself. The `cla` check posts a comment on your first PR; reply with:
+
+```text
+I have read the CLA Document and I hereby sign the CLA
+```
+
+The check turns green and stays green for your later PRs. If you are contributing on behalf of a company, or cannot sign through GitHub, email the address in [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md) before opening the PR.
 
 ## Security
 
