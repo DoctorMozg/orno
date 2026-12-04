@@ -111,19 +111,29 @@ impl ToolHandler for EditHandler {
 fn read_for_edit(path: &Path) -> Result<String, ToolError> {
     let io_failure = |e: std::io::Error| ToolError::from_io("Edit", &path.display().to_string(), e);
     let mut file = open_nofollow("Edit", path)?;
+    let too_large = |len: u64| ToolError::Recoverable {
+        name: "Edit".to_string(),
+        kind: RecoverableKind::InvalidData,
+        message: format!(
+            "{} is {len} bytes; Edit refuses files over {MAX_FILE_BYTES} bytes",
+            path.display(),
+        ),
+    };
     let len = file.metadata().map_err(io_failure)?.len();
     if len > MAX_FILE_BYTES {
-        return Err(ToolError::Recoverable {
-            name: "Edit".to_string(),
-            kind: RecoverableKind::InvalidData,
-            message: format!(
-                "{} is {len} bytes; Edit refuses files over {MAX_FILE_BYTES} bytes",
-                path.display(),
-            ),
-        });
+        return Err(too_large(len));
     }
+    // The file can grow (or be a FIFO reporting size 0) after the metadata
+    // check, so the read itself is bounded too.
     let mut content = String::new();
-    file.read_to_string(&mut content).map_err(io_failure)?;
+    file.by_ref()
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_string(&mut content)
+        .map_err(io_failure)?;
+    let read = content.len() as u64;
+    if read > MAX_FILE_BYTES {
+        return Err(too_large(read));
+    }
     Ok(content)
 }
 

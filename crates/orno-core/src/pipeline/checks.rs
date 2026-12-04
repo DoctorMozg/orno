@@ -275,7 +275,7 @@ fn validate_tool(
         }
     } else if let Some(rest) = tool.strip_prefix("mcp.") {
         match rest.split_once('.') {
-            Some((server, name)) if !server.is_empty() && !name.is_empty() => {
+            Some((server, name)) if !server.is_empty() && !name.split('.').any(str::is_empty) => {
                 if pipeline.mcp_servers.contains_key(server) {
                     // The server runs out of process, so its effects are unknown
                     // and gated like Bash.

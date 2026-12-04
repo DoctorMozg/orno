@@ -184,7 +184,10 @@ impl Redactor {
     #[must_use]
     pub(crate) fn redact_capped(&self, s: &str, cap: usize) -> String {
         if s.len() <= cap {
-            return self.redact(s).into_owned();
+            // A 1-2 byte secret redacts to the longer `***`, so bound this path too.
+            let mut out = self.redact(s).into_owned();
+            out.truncate(out.floor_char_boundary(cap));
+            return out;
         }
         let mut cut = s.floor_char_boundary(cap);
         if let Some(ac) = self.ac.as_ref() {
@@ -544,6 +547,13 @@ mod tests {
     fn redact_capped_without_secrets_floors_to_a_char_boundary() {
         let out = Redactor::default().redact_capped(&"é".repeat(8), 5);
         assert_eq!(out, "éé");
+    }
+
+    #[test]
+    fn redact_capped_bounds_marker_longer_than_short_secret() {
+        let out = redactor_with(&[("k", "ab")]).redact_capped("ab", 2);
+        assert!(out.len() <= 2, "{out}");
+        assert!(!out.contains("ab"), "{out}");
     }
 
     #[test]

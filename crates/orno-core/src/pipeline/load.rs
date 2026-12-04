@@ -401,6 +401,8 @@ mod tests {
     #[rstest::rstest]
     #[case::empty_tool("mcp.srv.")]
     #[case::empty_server("mcp..x")]
+    #[case::empty_trailing_tool_segment("mcp.srv.a.")]
+    #[case::empty_inner_tool_segment("mcp.srv..x")]
     fn mcp_reference_with_empty_segment_rejected(#[case] tool: &str) {
         let p = pipeline_with_mcp_agent(tool, base_policy(true, true));
         let msg = validation_message(&p);
