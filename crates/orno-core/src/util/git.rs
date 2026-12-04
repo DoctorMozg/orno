@@ -1,0 +1,93 @@
+//! Runs the `git` binary for executors that manage worktrees: argv only,
+//! never a shell, with the scrubbed environment and process-group
+//! supervision commands get.
+
+use std::path::Path;
+
+use tokio::process::Command;
+
+use super::child_guard::{ChildGuard, Finished};
+use crate::node::shell::SAFE_ENV_VARS;
+
+/// Enough for any git message these calls produce.
+const CAPTURE_BYTES: usize = 1024 * 1024;
+
+/// What a finished `git` invocation printed.
+#[derive(Debug)]
+pub(crate) struct GitOutput {
+    pub(crate) success: bool,
+    /// The exit status as the platform prints it, for error messages.
+    pub(crate) status: String,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+}
+
+/// Run `git -C <dir> <args…>` to completion.
+///
+/// A non-zero exit is not an error here; the caller decides what it means.
+///
+/// Errors: `std::io::Error` when `git` cannot be started or supervised.
+pub(crate) async fn run(dir: &Path, args: &[&str]) -> std::io::Result<GitOutput> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir).args(args).env_clear();
+    // `GIT_DIR` and friends from an outer hook would redirect `-C`, so the
+    // environment is rebuilt from the same allowlist commands get.
+    for name in SAFE_ENV_VARS {
+        if let Ok(value) = std::env::var(name) {
+            cmd.env(name, value);
+        }
+    }
+    let finished = ChildGuard::spawn(&mut cmd, None)?
+        .run_capped_within(CAPTURE_BYTES, None)
+        .await?;
+    let Finished::Exited(done) = finished else {
+        return Err(std::io::Error::other("git was cut off by a time limit"));
+    };
+    Ok(GitOutput {
+        success: done.status.success(),
+        status: done.status.to_string(),
+        stdout: String::from_utf8_lossy(&done.stdout.bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&done.stderr.bytes).into_owned(),
+    })
+}
+
+/// A scratch repository with one commit, for tests that run real git.
+#[cfg(test)]
+pub(crate) mod test_repo {
+    use std::path::Path;
+    use std::process::Command;
+
+    use tempfile::TempDir;
+
+    /// `git init` with a local identity and one commit on `main`.
+    pub(crate) fn init() -> TempDir {
+        let dir = TempDir::new().expect("tempdir");
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        git(dir.path(), &["config", "user.name", "orno test"]);
+        git(
+            dir.path(),
+            &["config", "user.email", "orno@example.invalid"],
+        );
+        git(dir.path(), &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.path().join("a.txt"), "one\n").expect("write");
+        git(dir.path(), &["add", "a.txt"]);
+        git(dir.path(), &["commit", "-q", "-m", "first"]);
+        dir
+    }
+
+    /// Run git in `dir` and return trimmed stdout; panics on failure.
+    pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+}

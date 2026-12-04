@@ -46,12 +46,13 @@ impl GitSpec {
     }
 
     /// Checks that `repo`, resolved against `base`, lies inside a git work
-    /// tree. Looks for a `.git` entry upward instead of running `git`, so
-    /// it needs no binary. Runs at run start, not at validation, because
-    /// `orno validate` must work where the repository is absent.
+    /// tree, and returns its canonical path. Looks for a `.git` entry upward
+    /// instead of running `git`, so it needs no binary. Runs at run start,
+    /// not at validation, because `orno validate` must work where the
+    /// repository is absent.
     ///
     /// Errors: `PipelineError::Validation` naming `git.repo` and the path.
-    pub fn check_repo(&self, base: &Path) -> Result<(), PipelineError> {
+    pub fn check_repo(&self, base: &Path) -> Result<PathBuf, PipelineError> {
         let path = base.join(&self.repo);
         let resolved = path.canonicalize().map_err(|e| {
             PipelineError::Validation(format!(
@@ -60,7 +61,7 @@ impl GitSpec {
             ))
         })?;
         if resolved.ancestors().any(|dir| dir.join(".git").exists()) {
-            return Ok(());
+            return Ok(resolved);
         }
         Err(PipelineError::Validation(format!(
             "git.repo `{}` is not inside a git work tree",

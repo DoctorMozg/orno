@@ -18,14 +18,14 @@ pub enum Event {
     NodeStarted {
         run_id: String,
         node_id: String,
-        /// `"agent"` or `"cmd"`. Lets downstream consumers filter on kind
+        /// `"agent"`, `"cmd"` or `"worktree"`. Lets downstream consumers filter on kind
         /// without re-reading the pipeline.
         node_kind: String,
     },
     NodeFinished {
         run_id: String,
         node_id: String,
-        /// `"agent"` or `"cmd"`.
+        /// `"agent"`, `"cmd"` or `"worktree"`.
         node_kind: String,
         ok: bool,
         /// Populated only when `ok: false`; encodes *why* the node
@@ -128,6 +128,22 @@ pub enum Event {
         /// Why the run failed; absent on success and on interrupt.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<RunFailure>,
+        /// Paths of worktrees this run created and left in place: all of
+        /// them when the run failed, or those whose removal failed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        kept_worktrees: Vec<String>,
+    },
+    /// Emitted by a `ctx.worktree.create` call once git has made the
+    /// worktree. `path` is absolute; `base_sha` is the commit `base`
+    /// resolved to, so a later move of `base` changes nothing.
+    WorktreeCreated {
+        run_id: String,
+        node_id: String,
+        name: String,
+        path: String,
+        branch: String,
+        base: String,
+        base_sha: String,
     },
     /// Emitted at the start of a subagent dispatch, before the child
     /// `LoopAgent::run` is entered. `parent_node_id` is the
@@ -327,7 +343,8 @@ macro_rules! node_id_field {
             | Self::McpToolCallSent { node_id, .. }
             | Self::McpToolCallCompleted { node_id, .. }
             | Self::NodeOutputTruncated { node_id, .. }
-            | Self::HistoryCompacted { node_id, .. } => Some(node_id),
+            | Self::HistoryCompacted { node_id, .. }
+            | Self::WorktreeCreated { node_id, .. } => Some(node_id),
             Self::SubagentStarted { parent_node_id, .. }
             | Self::SubagentCompleted { parent_node_id, .. }
             | Self::SubagentFailed { parent_node_id, .. }

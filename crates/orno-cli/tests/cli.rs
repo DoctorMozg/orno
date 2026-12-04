@@ -173,7 +173,7 @@ fn run_emits_lifecycle_events() {
         .map(|e| e["seq"].as_u64().expect("seq"))
         .collect();
     assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
-    assert_eq!(events[0]["schema_version"], 6);
+    assert_eq!(events[0]["schema_version"], 7);
 }
 
 #[test]

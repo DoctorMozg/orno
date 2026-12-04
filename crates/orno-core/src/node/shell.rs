@@ -33,7 +33,8 @@ pub const DEFAULT_MAX_NODE_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 /// Allowlist of environment variable names propagated from the orno
 /// process into a shell node child. Everything else is stripped by
 /// `env_clear()` to prevent API keys and MCP bearer tokens from leaking.
-const SAFE_ENV_VARS: &[&str] = &["PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL", "TERM"];
+pub(crate) const SAFE_ENV_VARS: &[&str] =
+    &["PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL", "TERM"];
 
 /// [`NodeExecutor`] for shell calls: runs the command with a
 /// scrubbed environment and captures each output stream up to a cap.

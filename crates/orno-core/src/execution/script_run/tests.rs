@@ -147,6 +147,22 @@ pub(super) struct TapeSetup {
     pub(super) replay: Option<ReplayTape>,
     pub(super) redactor: Option<Arc<Redactor>>,
     pub(super) bwrap: Option<Arc<crate::sandbox::Bwrap>>,
+    /// Registers a worktree executor over this repository.
+    pub(super) repo: Option<std::path::PathBuf>,
+}
+
+fn test_recorder(path: &std::path::Path, inner: Arc<InMemorySink>) -> Arc<TapeRecorder> {
+    let header = TapeHeader {
+        format_version: TAPE_FORMAT_VERSION,
+        script: ScriptRef {
+            path: "pipeline.js".to_string(),
+            blake3: "0".repeat(64),
+        },
+        run_id: "run_test".to_string(),
+        clock_ms: 1_700_000_000_000.0,
+        env: BTreeMap::new(),
+    };
+    TapeRecorder::create(path, header, inner).expect("recording is created")
 }
 
 pub(super) async fn run_script_with(
@@ -156,19 +172,10 @@ pub(super) async fn run_script_with(
     setup: TapeSetup,
 ) -> Finished {
     let memory = Arc::new(InMemorySink::new());
-    let recorder = setup.record_to.as_deref().map(|path| {
-        let header = TapeHeader {
-            format_version: TAPE_FORMAT_VERSION,
-            script: ScriptRef {
-                path: "pipeline.js".to_string(),
-                blake3: "0".repeat(64),
-            },
-            run_id: "run_test".to_string(),
-            clock_ms: 1_700_000_000_000.0,
-            env: BTreeMap::new(),
-        };
-        TapeRecorder::create(path, header, memory.clone()).expect("recording is created")
-    });
+    let recorder = setup
+        .record_to
+        .as_deref()
+        .map(|path| test_recorder(path, memory.clone()));
     let sink: Arc<dyn EventSink> = match &recorder {
         Some(recorder) => recorder.clone(),
         None => memory.clone(),
@@ -182,6 +189,15 @@ pub(super) async fn run_script_with(
         "agent",
         Arc::new(AgentExecutor::with_defaults(transport, sink.clone())),
     );
+    if let Some(repo) = setup.repo {
+        registry.register(
+            "worktree",
+            Arc::new(crate::node::worktree::WorktreeExecutor::new(
+                repo,
+                sink.clone(),
+            )),
+        );
+    }
     let config = RunnerConfig {
         max_parallel_calls: max_parallel,
         ..RunnerConfig::default()

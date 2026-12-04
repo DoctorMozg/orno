@@ -5,7 +5,7 @@ expression: done.events
 - event:
     run_id: run_test
     type: run_started
-  schema_version: 6
+  schema_version: 7
   seq: 1
   timestamp: "<timestamp>"
 - event:
@@ -13,7 +13,7 @@ expression: done.events
     node_kind: cmd
     run_id: run_test
     type: node_started
-  schema_version: 6
+  schema_version: 7
   seq: 2
   timestamp: "<timestamp>"
 - event:
@@ -27,7 +27,7 @@ expression: done.events
     ok: false
     run_id: run_test
     type: node_finished
-  schema_version: 6
+  schema_version: 7
   seq: 3
   timestamp: "<timestamp>"
 - event:
@@ -43,6 +43,6 @@ expression: done.events
       timed_out: false
     run_id: run_test
     type: run_finished
-  schema_version: 6
+  schema_version: 7
   seq: 4
   timestamp: "<timestamp>"

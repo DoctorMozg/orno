@@ -67,6 +67,25 @@ interface CmdCallOptions {
   timeout_secs?: number;
 }
 
+interface WorktreeCreateOptions {
+  /** One plain path component: letters, digits, `.`, `_`, `-`; not `.` or `..`, no leading `-`. Unique within the run. */
+  name: string;
+  /** Any revision git resolves to a commit. Defaults to `"HEAD"`. */
+  base?: string;
+}
+
+/** A checkout of the `git.repo` on its own branch, made by `ctx.worktree.create`. */
+interface Worktree {
+  name: string;
+  /** Absolute path, inside the repository's git directory. */
+  path: string;
+  /** `orno/<run id>/<name>`. */
+  branch: string;
+  base: string;
+  /** The commit `base` resolved to when the worktree was made. */
+  base_sha: string;
+}
+
 interface TokenUsage {
   /** Input tokens across the call and its subagents. */
   input_tokens: number;
@@ -110,7 +129,8 @@ type BudgetKind =
   | "cost"
   | "agent_calls"
   | "cmd_calls"
-  | "wall_clock";
+  | "wall_clock"
+  | "worktrees";
 
 /**
  * Why an agent or command call rejected, by `kind`. Its `name` is
@@ -160,6 +180,14 @@ interface RunContext {
   readonly cmd: Readonly<
     Record<string, (args?: string[], options?: CmdCallOptions) => Promise<CmdResult>>
   >;
+  /**
+   * Present when `plan()` declares a `git` block. Each worktree counts
+   * against `git.max_worktrees`. A run that succeeds removes its worktrees; a
+   * failed run keeps them and lists them in `run_finished.kept_worktrees`.
+   */
+  readonly worktree?: {
+    create(options: WorktreeCreateOptions): Promise<Worktree>;
+  };
 }
 
 interface SandboxSpec {

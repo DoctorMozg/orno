@@ -174,14 +174,27 @@
     });
   };
 
-  const makeRunCtx = (env, runId, agents, commands) => {
+  // `base` is resolved here so the same call hashes the same on every run.
+  const worktreeCreate = async (opts) => {
+    const where = "ctx.worktree.create";
+    const o = checkOpts(where, opts, ["name", "base"]);
+    if (typeof o.name !== "string") throw new TypeError(`${where}: name must be a string`);
+    if (o.base !== undefined && typeof o.base !== "string") {
+      throw new TypeError(`${where}: base must be a string`);
+    }
+    return dispatch("worktree", "worktree", { name: o.name, base: o.base ?? "HEAD" });
+  };
+
+  const makeRunCtx = (env, runId, agents, commands, worktrees) => {
     const base = makeCtx(env, runId);
-    return Object.freeze({
+    const ctx = {
       env: base.env,
       run: base.run,
       agent: known("agent", agents, agentCall),
       cmd: known("cmd", commands, cmdCall),
-    });
+    };
+    if (worktrees) ctx.worktree = Object.freeze({ create: worktreeCreate });
+    return Object.freeze(ctx);
   };
 
   const describe = (error) => {

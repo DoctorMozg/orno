@@ -67,8 +67,8 @@ pub(crate) fn build_host<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<O
     Ok(host)
 }
 
-/// `host.dispatch(id, kind, name, seq, payloadJson)`: hands one `ctx.agent` /
-/// `ctx.cmd` call to the run's owner.
+/// `host.dispatch(id, kind, name, seq, payloadJson)`: hands one `ctx.agent`,
+/// `ctx.cmd` or `ctx.worktree` call to the run's owner.
 fn dispatch_function<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Function<'js>> {
     let calls = Rc::clone(state);
     Function::new(
@@ -78,12 +78,13 @@ fn dispatch_function<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Funct
             let Some(link) = link.as_ref() else {
                 return Err(Exception::throw_message(
                     &ctx,
-                    "ctx.agent and ctx.cmd can only be called while run() executes",
+                    "ctx calls can only be made while run() executes",
                 ));
             };
             let kind = match kind.as_str() {
                 "agent" => HostKind::Agent,
                 "cmd" => HostKind::Cmd,
+                "worktree" => HostKind::Worktree,
                 other => {
                     return Err(Exception::throw_message(
                         &ctx,

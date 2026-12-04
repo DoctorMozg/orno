@@ -8,6 +8,7 @@
 pub mod agent;
 pub mod registry;
 pub mod shell;
+pub mod worktree;
 
 pub use registry::NodeRegistry;
 
@@ -31,6 +32,7 @@ use crate::sandbox::SandboxSpec;
 pub enum NodeRequest {
     Agent(Box<AgentNodeRequest>),
     Shell(ShellNodeRequest),
+    Worktree(WorktreeNodeRequest),
 }
 
 /// Runtime payload of an agent call. The runner resolves the agent's name
@@ -125,6 +127,15 @@ pub struct ShellNodeRequest {
     pub sandbox: Option<SandboxSpec>,
 }
 
+/// A `ctx.worktree.create` call. `name` is checked by the executor, not
+/// trusted from the script.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeNodeRequest {
+    pub name: String,
+    /// Any revision git resolves to a commit, such as `HEAD` or a branch.
+    pub base: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeResponse {
     pub node_id: String,
@@ -143,4 +154,12 @@ pub trait NodeExecutor: Send + Sync {
         id: &str,
         req: NodeRequest,
     ) -> Result<NodeResponse, NodeError>;
+
+    /// Called once when a run ends, after every call has settled. An
+    /// executor that leaves things behind (worktrees) cleans up after a run
+    /// that succeeded; `run_ok` is `false` otherwise and it keeps them.
+    /// Returns what it left in place, as paths, for `run_finished`.
+    async fn end_run(&self, _run_id: &str, _run_ok: bool) -> Vec<String> {
+        Vec::new()
+    }
 }

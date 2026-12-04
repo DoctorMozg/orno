@@ -13,6 +13,7 @@ use crate::events::redactor::Keep;
 use crate::events::{Event, EventSink, NodeFailure, Redactor};
 use crate::node::{
     AgentNodeRequest, NodeExecutor, NodeRegistry, NodeRequest, NodeResponse, ShellNodeRequest,
+    WorktreeNodeRequest,
 };
 use crate::pipeline::PipelineSpec;
 use crate::script::{HostCall, HostKind};
@@ -79,11 +80,13 @@ impl CallEnv {
     /// Hash of what the script asked for and of the declared config it asks
     /// under. With the node id it identifies a call across runs.
     pub(super) fn request_hash(&self, call: &HostCall) -> String {
-        let section = match call.kind {
-            HostKind::Agent => "agents",
-            HostKind::Cmd => "commands",
+        // A worktree call is bound to the repository, not to a budget the
+        // user may raise to resume a run that ran out of worktrees.
+        let config = match call.kind {
+            HostKind::Agent => &self.plan_value["agents"][&call.name],
+            HostKind::Cmd => &self.plan_value["commands"][&call.name],
+            HostKind::Worktree => &self.plan_value["git"]["repo"],
         };
-        let config = &self.plan_value[section][&call.name];
         let request = json!([call.kind.as_str(), call.name, call.payload, config]);
         blake3::hash(canonical_json(&request).as_bytes())
             .to_hex()
@@ -142,6 +145,30 @@ impl CallEnv {
         match call.kind {
             HostKind::Agent => self.run_agent(call, &node_id, &exec).await,
             HostKind::Cmd => self.run_cmd(call, &node_id, &exec).await,
+            HostKind::Worktree => self.run_worktree(call, &node_id, &exec).await,
+        }
+    }
+
+    async fn run_worktree(
+        &self,
+        call: &HostCall,
+        node_id: &str,
+        exec: &Arc<dyn NodeExecutor>,
+    ) -> CallOutput {
+        let request = NodeRequest::Worktree(WorktreeNodeRequest {
+            name: call.payload["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            base: call.payload["base"].as_str().unwrap_or("HEAD").to_string(),
+        });
+        match exec.execute(&self.run_id, node_id, request).await {
+            Ok(resp) => CallOutput {
+                failure: None,
+                js: Ok(resp.output),
+                usage: CallUsage::default(),
+            },
+            Err(err) => CallOutput::rejected(self.executor_failure(node_id, "worktree", &err)),
         }
     }
 
@@ -386,6 +413,7 @@ fn executor_key(kind: HostKind) -> &'static str {
     match kind {
         HostKind::Agent => "agent",
         HostKind::Cmd => "shell",
+        HostKind::Worktree => "worktree",
     }
 }
 

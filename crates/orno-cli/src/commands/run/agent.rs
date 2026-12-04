@@ -47,9 +47,13 @@ pub(super) fn prepare_sandboxes(spec: &mut PipelineSpec) -> Result<Option<Arc<Bw
 pub(crate) fn build_registry(
     loop_agent: Arc<LoopAgent>,
     shell: Arc<dyn NodeExecutor>,
+    worktree: Option<Arc<dyn NodeExecutor>>,
 ) -> Arc<NodeRegistry> {
     let mut registry = NodeRegistry::new();
     registry.register("shell", shell);
+    if let Some(worktree) = worktree {
+        registry.register("worktree", worktree);
+    }
     let agent: Arc<dyn Agent> = loop_agent;
     registry.register("agent", Arc::new(AgentExecutor::from_agent(agent)));
     Arc::new(registry)

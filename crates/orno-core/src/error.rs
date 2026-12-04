@@ -33,6 +33,9 @@ pub enum CoreError {
 
     #[error(transparent)]
     Sandbox(#[from] SandboxError),
+
+    #[error(transparent)]
+    Worktree(#[from] WorktreeError),
 }
 
 /// Why a pipeline spec cannot be used.
@@ -192,6 +195,39 @@ pub enum NodeError {
         id: String,
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
+    },
+}
+
+/// Why `ctx.worktree.create` could not make a worktree.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum WorktreeError {
+    /// The name is not a single safe path and ref component.
+    #[error("invalid worktree name `{name}`: {reason}")]
+    InvalidName { name: String, reason: &'static str },
+
+    /// The base would be read by git as an option, not a revision.
+    #[error("invalid worktree base `{base}`: it must not start with `-`")]
+    InvalidBase { base: String },
+
+    /// A worktree of this run already holds the name.
+    #[error("worktree `{name}` already exists in this run at `{path}`")]
+    AlreadyExists { name: String, path: String },
+
+    /// A `git` invocation exited non-zero. `stderr` is git's own message.
+    #[error("`git {args}` failed ({status}): {stderr}")]
+    Git {
+        args: String,
+        status: String,
+        stderr: String,
+    },
+
+    /// `git` could not be started, or the filesystem refused.
+    #[error("{context}")]
+    Io {
+        context: String,
+        #[source]
+        source: std::io::Error,
     },
 }
 

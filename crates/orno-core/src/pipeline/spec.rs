@@ -121,6 +121,15 @@ impl PipelineSpec {
         validate_commands(&self.commands, &mut errors);
         if let Some(git) = &self.git {
             git.validate(&mut errors);
+            // Its calls are the node ids `worktree#<n>`; a command or agent
+            // of that name would share them.
+            if self.agents.contains_key("worktree") || self.commands.contains_key("worktree") {
+                errors.push(
+                    "`worktree` names `ctx.worktree` once `git` is declared; \
+                     rename the agent or command"
+                        .to_string(),
+                );
+            }
         }
         checks::validate_mcp_servers(&self.mcp_servers, &mut errors);
         checks::validate_agents(&self.agents, &self.mcp_servers, &mut errors);
@@ -698,6 +707,17 @@ mod tests {
     fn bad_git_block_is_rejected(#[case] git: Value, #[case] needle: &str) {
         let err = parse(with_git(git)).expect_err("bad git block");
         assert!(err.contains("git") && err.contains(needle), "{err}");
+    }
+
+    #[test]
+    fn a_command_named_worktree_clashes_with_ctx_worktree_only_under_git() {
+        let mut value = with_git(json!({"repo": ".", "max_worktrees": 1}));
+        value["commands"] = json!({ "worktree": {"argv": ["t"]} });
+        let err = parse(value.clone()).expect_err("reserved name");
+        assert!(err.contains("`worktree`"), "{err}");
+
+        value.as_object_mut().expect("object").remove("git");
+        parse(value).expect("without git the name is free");
     }
 
     #[test]

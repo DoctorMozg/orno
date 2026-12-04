@@ -1,0 +1,353 @@
+//! Worktree node executor: gives a call its own checkout of the repository
+//! the spec's `git` block names.
+//!
+//! Worktrees live under `<git-common-dir>/orno-worktrees/<run_id>/<name>`, so
+//! they stay out of `git status` and out of tools that walk the file tree.
+//! The directory is also the executor's only record of what a run created:
+//! a resumed run, whose first calls are answered from a recording, still
+//! finds the worktrees an earlier attempt left there.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::json;
+use tokio::sync::Mutex;
+use tracing::{debug, info, instrument, warn};
+
+use crate::error::{NodeError, WorktreeError};
+use crate::events::{Event, EventSink};
+use crate::util::git;
+
+use super::{NodeExecutor, NodeRequest, NodeResponse, WorktreeNodeRequest};
+
+/// [`NodeExecutor`] for `ctx.worktree.create`, and the run-end cleanup of
+/// what it created.
+pub struct WorktreeExecutor {
+    /// The repository, resolved against the working directory at run start.
+    repo: PathBuf,
+    sink: Arc<dyn EventSink>,
+    /// Git takes a lock on `.git/worktrees` while it adds one, so parallel
+    /// creates would fail on each other instead of waiting their turn.
+    add_lock: Mutex<()>,
+}
+
+impl std::fmt::Debug for WorktreeExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorktreeExecutor")
+            .field("repo", &self.repo)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorktreeExecutor {
+    /// `repo` is a directory inside the work tree, as `GitSpec::check_repo`
+    /// returns it.
+    #[must_use]
+    pub fn new(repo: PathBuf, sink: Arc<dyn EventSink>) -> Self {
+        Self {
+            repo,
+            sink,
+            add_lock: Mutex::new(()),
+        }
+    }
+
+    /// Paths of the worktrees `run_id` has on disk, sorted. A failure to
+    /// look is logged and reads as none: the caller has no better answer.
+    pub async fn kept(&self, run_id: &str) -> Vec<String> {
+        let _held = self.add_lock.lock().await;
+        match self.run_dir(run_id).await {
+            Ok(dir) => list_worktrees(&dir)
+                .into_iter()
+                .map(|(_, path)| path.to_string_lossy().into_owned())
+                .collect(),
+            Err(error) => {
+                warn!(pipeline.run_id = %run_id, %error, "cannot locate the run's worktrees");
+                Vec::new()
+            },
+        }
+    }
+
+    async fn git(&self, args: &[&str]) -> Result<String, WorktreeError> {
+        let shown = args.join(" ");
+        let out = git::run(&self.repo, args)
+            .await
+            .map_err(|source| WorktreeError::Io {
+                context: format!("cannot run `git {shown}`"),
+                source,
+            })?;
+        if !out.success {
+            return Err(WorktreeError::Git {
+                args: shown,
+                status: out.status,
+                stderr: out.stderr.trim().to_string(),
+            });
+        }
+        Ok(out.stdout.trim().to_string())
+    }
+
+    /// `<git-common-dir>/orno-worktrees/<run_id>`, absolute.
+    async fn run_dir(&self, run_id: &str) -> Result<PathBuf, WorktreeError> {
+        let common = self.git(&["rev-parse", "--git-common-dir"]).await?;
+        // `common` is relative to `repo` unless git printed an absolute path.
+        let common =
+            self.repo
+                .join(&common)
+                .canonicalize()
+                .map_err(|source| WorktreeError::Io {
+                    context: format!("cannot resolve the git directory `{common}`"),
+                    source,
+                })?;
+        Ok(common.join("orno-worktrees").join(run_id))
+    }
+
+    async fn create(&self, run_id: &str, name: &str, base: &str) -> Result<Created, WorktreeError> {
+        check_name(name)?;
+        if base.starts_with('-') {
+            return Err(WorktreeError::InvalidBase {
+                base: base.to_string(),
+            });
+        }
+        let base_sha = self
+            .git(&["rev-parse", "--verify", &format!("{base}^{{commit}}")])
+            .await?;
+        let _held = self.add_lock.lock().await;
+        let path = self.run_dir(run_id).await?.join(name);
+        if path.exists() {
+            return Err(WorktreeError::AlreadyExists {
+                name: name.to_string(),
+                path: path.to_string_lossy().into_owned(),
+            });
+        }
+        let branch = branch_of(run_id, name);
+        let path_text = path.to_string_lossy().into_owned();
+        self.git(&["worktree", "add", "-b", &branch, &path_text, &base_sha])
+            .await?;
+        Ok(Created {
+            path: path_text,
+            branch,
+            base_sha,
+        })
+    }
+
+    /// Drop the worktree and its branch.
+    async fn remove(&self, run_id: &str, name: &str, path: &Path) -> Result<(), WorktreeError> {
+        self.git(&["worktree", "remove", "--force", &path.to_string_lossy()])
+            .await?;
+        self.git(&["branch", "-D", &branch_of(run_id, name)])
+            .await?;
+        Ok(())
+    }
+}
+
+/// What git made.
+#[derive(Debug)]
+struct Created {
+    path: String,
+    branch: String,
+    base_sha: String,
+}
+
+fn branch_of(run_id: &str, name: &str) -> String {
+    format!("orno/{run_id}/{name}")
+}
+
+/// A name becomes both a directory and the last part of a branch, so it is
+/// one plain component.
+fn check_name(name: &str) -> Result<(), WorktreeError> {
+    let invalid = |reason| WorktreeError::InvalidName {
+        name: name.to_string(),
+        reason,
+    };
+    if name.is_empty() {
+        return Err(invalid("it is empty"));
+    }
+    if name == "." || name == ".." {
+        return Err(invalid("it is a directory reference"));
+    }
+    if name.starts_with('-') {
+        return Err(invalid("it must not start with `-`"));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(invalid(
+            "only letters, digits, `.`, `_` and `-` are allowed",
+        ));
+    }
+    Ok(())
+}
+
+/// The `(name, path)` of each directory in a run's worktree directory.
+fn list_worktrees(dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        // No directory: the run never created a worktree.
+        return Vec::new();
+    };
+    let mut found: Vec<(String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            )
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+#[async_trait]
+impl NodeExecutor for WorktreeExecutor {
+    #[instrument(
+        skip(self, req),
+        fields(node.id = %id, node.kind = "worktree", pipeline.run_id = %run_id),
+    )]
+    async fn execute(
+        &self,
+        run_id: &str,
+        id: &str,
+        req: NodeRequest,
+    ) -> Result<NodeResponse, NodeError> {
+        let NodeRequest::Worktree(WorktreeNodeRequest { name, base }) = req else {
+            return Err(NodeError::Execution {
+                id: id.to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "WorktreeExecutor received non-worktree NodeRequest",
+                )
+                .into(),
+            });
+        };
+        let made =
+            self.create(run_id, &name, &base)
+                .await
+                .map_err(|source| NodeError::Execution {
+                    id: id.to_string(),
+                    source: Box::new(source),
+                })?;
+        info!(worktree.name = %name, worktree.path = %made.path, base.sha = %made.base_sha, "worktree created");
+        self.sink
+            .record(Event::WorktreeCreated {
+                run_id: run_id.to_string(),
+                node_id: id.to_string(),
+                name: name.clone(),
+                path: made.path.clone(),
+                branch: made.branch.clone(),
+                base: base.clone(),
+                base_sha: made.base_sha.clone(),
+            })
+            .await;
+        Ok(NodeResponse {
+            node_id: id.to_string(),
+            output: json!({
+                "name": name,
+                "path": made.path,
+                "branch": made.branch,
+                "base": base,
+                "base_sha": made.base_sha,
+            }),
+        })
+    }
+
+    /// A good run's worktrees go away; a failed run keeps them for the
+    /// operator and for `--resume`. Returns the paths still on disk.
+    async fn end_run(&self, run_id: &str, run_ok: bool) -> Vec<String> {
+        if !run_ok {
+            return self.kept(run_id).await;
+        }
+        let _held = self.add_lock.lock().await;
+        let dir = match self.run_dir(run_id).await {
+            Ok(dir) => dir,
+            Err(error) => {
+                warn!(pipeline.run_id = %run_id, %error, "cannot locate the run's worktrees to clean up");
+                return Vec::new();
+            },
+        };
+        let mut kept = Vec::new();
+        for (name, path) in list_worktrees(&dir) {
+            if let Err(error) = self.remove(run_id, &name, &path).await {
+                warn!(worktree.name = %name, worktree.path = %path.display(), %error, "worktree cleanup failed; keeping it");
+                kept.push(path.to_string_lossy().into_owned());
+            }
+        }
+        if kept.is_empty()
+            && let Err(error) = std::fs::remove_dir(&dir)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            debug!(dir = %dir.display(), %error, "run worktree directory not removed");
+        }
+        kept
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::events::InMemorySink;
+    use crate::util::git::test_repo;
+
+    #[rstest]
+    #[case::plain("task1")]
+    #[case::dotted("fix.parser_v2-x")]
+    #[case::leading_dot(".hidden")]
+    fn safe_names_pass(#[case] name: &str) {
+        check_name(name).expect("safe name");
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::dot(".")]
+    #[case::dotdot("..")]
+    #[case::leading_dash("-x")]
+    #[case::slash("a/b")]
+    #[case::traversal("../x")]
+    #[case::space("a b")]
+    #[case::unicode("ключ")]
+    fn unsafe_names_fail(#[case] name: &str) {
+        let err = check_name(name).expect_err("unsafe name");
+        assert!(err.to_string().contains("invalid worktree name"), "{err}");
+    }
+
+    fn executor(repo: &Path) -> WorktreeExecutor {
+        WorktreeExecutor::new(
+            repo.canonicalize().expect("repo path"),
+            Arc::new(InMemorySink::new()),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_run_dir_inside_a_subdirectory_still_lands_in_the_common_git_dir() {
+        let repo = test_repo::init();
+        std::fs::create_dir(repo.path().join("sub")).expect("mkdir");
+        let exec = executor(&repo.path().join("sub"));
+
+        let made = exec.create("run_x", "t", "HEAD").await.expect("created");
+
+        let git_dir = repo.path().canonicalize().expect("path").join(".git");
+        assert!(
+            made.path.starts_with(
+                &git_dir
+                    .join("orno-worktrees/run_x")
+                    .to_string_lossy()
+                    .to_string()
+            ),
+            "{}",
+            made.path
+        );
+    }
+
+    #[tokio::test]
+    async fn base_that_looks_like_an_option_is_refused_before_git_runs() {
+        let repo = test_repo::init();
+        let err = executor(repo.path())
+            .create("run_x", "t", "--output=/tmp/x")
+            .await
+            .expect_err("refused");
+        assert!(matches!(err, WorktreeError::InvalidBase { .. }), "{err}");
+    }
+}
