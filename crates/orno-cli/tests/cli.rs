@@ -123,13 +123,15 @@ fn every_example_validates() {
                 ("PR_REPO", "/tmp/pr-head"),
                 ("PR_BASE_SHA", "abc123"),
                 ("GH_REPO", "acme/widgets"),
+                ("GOAL", "summarize open issues"),
+                ("REFERENCE", "docs/reference/pipeline-js.md"),
             ])
             .assert()
             .success()
             .stdout(contains("ok: agents="));
         checked += 1;
     }
-    assert!(checked >= 8, "found only {checked} examples");
+    assert!(checked >= 10, "found only {checked} examples");
 }
 
 #[test]
