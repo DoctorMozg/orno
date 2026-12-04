@@ -188,7 +188,7 @@ The lines between these are sharp. A "how-to" that explains why orno is shaped a
 
 When adding a new public surface (a flag, a field, a tool), the reference doc must be updated in the same PR. A reviewer should never have to read code to learn the contract.
 
-The canonical JSON Schema lives at `schemas/pipeline.schema.json` and is regenerated via `cargo run -p orno -- schema > schemas/pipeline.schema.json`. When the schema and `docs/reference/pipeline-yaml.md` disagree, the schema wins — but the docs should not be wrong.
+The canonical JSON Schema lives at `schemas/pipeline.schema.json` and is regenerated via `cargo run -p orno-cli -- schema > schemas/pipeline.schema.json`. When the schema and `docs/reference/pipeline-yaml.md` disagree, the schema wins — but the docs should not be wrong.
 
 ## License
 
