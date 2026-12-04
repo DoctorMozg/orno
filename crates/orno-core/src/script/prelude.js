@@ -1,0 +1,219 @@
+// Evaluated once per VM before any pipeline code. QuickJS ships no fetch,
+// timers, fs or process, so this pins the sources of nondeterminism, wires
+// console to the host log, and builds the ctx the pipeline's plan() and run()
+// receive.
+(host, cfg) => {
+  const show = (v) => {
+    if (typeof v === "string") return v;
+    try {
+      const json = JSON.stringify(v);
+      return json === undefined ? String(v) : json;
+    } catch {
+      return String(v);
+    }
+  };
+  const logger = (level) => (...args) => host.log(level, args.map(show).join(" "));
+  globalThis.console = Object.freeze({
+    log: logger("log"),
+    info: logger("info"),
+    warn: logger("warn"),
+    error: logger("error"),
+    debug: logger("debug"),
+  });
+
+  let frozenNow = cfg.clock_ms;
+  class FrozenDate extends Date {
+    constructor(...args) {
+      if (args.length === 0) super(frozenNow);
+      else super(...args);
+    }
+    static now() {
+      return frozenNow;
+    }
+  }
+  globalThis.Date = FrozenDate;
+
+  // mulberry32: tiny, seedable, and the same sequence on every platform.
+  let state = cfg.rng_seed >>> 0;
+  const rand = () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  Math.random = rand;
+
+  // The run phase pins the clock to the run start and seeds from the run id.
+  const configure = (clockMs, seed) => {
+    frozenNow = clockMs;
+    state = seed >>> 0;
+  };
+
+  const hex8 = () => Math.floor(rand() * 4294967296).toString(16).padStart(8, "0");
+  host.fence = (text) => {
+    if (typeof text !== "string") throw new TypeError("fence(text) needs a string");
+    const nonce = hex8() + hex8();
+    return `<untrusted-${nonce}>\n${text}\n</untrusted-${nonce}>`;
+  };
+
+  const makeCtx = (env, runId) => {
+    const declared = Object.freeze({ ...env });
+    // A typo'd name should fail loudly, not read as undefined.
+    const guarded = new Proxy(declared, {
+      get(target, key, receiver) {
+        if (typeof key === "symbol" || key === "toJSON" || Object.hasOwn(target, key)) {
+          return Reflect.get(target, key, receiver);
+        }
+        throw new ReferenceError(`env var \`${key}\` is not declared in \`export const env\``);
+      },
+    });
+    return Object.freeze({ env: guarded, run: Object.freeze({ id: runId }) });
+  };
+
+  class OrnoError extends Error {
+    constructor(detail) {
+      super(detail.message);
+      this.name = "OrnoError";
+      for (const [key, value] of Object.entries(detail)) {
+        if (key !== "message" && key !== "name" && key !== "stack") this[key] = value;
+      }
+    }
+  }
+
+  const known = (kind, names, make) => {
+    const table = Object.freeze(Object.fromEntries(names.map((n) => [n, make(n)])));
+    return new Proxy(table, {
+      get(target, key, receiver) {
+        if (typeof key === "symbol" || key === "then" || key === "toJSON" || Object.hasOwn(target, key)) {
+          return Reflect.get(target, key, receiver);
+        }
+        const declared = names.length ? names.join(", ") : "none";
+        return async () => {
+          throw new TypeError(`unknown ${kind} \`${key}\`; declared: ${declared}`);
+        };
+      },
+    });
+  };
+
+  const checkOpts = (where, opts, allowed) => {
+    if (opts === undefined) return {};
+    if (opts === null || typeof opts !== "object" || Array.isArray(opts)) {
+      throw new TypeError(`${where}: options must be an object`);
+    }
+    for (const key of Object.keys(opts)) {
+      if (!allowed.includes(key)) {
+        throw new TypeError(`${where}: unknown option \`${key}\` (allowed: ${allowed.join(", ")})`);
+      }
+    }
+    if (opts.timeout_secs !== undefined && !(Number.isInteger(opts.timeout_secs) && opts.timeout_secs > 0)) {
+      throw new TypeError(`${where}: timeout_secs must be a positive integer`);
+    }
+    return opts;
+  };
+
+  // One id space per run. The node id `<name>#<n>` counts per name in call
+  // order, which only this single thread decides, so it is deterministic.
+  const pending = new Map();
+  const seqByName = new Map();
+  let nextCall = 0;
+  const dispatch = (kind, name, payload) =>
+    new Promise((resolve, reject) => {
+      const seq = (seqByName.get(name) ?? 0) + 1;
+      seqByName.set(name, seq);
+      const id = ++nextCall;
+      pending.set(id, { resolve, reject });
+      try {
+        host.dispatch(id, kind, name, seq, JSON.stringify(payload));
+      } catch (e) {
+        pending.delete(id);
+        reject(e);
+      }
+    });
+
+  const settle = (id, ok, json) => {
+    const entry = pending.get(id);
+    if (!entry) return;
+    pending.delete(id);
+    const value = JSON.parse(json);
+    if (ok) entry.resolve(value);
+    else entry.reject(new OrnoError(value));
+  };
+
+  const agentCall = (name) => async (prompt, opts) => {
+    const where = `ctx.agent.${name}`;
+    if (typeof prompt !== "string") throw new TypeError(`${where}: prompt must be a string`);
+    const o = checkOpts(where, opts, ["input", "timeout_secs"]);
+    let text = prompt;
+    if (o.input !== undefined) {
+      const json = JSON.stringify(o.input);
+      if (json === undefined) throw new TypeError(`${where}: input is not JSON-serializable`);
+      text = `${prompt}\n\n${host.fence(json)}`;
+    }
+    return dispatch("agent", name, { prompt: text, timeout_secs: o.timeout_secs });
+  };
+
+  const cmdCall = (name) => async (args, opts) => {
+    const where = `ctx.cmd.${name}`;
+    if (args !== undefined && !(Array.isArray(args) && args.every((a) => typeof a === "string"))) {
+      throw new TypeError(`${where}: args must be an array of strings`);
+    }
+    const o = checkOpts(where, opts, ["stdin", "env", "timeout_secs"]);
+    if (o.stdin !== undefined && typeof o.stdin !== "string") {
+      throw new TypeError(`${where}: stdin must be a string`);
+    }
+    if (o.env !== undefined) {
+      const ok = o.env !== null && typeof o.env === "object" && Object.values(o.env).every((v) => typeof v === "string");
+      if (!ok) throw new TypeError(`${where}: env must be an object of strings`);
+    }
+    return dispatch("cmd", name, {
+      args: args ?? [],
+      stdin: o.stdin,
+      env: o.env,
+      timeout_secs: o.timeout_secs,
+    });
+  };
+
+  const makeRunCtx = (env, runId, agents, commands) => {
+    const base = makeCtx(env, runId);
+    return Object.freeze({
+      env: base.env,
+      run: base.run,
+      agent: known("agent", agents, agentCall),
+      cmd: known("cmd", commands, cmdCall),
+    });
+  };
+
+  const describe = (error) => {
+    if (error instanceof Error) {
+      const message = error.name === "Error" ? error.message : `${error.name}: ${error.message}`;
+      return { message, stack: String(error.stack ?? "") };
+    }
+    return { message: `thrown non-error value: ${show(error)}`, stack: "" };
+  };
+
+  const finish = (value) => {
+    try {
+      if (typeof value === "function" || typeof value === "symbol") {
+        throw new TypeError(`run() returned a ${typeof value}`);
+      }
+      return { ok: true, json: value === undefined ? undefined : JSON.stringify(value) };
+    } catch (e) {
+      return { ok: false, invalid: `not JSON-serializable (${e.message})` };
+    }
+  };
+
+  let outcome;
+  const startRun = (runFn, ctx) => {
+    outcome = undefined;
+    Promise.resolve()
+      .then(() => runFn(ctx))
+      .then(
+        (value) => { outcome = finish(value); },
+        (error) => { outcome = { ok: false, ...describe(error) }; },
+      );
+  };
+  const takeOutcome = () => outcome;
+
+  return { makeCtx, makeRunCtx, configure, settle, startRun, takeOutcome };
+}

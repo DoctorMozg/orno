@@ -1,6 +1,6 @@
 # Install
 
-orno is a Rust workspace with two crates: `orno-core` (library) and `orno-cli` (the `orno` binary). The CLI is the user-facing entry point.
+orno is a Rust workspace with two crates: `orno-core` (library) and `orno` (the binary, in `crates/orno-cli/`). The CLI is the user-facing entry point.
 
 ## Prerequisites
 
@@ -8,22 +8,35 @@ orno is a Rust workspace with two crates: `orno-core` (library) and `orno-cli` (
 - A working `git` for examples that consume git history (`commit-digest`, `release-notes`, `pr-review`).
 - Optional: `npx` (Node) for the stdio MCP examples that spawn `@modelcontextprotocol/server-filesystem` or `@modelcontextprotocol/server-github`.
 - Optional: an `OPENROUTER_API_KEY` if you want to run examples against a real LLM.
+- Optional: [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap` on `PATH`), Linux only, for pipelines that declare a `sandbox`. `orno validate` and `orno plan` never need it.
+
+Pipelines are JavaScript files, but you don't install Node to run them. The script runs in a QuickJS VM that is vendored into the binary.
+
+## Install a release binary
+
+```bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/DoctorMozg/orno/v2.0.0/install.sh | bash
+```
+
+The script pulls `orno` from GitHub Releases into `${CARGO_HOME:-$HOME/.cargo}/bin`. Set `ORNO_INSTALL_DIR=/path/to/bin` to change the destination or `ORNO_VERSION=v2.0.0` to pin a version. Supported targets: `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc` (via Git Bash).
 
 ## Build from source
 
 ```bash
 git clone https://github.com/DoctorMozg/orno.git
 cd orno
-cargo build --release -p orno-cli
+cargo build --release -p orno
 ./target/release/orno --help
 ```
 
 For development you can run the binary through cargo without building a release artifact:
 
 ```bash
-cargo run -p orno-cli -- --help
-cargo run -p orno-cli -- validate examples/hello/pipeline.yaml
+cargo run -p orno -- --help
+cargo run -p orno -- validate examples/hello/pipeline.js
 ```
+
+`validate` needs no API key and prints `ok: agents=1 mcp_servers=0 commands=1` for the hello example.
 
 ## Verify the install
 
@@ -43,22 +56,32 @@ You don't need the supplemental tools (`cargo deny`, `cargo machete`, `typos`) t
 
 ## Smoke-test against the dummy transport
 
-`examples/hello/pipeline.yaml` calls a real LLM via OpenRouter, but you can exercise it against a deterministic dummy transport without needing a key. The dummy transport only exists in a build with `--features test-transport`. Release binaries and a plain `cargo install` ignore `ORNO_TEST_LLM_TRANSPORT`:
+`examples/hello/pipeline.js` calls a real LLM via OpenRouter, but you can exercise it against a deterministic dummy transport without needing a key. The dummy transport only exists in a build with `--features test-transport`. Release binaries and a plain `cargo install` ignore `ORNO_TEST_LLM_TRANSPORT`:
 
 ```bash
-ORNO_TEST_LLM_TRANSPORT=dummy cargo run -p orno-cli --features test-transport -- run examples/hello/pipeline.yaml
+ORNO_TEST_LLM_TRANSPORT=dummy cargo run -p orno --features test-transport -- run examples/hello/pipeline.js
 ```
 
-You should see NDJSON event envelopes on stdout terminating in a `run_finished` envelope with `"ok": true`.
+You should see NDJSON event envelopes on stdout, one `node_started` / `node_finished` pair each for the `today#1` command and the `greeter#1` agent, terminating in a `run_finished` envelope with `"ok": true` whose `output` is what `run()` returned.
 
 ## Smoke-test against a real LLM
 
 ```bash
 export OPENROUTER_API_KEY=sk-or-v1-...
-cargo run -p orno-cli -- run examples/hello/pipeline.yaml
+cargo run -p orno -- run examples/hello/pipeline.js
 ```
 
-The OpenRouter key is auto-discovered when an agent's `provider:` is `openrouter`. orno redacts the key from every event body and tracing line.
+The key is read from the process environment (or from `--secrets-file`) when an agent's `provider` is `openrouter`. orno redacts it from every event body, tracing line and recording.
+
+To keep the run for later, add `--record run.ndjson`, then `orno replay run.ndjson` runs it again offline.
+
+## Editor support
+
+```bash
+orno types > orno.d.ts
+```
+
+Point `jsconfig.json` or `tsconfig.json` at `orno.d.ts` for completion on `plan()`, `ctx` and the `orno` module, and add `// @ts-check` to a pipeline for type errors in the editor.
 
 ## Set up shell completions
 
@@ -73,5 +96,5 @@ The `completions` subcommand also supports `elvish` and `powershell`.
 ## Where to go next
 
 - [What is orno](what-is-orno.md): the runtime contract, in plain English.
-- [Pipeline YAML grammar](reference/pipeline-yaml.md): every field of every block.
+- [Pipeline JS reference](reference/pipeline-js.md): every field of the spec, the `ctx` API and the `orno` module.
 - The per-example READMEs under [`../examples/`](../examples/README.md) hold runnable shapes to copy from.

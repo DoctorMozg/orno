@@ -6,7 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Core library for the orno CI-native multi-agent orchestrator."
+homepage.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+description = "Core library for orno, a CI-native runner for strict agentic loops."
 
 [lints]
 workspace = true
@@ -15,9 +19,7 @@ workspace = true
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml_ng = { workspace = true }
 schemars = { workspace = true }
-minijinja = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -29,8 +31,12 @@ rmcp = { workspace = true }
 process-wrap = { workspace = true }
 aho-corasick = { workspace = true }
 base64 = { workspace = true }
-lru = { workspace = true }
 async-trait = { workspace = true }
+regex = { workspace = true }
+globset = { workspace = true }
+ignore = { workspace = true }
+jsonschema = { workspace = true }
+rquickjs = { workspace = true }
 # `tempfile::NamedTempFile` is used by the `EditHandler` / `WriteHandler`
 # atomic-write path in production, so the dep stays in `[dependencies]`
 # rather than `[dev-dependencies]`.
@@ -41,6 +47,8 @@ rustix = { workspace = true }
 
 [dev-dependencies]
 rstest = { workspace = true }
+# Event-stream snapshots of whole script runs.
+insta = { workspace = true }
 # Used in tests to capture and assert on `tracing::warn!` output from
 # failure paths inside the engine. Production code only depends on the
 # `tracing` macro crate; this is test-only.

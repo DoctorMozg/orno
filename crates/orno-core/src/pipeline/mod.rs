@@ -1,12 +1,18 @@
-//! Pipeline schema, loading, and template rendering.
+//! The spec a JS pipeline's `plan()` returns: its types, schema and checks.
 
 pub mod checks;
-pub mod graph;
-pub mod load;
 pub mod schema;
-pub mod template;
+pub mod secret;
+pub mod spec;
+pub mod wildcards;
 
 pub use schema::{
-    AgentConfig, AgentNode, AgentPolicy, McpAuthConfig, McpHttpConfig, McpServerConfig,
-    McpStdioConfig, Node, NodeKind, OnHistoryOverflow, OnParseError, Pipeline, ShellNode,
+    AgentConfig, AgentPolicy, McpAuthConfig, McpHttpConfig, McpServerConfig, McpStdioConfig,
+    OnHistoryOverflow, OnParseError, Price,
 };
+pub use secret::{SecretRef, SecretString};
+pub use spec::{CommandSpec, PipelineSpec, SpecBudget};
+pub use wildcards::expand_agent_wildcards;
+
+#[cfg(test)]
+mod tests;

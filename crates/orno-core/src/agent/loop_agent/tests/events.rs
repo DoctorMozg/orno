@@ -149,8 +149,8 @@ async fn system_excerpt_present_when_agent_config_declared_a_system_prompt() {
 
 #[tokio::test]
 async fn prompt_excerpt_redacts_known_secret_values() {
-    // The agent shares the engine's `Redactor` so a prompt that embedded a
-    // rendered `secrets.*` value never reaches the sink in cleartext. Without
+    // The agent shares the runner's `Redactor` so a prompt that embedded a
+    // resolved secret value never reaches the sink in cleartext. Without
     // this, enabling prompt excerpts would regress the secrets-namespace
     // contract.
     let mut secret_map = BTreeMap::new();

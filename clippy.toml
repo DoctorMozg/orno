@@ -34,12 +34,12 @@ check-private-items = true
 # --- Doc-comment identifier allowlist (kills doc_markdown false positives) ---
 doc-valid-idents = [
     # Project-specific terms
-    "MiniJinja", "NDJSON", "MSRV", "SemVer",
+    "NDJSON", "MSRV", "SemVer",
     # Domain acronyms orno uses
-    "LLM", "MCP", "YAML", "JSON", "JSONSchema",
-    "ULID", "RFC", "UTC", "IETF", "FFI", "DAG",
+    "LLM", "MCP", "JSON", "JSONSchema",
+    "ULID", "RFC", "UTC", "IETF", "FFI",
     # Library names that trigger doc_markdown otherwise
-    "DevOps", "GitHub", "GitLab", "IntelliJ",
+    "DevOps", "TypeScript", "GitHub", "GitLab", "IntelliJ",
     # Binary unit suffixes
     "KiB", "MiB", "GiB", "TiB",
 ]
@@ -47,7 +47,7 @@ doc-valid-idents = [
 # --- Disallowed macros (orno stream discipline) ---
 # Note: println!/eprintln! are NOT listed here — they are caught by the
 # print_stdout/print_stderr restriction lints in [workspace.lints.clippy],
-# which orno-cli suppresses at crate level (legitimate CLI output).
+# which the `orno` binary crate suppresses at crate level (legitimate CLI output).
 disallowed-macros = [
     { path = "std::dbg",           reason = "debugging macro must not be committed; use tracing::debug! instead" },
     { path = "std::todo",          reason = "open an issue instead of committing todo!()" },

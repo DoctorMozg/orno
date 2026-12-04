@@ -1,18 +1,18 @@
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
-use orno_core::events::{Event, EventSink, StreamingSink};
-use orno_core::execution::scheduler::RunOutcome;
+use orno_core::events::{Event, EventSink};
 
 pub mod completions;
 pub mod plan;
 pub mod replay;
 pub mod run;
 pub mod schema;
+pub mod script;
+pub mod types;
 pub mod validate;
 
 /// A signal that asks `orno run` / `orno replay` to shut down gracefully.
-// No #[non_exhaustive]: binary-private (orno-cli, never re-exported); add it if that changes.
+// No #[non_exhaustive]: binary-private (the `orno` crate, never re-exported); add it if that changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownSignal {
     /// SIGINT (Ctrl-C).
@@ -154,7 +154,7 @@ impl std::error::Error for Interrupted {}
 const INTERRUPTED_FAILED_NODE: &str = "<interrupted>";
 
 /// Emit the `RunFinished` that closes the stream of an interrupted run,
-/// preceded by `RunStarted` when the engine never got to emit one.
+/// preceded by `RunStarted` when the runner never got to emit one.
 pub(crate) async fn emit_interrupted(sink: &Arc<dyn EventSink>, run_id: &str, run_started: bool) {
     if !run_started {
         sink.record(Event::RunStarted {
@@ -166,34 +166,10 @@ pub(crate) async fn emit_interrupted(sink: &Arc<dyn EventSink>, run_id: &str, ru
         run_id: run_id.to_string(),
         ok: false,
         failed_nodes: vec![INTERRUPTED_FAILED_NODE.to_string()],
-        skipped_nodes: Vec::new(),
+        output: None,
+        error: None,
     })
     .await;
-}
-
-/// Map the engine outcome and the sink's broken state to the process
-/// result. `command` ("run" or "replay") names the subcommand in errors.
-/// The sink swallows write errors mid-run so one EPIPE does not poison
-/// every later `record`, but a broken sink still owes a non-zero exit.
-pub(crate) fn finalize_run(
-    streaming_sink: &StreamingSink,
-    outcome: &RunOutcome,
-    command: &str,
-) -> Result<()> {
-    if streaming_sink.is_broken() {
-        bail!("event stream write failed (downstream closed?); {command} output is incomplete");
-    }
-    // Skipped nodes are visible as `node_skipped` envelopes, so only the
-    // failed ones are listed here.
-    if !outcome.ok {
-        let names = if outcome.failed_nodes.is_empty() {
-            "<unknown>".to_string()
-        } else {
-            outcome.failed_nodes.join(", ")
-        };
-        bail!("{command} failed: nodes [{names}] reported ok:false");
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -210,7 +186,7 @@ mod emit_interrupted_tests {
     }
 
     #[tokio::test]
-    async fn interrupt_before_engine_start_opens_the_stream() {
+    async fn interrupt_before_runner_start_opens_the_stream() {
         let events = interrupted_events(false).await;
         assert_eq!(events.len(), 2, "{events:?}");
         assert!(matches!(events[0], Event::RunStarted { .. }), "{events:?}");
@@ -221,7 +197,7 @@ mod emit_interrupted_tests {
     }
 
     #[tokio::test]
-    async fn interrupt_after_engine_start_only_closes_the_stream() {
+    async fn interrupt_after_runner_start_only_closes_the_stream() {
         let events = interrupted_events(true).await;
         assert_eq!(events.len(), 1, "{events:?}");
         assert!(

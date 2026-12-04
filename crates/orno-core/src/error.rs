@@ -24,39 +24,161 @@ pub enum CoreError {
 
     #[error(transparent)]
     Mcp(#[from] McpError),
+
+    #[error(transparent)]
+    Script(#[from] ScriptError),
+
+    #[error(transparent)]
+    Tape(#[from] TapeError),
+
+    #[error(transparent)]
+    Sandbox(#[from] SandboxError),
 }
 
+/// Why a pipeline spec cannot be used.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum PipelineError {
-    #[error("failed to read pipeline file {path}")]
+    #[error("pipeline validation failed: {0}")]
+    Validation(String),
+
+    /// A secret reference reached a use site before `resolve_secrets`.
+    #[error("secret `{name}` was not resolved before use")]
+    UnresolvedSecret { name: String },
+}
+
+/// Failures of the JS pipeline VM. Everything the script itself throws is
+/// `Exception`; the other variants are limits and rules enforced by the host.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum ScriptError {
+    #[error("failed to read `{path}`")]
     Io {
         path: String,
         #[source]
         source: std::io::Error,
     },
 
-    #[error("failed to parse pipeline YAML")]
-    Parse(#[source] serde_yaml_ng::Error),
+    /// A pipeline file without a `.js` / `.mjs` extension; YAML pipelines
+    /// were removed in 2.0.0, so this is usually an old pipeline.
+    #[error(
+        "`{path}` is not a JS pipeline: expected a `.js` or `.mjs` file \
+         (YAML pipelines were removed in orno 2.0.0, see the CHANGELOG migration note)"
+    )]
+    NotAScript { path: String },
 
-    #[error("pipeline validation failed: {0}")]
-    Validation(String),
-
-    #[error("template render failed for `{name}`")]
-    Template {
-        name: String,
-        #[source]
-        source: minijinja::Error,
+    /// An `import` outside the allowed set: `orno` and relative paths that
+    /// stay inside the pipeline directory.
+    #[error("import `{specifier}` in `{importer}` rejected: {reason}")]
+    ModuleRejected {
+        importer: String,
+        specifier: String,
+        reason: String,
     },
 
-    #[error("pipeline graph is invalid: {reason}")]
-    InvalidGraph { reason: String },
+    /// An uncaught JS exception, with the script's own message and stack.
+    #[error("JS exception: {message}")]
+    Exception { message: String, stack: String },
 
-    /// An agent node referenced a name missing from `Pipeline.agents`.
-    /// `validate()` rejects this at load time; the render path reports it
-    /// too, for pipelines built in code without going through `validate()`.
-    #[error("node references unknown agent `{name}`")]
-    UnknownAgent { name: String },
+    #[error("{phase} exceeded its {limit:?} deadline")]
+    Timeout {
+        phase: &'static str,
+        limit: std::time::Duration,
+    },
+
+    #[error("script exceeded the {limit_bytes}-byte memory limit")]
+    MemoryLimit { limit_bytes: usize },
+
+    #[error("script was cancelled")]
+    Cancelled,
+
+    #[error("pipeline file does not export `{name}`")]
+    MissingExport { name: &'static str },
+
+    #[error("export `{name}` is invalid: {reason}")]
+    InvalidExport { name: &'static str, reason: String },
+
+    #[error("plan() result is unusable: {reason}")]
+    PlanResult { reason: String },
+
+    /// `run()` resolved to something that cannot be reported as JSON.
+    #[error("run() result is unusable: {reason}")]
+    RunResult { reason: String },
+
+    /// The JS engine failed for a reason that is not a script exception.
+    #[error("JS engine error: {0}")]
+    Engine(String),
+
+    /// The VM thread exited before it answered.
+    #[error("the JS VM thread is gone")]
+    VmUnavailable,
+}
+
+/// Why a sandbox cannot be set up or applied. The first three variants stop
+/// a run before it starts; the rest surface when a call is wrapped.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum SandboxError {
+    /// Sandboxing is bubblewrap, which only runs on Linux.
+    #[error("a sandbox is configured but sandboxing needs Linux (this platform is `{os}`)")]
+    UnsupportedPlatform { os: &'static str },
+
+    /// No usable `bwrap` binary where it was looked for.
+    #[error("a sandbox is configured but `bwrap` was not found ({searched}); install bubblewrap")]
+    BwrapNotFound { searched: String },
+
+    /// A sandbox path that cannot be resolved to an existing absolute path.
+    #[error("sandbox path `{path}` ({field}): {reason}")]
+    InvalidPath {
+        path: String,
+        field: &'static str,
+        reason: String,
+    },
+
+    /// A `rw` path that resolves outside every root of the agent, so the
+    /// shell would write where the file tools may not.
+    #[error("sandbox `rw` path `{path}` resolves to `{resolved}`, outside the agent's `roots`")]
+    RwOutsideRoots { path: String, resolved: String },
+
+    /// The directory the command would start in is not mounted.
+    #[error("working directory `{cwd}` is not inside any sandbox `ro` or `rw` path")]
+    WorkdirNotMounted { cwd: String },
+
+    /// The working directory could not be read from the host.
+    #[error("cannot resolve working directory `{cwd}`")]
+    Workdir {
+        cwd: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// A sandboxed call reached an executor that was built without `bwrap`.
+    #[error("a sandbox is configured but this executor has no `bwrap`")]
+    NotPrepared,
+}
+
+/// Failures of a JS run recording.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum TapeError {
+    #[error("recording `{path}`")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The first line is not a header of the version this build reads.
+    #[error("recording `{path}` is not a version {expected} script recording: {reason}")]
+    Header {
+        path: String,
+        expected: u32,
+        reason: String,
+    },
+
+    /// Two entries claim one call id.
+    #[error("recording `{path}` holds call `{node_id}` twice")]
+    DuplicateCall { path: String, node_id: String },
 }
 
 #[derive(Debug, Error)]
@@ -71,19 +193,12 @@ pub enum NodeError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-
-    /// Raised by [`crate::node::shell::DenyShellExecutor`] when `orno
-    /// replay` encounters a `kind: shell` node. Shell side-effects
-    /// cannot be replayed from a bundle; only LLM and tool interactions
-    /// are recorded.
-    #[error("node `{id}` refused during replay: shell nodes cannot be replayed")]
-    ReplayRefused { id: String },
 }
 
 /// Agent-loop errors surfaced from [`crate::agent::Agent::run`]. Carries
 /// the variants enforced by the strictness contract: `InvalidPolicy`,
-/// `IterationLimitExceeded`, `UnknownToolCalled`, `BudgetExceeded`, and
-/// `ParseFailed`.
+/// `IterationLimitExceeded`, `UnknownToolCalled`, `BudgetExceeded`,
+/// `OutputSchemaViolation`, and `ParseFailed`.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum AgentError {
@@ -109,6 +224,12 @@ pub enum AgentError {
     /// surface.
     #[error("agent exceeded budget: {kind:?}")]
     BudgetExceeded { kind: crate::events::BudgetKind },
+
+    /// The model never produced an answer matching `output_schema`: the
+    /// correction budget for invalid or missing `Respond` calls ran out.
+    /// `errors` holds the violations from the last attempt.
+    #[error("agent output did not match output_schema: {}", .errors.join("; "))]
+    OutputSchemaViolation { errors: Vec<String> },
 
     /// A tool's arguments failed to parse and `on_parse_error: fail`
     /// was set.
@@ -150,7 +271,7 @@ pub enum LlmError {
     RateLimited { provider: String },
 
     /// The requested model is not available on the provider (HTTP 404
-    /// on the chat endpoint). Usually a typo in the pipeline YAML.
+    /// on the chat endpoint). Usually a typo in the agent config.
     #[error("model `{model}` is not available on provider `{provider}`")]
     ModelNotFound { provider: String, model: String },
 
@@ -178,13 +299,6 @@ pub enum LlmError {
     /// Usually a genai adapter problem rather than an orno bug.
     #[error("failed to parse LLM response: {0}")]
     ParseError(String),
-
-    /// Replay tape has no entry for the requested key. Indicates the
-    /// caller is running against a tape recorded from a different
-    /// pipeline, or that the tape is incomplete. `ReplayTransport`
-    /// never falls through to a live call.
-    #[error("replay tape miss for key `{key}`")]
-    ReplayMiss { key: String },
 }
 
 /// Errors surfaced from [`crate::mcp::McpClient`] implementations.
@@ -226,9 +340,6 @@ pub enum McpError {
         tool: String,
         message: String,
     },
-
-    #[error("MCP transport `{transport}` is not supported in this build")]
-    UnsupportedTransport { transport: String },
 }
 
 /// Why a tool run failed in a way the model can act on. Matched on by
@@ -292,7 +403,7 @@ pub enum ToolError {
     InvalidArgs { name: String, message: String },
 
     /// A `SetState` call would push the serialized size of
-    /// `nodes.<self>.state` past `EngineConfig.max_output_bytes`. The
+    /// the call's `state` past `RunnerConfig.max_output_bytes`. The
     /// write is rejected and the previous state is left intact. The cap
     /// is shared with stderr tails and API body excerpts so one knob
     /// governs every wire-emitted value.

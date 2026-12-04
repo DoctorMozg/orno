@@ -9,13 +9,10 @@ use std::sync::Arc;
 
 use super::helpers::{LongOutputTool, RecordingScriptedTransport, request};
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
-use crate::agent::{Agent, AgentOutput, AgentRequest};
+use crate::agent::{Agent, AgentRequest};
 use crate::error::{AgentError, LlmError};
 use crate::events::{BudgetKind, Event, InMemorySink, Redactor};
-use crate::llm::{
-    LlmResponse, LlmTransport, OrnoChatMessage, RecordingTransport, ReplayTransport, Usage,
-    dummy::ScriptedTransport,
-};
+use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage, Usage, dummy::ScriptedTransport};
 use crate::pipeline::OnHistoryOverflow;
 
 const CAP: usize = 1000;
@@ -257,44 +254,4 @@ async fn a_failed_summary_call_ends_the_node() {
             .any(|e| matches!(e.event, Event::LlmRequestFailed { .. }))
     );
     assert!(compactions(&sink).is_empty());
-}
-
-#[tokio::test]
-async fn a_summarized_run_replays_from_its_tape() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let tape = dir.path().join("tape.ndjson");
-    let script = vec![
-        tool_turn("c1"),
-        tool_turn("c2"),
-        summary("summary"),
-        summary("done"),
-    ];
-
-    let recorder = Arc::new(
-        RecordingTransport::create(
-            Arc::new(ScriptedTransport::new(script)),
-            &tape,
-            Arc::new(Redactor::default()),
-        )
-        .expect("create tape"),
-    );
-    let run = |transport: Arc<dyn LlmTransport>| async move {
-        let sink = Arc::new(InMemorySink::new());
-        let out: AgentOutput = agent(transport, sink.clone())
-            .run(
-                "run_test",
-                "n",
-                capped_request(OnHistoryOverflow::Summarize, 2),
-            )
-            .await
-            .expect("loop must complete");
-        (out.content, compactions(&sink))
-    };
-
-    let live = run(recorder.clone()).await;
-    recorder.flush().expect("flush tape");
-    let replayed = run(Arc::new(ReplayTransport::load(&tape).expect("load tape"))).await;
-
-    assert_eq!(replayed, live);
-    assert_eq!(replayed.1.len(), 1, "the replay must summarize too");
 }

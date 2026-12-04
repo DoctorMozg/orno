@@ -5,7 +5,7 @@
 //!
 //! Output capture is **bounded**: each of `stdout` and `stderr` is
 //! streamed into an in-memory buffer capped at
-//! `EngineConfig.max_node_output_bytes` (default 8 MiB). A child that
+//! `RunnerConfig.max_node_output_bytes` (default 8 MiB). A child that
 //! produces more than the cap on either stream has the captured prefix
 //! retained and an [`Event::NodeOutputTruncated`] envelope emitted; the
 //! child is allowed to keep running so it does not block on a full PIPE
@@ -19,18 +19,15 @@ use serde_json::json;
 use tokio::process::Command;
 use tracing::{instrument, warn};
 
-use crate::error::NodeError;
+use crate::error::{NodeError, SandboxError};
 use crate::events::{Event, EventSink, Redactor};
+use crate::sandbox::{Bwrap, SandboxSpec};
 use crate::util::child_guard::{Capture, ChildGuard, Collected, Finished};
 
 use super::{NodeExecutor, NodeRequest, NodeResponse, ShellNodeRequest};
 
-/// Default per-stream capture cap. Mirrors
-/// `EngineConfig::default().max_node_output_bytes` so a `ShellExecutor`
-/// constructed without an explicit config matches the value an embedder
-/// gets from the engine. Kept in sync with the engine default by the
-/// `engine_default_node_output_cap_matches_shell_executor` test in
-/// `execution::scheduler::tests`.
+/// Default per-stream capture cap; `RunnerConfig::default()` reuses it so a
+/// `ShellExecutor` built without a config matches a configured run.
 pub const DEFAULT_MAX_NODE_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Allowlist of environment variable names propagated from the orno
@@ -38,24 +35,27 @@ pub const DEFAULT_MAX_NODE_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 /// `env_clear()` to prevent API keys and MCP bearer tokens from leaking.
 const SAFE_ENV_VARS: &[&str] = &["PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL", "TERM"];
 
-/// [`NodeExecutor`] for `kind: shell` nodes: runs the command with a
+/// [`NodeExecutor`] for shell calls: runs the command with a
 /// scrubbed environment and captures each output stream up to a cap.
 #[derive(Clone)]
 pub struct ShellExecutor {
-    /// Per-stream capture cap. Shared with the engine's
+    /// Per-stream capture cap. Shared with the runner's
     /// `max_node_output_bytes` so the wire envelope's `cap_bytes` and
     /// the executor's actual cap agree.
     cap: usize,
     /// Where [`Event::NodeOutputTruncated`] envelopes go. The
     /// `Default` impl uses an `InMemorySink` so unit tests that do not
     /// care about events still construct a `ShellExecutor` cheaply;
-    /// the production wiring in `orno-cli` passes the run's shared
+    /// the production wiring in the `orno` binary passes the run's shared
     /// sink so truncation envelopes interleave with the rest of the
     /// run's stream.
     sink: Arc<dyn EventSink>,
     /// The run's secret redactor; captured output is redacted before it
     /// is bounded so a secret straddling the cap cannot leak a prefix.
     redactor: Arc<Redactor>,
+    /// Wraps requests that carry a `sandbox`. `None` makes such a request
+    /// fail instead of running unconfined.
+    bwrap: Option<Arc<Bwrap>>,
 }
 
 impl std::fmt::Debug for ShellExecutor {
@@ -75,6 +75,7 @@ impl Default for ShellExecutor {
             cap: DEFAULT_MAX_NODE_OUTPUT_BYTES,
             sink: Arc::new(crate::events::InMemorySink::new()),
             redactor: Arc::new(Redactor::default()),
+            bwrap: None,
         }
     }
 }
@@ -89,7 +90,15 @@ impl ShellExecutor {
             cap,
             sink,
             redactor,
+            bwrap: None,
         }
+    }
+
+    /// Let requests that carry a `sandbox` run through `bwrap`.
+    #[must_use]
+    pub fn with_sandbox(mut self, bwrap: Option<Arc<Bwrap>>) -> Self {
+        self.bwrap = bwrap;
+        self
     }
 
     /// Redact one captured stream. Only output that overflowed the cap is
@@ -102,6 +111,30 @@ impl ShellExecutor {
         } else {
             self.redactor.redact(&text).into_owned()
         }
+    }
+
+    /// The command wrapped in `bwrap`, starting in the process's working
+    /// directory, which must be inside a mounted path.
+    fn sandboxed_command(
+        &self,
+        id: &str,
+        spec: &SandboxSpec,
+        command: &str,
+        args: &[String],
+    ) -> Result<Command, NodeError> {
+        let fail = |source: SandboxError| NodeError::Execution {
+            id: id.to_string(),
+            source: Box::new(source),
+        };
+        let bwrap = self
+            .bwrap
+            .as_ref()
+            .ok_or_else(|| fail(SandboxError::NotPrepared))?;
+        let cwd = std::env::current_dir().map_err(|e| NodeError::Execution {
+            id: id.to_string(),
+            source: Box::new(e),
+        })?;
+        bwrap.wrap(spec, &cwd, command, args).map_err(fail)
     }
 
     /// Warn and emit one `NodeOutputTruncated` for an overflowed pipe.
@@ -118,7 +151,7 @@ impl ShellExecutor {
             .record(Event::NodeOutputTruncated {
                 run_id: run_id.to_string(),
                 node_id: id.to_string(),
-                node_kind: "shell".to_string(),
+                node_kind: "cmd".to_string(),
                 stream: stream.to_string(),
                 total_bytes: total as u64,
                 cap_bytes: cap as u64,
@@ -145,6 +178,7 @@ impl NodeExecutor for ShellExecutor {
             stdin,
             env,
             timeout,
+            sandbox,
         }) = req
         else {
             return Err(NodeError::Execution {
@@ -160,8 +194,17 @@ impl NodeExecutor for ShellExecutor {
         // stdin is null unless the node declares a payload, so a child
         // reading stdin cannot hang the pipeline in CI. `ChildGuard` owns
         // process-group cleanup and the output readers.
-        let mut cmd = Command::new(&command);
-        cmd.args(&args);
+        let to_node_err = |e: std::io::Error| NodeError::Execution {
+            id: id.to_string(),
+            source: Box::new(e),
+        };
+        let mut cmd = if let Some(spec) = &sandbox {
+            self.sandboxed_command(id, spec, &command, &args)?
+        } else {
+            let mut plain = Command::new(&command);
+            plain.args(&args);
+            plain
+        };
 
         // Defense against secret leakage: a child inheriting the orno
         // process's full environment can see API keys, MCP bearer
@@ -181,10 +224,6 @@ impl NodeExecutor for ShellExecutor {
             cmd.env(k, v);
         }
 
-        let to_node_err = |e: std::io::Error| NodeError::Execution {
-            id: id.to_string(),
-            source: Box::new(e),
-        };
         let cap = self.cap;
         // Capture past the cap by the longest secret pattern so a secret
         // starting before the cap is seen whole when the stream is redacted.
@@ -242,10 +281,10 @@ impl NodeExecutor for ShellExecutor {
         // signal on Unix; the matching `signal` value is populated
         // on the same path. The two fields are mutually exclusive in
         // practice — at most one is `Some` per terminated process —
-        // but the JSON emits both keys uniformly so downstream
-        // templates can pattern-match without a presence check.
+        // but the JSON emits both keys uniformly so scripts
+        // can pattern-match without a presence check.
         let Some(status) = status else {
-            // The scheduler turns `timed_out` into `NodeTimedOut`; the
+            // The script runner turns `timed_out` into `NodeTimedOut`; the
             // captured prefix still lands in the context.
             warn!(node.id = %id, "shell node timed out; returning captured output");
             return Ok(NodeResponse {
@@ -291,32 +330,6 @@ fn signal_from_status(_status: std::process::ExitStatus) -> Option<i32> {
     None
 }
 
-/// A node executor that refuses every `kind: shell` node during `orno
-/// replay`. Shell side-effects — subprocess spawning, filesystem writes,
-/// network I/O — are not captured in a record bundle, so replaying them
-/// live would break the bounded-non-determinism guarantee. Registering
-/// this executor as "shell" in `commands::replay` ensures a clear
-/// `NodeError::ReplayRefused` rather than silently running live
-/// subprocesses against the host.
-#[derive(Debug, Clone, Default)]
-pub struct DenyShellExecutor;
-
-#[async_trait]
-impl NodeExecutor for DenyShellExecutor {
-    #[instrument(
-        skip(self, _req),
-        fields(node.id = %id, node.kind = "shell", pipeline.run_id = %_run_id),
-    )]
-    async fn execute(
-        &self,
-        _run_id: &str,
-        id: &str,
-        _req: NodeRequest,
-    ) -> Result<NodeResponse, NodeError> {
-        Err(NodeError::ReplayRefused { id: id.to_string() })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +343,7 @@ mod tests {
         AgentPolicy {
             max_iterations: 1,
             max_total_tokens: 0,
+            max_cost_usd: None,
             max_tool_calls: 0,
             max_subagent_depth: 0,
             max_tool_output_bytes: None,
@@ -343,6 +357,7 @@ mod tests {
             max_message_history_bytes: None,
             on_history_overflow: OnHistoryOverflow::Truncate,
             unconfined_shell: false,
+            sandbox: None,
         }
     }
 
@@ -350,6 +365,7 @@ mod tests {
     async fn echoes_stdout() {
         let exec = ShellExecutor::default();
         let req = NodeRequest::Shell(ShellNodeRequest {
+            sandbox: None,
             command: "echo".to_string(),
             args: vec!["hi".to_string()],
             stdin: None,
@@ -375,6 +391,7 @@ mod tests {
     async fn captures_non_zero_exit() {
         let exec = ShellExecutor::default();
         let req = NodeRequest::Shell(ShellNodeRequest {
+            sandbox: None,
             command: "false".to_string(),
             args: Vec::new(),
             stdin: None,
@@ -396,13 +413,13 @@ mod tests {
 
     #[tokio::test]
     async fn agent_request_rejected_as_execution_error() {
-        // Defensive regression guard: if a scheduler bug ever routes an
+        // Defensive regression guard: if a runner bug ever routes an
         // agent payload into the shell executor, `execute` must return
         // NodeError::Execution (carrying the node id) rather than panic
         // or silently spawn something.
         use super::super::AgentNodeRequest;
         let exec = ShellExecutor::default();
-        let req = NodeRequest::Agent(AgentNodeRequest {
+        let req = NodeRequest::Agent(Box::new(AgentNodeRequest {
             agent: "x".to_string(),
             initial_prompt: String::new(),
             system: None,
@@ -410,8 +427,11 @@ mod tests {
             model: "gpt-5".into(),
             policy: test_policy(),
             allowed_tools: Vec::new(),
-            render_scope: None,
-        });
+            output_schema: None,
+            endpoint: None,
+            price: None,
+            parent_budget: None,
+        }));
 
         let err = exec
             .execute("run_test", "wrong_kind", req)
@@ -430,6 +450,7 @@ mod tests {
     async fn unknown_program_is_execution_error() {
         let exec = ShellExecutor::default();
         let req = NodeRequest::Shell(ShellNodeRequest {
+            sandbox: None,
             command: "definitely-not-a-real-program-xyz-12345".to_string(),
             args: Vec::new(),
             stdin: None,
@@ -455,6 +476,7 @@ mod tests {
     async fn stdin_content_is_piped_to_child() {
         let exec = ShellExecutor::default();
         let req = NodeRequest::Shell(ShellNodeRequest {
+            sandbox: None,
             command: "cat".to_string(),
             args: Vec::new(),
             stdin: Some("hello over stdin\n".to_string()),
@@ -476,6 +498,7 @@ mod tests {
         // immediately, so cat exits cleanly with empty stdout.
         let exec = ShellExecutor::default();
         let req = NodeRequest::Shell(ShellNodeRequest {
+            sandbox: None,
             command: "cat".to_string(),
             args: Vec::new(),
             stdin: None,
@@ -499,6 +522,7 @@ mod tests {
         let payload = "A".repeat(256 * 1024);
         let exec = ShellExecutor::default();
         let req = NodeRequest::Shell(ShellNodeRequest {
+            sandbox: None,
             command: "cat".to_string(),
             args: Vec::new(),
             stdin: Some(payload.clone()),
@@ -525,6 +549,7 @@ mod tests {
         // source of truth.
         let exec = ShellExecutor::default();
         let req = NodeRequest::Shell(ShellNodeRequest {
+            sandbox: None,
             command: "head".to_string(),
             args: vec!["-c".to_string(), "4".to_string()],
             stdin: Some("A".repeat(256 * 1024)),
@@ -554,6 +579,7 @@ mod tests {
         // tricks. Wrapped in `sh -c` so the pipeline runs in a single
         // child process tree.
         let req = NodeRequest::Shell(ShellNodeRequest {
+            sandbox: None,
             command: "sh".to_string(),
             args: vec!["-c".to_string(), "yes A | head -c 65536".to_string()],
             stdin: None,
@@ -581,17 +607,25 @@ mod tests {
             .filter_map(|e| match &e.event {
                 Event::NodeOutputTruncated {
                     node_id,
+                    node_kind,
                     stream,
                     total_bytes,
                     cap_bytes,
                     ..
-                } => Some((node_id.clone(), stream.clone(), *total_bytes, *cap_bytes)),
+                } => Some((
+                    node_id.clone(),
+                    node_kind.clone(),
+                    stream.clone(),
+                    *total_bytes,
+                    *cap_bytes,
+                )),
                 _ => None,
             })
             .collect::<Vec<_>>();
         assert_eq!(trunc.len(), 1, "exactly one truncation event: {envs:?}");
-        let (node_id, stream, captured, cap_reported) = &trunc[0];
+        let (node_id, node_kind, stream, captured, cap_reported) = &trunc[0];
         assert_eq!(node_id, "noisy");
+        assert_eq!(node_kind, "cmd", "same kind as node_started for a command");
         assert_eq!(stream, "stdout");
         assert_eq!(*captured, 65536, "total_bytes must echo total");
         assert_eq!(*cap_reported, cap as u64);
@@ -608,6 +642,7 @@ mod tests {
 
         // 32 KiB of stdout + 32 KiB of stderr, both above the 8 KiB cap.
         let req = NodeRequest::Shell(ShellNodeRequest {
+            sandbox: None,
             command: "sh".to_string(),
             args: vec![
                 "-c".to_string(),
@@ -646,6 +681,7 @@ mod tests {
         let exec = ShellExecutor::with_config(sink.clone(), cap, Arc::new(Redactor::default()));
 
         let req = NodeRequest::Shell(ShellNodeRequest {
+            sandbox: None,
             command: "echo".to_string(),
             args: vec!["small payload".to_string()],
             stdin: None,
@@ -752,38 +788,10 @@ mod tests {
         assert_eq!(truncations(&sink), vec![("stdout".to_string(), 16, 5)]);
     }
 
-    #[tokio::test]
-    async fn deny_shell_executor_returns_replay_refused() {
-        // Replay-time contract: every `kind: shell` node must surface
-        // `NodeError::ReplayRefused` carrying the original node id, not
-        // silently spawn a real subprocess against the host. The id round
-        // trips so a downstream `Event::NodeFinished` carrying the failure
-        // can pinpoint which node was refused.
-        let exec = DenyShellExecutor;
-        let req = NodeRequest::Shell(ShellNodeRequest {
-            command: "echo".to_string(),
-            args: vec!["does not matter".to_string()],
-            stdin: None,
-            env: BTreeMap::new(),
-            timeout: None,
-        });
-
-        let err = exec
-            .execute("run_test", "shell_node", req)
-            .await
-            .expect_err("DenyShellExecutor must refuse shell nodes during replay");
-
-        match err {
-            NodeError::ReplayRefused { id } => {
-                assert_eq!(id, "shell_node", "ReplayRefused must echo the node id");
-            },
-            other => panic!("expected NodeError::ReplayRefused, got {other:?}"),
-        }
-    }
-
     #[cfg(unix)]
     fn sh_node(script: String) -> NodeRequest {
         NodeRequest::Shell(ShellNodeRequest {
+            sandbox: None,
             command: "sh".to_string(),
             args: vec!["-c".to_string(), script],
             stdin: None,
@@ -816,7 +824,7 @@ mod tests {
 
         let exec = ShellExecutor::default();
         let run = exec.execute("run_test", "slow", sh_node(script));
-        // Mirrors the scheduler's backstop, which drops the future.
+        // Mirrors the script runner's backstop, which drops the future.
         let timed_out = tokio::time::timeout(std::time::Duration::from_secs(1), run).await;
         assert!(timed_out.is_err(), "node should still be running");
 

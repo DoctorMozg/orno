@@ -1,0 +1,581 @@
+//! The VM thread: builds the sandboxed runtime, loads the pipeline module
+//! and serves requests until the owning `ScriptVm` is dropped.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{Receiver, SyncSender};
+
+use rquickjs::{
+    CaughtError, Context, Ctx, Exception, Function, JobError, Module, Object, Runtime, Value,
+};
+use serde_json::Value as Json;
+
+use crate::error::ScriptError;
+use crate::pipeline::spec::is_secret_name;
+
+use super::host::{HostState, build_host};
+use super::jail::PipelineDir;
+use super::modules::{JailLoader, JailResolver, Rejection, RejectionSlot};
+use super::run::{RunParams, RunRequest};
+use super::watchdog::Watchdog;
+use super::{Declared, Request, ScriptLimits};
+
+/// The native stack of the VM thread. The engine is capped at 1 MiB, but
+/// native callbacks and the regexp engine need room beyond that.
+pub(crate) const THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;
+
+/// `Date` reads as the epoch and `Math.random` starts from this seed in
+/// validate and plan, so two runs of one pipeline plan identically.
+const PLAN_CLOCK_MS: f64 = 0.0;
+const PLAN_RNG_SEED: u32 = 0x4f52_4e4f;
+const PLAN_RUN_ID: &str = "plan";
+
+const PRELUDE: &str = include_str!("prelude.js");
+
+pub(crate) struct Boot {
+    pub(crate) jail: PipelineDir,
+    pub(crate) main: PathBuf,
+    pub(crate) limits: ScriptLimits,
+    pub(crate) cancel: Arc<AtomicBool>,
+}
+
+/// What the error classifier needs to explain a failure.
+struct Guards {
+    watchdog: Rc<Watchdog>,
+    rejected: RejectionSlot,
+    limits: ScriptLimits,
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Load,
+    Plan,
+    /// Carries the run's wall-clock limit for the error message.
+    Run(std::time::Duration),
+}
+
+impl Guards {
+    fn classify(&self, error: CaughtError<'_>, phase: Phase) -> ScriptError {
+        let rejection = self.rejected.borrow_mut().take();
+        if let Some(Rejection {
+            importer,
+            specifier,
+            reason,
+        }) = rejection
+        {
+            return ScriptError::ModuleRejected {
+                importer,
+                specifier,
+                reason,
+            };
+        }
+        if self.watchdog.cancelled() {
+            return ScriptError::Cancelled;
+        }
+        if self.watchdog.timed_out() {
+            return match phase {
+                Phase::Load => ScriptError::Timeout {
+                    phase: "module load",
+                    limit: self.limits.load_deadline,
+                },
+                Phase::Plan => ScriptError::Timeout {
+                    phase: "plan()",
+                    limit: self.limits.plan_deadline,
+                },
+                Phase::Run(limit) => ScriptError::Timeout {
+                    phase: "run()",
+                    limit,
+                },
+            };
+        }
+        let memory_limit = || ScriptError::MemoryLimit {
+            limit_bytes: self.limits.memory_bytes,
+        };
+        match error {
+            CaughtError::Exception(ex) => {
+                let message = ex.message().unwrap_or_default();
+                if message.contains("out of memory") {
+                    return memory_limit();
+                }
+                ScriptError::Exception {
+                    message,
+                    stack: ex.stack().unwrap_or_default(),
+                }
+            },
+            CaughtError::Value(value) => ScriptError::Exception {
+                message: describe_thrown(&value),
+                stack: String::new(),
+            },
+            CaughtError::Error(rquickjs::Error::Allocation) => memory_limit(),
+            CaughtError::Error(e) => ScriptError::Engine(e.to_string()),
+        }
+    }
+}
+
+fn describe_thrown(value: &Value<'_>) -> String {
+    value
+        .ctx()
+        .json_stringify(value.clone())
+        .ok()
+        .flatten()
+        .and_then(|s| s.to_string().ok())
+        .unwrap_or_else(|| "a non-error value was thrown".to_string())
+}
+
+pub(crate) fn run(
+    boot: &Boot,
+    ready: &SyncSender<Result<Declared, ScriptError>>,
+    inbox: &Receiver<Request>,
+) {
+    let (runtime, context) = match build_runtime(boot) {
+        Ok(pair) => pair,
+        Err(e) => {
+            report_load_failure(ready, e);
+            return;
+        },
+    };
+    let watchdog = Rc::new(Watchdog::new(Arc::clone(&boot.cancel)));
+    let handler_watchdog = Rc::clone(&watchdog);
+    runtime.set_interrupt_handler(Some(Box::new(move || handler_watchdog.should_interrupt())));
+
+    let rejected: RejectionSlot = Rc::new(RefCell::new(None));
+    runtime.set_loader(
+        JailResolver {
+            jail: boot.jail.clone(),
+            rejected: Rc::clone(&rejected),
+        },
+        JailLoader {
+            jail: boot.jail.clone(),
+        },
+    );
+    let guards = Guards {
+        watchdog,
+        rejected,
+        limits: boot.limits.clone(),
+    };
+
+    context.with(|ctx| serve(&ctx, boot, &guards, ready, inbox));
+}
+
+fn report_load_failure(ready: &SyncSender<Result<Declared, ScriptError>>, error: ScriptError) {
+    if ready.send(Err(error)).is_err() {
+        tracing::debug!("loader stopped waiting before the load failed");
+    }
+}
+
+fn build_runtime(boot: &Boot) -> Result<(Runtime, Context), ScriptError> {
+    let engine = |e: rquickjs::Error| ScriptError::Engine(e.to_string());
+    let runtime = Runtime::new().map_err(engine)?;
+    runtime.set_memory_limit(boot.limits.memory_bytes);
+    runtime.set_max_stack_size(boot.limits.stack_bytes);
+    let context = Context::full(&runtime).map_err(engine)?;
+    Ok((runtime, context))
+}
+
+/// The functions the prelude hands back.
+struct Prelude<'js> {
+    make_ctx: Function<'js>,
+    make_run_ctx: Function<'js>,
+    configure: Function<'js>,
+    settle: Function<'js>,
+    start_run: Function<'js>,
+    take_outcome: Function<'js>,
+}
+
+struct Loaded<'js> {
+    plan: Function<'js>,
+    namespace: Object<'js>,
+    prelude: Prelude<'js>,
+    declared: Declared,
+}
+
+fn serve(
+    ctx: &Ctx<'_>,
+    boot: &Boot,
+    guards: &Guards,
+    ready: &SyncSender<Result<Declared, ScriptError>>,
+    inbox: &Receiver<Request>,
+) {
+    let host_state = Rc::new(HostState {
+        jail: boot.jail.clone(),
+        declared_secrets: RefCell::new(None),
+        run: RefCell::new(None),
+    });
+    let loaded = match load(ctx, boot, guards, &host_state) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            report_load_failure(ready, e);
+            return;
+        },
+    };
+    if ready.send(Ok(loaded.declared.clone())).is_err() {
+        return;
+    }
+
+    while let Ok(request) = inbox.recv() {
+        match request {
+            Request::Plan { env, reply } => {
+                let result = run_plan(ctx, &loaded, guards, &env);
+                if reply.send(result).is_err() {
+                    tracing::debug!("plan() caller stopped waiting");
+                }
+            },
+            Request::Run(run) => {
+                *host_state.run.borrow_mut() = Some(run.link.clone());
+                let keep_serving = run_script(ctx, &loaded, guards, inbox, &run);
+                *host_state.run.borrow_mut() = None;
+                if !keep_serving {
+                    break;
+                }
+            },
+            Request::Shutdown => break,
+            Request::Reply(_) | Request::Abort => {
+                tracing::debug!("ignoring a run message while no run is active");
+            },
+        }
+    }
+}
+
+fn load<'js>(
+    ctx: &Ctx<'js>,
+    boot: &Boot,
+    guards: &Guards,
+    host_state: &Rc<HostState>,
+) -> Result<Loaded<'js>, ScriptError> {
+    let classify =
+        |e: rquickjs::Error| guards.classify(CaughtError::from_error(ctx, e), Phase::Load);
+    let host = build_host(ctx, host_state).map_err(classify)?;
+
+    let prelude: Function = ctx.eval(PRELUDE).map_err(classify)?;
+    let cfg = Object::new(ctx.clone()).map_err(classify)?;
+    cfg.set("clock_ms", PLAN_CLOCK_MS).map_err(classify)?;
+    cfg.set("rng_seed", PLAN_RNG_SEED).map_err(classify)?;
+    let prelude_out: Object = prelude.call((host.clone(), cfg)).map_err(classify)?;
+    let prelude = Prelude {
+        make_ctx: prelude_out.get("makeCtx").map_err(classify)?,
+        make_run_ctx: prelude_out.get("makeRunCtx").map_err(classify)?,
+        configure: prelude_out.get("configure").map_err(classify)?,
+        settle: prelude_out.get("settle").map_err(classify)?,
+        start_run: prelude_out.get("startRun").map_err(classify)?,
+        take_outcome: prelude_out.get("takeOutcome").map_err(classify)?,
+    };
+
+    let source = boot
+        .jail
+        .read_module(&boot.main)
+        .map_err(ScriptError::Engine)?;
+    let name = boot.main.to_string_lossy().into_owned();
+
+    ctx.globals().set("__orno_host", host).map_err(classify)?;
+    guards.rejected.borrow_mut().take();
+    guards.watchdog.arm(boot.limits.load_deadline);
+    let namespace = evaluate_module(ctx, &name, source);
+    guards.watchdog.disarm();
+    if let Err(e) = ctx.globals().remove("__orno_host") {
+        tracing::debug!(error = %e, "host handoff global already gone");
+    }
+    let namespace = namespace.map_err(classify)?;
+
+    let plan = namespace_function(&namespace, "plan").map_err(classify)??;
+    let declared = Declared {
+        env: declared_names(&namespace, "env").map_err(classify)??,
+        secrets: declared_names(&namespace, "secrets").map_err(classify)??,
+        exports_run: namespace_function(&namespace, "run")
+            .map_err(classify)?
+            .is_ok(),
+    };
+    for name in &declared.env {
+        if declared.secrets.contains(name) {
+            return Err(ScriptError::InvalidExport {
+                name: "secrets",
+                reason: format!(
+                    "`{name}` is also in `env`; keep it in `secrets` so it stays redacted"
+                ),
+            });
+        }
+    }
+    *host_state.declared_secrets.borrow_mut() = Some(declared.secrets.clone());
+
+    Ok(Loaded {
+        plan,
+        namespace,
+        prelude,
+        declared,
+    })
+}
+
+fn evaluate_module<'js>(
+    ctx: &Ctx<'js>,
+    name: &str,
+    source: String,
+) -> rquickjs::Result<Object<'js>> {
+    let module = Module::declare(ctx.clone(), name, source)?;
+    let (module, promise) = module.eval()?;
+    promise.finish::<()>()?;
+    module.namespace()
+}
+
+fn namespace_function<'js>(
+    namespace: &Object<'js>,
+    name: &'static str,
+) -> rquickjs::Result<Result<Function<'js>, ScriptError>> {
+    let value: Value = namespace.get(name)?;
+    Ok(match value.into_function() {
+        Some(f) => Ok(f),
+        None => Err(ScriptError::MissingExport { name }),
+    })
+}
+
+/// `export const env = ["A", "B"]`: absent means none; anything but an
+/// array of distinct environment-variable names is an error.
+fn declared_names(
+    namespace: &Object<'_>,
+    name: &'static str,
+) -> rquickjs::Result<Result<Vec<String>, ScriptError>> {
+    let value: Value = namespace.get(name)?;
+    if value.is_undefined() {
+        return Ok(Ok(Vec::new()));
+    }
+    let invalid = |reason: String| ScriptError::InvalidExport { name, reason };
+    let Some(array) = value.as_array() else {
+        return Ok(Err(invalid("must be an array of strings".to_string())));
+    };
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..array.len() {
+        let item: Value = array.get(i)?;
+        let Some(text) = item.as_string() else {
+            return Ok(Err(invalid(format!("item {i} is not a string"))));
+        };
+        let text = text.to_string()?;
+        if !is_secret_name(&text) {
+            return Ok(Err(invalid(format!(
+                "`{text}` is not a valid variable name (letters, digits, `_`; no leading digit)"
+            ))));
+        }
+        if names.contains(&text) {
+            return Ok(Err(invalid(format!("`{text}` is listed twice"))));
+        }
+        names.push(text);
+    }
+    Ok(Ok(names))
+}
+
+fn run_plan<'js>(
+    ctx: &Ctx<'js>,
+    loaded: &Loaded<'js>,
+    guards: &Guards,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<Json, ScriptError> {
+    guards.watchdog.arm(guards.limits.plan_deadline);
+    let outcome = call_plan(ctx, loaded, env);
+    guards.watchdog.disarm();
+    match outcome {
+        Ok(result) => result,
+        Err(e) => Err(guards.classify(CaughtError::from_error(ctx, e), Phase::Plan)),
+    }
+}
+
+/// The outer `Result` is the engine's (a throw or a limit), the inner one is
+/// about the shape of what `plan()` returned.
+fn call_plan<'js>(
+    ctx: &Ctx<'js>,
+    loaded: &Loaded<'js>,
+    env: &std::collections::BTreeMap<String, String>,
+) -> rquickjs::Result<Result<Json, ScriptError>> {
+    let env_object = Object::new(ctx.clone())?;
+    for (key, value) in env {
+        env_object.set(key.as_str(), value.as_str())?;
+    }
+    let plan_ctx: Object = loaded.prelude.make_ctx.call((env_object, PLAN_RUN_ID))?;
+    let result: Value = loaded.plan.call((plan_ctx,))?;
+
+    let unusable = |reason: &str| {
+        Ok(Err(ScriptError::PlanResult {
+            reason: reason.to_string(),
+        }))
+    };
+    if result.is_promise() {
+        return unusable("plan() must be synchronous but returned a promise");
+    }
+    let Some(json) = ctx.json_stringify(result)? else {
+        return unusable("plan() returned undefined; return the spec object");
+    };
+    let json = json.to_string()?;
+    Ok(
+        serde_json::from_str(&json).map_err(|e| ScriptError::PlanResult {
+            reason: e.to_string(),
+        }),
+    )
+}
+
+/// What `drive_run` ended with. `shutdown` means the VM must stop serving.
+struct RunEnd {
+    result: Result<Option<Json>, ScriptError>,
+    shutdown: bool,
+}
+
+impl RunEnd {
+    fn done(result: Result<Option<Json>, ScriptError>) -> Self {
+        Self {
+            result,
+            shutdown: false,
+        }
+    }
+}
+
+/// Run `run(ctx)` to completion and report it on the run's channel. Returns
+/// `false` when the VM has been told to shut down.
+fn run_script<'js>(
+    ctx: &Ctx<'js>,
+    loaded: &Loaded<'js>,
+    guards: &Guards,
+    inbox: &Receiver<Request>,
+    run: &RunRequest,
+) -> bool {
+    guards.watchdog.arm(run.params.timeout);
+    let end = drive_run(ctx, loaded, guards, inbox, &run.params);
+    guards.watchdog.disarm();
+    run.link.finish(end.result);
+    !end.shutdown
+}
+
+fn drive_run<'js>(
+    ctx: &Ctx<'js>,
+    loaded: &Loaded<'js>,
+    guards: &Guards,
+    inbox: &Receiver<Request>,
+    params: &RunParams,
+) -> RunEnd {
+    let phase = Phase::Run(params.timeout);
+    let caught = |e: rquickjs::Error| guards.classify(CaughtError::from_error(ctx, e), phase);
+    match start_run(ctx, loaded, params) {
+        Ok(Ok(())) => {},
+        Ok(Err(e)) => return RunEnd::done(Err(e)),
+        Err(e) => return RunEnd::done(Err(caught(e))),
+    }
+
+    loop {
+        if let Err(job) = ctx.drain_jobs() {
+            return RunEnd::done(Err(classify_job(ctx, guards, &job, phase)));
+        }
+        match read_outcome(loaded) {
+            Ok(Some(result)) => return RunEnd::done(result),
+            Ok(None) => {},
+            Err(e) => return RunEnd::done(Err(caught(e))),
+        }
+        if guards.watchdog.cancelled() {
+            return RunEnd::done(Err(ScriptError::Cancelled));
+        }
+
+        // Nothing left to run until a host call is answered.
+        match inbox.recv() {
+            Ok(Request::Reply(reply)) => {
+                let settled = loaded
+                    .prelude
+                    .settle
+                    .call::<_, ()>((reply.id, reply.ok, reply.json));
+                if let Err(e) = settled {
+                    return RunEnd::done(Err(caught(e)));
+                }
+            },
+            Ok(Request::Abort) => return RunEnd::done(Err(ScriptError::Cancelled)),
+            Ok(Request::Shutdown) | Err(_) => {
+                return RunEnd {
+                    result: Err(ScriptError::Cancelled),
+                    shutdown: true,
+                };
+            },
+            Ok(Request::Plan { reply, .. }) => {
+                let busy = ScriptError::Engine("run() is executing; plan() must come first".into());
+                if reply.send(Err(busy)).is_err() {
+                    tracing::debug!("plan() caller stopped waiting");
+                }
+            },
+            Ok(Request::Run(other)) => {
+                let busy = ScriptError::Engine("a run is already executing".into());
+                other.link.finish(Err(busy));
+            },
+        }
+    }
+}
+
+/// Reseed the sandbox, build the run's `ctx` and queue `run(ctx)`. The outer
+/// `Result` is the engine's, the inner one is about the module's exports.
+fn start_run<'js>(
+    ctx: &Ctx<'js>,
+    loaded: &Loaded<'js>,
+    params: &RunParams,
+) -> rquickjs::Result<Result<(), ScriptError>> {
+    let run_fn = match namespace_function(&loaded.namespace, "run")? {
+        Ok(f) => f,
+        Err(e) => return Ok(Err(e)),
+    };
+    let digest = blake3::hash(params.run_id.as_bytes());
+    let seed = u32::from_le_bytes([
+        digest.as_bytes()[0],
+        digest.as_bytes()[1],
+        digest.as_bytes()[2],
+        digest.as_bytes()[3],
+    ]);
+    loaded
+        .prelude
+        .configure
+        .call::<_, ()>((params.clock_ms, seed))?;
+
+    let env = Object::new(ctx.clone())?;
+    for (key, value) in &params.env {
+        env.set(key.as_str(), value.as_str())?;
+    }
+    let run_ctx: Object = loaded.prelude.make_run_ctx.call((
+        env,
+        params.run_id.as_str(),
+        params.agents.clone(),
+        params.commands.clone(),
+    ))?;
+    loaded.prelude.start_run.call::<_, ()>((run_fn, run_ctx))?;
+    Ok(Ok(()))
+}
+
+/// `Some` once `run()` has settled: its JSON (`None` for `undefined` or
+/// `null`), or why it failed.
+fn read_outcome(
+    loaded: &Loaded<'_>,
+) -> rquickjs::Result<Option<Result<Option<Json>, ScriptError>>> {
+    let value: Value = loaded.prelude.take_outcome.call(())?;
+    let Some(outcome) = value.as_object() else {
+        return Ok(None);
+    };
+    let ok: bool = outcome.get("ok")?;
+    if ok {
+        let json: Option<String> = outcome.get("json")?;
+        return Ok(Some(match json {
+            None => Ok(None),
+            Some(text) => serde_json::from_str::<Json>(&text)
+                .map(|v| (!v.is_null()).then_some(v))
+                .map_err(|e| ScriptError::RunResult {
+                    reason: e.to_string(),
+                }),
+        }));
+    }
+    let invalid: Option<String> = outcome.get("invalid")?;
+    if let Some(reason) = invalid {
+        return Ok(Some(Err(ScriptError::RunResult { reason })));
+    }
+    let message: String = outcome.get("message")?;
+    let stack: String = outcome.get("stack")?;
+    Ok(Some(Err(ScriptError::Exception { message, stack })))
+}
+
+fn classify_job(ctx: &Ctx<'_>, guards: &Guards, job: &JobError, phase: Phase) -> ScriptError {
+    let caught = match job.into_value(ctx) {
+        Ok(value) => match value.clone().into_object().and_then(Exception::from_object) {
+            Some(exception) => CaughtError::Exception(exception),
+            None => CaughtError::Value(value),
+        },
+        Err(e) => CaughtError::Error(e),
+    };
+    guards.classify(caught, phase)
+}

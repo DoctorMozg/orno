@@ -8,20 +8,20 @@ branding:
 
 inputs:
   pipeline:
-    description: 'Path to the pipeline YAML file.'
+    description: 'Path to the pipeline .js file.'
     required: true
   command:
     description: 'orno subcommand: run | plan | validate | replay.'
     required: false
     default: 'run'
   version:
-    description: 'orno version to install (e.g. v0.3.0). Omit for the latest GitHub Release.'
+    description: 'orno version to install (e.g. v2.0.0). Omit for the latest GitHub Release.'
     required: false
   secrets-file:
-    description: 'Path to a .env.secrets file forwarded as --secrets-file.'
+    description: 'Path to a .env.secrets file forwarded as --secrets-file. Only valid with command: run.'
     required: false
   args:
-    description: 'Extra arguments appended to the orno invocation (e.g. --record-bundle run.ndjson).'
+    description: 'Extra arguments appended to the orno invocation (e.g. --record run.ndjson).'
     required: false
 
 runs:
@@ -70,6 +70,11 @@ runs:
         set -euo pipefail
         secrets_flag=()
         if [ -n "$ORNO_SECRETS_FILE" ]; then
+          # Only `orno run` takes --secrets-file; fail clearly instead of on a usage error.
+          if [ "$ORNO_COMMAND" != "run" ]; then
+            echo "::error::secrets-file is only supported with command: run (got: $ORNO_COMMAND)"
+            exit 2
+          fi
           secrets_flag=(--secrets-file "$ORNO_SECRETS_FILE")
         fi
         # Build the args array safely: prefer JSON array form so a value like

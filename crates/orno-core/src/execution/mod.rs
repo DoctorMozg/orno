@@ -1,14 +1,16 @@
-//! Execution engine — walker-driven sequential DAG runner. `Engine`
-//! walks the pipeline's DAG, dispatches ready nodes through
-//! registered `NodeExecutor`s, and emits lifecycle + skip events.
+//! Execution of a JS pipeline's `run()`: every `ctx.agent.*` / `ctx.cmd.*`
+//! call runs through a registered `NodeExecutor` and is recorded as events.
 
-pub mod context;
-pub mod scheduler;
-pub mod walker;
+mod config;
+mod failure;
+pub mod script_run;
 
-pub use context::Context;
-pub use scheduler::{Engine, EngineConfig, RunInputs};
-pub use walker::{DagWalker, NodeState};
+pub use config::{DEFAULT_MAX_PARALLEL_CALLS, RunnerConfig};
+pub(crate) use failure::{render_error_chain, typed_agent_failure};
+pub use script_run::{
+    OnMiss, ReplayTape, ScriptRef, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape,
+    TAPE_FORMAT_VERSION, TapeHeader, TapePhase, TapeRecorder, digest_of, masked_secrets,
+};
 
 /// Generate a fresh run identifier in the form `run_<ULID>`.
 ///
@@ -20,7 +22,7 @@ pub use walker::{DagWalker, NodeState};
 /// human-hostility of raw nanosecond timestamps.
 ///
 /// Embedders that want to pin a specific id (tests, replay drivers)
-/// skip this helper and pass their own string to `Engine::run`.
+/// skip this helper and pass their own string to `ScriptRunner::run`.
 #[must_use]
 pub fn new_run_id() -> String {
     format!("run_{}", ulid::Ulid::new())

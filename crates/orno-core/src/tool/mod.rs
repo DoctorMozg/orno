@@ -6,12 +6,13 @@
 pub mod bash;
 pub mod edit;
 mod fs_util;
+pub mod glob;
+pub mod grep;
 pub mod mcp_handler;
 pub mod net_guard;
 mod path_guard;
 pub mod read;
-pub mod record;
-pub mod replay;
+mod search_util;
 pub mod set_state;
 pub mod subagent;
 pub mod web_fetch;
@@ -27,15 +28,15 @@ use serde_json::Value;
 use crate::agent::BudgetScope;
 use crate::error::ToolError;
 use crate::events::Redactor;
-use crate::pipeline::template::RenderScope;
+use crate::sandbox::{Bwrap, SandboxSpec};
 use net_guard::DomainRules;
 
 pub use bash::BashHandler;
 pub use edit::EditHandler;
+pub use glob::GlobHandler;
+pub use grep::GrepHandler;
 pub use mcp_handler::{McpToolHandler, McpToolHandlerConfig};
 pub use read::ReadHandler;
-pub use record::{RecordingToolHandler, ToolTapeEntry};
-pub use replay::{ReplayMcpStubHandler, ReplayToolHandler};
 pub use set_state::SetStateHandler;
 pub use subagent::SubagentHandler;
 pub use web_fetch::WebFetchHandler;
@@ -56,10 +57,10 @@ pub enum ToolEffect {
     Network,
     /// Both mutations and network. Requires both policies.
     MutationsAndNetwork,
-    /// Mutates `nodes.<self>.state.*` via the `SetState` builtin.
+    /// Writes the agent call's `state` via the `SetState` builtin.
     /// Requires `allow_context_writes`. Does not imply `Mutations` —
     /// external side effects (fs/process) still require that flag.
-    /// Confined to the current node.
+    /// Confined to the current call.
     ContextSelf,
 }
 
@@ -91,9 +92,14 @@ pub const BUILTIN_TOOLS: &[(&str, ToolEffect)] = &[
     ("Read", ToolEffect::ReadOnly),
     ("Write", ToolEffect::Mutations),
     ("Edit", ToolEffect::Mutations),
+    ("Grep", ToolEffect::ReadOnly),
+    ("Glob", ToolEffect::ReadOnly),
     ("WebFetch", ToolEffect::Network),
     ("SetState", ToolEffect::ContextSelf),
 ];
+
+/// Builtins that resolve paths against `roots` and so refuse to run without one.
+pub const JAILED_BUILTINS: &[&str] = &["Read", "Write", "Edit", "Grep", "Glob"];
 
 /// Declared effect of the builtin named `name`, or `None` when it is not a builtin.
 #[must_use]
@@ -104,18 +110,22 @@ pub fn builtin_effect(name: &str) -> Option<ToolEffect> {
         .map(|(_, effect)| *effect)
 }
 
-/// One handler per [`BUILTIN_TOOLS`] entry. `SetState` shares the run-level
-/// redactor so `secrets.*` leaves are scrubbed before state reaches the wire.
+/// One handler per [`BUILTIN_TOOLS`] entry. `bwrap` is what a sandboxed
+/// `Bash` call runs through. `SetState` shares the run-level
+/// redactor so secret leaves are scrubbed before state reaches the wire.
 #[must_use]
 pub fn builtin_handlers(
     redactor: &Arc<Redactor>,
     body_excerpt_max_bytes: usize,
+    bwrap: Option<Arc<Bwrap>>,
 ) -> Vec<Arc<dyn ToolHandler>> {
     vec![
-        Arc::new(BashHandler),
+        Arc::new(BashHandler::with_sandbox(bwrap)),
         Arc::new(ReadHandler),
         Arc::new(WriteHandler),
         Arc::new(EditHandler),
+        Arc::new(GrepHandler),
+        Arc::new(GlobHandler),
         Arc::new(WebFetchHandler::default()),
         Arc::new(SetStateHandler::new(
             Arc::clone(redactor),
@@ -138,13 +148,13 @@ pub fn builtin_handlers(
 pub struct ToolInvocation<'a> {
     /// Run identifier the parent agent is executing under (`run_<ULID>`).
     pub run_id: &'a str,
-    /// DAG node id the parent agent is bound to.
+    /// Call id the parent agent is bound to.
     pub node_id: &'a str,
     /// `call_id` from the LLM's tool-call turn. Used to pair the tool's
     /// `ToolResult` message in the next assistant turn.
     pub call_id: &'a str,
-    /// Subagent recursion depth of the caller. The root `kind: agent`
-    /// node executes at depth `0`. A subagent call entered from a depth
+    /// Subagent recursion depth of the caller. An agent started by
+    /// `ctx.agent` executes at depth `0`. A subagent call entered from a depth
     /// `N` agent dispatches the child at depth `N + 1`. Delegation is gated
     /// by the caller's `AgentPolicy.max_subagent_depth` (remaining levels).
     pub depth: u32,
@@ -158,20 +168,20 @@ pub struct ToolInvocation<'a> {
     /// ancestor's token and tool-call limits. `None` outside a
     /// `LoopAgent` (unit tests).
     pub budget: Option<Arc<BudgetScope>>,
-    /// Template scope the calling node was rendered under, used by
-    /// `SubagentHandler` to render the child's `system` and `roots`.
-    pub render_scope: Option<&'a RenderScope>,
-    /// Filesystem roots the file builtins (`Read` / `Write` / `Edit`)
-    /// are jailed to. Borrowed from the agent's `AgentPolicy.roots`.
+    /// Filesystem roots the file builtins (`Read` / `Write` / `Edit` /
+    /// `Grep` / `Glob`) are jailed to. Borrowed from the agent's `AgentPolicy.roots`.
     /// Empty when the calling agent did not declare any root or when
     /// the handler is dispatched outside a `LoopAgent` (unit tests).
-    /// File handlers reject paths that escape `roots[0]`; non-file
-    /// handlers ignore this field entirely.
+    /// An absolute path must sit inside some root; a relative one
+    /// resolves against `roots[0]`. Non-file handlers ignore this field.
     pub roots: &'a [PathBuf],
     /// The calling agent's `allowed_domains` / `blocked_domains`.
     /// `WebFetch` re-applies them to every redirect hop, since the
     /// policy gate only sees the first URL. Empty outside a `LoopAgent`.
     pub domains: DomainRules<'a>,
+    /// The calling agent's `sandbox`, which `Bash` runs inside. `None`
+    /// outside a `LoopAgent` (unit tests) and for agents without one.
+    pub sandbox: Option<&'a SandboxSpec>,
 }
 
 /// Borrow-scoped pointer to a single node's `state` buffer. Held for
@@ -210,9 +220,9 @@ impl<'a> ToolInvocation<'a> {
             depth: 0,
             state_handle: None,
             budget: None,
-            render_scope: None,
             roots: &[],
             domains: DomainRules::default(),
+            sandbox: None,
         }
     }
 
@@ -227,9 +237,9 @@ impl<'a> ToolInvocation<'a> {
             depth: 0,
             state_handle: None,
             budget: None,
-            render_scope: None,
             roots,
             domains: DomainRules::default(),
+            sandbox: None,
         }
     }
 }
@@ -290,9 +300,15 @@ mod builtin_table_tests {
     #[test]
     fn handlers_match_the_builtin_table() {
         let redactor = Arc::new(Redactor::new(&BTreeMap::new()));
-        let handlers = builtin_handlers(&redactor, 1024);
+        let handlers = builtin_handlers(&redactor, 1024, None);
         let actual: Vec<(&str, ToolEffect)> =
             handlers.iter().map(|h| (h.name(), h.effect())).collect();
         assert_eq!(actual, BUILTIN_TOOLS);
+        let jailed: Vec<&str> = handlers
+            .iter()
+            .filter(|h| h.requires_jail())
+            .map(|h| h.name())
+            .collect();
+        assert_eq!(jailed, JAILED_BUILTINS);
     }
 }

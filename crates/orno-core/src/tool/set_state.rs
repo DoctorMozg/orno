@@ -1,5 +1,5 @@
-//! `SetState` tool — write a single top-level key under
-//! `nodes.<self>.state.*`. Effect class
+//! `SetState` tool — write a single top-level key of the agent call's
+//! `state`, returned as `AgentResult.state`. Effect class
 //! [`ToolEffect::ContextSelf`]; gate in [`LoopAgent`](crate::agent::LoopAgent)
 //! pre-clears the call against `allow_context_writes`.
 //!
@@ -39,7 +39,7 @@ struct SetStateArgs {
 
 /// Handler for the `SetState` builtin. Holds the per-run redactor and
 /// the size cap so `invoke` has everything it needs without reaching
-/// for globals. The cap is normally `EngineConfig.max_output_bytes`
+/// for globals. The cap is normally `RunnerConfig.max_output_bytes`
 /// (shared with excerpt caps).
 #[derive(Debug, Clone)]
 pub struct SetStateHandler {
@@ -48,7 +48,7 @@ pub struct SetStateHandler {
 }
 
 impl SetStateHandler {
-    /// Build a handler bound to this run's redactor and the engine's
+    /// Build a handler bound to this run's redactor and the runner's
     /// byte cap. `Arc<Redactor>` is cloned from the one `LoopAgent`
     /// already holds; there is one redactor per run.
     #[must_use]
@@ -67,10 +67,10 @@ impl ToolHandler for SetStateHandler {
     }
 
     fn description(&self) -> &str {
-        "Set a single top-level key under this node's `state` tree. \
+        "Set a single top-level key under this call's `state` object. \
          `key` must match [A-Za-z_][A-Za-z0-9_]*. `value` is any JSON \
          value and replaces the prior value at that key wholesale. \
-         Visible to downstream nodes as `nodes.<this-node>.state.<key>`."
+         The script reads it as `state.<key>` on the agent result."
     }
 
     fn schema(&self) -> Value {
@@ -93,8 +93,8 @@ impl ToolHandler for SetStateHandler {
             })?;
         validate_key(&key)?;
 
-        // Redact secret leaves before storage so downstream template
-        // renders never re-materialize a secret that happened to be in
+        // Redact secret leaves before storage so the returned state
+        // never re-materializes a secret that happened to be in
         // the written payload.
         let mut redacted = value;
         self.redactor.redact_json(&mut redacted);
@@ -227,9 +227,9 @@ mod tests {
             depth: 0,
             state_handle: Some(StateHandle::new(buf)),
             budget: None,
-            render_scope: None,
             roots: &[],
             domains: DomainRules::default(),
+            sandbox: None,
         }
     }
 
@@ -472,9 +472,9 @@ mod tests {
             depth: 0,
             state_handle: None,
             budget: None,
-            render_scope: None,
             roots: &[],
             domains: DomainRules::default(),
+            sandbox: None,
         };
         let err = h
             .invoke(inv, json!({ "key": "plan", "value": 1 }))

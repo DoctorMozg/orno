@@ -5,9 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{LlmFailure, NodeFailure, SkipReason, Usage};
+use super::{LlmFailure, NodeFailure, RunFailure, Usage};
 
-/// Lifecycle events emitted by the execution engine. Stays append-only.
+/// Lifecycle events emitted by the script runner. Stays append-only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -18,17 +18,14 @@ pub enum Event {
     NodeStarted {
         run_id: String,
         node_id: String,
-        /// Discriminator string mirroring `NodeKind`'s serde tag
-        /// (`"agent"` or `"shell"` today). Lets downstream consumers
-        /// filter on kind without re-reading the pipeline YAML. Added
-        /// in `schema_version: 2`.
+        /// `"agent"` or `"cmd"`. Lets downstream consumers filter on kind
+        /// without re-reading the pipeline.
         node_kind: String,
     },
     NodeFinished {
         run_id: String,
         node_id: String,
-        /// Discriminator string mirroring `NodeKind`'s serde tag.
-        /// Added in `schema_version: 2`.
+        /// `"agent"` or `"cmd"`.
         node_kind: String,
         ok: bool,
         /// Populated only when `ok: false`; encodes *why* the node
@@ -39,22 +36,13 @@ pub enum Event {
         /// land non-breakingly.
         failure: Option<NodeFailure>,
     },
-    NodeSkipped {
-        run_id: String,
-        node_id: String,
-        /// Discriminator string mirroring `NodeKind`'s serde tag for
-        /// the *skipped* node, not the upstream that failed. Added in
-        /// `schema_version: 2`.
-        node_kind: String,
-        reason: SkipReason,
-    },
     /// Emitted at the start of each agent iteration before the LLM
     /// transport is called. `iteration` is 0-based so a single-shot
     /// agent emits `iteration: 0`.
     AgentIterationStarted {
         run_id: String,
         node_id: String,
-        /// Always `"agent"` today (only `kind: agent` nodes drive a
+        /// Always `"agent"` today (only agent calls drive a
         /// `LoopAgent` iteration). Carried for symmetry with
         /// `NodeStarted` / `NodeFinished` and to keep filters
         /// uniform across the per-node and per-iteration envelopes.
@@ -79,7 +67,7 @@ pub enum Event {
     /// provider + model identifiers plus redacted head excerpts of the
     /// rendered prompt and optional system prompt. The excerpts are
     /// passed through the per-run `Redactor` so rendered `secrets.*`
-    /// values never reach the wire, and bounded by the engine's
+    /// values never reach the wire, and bounded by the runner's
     /// `max_output_bytes` so a megabyte-long prompt
     /// does not flood the event log — the same cap used for
     /// `LlmFailure::ApiError.body_excerpt` and shell stderr tails.
@@ -104,6 +92,10 @@ pub enum Event {
         node_id: String,
         finish_reason: Option<String>,
         usage: Option<Usage>,
+        /// Cost of this call in USD; absent when the agent has no `price`
+        /// or the provider reported no usage.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
         content_excerpt: String,
     },
     /// Emitted when the transport call returned `Err` — paired with the
@@ -119,20 +111,27 @@ pub enum Event {
         model: String,
         failure: LlmFailure,
     },
-    /// Emitted after the last node settles. `failed_nodes` and
-    /// `skipped_nodes` echo the per-node events in causal order so a
-    /// single tail-line read of the stream summarizes the run's
-    /// failure footprint without folding the full envelope log
-    /// log. Both vectors are empty on a fully-green run.
+    /// Emitted after the last call settles. `failed_nodes` echoes the
+    /// failed calls in the order they finished, so a single tail-line read
+    /// of the stream summarizes the run's failure footprint. A run can be
+    /// `ok: true` with a non-empty `failed_nodes`: the script caught those
+    /// failures. `output` is what `run()` returned and `error` says why a
+    /// failed run failed.
     RunFinished {
         run_id: String,
         ok: bool,
         failed_nodes: Vec<String>,
-        skipped_nodes: Vec<String>,
+        /// JSON of the value `run()` resolved to; absent when it resolved to
+        /// `undefined` or `null`, or the run failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<serde_json::Value>,
+        /// Why the run failed; absent on success and on interrupt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<RunFailure>,
     },
     /// Emitted at the start of a subagent dispatch, before the child
     /// `LoopAgent::run` is entered. `parent_node_id` is the
-    /// DAG node the caller is bound to; the child inherits it for its
+    /// call the caller is bound to; the child inherits it for its
     /// own event stream so a consumer filtering by `node_id` sees every
     /// turn the tree produced. `depth` is the child's depth
     /// (`caller_depth + 1`).
@@ -192,7 +191,7 @@ pub enum Event {
         tool_name: String,
         reason: String,
     },
-    /// Emitted when a node's wall-clock budget (`Node.timeout`)
+    /// Emitted when a node's wall-clock budget (its timeout)
     /// elapsed before the executor returned. Paired with the
     /// matching `NodeFinished { failure: Some(NodeFailure::TimedOut)
     /// }` so downstream tools can surface the limit and the actual
@@ -219,7 +218,7 @@ pub enum Event {
         tool_count: u32,
     },
     /// Emitted immediately before a `tools/call` is issued. `input_excerpt`
-    /// is the JSON arguments, redacted and head-truncated to the engine's
+    /// is the JSON arguments, redacted and head-truncated to the runner's
     /// `max_output_bytes` cap.
     McpToolCallSent {
         run_id: String,
@@ -259,8 +258,8 @@ pub enum Event {
         server: String,
         reason: String,
     },
-    /// Emitted when a `kind: shell` node produced more bytes on
-    /// `stdout` or `stderr` than the engine's
+    /// Emitted when a shell calls produced more bytes on
+    /// `stdout` or `stderr` than the runner's
     /// `max_node_output_bytes` cap allows. The captured payload is
     /// head-truncated to the cap and the child continues running so it
     /// does not block on a full PIPE buffer; this envelope records
@@ -268,17 +267,15 @@ pub enum Event {
     /// or `"stderr"`. `total_bytes` reports the number of bytes the
     /// child wrote before exiting, the retained prefix included (so an
     /// observer sees how badly the cap was exceeded). `cap_bytes`
-    /// echoes the engine's cap so a single envelope tells the full
+    /// echoes the runner's cap so a single envelope tells the full
     /// story without cross-referencing the run config. Added in
     /// `schema_version: 3`; `captured_bytes` was renamed to
     /// `total_bytes` in `schema_version: 4`.
     NodeOutputTruncated {
         run_id: String,
         node_id: String,
-        /// Discriminator string mirroring `NodeKind`'s serde tag.
-        /// Always `"shell"` today (only shell nodes capture
-        /// subprocess output); carried for symmetry with the rest of
-        /// the per-node envelopes.
+        /// Always `"cmd"` today, since only commands capture subprocess
+        /// output; matches `node_kind` on the call's other envelopes.
         node_kind: String,
         /// `"stdout"` or `"stderr"`.
         stream: String,
@@ -286,7 +283,7 @@ pub enum Event {
         /// Always `>= cap_bytes` when this event fires.
         total_bytes: u64,
         /// The cap that fired. Echoes
-        /// `EngineConfig.max_node_output_bytes` at the time of the
+        /// `RunnerConfig.max_node_output_bytes` at the time of the
         /// run so a downstream tool can render the breach without
         /// re-reading the run config.
         cap_bytes: u64,
@@ -311,4 +308,46 @@ pub enum Event {
         /// The `max_message_history_bytes` that fired.
         cap_bytes: u64,
     },
+}
+
+/// The `node_id` (or `parent_node_id`) field of an event, borrowed the way
+/// `$event` is; shared so the read and write accessors cannot drift.
+macro_rules! node_id_field {
+    ($event:expr) => {
+        match $event {
+            Self::NodeStarted { node_id, .. }
+            | Self::NodeFinished { node_id, .. }
+            | Self::AgentIterationStarted { node_id, .. }
+            | Self::ToolCallRecorded { node_id, .. }
+            | Self::LlmRequestStarted { node_id, .. }
+            | Self::LlmResponseReceived { node_id, .. }
+            | Self::LlmRequestFailed { node_id, .. }
+            | Self::ToolDenied { node_id, .. }
+            | Self::NodeTimedOut { node_id, .. }
+            | Self::McpToolCallSent { node_id, .. }
+            | Self::McpToolCallCompleted { node_id, .. }
+            | Self::NodeOutputTruncated { node_id, .. }
+            | Self::HistoryCompacted { node_id, .. } => Some(node_id),
+            Self::SubagentStarted { parent_node_id, .. }
+            | Self::SubagentCompleted { parent_node_id, .. }
+            | Self::SubagentFailed { parent_node_id, .. }
+            | Self::SubagentDepthExceeded { parent_node_id, .. } => Some(parent_node_id),
+            _ => None,
+        }
+    };
+}
+
+impl Event {
+    /// The node an event belongs to; `None` for run-level events (run
+    /// start and end, MCP server lifecycle). A subagent's events name the
+    /// node of the call that dispatched it.
+    #[must_use]
+    pub fn node_id(&self) -> Option<&str> {
+        node_id_field!(self).map(String::as_str)
+    }
+
+    /// Mutable access to the field [`Event::node_id`] reads.
+    pub(crate) fn node_id_mut(&mut self) -> Option<&mut String> {
+        node_id_field!(self)
+    }
 }

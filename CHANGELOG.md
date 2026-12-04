@@ -5,14 +5,129 @@ All notable changes to orno are recorded here. The format follows
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 once the first tagged release ships.
 
-## Unreleased
+## 2.0.0 - 2026-12-04
+
+**Breaking: YAML pipelines are removed. Pipelines are JavaScript now.**
+`orno run`, `validate` and `plan` take a `.js` / `.mjs` file only; a YAML
+file is refused. There is no compatibility layer.
+
+Migrating a pipeline:
+
+| YAML | JavaScript |
+| --- | --- |
+| `agents:`, `mcp_servers:` | the same objects, returned from `plan()` under `agents` and `mcp_servers` |
+| `nodes:` with `kind: shell` | a named entry under `commands` (`{ argv, env?, timeout_secs? }`) and `await ctx.cmd.<name>(args)` in `run()` |
+| `nodes:` with `kind: agent` | `await ctx.agent.<name>(prompt, { input?, timeout_secs? })` |
+| `needs:` | `await` order; `Promise.all` for parallel calls |
+| `{{ nodes.x.output }}` | the call's result: `.text`, `.json`, `.state`, `.usage`; a command gives `.stdout`, `.stderr`, `.exit_code` |
+| `vars:` and `{{ vars.x }}` | plain JS constants and template literals |
+| a prompt kept in a file with `{{ x }}` | `file("prompts/x.md")` with `${x}` placeholders, filled by a few lines of JS (see [Prompts in files](docs/reference/pipeline-js.md#prompts-in-files)) |
+| `pass_env:` and `{{ env.X }}` | `export const env = ["X"]` and `ctx.env.X` |
+| `secrets:` and `{{ secrets.X }}` | `export const secrets = ["X"]` and `secret("X")` in credential fields |
+| `--record-tape`, `--replay-tape`, `--record-tool-tape`, `--replay-tool-tape`, `--record-bundle` | `--record <file>`, `--resume <file>` and `orno replay <file>` |
+
+Run `orno types > orno.d.ts` for editor types, and `orno schema` for the JSON
+Schema of the spec `plan()` returns. See [Pipeline JS](docs/reference/pipeline-js.md)
+and the ported `examples/`.
+
+### Removed
+
+- The YAML pipeline loader, the MiniJinja template engine, `vars`, `pass_env`,
+  `needs`, the DAG scheduler and the `node_skipped` event with its
+  `SkipReason`. The `minijinja`, `serde_yaml_ng` and `lru` dependencies go
+  with them.
+- The `{{ secrets.X }}` string form. A secret is now the typed handle
+  `secret("X")`, accepted in credential fields only; the wire form
+  `{"$secret": "X"}` is unchanged.
+- `--record-tape`, `--replay-tape`, `--record-tool-tape`,
+  `--replay-tool-tape` and `--record-bundle`, with the bundle format.
+  `--record`, `--resume` and `orno replay` are the only recording mechanism.
+- The `template_render_failed` node failure, and the `plan_node` and
+  `plan_summary` output of `orno plan`, which now prints the spec.
+- `McpError::UnsupportedTransport`: `auth: basic` was its only use.
 
 ### Added
 
+- `auth: { kind: "basic", user, password }` on an HTTP MCP server sends
+  `Authorization: Basic ...`. Before, it passed validation and failed at the
+  handshake. Setting `auth` and an `Authorization` header together is a
+  validation error.
+- `secret(name, { prefix })` puts literal text before the value, so
+  `secret("T", { prefix: "Bearer " })` builds a `Bearer <token>` header.
+  Only the value is redacted.
+- `run_finished.error` has a new kind, `mcp_server_failed { server, reason }`,
+  for an MCP server that failed to start or handshake. Before, `error` was
+  absent.
+- `orno validate` (and `plan` and `run`) rejects an unknown `provider`, a
+  file tool (`Read`, `Write`, `Edit`, `Grep`, `Glob`) with no
+  `policy.roots`, and a module without a `run` export. These used to fail
+  only once the run started.
+
+- `orno types` prints the TypeScript declarations (`orno.d.ts`) for pipeline
+  scripts. A test fails when the spec schema gains a property the file does
+  not declare.
+
+- Bubblewrap sandbox. `sandbox: { ro?, rw?, network }` on a JS
+  `commands.<name>` and on an agent's `policy` (applies to `Bash`) runs the
+  child with read-only system directories, only the listed paths mounted, and
+  no network unless `network: true`. Linux only; a run with a sandbox refuses
+  to start when `bwrap` is missing, while `validate` and `plan` do not need
+  it. A sandboxed `Bash` whose `rw` paths sit inside `roots` (and has
+  `network: false` next to `allowed_domains`) no longer needs
+  `unconfined_shell`. CI installs bubblewrap for the test and coverage jobs.
+- JS pipeline files. `orno validate x.js` and `orno plan x.js` load an ES
+  module in a sandboxed QuickJS VM (vendored, no system library) and
+  evaluate its `plan(ctx)`, which returns the budget, agents, MCP servers and
+  commands. Only `orno` and relative imports inside the file's directory
+  load; `fetch`, timers, fs and `process` do not exist; `Date` and
+  `Math.random` are fixed; the VM has a 64 MiB heap, a 1 MiB stack and a 5 s
+  deadline. `export const env` / `secrets` declare what the script may read,
+  and `secret(name)` handles are accepted only in credential fields. `orno
+  plan` prints the validated spec as sorted JSON with secrets as handles, and
+  `orno schema` prints the JSON Schema of that spec.
+  See [Pipeline JS](docs/reference/pipeline-js.md).
+- `orno run x.js` runs a JS pipeline's `run(ctx)`. `ctx.agent.<name>(prompt,
+  { input?, timeout_secs? })` runs an agent and `ctx.cmd.<name>(args?, { stdin?,
+  env?, timeout_secs? })` runs a declared command; each call is a node
+  `<name>#<n>`, failures reject with an `OrnoError` carrying the node failure
+  `kind`, and `Promise.all` fans calls out up to `--max-parallel` (default 4).
+  `fence(text)` from `orno` marks untrusted text. The spec's `budget` bounds the
+  run (agent calls, command calls, tokens, cost, wall clock) and a breach
+  cancels calls in flight. `run_finished` gains `output` and `error`, node
+  failures gain `cancelled`, `budget_exceeded` gains `agent_calls`, `cmd_calls`
+  and `wall_clock`, and `schema_version` is now 6. Example:
+  `examples/hello`.
+- Record, replay and resume for JS pipelines. `orno run x.js --record
+  run.ndjson` writes every agent and command call as it finishes (answer,
+  spend, events, a hash of the request and of its declared config), with the
+  run id and clock in the header. `orno replay run.ndjson` reruns `run()` from
+  the recording with no model, process or MCP server and gives the same event
+  stream and output; a call it cannot answer ends the run with the new
+  `replay_miss` run failure. `orno run x.js --resume run.ndjson` replays
+  calls while id and hash match, then goes live from the first miss and for
+  every call after it; `--record` saves the combined run. See
+  [Pipeline JS](docs/reference/pipeline-js.md#recording-replay-and-resume).
+- `Grep` and `Glob` builtin tools: read-only regex content search and file
+  listing that honor `.gitignore`, skip hidden and binary files, and are
+  jailed to `policy.roots` like `Read`.
+- `output_schema` on an agent: a JSON Schema (object root) for the final
+  answer. The agent finishes through a synthetic `Respond` tool, invalid
+  answers are sent back for correction (twice at most), and the validated
+  value is available as `json` on the call's result. A failed run ends with the new
+  `output_schema_violation` node failure. A subagent with a schema returns
+  its JSON to the parent as the tool result.
 - `on_history_overflow: summarize` in an agent's policy. When the history
   goes over `max_message_history_bytes`, the oldest turns are summarized by
   the agent's own model instead of dropped. The summary call is charged to
   `max_total_tokens` and recorded for replay. `truncate` stays the default.
+- `base_url` and `headers` on an agent: send `openai`, `anthropic`,
+  `openrouter` (and `ollama`, replacing `OLLAMA_HOST`) calls to a proxy or
+  gateway. The url follows the MCP http rule, header values are redacted
+  like secrets, and the vendor API key becomes optional.
+- `price` on an agent and `policy.max_cost_usd`: a USD budget across the
+  whole subagent tree, with `cost_usd` on `llm_response_received` and
+  `usage.cost_usd` on the call's result. A breach ends the node with the new `cost` budget
+  kind. Every agent reachable from one with a cost limit must have a `price`.
 - `history_compacted` event, emitted whenever the history cap removes turns,
   with the strategy, the number of messages removed and the size before and
   after.
@@ -20,16 +135,16 @@ once the first tagged release ships.
 ### Security
 
 - `url` is bumped to 2.5.9 for RUSTSEC-2026-0592.
-- Shell node stdout/stderr are redacted before the
+- Command stdout/stderr are redacted before the
   `--max-node-output-bytes` cut, so a secret split by the cap no longer
   leaks its head.
-- The `tools` block of an LLM tape entry is redacted like the request it
-  is keyed on.
 - Two secrets that share bytes (one ends where the other begins) are
   redacted as one span; before, the second one's tail stayed visible.
-- `mcp_server_crashed` reasons are redacted, and the `auth: basic`
-  rejection for an HTTP MCP server no longer echoes the rendered `url`,
-  which can carry userinfo or a templated secret.
+- `mcp_server_crashed` reasons are redacted.
+- **Breaking:** an agent `base_url` or an MCP `url` with credentials
+  (`user:pass@`) is a validation error. The url is printed by `orno plan`
+  and echoed by transport errors, and its userinfo is not a secret handle,
+  so redaction could not reach it. Use `auth` or `headers` with `secret()`.
 - WebFetch redirect warnings log the source and target host instead of
   the full URL, so userinfo and query strings stay out of the logs.
 - `Read`, `Write` and `Edit` open the final path component with
@@ -39,11 +154,33 @@ once the first tagged release ships.
 
 ### Changed
 
+- **Breaking:** `-e NAME=...` for a name the script does not declare in
+  `export const env` is an error, so a typo no longer passes silently. An
+  undeclared `--env-file` key logs a warning and is ignored.
+- **Breaking:** relative sandbox `ro` / `rw` paths resolve against the
+  working directory, like `policy.roots` and the command itself, instead of
+  the pipeline file's directory. `file()` and imports still resolve against
+  the pipeline file.
+- A recording stores its script path relative to the recording's directory,
+  so the two can move together and no machine-specific prefix lands in the
+  file. `orno replay` resolves it from there.
+- Replay matches a call whose own entry's hash differs to the earliest
+  unused entry with the same request hash, and re-stamps that entry's events
+  with the call's id. A call started after an `await` inside `Promise.all`
+  is numbered by which sibling finished first, so a replay used to miss it.
+- `node_output_truncated.node_kind` is `"cmd"`, matching the call's other
+  envelopes. It said `"shell"`.
+
+- The binary package is renamed `orno-cli` -> `orno`, so `cargo run -p orno`
+  and `cargo install orno`. The directory stays `crates/orno-cli/`.
+- Every entry in `policy.roots` is honored by `Read`, `Write` and `Edit`: an
+  absolute path may sit inside any root, and a relative path resolves against
+  `roots[0]`. Before, only `roots[0]` was consulted.
 - The self-review reviewer caps its history at 150 000 bytes, so re-sent
   tool output stays inside its token budget.
 - **Breaking:** SIGTERM is handled like SIGINT: orno emits `run_finished`
-  with `failed_nodes: ["<interrupted>"]`, flushes tapes, writes the
-  `--record-bundle` file, drains MCP servers, and exits 143. Before, the
+  with `failed_nodes: ["<interrupted>"]`, flushes the recording, drains MCP
+  servers, and exits 143. Before, the
   process died without closing the stream. Both handlers are installed
   before MCP servers start, and a second signal during the drain kills
   the MCP process groups and exits at once.
@@ -51,9 +188,6 @@ once the first tagged release ships.
   `allow_mutations` and `allow_network`, matching its
   `MutationsAndNetwork` effect class. Malformed references such as
   `mcp.srv.` or `mcp.a.b.c` are rejected at load.
-- **Breaking:** an agent that lists `Read`, `Write`, `Edit` or `Bash` may
-  declare only one `roots` entry. Those tools enforce only the first
-  root, so a second one gave a false sense of access.
 - **Breaking:** `max_subagent_depth` counts the delegation levels left
   below an agent. A subagent call is allowed while it is at least 1, and
   each child declares at most its parent's value minus 1. Before, the
@@ -65,18 +199,14 @@ once the first tagged release ships.
   gets its own retry.
 - **Breaking:** WebFetch `timeout_secs` must be between 1 and 600; a
   value outside the range is a terminal `InvalidArgs`. The tool
-  description changed with it, so LLM tapes and bundles recorded with
-  WebFetch in `allowed_tools` no longer match on replay. Re-record them.
+  description changed with it, so recordings made with WebFetch in
+  `allowed_tools` no longer match on replay. Re-record them.
 - **Breaking:** the Ollama provider talks to the native `/api/chat` route.
   The endpoint is `http://host:port/`, and a trailing `/v1` on
   `OLLAMA_HOST` is stripped. `OLLAMA_HOST` is read like the `ollama` CLI
   reads it: an empty value means the default, and a schemeless host
   without a port gets 11434 instead of 80. The remote-host warning logs
   the host name only, never userinfo from the value.
-- **Breaking:** a tape entry can carry `outcome.kind: cancelled` for an
-  LLM call dropped by a node `timeout:` or an interrupt. Replay holds that
-  call open, so the node's own `timeout:` reproduces the recorded
-  `timed_out`. Older orno versions cannot read such tapes.
 - Two tool references that map to the same wire name (`a.b` and `a_b`)
   are rejected at load.
 - An agent that lists MCP tools and declares `roots` or `allowed_domains`
@@ -87,8 +217,6 @@ once the first tagged release ships.
   failure instead of a generic executor error.
 - LLM transport retries add jitter: each backoff delay is drawn from
   `[d/2, d]`.
-- `orno replay` warns on stderr when the LLM tape has entries left over
-  after the run.
 - New direct dependency: `process-wrap`, which `rmcp`'s child-process
   transport pulled in before; orno now spawns stdio servers itself. Each
   stdio MCP server runs as a process-group leader so shutdown reaches
@@ -96,6 +224,16 @@ once the first tagged release ships.
 
 ### Fixed
 
+- `WebFetch` sends `User-Agent: orno/<version>`. Without it, GitHub's API
+  answered every call with 403.
+- Examples: `pr-review` reads the checkout it runs in and takes `BASE_REF`
+  from the environment instead of a hard-coded `/workspace` and
+  `origin/main`; its verdict comes back through `output_schema`, and the
+  parent's tree-wide budget now covers its three lenses. `release-notes`
+  keeps merge commits so PR numbers are found, and writes
+  `target/orno-release-notes/<tag>.md` instead of overwriting
+  `CHANGELOG.md`. `commit-digest` asks for `git shortlog -sn HEAD`, which
+  works without a terminal.
 - The self-review dogfood pipeline diffs against the PR's base commit from
   the event payload, so a re-run after merge reviews the PR's own change
   instead of an empty diff.
@@ -116,39 +254,21 @@ once the first tagged release ships.
   capped like `body_excerpt`.
 - Ollama requests no longer 404 on `/v1/api/chat`, and Ollama tool calls
   are kept when the model reports `done_reason: stop`.
-- Replay re-applies `SetState`, so `nodes.<id>.state` is populated on
-  replay the same way as in the recorded run.
-- An LLM call cancelled mid-flight is recorded as a `cancelled` entry
-  instead of leaving a gap in the tape sequence, which made a later replay
-  fail with `replay_miss`.
-- Tape entries reach disk as they are appended, so an interrupted run
-  keeps them. A truncated final tape line is skipped with a warning
-  instead of failing the whole read.
-- The tool tape is opened before MCP servers start, so a tape error no
-  longer leaves an event stream without `run_finished`. A run that fails
-  or is interrupted before the engine starts removes the record files it
-  created, so a rerun does not fail on an existing path.
 - Stdio MCP servers and their children are killed as a process group on
   shutdown and on error paths instead of being left orphaned. A server that
   exits mid-run stays unreaped until its group is killed at shutdown, so the
   kill cannot reach an unrelated process that reused its pid. On shutdown a
   server gets 1 s to exit after its stdin closes and 1 s after `SIGTERM`.
-  Shell nodes and the `Bash` tool follow the same order: the process group
+  Commands and the `Bash` tool follow the same order: the process group
   is killed before the leader is reaped.
 - On FreeBSD, DragonFly and NetBSD, a symlink refused at open is a
   `Denied` tool error, as on Linux and macOS, not an I/O error.
-- `template_render_failed` keeps the MiniJinja cause in its `error` text.
 - Excerpts (`stderr_tail`, `body_excerpt`) never exceed the byte cap; the
   `…` marker now counts against it.
-- A shell node killed by a signal no longer logs a spurious
+- A command killed by a signal no longer logs a spurious
   `exit_code is not an integer` warning.
-- `node_skipped` events come in topological order of the skipped
-  subgraph, with ties broken by declaration order.
 - Two JSON keys that redact to the same text keep both entries (`***`,
   `***#2`) instead of one overwriting the other.
-- A value whose only template tag is a `{# ... #}` comment is rendered,
-  so the comment is stripped instead of reaching a shell command or MCP
-  server config verbatim.
 - The missing-`usage` warning fires whenever any budget in the agent's
   chain caps tokens, not only the agent's own `max_total_tokens`.
 

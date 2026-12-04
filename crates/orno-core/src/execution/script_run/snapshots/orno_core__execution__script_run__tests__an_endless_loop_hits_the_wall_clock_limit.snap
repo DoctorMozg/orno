@@ -1,0 +1,21 @@
+---
+source: crates/orno-core/src/execution/script_run/tests.rs
+expression: done.events
+---
+- event:
+    run_id: run_test
+    type: run_started
+  schema_version: 6
+  seq: 1
+  timestamp: "<timestamp>"
+- event:
+    error:
+      budget_kind: wall_clock
+      kind: budget_exceeded
+    failed_nodes: []
+    ok: false
+    run_id: run_test
+    type: run_finished
+  schema_version: 6
+  seq: 2
+  timestamp: "<timestamp>"

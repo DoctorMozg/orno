@@ -1,4 +1,4 @@
-//! Child supervision shared by `kind: shell` nodes and the `Bash` tool.
+//! Child supervision shared by shell calls and the `Bash` tool.
 //!
 //! Dropping a `tokio` child only kills the direct process, so a
 //! grandchild keeps running and keeps the inherited pipes open. The

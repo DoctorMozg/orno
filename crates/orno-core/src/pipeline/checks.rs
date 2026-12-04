@@ -1,38 +1,36 @@
-//! Semantic checks behind [`super::load::validate`]. Every function appends
-//! to a shared error list so one run reports every problem at once.
+//! Semantic checks behind [`super::PipelineSpec::validate`]. Every function
+//! appends to a shared error list so one run reports every problem at once.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::Component;
 
-use serde_json::Value;
-
-use crate::agent::loop_agent::wire_name_from_yaml;
+use crate::agent::loop_agent::wire_name;
+use crate::agent::output_schema::OutputSchema;
 use crate::error::PipelineError;
+use crate::llm::KNOWN_PROVIDERS;
 use crate::tool::net_guard::{is_blocked_ip, literal_ip};
-use crate::tool::{ToolEffect, builtin_effect};
+use crate::tool::{JAILED_BUILTINS, ToolEffect, builtin_effect};
 
-use super::graph::DepGraph;
-use super::schema::{
-    AgentConfig, AgentPolicy, McpServerConfig, Node, NodeKind, OnHistoryOverflow, Pipeline,
-};
-use super::template::{TemplateEngine, looks_templated};
+use super::schema::{AgentConfig, AgentPolicy, McpAuthConfig, McpServerConfig, OnHistoryOverflow};
+use super::secret::SecretString;
 
-/// Check an MCP server declaration after its templates were rendered.
-/// Messages never quote the url, because a rendered url can carry a secret.
-///
-/// Errors: `PipelineError::Validation` naming the server and the problem.
-pub fn check_rendered_mcp_server(
-    name: &str,
-    server: &McpServerConfig,
-) -> Result<(), PipelineError> {
-    mcp_server_error(name, server, true).map_or(Ok(()), |msg| Err(PipelineError::Validation(msg)))
+/// One error is reported as is, several as a numbered list.
+pub(crate) fn collect_errors(mut errors: Vec<String>) -> Result<(), PipelineError> {
+    match errors.len() {
+        0 => Ok(()),
+        1 => Err(PipelineError::Validation(errors.remove(0))),
+        n => Err(PipelineError::Validation(format!(
+            "{n} errors:\n  - {}",
+            errors.join("\n  - ")
+        ))),
+    }
 }
 
 /// Stdio needs a non-empty argv; HTTP needs an http(s) url that is
-/// loopback when plain `http`, and not a blocked literal IP over https.
-/// `check_url` is false for a url that is still a template.
-fn mcp_server_error(name: &str, server: &McpServerConfig, check_url: bool) -> Option<String> {
+/// loopback when plain `http`, not a blocked literal IP over https, and
+/// at most one source of `Authorization`.
+fn mcp_server_error(name: &str, server: &McpServerConfig) -> Option<String> {
     let prefix = format!("mcp_servers.`{name}`");
     match server {
         McpServerConfig::Stdio(stdio) => {
@@ -52,8 +50,19 @@ fn mcp_server_error(name: &str, server: &McpServerConfig, check_url: bool) -> Op
                     "{prefix}: `call_timeout_secs` must be greater than zero"
                 ));
             }
-            if !check_url {
-                return None;
+            let auth_set = matches!(
+                http.auth,
+                Some(McpAuthConfig::Bearer { .. } | McpAuthConfig::Basic { .. })
+            );
+            if auth_set
+                && http
+                    .headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("authorization"))
+            {
+                return Some(format!(
+                    "{prefix}: set either `auth` or an `Authorization` header, not both"
+                ));
             }
             http_url_error(&http.url).map(|msg| format!("{prefix}: {msg}"))
         },
@@ -70,6 +79,14 @@ fn http_url_error(url: &str) -> Option<String> {
         return Some(format!(
             "url scheme `{scheme}` not permitted; use https or http://localhost"
         ));
+    }
+    // A url is printed by `orno plan` and echoed by transport errors, and its
+    // userinfo is not a secret handle, so redaction cannot reach it.
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Some(
+            "url must not carry credentials (`user:pass@`); use `auth` or `headers` with `secret()`"
+                .to_string(),
+        );
     }
     let host = parsed.host_str().unwrap_or("");
     let host_ip = literal_ip(&parsed);
@@ -96,17 +113,61 @@ fn http_url_error(url: &str) -> Option<String> {
     })
 }
 
-pub(super) fn validate_mcp_servers(pipeline: &Pipeline, errors: &mut Vec<String>) {
-    for (name, server) in &pipeline.mcp_servers {
-        // A templated url is only checkable once it is rendered at spawn.
-        let url_is_template =
-            matches!(server, McpServerConfig::Http(http) if looks_templated(&http.url));
-        errors.extend(mcp_server_error(name, server, !url_is_template));
+/// Check an agent's endpoint override: the url rule is the one MCP http
+/// servers use, and every header must be a valid HTTP header. Messages never
+/// quote the url or a header value, because either can carry a secret. A
+/// header that is still a secret reference has no text to check yet.
+///
+/// Errors: `PipelineError::Validation` naming the agent and the problem.
+pub fn check_endpoint(
+    agent: &str,
+    base_url: Option<&str>,
+    headers: &BTreeMap<String, SecretString>,
+) -> Result<(), PipelineError> {
+    let mut errors = Vec::new();
+    endpoint_errors(agent, base_url, headers, &mut errors);
+    match errors.len() {
+        0 => Ok(()),
+        _ => Err(PipelineError::Validation(errors.join("; "))),
+    }
+}
+
+fn endpoint_errors(
+    agent: &str,
+    base_url: Option<&str>,
+    headers: &BTreeMap<String, SecretString>,
+    errors: &mut Vec<String>,
+) {
+    if let Some(msg) = base_url.and_then(http_url_error) {
+        errors.push(format!("agent `{agent}`: base_url: {msg}"));
+    }
+    for (name, value) in headers {
+        if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
+            errors.push(format!(
+                "agent `{agent}`: `{name}` is not a valid header name"
+            ));
+        }
+        if let Some(text) = value.literal()
+            && reqwest::header::HeaderValue::from_str(text).is_err()
+        {
+            errors.push(format!(
+                "agent `{agent}`: header `{name}` has a value that is not valid in an HTTP header"
+            ));
+        }
+    }
+}
+
+pub(crate) fn validate_mcp_servers(
+    mcp_servers: &BTreeMap<String, McpServerConfig>,
+    errors: &mut Vec<String>,
+) {
+    for (name, server) in mcp_servers {
+        errors.extend(mcp_server_error(name, server));
     }
 
     // `mcp.<server>.<tool>` names are flattened with underscores on the
     // wire, so `foo` and `foo_bar` could not be routed back to one server.
-    let names: Vec<&str> = pipeline.mcp_servers.keys().map(String::as_str).collect();
+    let names: Vec<&str> = mcp_servers.keys().map(String::as_str).collect();
     for (i, a) in names.iter().enumerate() {
         for b in &names[i + 1..] {
             if a.starts_with(&format!("{b}_")) || b.starts_with(&format!("{a}_")) {
@@ -120,49 +181,24 @@ pub(super) fn validate_mcp_servers(pipeline: &Pipeline, errors: &mut Vec<String>
     }
 }
 
-pub(super) fn validate_nodes(pipeline: &Pipeline, errors: &mut Vec<String>) {
-    for node in &pipeline.nodes {
-        let id = &node.id;
-        if !is_valid_node_id(id) {
-            errors.push(format!(
-                "node id `{id}` must match [A-Za-z_][A-Za-z0-9_]* so templates can write `nodes.<id>`"
-            ));
-        }
-        if node.timeout == Some(0) {
-            errors.push(format!("node `{id}`: `timeout` must be greater than zero"));
-        }
-        match &node.kind {
-            NodeKind::Agent(agent) if !pipeline.agents.contains_key(&agent.agent) => {
-                errors.push(format!(
-                    "node `{id}` references undeclared agent `{}`",
-                    agent.agent
-                ));
-            },
-            NodeKind::Shell(shell) if shell.command.trim().is_empty() => {
-                errors.push(format!("node `{id}`: shell `command` is empty"));
-            },
-            _ => {},
-        }
-    }
-}
-
-fn is_valid_node_id(id: &str) -> bool {
-    let mut chars = id.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-pub(super) fn validate_agents(pipeline: &Pipeline, errors: &mut Vec<String>) {
-    for (name, config) in &pipeline.agents {
+pub(crate) fn validate_agents(
+    agents: &BTreeMap<String, AgentConfig>,
+    mcp_servers: &BTreeMap<String, McpServerConfig>,
+    errors: &mut Vec<String>,
+) {
+    validate_cost_coverage(agents, errors);
+    for (name, config) in agents {
         validate_budgets(name, config, errors);
         validate_roots_have_no_parent_dir(name, config, errors);
-        validate_single_root_for_jailed_tools(name, config, errors);
+        validate_jailed_tools_have_roots(name, config, errors);
+        validate_provider(name, config, errors);
         validate_bash_confinement(name, config, errors);
         validate_wire_name_collisions(name, config, errors);
+        validate_output_schema(name, config, errors);
+        validate_endpoint(name, config, errors);
+        validate_cost(name, config, errors);
         for tool in &config.allowed_tools {
-            validate_tool(name, config, tool, pipeline, errors);
+            validate_tool(name, config, tool, (agents, mcp_servers), errors);
         }
     }
 }
@@ -190,8 +226,115 @@ fn validate_budgets(name: &str, config: &AgentConfig, errors: &mut Vec<String>) 
     }
 }
 
+fn validate_endpoint(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
+    endpoint_errors(name, config.base_url.as_deref(), &config.headers, errors);
+}
+
+fn validate_cost(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
+    if let Some(max) = config.policy.max_cost_usd
+        && !(max.is_finite() && max > 0.0)
+    {
+        errors.push(format!(
+            "agent `{name}`: max_cost_usd must be a finite number greater than zero"
+        ));
+    }
+    if let Some(price) = &config.price {
+        for (field, value) in [
+            ("input_usd_per_mtok", price.input_usd_per_mtok),
+            ("output_usd_per_mtok", price.output_usd_per_mtok),
+        ] {
+            if !(value.is_finite() && value >= 0.0) {
+                errors.push(format!(
+                    "agent `{name}`: price.{field} must be a finite number >= 0"
+                ));
+            }
+        }
+    }
+}
+
+/// A cost limit covers the whole subagent tree, so a call it cannot price
+/// would silently escape it. Every agent reachable from a limited one must
+/// declare a `price`.
+fn validate_cost_coverage(agents: &BTreeMap<String, AgentConfig>, errors: &mut Vec<String>) {
+    for (root, root_config) in agents {
+        if root_config.policy.max_cost_usd.is_none() {
+            continue;
+        }
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut pending = vec![root.as_str()];
+        while let Some(name) = pending.pop() {
+            let Some(config) = agents.get(name) else {
+                continue;
+            };
+            if !seen.insert(name) {
+                continue;
+            }
+            if config.price.is_none() {
+                errors.push(if name == root {
+                    format!("agent `{root}`: max_cost_usd is set but the agent has no `price`")
+                } else {
+                    format!(
+                        "agent `{name}`: has no `price`, but it is reachable from agent \
+                         `{root}`, which sets max_cost_usd"
+                    )
+                });
+            }
+            pending.extend(
+                config
+                    .allowed_tools
+                    .iter()
+                    .filter_map(|t| t.strip_prefix("subagent.")),
+            );
+        }
+    }
+}
+
+fn validate_output_schema(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
+    let Some(schema) = &config.output_schema else {
+        return;
+    };
+    if let Err(problem) = OutputSchema::compile(schema) {
+        errors.push(format!("agent `{name}`: {problem}"));
+    }
+    // `Respond` is a tool call, so a zero cap would fail every run.
+    if config.policy.max_tool_calls == 0 {
+        errors.push(format!(
+            "agent `{name}`: output_schema is set but max_tool_calls is 0; \
+             `Respond` counts as a tool call"
+        ));
+    }
+}
+
 // A `..` component survives the lexical `starts_with` compose-down check
 // (`/work/../etc` starts with `/work`), so it is refused outright.
+fn validate_provider(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
+    if !KNOWN_PROVIDERS.contains(&config.provider.as_str()) {
+        errors.push(format!(
+            "agent `{name}`: unknown provider `{}`; known: {}",
+            config.provider,
+            KNOWN_PROVIDERS.join(", ")
+        ));
+    }
+}
+
+fn validate_jailed_tools_have_roots(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
+    if !config.policy.roots.is_empty() {
+        return;
+    }
+    let jailed: Vec<String> = config
+        .allowed_tools
+        .iter()
+        .filter(|t| JAILED_BUILTINS.contains(&t.as_str()))
+        .map(|t| format!("`{t}`"))
+        .collect();
+    if !jailed.is_empty() {
+        errors.push(format!(
+            "agent `{name}`: `policy.roots` must be non-empty for {}, which resolve paths against it",
+            jailed.join(", ")
+        ));
+    }
+}
+
 fn validate_roots_have_no_parent_dir(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
     for root in &config.policy.roots {
         if root.components().any(|c| c == Component::ParentDir) {
@@ -203,48 +346,56 @@ fn validate_roots_have_no_parent_dir(name: &str, config: &AgentConfig, errors: &
     }
 }
 
-// The jailed builtins only resolve against `roots[0]`; accepting more would
-// imply a boundary that is never enforced.
-fn validate_single_root_for_jailed_tools(
-    name: &str,
-    config: &AgentConfig,
-    errors: &mut Vec<String>,
-) {
-    let uses_jailed_tool = config
-        .allowed_tools
-        .iter()
-        .any(|t| matches!(t.as_str(), "Read" | "Write" | "Edit" | "Bash"));
-    if config.policy.roots.len() > 1 && uses_jailed_tool {
-        errors.push(format!(
-            "agent `{name}`: only the first entry of `roots` is enforced by \
-             Read/Write/Edit/Bash; declare a single root"
-        ));
-    }
-}
-
 fn validate_bash_confinement(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
     let policy = &config.policy;
-    let confinement = match (policy.allowed_domains.is_empty(), policy.roots.is_empty()) {
-        (false, false) => "`allowed_domains` and `roots`",
-        (false, true) => "`allowed_domains`",
-        (true, false) => "`roots`",
-        (true, true) => return,
-    };
-    if !policy.unconfined_shell && config.allowed_tools.iter().any(|t| t == "Bash") {
-        errors.push(format!(
-            "agent `{name}` lists `Bash` but declares {confinement}; a shell can reach \
-             any host and path, so the confinement would not hold. Drop `Bash` or set \
-             `unconfined_shell: true` to accept that",
-        ));
+    let lists_bash = config.allowed_tools.iter().any(|t| t == "Bash");
+    if let Some(sandbox) = &policy.sandbox {
+        sandbox.check(&format!("agent `{name}` sandbox"), errors);
+        if !lists_bash {
+            errors.push(format!(
+                "agent `{name}` sets `sandbox` but does not list `Bash`; the sandbox only applies to it"
+            ));
+        }
     }
+    if policy.unconfined_shell || !lists_bash {
+        return;
+    }
+    // A sandbox keeps writes inside `roots` and the network shut, but not
+    // reads (`ro`, system dirs) and not an open network next to domain rules.
+    let sandbox = policy.sandbox.as_ref();
+    let mut uncovered = Vec::new();
+    if !policy.allowed_domains.is_empty() && sandbox.is_none_or(|s| s.network) {
+        uncovered.push("`allowed_domains`");
+    }
+    if !policy.roots.is_empty() && sandbox.is_none_or(|s| !s.rw_within(&policy.roots)) {
+        uncovered.push("`roots`");
+    }
+    if uncovered.is_empty() {
+        return;
+    }
+    let hint = if sandbox.is_some() {
+        "its `sandbox` covers `allowed_domains` only with `network: false` and `roots` only          when every absolute `rw` path sits inside a root"
+    } else {
+        "a shell can reach any host and path, so the confinement would not hold"
+    };
+    errors.push(format!(
+        "agent `{name}` lists `Bash` but declares {}; {hint}. Drop `Bash`, \
+         {}set `unconfined_shell: true` to accept that",
+        uncovered.join(" and "),
+        if sandbox.is_some() {
+            "fix the `sandbox`, or "
+        } else {
+            "add a `sandbox`, or "
+        },
+    ));
 }
 
-// The model calls tools by wire name, so two YAML names that share one
+// The model calls tools by wire name, so two names that share one
 // would make the dispatch target ambiguous at run time.
 fn validate_wire_name_collisions(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
     let mut by_wire: BTreeMap<String, &str> = BTreeMap::new();
     for tool in &config.allowed_tools {
-        let wire = wire_name_from_yaml(tool);
+        let wire = wire_name(tool);
         match by_wire.get(&wire) {
             Some(&first) if first != tool => errors.push(format!(
                 "agent `{name}` allowed_tools: `{first}` and `{tool}` both map to tool name `{wire}`"
@@ -261,13 +412,16 @@ fn validate_tool(
     agent: &str,
     config: &AgentConfig,
     tool: &str,
-    pipeline: &Pipeline,
+    (agents, mcp_servers): (
+        &BTreeMap<String, AgentConfig>,
+        &BTreeMap<String, McpServerConfig>,
+    ),
     errors: &mut Vec<String>,
 ) {
     if let Some(effect) = builtin_effect(tool) {
         check_effect(agent, tool, effect, &config.policy, errors);
     } else if let Some(child_name) = tool.strip_prefix("subagent.") {
-        match pipeline.agents.get(child_name) {
+        match agents.get(child_name) {
             Some(child) => validate_compose_down(agent, config, child_name, child, errors),
             None => errors.push(format!(
                 "agent `{agent}` allowed_tools: `{tool}` references undeclared agent `{child_name}`"
@@ -276,7 +430,7 @@ fn validate_tool(
     } else if let Some(rest) = tool.strip_prefix("mcp.") {
         match rest.split_once('.') {
             Some((server, name)) if !server.is_empty() && !name.split('.').any(str::is_empty) => {
-                if pipeline.mcp_servers.contains_key(server) {
+                if mcp_servers.contains_key(server) {
                     // The server runs out of process, so its effects are unknown
                     // and gated like Bash.
                     check_effect(
@@ -377,11 +531,10 @@ fn validate_compose_down(
 
 /// Warnings that do not fail validation.
 #[must_use]
-pub fn warnings(pipeline: &Pipeline) -> Vec<String> {
+pub fn warnings(agents: &BTreeMap<String, AgentConfig>) -> Vec<String> {
     // Domain lists under `allow_network=false` never apply until a later
     // flag flip, so surface them as a possible mistake.
-    let unused_domains = pipeline
-        .agents
+    let unused_domains = agents
         .iter()
         .filter(|(_, c)| {
             !c.policy.allow_network
@@ -395,8 +548,7 @@ pub fn warnings(pipeline: &Pipeline) -> Vec<String> {
         });
     // Roots and domain allow-lists only bind builtins, which users may
     // wrongly assume also confines MCP servers.
-    let unscoped_mcp = pipeline
-        .agents
+    let unscoped_mcp = agents
         .iter()
         .filter(|(_, c)| {
             c.allowed_tools.iter().any(|t| t.starts_with("mcp."))
@@ -409,170 +561,4 @@ pub fn warnings(pipeline: &Pipeline) -> Vec<String> {
             )
         });
     unused_domains.chain(unscoped_mcp).collect()
-}
-
-/// Compile every template string once and check `nodes.<id>` reads
-/// against each node's transitive ancestors.
-pub(super) fn validate_templates(pipeline: &Pipeline, graph: &DepGraph, errors: &mut Vec<String>) {
-    let mut checker = TemplateChecker {
-        engine: TemplateEngine::new(),
-        errors,
-    };
-
-    // `vars` and MCP configs render before any node has run.
-    for (key, value) in &pipeline.vars {
-        checker.check_value(&format!("vars.{key}"), value, None);
-    }
-    for (name, server) in &pipeline.mcp_servers {
-        if let Ok(value) = serde_json::to_value(server) {
-            checker.check_value(&format!("mcp_servers.{name}"), &value, None);
-        }
-    }
-
-    for (idx, node) in pipeline.nodes.iter().enumerate() {
-        let scope = Scope {
-            node: &node.id,
-            declared: graph.by_id.keys().map(String::as_str).collect(),
-            ancestors: ancestors(&pipeline.nodes, graph, idx),
-        };
-        checker.check_node(node, &scope);
-        if let NodeKind::Agent(agent_node) = &node.kind
-            && let Some(config) = pipeline.agents.get(&agent_node.agent)
-        {
-            checker.check_agent_config(&agent_node.agent, config, &scope);
-        }
-    }
-}
-
-/// Ids of every node reachable by following `needs:` from node `idx`.
-fn ancestors<'a>(nodes: &'a [Node], graph: &DepGraph, idx: usize) -> BTreeSet<&'a str> {
-    let mut seen = BTreeSet::new();
-    let mut stack = vec![idx];
-    while let Some(cur) = stack.pop() {
-        for dep in &nodes[cur].needs {
-            if seen.insert(dep.as_str()) {
-                stack.push(graph.by_id[dep]);
-            }
-        }
-    }
-    seen
-}
-
-struct Scope<'a> {
-    node: &'a str,
-    declared: BTreeSet<&'a str>,
-    ancestors: BTreeSet<&'a str>,
-}
-
-struct TemplateChecker<'e> {
-    engine: TemplateEngine,
-    errors: &'e mut Vec<String>,
-}
-
-impl TemplateChecker<'_> {
-    fn check_node(&mut self, node: &Node, scope: &Scope<'_>) {
-        let id = &node.id;
-        match &node.kind {
-            NodeKind::Shell(shell) => {
-                self.check(&format!("node `{id}` command"), &shell.command, Some(scope));
-                for (i, arg) in shell.args.iter().enumerate() {
-                    self.check(&format!("node `{id}` args[{i}]"), arg, Some(scope));
-                }
-                if let Some(stdin) = &shell.stdin {
-                    self.check(&format!("node `{id}` stdin"), stdin, Some(scope));
-                }
-                for (key, value) in &shell.env {
-                    self.check(&format!("node `{id}` env.{key}"), value, Some(scope));
-                }
-            },
-            NodeKind::Agent(agent) => {
-                self.check(
-                    &format!("node `{id}` initial_prompt"),
-                    &agent.initial_prompt,
-                    Some(scope),
-                );
-            },
-        }
-    }
-
-    // Agent config strings render per node, so they are checked against
-    // the ancestors of each node that uses the agent.
-    fn check_agent_config(&mut self, name: &str, config: &AgentConfig, scope: &Scope<'_>) {
-        let used_by = scope.node;
-        if let Some(system) = &config.system {
-            self.check(
-                &format!("agent `{name}` system (used by node `{used_by}`)"),
-                system,
-                Some(scope),
-            );
-        }
-        for (i, root) in config.policy.roots.iter().enumerate() {
-            self.check(
-                &format!("agent `{name}` roots[{i}] (used by node `{used_by}`)"),
-                &root.to_string_lossy(),
-                Some(scope),
-            );
-        }
-    }
-
-    fn check_value(&mut self, label: &str, value: &Value, scope: Option<&Scope<'_>>) {
-        match value {
-            Value::String(s) => self.check(label, s, scope),
-            Value::Array(items) => {
-                for (i, item) in items.iter().enumerate() {
-                    self.check_value(&format!("{label}[{i}]"), item, scope);
-                }
-            },
-            Value::Object(map) => {
-                for (key, item) in map {
-                    self.check_value(&format!("{label}.{key}"), item, scope);
-                }
-            },
-            _ => {},
-        }
-    }
-
-    fn check(&mut self, label: &str, source: &str, scope: Option<&Scope<'_>>) {
-        if !looks_templated(source) {
-            return;
-        }
-        let refs = match self.engine.referenced_nodes(label, source) {
-            Ok(refs) => refs,
-            Err(PipelineError::Template { source, .. }) => {
-                // The error's own Display names the cache hash, not the field.
-                let detail = source.detail().unwrap_or_default();
-                let line = source
-                    .line()
-                    .map_or(String::new(), |l| format!(" (line {l})"));
-                self.errors.push(format!(
-                    "{label}: invalid template: {}: {detail}{line}",
-                    source.kind()
-                ));
-                return;
-            },
-            Err(PipelineError::Validation(msg)) => {
-                self.errors.push(msg);
-                return;
-            },
-            Err(other) => {
-                self.errors.push(format!("{label}: {other}"));
-                return;
-            },
-        };
-        for referenced in refs {
-            let problem = match scope {
-                None => "`nodes.*` is not available here, nothing has run yet".to_string(),
-                Some(s) if !s.declared.contains(referenced.as_str()) => {
-                    format!("`nodes.{referenced}` names no declared node")
-                },
-                Some(s) if !s.ancestors.contains(referenced.as_str()) => format!(
-                    "`nodes.{referenced}` is not an upstream dependency of node `{}`; \
-                     add it to `needs:`",
-                    s.node
-                ),
-                Some(_) => continue,
-            };
-            self.errors.push(format!("{label}: {problem}"));
-        }
-    }
 }

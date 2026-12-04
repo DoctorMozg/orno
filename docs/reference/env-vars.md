@@ -1,27 +1,29 @@
 # Environment variables
 
-orno reads a small fixed set of environment variables, grouped below by purpose. Everything here is classified by name, so a variable's role does not change with the source file it came from.
+orno reads a small fixed set of environment variables, listed below, plus the names a pipeline declares itself.
 
-orno does **not** auto-inherit the entire process environment into the `env.*` template namespace. Names must be opted in via `pass_env:`, `-e`, or `--env-file`. This section documents the exceptions: variables orno itself reads at the runtime boundary.
+A pipeline script never sees the process environment as a whole. It reads only the names it lists in `export const env` through `ctx.env`, and references credentials only through `secret()`. Commands and MCP stdio servers start with a cleared environment: commands get `PATH`, `HOME`, `USER`, `TMPDIR`, `LANG`, `LC_ALL` and `TERM` plus their own `env`. Stdio servers get `PATH` plus their own `env`.
 
 ## Provider credentials
 
-orno supports exactly four providers (`openai`, `anthropic`, `ollama`, `openrouter`). Any other `provider:` value fails at run start with a configuration error.
+orno supports exactly four providers (`openai`, `anthropic`, `ollama`, `openrouter`). Any other `provider` value fails at run start with a configuration error.
 
 | Provider     | Variable             | Notes                                                                                           |
 | ------------ | -------------------- | ----------------------------------------------------------------------------------------------- |
-| `openrouter` | `OPENROUTER_API_KEY` | One key reaches OpenAI, Anthropic, Google and open-weight models; `model:` is the OpenRouter route. |
+| `openrouter` | `OPENROUTER_API_KEY` | One key reaches OpenAI, Anthropic, Google and open-weight models, and `model` is the OpenRouter route. |
 | `openai`     | `OPENAI_API_KEY`     | Direct OpenAI.                                                                                  |
 | `anthropic`  | `ANTHROPIC_API_KEY`  | Direct Anthropic.                                                                               |
 | `ollama`     | none                 | Keyless. Endpoint comes from `OLLAMA_HOST` (below).                                             |
 
-The key is read from the process env. If the name is also listed under `secrets:` and supplied through `--secrets-file`, that value wins. A missing key is a `ConfigError` (wire kind `config_error`) whose message names the variable to set.
+An agent with a [`base_url`](pipeline-js.md#base_url-and-headers) does not need its vendor key: the key is optional there, since a proxy may authenticate through `headers`. `base_url` also overrides `OLLAMA_HOST`.
 
-Provider keys are **not** part of the `secrets.*` template namespace: `{{ secrets.OPENAI_API_KEY }}` renders only when the name is declared under `secrets:`. They are still redacted. For every provider a pipeline uses, the CLI adds the key from the process env to the redactor, whether or not it is declared under `secrets:`, so it is masked as `***` in events, tracing and tapes.
+The key is read from the process env. If the name is also listed in `export const secrets` and supplied through `--secrets-file`, that value wins. Without a `base_url`, a missing key is a `ConfigError` (wire kind `config_error`) whose message names the variable to set.
+
+Provider keys are not exposed to the script: `ctx.env` holds only names in `export const env`. For every provider a pipeline uses, the CLI still adds the key from the process env to the redactor, whether or not it is declared in `secrets`, so it is masked as `***` in events, tracing and recordings.
 
 ### `OLLAMA_HOST`
 
-Base address of the Ollama server for `provider: ollama`. Defaults to `http://localhost:11434`. The value is read the way the `ollama` CLI reads it: without a scheme, a missing port means 11434; with `http://` or `https://`, it means 80 or 443.
+Base address of the Ollama server for `provider: ollama`. Defaults to `http://localhost:11434`. The value is read the way the `ollama` CLI reads it: without a scheme, a missing port means 11434. With `http://` or `https://`, it means 80 or 443.
 
 | Value                              | Endpoint used                    |
 | ---------------------------------- | -------------------------------- |
@@ -57,37 +59,25 @@ These variables exist for orno's own integration tests and for smoke runs withou
 To exercise an example pipeline without a key, build with the feature:
 
 ```bash
-ORNO_TEST_LLM_TRANSPORT=dummy cargo run -p orno-cli --features test-transport -- run examples/hello/pipeline.yaml
+ORNO_TEST_LLM_TRANSPORT=dummy cargo run -p orno --features test-transport -- run examples/hello/pipeline.js
 ```
 
-## User-declared secrets
+## Names a pipeline declares
 
-Names listed under the pipeline's top-level `secrets:` block are read from the process env (or `--secrets-file`) at run start and routed into the `secrets.*` template namespace. The variables themselves have no fixed names. They are whatever the pipeline declares.
-
-```yaml
-secrets:
-  - GITHUB_TOKEN
-  - SLACK_BOT_TOKEN
+```js
+export const env = ["TICKET", "CI_BUILD_ID"];
+export const secrets = ["GITHUB_TOKEN"];
 ```
 
-Reads `GITHUB_TOKEN` and `SLACK_BOT_TOKEN` from the process env (and any `--secrets-file`) and exposes them as `{{ secrets.GITHUB_TOKEN }}` and `{{ secrets.SLACK_BOT_TOKEN }}` in templates. Both are redacted on every event.
+| Export    | Read from                                                            | Visible to                                            | Redacted |
+| --------- | -------------------------------------------------------------------- | ----------------------------------------------------- | -------- |
+| `env`     | Process environment, then `--env-file`, then `-e KEY=VAL`            | `ctx.env` in `plan()` and `run()`, plus events and recordings | no    |
+| `secrets` | Process environment, then `--secrets-file` (and `--env-file` entries with a declared secret name) | `secret(name)` handles in credential fields only | yes |
 
-## User-declared env inputs
-
-Names listed under `pass_env:` are pulled from the process env into the `env.*` template namespace. Same rule applies: the variable names are pipeline-specific.
-
-```yaml
-pass_env:
-  - PR_NUMBER
-  - CI_BUILD_ID
-```
-
-Reads `PR_NUMBER` and `CI_BUILD_ID` from the process env and exposes them as `{{ env.PR_NUMBER }}` and `{{ env.CI_BUILD_ID }}`. Visible in events and traces, never redacted.
-
-A name listed in both `pass_env:` and `secrets:` fails validation: keep it in `secrets:` only so it stays redacted. Dotenv bindings that arrive through `--env-file` under a name declared in `secrets:` are routed into `secrets.*`.
+The two lists may not overlap: a name in both is a load error, so a secret cannot be demoted to a plain value. `-e` refuses a secret name. A declared `env` name with no value fails before `plan()`. A referenced secret with no value fails when the run starts. Full rules: [Pipeline JS › env](pipeline-js.md#env) and [secrets](pipeline-js.md#secrets).
 
 ## See also
 
-- [Pipeline YAML › environment and secrets](pipeline-yaml.md#environment-and-secrets): full grammar for `pass_env:` and `secrets:`.
-- [CLI › `orno run`](cli.md#orno-run): `-e`, `--env-file`, `--secrets-file` flags.
-- [FAQ › how are secrets redacted?](../faq.md#how-are-secrets-redacted): name-based classification rationale.
+- [Pipeline JS](pipeline-js.md#env): the `env` and `secrets` exports.
+- [CLI › `orno run`](cli.md#orno-run): `-e`, `--env-file` and `--secrets-file`.
+- [FAQ › how are secrets redacted?](../faq.md#how-are-secrets-redacted)

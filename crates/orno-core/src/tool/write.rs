@@ -58,15 +58,7 @@ impl ToolHandler for WriteHandler {
         // even if the subsequent write is rejected — a containment
         // violation independent of the actual file content.
         // Fail closed when roots is empty — no boundary, no write.
-        let resolved: PathBuf = if let Some(root) = inv.roots.first() {
-            jail_file(root, &path).await?
-        } else {
-            return Err(ToolError::Denied {
-                reason: "Write tool requires a non-empty `roots` list; \
-                         no jail boundary is configured for this agent"
-                    .to_string(),
-            });
-        };
+        let resolved: PathBuf = jail_file(inv.roots, &path).await?;
 
         let target = resolved.clone();
         let bytes = content.len();
@@ -293,5 +285,34 @@ mod tests {
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
+    }
+
+    #[tokio::test]
+    async fn writes_inside_a_later_root_and_denies_outside_all_roots() {
+        let first = TempDir::new().unwrap();
+        let second = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let roots = vec![first.path().to_path_buf(), second.path().to_path_buf()];
+        let inside = second.path().join("out.txt");
+        let escaped = outside.path().join("out.txt");
+
+        WriteHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": inside.to_str().unwrap(), "content": "ok" }),
+            )
+            .await
+            .unwrap();
+        let err = WriteHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-2", &roots),
+                json!({ "path": escaped.to_str().unwrap(), "content": "no" }),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(std::fs::read_to_string(&inside).unwrap(), "ok");
+        assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
+        assert!(!escaped.exists());
     }
 }

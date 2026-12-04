@@ -1,4 +1,4 @@
-//! Agent-loop seam. Every `kind: agent` node routes through an
+//! Agent-loop seam. Every agent call routes through an
 //! [`Agent`] implementation. The one impl is
 //! [`LoopAgent`], which drives the bounded iteration loop with tool
 //! dispatch and full five-dimension enforcement of the strictness
@@ -11,6 +11,7 @@
 
 pub mod budget;
 pub mod loop_agent;
+pub(crate) mod output_schema;
 
 use std::sync::Arc;
 
@@ -18,9 +19,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AgentError;
-use crate::llm::Usage;
-use crate::pipeline::schema::AgentPolicy;
-use crate::pipeline::template::RenderScope;
+use crate::llm::{EndpointOverride, Usage};
+use crate::pipeline::schema::{AgentPolicy, Price};
 
 pub use budget::BudgetScope;
 pub use loop_agent::{LoopAgent, LoopAgentConfig};
@@ -55,7 +55,7 @@ pub struct AgentRequest {
     /// [`AgentError::UnknownToolCalled`].
     pub allowed_tools: Vec<String>,
     /// Subagent recursion depth this request executes at. The root
-    /// `kind: agent` node runs at `0`; a subagent tool call entered
+    /// agent calls runs at `0`; a subagent tool call entered
     /// from a depth `N` agent dispatches the child at `N + 1`. Delegation
     /// is gated by `policy.max_subagent_depth`, the remaining levels of
     /// delegation. Serialized with a default so old
@@ -68,11 +68,17 @@ pub struct AgentRequest {
     /// A runtime handle, so it is never serialized.
     #[serde(skip)]
     pub parent_budget: Option<Arc<BudgetScope>>,
-    /// Template scope the request was rendered under. Subagents render
-    /// their own `system` and `roots` through it; `None` leaves child
-    /// configs as written.
+    /// Schema the final answer must satisfy. When set, the agent exposes
+    /// the synthetic `Respond` tool and finishes through it.
+    #[serde(default)]
+    pub output_schema: Option<serde_json::Value>,
+    /// Rendered endpoint override for this agent's LLM calls. Carries
+    /// credentials, so it is never serialized.
     #[serde(skip)]
-    pub render_scope: Option<RenderScope>,
+    pub endpoint: Option<Arc<EndpointOverride>>,
+    /// Model price; `None` leaves this agent's calls without a cost.
+    #[serde(default)]
+    pub price: Option<Price>,
 }
 
 /// Successful agent-loop output. Returns the LLM's terminal text
@@ -96,16 +102,28 @@ pub struct AgentOutput {
     /// the same subagent-observability reason as `iterations`.
     #[serde(default)]
     pub total_tokens: u64,
-    /// Node-scoped state tree produced by `SetState` calls during the
-    /// loop. `None` when the agent made no `SetState` calls or the
-    /// policy denied them — `AgentExecutor` elides the `state` field
-    /// from `nodes.<id>` serialization in that case so pipelines that
-    /// don't use the feature see no shape change.
+    /// Prompt tokens across this run and its subagents; part of `total_tokens`.
+    #[serde(default)]
+    pub input_tokens: u64,
+    /// Completion tokens across this run and its subagents; part of `total_tokens`.
+    #[serde(default)]
+    pub output_tokens: u64,
+    /// Spend in USD across this run and its subagents. `None` when the
+    /// agent has no `price`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_cost_usd: Option<f64>,
+    /// State object produced by `SetState` calls during the loop. `None`
+    /// when the agent made no `SetState` calls or the policy denied them;
+    /// `AgentExecutor` then leaves `state` out of the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<serde_json::Value>,
+    /// Validated `Respond` arguments when the request carried an
+    /// `output_schema`; `content` is then this value serialized compactly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json: Option<serde_json::Value>,
 }
 
-/// Agent-loop contract. Every `kind: agent` node executes through an
+/// Agent-loop contract. Every agent call executes through an
 /// implementation of this trait. The `run_id` / `node_id` pair scopes
 /// events the impl emits into the shared `EventSink`.
 #[async_trait]

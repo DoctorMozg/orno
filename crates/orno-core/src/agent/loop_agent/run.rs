@@ -8,6 +8,10 @@ use async_trait::async_trait;
 use serde_json::{Map, Value};
 use tracing::{instrument, warn};
 
+use crate::agent::output_schema::{
+    OutputContract, OutputSchema, RESPOND_TOOL, Verdict, invalid_args_feedback,
+    missing_respond_feedback,
+};
 use crate::agent::{Agent, AgentOutput, AgentRequest, BudgetScope};
 use crate::error::AgentError;
 use crate::events::redactor::Keep;
@@ -18,14 +22,14 @@ use crate::tool::{StateHandle, ToolInvocation};
 
 use super::history::History;
 use super::policy::ToolCall;
-use super::{LoopAgent, SUBAGENT_PREFIX, wire_name_from_yaml};
+use super::{LoopAgent, SUBAGENT_PREFIX, wire_name};
 
 /// Per-call cap on tool output appended to the history when the policy
 /// sets none.
 const DEFAULT_MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// `None` for an empty buffer so pipelines that never call `SetState`
-/// keep the same `nodes.<id>` shape; a poisoned lock also reads as
+/// keep the same result shape; a poisoned lock also reads as
 /// `None` because a partial buffer would be worse than none.
 fn final_state(buf: &Mutex<Value>) -> Option<Value> {
     let guard = buf.lock().ok()?;
@@ -41,6 +45,13 @@ enum Turn {
     Done(AgentOutput),
 }
 
+/// What dispatching one tool call decided.
+enum Dispatched {
+    Continue,
+    /// A valid `Respond` call; the carried value is the final answer.
+    Responded(Value),
+}
+
 /// Inputs fixed for the whole `run` plus the history that grows with it.
 pub(super) struct RunState<'a> {
     pub(super) run_id: &'a str,
@@ -48,13 +59,15 @@ pub(super) struct RunState<'a> {
     pub(super) req: &'a AgentRequest,
     state_buffer: &'a Mutex<Value>,
     declared_tools: Arc<Vec<OrnoChatTool>>,
-    wire_to_yaml: HashMap<String, String>,
+    wire_to_declared: HashMap<String, String>,
     prompt_excerpt: String,
     system_excerpt: Option<String>,
     pub(super) history: History,
     budget: Arc<BudgetScope>,
     /// The `on_parse_error: retry_once` allowance is one per run, not per turn.
     parse_retry_spent: bool,
+    /// `Some` when the request carries an `output_schema`.
+    output: Option<OutputContract>,
 }
 
 #[async_trait]
@@ -80,7 +93,7 @@ impl Agent for LoopAgent {
         // One buffer per `run`: a subagent's `run` gets its own, so child
         // state never leaks into the parent.
         let state_buffer = Mutex::new(Value::Object(Map::new()));
-        let mut st = self.new_run_state(run_id, node_id, &req, &state_buffer);
+        let mut st = self.new_run_state(run_id, node_id, &req, &state_buffer)?;
 
         for iteration in 0..req.policy.max_iterations {
             if let Turn::Done(output) = self.iterate(&mut st, iteration).await? {
@@ -123,11 +136,11 @@ impl LoopAgent {
             }
         }
 
-        // The model calls tools by wire name, so two YAML names sharing one
+        // The model calls tools by wire name, so two declared names sharing one
         // would make the dispatch target ambiguous.
         let mut by_wire: HashMap<String, &str> = HashMap::new();
         for name in &req.allowed_tools {
-            let wire = wire_name_from_yaml(name);
+            let wire = wire_name(name);
             match by_wire.get(&wire) {
                 Some(&first) if first != name => {
                     return Err(AgentError::InvalidPolicy(format!(
@@ -140,6 +153,13 @@ impl LoopAgent {
                 },
             }
         }
+
+        if req.output_schema.is_some() && req.policy.max_tool_calls == 0 {
+            return Err(AgentError::InvalidPolicy(
+                "max_tool_calls must be >= 1 when output_schema is set: `Respond` counts as a tool call"
+                    .to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -149,35 +169,45 @@ impl LoopAgent {
         node_id: &'a str,
         req: &'a AgentRequest,
         state_buffer: &'a Mutex<Value>,
-    ) -> RunState<'a> {
+    ) -> Result<RunState<'a>, AgentError> {
         let allowed = || {
             self.config
                 .tools
                 .iter()
                 .filter(|h| req.allowed_tools.iter().any(|n| n == h.name()))
         };
-        let declared_tools = Arc::new(
-            allowed()
-                .map(|h| OrnoChatTool {
-                    name: wire_name_from_yaml(h.name()),
-                    description: h.description().to_string(),
-                    schema: h.schema(),
-                })
-                .collect(),
-        );
+        let output = req
+            .output_schema
+            .as_ref()
+            .map(|schema| {
+                OutputSchema::compile(schema)
+                    .map(OutputContract::new)
+                    .map_err(|e| {
+                        AgentError::InvalidPolicy(format!("agent `{}`: {e}", req.agent_name))
+                    })
+            })
+            .transpose()?;
+        let mut declared_tools: Vec<OrnoChatTool> = allowed()
+            .map(|h| OrnoChatTool {
+                name: wire_name(h.name()),
+                description: h.description().to_string(),
+                schema: h.schema(),
+            })
+            .collect();
+        declared_tools.extend(output.as_ref().map(OutputContract::tool));
         // The model answers with wire names; handlers are registered under
-        // their YAML names.
-        let wire_to_yaml = allowed()
-            .map(|h| (wire_name_from_yaml(h.name()), h.name().to_string()))
+        // their declared names.
+        let wire_to_declared = allowed()
+            .map(|h| (wire_name(h.name()), h.name().to_string()))
             .collect();
 
-        RunState {
+        Ok(RunState {
             run_id,
             node_id,
             req,
             state_buffer,
-            declared_tools,
-            wire_to_yaml,
+            declared_tools: Arc::new(declared_tools),
+            wire_to_declared,
             prompt_excerpt: self.excerpt_for_wire(&req.initial_prompt),
             system_excerpt: req.system.as_deref().map(|s| self.excerpt_for_wire(s)),
             history: History::new(),
@@ -185,11 +215,13 @@ impl LoopAgent {
             // every ancestor's limits.
             budget: BudgetScope::new(
                 req.policy.max_total_tokens,
+                req.policy.max_cost_usd,
                 req.policy.max_tool_calls,
                 req.parent_budget.clone(),
             ),
             parse_retry_spent: false,
-        }
+            output,
+        })
     }
 
     async fn iterate(&self, st: &mut RunState<'_>, iteration: u32) -> Result<Turn, AgentError> {
@@ -198,7 +230,7 @@ impl LoopAgent {
             .record(Event::AgentIterationStarted {
                 run_id: st.run_id.to_string(),
                 node_id: st.node_id.to_string(),
-                // Only `kind: agent` nodes drive a `LoopAgent`.
+                // Only agent calls drive a `LoopAgent`.
                 node_kind: "agent".to_string(),
                 iteration,
             })
@@ -208,14 +240,40 @@ impl LoopAgent {
         Self::charge_usage(st, &response)?;
 
         if response.tool_calls.is_empty() {
-            return Ok(Turn::Done(Self::finish(st, response, iteration)));
+            let Some(contract) = st.output.as_mut() else {
+                return Ok(Turn::Done(Self::finish(st, response, iteration, None)));
+            };
+            match contract.missing_respond() {
+                Verdict::Retry(_) => {
+                    warn!("agent finished in plain text but output_schema requires `Respond`");
+                    if !response.content.is_empty() {
+                        st.history.push(OrnoChatMessage::Assistant {
+                            content: response.content,
+                        });
+                    }
+                    st.history.push(OrnoChatMessage::User {
+                        content: missing_respond_feedback(),
+                    });
+                    self.compact_history(st).await?;
+                    return Ok(Turn::Continue);
+                },
+                Verdict::Exhausted(errors) => return Err(Self::schema_violation(errors)),
+                Verdict::Accepted => unreachable!("a missing Respond is never accepted"),
+            }
         }
 
         st.history.push(OrnoChatMessage::ToolCalls {
             calls: response.tool_calls.clone(),
         });
         for tool_call in &response.tool_calls {
-            self.dispatch_tool(st, tool_call).await?;
+            if let Dispatched::Responded(value) = self.dispatch_tool(st, tool_call).await? {
+                return Ok(Turn::Done(Self::finish(
+                    st,
+                    response,
+                    iteration,
+                    Some(value),
+                )));
+            }
         }
         // After every result is in, so a multi-call turn is never cut
         // between a call and its result.
@@ -239,6 +297,11 @@ impl LoopAgent {
             },
             Some(remaining) => Some(u32::try_from(remaining).unwrap_or(u32::MAX)),
         };
+        if st.budget.cost_exhausted() {
+            return Err(AgentError::BudgetExceeded {
+                kind: BudgetKind::Cost,
+            });
+        }
         Ok(match (remaining, ceiling) {
             (Some(r), Some(c)) => Some(r.min(c)),
             (r, c) => r.or(c),
@@ -256,6 +319,7 @@ impl LoopAgent {
             max_tokens,
             messages: st.history.snapshot(),
             tools: Arc::clone(&st.declared_tools),
+            endpoint: st.req.endpoint.clone(),
         })
     }
 
@@ -322,10 +386,17 @@ impl LoopAgent {
                 node_id: st.node_id.to_string(),
                 finish_reason: response.finish_reason.clone(),
                 usage: response.usage.clone(),
+                cost_usd: Self::response_cost(st, &response),
                 content_excerpt: self.excerpt_for_wire(&response.content),
             })
             .await;
         Ok(response)
+    }
+
+    /// `None` without a price or without reported usage.
+    fn response_cost(st: &RunState<'_>, response: &LlmResponse) -> Option<f64> {
+        let (price, usage) = st.req.price.zip(response.usage.as_ref())?;
+        Some(price.cost_usd(usage))
     }
 
     pub(super) fn charge_usage(
@@ -333,30 +404,69 @@ impl LoopAgent {
         response: &LlmResponse,
     ) -> Result<(), AgentError> {
         if let Some(usage) = &response.usage {
+            st.budget.record_split(
+                u64::from(usage.prompt_tokens),
+                u64::from(usage.completion_tokens),
+            );
             st.budget
                 .charge_tokens(u64::from(usage.total_tokens))
                 .map_err(|kind| AgentError::BudgetExceeded { kind })?;
-        } else if let Some(remaining) = st.budget.tokens_remaining() {
+            if let Some(cost) = Self::response_cost(st, response) {
+                st.budget
+                    .charge_cost(cost)
+                    .map_err(|kind| AgentError::BudgetExceeded { kind })?;
+            } else if let Some(remaining) = st.budget.cost_remaining_usd() {
+                // A limit up the chain that this response has no price for.
+                warn!(
+                    budget.cost_remaining_usd = remaining,
+                    llm.provider = %st.req.provider,
+                    llm.model = %st.req.model,
+                    "agent has no price; cost budget enforcement is degraded for this response",
+                );
+            }
+        } else if st.budget.tokens_remaining().is_some() || st.budget.cost_remaining_usd().is_some()
+        {
             // Checks the whole chain: an uncapped child still spends its
             // parent's budget, which this response cannot be charged against.
             warn!(
-                budget.tokens_remaining = remaining,
+                budget.tokens_remaining = st.budget.tokens_remaining(),
+                budget.cost_remaining_usd = st.budget.cost_remaining_usd(),
                 llm.provider = %st.req.provider,
                 llm.model = %st.req.model,
-                "provider returned no usage; token budget enforcement is degraded for this response",
+                "provider returned no usage; token and cost budget enforcement is degraded for this response",
             );
         }
         Ok(())
     }
 
-    fn finish(st: &RunState<'_>, response: LlmResponse, iteration: u32) -> AgentOutput {
+    fn schema_violation(errors: Vec<String>) -> AgentError {
+        warn!(
+            output.errors = errors.len(),
+            "output_schema correction budget spent; failing the run"
+        );
+        AgentError::OutputSchemaViolation { errors }
+    }
+
+    /// `json` is the validated `Respond` value; the call's text output is
+    /// then its compact serialization, so callers that read `output`
+    /// still see the answer.
+    fn finish(
+        st: &RunState<'_>,
+        response: LlmResponse,
+        iteration: u32,
+        json: Option<Value>,
+    ) -> AgentOutput {
         AgentOutput {
-            content: response.content,
+            content: json.as_ref().map_or(response.content, Value::to_string),
             finish_reason: response.finish_reason,
             usage: response.usage,
             iterations: iteration,
             total_tokens: st.budget.tokens_used(),
+            input_tokens: st.budget.input_tokens_used(),
+            output_tokens: st.budget.output_tokens_used(),
+            total_cost_usd: st.req.price.map(|_| st.budget.cost_used_usd()),
             state: final_state(st.state_buffer),
+            json,
         }
     }
 
@@ -365,36 +475,85 @@ impl LoopAgent {
         &self,
         st: &mut RunState<'_>,
         tool_call: &OrnoChatToolCall,
-    ) -> Result<(), AgentError> {
+    ) -> Result<Dispatched, AgentError> {
         st.budget
             .charge_tool_call()
             .map_err(|kind| AgentError::BudgetExceeded { kind })?;
 
-        let yaml_name = st
-            .wire_to_yaml
+        // `Respond` is not in `allowed_tools`, so it is intercepted before
+        // the allowlist check below.
+        if st.output.is_some() && tool_call.fn_name == RESPOND_TOOL {
+            return self.dispatch_respond(st, tool_call).await;
+        }
+
+        let tool_name = st
+            .wire_to_declared
             .get(&tool_call.fn_name)
             .map_or(tool_call.fn_name.as_str(), String::as_str);
         // The fallback above lets an unallowed wire name through, and
         // `find_handler` searches every registered handler, so the
         // allowlist is enforced here.
-        if !st.req.allowed_tools.iter().any(|n| n == yaml_name) {
+        if !st.req.allowed_tools.iter().any(|n| n == tool_name) {
             return Err(AgentError::UnknownToolCalled {
                 name: tool_call.fn_name.clone(),
             });
         }
 
-        let result_content = if let Some(denial) = self.subagent_depth_denial(st, yaml_name).await {
+        let result_content = if let Some(denial) = self.subagent_depth_denial(st, tool_name).await {
             denial
         } else {
             // Copied out because `invoke_tool` already borrows `st`.
             let mut parse_retry_spent = st.parse_retry_spent;
             let content = self
-                .invoke_tool(st, yaml_name, tool_call, &mut parse_retry_spent)
+                .invoke_tool(st, tool_name, tool_call, &mut parse_retry_spent)
                 .await;
             st.parse_retry_spent = parse_retry_spent;
             content?
         };
 
+        self.push_tool_result(st, tool_call, &result_content).await;
+        Ok(Dispatched::Continue)
+    }
+
+    /// Validates a `Respond` call against the output schema. A valid call
+    /// ends the run; an invalid one is fed back until the correction budget
+    /// is spent.
+    async fn dispatch_respond(
+        &self,
+        st: &mut RunState<'_>,
+        tool_call: &OrnoChatToolCall,
+    ) -> Result<Dispatched, AgentError> {
+        let Some(contract) = st.output.as_mut() else {
+            return Err(AgentError::UnknownToolCalled {
+                name: tool_call.fn_name.clone(),
+            });
+        };
+        match contract.judge(&tool_call.fn_arguments) {
+            Verdict::Accepted => {
+                let value = tool_call.fn_arguments.clone();
+                self.record_tool_call(st, tool_call, &value.to_string())
+                    .await;
+                Ok(Dispatched::Responded(value))
+            },
+            Verdict::Retry(errors) => {
+                warn!(
+                    output.errors = errors.len(),
+                    "Respond arguments rejected by output_schema; feeding the errors back"
+                );
+                self.push_tool_result(st, tool_call, &invalid_args_feedback(&errors))
+                    .await;
+                Ok(Dispatched::Continue)
+            },
+            Verdict::Exhausted(errors) => Err(Self::schema_violation(errors)),
+        }
+    }
+
+    async fn record_tool_call(
+        &self,
+        st: &RunState<'_>,
+        tool_call: &OrnoChatToolCall,
+        result_content: &str,
+    ) {
         self.config
             .sink
             .record(Event::ToolCallRecorded {
@@ -405,9 +564,19 @@ impl LoopAgent {
                 input_excerpt: self.excerpt_for_wire(
                     &serde_json::to_string(&tool_call.fn_arguments).unwrap_or_default(),
                 ),
-                output_excerpt: self.excerpt_for_wire(&result_content),
+                output_excerpt: self.excerpt_for_wire(result_content),
             })
             .await;
+    }
+
+    /// Records the call and appends its bounded, redacted result to the history.
+    async fn push_tool_result(
+        &self,
+        st: &mut RunState<'_>,
+        tool_call: &OrnoChatToolCall,
+        result_content: &str,
+    ) {
+        self.record_tool_call(st, tool_call, result_content).await;
 
         let cap = st
             .req
@@ -419,18 +588,17 @@ impl LoopAgent {
         let content = self
             .config
             .redactor
-            .redact_bounded(&result_content, cap, Keep::Head);
+            .redact_bounded(result_content, cap, Keep::Head);
         st.history.push(OrnoChatMessage::ToolResult {
             call_id: tool_call.call_id.clone(),
             content,
         });
-        Ok(())
     }
 
     /// The denial string fed back to the model when a subagent call would
     /// exceed `max_subagent_depth`; the child loop is never entered then.
-    async fn subagent_depth_denial(&self, st: &RunState<'_>, yaml_name: &str) -> Option<String> {
-        let child_agent = yaml_name.strip_prefix(SUBAGENT_PREFIX)?;
+    async fn subagent_depth_denial(&self, st: &RunState<'_>, tool_name: &str) -> Option<String> {
+        let child_agent = tool_name.strip_prefix(SUBAGENT_PREFIX)?;
         let child_depth = st.req.depth.saturating_add(1);
         // `max_subagent_depth` counts the levels of delegation still allowed
         // below this agent, so it is compared with 1, not with the absolute depth.
@@ -457,12 +625,12 @@ impl LoopAgent {
     async fn invoke_tool(
         &self,
         st: &RunState<'_>,
-        yaml_name: &str,
+        tool_name: &str,
         tool_call: &OrnoChatToolCall,
         parse_retry_spent: &mut bool,
     ) -> Result<String, AgentError> {
         let handler =
-            self.find_handler(yaml_name)
+            self.find_handler(tool_name)
                 .ok_or_else(|| AgentError::UnknownToolCalled {
                     name: tool_call.fn_name.clone(),
                 })?;
@@ -473,18 +641,18 @@ impl LoopAgent {
             depth: st.req.depth,
             state_handle: Some(StateHandle::new(st.state_buffer)),
             budget: Some(Arc::clone(&st.budget)),
-            render_scope: st.req.render_scope.as_ref(),
             roots: &st.req.policy.roots,
             domains: DomainRules {
                 allowed: &st.req.policy.allowed_domains,
                 blocked: &st.req.policy.blocked_domains,
             },
+            sandbox: st.req.policy.sandbox.as_ref(),
         };
         let call = ToolCall {
             handler,
             tool_call,
             policy: &st.req.policy,
-            wire_to_yaml: &st.wire_to_yaml,
+            wire_to_declared: &st.wire_to_declared,
         };
         self.invoke_with_parse_retry(&call, inv, parse_retry_spent)
             .await

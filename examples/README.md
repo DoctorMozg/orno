@@ -1,47 +1,58 @@
 # Example pipelines
 
-Each subdirectory holds one runnable orno pipeline plus any artifacts (bundles, scripts, READMEs) that example needs. Pipelines are named `pipeline.yaml` so the path stays uniform: `examples/<name>/pipeline.yaml`.
+Each subdirectory holds one runnable orno pipeline plus any artifacts (prompts, scripts, READMEs) that example needs. Pipelines are named `pipeline.js` so the path stays uniform: `examples/<name>/pipeline.js`.
 
 | Example                                              | Surface exercised                                                                                                            | LLM-key required to run live |
 | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
-| [`hello/`](hello/)                                   | Smallest working pipeline. One agent node, one iteration, no tools. Suitable for `--replay-tape` smoke tests.                | yes (or dummy transport)     |
+| [`hello/`](hello/)                                   | Smallest working pipeline. One command call, one agent call, no tools. Suitable for dummy-transport smoke tests.            | yes (or dummy transport)     |
 | [`pr-review/`](pr-review/)                           | Multi-agent: parent reviewer delegates to three read-only lens subagents and synthesizes a single verdict.                   | yes                          |
 | [`flaky-test-triage/`](flaky-test-triage/)           | Single agent with a broad tool surface (Bash, Read, Edit, Write, WebFetch, MCP filesystem + GitHub) and full effect grants.   | yes                          |
-| [`release-notes/`](release-notes/)                   | Three-node DAG: shell collector → networked enricher (WebFetch, allow-listed domains) → mutating synthesizer.                 | yes                          |
-| [`commit-digest/`](commit-digest/)                   | Exercises every builtin tool — Bash, Read, WebFetch, Edit, Write, plus a `subagent.contributor_vibes` delegation.            | yes                          |
-| [`scoped-state/`](scoped-state/)                     | Demonstrates `SetState` + `policy.allow_context_writes` + downstream `nodes.<id>.state.<key>` reads.                         | yes                          |
-| [`self-review/`](self-review/)                       | Dogfood pipeline: shell steps around a reviewer agent jailed with `policy.roots`; a shell node's templated `env:` carries `secrets.GH_TOKEN`. Backs `dogfood-self-review`. | yes                          |
-| [`mcp-http-demo/`](mcp-http-demo/)                   | Streamable-HTTP MCP transport via the public, no-auth GitMCP server. Bundle + record/replay walkthrough script included.      | yes (record-only)            |
+| [`release-notes/`](release-notes/)                   | Command collector, then a networked enricher (WebFetch, allow-listed domains), then a mutating synthesizer, chained in `run()`.           | yes                          |
+| [`commit-digest/`](commit-digest/)                   | Exercises the `Bash`, `Read`, `WebFetch`, `Edit` and `Write` builtins, plus a `subagent.contributor_vibes` delegation. Commands gather evidence in parallel with `Promise.all`. | yes                          |
+| [`scoped-state/`](scoped-state/)                     | Demonstrates `SetState` + `policy.allow_context_writes` + reading the agent's `state` from the call result.                  | yes                          |
+| [`self-review/`](self-review/)                       | Dogfood pipeline: command steps around a reviewer agent jailed with `policy.roots`. A command's `env` carries `secret("GH_TOKEN")`. Backs `dogfood-self-review`. | yes                          |
+| [`mcp-http-demo/`](mcp-http-demo/)                   | Streamable-HTTP MCP transport via the public, no-auth GitMCP server. Record/replay walkthrough script included.               | yes (live and record phases, while replay needs none) |
 
 ## Running an example
 
-Most examples need `OPENROUTER_API_KEY` set in the environment:
+Most examples need `OPENROUTER_API_KEY` set in the environment. Only `mcp-http-demo/` and `self-review/` declare it in `export const secrets`, so only those can also take it from `--secrets-file`. For the rest it must be in the process environment, because every key in a secrets file must be declared.
+
 
 ```
 export OPENROUTER_API_KEY=sk-or-v1-...
-cargo run -p orno-cli -- run examples/hello/pipeline.yaml
+cargo run -p orno -- run examples/hello/pipeline.js
 ```
 
 To smoke-test without a key, build with the `test-transport` feature and use the dummy transport. Release binaries ignore `ORNO_TEST_LLM_TRANSPORT`:
 
 ```
-ORNO_TEST_LLM_TRANSPORT=dummy cargo run -p orno-cli --features test-transport -- run examples/hello/pipeline.yaml
+ORNO_TEST_LLM_TRANSPORT=dummy cargo run -p orno --features test-transport -- run examples/hello/pipeline.js
 ```
 
-Several examples read environment inputs through `pass_env:`. `pr-review/` wants `PR_NUMBER`, `flaky-test-triage/` wants `TEST_PATH`, `CI_LOG_URL`, and `GITHUB_REPO`, and so on. Each example's own README lists its inputs.
+Several examples read environment inputs declared in `export const env`. `pr-review/` wants `PR_NUMBER` and `BASE_REF`, `flaky-test-triage/` wants `TEST_PATH`, `CI_LOG_URL`, and `GITHUB_REPO`, and so on. Each example's own README lists its inputs. Set them in the environment, in an `--env-file`, or with `-e KEY=VAL`.
+
+To check an example without a key or a run, use `validate` or `plan`. Both run `plan()`, so every name in `export const env` needs a value there too. Secrets don't:
+
+```
+cargo run -p orno -- validate examples/pr-review/pipeline.js -e PR_NUMBER=482 -e BASE_REF=origin/main
+cargo run -p orno -- plan examples/hello/pipeline.js
+```
 
 ## Layout convention
 
 ```
 examples/
   hello/
-    pipeline.yaml
+    pipeline.js
+    README.md
+  pr-review/
+    pipeline.js
+    prompts/          # reviewer.md, task.md, ... with ${name} placeholders
     README.md
   mcp-http-demo/
-    pipeline.yaml
+    pipeline.js
     README.md
     record-replay.sh
-    bundle.ndjson
 ```
 
-To add an example, create a folder here and name the pipeline `pipeline.yaml`. Write a short README covering the surface exercised and the inputs needed, then add a row to the table above.
+To add an example, create a folder here and name the pipeline `pipeline.js`. Prompts longer than a line or two go in `prompts/*.md`, read with `file()` and filled in JS. See [Prompts in files](../docs/reference/pipeline-js.md#prompts-in-files). Write a short README covering the surface exercised and the inputs needed, then add a row to the table above.

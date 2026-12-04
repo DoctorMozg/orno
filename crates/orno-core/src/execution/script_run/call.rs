@@ -1,0 +1,412 @@
+//! One host call: build the node request, run it under its limits, and turn
+//! the outcome into what the script and the event stream each see.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value, json};
+
+use crate::agent::BudgetScope;
+use crate::error::NodeError;
+use crate::events::redactor::Keep;
+use crate::events::{Event, EventSink, NodeFailure, Redactor};
+use crate::node::{
+    AgentNodeRequest, NodeExecutor, NodeRegistry, NodeRequest, NodeResponse, ShellNodeRequest,
+};
+use crate::pipeline::PipelineSpec;
+use crate::script::{HostCall, HostKind};
+use crate::util::canonical_json;
+
+use super::tape::{CallEntry, CallResult, CallUsage, FinishedCall, TapeRecorder};
+
+use super::super::{render_error_chain, typed_agent_failure};
+
+/// What the script and the stream each get from one finished call.
+pub(super) struct CallOutput {
+    /// Why the node failed; `None` when it succeeded. A command that exits
+    /// non-zero is a failed node but still resolves in the script.
+    pub(super) failure: Option<NodeFailure>,
+    /// The script's side: a value to resolve with, or an `OrnoError` detail.
+    pub(super) js: Result<Value, Value>,
+    /// What the call charged to the run budget.
+    pub(super) usage: CallUsage,
+}
+
+impl CallOutput {
+    fn rejected(failure: NodeFailure) -> Self {
+        let mut detail = serde_json::to_value(&failure).unwrap_or_else(|_| json!({}));
+        if let Some(map) = detail.as_object_mut() {
+            map.insert("message".to_string(), Value::String(failure.message()));
+        }
+        Self {
+            js: Err(detail),
+            failure: Some(failure),
+            usage: CallUsage::default(),
+        }
+    }
+
+    /// The answer a recording holds for a call.
+    fn from_entry(entry: &CallEntry) -> Self {
+        Self {
+            failure: entry.failure.clone(),
+            js: match &entry.result {
+                CallResult::Resolved(value) => Ok(value.clone()),
+                CallResult::Rejected(detail) => Err(detail.clone()),
+            },
+            usage: entry.usage,
+        }
+    }
+}
+
+/// Everything a call needs that outlives it.
+pub(super) struct CallEnv {
+    pub(super) run_id: String,
+    pub(super) spec: Arc<PipelineSpec>,
+    pub(super) registry: Arc<NodeRegistry>,
+    pub(super) sink: Arc<dyn EventSink>,
+    pub(super) redactor: Arc<Redactor>,
+    pub(super) budget: Arc<BudgetScope>,
+    pub(super) max_output_bytes: usize,
+    /// The spec as `plan()` returned it, secrets still handles. A call's
+    /// request hash covers its agent or command entry, so a changed model
+    /// or argv is a different request.
+    pub(super) plan_value: Value,
+    pub(super) recorder: Option<Arc<TapeRecorder>>,
+}
+
+impl CallEnv {
+    /// Hash of what the script asked for and of the declared config it asks
+    /// under. With the node id it identifies a call across runs.
+    pub(super) fn request_hash(&self, call: &HostCall) -> String {
+        let section = match call.kind {
+            HostKind::Agent => "agents",
+            HostKind::Cmd => "commands",
+        };
+        let config = &self.plan_value[section][&call.name];
+        let request = json!([call.kind.as_str(), call.name, call.payload, config]);
+        blake3::hash(canonical_json(&request).as_bytes())
+            .to_hex()
+            .to_string()
+    }
+
+    /// Re-emit what a recorded call emitted and spend what it spent.
+    pub(super) async fn replay(&self, entry: &CallEntry) -> CallOutput {
+        for event in &entry.events {
+            self.sink.record(event.clone()).await;
+        }
+        let usage = entry.usage;
+        self.budget
+            .record_split(usage.input_tokens, usage.output_tokens);
+        // A breach shows through `over_limit` once the call settles.
+        let _ = self.budget.charge_tokens(usage.tokens);
+        if let Some(cost) = usage.cost_usd {
+            let _ = self.budget.charge_cost(cost);
+        }
+        CallOutput::from_entry(entry)
+    }
+
+    /// Append the call to the recording, if one is being written.
+    pub(super) fn record(&self, call: &HostCall, hash: &str, output: &CallOutput) {
+        let Some(recorder) = &self.recorder else {
+            return;
+        };
+        let result = match &output.js {
+            Ok(value) => CallResult::Resolved(self.scrubbed(value)),
+            Err(detail) => CallResult::Rejected(self.scrubbed(detail)),
+        };
+        recorder.complete(FinishedCall {
+            node_id: call.node_id(),
+            request_hash: hash.to_string(),
+            failure: output.failure.clone(),
+            result,
+            usage: output.usage,
+        });
+    }
+
+    fn scrubbed(&self, value: &Value) -> Value {
+        let mut value = value.clone();
+        self.redactor.redact_json(&mut value);
+        value
+    }
+
+    pub(super) async fn execute(&self, call: &HostCall) -> CallOutput {
+        let node_id = call.node_id();
+        let kind = call.kind.as_str();
+        let Some(exec) = self.registry.get(executor_key(call.kind)) else {
+            tracing::warn!(node.id = %node_id, node.kind = kind, "no executor registered");
+            return CallOutput::rejected(NodeFailure::NoExecutorRegistered {
+                node_kind: kind.to_string(),
+            });
+        };
+        match call.kind {
+            HostKind::Agent => self.run_agent(call, &node_id, &exec).await,
+            HostKind::Cmd => self.run_cmd(call, &node_id, &exec).await,
+        }
+    }
+
+    async fn run_agent(
+        &self,
+        call: &HostCall,
+        node_id: &str,
+        exec: &Arc<dyn NodeExecutor>,
+    ) -> CallOutput {
+        let Some(cfg) = self.spec.agents.get(&call.name) else {
+            return CallOutput::rejected(unknown("agent", &call.name));
+        };
+        // Its own scope under the run's, so the call's spend can be recorded.
+        let spent = BudgetScope::new(0, None, 0, Some(Arc::clone(&self.budget)));
+        let prompt = call.payload["prompt"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let request =
+            match AgentNodeRequest::for_call(&call.name, prompt, cfg, Some(Arc::clone(&spent))) {
+                Ok(request) => NodeRequest::Agent(Box::new(request)),
+                Err(err) => {
+                    return CallOutput::rejected(NodeFailure::ExecutorError {
+                        error: err.to_string(),
+                    });
+                },
+            };
+
+        let result = match self.execute_agent(call, node_id, exec, request).await {
+            Ok(result) => result,
+            Err(limit) => {
+                let mut output = CallOutput::rejected(NodeFailure::TimedOut {
+                    limit_secs: limit.as_secs(),
+                    stderr_tail: None,
+                });
+                output.usage = usage_of(&spent);
+                return output;
+            },
+        };
+        match result {
+            Ok(resp) => CallOutput {
+                failure: None,
+                js: Ok(self.agent_result(resp)),
+                usage: usage_of(&spent),
+            },
+            Err(err) => {
+                let mut output =
+                    CallOutput::rejected(self.executor_failure(node_id, "agent", &err));
+                output.usage = usage_of(&spent);
+                output
+            },
+        }
+    }
+
+    /// Run the agent under the call's own `timeout_secs`; `Err` carries the
+    /// limit that elapsed.
+    async fn execute_agent(
+        &self,
+        call: &HostCall,
+        node_id: &str,
+        exec: &Arc<dyn NodeExecutor>,
+        request: NodeRequest,
+    ) -> Result<Result<NodeResponse, NodeError>, Duration> {
+        let Some(limit) = timeout_of(&call.payload) else {
+            return Ok(exec.execute(&self.run_id, node_id, request).await);
+        };
+        let started = Instant::now();
+        if let Ok(inner) =
+            tokio::time::timeout(limit, exec.execute(&self.run_id, node_id, request)).await
+        {
+            return Ok(inner);
+        }
+        self.record_timeout(node_id, limit, started).await;
+        Err(limit)
+    }
+
+    /// The shell request for a `cmd` call, and the limit it runs under.
+    fn shell_request(
+        &self,
+        call: &HostCall,
+    ) -> Result<(NodeRequest, Option<Duration>), NodeFailure> {
+        let spec = self
+            .spec
+            .commands
+            .get(&call.name)
+            .ok_or_else(|| unknown("command", &call.name))?;
+        let mut argv = spec.argv.clone();
+        argv.extend(string_list(&call.payload["args"]));
+        let program = argv.remove(0);
+
+        let mut env = BTreeMap::new();
+        for (key, value) in &spec.env {
+            let text = value.expose().map_err(|err| NodeFailure::ExecutorError {
+                error: err.to_string(),
+            })?;
+            env.insert(key.clone(), text.to_string());
+        }
+        if let Some(extra) = call.payload["env"].as_object() {
+            for (key, value) in extra {
+                if let Some(value) = value.as_str() {
+                    env.insert(key.clone(), value.to_string());
+                }
+            }
+        }
+        let limit = timeout_of(&call.payload).or(spec.timeout_secs.map(Duration::from_secs));
+        let request = NodeRequest::Shell(ShellNodeRequest {
+            sandbox: spec.sandbox.clone(),
+            command: program,
+            args: argv,
+            stdin: call.payload["stdin"].as_str().map(str::to_string),
+            env,
+            timeout: limit,
+        });
+        Ok((request, limit))
+    }
+
+    async fn run_cmd(
+        &self,
+        call: &HostCall,
+        node_id: &str,
+        exec: &Arc<dyn NodeExecutor>,
+    ) -> CallOutput {
+        let (request, limit) = match self.shell_request(call) {
+            Ok(pair) => pair,
+            Err(failure) => return CallOutput::rejected(failure),
+        };
+
+        let started = Instant::now();
+        let resp = match exec.execute(&self.run_id, node_id, request).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                return CallOutput::rejected(self.executor_failure(node_id, "cmd", &err));
+            },
+        };
+        let output = &resp.output;
+        let timed_out = output.get("timed_out").and_then(Value::as_bool) == Some(true);
+        let exit_code = output.get("exit_code").and_then(Value::as_i64);
+        let signal = output
+            .get("signal")
+            .and_then(Value::as_i64)
+            .and_then(|s| i32::try_from(s).ok());
+        let stderr = output
+            .get("stderr")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let tail = self
+            .redactor
+            .redact_bounded(stderr, self.max_output_bytes, Keep::Tail);
+
+        let failure = if timed_out {
+            let limit = limit.unwrap_or_default();
+            self.record_timeout(node_id, limit, started).await;
+            Some(NodeFailure::TimedOut {
+                limit_secs: limit.as_secs(),
+                stderr_tail: Some(tail),
+            })
+        } else if exit_code == Some(0) {
+            None
+        } else {
+            Some(NodeFailure::NodePayloadFailure {
+                exit_code,
+                signal,
+                stderr_tail: Some(tail),
+            })
+        };
+        let result = json!({
+            "ok": failure.is_none(),
+            "exit_code": exit_code,
+            "signal": signal,
+            "timed_out": timed_out,
+            "stdout": output.get("stdout").cloned().unwrap_or_else(|| json!("")),
+            "stderr": stderr,
+        });
+        CallOutput {
+            failure,
+            js: Ok(result),
+            usage: CallUsage::default(),
+        }
+    }
+
+    /// Shape the executor's payload as the script's `AgentResult`.
+    fn agent_result(&self, resp: NodeResponse) -> Value {
+        let mut output = resp.output;
+        self.redactor.redact_json(&mut output);
+        let total = &output["total_usage"];
+        let mut usage = Map::new();
+        usage.insert("input_tokens".to_string(), total["input_tokens"].clone());
+        usage.insert("output_tokens".to_string(), total["output_tokens"].clone());
+        if let Some(cost) = output.get("cost_usd") {
+            usage.insert("cost_usd".to_string(), cost.clone());
+        }
+        let mut result = Map::new();
+        result.insert("text".to_string(), output["output"].clone());
+        if let Some(parsed) = output.get("json") {
+            result.insert("json".to_string(), parsed.clone());
+        }
+        result.insert(
+            "state".to_string(),
+            output.get("state").cloned().unwrap_or_else(|| json!({})),
+        );
+        result.insert("usage".to_string(), Value::Object(usage));
+        result.insert("finish_reason".to_string(), output["finish_reason"].clone());
+        Value::Object(result)
+    }
+
+    fn executor_failure(&self, node_id: &str, kind: &str, err: &NodeError) -> NodeFailure {
+        let max = self.max_output_bytes;
+        let error = self
+            .redactor
+            .redact_bounded(&render_error_chain(err), max, Keep::Tail);
+        tracing::warn!(node.id = %node_id, node.kind = kind, error = %error, "call failed");
+        typed_agent_failure(err, &self.redactor, max)
+            .unwrap_or(NodeFailure::ExecutorError { error })
+    }
+
+    async fn record_timeout(&self, node_id: &str, limit: Duration, started: Instant) {
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.sink
+            .record(Event::NodeTimedOut {
+                run_id: self.run_id.clone(),
+                node_id: node_id.to_string(),
+                limit_secs: limit.as_secs(),
+                elapsed_ms,
+            })
+            .await;
+        tracing::warn!(node.id = %node_id, limit_secs = limit.as_secs(), elapsed_ms, "call timed out");
+    }
+}
+
+fn usage_of(scope: &BudgetScope) -> CallUsage {
+    let cost = scope.cost_used_usd();
+    CallUsage {
+        tokens: scope.tokens_used(),
+        input_tokens: scope.input_tokens_used(),
+        output_tokens: scope.output_tokens_used(),
+        cost_usd: (cost > 0.0).then_some(cost),
+    }
+}
+
+/// Commands run through the shell executor; the script-facing kind is `cmd`.
+fn executor_key(kind: HostKind) -> &'static str {
+    match kind {
+        HostKind::Agent => "agent",
+        HostKind::Cmd => "shell",
+    }
+}
+
+fn unknown(what: &str, name: &str) -> NodeFailure {
+    NodeFailure::ExecutorError {
+        error: format!("the spec declares no {what} named `{name}`"),
+    }
+}
+
+fn timeout_of(payload: &Value) -> Option<Duration> {
+    payload["timeout_secs"].as_u64().map(Duration::from_secs)
+}
+
+fn string_list(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}

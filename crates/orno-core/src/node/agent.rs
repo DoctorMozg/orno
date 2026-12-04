@@ -36,9 +36,9 @@ impl AgentExecutor {
     /// the supplied [`LoopAgentConfig`]. The CLI hands transport, sink,
     /// redactor, body-excerpt cap, and the registered tool-handler
     /// set; the executor wires them into the default agent. The
-    /// redactor is shared with the engine so `secrets.*` values redact
+    /// redactor is shared with the runner so secret values redact
     /// consistently across agent-emitted `LlmRequestStarted` excerpts
-    /// and scheduler-emitted `NodeFailure` tails.
+    /// and runner-emitted `NodeFailure` tails.
     #[must_use]
     pub fn new(config: LoopAgentConfig) -> Self {
         Self::from_agent(Arc::new(LoopAgent::new(config)))
@@ -46,7 +46,7 @@ impl AgentExecutor {
 
     /// Construct an adapter backed by a [`LoopAgent`] with the default
     /// body-excerpt cap. Mirrors `LoopAgent::with_defaults` so embedders
-    /// that don't thread an `EngineConfig` get the same truncation
+    /// that don't thread an `RunnerConfig` get the same truncation
     /// policy the CLI threads through.
     #[must_use]
     pub fn with_defaults(transport: Arc<dyn LlmTransport>, sink: Arc<dyn EventSink>) -> Self {
@@ -66,17 +66,7 @@ impl NodeExecutor for AgentExecutor {
         node_id: &str,
         req: NodeRequest,
     ) -> Result<NodeResponse, NodeError> {
-        let NodeRequest::Agent(AgentNodeRequest {
-            agent,
-            initial_prompt,
-            system,
-            provider,
-            model,
-            policy,
-            allowed_tools,
-            render_scope,
-        }) = req
-        else {
+        let NodeRequest::Agent(agent_node) = req else {
             return Err(NodeError::Execution {
                 id: node_id.to_string(),
                 source: std::io::Error::new(
@@ -86,6 +76,19 @@ impl NodeExecutor for AgentExecutor {
                 .into(),
             });
         };
+        let AgentNodeRequest {
+            agent,
+            initial_prompt,
+            system,
+            provider,
+            model,
+            policy,
+            allowed_tools,
+            output_schema,
+            endpoint,
+            price,
+            parent_budget,
+        } = *agent_node;
 
         let agent_req = AgentRequest {
             agent_name: agent,
@@ -95,14 +98,16 @@ impl NodeExecutor for AgentExecutor {
             model: Arc::from(model),
             policy,
             allowed_tools,
-            // Root `kind: agent` nodes always enter at depth 0. A
+            // Root agent calls always enter at depth 0. A
             // subagent tool call from depth N dispatches the child at
             // `N + 1`; see `LoopAgent::run` for the recursion gate.
             depth: 0,
-            // The root has no parent loop to charge; children get
-            // theirs from `SubagentHandler::invoke`.
-            parent_budget: None,
-            render_scope,
+            // A root call has no parent loop to charge; it charges the
+            // run-level scope. Children get theirs from `SubagentHandler`.
+            parent_budget,
+            output_schema: output_schema.map(|schema| *schema),
+            endpoint,
+            price,
         };
 
         let output = self
@@ -126,19 +131,31 @@ fn agent_error_to_node(id: &str, err: AgentError) -> NodeError {
     }
 }
 
-/// Shape `AgentOutput` into the object downstream templates see as
-/// `nodes.<id>`. The wire shape carries `output` for the final LLM
-/// text and `state` for the `SetState`-written object. `state` is only
-/// present when the agent made at least one `SetState` call so
-/// pipelines that don't opt into the feature see no shape change.
+/// Shape `AgentOutput` into the object the script receives as the agent
+/// result. The wire shape carries `output` for the final LLM
+/// text, `state` for the `SetState`-written object and `json` for the
+/// validated `output_schema` answer. `state` and `json` are only present
+/// when the agent produced them so other pipelines see no shape change.
+/// `usage` is the last turn's; `total_usage` is the whole call including
+/// subagents.
 fn agent_output_to_json(out: &AgentOutput) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
     obj.insert("output".to_string(), json!(out.content));
     if let Some(state) = &out.state {
         obj.insert("state".to_string(), state.clone());
     }
+    if let Some(json) = &out.json {
+        obj.insert("json".to_string(), json.clone());
+    }
     obj.insert("finish_reason".to_string(), json!(out.finish_reason));
     obj.insert("usage".to_string(), json!(out.usage));
+    obj.insert(
+        "total_usage".to_string(),
+        json!({ "input_tokens": out.input_tokens, "output_tokens": out.output_tokens }),
+    );
+    if let Some(cost) = out.total_cost_usd {
+        obj.insert("cost_usd".to_string(), json!(cost));
+    }
     serde_json::Value::Object(obj)
 }
 
@@ -192,6 +209,7 @@ mod tests {
         AgentPolicy {
             max_iterations: 1,
             max_total_tokens: 1000,
+            max_cost_usd: None,
             max_tool_calls: 0,
             max_subagent_depth: 0,
             max_tool_output_bytes: None,
@@ -205,11 +223,12 @@ mod tests {
             max_message_history_bytes: None,
             on_history_overflow: OnHistoryOverflow::Truncate,
             unconfined_shell: false,
+            sandbox: None,
         }
     }
 
     fn agent_node_request() -> NodeRequest {
-        NodeRequest::Agent(AgentNodeRequest {
+        NodeRequest::Agent(Box::new(AgentNodeRequest {
             agent: "greeter".into(),
             initial_prompt: "say hi".into(),
             system: None,
@@ -217,8 +236,11 @@ mod tests {
             model: "gpt-5".into(),
             policy: policy(),
             allowed_tools: Vec::new(),
-            render_scope: None,
-        })
+            output_schema: None,
+            endpoint: None,
+            price: None,
+            parent_budget: None,
+        }))
     }
 
     #[tokio::test]
@@ -233,7 +255,11 @@ mod tests {
             }),
             iterations: 0,
             total_tokens: 7,
+            input_tokens: 3,
+            output_tokens: 4,
+            total_cost_usd: None,
             state: None,
+            json: None,
         });
         let exec = AgentExecutor::from_agent(fake);
 
@@ -254,20 +280,26 @@ mod tests {
         );
         assert_eq!(resp.output["finish_reason"], "stop");
         assert_eq!(resp.output["usage"]["total_tokens"], 7);
+        assert_eq!(resp.output["total_usage"]["input_tokens"], 3);
+        assert_eq!(resp.output["total_usage"]["output_tokens"], 4);
     }
 
     #[tokio::test]
     async fn wraps_state_when_set_state_was_called() {
         // Sibling of the baseline: when the agent wrote under `state.*`,
         // the adapter must surface that object on `NodeResponse.output`
-        // so downstream templates can read `nodes.<id>.state.key`.
+        // so the script can read `state.key`.
         let fake = FakeAgent::ok(AgentOutput {
             content: "hello".into(),
             finish_reason: Some("stop".into()),
             usage: None,
             iterations: 0,
             total_tokens: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            total_cost_usd: None,
             state: Some(json!({ "plan": { "status": "ready" }, "count": 3 })),
+            json: None,
         });
         let exec = AgentExecutor::from_agent(fake);
 
@@ -279,6 +311,33 @@ mod tests {
         assert_eq!(resp.output["output"], "hello");
         assert_eq!(resp.output["state"]["plan"]["status"], "ready");
         assert_eq!(resp.output["state"]["count"], 3);
+    }
+
+    #[tokio::test]
+    async fn wraps_validated_json_next_to_output_text() {
+        let answer = json!({ "verdict": "ok", "score": 3 });
+        let fake = FakeAgent::ok(AgentOutput {
+            content: answer.to_string(),
+            finish_reason: Some("tool_calls".into()),
+            usage: None,
+            iterations: 0,
+            total_tokens: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            total_cost_usd: None,
+            state: None,
+            json: Some(answer.clone()),
+        });
+        let exec = AgentExecutor::from_agent(fake);
+
+        let resp = exec
+            .execute("run_test", "n", agent_node_request())
+            .await
+            .expect("adapter must forward typed output");
+
+        assert_eq!(resp.output["json"], answer);
+        assert_eq!(resp.output["json"]["score"], 3);
+        assert_eq!(resp.output["output"], answer.to_string());
     }
 
     #[tokio::test]
@@ -311,6 +370,7 @@ mod tests {
         let sink = Arc::new(InMemorySink::new());
         let exec = AgentExecutor::with_defaults(Arc::new(DummyTransport), sink);
         let req = NodeRequest::Shell(ShellNodeRequest {
+            sandbox: None,
             command: "echo".into(),
             args: Vec::new(),
             stdin: None,

@@ -1,0 +1,213 @@
+//! The run phase: how `run()` reaches agents and commands.
+//!
+//! The VM thread turns each `ctx.agent.*` / `ctx.cmd.*` call into a
+//! [`HostCall`] on a channel and parks the JS promise. The owner answers a
+//! call from any task, and the answer lands back on the VM thread, which
+//! settles the promise. Nothing here knows what an agent or a command is.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+use crate::error::ScriptError;
+
+use super::Request;
+
+/// What a host call targets. The two share one namespace of node ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HostKind {
+    Agent,
+    Cmd,
+}
+
+impl HostKind {
+    /// The `node_kind` string on events.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Cmd => "cmd",
+        }
+    }
+}
+
+/// One call the script made. Dropping it unanswered leaves the promise
+/// pending, which is what a run being torn down wants.
+#[derive(Debug)]
+pub struct HostCall {
+    pub kind: HostKind,
+    /// The declared agent or command name.
+    pub name: String,
+    /// 1-based position among the calls made to `name`, in JS call order.
+    pub seq: u32,
+    /// What the script passed: `{ prompt, timeout_secs? }` for an agent,
+    /// `{ args, stdin?, env?, timeout_secs? }` for a command.
+    pub payload: Value,
+    reply: Replier,
+}
+
+#[derive(Debug)]
+struct Replier {
+    id: u32,
+    requests: mpsc::Sender<Request>,
+}
+
+impl HostCall {
+    /// The node id on events: `<name>#<seq>`.
+    #[must_use]
+    pub fn node_id(&self) -> String {
+        format!("{}#{}", self.name, self.seq)
+    }
+
+    /// Resolve the script's promise with `value`.
+    pub fn resolve(self, value: &Value) {
+        self.reply.send(true, value);
+    }
+
+    /// Reject the script's promise with an `OrnoError` built from `detail`
+    /// (`kind` and `message`, plus any extra fields).
+    pub fn reject(self, detail: &Value) {
+        self.reply.send(false, detail);
+    }
+}
+
+impl Replier {
+    fn send(self, ok: bool, value: &Value) {
+        let reply = Reply {
+            id: self.id,
+            ok,
+            json: value.to_string(),
+        };
+        if self.requests.send(Request::Reply(reply)).is_err() {
+            tracing::debug!(
+                call.id = self.id,
+                "the VM is gone; dropping a host-call answer"
+            );
+        }
+    }
+}
+
+/// An answer on its way to the VM thread.
+#[derive(Debug)]
+pub(crate) struct Reply {
+    pub(crate) id: u32,
+    pub(crate) ok: bool,
+    pub(crate) json: String,
+}
+
+/// What reaches the owner of a run, in order. `Finished` is always last.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ScriptEvent {
+    Call(HostCall),
+    /// `run()` settled: the JSON it returned (`None` for `undefined`), or why it failed.
+    Finished(Result<Option<Value>, ScriptError>),
+}
+
+/// Inputs of one run.
+#[derive(Debug, Clone)]
+pub struct RunParams {
+    /// Exactly the declared `env` names.
+    pub env: BTreeMap<String, String>,
+    pub run_id: String,
+    /// What `Date` reads for the whole run, in ms since the epoch.
+    pub clock_ms: f64,
+    /// Wall-clock limit on the script's own execution.
+    pub timeout: Duration,
+    /// Names reachable as `ctx.agent.<name>`.
+    pub agents: Vec<String>,
+    /// Names reachable as `ctx.cmd.<name>`.
+    pub commands: Vec<String>,
+}
+
+pub(crate) struct RunRequest {
+    pub(crate) params: RunParams,
+    pub(crate) link: RunLink,
+}
+
+/// The VM thread's ends of a run's channels.
+#[derive(Clone)]
+pub(crate) struct RunLink {
+    pub(crate) events: UnboundedSender<ScriptEvent>,
+    pub(crate) requests: mpsc::Sender<Request>,
+}
+
+/// A call as the script made it, before the host owns its answer.
+pub(crate) struct CallRequest {
+    pub(crate) kind: HostKind,
+    pub(crate) name: String,
+    pub(crate) seq: u32,
+    pub(crate) payload: Value,
+}
+
+impl RunLink {
+    pub(crate) fn call(&self, id: u32, request: CallRequest) {
+        let CallRequest {
+            kind,
+            name,
+            seq,
+            payload,
+        } = request;
+        let call = HostCall {
+            kind,
+            name,
+            seq,
+            payload,
+            reply: Replier {
+                id,
+                requests: self.requests.clone(),
+            },
+        };
+        if self.events.send(ScriptEvent::Call(call)).is_err() {
+            tracing::debug!("the run's owner is gone; dropping a host call");
+        }
+    }
+
+    pub(crate) fn finish(&self, result: Result<Option<Value>, ScriptError>) {
+        if self.events.send(ScriptEvent::Finished(result)).is_err() {
+            tracing::debug!("the run's owner is gone; dropping the run result");
+        }
+    }
+}
+
+/// A run in progress. Dropping it before `Finished` aborts the script.
+pub struct ScriptRun {
+    pub(crate) events: UnboundedReceiver<ScriptEvent>,
+    pub(crate) requests: mpsc::Sender<Request>,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) finished: bool,
+}
+
+impl ScriptRun {
+    /// The next call or the final result; `None` once the VM has hung up.
+    pub async fn next(&mut self) -> Option<ScriptEvent> {
+        let event = self.events.recv().await;
+        if matches!(event, Some(ScriptEvent::Finished(_))) {
+            self.finished = true;
+        }
+        event
+    }
+
+    /// Stop the script at its next interrupt check, or at once when it is
+    /// waiting for a call. `Finished(Err(Cancelled))` follows.
+    pub fn abort(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if self.requests.send(Request::Abort).is_err() {
+            tracing::debug!("the VM is already gone; nothing to abort");
+        }
+    }
+}
+
+impl Drop for ScriptRun {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.abort();
+        }
+    }
+}

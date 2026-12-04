@@ -9,8 +9,9 @@
 mod convert;
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -19,13 +20,14 @@ use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ChatResponse, StopReaso
 use tracing::instrument;
 
 use crate::error::LlmError;
+use crate::llm::KNOWN_PROVIDERS;
 use crate::pipeline::AgentConfig;
 
-use super::{LlmRequest, LlmResponse, LlmTransport, OrnoChatToolCall};
+use super::{EndpointOverride, LlmRequest, LlmResponse, LlmTransport, OrnoChatToolCall};
 pub use convert::provider_api_key_env;
 use convert::{
-    KNOWN_PROVIDERS, build_client, convert_usage, is_transient_genai_error, map_genai_error,
-    orno_msg_to_genai, orno_tool_to_genai,
+    build_client, build_override_client, convert_usage, is_transient_genai_error, map_genai_error,
+    orno_msg_to_genai, orno_tool_to_genai, request_headers,
 };
 
 /// How many *additional* attempts the transport will make after the
@@ -44,10 +46,25 @@ const RETRY_BASE_DELAY_MS: u64 = 500;
 /// a connection that hangs forever, not to bound normal latency.
 const LLM_REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
 
-/// Production transport: one pinned `genai` client per provider in use.
-#[derive(Debug)]
+/// `(provider, base_url)` of an overridden endpoint.
+type ClientKey = (String, String);
+
+/// Production transport: one pinned `genai` client per provider in use,
+/// plus one per `(provider, base_url)` an agent overrides.
 pub struct GenAiTransport {
     clients: HashMap<String, Arc<Client>>,
+    /// Kept to build override clients on first use; holds credentials, so
+    /// `Debug` never prints it.
+    secrets: BTreeMap<String, String>,
+    overridden: Mutex<HashMap<ClientKey, Arc<Client>>>,
+}
+
+impl fmt::Debug for GenAiTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GenAiTransport")
+            .field("providers", &self.clients.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
 }
 
 impl GenAiTransport {
@@ -55,7 +72,7 @@ impl GenAiTransport {
     /// `agents`. One `genai::Client` per distinct provider. Returns a
     /// `ConfigError` for any provider name not in `KNOWN_PROVIDERS`.
     ///
-    /// `secrets` is the resolved `secrets.*` namespace — values present
+    /// `secrets` is the resolved secret map — values present
     /// here (typically from `--secrets-file`) are handed to genai as
     /// literal auth data, taking precedence over the provider's
     /// conventional env-var lookup. When a provider's secret is absent
@@ -79,7 +96,51 @@ impl GenAiTransport {
             let client = build_client(&cfg.provider, secrets)?;
             clients.insert(cfg.provider.clone(), Arc::new(client));
         }
-        Ok(Self { clients })
+        Ok(Self {
+            clients,
+            secrets: secrets.clone(),
+            overridden: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The client that serves `req`: the provider's default one, or the one
+    /// for the agent's `base_url`, built on first use.
+    fn client_for(&self, req: &LlmRequest) -> Result<Arc<Client>, LlmError> {
+        let base_url = req.endpoint.as_deref().and_then(|e| e.base_url.as_deref());
+        let Some(base_url) = base_url else {
+            return self.clients.get(&*req.provider).cloned().ok_or_else(|| {
+                LlmError::ConfigError(format!(
+                    "provider `{}` was not registered at transport construction — known: {}",
+                    req.provider,
+                    KNOWN_PROVIDERS.join(", "),
+                ))
+            });
+        };
+        let mut cache = self
+            .overridden
+            .lock()
+            .map_err(|_| LlmError::ConfigError("endpoint client cache lock poisoned".into()))?;
+        let key = (req.provider.to_string(), base_url.to_string());
+        if let Some(client) = cache.get(&key) {
+            return Ok(Arc::clone(client));
+        }
+        let client = Arc::new(build_override_client(
+            &req.provider,
+            base_url,
+            &self.secrets,
+        )?);
+        // Host only: the url may carry `user:password@`.
+        let host = reqwest::Url::parse(base_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .unwrap_or_default();
+        tracing::debug!(
+            llm.provider = %req.provider,
+            llm.base_url_host = %host,
+            "built client for overridden endpoint",
+        );
+        cache.insert(key, Arc::clone(&client));
+        Ok(client)
     }
 }
 
@@ -93,15 +154,14 @@ impl LlmTransport for GenAiTransport {
         ),
     )]
     async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
-        let client = self.clients.get(&*req.provider).ok_or_else(|| {
-            LlmError::ConfigError(format!(
-                "provider `{}` was not registered at transport construction — known: {}",
-                req.provider,
-                KNOWN_PROVIDERS.join(", "),
-            ))
-        })?;
+        let client = self.client_for(&req)?;
 
         let mut options = ChatOptions::default();
+        if let Some(EndpointOverride { headers, .. }) = req.endpoint.as_deref()
+            && !headers.is_empty()
+        {
+            options = options.with_extra_headers(request_headers(&req.provider, headers));
+        }
         if let Some(t) = req.temperature {
             options = options.with_temperature(f64::from(t));
         }
@@ -109,7 +169,7 @@ impl LlmTransport for GenAiTransport {
             options = options.with_max_tokens(max);
         }
 
-        let response = exec_chat_with_retry(client, &req, &options).await?;
+        let response = exec_chat_with_retry(&client, &req, &options).await?;
         chat_response_to_llm_response(response)
     }
 }
@@ -247,6 +307,7 @@ mod tests {
         crate::pipeline::AgentPolicy {
             max_iterations: 1,
             max_total_tokens: 0,
+            max_cost_usd: None,
             max_tool_calls: 0,
             max_subagent_depth: 0,
             max_tool_output_bytes: None,
@@ -260,6 +321,7 @@ mod tests {
             max_message_history_bytes: None,
             on_history_overflow: crate::pipeline::OnHistoryOverflow::Truncate,
             unconfined_shell: false,
+            sandbox: None,
         }
     }
 
@@ -273,6 +335,10 @@ mod tests {
                 provider: "not-a-real-provider".into(),
                 system: None,
                 allowed_tools: Vec::new(),
+                output_schema: None,
+                base_url: None,
+                headers: BTreeMap::new(),
+                price: None,
                 policy: default_policy(),
             },
         );
@@ -382,6 +448,101 @@ mod tests {
         );
         assert_eq!(out.usage.map(|u| u.total_tokens), Some(8));
         assert_eq!(out.finish_reason.as_deref(), Some("stop"));
+    }
+
+    fn openai_agents() -> BTreeMap<String, AgentConfig> {
+        BTreeMap::from([(
+            "a".to_string(),
+            AgentConfig {
+                model: "gpt-5".into(),
+                provider: "openai".into(),
+                system: None,
+                allowed_tools: Vec::new(),
+                output_schema: None,
+                base_url: None,
+                headers: BTreeMap::new(),
+                price: None,
+                policy: default_policy(),
+            },
+        )])
+    }
+
+    #[tokio::test]
+    async fn base_url_and_headers_reach_the_proxy_without_a_vendor_key() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer proxy-key"))
+            .and(header("x-tenant", "acme"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "gpt-5",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "via proxy"},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let transport = GenAiTransport::from_agents(&openai_agents(), &BTreeMap::new()).unwrap();
+        let mut req = LlmRequest::from_prompt("openai", "gpt-5", "hi");
+        // Lowercase on purpose: it must replace genai's `Authorization`, not sit beside it.
+        req.endpoint = Some(Arc::new(EndpointOverride {
+            base_url: Some(format!("{}/v1", server.uri())),
+            headers: BTreeMap::from([
+                ("authorization".to_string(), "Bearer proxy-key".to_string()),
+                ("x-tenant".to_string(), "acme".to_string()),
+            ]),
+        }));
+
+        let out = transport.complete(req).await.expect("proxy answers");
+
+        assert_eq!(out.content, "via proxy");
+        let seen = server.received_requests().await.unwrap();
+        assert_eq!(seen[0].headers.get_all("authorization").iter().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn headers_without_base_url_use_the_default_client() {
+        // No `base_url`, so the request would go to the real provider; the
+        // failure to reach a key-less default endpoint must not be a
+        // config error about a missing client.
+        let transport = GenAiTransport::from_agents(&openai_agents(), &BTreeMap::new()).unwrap();
+        let mut req = LlmRequest::from_prompt("openai", "gpt-5", "hi");
+        req.endpoint = Some(Arc::new(EndpointOverride {
+            base_url: None,
+            headers: BTreeMap::new(),
+        }));
+
+        assert!(transport.client_for(&req).is_ok());
+    }
+
+    #[test]
+    fn same_base_url_shares_one_client() {
+        let transport = GenAiTransport::from_agents(&openai_agents(), &BTreeMap::new()).unwrap();
+        let mut req = LlmRequest::from_prompt("openai", "gpt-5", "hi");
+        req.endpoint = Some(Arc::new(EndpointOverride {
+            base_url: Some("https://proxy.example/v1".into()),
+            headers: BTreeMap::new(),
+        }));
+
+        let first = transport.client_for(&req).unwrap();
+        let second = transport.client_for(&req).unwrap();
+
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &transport.clients["openai"]));
+    }
+
+    #[test]
+    fn transport_debug_does_not_print_secrets() {
+        let secrets = BTreeMap::from([("OPENAI_API_KEY".to_string(), "sk-debug-leak".to_string())]);
+        let transport = GenAiTransport::from_agents(&openai_agents(), &secrets).unwrap();
+        assert!(!format!("{transport:?}").contains("sk-debug-leak"));
     }
 
     #[test]

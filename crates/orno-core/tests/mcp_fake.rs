@@ -122,7 +122,7 @@ async fn rmcp_client_initialize_returns_tools() {
     }
 
     let cfg = fake_server_config();
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &cfg);
+    let mut client = RmcpClient::new_stdio("fake".to_string(), &cfg).expect("client builds");
     let tools = client
         .initialize()
         .await
@@ -143,7 +143,7 @@ async fn rmcp_client_call_tool_returns_content() {
     }
 
     let cfg = fake_server_config();
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &cfg);
+    let mut client = RmcpClient::new_stdio("fake".to_string(), &cfg).expect("client builds");
     client
         .initialize()
         .await
@@ -164,7 +164,7 @@ async fn rmcp_client_call_tool_returns_content() {
 fn extra_tools_config(call_timeout_secs: Option<u64>) -> McpStdioConfig {
     let mut cfg = fake_server_config();
     cfg.env
-        .insert("FAKE_EXTRA_TOOLS".to_string(), "1".to_string());
+        .insert("FAKE_EXTRA_TOOLS".to_string(), "1".to_string().into());
     cfg.call_timeout_secs = call_timeout_secs;
     cfg
 }
@@ -176,7 +176,8 @@ async fn rmcp_client_non_object_args_return_error() {
         return;
     }
 
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &fake_server_config());
+    let mut client =
+        RmcpClient::new_stdio("fake".to_string(), &fake_server_config()).expect("client builds");
     client.initialize().await.expect("initialize");
 
     for bad in [serde_json::json!("hi"), serde_json::json!([1, 2])] {
@@ -201,7 +202,8 @@ async fn rmcp_client_image_only_result_yields_placeholder() {
         return;
     }
 
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(None));
+    let mut client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(None))
+        .expect("client builds");
     client.initialize().await.expect("initialize");
 
     let result = client
@@ -222,7 +224,8 @@ async fn rmcp_client_repeated_initialize_returns_cached_tools() {
         return;
     }
 
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &fake_server_config());
+    let mut client =
+        RmcpClient::new_stdio("fake".to_string(), &fake_server_config()).expect("client builds");
     let first = client.initialize().await.expect("first initialize");
     let second = client.initialize().await.expect("second initialize");
 
@@ -242,7 +245,8 @@ async fn rmcp_client_call_timeout_is_configurable() {
         return;
     }
 
-    let mut client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(1)));
+    let mut client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(1)))
+        .expect("client builds");
     client.initialize().await.expect("initialize");
 
     let started = std::time::Instant::now();
@@ -265,7 +269,7 @@ async fn rmcp_client_call_timeout_is_configurable() {
 #[tokio::test]
 async fn rmcp_client_call_tool_before_initialize_returns_error() {
     let cfg = fake_server_config();
-    let client = RmcpClient::new_stdio("fake".to_string(), &cfg);
+    let client = RmcpClient::new_stdio("fake".to_string(), &cfg).expect("client builds");
 
     let err = client
         .call_tool("echo", serde_json::json!({"message": "x"}))
@@ -283,7 +287,7 @@ async fn rmcp_client_empty_command_returns_spawn_error() {
         env: std::collections::BTreeMap::new(),
         call_timeout_secs: None,
     };
-    let mut client = RmcpClient::new_stdio("empty".to_string(), &cfg);
+    let mut client = RmcpClient::new_stdio("empty".to_string(), &cfg).expect("client builds");
     let err = client.initialize().await.unwrap_err();
     let msg = err.to_string();
     assert!(
@@ -334,7 +338,8 @@ mod http_transport {
             call_timeout_secs: None,
         };
 
-        let mut client = RmcpClient::new_http("http-server".to_string(), &cfg);
+        let mut client =
+            RmcpClient::new_http("http-server".to_string(), &cfg).expect("client builds");
         let err = client
             .initialize()
             .await
@@ -362,13 +367,14 @@ mod http_transport {
         let cfg = McpHttpConfig {
             url: format!("{}/mcp", server.uri()),
             auth: Some(McpAuthConfig::Bearer {
-                token: "test-token-abc".to_string(),
+                token: "test-token-abc".into(),
             }),
             headers: BTreeMap::new(),
             call_timeout_secs: None,
         };
 
-        let mut client = RmcpClient::new_http("http-bearer".to_string(), &cfg);
+        let mut client =
+            RmcpClient::new_http("http-bearer".to_string(), &cfg).expect("client builds");
         // We expect the handshake to fail (server returned 500). The real
         // assertion is on `MockServer::drop` — the `.expect(1u64..)` matcher
         // panics if no request with the right Authorization header arrived.
@@ -391,7 +397,7 @@ mod http_transport {
             .await;
 
         let mut headers = BTreeMap::new();
-        headers.insert("X-Orno-Test".to_string(), "demo-123".to_string());
+        headers.insert("X-Orno-Test".to_string(), "demo-123".into());
 
         let cfg = McpHttpConfig {
             url: format!("{}/mcp", server.uri()),
@@ -400,7 +406,8 @@ mod http_transport {
             call_timeout_secs: None,
         };
 
-        let mut client = RmcpClient::new_http("http-headers".to_string(), &cfg);
+        let mut client =
+            RmcpClient::new_http("http-headers".to_string(), &cfg).expect("client builds");
         assert!(
             client.initialize().await.is_err(),
             "500 from server must surface as an error"
@@ -408,33 +415,32 @@ mod http_transport {
     }
 
     #[tokio::test]
-    async fn http_basic_auth_returns_unsupported_with_guidance() {
+    async fn http_initialize_sends_basic_auth_header() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(header("authorization", "Basic dTpw"))
+            .respond_with(fail_with_500())
+            .expect(1u64..)
+            .mount(&server)
+            .await;
+
         let cfg = McpHttpConfig {
-            // Port 1 will refuse on every platform; we never get there
-            // because Basic auth is rejected before any network call.
-            url: "http://127.0.0.1:1/mcp".to_string(),
+            url: format!("{}/mcp", server.uri()),
             auth: Some(McpAuthConfig::Basic {
                 user: "u".to_string(),
-                password: "p".to_string(),
+                password: "p".into(),
             }),
             headers: BTreeMap::new(),
             call_timeout_secs: None,
         };
 
-        let mut client = RmcpClient::new_http("http-basic".to_string(), &cfg);
-        let err = client
-            .initialize()
-            .await
-            .expect_err("Basic auth must surface as UnsupportedTransport");
-
-        let msg = err.to_string();
+        let mut client =
+            RmcpClient::new_http("http-basic".to_string(), &cfg).expect("client builds");
         assert!(
-            msg.contains("not supported"),
-            "expected UnsupportedTransport, got: {msg}"
-        );
-        assert!(
-            msg.contains("bearer"),
-            "operator-facing message must point at the bearer-auth alternative: {msg}"
+            client.initialize().await.is_err(),
+            "500 from server must surface as an error"
         );
     }
 
@@ -444,7 +450,7 @@ mod http_transport {
         // `HeaderName::try_from` will reject it before we ever spawn a
         // request.
         let mut headers = BTreeMap::new();
-        headers.insert("Bad Header".to_string(), "value".to_string());
+        headers.insert("Bad Header".to_string(), "value".into());
 
         let cfg = McpHttpConfig {
             url: "http://127.0.0.1:1/mcp".to_string(),
@@ -453,7 +459,8 @@ mod http_transport {
             call_timeout_secs: None,
         };
 
-        let mut client = RmcpClient::new_http("http-bad-header".to_string(), &cfg);
+        let mut client =
+            RmcpClient::new_http("http-bad-header".to_string(), &cfg).expect("client builds");
         let err = client
             .initialize()
             .await
@@ -505,13 +512,11 @@ mod grandchild {
         let mut cfg = fake_server_config();
         cfg.env.insert(
             "FAKE_MCP_GRANDCHILD_PID_FILE".to_string(),
-            pid_file.display().to_string(),
+            pid_file.display().to_string().into(),
         );
         if exit_before_handshake {
-            cfg.env.insert(
-                "FAKE_MCP_EXIT_BEFORE_HANDSHAKE".to_string(),
-                "1".to_string(),
-            );
+            cfg.env
+                .insert("FAKE_MCP_EXIT_BEFORE_HANDSHAKE".to_string(), "1".into());
         }
         cfg
     }
@@ -558,7 +563,8 @@ mod grandchild {
         let pid_file = dir.path().join("grandchild.pid");
 
         let mut client =
-            RmcpClient::new_stdio("fake".to_string(), &grandchild_config(&pid_file, false));
+            RmcpClient::new_stdio("fake".to_string(), &grandchild_config(&pid_file, false))
+                .expect("client builds");
         client.initialize().await.expect("initialize");
         let helper = read_pid(&pid_file).await;
 
@@ -581,7 +587,8 @@ mod grandchild {
         let pid_file = dir.path().join("grandchild.pid");
 
         let mut client =
-            RmcpClient::new_stdio("fake".to_string(), &grandchild_config(&pid_file, false));
+            RmcpClient::new_stdio("fake".to_string(), &grandchild_config(&pid_file, false))
+                .expect("client builds");
         client.initialize().await.expect("initialize");
         let helper = read_pid(&pid_file).await;
 
@@ -618,12 +625,12 @@ mod grandchild {
         let mut cfg = grandchild_config(&pid_file, false);
         cfg.env.insert(
             "FAKE_MCP_SERVER_PID_FILE".to_string(),
-            server_pid_file.display().to_string(),
+            server_pid_file.display().to_string().into(),
         );
         cfg.env
-            .insert("FAKE_MCP_EXIT_ON_CALL".to_string(), "1".to_string());
+            .insert("FAKE_MCP_EXIT_ON_CALL".to_string(), "1".to_string().into());
 
-        let mut client = RmcpClient::new_stdio("fake".to_string(), &cfg);
+        let mut client = RmcpClient::new_stdio("fake".to_string(), &cfg).expect("client builds");
         client.initialize().await.expect("initialize");
         let helper = read_pid(&pid_file).await;
         // Not `ReapOnDrop`: once reaped, this pid may belong to someone else.
@@ -662,7 +669,8 @@ mod grandchild {
         let pid_file = dir.path().join("grandchild.pid");
 
         let mut client =
-            RmcpClient::new_stdio("fake".to_string(), &grandchild_config(&pid_file, true));
+            RmcpClient::new_stdio("fake".to_string(), &grandchild_config(&pid_file, true))
+                .expect("client builds");
         let err = client
             .initialize()
             .await

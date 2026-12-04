@@ -2,16 +2,13 @@
 //!
 //! Callers speak to `LlmTransport`, never to a concrete SDK. The
 //! production implementation (`GenAiTransport`) wraps `genai`; the
-//! `DummyTransport` is kept for tests and offline CI paths. The
-//! recording/replay decorators sit on the same trait and compose
-//! over any concrete transport.
+//! `DummyTransport` is kept for tests and offline CI paths.
 
-pub mod bundle;
 pub mod dummy;
 pub mod genai;
-pub mod recording;
-pub mod replay;
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -19,15 +16,34 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::LlmError;
 
-pub use bundle::{
-    BundleContents, BundleEntry, BundleError, BundleRunInputs, BundleSources,
-    CURRENT_BUNDLE_VERSION, read_bundle, scrub_pipeline_secrets, write_bundle,
-};
 pub use dummy::DummyTransport;
 pub use dummy::ScriptedTransport;
 pub use genai::{GenAiTransport, provider_api_key_env};
-pub use recording::RecordingTransport;
-pub use replay::ReplayTransport;
+
+/// Every `provider` value an agent may name.
+pub const KNOWN_PROVIDERS: &[&str] = &["openai", "anthropic", "ollama", "openrouter"];
+
+/// Where and how to reach a provider when the agent does not use its
+/// default endpoint. Header values are credentials, so `Debug` hides them
+/// and the type is never serialized.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct EndpointOverride {
+    /// Replaces the provider's default base URL (and `OLLAMA_HOST`).
+    pub base_url: Option<String>,
+    /// Extra request headers; they win over the ones built from the API key.
+    pub headers: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for EndpointOverride {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let headers: BTreeMap<&String, &str> =
+            self.headers.keys().map(|k| (k, "<redacted>")).collect();
+        f.debug_struct("EndpointOverride")
+            .field("base_url", &self.base_url)
+            .field("headers", &headers)
+            .finish()
+    }
+}
 
 /// One chat-completion request. The string fields are `Arc<str>` so the
 /// agent loop clones pointers, not text, on every iteration.
@@ -55,6 +71,10 @@ pub struct LlmRequest {
     /// every iteration shares one definition list.
     #[serde(default)]
     pub tools: Arc<Vec<OrnoChatTool>>,
+    /// Endpoint override from the agent config. Skipped on the wire so
+    /// credentials never reach a tape and tape keys stay stable.
+    #[serde(skip)]
+    pub endpoint: Option<Arc<EndpointOverride>>,
 }
 
 impl LlmRequest {
@@ -75,6 +95,7 @@ impl LlmRequest {
             max_tokens: None,
             messages: Arc::new(Vec::new()),
             tools: Arc::new(Vec::new()),
+            endpoint: None,
         }
     }
 
@@ -261,6 +282,27 @@ mod tests {
             Arc::ptr_eq(&req.tools, &cloned.tools),
             "Clone must share the tools allocation; otherwise every \
              agent-loop iteration deep-clones the schema list",
+        );
+    }
+
+    #[test]
+    fn endpoint_override_debug_hides_header_values_and_is_not_serialized() {
+        let endpoint = Arc::new(EndpointOverride {
+            base_url: Some("https://proxy.example".into()),
+            headers: BTreeMap::from([("Authorization".into(), "Bearer sk-live-1".into())]),
+        });
+        let mut req = LlmRequest::from_prompt("openai", "gpt-5", "hi");
+        req.endpoint = Some(endpoint);
+
+        let debug = format!("{req:?}");
+        assert!(
+            debug.contains("Authorization") && !debug.contains("sk-live-1"),
+            "{debug}"
+        );
+        let wire = serde_json::to_string(&req).expect("serializes");
+        assert!(
+            !wire.contains("sk-live-1") && !wire.contains("proxy.example"),
+            "{wire}"
         );
     }
 }

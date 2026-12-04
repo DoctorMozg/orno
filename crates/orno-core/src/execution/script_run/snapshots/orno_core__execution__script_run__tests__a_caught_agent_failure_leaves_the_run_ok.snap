@@ -1,0 +1,74 @@
+---
+source: crates/orno-core/src/execution/script_run/tests.rs
+expression: done.events
+---
+- event:
+    run_id: run_test
+    type: run_started
+  schema_version: 6
+  seq: 1
+  timestamp: "<timestamp>"
+- event:
+    node_id: "lens#1"
+    node_kind: agent
+    run_id: run_test
+    type: node_started
+  schema_version: 6
+  seq: 2
+  timestamp: "<timestamp>"
+- event:
+    iteration: 0
+    node_id: "lens#1"
+    node_kind: agent
+    run_id: run_test
+    type: agent_iteration_started
+  schema_version: 6
+  seq: 3
+  timestamp: "<timestamp>"
+- event:
+    model: m
+    node_id: "lens#1"
+    prompt_excerpt: x
+    provider: openai
+    run_id: run_test
+    system_excerpt: be brief
+    type: llm_request_started
+  schema_version: 6
+  seq: 4
+  timestamp: "<timestamp>"
+- event:
+    failure:
+      kind: auth_failed
+    model: m
+    node_id: "lens#1"
+    provider: openai
+    run_id: run_test
+    type: llm_request_failed
+  schema_version: 6
+  seq: 5
+  timestamp: "<timestamp>"
+- event:
+    failure:
+      error: "node `lens#1` failed: authentication failed for provider `openai`"
+      kind: executor_error
+    node_id: "lens#1"
+    node_kind: agent
+    ok: false
+    run_id: run_test
+    type: node_finished
+  schema_version: 6
+  seq: 6
+  timestamp: "<timestamp>"
+- event:
+    failed_nodes:
+      - "lens#1"
+    ok: true
+    output:
+      isError: true
+      kind: executor_error
+      name: OrnoError
+    run_id: run_test
+    type: run_finished
+  schema_version: 6
+  seq: 7
+  timestamp: "<timestamp>"

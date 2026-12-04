@@ -1,61 +1,32 @@
 # How to debug a failed run
 
-A pipeline failed and you need to know why. The approach is to read the streams, isolate the failed node, identify the failure variant, and, if you recorded a bundle, replay the run to inspect it deterministically.
+A run failed and you need to know why. Read the exit code, find the failed call in the event stream, match its failure kind, then replay or resume the recording instead of paying for the model again.
 
-## Step 1: Capture both streams
+## Step 1: Capture both streams and a recording
 
-Capture stdout and stderr separately. They serve different audiences:
-
-```bash
-orno run pipeline.yaml --secrets-file .env.secrets \
-  > events.ndjson 2> trace.log
-```
-
-- `events.ndjson` is the user-facing event stream. NDJSON envelopes, one per line.
-- `trace.log` is internal observability. Tracing JSON, useful for low-level debugging when the event stream isn't enough.
-
-If the run already finished and you didn't capture the streams, re-run with capture enabled. orno is reproducible enough that the same failure will usually come back, subject to LLM non-determinism. For deterministic replay, use `--record-bundle` and `orno replay`.
-
-## Step 2: Find the run's exit status
+Keep stdout and stderr apart, and record the run:
 
 ```bash
+orno run pipeline.js --secrets-file .env.secrets \
+  --record run.ndjson > events.ndjson 2> trace.log
 echo $?
 ```
 
-- `0`: pipeline succeeded.
-- `1`: pipeline failed to load or validate, or any node failed.
-- `130`: interrupted by SIGINT.
-- `143`: terminated by SIGTERM.
+- `events.ndjson` is the [event stream](../reference/events.md): one JSON envelope per line.
+- `trace.log` is `tracing` JSON, plus the script's `console.*` output and a final `error: ...` line on failure.
+- `run.ndjson` is the recording. `--record` fails if the file exists, so use a fresh name per attempt. See [Record and replay](../tutorials/record-replay.md).
 
-The exit code is the first signal. Next, find which node owns the failure.
+A run that already finished without capture can be re-run, but a model may fail differently the second time. A recording is the only exact copy.
 
-## Step 3: Find the failed node
+## Step 2: Read the exit code and the last line
 
-The failure surfaces on `node_finished` with `ok: false`:
+| Exit | Meaning                                                                                                   |
+| ---- | --------------------------------------------------------------------------------------------------------- |
+| `0`  | `run()` returned within budget. Calls it caught can still have failed: check `failed_nodes`.              |
+| `1`  | `run()` threw, a run budget broke, or the run never started (load, `plan()`, validation, secrets, sandbox, MCP handshake). |
+| `130`, `143` | SIGINT, SIGTERM.                                                                                  |
 
-```bash
-jq -c 'select(.event.type == "node_finished" and .event.ok == false)' events.ndjson
-```
-
-Output (typical):
-
-```json
-{
-  "event": {
-    "type": "node_finished",
-    "run_id": "run_...",
-    "node_id": "review",
-    "node_kind": "agent",
-    "ok": false,
-    "failure": {
-      "kind": "budget_exceeded",
-      "budget_kind": "tokens"
-    }
-  }
-}
-```
-
-When several nodes are affected (say a downstream node was skipped because of an upstream failure), `run_finished.failed_nodes` lists the failures in causal order:
+If stdout is empty, the run never started. Skip to [step 7](#step-7-failures-before-the-run-starts). Otherwise find the `run_finished` line. MCP shutdown events can follow it, so don't use the last line:
 
 ```bash
 jq -c 'select(.event.type == "run_finished")' events.ndjson
@@ -65,172 +36,196 @@ jq -c 'select(.event.type == "run_finished")' events.ndjson
 {
   "event": {
     "type": "run_finished",
-    "run_id": "run_...",
+    "run_id": "run_01M90G18NA2GZ1GN6YBZH5WK8G",
     "ok": false,
-    "failed_nodes": ["review"],
-    "skipped_nodes": ["publish_results"]
-  }
-}
-```
-
-A skipped node didn't fail itself. It was skipped because an ancestor failed. To see why a specific node was skipped:
-
-```bash
-jq -c 'select(.event.type == "node_skipped")' events.ndjson
-```
-
-## Step 4: Identify the failure variant
-
-The `failure.kind` is a snake_case discriminator. The full set:
-
-- **`no_executor_registered`**: no executor for the node's kind (`node_kind` field). Only reachable when orno is embedded with a custom registry.
-- **`template_render_failed`**: a MiniJinja template referenced something that doesn't exist. Read the `error` field and check `{{ vars.* }}`, `{{ env.* }}`, `{{ nodes.<id>.* }}`.
-- **`executor_error`**: the executor returned an error before producing output (spawn failure, agent-loop error, LLM transport error). Read the `error` field.
-- **`node_payload_failure`**: a shell node exited non-zero or was killed. Read `exit_code` (null when killed by a signal), `signal`, and `stderr_tail`.
-- **`iteration_limit_exceeded`**: the agent loop hit `max_iterations`. Tighten the prompt or raise the limit.
-- **`budget_exceeded`**: the agent loop hit `max_total_tokens` or `max_tool_calls`. `budget_kind` is `tokens` or `tool_calls`. See [tighten-budget](tighten-budget.md).
-- **`tool_denied`**: reserved. Effect-class denials are fed back to the model and surface as `tool_denied` events, not as a node failure.
-- **`timed_out`**: wall-clock deadline reached (`limit_secs`). Check the `timeout:` field on the node. For a shell node, `stderr_tail` shows the last thing the command printed before it was killed.
-
-For LLM-specific failures, the run also emits `Event::LlmRequestFailed`, paired with the failed `LlmRequestStarted`:
-
-```bash
-jq -c 'select(.event.type == "llm_request_failed")' events.ndjson
-```
-
-```json
-{
-  "event": {
-    "type": "llm_request_failed",
-    "run_id": "run_...",
-    "node_id": "review",
-    "provider": "openrouter",
-    "model": "openai/gpt-5",
-    "failure": {
-      "kind": "auth_failed"
+    "failed_nodes": ["tests#1"],
+    "error": {
+      "kind": "exception",
+      "message": "tests failed (exit 3)",
+      "stack_tail": "    at run (pipeline.js:12:52)"
     }
   }
 }
 ```
 
-`LlmFailure` kinds: `auth_failed`, `rate_limited`, `model_not_found`, `api_error` (`status`, `body_excerpt`), `transport`, `config_error`, `parse_error`, `replay_miss`, `other`. A missing API key is a `config_error` whose message names the env var to set.
+`error` is the run-level cause. Its `kind` is one of:
 
-## Step 5: Trace the agent's reasoning
+- **`exception`**: `run()` threw, or a rejection (often an `OrnoError`) went uncaught. `stack_tail` points at the line in your script.
+- **`budget_exceeded`**: a run limit broke. `budget_kind` says which. See [tighten the budget](tighten-budget.md).
+- **`invalid_output`**: `run()` returned something that is not JSON.
+- **`memory_limit`**: the script passed the 64 MiB heap.
+- **`internal`**: a host failure, such as a missing `run` export.
+- **`replay_miss`**: only from `orno replay`.
 
-For agent nodes, read the per-turn envelopes. `agent_iteration_started` marks each turn, and `llm_response_received` carries `finish_reason`, `usage` and a `content_excerpt`:
+`error` is absent after an interrupt, and when an MCP server failed its handshake. Check `mcp_server_*` events in that case.
 
-```bash
-jq -c 'select(.event.type == "agent_iteration_started" or .event.type == "llm_response_received")' events.ndjson
-```
+## Step 3: Find the failed call
 
-Excerpts are redacted and truncated. If you ran with `--record-bundle`, the full content is in the recorded bundle.
-
-For tool-call detail:
-
-```bash
-jq -c 'select(.event.type == "tool_call_recorded")' events.ndjson
-```
-
-Each call shows `input_excerpt` and `output_excerpt` (with secrets redacted). A recoverable tool failure appears there as an `output_excerpt` starting `error:`. A policy denial starts `denied:` and has a matching `tool_denied` event.
-
-## Step 6: If the run was recorded, replay it
-
-If you ran with `--record-bundle bundle.ndjson`, you can re-execute the pipeline against the recorded tapes:
+Every call is a node named `<name>#<n>`: `triage#1` is the first call of `triage`, in the order the script made them. `failed_nodes` lists them in the order they finished. The same ids appear on every run of the same script, so you can compare runs.
 
 ```bash
-orno replay bundle.ndjson | tee replay-events.ndjson
+jq -c 'select(.event.type == "node_finished" and .event.ok == false) | .event' events.ndjson
 ```
 
-Replay reproduces the recorded LLM and tool results, so the event stream matches modulo `run_id` and timestamps (`kind: shell` nodes are refused during replay). In practice:
+```json
+{
+  "type": "node_finished",
+  "run_id": "run_01M90G18NA2GZ1GN6YBZH5WK8G",
+  "node_id": "tests#1",
+  "node_kind": "cmd",
+  "ok": false,
+  "failure": {
+    "kind": "node_payload_failure",
+    "exit_code": 3,
+    "signal": null,
+    "stderr_tail": "FAIL: 2 tests\n"
+  }
+}
+```
 
-- The failure is reproducible without spending tokens.
-- You can inspect as often as you like, with different `jq` filters or manual envelope reads.
-- A bug that depends on LLM non-determinism is invisible during replay. A bug in tool dispatch, template rendering, or node ordering is reproducible.
+Two traps:
 
-The bundle (format version 2) also contains the LLM and tool tapes as `llm_entry` and `tool_entry` lines, each `{key, seq, outcome}`, which preserve what the model and tools returned. You can read them directly:
+- A command that exits non-zero resolves in the script with `ok: false`. The call is recorded as failed even if the script handles it, so `failed_nodes` can be non-empty on a run with `ok: true`.
+- When calls run under `Promise.all`, events interleave. Filter on `node_id` to follow one call.
 
 ```bash
-jq 'select(.type == "llm_entry")' bundle.ndjson
-jq 'select(.type == "tool_entry")' bundle.ndjson
+jq -c 'select(.event.node_id == "review#2") | .event' events.ndjson
 ```
 
-## Step 7: Use `orno validate` to catch load-time bugs
+## Step 4: Match the failure kind
 
-If the failure is at pipeline load (non-zero exit code, empty stdout), the YAML didn't pass validation. Run `orno validate` directly:
+`failure.kind` is the same value as `e.kind` on the `OrnoError` the script catches.
+
+| `kind`                     | What it means                                                         | First thing to check                                                                  |
+| -------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `executor_error`           | The call failed before it produced an answer: spawn error, LLM transport or auth error, MCP failure, invalid policy, a terminal tool error. | The `error` text. For an LLM error, look for `llm_request_failed` below. |
+| `node_payload_failure`     | A command exited non-zero or was killed.                              | `exit_code`, `signal`, `stderr_tail`.                                                 |
+| `iteration_limit_exceeded` | The agent used every iteration without finishing.                     | [Agent never converges](#agent-never-converges).                                      |
+| `budget_exceeded`          | A token, tool-call or cost limit broke.                               | `budget_kind`. See [tighten the budget](tighten-budget.md).                           |
+| `tool_denied`              | A tool hit a terminal denial, such as a path outside `roots`.         | `tool_name` and `reason`.                                                             |
+| `output_schema_violation`  | The agent never produced an answer matching `output_schema`.          | `errors` lists the last attempt's violations. Loosen the schema or sharpen the prompt. |
+| `timed_out`                | The call's `timeout_secs` elapsed.                                    | `limit_secs`. For a command, `stderr_tail` shows its last words.                      |
+| `cancelled`                | The call was in flight when the run ended and was aborted.            | Look at the other failure: this one is a victim.                                      |
+
+Effect and domain denials are not call failures. The model gets a `denied: ...` result and the loop goes on. Find them with `tool_denied` events.
+
+For LLM transport failures, each failed request gets an `llm_request_failed` event:
 
 ```bash
-orno validate pipeline.yaml
+jq -c 'select(.event.type == "llm_request_failed") | .event' events.ndjson
 ```
 
-You get every problem at once, each naming the offending node, agent or key. Common causes:
+Its `failure.kind` is `auth_failed`, `rate_limited`, `model_not_found`, `api_error` (with `status` and `body_excerpt`), `transport`, `config_error`, `parse_error` or `other`. A missing API key is a `config_error` that names the variable to set. See [events](../reference/events.md#llmfailure).
 
-- **Unknown key**: a typo like `need:` or `blocked_domain:`. Unknown keys are rejected.
-- **Not a known builtin, subagent reference, or mcp tool**: a typo in `allowed_tools` (e.g., `Reed` instead of `Read`).
-- **Cycle or undefined `needs:`**: `InvalidGraph`.
-- **Undeclared agent**: a node references an `agent:` that isn't defined in `agents:`.
-- **Cannot delegate**: a subagent is more permissive than its parent.
-- **Listed in both `pass_env` and `secrets`**: keep it in `secrets:` only.
-- **`nodes.<id>` is not an upstream dependency**: add the node to `needs:`.
-- **Lists `Bash` but declares `allowed_domains`/`roots`**: drop `Bash` or set `unconfined_shell: true`.
+## Step 5: Read what the agent did
+
+Per-turn events show the loop:
+
+```bash
+jq -c 'select(.event.type | IN("agent_iteration_started", "llm_response_received")) | .event' events.ndjson
+jq -c 'select(.event.type == "tool_call_recorded") | .event' events.ndjson
+```
+
+`tool_call_recorded` carries `input_excerpt` and `output_excerpt`. A recoverable tool failure shows up as an output starting `error:`, and a policy denial as `denied:` with a matching `tool_denied` event. Excerpts are redacted and cut at `--stderr-tail-bytes` (2 KB by default), and `-v` raises that to 64 KB.
+
+To see your own script's state, log from `run()`. `console.log`, `info`, `warn`, `error` and `debug` go to the stderr stream with a `js.level` field, never to stdout:
+
+```js
+console.log("triage result", JSON.stringify(triage.state));
+```
+
+```bash
+jq -cR 'fromjson? | select(.fields.message | tostring | contains("triage result"))' trace.log
+```
+
+## Step 6: Replay or resume from the recording
+
+Replay answers every call from the file. It costs nothing and touches no model, process or MCP server:
+
+```bash
+orno replay run.ndjson > replay-events.ndjson
+```
+
+The event stream and output equal the recording's apart from timestamps. Use it to re-read events with different `jq` filters, or to check a change in how your script handles a result. It cannot show a different model answer, and the script must be the recorded one (it is checked by hash, and `--script` points at it if it moved).
+
+To fix a bug in the script and keep the paid calls that were fine, resume:
+
+```bash
+orno run pipeline.js --resume run.ndjson --record run2.ndjson
+```
+
+Calls whose id and request hash match are answered from the file. The first call that differs, or is new, runs live, and so does every call after it, because it may depend on what the live call changed. So editing a prompt in the third call reruns the third call and everything following, while the first two stay free. A recorded call that failed is replayed as failed. To retry it, change something in its request, such as the prompt or the model.
+
+Resume keeps the recorded run id and clock, and the replayed calls still count against the run budget.
+
+## Step 7: Failures before the run starts
+
+With nothing on stdout, the message is the last line on stderr. Run `validate`, which needs no secrets and no `bwrap`, and reports every problem at once:
+
+```bash
+orno validate pipeline.js -e TICKET=1
+```
+
+```
+error: validating the spec from `pipeline.js`: pipeline validation failed: 4 errors:
+  - budget.max_agent_calls must be greater than zero
+  - agent `a` allowed_tools: `Reed` is not a known builtin, subagent reference, or mcp tool
+  - agent `a` allowed_tools: `Bash` requires mutations but allow_mutations is false
+  - agent `a` allowed_tools: `Bash` requires network but allow_network is false
+```
+
+Common causes:
+
+- **Unknown key**: a typo such as `blocked_domain`. Every object in the spec rejects unknown keys, and the error carries the field path (`agents.a.policy`).
+- **`pipeline file does not export `plan``**, or a file that is not `.js` or `.mjs` (a YAML pipeline is refused).
+- **A rejected import**: only `"orno"` and relative `.js`/`.mjs` files inside the pipeline's directory load.
+- **A declared `env` name with no value**: pass `-e NAME=value` or an `--env-file`.
+- **A tool without its effect**: `Write` needs `allow_mutations`, `WebFetch` needs `allow_network`, `Bash` and MCP tools need both, `SetState` needs `allow_context_writes`.
+- **`Bash` next to `roots` or `allowed_domains`**: drop one, add a `sandbox`, or set `unconfined_shell: true`.
+- **A subagent more permissive than its parent**.
+
+`validate` cannot see problems that only exist at run time: an unknown `provider`, file tools with empty `roots` (the call fails with `executor_error`), a missing `run` export, a missing secret value, `bwrap` not installed, an existing `--record` file, an MCP server that will not start. Those print `error: ...` on `orno run`.
 
 ## Step 8: Dig into the trace log
 
-When the event stream isn't enough, for example a transport-level error that didn't produce a typed `LlmFailure`, read the trace log:
+When the event stream isn't enough, read warnings and errors from stderr:
 
 ```bash
-jq -c 'select(.level == "ERROR" or .level == "WARN")' trace.log
+jq -cR 'fromjson? | select(.level == "ERROR" or .level == "WARN")' trace.log
 ```
 
-Tracing fields use OpenTelemetry-style naming: `pipeline.run_id`, `node.id`, `tool.name`, `llm.model`, etc. That lets you filter on whatever dimension you need:
-
-```bash
-jq -c 'select(."node.id" == "review")' trace.log
-```
-
-The trace log isn't a stable API. It is still where you'll find low-level details the event stream's typed failures don't carry.
+The `fromjson?` skips the plain-text `error: ...` line at the end. The trace schema is not versioned. Use it for detail the typed failures don't carry, such as the `tools/list` result at an MCP handshake under `-v`.
 
 ## Common failure patterns
 
-### "Pipeline ran fine, then suddenly fails"
+### It worked yesterday
 
-Usually one of:
+- **`rate_limited`**: wait, or use another key.
+- **`auth_failed`** on a key that used to work: usually out of credits or revoked.
+- **`model_not_found`**: the provider retired the model.
+- **A command or `WebFetch` failing**: the outside world changed. Resume reruns it live.
+- **An MCP tool vanished**: the server changed its surface. `allowed_tools` entries naming it no longer match.
 
-- **API rate limit.** `LlmFailure::RateLimited`. Wait or move to a different provider key.
-- **Quota exhaustion.** `LlmFailure::AuthFailed` after a successful auth, which usually means the account is out of credits.
-- **Model deprecation.** `LlmFailure::ModelNotFound`. The provider removed the model, so pin a different one.
+### Agent never converges
 
-### "Agent never converges"
+`iteration_limit_exceeded` means the model never reached a final answer. Read `tool_call_recorded` for the same call repeated with the same arguments, a tool the model keeps asking for that isn't in `allowed_tools`, or a prompt that asks for something no tool can do. Fix the prompt or tool surface before raising `max_iterations`.
 
-`IterationLimitExceeded` after exhausting `max_iterations`. The model isn't reaching a final-content turn. Common causes:
+### A catch block hides the real error
 
-- The system prompt asks for an impossible thing (e.g., "search this URL" when WebFetch isn't allowed).
-- The model keeps re-calling the same tool with no progress. Look in `tool_call_recorded` for repeated calls with identical arguments.
-- The tool surface is too narrow. The model lacks the tool it needs and keeps trying.
+`try { ... } catch { ... }` in `run()` swallows a failure, but the call is still in `failed_nodes`. When a run misbehaves quietly, compare `failed_nodes` against what your script reported. Rethrow what you don't handle:
 
-Fix the prompt or the surface. Raising the iteration limit is rarely the right move.
-
-### "Node failed with `TemplateRenderFailed`"
-
-A template references something that doesn't exist. Common causes:
-
-- `{{ nodes.upstream.output }}` but the upstream node failed, so its output is undefined.
-- `{{ env.MY_VAR }}` but `MY_VAR` is not in `pass_env:`.
-- `{{ vars.typo }}` instead of the actual name.
-- `{{ nodes.x.state.y }}` but the upstream agent never called `SetState` with key `y`.
-
-The error message names the missing reference. Fix the template or fix the upstream.
-
-### "Tool worked yesterday, fails today"
-
-For `Bash`/`WebFetch` tools that depend on external state, the external state changed.
-
-For MCP tools, the MCP server may have changed its tool surface. Run with verbose logging (`-v`) to see the `tools/list` response at handshake.
-
-For `Edit`, the file changed. `Edit` requires the `old_string` to be unique in the file, and a recent edit may have made it ambiguous.
+```js
+try {
+  review = await ctx.agent.reviewer(prompt, { input });
+} catch (e) {
+  if (e.kind !== "iteration_limit_exceeded") throw e;
+  review = null;
+}
+```
 
 ## See also
 
-- [Errors](../reference/errors.md): every typed error variant.
-- [Events](../reference/events.md): every event type and its fields.
-- [Exit codes](../reference/exit-codes.md): what each non-zero exit means.
-- [Tutorials › Record and replay](../tutorials/record-replay.md): capturing a bundle for offline inspection.
+- [Events](../reference/events.md): every event and failure payload.
+- [Pipeline JS › OrnoError](../reference/pipeline-js.md#ornoerror) and [recording](../reference/pipeline-js.md#recording-replay-and-resume).
+- [Errors](../reference/errors.md), [exit codes](../reference/exit-codes.md).
+- [Tutorials › Record and replay](../tutorials/record-replay.md).

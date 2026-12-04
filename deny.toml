@@ -17,10 +17,6 @@ feature-depth = 1
 version = 2
 yanked  = "warn"
 ignore  = [
-    # unsafe-libyaml is unmaintained (no fixed release). It arrives only via
-    # serde_yaml_ng, which parses operator-authored pipeline files; revisit
-    # when serde_yaml_ng moves to a maintained backend.
-    "RUSTSEC-2024-0449",
     # chrono is flagged unmaintained, not vulnerable. It arrives only via
     # rmcp 3.10.0; remove this entry when rmcp drops chrono.
     "RUSTSEC-2026-0543",
@@ -60,14 +56,6 @@ wildcards                 = "deny"
 highlight                 = "all"
 workspace-default-features = "allow"
 external-default-features  = "allow"
-
-[[bans.deny]]
-crate  = "serde_yaml"
-reason = "archived upstream (Oct 2024); use serde_yaml_ng"
-
-[[bans.deny]]
-crate  = "serde_yml"
-reason = "RUSTSEC-2025-0068 (CVE fork of archived serde_yaml); use serde_yaml_ng"
 
 [[bans.deny]]
 crate  = "openssl-sys"

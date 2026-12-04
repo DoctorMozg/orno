@@ -1,0 +1,484 @@
+//! Drives a JS pipeline's `run()`: every `ctx.agent.*` / `ctx.cmd.*` call
+//! becomes a node on the event stream, runs through the registered
+//! executors, and is checked against the run-level `budget`.
+//!
+//! The VM thread only ever sees answers; this module owns concurrency,
+//! limits and events. A call's node id is `<name>#<n>`, counted per name in
+//! JS call order, so it is the same on every run of the same script and
+//! inputs. Together with the request hash of the call it is the key a
+//! recording indexes by; see the `tape` module for how calls are recorded
+//! and replayed.
+
+mod call;
+mod tape;
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::task::{Id, JoinError, JoinSet};
+use tracing::instrument;
+
+use super::RunnerConfig;
+use crate::agent::BudgetScope;
+use crate::error::ScriptError;
+use crate::events::redactor::Keep;
+use crate::events::{BudgetKind, Event, EventSink, NodeFailure, Redactor, RunFailure};
+use crate::node::NodeRegistry;
+use crate::pipeline::PipelineSpec;
+use crate::script::{HostCall, HostKind, RunParams, ScriptEvent, ScriptVm};
+use call::{CallEnv, CallOutput};
+use tape::Decision;
+pub use tape::{
+    CallEntry, CallResult, CallUsage, OnMiss, ReplayTape, ScriptRef, ScriptTape,
+    TAPE_FORMAT_VERSION, TapeHeader, TapePhase, TapeRecorder, digest_of, masked_secrets,
+};
+
+/// Lines of the JS stack kept on `RunFinished.error`.
+const STACK_TAIL_LINES: usize = 8;
+
+/// What a run needs besides the VM. The spec's secret references must
+/// already be resolved: `run()` is told nothing about them.
+#[derive(Debug, Clone)]
+pub struct ScriptRunInputs {
+    pub run_id: String,
+    pub spec: Arc<PipelineSpec>,
+    /// Exactly the names the script declares in `export const env`.
+    pub env: BTreeMap<String, String>,
+    /// What `Date` reads for the whole run, in ms since the epoch.
+    pub clock_ms: f64,
+    /// The spec as `plan()` returned it, secrets still handles. Part of
+    /// every call's request hash.
+    pub plan_value: Value,
+    /// Recording and replay of the run's calls.
+    pub tape: ScriptTape,
+}
+
+/// How a run ended; mirrors the `RunFinished` envelope.
+#[derive(Debug, Clone)]
+pub struct ScriptRunOutcome {
+    /// `false` when `run()` threw, returned something unusable, or the run
+    /// broke a budget. Failed calls the script caught do not count.
+    pub ok: bool,
+    /// Calls that finished with `ok: false`, in the order they finished.
+    pub failed_nodes: Vec<String>,
+    pub output: Option<Value>,
+    pub error: Option<RunFailure>,
+}
+
+/// Runs the `run()` of a loaded script against a set of executors.
+pub struct ScriptRunner {
+    sink: Arc<dyn EventSink>,
+    registry: Arc<NodeRegistry>,
+    redactor: Arc<Redactor>,
+    config: RunnerConfig,
+}
+
+impl ScriptRunner {
+    /// `registry` needs an `agent` and a `shell` executor; commands run
+    /// through the latter.
+    #[must_use]
+    pub fn new(
+        sink: Arc<dyn EventSink>,
+        registry: Arc<NodeRegistry>,
+        redactor: Arc<Redactor>,
+        config: RunnerConfig,
+    ) -> Self {
+        Self {
+            sink,
+            registry,
+            redactor,
+            config,
+        }
+    }
+
+    /// Run `run()` to its end, emitting `RunStarted` … `RunFinished`.
+    ///
+    /// Always returns an outcome: a failure of the script, a budget breach
+    /// or a VM fault is a failed run, not an `Err`. Dropping the future
+    /// aborts the script and every call in flight.
+    #[instrument(skip(self, vm, inputs), fields(pipeline.run_id = %inputs.run_id))]
+    pub async fn run(&self, vm: &ScriptVm, inputs: ScriptRunInputs) -> ScriptRunOutcome {
+        self.sink
+            .record(Event::RunStarted {
+                run_id: inputs.run_id.clone(),
+            })
+            .await;
+
+        let mut driver = Driver::new(self, &inputs);
+        let end = driver.drive(vm, &inputs).await;
+        driver.cancel_in_flight(&end.reason()).await;
+        if let Some(unused) = driver.replay.as_ref().map(ReplayTape::unused)
+            && unused > 0
+        {
+            tracing::info!(unused, "the recording holds calls this run did not make");
+        }
+
+        let outcome = self.outcome_of(end, driver.failed);
+        tracing::info!(
+            ok = outcome.ok,
+            failed_nodes = outcome.failed_nodes.len(),
+            "run finished"
+        );
+        self.sink
+            .record(Event::RunFinished {
+                run_id: inputs.run_id,
+                ok: outcome.ok,
+                failed_nodes: outcome.failed_nodes.clone(),
+                output: outcome.output.clone(),
+                error: outcome.error.clone(),
+            })
+            .await;
+        outcome
+    }
+
+    fn outcome_of(&self, end: End, failed_nodes: Vec<String>) -> ScriptRunOutcome {
+        let failure = |error| ScriptRunOutcome {
+            ok: false,
+            failed_nodes: failed_nodes.clone(),
+            output: None,
+            error: Some(error),
+        };
+        match end {
+            End::Script(Ok(mut output)) => {
+                if let Some(value) = output.as_mut() {
+                    self.redactor.redact_json(value);
+                }
+                ScriptRunOutcome {
+                    ok: true,
+                    failed_nodes,
+                    output,
+                    error: None,
+                }
+            },
+            End::Script(Err(error)) => failure(self.script_failure(error)),
+            End::Breach(budget_kind) => failure(RunFailure::BudgetExceeded { budget_kind }),
+            End::Internal(message) => failure(RunFailure::Internal { message }),
+            End::ReplayMiss { node_id, reason } => {
+                failure(RunFailure::ReplayMiss { node_id, reason })
+            },
+        }
+    }
+
+    fn script_failure(&self, error: ScriptError) -> RunFailure {
+        let max = self.config.max_output_bytes;
+        match error {
+            ScriptError::Exception { message, stack } => RunFailure::Exception {
+                message: self.redactor.redact_bounded(&message, max, Keep::Head),
+                stack_tail: self
+                    .redactor
+                    .redact_bounded(&stack_tail(&stack), max, Keep::Tail),
+            },
+            ScriptError::Timeout { .. } => RunFailure::BudgetExceeded {
+                budget_kind: BudgetKind::WallClock,
+            },
+            ScriptError::MemoryLimit { limit_bytes } => RunFailure::MemoryLimit {
+                limit_bytes: limit_bytes as u64,
+            },
+            ScriptError::RunResult { reason } => RunFailure::InvalidOutput { reason },
+            other => RunFailure::Internal {
+                message: other.to_string(),
+            },
+        }
+    }
+}
+
+/// How the driving loop ended.
+enum End {
+    Script(Result<Option<Value>, ScriptError>),
+    Breach(BudgetKind),
+    Internal(String),
+    ReplayMiss { node_id: String, reason: String },
+}
+
+impl End {
+    /// Why calls still in flight were cut off.
+    fn reason(&self) -> String {
+        match self {
+            Self::Script(Ok(_)) => "run() returned while the call was in flight".to_string(),
+            Self::Script(Err(_)) => "run() ended with an error".to_string(),
+            Self::Breach(kind) => format!("the run's {kind} budget was exceeded"),
+            Self::Internal(_) => "the run failed internally".to_string(),
+            Self::ReplayMiss { .. } => "the recording could not answer a call".to_string(),
+        }
+    }
+}
+
+fn stack_tail(stack: &str) -> String {
+    let lines: Vec<&str> = stack.lines().collect();
+    let from = lines.len().saturating_sub(STACK_TAIL_LINES);
+    lines[from..].join("\n")
+}
+
+/// A call whose task is running.
+struct Running {
+    node_id: String,
+    kind: HostKind,
+}
+
+/// The mutable state of one run: queue, running tasks, counters.
+struct Driver<'a> {
+    runner: &'a ScriptRunner,
+    env: Arc<CallEnv>,
+    budget: Arc<BudgetScope>,
+    run_id: String,
+    max_agent_calls: u32,
+    max_cmd_calls: Option<u32>,
+    max_parallel: usize,
+    agent_calls: u32,
+    cmd_calls: u32,
+    pending: VecDeque<HostCall>,
+    tasks: JoinSet<(HostCall, CallOutput)>,
+    running: HashMap<Id, Running>,
+    failed: Vec<String>,
+    replay: Option<ReplayTape>,
+}
+
+impl<'a> Driver<'a> {
+    fn new(runner: &'a ScriptRunner, inputs: &ScriptRunInputs) -> Self {
+        let limits = &inputs.spec.budget;
+        let budget = BudgetScope::new(
+            limits.max_total_tokens.unwrap_or(0),
+            limits.max_cost_usd,
+            0,
+            None,
+        );
+        let env = Arc::new(CallEnv {
+            run_id: inputs.run_id.clone(),
+            spec: Arc::clone(&inputs.spec),
+            registry: Arc::clone(&runner.registry),
+            sink: Arc::clone(&runner.sink),
+            redactor: Arc::clone(&runner.redactor),
+            budget: Arc::clone(&budget),
+            max_output_bytes: runner.config.max_output_bytes,
+            plan_value: inputs.plan_value.clone(),
+            recorder: inputs.tape.recorder.clone(),
+        });
+        Self {
+            runner,
+            env,
+            budget,
+            run_id: inputs.run_id.clone(),
+            max_agent_calls: limits.max_agent_calls,
+            max_cmd_calls: limits.max_cmd_calls,
+            max_parallel: runner.config.max_parallel_calls.max(1),
+            agent_calls: 0,
+            cmd_calls: 0,
+            pending: VecDeque::new(),
+            tasks: JoinSet::new(),
+            running: HashMap::new(),
+            failed: Vec::new(),
+            replay: inputs.tape.replay.clone(),
+        }
+    }
+
+    async fn drive(&mut self, vm: &ScriptVm, inputs: &ScriptRunInputs) -> End {
+        let timeout = Duration::from_secs(inputs.spec.budget.timeout_secs);
+        let params = RunParams {
+            env: inputs.env.clone(),
+            run_id: inputs.run_id.clone(),
+            clock_ms: inputs.clock_ms,
+            timeout,
+            agents: inputs.spec.agents.keys().cloned().collect(),
+            commands: inputs.spec.commands.keys().cloned().collect(),
+        };
+        let mut script = match vm.run(params) {
+            Ok(script) => script,
+            Err(e) => return End::Internal(e.to_string()),
+        };
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+
+        loop {
+            if let Some(end) = self.start_ready().await {
+                script.abort();
+                return end;
+            }
+            tokio::select! {
+                biased;
+                () = &mut deadline => {
+                    script.abort();
+                    return End::Breach(BudgetKind::WallClock);
+                },
+                Some(joined) = self.tasks.join_next_with_id() => {
+                    if let Some(end) = self.complete(joined).await {
+                        script.abort();
+                        return end;
+                    }
+                },
+                event = script.next() => match event {
+                    Some(ScriptEvent::Call(call)) => {
+                        if let Some(kind) = self.admit(call) {
+                            script.abort();
+                            return End::Breach(kind);
+                        }
+                    },
+                    Some(ScriptEvent::Finished(result)) => return End::Script(result),
+                    None => return End::Internal("the script VM stopped unexpectedly".to_string()),
+                },
+            }
+        }
+    }
+
+    /// Count a new call against the run budget and queue it.
+    fn admit(&mut self, call: HostCall) -> Option<BudgetKind> {
+        match call.kind {
+            HostKind::Agent => {
+                self.agent_calls += 1;
+                if self.agent_calls > self.max_agent_calls {
+                    return Some(BudgetKind::AgentCalls);
+                }
+            },
+            HostKind::Cmd => {
+                self.cmd_calls += 1;
+                if self.max_cmd_calls.is_some_and(|max| self.cmd_calls > max) {
+                    return Some(BudgetKind::CmdCalls);
+                }
+            },
+        }
+        self.pending.push_back(call);
+        None
+    }
+
+    /// Start queued calls while there is room. Starting in queue order,
+    /// here and nowhere else, keeps `node_started` in JS call order and
+    /// makes the replay decision for each call in that same order.
+    /// `Some` when a replay cannot answer a call.
+    ///
+    /// A replayed call settles right here instead of on a task, so replayed
+    /// calls never interleave: each call's events are one block, in call
+    /// order, however the recording was interleaved.
+    async fn start_ready(&mut self) -> Option<End> {
+        while self.tasks.len() < self.max_parallel
+            && let Some(call) = self.pending.pop_front()
+        {
+            let node_id = call.node_id();
+            let kind = call.kind;
+            let hash = self.env.request_hash(&call);
+            let decision = match self.replay.as_mut() {
+                Some(tape) => tape.decide(&node_id, &hash),
+                None => Decision::Live,
+            };
+            if let Decision::Miss(reason) = decision {
+                return Some(End::ReplayMiss { node_id, reason });
+            }
+            tracing::debug!(
+                node.id = %node_id,
+                node.kind = kind.as_str(),
+                call.hash = %hash,
+                replayed = matches!(decision, Decision::Replay(_)),
+                "host call starting"
+            );
+            self.runner
+                .sink
+                .record(Event::NodeStarted {
+                    run_id: self.run_id.clone(),
+                    node_id: node_id.clone(),
+                    node_kind: kind.as_str().to_string(),
+                })
+                .await;
+            let running = Running { node_id, kind };
+            if let Decision::Replay(entry) = decision {
+                let output = self.env.replay(&entry).await;
+                self.env.record(&call, &hash, &output);
+                if let Some(end) = self.settle(&running, call, output).await {
+                    return Some(end);
+                }
+                continue;
+            }
+            let env = Arc::clone(&self.env);
+            let handle = self.tasks.spawn(async move {
+                let output = env.execute(&call).await;
+                env.record(&call, &hash, &output);
+                (call, output)
+            });
+            self.running.insert(handle.id(), running);
+        }
+        None
+    }
+
+    /// Record a finished call and answer the script. `Some` when the call
+    /// pushed the run over a budget; the script is then never answered.
+    async fn complete(
+        &mut self,
+        joined: Result<(Id, (HostCall, CallOutput)), JoinError>,
+    ) -> Option<End> {
+        let (id, (call, output)) = match joined {
+            Ok(done) => done,
+            Err(error) => {
+                if let Some(running) = self.running.remove(&error.id()) {
+                    let failure = NodeFailure::ExecutorError {
+                        error: format!("the call task failed: {error}"),
+                    };
+                    self.finish_node(&running, Some(&failure)).await;
+                }
+                return Some(End::Internal(format!("a call task failed: {error}")));
+            },
+        };
+        let running = self.running.remove(&id)?;
+        self.settle(&running, call, output).await
+    }
+
+    async fn settle(
+        &mut self,
+        running: &Running,
+        call: HostCall,
+        output: CallOutput,
+    ) -> Option<End> {
+        self.finish_node(running, output.failure.as_ref()).await;
+        if let Some(kind) = self.budget.over_limit() {
+            return Some(End::Breach(kind));
+        }
+        match output.js {
+            Ok(value) => call.resolve(&value),
+            Err(detail) => call.reject(&detail),
+        }
+        None
+    }
+
+    async fn finish_node(&mut self, running: &Running, failure: Option<&NodeFailure>) {
+        if failure.is_some() {
+            self.failed.push(running.node_id.clone());
+        }
+        self.runner
+            .sink
+            .record(Event::NodeFinished {
+                run_id: self.run_id.clone(),
+                node_id: running.node_id.clone(),
+                node_kind: running.kind.as_str().to_string(),
+                ok: failure.is_none(),
+                failure: failure.cloned(),
+            })
+            .await;
+    }
+
+    /// Abort whatever is still running, so every `node_started` gets its
+    /// `node_finished`. A call that finished at the same moment keeps its
+    /// own outcome.
+    async fn cancel_in_flight(&mut self, reason: &str) {
+        self.tasks.abort_all();
+        while let Some(joined) = self.tasks.join_next_with_id().await {
+            let (id, own_failure) = match joined {
+                Ok((id, (_, output))) => (id, output.failure),
+                Err(error) => (
+                    error.id(),
+                    Some(NodeFailure::Cancelled {
+                        reason: reason.to_string(),
+                    }),
+                ),
+            };
+            if let Some(running) = self.running.remove(&id) {
+                self.finish_node(&running, own_failure.as_ref()).await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod sandbox_tests;
+#[cfg(test)]
+mod tape_tests;
+#[cfg(test)]
+mod tests;

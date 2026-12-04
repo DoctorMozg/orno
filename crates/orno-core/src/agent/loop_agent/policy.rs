@@ -53,7 +53,7 @@ pub(super) struct ToolCall<'a> {
     pub(super) handler: &'a Arc<dyn ToolHandler>,
     pub(super) tool_call: &'a OrnoChatToolCall,
     pub(super) policy: &'a AgentPolicy,
-    pub(super) wire_to_yaml: &'a HashMap<String, String>,
+    pub(super) wire_to_declared: &'a HashMap<String, String>,
 }
 
 /// Why the policy flags forbid `effect`, or `None` when it may run.
@@ -93,20 +93,20 @@ fn recoverable_feedback(tool: &str, err: &ToolError) -> String {
 impl LoopAgent {
     /// Emit a `ToolDenied` event and return the denial string fed back
     /// to the model. `tool_name` is the wire-form name the LLM called
-    /// (dotted YAML names are sanitized to underscores at the schema
-    /// boundary — see `wire_name_from_yaml` in `mod.rs`); `wire_to_yaml`
+    /// (dotted declared names are sanitized to underscores at the schema
+    /// boundary — see `wire_name` in `mod.rs`); `wire_to_declared`
     /// reverse-translates so both the emitted `tool_name` and the
-    /// "denied: tool `<name>` blocked by …" text use the YAML form
+    /// "denied: tool `<name>` blocked by …" text use the declared form
     /// operators wrote in their pipeline. Builtins map to themselves
-    /// because their YAML names are already wire-safe.
+    /// because their declared names are already wire-safe.
     async fn deny(
         &self,
         inv: &ToolInvocation<'_>,
         tool_name: &str,
         reason: String,
-        wire_to_yaml: &HashMap<String, String>,
+        wire_to_declared: &HashMap<String, String>,
     ) -> String {
-        let yaml_name = wire_to_yaml
+        let declared = wire_to_declared
             .get(tool_name)
             .map_or(tool_name, String::as_str);
         self.config
@@ -114,11 +114,11 @@ impl LoopAgent {
             .record(Event::ToolDenied {
                 run_id: inv.run_id.to_string(),
                 node_id: inv.node_id.to_string(),
-                tool_name: yaml_name.to_string(),
+                tool_name: declared.to_string(),
                 reason: reason.clone(),
             })
             .await;
-        format!("denied: tool `{yaml_name}` blocked by {reason}")
+        format!("denied: tool `{declared}` blocked by {reason}")
     }
 
     /// Apply the domain/SSRF gate for any network-reaching tool call.
@@ -136,12 +136,12 @@ impl LoopAgent {
         let ToolCall {
             tool_call,
             policy,
-            wire_to_yaml,
+            wire_to_declared,
             ..
         } = *call;
         // A subagent's arguments are a prompt, not a destination; its own
         // loop gates whatever it calls.
-        if wire_to_yaml
+        if wire_to_declared
             .get(&tool_call.fn_name)
             .is_some_and(|n| n.starts_with(SUBAGENT_PREFIX))
         {
@@ -161,7 +161,7 @@ impl LoopAgent {
         for url in extract_network_urls(&tool_call.fn_arguments) {
             if let Some(reason) = self.url_denial(&url, policy).await {
                 return Some(
-                    self.deny(inv, &tool_call.fn_name, reason, wire_to_yaml)
+                    self.deny(inv, &tool_call.fn_name, reason, wire_to_declared)
                         .await,
                 );
             }
@@ -239,7 +239,12 @@ impl LoopAgent {
         let effect = call.handler.effect();
         if let Some(reason) = effect_denial(effect, call.policy) {
             return Ok(self
-                .deny(&inv, &tool_call.fn_name, reason.into(), call.wire_to_yaml)
+                .deny(
+                    &inv,
+                    &tool_call.fn_name,
+                    reason.into(),
+                    call.wire_to_declared,
+                )
                 .await);
         }
         if matches!(

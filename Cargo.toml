@@ -3,16 +3,19 @@ resolver = "2"
 members = ["crates/orno-core", "crates/orno-cli"]
 
 [workspace.package]
-version = "0.3.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.95"
 license = "AGPL-3.0-only"
 repository = "https://github.com/DoctorMozg/orno"
+homepage = "https://github.com/DoctorMozg/orno"
+keywords = ["llm", "agent", "ci", "mcp", "pipeline"]
+categories = ["command-line-utilities", "development-tools"]
 authors = ["Stanislav Gonorovskii"]
 
 [workspace.dependencies]
 # Intra-workspace
-orno-core = { path = "crates/orno-core", version = "0.3.0" }
+orno-core = { path = "crates/orno-core", version = "2.0.0" }
 
 # Errors
 thiserror = "2"
@@ -21,7 +24,6 @@ anyhow = "1"
 # Serde stack
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml_ng = "0.10"
 
 # Async runtime — enumerate features explicitly, never use "full"
 tokio = { version = "1", default-features = false, features = [
@@ -38,8 +40,7 @@ tokio = { version = "1", default-features = false, features = [
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 
-# Templating & schema
-minijinja = { version = "2", default-features = false, features = ["loader", "builtins", "serde"] }
+# JSON Schema
 schemars = "1"
 
 # Tracing
@@ -102,8 +103,8 @@ rmcp = { version = "3.10", default-features = false, features = [
 # signals and group SIGKILL reach grandchildren (`npx` -> `node`).
 process-wrap = { version = "10", default-features = false, features = ["tokio1", "process-group", "kill-on-drop"] }
 
-# Replay tape keying. A 256-bit hash of the rendered prompt plus the
-# provider+model pair indexes `ReplayTransport`'s in-memory map.
+# Recording keys: the request hash that replay and resume match each call on,
+# and the script hash in the recording header.
 blake3 = "1"
 
 # Multi-pattern substring matcher used by the per-run secret `Redactor`.
@@ -121,14 +122,8 @@ aho-corasick = { version = "1", default-features = false, features = ["std", "pe
 # and `hyper-util`, so adding a direct dep does not multiply versions.
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 
-# LRU eviction cache for `TemplateEngine`. Caps the number of compiled
-# MiniJinja templates so a long-lived engine cannot grow without bound.
-# `default-features = false` keeps the hashbrown backend in place and
-# omits the optional `serde` support that orno does not need.
-lru = { version = "0.18", default-features = false }
-
-# Atomic writes in the file tools and bundle temp paths in the CLI; also
-# used by tests in both crates.
+# Atomic writes in the file tools and the recording temp file in the CLI;
+# also used by tests in both crates.
 tempfile = "3"
 
 # `#[async_trait]` on every trait seam; dyn-compatible async needs it.
@@ -137,6 +132,25 @@ async-trait = "0.1"
 # Process-group SIGKILL for `ChildGuard` and `O_NOFOLLOW` for the file tools;
 # `unsafe_code = "forbid"` rules out raw libc. Already in the tree via tempfile.
 rustix = { version = "1.1", default-features = false, features = ["std", "process", "fs"] }
+
+# `Grep` / `Glob` builtins: regex matching, glob matching, and a
+# gitignore-aware directory walk. Feature lists stay minimal; `unicode`
+# keeps `\w` and case folding correct for non-ASCII source files.
+regex = { version = "1.12", default-features = false, features = ["std", "unicode", "perf"] }
+globset = { version = "0.4.22", default-features = false }
+ignore = "0.4.35"
+
+# `output_schema` validation of the synthetic `Respond` tool arguments.
+# Pinned exactly. Default features pull in HTTP/file `$ref` resolution
+# (reqwest + a second TLS stack); disabled so a schema can never trigger
+# network or file reads and an unresolvable `$ref` fails at load time.
+jsonschema = { version = "=0.64.1", default-features = false }
+
+# JS pipeline files. Pinned exactly. Vendored quickjs-ng built by `cc`, so
+# there is no system libquickjs; `parallel` (tokio multi-thread) and
+# `bindgen` (libclang) stay off. `loader` provides the module resolver and
+# loader hooks that jail imports to the pipeline directory.
+rquickjs = { version = "=0.15.0", default-features = false, features = ["loader"] }
 
 # Testing
 assert_cmd = "2"

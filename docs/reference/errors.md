@@ -1,80 +1,120 @@
 # Error reference
 
-orno's public error surface is a fixed set of `thiserror` enums in `orno-core::error`. Every enum is `#[non_exhaustive]`, so new variants can appear in future releases without that counting as a breaking change. Consumers must allow for them.
+orno's error surface is a fixed set of `thiserror` enums in `orno-core::error`. Every enum is `#[non_exhaustive]`, so new variants can appear without a breaking change. Match with a wildcard arm.
 
-This page enumerates each enum's variants and the conditions that produce them. Failures that surface on the user-facing event log are typed in [`events.md`](events.md). `NodeFailure` and `LlmFailure` mirror these enums for wire emission.
+Most failures never reach a caller as these types. A call's failure is flattened to a typed [`NodeFailure`](events.md#nodefailure) on the event stream and to an [`OrnoError`](pipeline-js.md#ornoerror) in the script. A run's failure is a [`RunFailure`](events.md#runfailure) on `run_finished`. The CLI prints anything that stops a run before it starts as `error: <context>: <cause>` on stderr and exits `1`.
 
 ## `CoreError`
 
-The crate-level umbrella enum. Wraps each subsystem error so callers can match on the source category.
+The umbrella enum. Wraps each subsystem error so a caller can match on the category.
 
-| Variant      | Carries        | Source                                       |
-| ------------ | -------------- | -------------------------------------------- |
-| `Pipeline`   | `PipelineError`| Pipeline load, parse, or validation failure. |
-| `Node`       | `NodeError`    | Node-execution dispatch failure.             |
-| `Agent`      | `AgentError`   | Agent-loop strictness breach.                |
-| `Llm`        | `LlmError`     | LLM transport call failure.                  |
-| `Tool`       | `ToolError`    | Tool-handler invocation failure.             |
-| `Mcp`        | `McpError`     | MCP client failure.                          |
+| Variant    | Carries         | Source                                           |
+| ---------- | --------------- | ------------------------------------------------ |
+| `Pipeline` | `PipelineError` | The spec `plan()` returned is invalid.           |
+| `Node`     | `NodeError`     | Call dispatch failure.                           |
+| `Agent`    | `AgentError`    | Agent-loop strictness breach.                    |
+| `Llm`      | `LlmError`      | LLM transport failure.                           |
+| `Tool`     | `ToolError`     | Tool-handler failure.                            |
+| `Mcp`      | `McpError`      | MCP client failure.                              |
+| `Script`   | `ScriptError`   | JS VM failure.                                   |
+| `Tape`     | `TapeError`     | Recording read or write failure.                 |
+| `Sandbox`  | `SandboxError`  | Sandbox setup or wrapping failure.               |
 
 ## `PipelineError`
 
-Failures discovered while loading or validating a pipeline YAML.
+| Variant            | Fields         | Cause                                                                                                                                       |
+| ------------------ | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Validation`       | `String`       | The spec failed the schema or a semantic check. Several problems print as `N errors:` with one bullet each. See [plan()](pipeline-js.md#plan). |
+| `UnresolvedSecret` | `name: String` | A secret handle reached a use site before secrets were resolved. A bug in the embedder, not in a pipeline.                                  |
 
-| Variant        | Fields                                                  | Cause                                                                                                                                         |
-| -------------- | ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Io`           | `path: String`, `#[source] std::io::Error`              | Filesystem error reading the pipeline file.                                                                                                   |
-| `Parse`        | `#[source] serde_yaml_ng::Error` (tuple variant)        | YAML did not parse against the pipeline schema, including unknown keys (`additionalProperties: false`).                                       |
-| `Validation`   | `String` (tuple variant)                                | Pipeline parsed but failed semantic checks. Several problems are reported at once as `N errors:` with one bullet each. See [validation](pipeline-yaml.md#validation). |
-| `Template`     | `name: String`, `#[source] minijinja::Error`            | A templated string (`initial_prompt`, shell `args`, an MCP `url`, etc.) failed to compile or render against the available context.            |
-| `InvalidGraph` | `reason: String`                                        | The DAG declared by `nodes[*].needs` is malformed: a cycle, a self-loop, or an edge to an undefined node.                                      |
-| `UnknownAgent` | `name: String`                                          | A node referenced an agent missing from `agents:`. `validate()` rejects this first; the render path reports it for pipelines built in code.    |
+`orno validate`, `plan`, `run` and `replay` share the same validation, so a `PipelineError` surfaces before the first call starts.
 
-`orno run`, `orno plan`, `orno replay` and `orno validate` all run the same validation, so a `PipelineError` surfaces before the first node starts.
+## `ScriptError`
+
+Failures of the JS VM. What the script itself throws is `Exception`. The rest are limits and rules the host enforces.
+
+| Variant          | Fields                   | Cause                                                                                              |
+| ---------------- | ------------------------ | -------------------------------------------------------------------------------------------------- |
+| `NotAScript`     | `path`                   | The pipeline path does not end in `.js` or `.mjs`, for example an old YAML pipeline.               |
+| `Io`             | `path`, `#[source]`      | The pipeline file cannot be read.                                                                  |
+| `ModuleRejected` | `importer`, `specifier`, `reason` | An import outside `orno` and relative `.js` / `.mjs` files inside the pipeline directory. |
+| `Exception`      | `message`, `stack`       | An uncaught JS exception or syntax error, in the module, `plan()` or `run()`. A `run()` throw becomes `RunFailure::Exception`. |
+| `Timeout`        | `phase`, `limit`         | Module load or `plan()` exceeded 5 s. In `run()` it surfaces as `RunFailure::BudgetExceeded` (`wall_clock`). |
+| `MemoryLimit`    | `limit_bytes`            | The 64 MiB heap limit. In `run()`: `RunFailure::MemoryLimit`.                                      |
+| `Cancelled`      |                          | The VM was told to stop (interrupt, run teardown).                                                 |
+| `MissingExport`  | `name`                   | No `plan` export, or no `run` export when running.                                                 |
+| `InvalidExport`  | `name`, `reason`         | `env` or `secrets` is not an array of distinct valid names, or a name is in both.                  |
+| `PlanResult`     | `reason`                 | `plan()` returned a promise, `undefined`, or something that is not JSON.                           |
+| `RunResult`      | `reason`                 | `run()` resolved to a value that is not JSON. Surfaces as `RunFailure::InvalidOutput`.             |
+| `Engine`         | `String`                 | The JS engine failed for a reason that is not a script exception.                                  |
+| `VmUnavailable`  |                          | The VM thread is gone.                                                                             |
+
+## `TapeError`
+
+Failures reading or writing a [recording](pipeline-js.md#recording-replay-and-resume).
+
+| Variant         | Fields                       | Cause                                                                                              |
+| --------------- | ---------------------------- | -------------------------------------------------------------------------------------------------- |
+| `Io`            | `path`, `#[source]`          | The file cannot be created (`--record` target exists), read, or written. A torn last line from a killed run is dropped, not an error. |
+| `Header`        | `path`, `expected`, `reason` | The first line is not a header of the format version this build reads (currently 1).               |
+| `DuplicateCall` | `path`, `node_id`            | Two entries claim one call id.                                                                     |
 
 ## `NodeError`
 
-Failures from the node executor's dispatch path. They surface as `NodeFailure::ExecutorError` on the event log, except three agent terminations that get typed failures: `AgentError::IterationLimitExceeded` becomes `iteration_limit_exceeded`, `AgentError::BudgetExceeded` becomes `budget_exceeded`, and `AgentError::Tool` wrapping `ToolError::Denied` becomes `tool_denied`. Every other `AgentError` stays `executor_error`.
+Failures of the call dispatch path. They surface as `NodeFailure::ExecutorError` unless an agent termination has a typed kind: `AgentError::IterationLimitExceeded` becomes `iteration_limit_exceeded`, `BudgetExceeded` becomes `budget_exceeded`, `OutputSchemaViolation` becomes `output_schema_violation`, and `Tool` wrapping `ToolError::Denied` becomes `tool_denied`.
 
-| Variant          | Fields                                                              | Cause                                                                                                         |
-| ---------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `NotImplemented` | `id: String`                                                        | A node reached a skeleton stub executor.                                                                      |
-| `Execution`      | `id: String`, `#[source] Box<dyn Error + Send + Sync>`              | The executor's body returned `Err` (process spawn failed, agent loop error, transport error, etc.).           |
-| `ReplayRefused`  | `id: String`                                                        | `orno replay` met a `kind: shell` node. Shell side effects are not recorded in a bundle, so they cannot be replayed. |
+| Variant          | Fields                                                 | Cause                                                                                     |
+| ---------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| `NotImplemented` | `id: String`                                           | A call reached a stub executor.                                                           |
+| `Execution`      | `id: String`, `#[source] Box<dyn Error + Send + Sync>` | The executor returned `Err`: spawn failure, agent-loop error, transport error.            |
 
 ## `AgentError`
 
-Failures from the agent loop. Each variant maps to one of the [five strictness dimensions](../glossary.md#the-five-strictness-dimensions) or to a tool or LLM failure surfaced through the loop.
+Raised by the agent loop. Each variant maps to one of the [five strictness dimensions](../glossary.md#the-five-strictness-dimensions) or to a tool or LLM failure surfaced through the loop.
 
 | Variant                  | Fields                                              | Cause                                                                                                                                                                  |
 | ------------------------ | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `InvalidPolicy`          | `String` (tuple variant)                            | The policy was rejected before the first LLM call (e.g. `max_iterations: 0`, or Read/Write/Edit listed with empty `roots`).                                            |
+| `InvalidPolicy`          | `String` (tuple variant)                            | The policy was rejected before the first LLM call (e.g. `max_iterations: 0`, or Read/Write/Edit/Grep/Glob listed with empty `roots`, `output_schema` with `max_tool_calls: 0`).                                            |
 | `IterationLimitExceeded` | `max: u32`                                          | The loop reached `policy.max_iterations` without a `stop` finish reason. Bounded-iteration breach.                                                                     |
 | `UnknownToolCalled`      | `name: String`                                      | The model called a tool not in `allowed_tools`, or an `allowed_tools` entry has no registered handler. Bounded-tool-surface breach. Terminates immediately, no retry.   |
-| `BudgetExceeded`         | `kind: BudgetKind`                                  | `Tokens` (`max_total_tokens`) or `ToolCalls` (`max_tool_calls`) breached. Both budgets cover the whole subagent tree. Bounded-resources breach.                        |
-| `ParseFailed`            | `tool: String`, `error: String`                     | A tool's arguments failed to parse and `on_parse_error: fail` was set, or `retry_once` was already spent: one parse-error retry per agent run; the second parse error anywhere in the run terminates with `ParseFailed`. |
-| `Tool`                   | `name: String`, `#[source] ToolError`               | A tool handler returned a terminal `ToolError`. Recoverable errors never reach this variant; they are fed back to the model.                                           |
+| `BudgetExceeded`         | `kind: BudgetKind`                                  | `Tokens` (`max_total_tokens`), `Cost` (`max_cost_usd`) or `ToolCalls` (`max_tool_calls`) breached. All three budgets cover the whole subagent tree. Bounded-resources breach.                        |
+| `OutputSchemaViolation`  | `errors: Vec<String>`                               | The agent has an `output_schema` and the third failed attempt to deliver a matching `Respond` call (invalid arguments, or a plain-text finish) ended the run. `errors` are the last attempt's violations. |
+| `ParseFailed`            | `tool: String`, `error: String`                     | A tool's arguments failed to parse and `on_parse_error: fail` was set, or `retry_once` was already spent: one parse-error retry per agent run. The second parse error anywhere in the run terminates with `ParseFailed`. |
+| `Tool`                   | `name: String`, `#[source] ToolError`               | A tool handler returned a terminal `ToolError`. Recoverable errors never reach this variant. They are fed back to the model.                                           |
 | `Llm`                    | `#[from] LlmError` (tuple variant)                  | The transport returned `LlmError`. Terminates the node.                                                                                                                |
+
+## `SandboxError`
+
+Raised when a configured sandbox cannot be applied. The first three stop a run before it starts. The CLI prints them as `the run needs a sandbox it cannot set up: ...`.
+
+| Variant               | Meaning                                                                                       |
+| --------------------- | --------------------------------------------------------------------------------------------- |
+| `UnsupportedPlatform` | A sandbox is configured on a non-Linux platform.                                              |
+| `BwrapNotFound`       | No `bwrap` executable on `PATH`. Install bubblewrap.                                          |
+| `InvalidPath`         | A `ro` / `rw` path is missing, has `..`, or cannot be resolved.                               |
+| `RwOutsideRoots`      | An `rw` path resolves (through symlinks) outside the agent's `roots`.                         |
+| `WorkdirNotMounted`   | The command's working directory is in no `ro` / `rw` path.                                    |
+| `Workdir`             | The working directory could not be resolved on the host.                                      |
+| `NotPrepared`         | A sandboxed call reached an executor built without `bwrap`. It fails rather than run open.    |
 
 ## `LlmError`
 
-Failures from the `LlmTransport` seam. Mirrored to `LlmFailure` on the event wire (`Event::LlmRequestFailed`).
+Raised at the `LlmTransport` seam and mirrored to `LlmFailure` on the event wire (`Event::LlmRequestFailed`).
 
 | Variant         | Fields                                                          | Cause                                                                                                                                     |
 | --------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | `Rejected`      | `String` (tuple variant)                                        | The transport refused the request before it left the process. Wire form: `LlmFailure::Other`.                                             |
 | `AuthFailed`    | `provider: String`                                              | HTTP 401/403. Wire form: `LlmFailure::AuthFailed`. A missing API key is a `ConfigError` instead.                                          |
-| `RateLimited`   | `provider: String`                                              | HTTP 429. Retried like `Transport` (up to 3 times, jittered backoff); surfaces once the retries are spent. Wire form: `LlmFailure::RateLimited`. |
+| `RateLimited`   | `provider: String`                                              | HTTP 429. Retried like `Transport` (up to 3 times, jittered backoff). It surfaces once the retries are spent. Wire form: `LlmFailure::RateLimited`. |
 | `ModelNotFound` | `provider: String`, `model: String`                             | HTTP 404 whose body mentions the model. Any other 404 is an `ApiError`. Wire form: `LlmFailure::ModelNotFound`.                           |
 | `ApiError`      | `provider: String`, `status: u16`, `body: String`               | Any other HTTP failure. 408, 425 and 5xx are retried like `Transport` first. The in-memory body is capped at 512 bytes. Wire form: `LlmFailure::ApiError { status, body_excerpt }`. |
 | `Transport`     | `#[source] Box<dyn Error + Send + Sync>` (tuple variant)        | Network, timeout or other transport problem. Connect and network-timeout failures are retried up to 3 times, backing off from 500 ms and doubling (±jitter: each delay is drawn from [d/2, d]). Each attempt is cut off after 5 minutes and a timed-out attempt is not retried. Wire form: `LlmFailure::Transport`, with the error text capped like `body_excerpt`. |
 | `ConfigError`   | `String` (tuple variant)                                        | Misconfiguration caught before any network call: unknown provider, or a missing API key (the message names the env var to set). Wire form: `LlmFailure::ConfigError`. |
 | `ParseError`    | `String` (tuple variant)                                        | The provider returned a payload the adapter could not parse. Wire form: `LlmFailure::ParseError`.                                         |
-| `ReplayMiss`    | `key: String`                                                   | Replay tape miss. The run is replaying a tape from a different pipeline, or the tape is incomplete. Never falls through to a live call. Wire form: `LlmFailure::ReplayMiss`. |
 
 ## `ToolError`
 
-Failures from a `ToolHandler::invoke` call. `ToolError::is_recoverable()` decides what the agent loop does next: recoverable errors are fed back to the model as an `error: <message>` tool result and the loop continues. Every other variant terminates the node as `AgentError::Tool`.
+A failing `ToolHandler::invoke` call returns one of these. `ToolError::is_recoverable()` decides what the agent loop does next: recoverable errors are fed back to the model as an `error: <message>` tool result and the loop continues. Every other variant terminates the node as `AgentError::Tool`.
 
 | Variant         | Fields                                                              | Recoverable | Cause                                                                                                                                              |
 | --------------- | ------------------------------------------------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -82,12 +122,12 @@ Failures from a `ToolHandler::invoke` call. `ToolError::is_recoverable()` decide
 | `NotImplemented`| `name: String`, `feature: String`                                   | yes         | The tool declared a feature its handler does not implement yet. Reported to the model as `error: tool ... not yet implemented: ...`.               |
 | `Invocation`    | `name: String`, `#[source] Box<dyn Error + Send + Sync>`            | no          | The underlying I/O or API call failed in a way the model cannot fix (spawn failure, WebFetch URL, redirect or address denial, Bash `cwd` outside the root, MCP transport error). |
 | `InvalidArgs`   | `name: String`, `message: String`                                   | no          | The argument JSON did not match the tool's schema. With `on_parse_error: retry_once` there is one parse-error retry per agent run: the first is fed back to the model, and the second anywhere in the run terminates with `AgentError::ParseFailed`. Otherwise it becomes `ParseFailed` at once. |
-| `StateTooLarge` | `name: String`, `bytes: usize`, `cap: usize`                        | no          | A `SetState` write would push `nodes.<self>.state` past `EngineConfig.max_output_bytes`. The write is rejected and the previous state is kept.     |
-| `Denied`        | `reason: String`                                                    | no          | A runtime safety check inside the handler refused the call: a path escaping `roots`, empty `roots` for Read/Write/Edit, Bash `cwd` without `roots`, a rendered subagent root outside the parent's roots. Distinct from the effect-class gate, which feeds a `denied: ...` result back to the model and never terminates. |
+| `StateTooLarge` | `name: String`, `bytes: usize`, `cap: usize`                        | no          | A `SetState` write would push the call's `state` past `--stderr-tail-bytes`. The write is rejected and the previous state is kept.     |
+| `Denied`        | `reason: String`                                                    | no          | A runtime safety check inside the handler refused the call: a path escaping `roots`, empty `roots` for Read/Write/Edit/Grep/Glob, Bash `cwd` without `roots`, a rendered subagent root outside the parent's roots. Distinct from the effect-class gate, which feeds a `denied: ...` result back to the model and never terminates. |
 
 ### `RecoverableKind`
 
-Serialized as snake_case. The tapes match on it, so a replayed recoverable failure keeps its kind.
+Serialized as snake_case. A recording stores it, so a replayed recoverable failure keeps its kind.
 
 | Kind            | Raised by                                                                                       |
 | --------------- | ----------------------------------------------------------------------------------------------- |
@@ -99,18 +139,18 @@ Serialized as snake_case. The tapes match on it, so a replayed recoverable failu
 
 ## `McpError`
 
-Failures from the MCP client.
+The MCP client returns these.
 
 | Variant                | Fields                                                              | Cause                                                                                                                  |
 | ---------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | `SpawnFailed`          | `server: String`, `#[source] Box<dyn Error + Send + Sync>`          | The MCP server subprocess failed to start (stdio transport).                                                           |
-| `HandshakeFailed`      | `server: String`, `#[source] Box<dyn Error + Send + Sync>`          | The `initialize` + `tools/list` handshake failed (HTTP: bad URL, headers or auth; stdio: process exited mid-handshake). |
+| `HandshakeFailed`      | `server: String`, `#[source] Box<dyn Error + Send + Sync>`          | The `initialize` + `tools/list` handshake failed (for HTTP: bad URL, headers or auth. For stdio: process exited mid-handshake). |
 | `CallFailed`           | `server: String`, `tool: String`, `#[source] Box<dyn Error + Send + Sync>` | A `tools/call` request failed at the transport level: connection drop, or no reply within `call_timeout_secs`. |
 | `ToolError`            | `server: String`, `tool: String`, `message: String`                 | The server reported `isError: true`. The agent loop surfaces it to the model as `RecoverableKind::ToolReported`.       |
-| `UnsupportedTransport` | `transport: String`                                                 | The server config names a transport or auth mode this build cannot connect (today, `auth: basic` over HTTP).           |
 
 ## See also
 
-- [Events](events.md): `NodeFailure` and `LlmFailure` mirror this surface for wire-format emission.
-- [Exit codes](exit-codes.md): process-level discriminators.
-- [Five strictness dimensions](../glossary.md#the-five-strictness-dimensions): the contract violations behind most `AgentError` variants.
+- [Events](events.md): `NodeFailure`, `RunFailure` and `LlmFailure` mirror this surface on the wire.
+- [Pipeline JS › OrnoError](pipeline-js.md#ornoerror): what a script sees.
+- [Exit codes](exit-codes.md).
+- [Five strictness dimensions](../glossary.md#the-five-strictness-dimensions): the contract behind most `AgentError` variants.

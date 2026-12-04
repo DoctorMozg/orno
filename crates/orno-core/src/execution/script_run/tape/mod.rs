@@ -1,0 +1,241 @@
+//! Recording of a JS run, one entry per host call.
+//!
+//! A recording is NDJSON: a header, then one `call` line per finished
+//! `ctx.agent.*` / `ctx.cmd.*` call, appended the moment the call ends so a
+//! killed run leaves a usable prefix. Run-level events (MCP server
+//! lifecycle) go in as `run_event` lines.
+//!
+//! A call entry is the call's answer plus every event it emitted, keyed by
+//! its node id and request hash. Replaying a call re-emits those events and
+//! hands the script the recorded answer, so neither the LLM transport nor
+//! the tool handlers are involved and the stream comes out the same.
+//! Secrets never enter a file: events are redacted when emitted, and
+//! results and the header's `env` pass the run's redactor before writing.
+//!
+//! Resume semantics are on [`ReplayTape`].
+
+mod recorder;
+mod replay;
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::TapeError;
+use crate::events::{Event, NodeFailure};
+
+pub(crate) use recorder::FinishedCall;
+pub use recorder::TapeRecorder;
+pub(crate) use replay::Decision;
+pub use replay::{OnMiss, ReplayTape};
+
+/// Version of the recording layout, checked on load.
+pub const TAPE_FORMAT_VERSION: u32 = 1;
+
+/// How a run records and replays its calls. The default does neither.
+#[derive(Debug, Clone, Default)]
+pub struct ScriptTape {
+    /// Writes finished calls; also the sink the run's events go through,
+    /// since it is what captures them.
+    pub recorder: Option<Arc<TapeRecorder>>,
+    /// Answers calls from an earlier recording.
+    pub replay: Option<ReplayTape>,
+}
+
+/// The pipeline file a recording came from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptRef {
+    /// Relative to the recording's directory when the two share a root, so
+    /// a recording moved together with its script still replays.
+    pub path: String,
+    /// Hex BLAKE3 of the file's bytes.
+    pub blake3: String,
+}
+
+impl ScriptRef {
+    /// Identify `script` for a recording that will be written to `recording`.
+    ///
+    /// Errors: `TapeError::Io` when the script or the recording's directory
+    /// cannot be resolved.
+    pub fn for_recording(script: &Path, recording: &Path) -> Result<Self, TapeError> {
+        let io = |path: &Path| {
+            let path = path.display().to_string();
+            move |source| TapeError::Io { path, source }
+        };
+        let script_abs = std::fs::canonicalize(script).map_err(io(script))?;
+        let dir = recording_dir(recording);
+        let dir_abs = std::fs::canonicalize(dir).map_err(io(dir))?;
+        let shown = relative_to(&script_abs, &dir_abs).unwrap_or(script_abs);
+        Ok(Self {
+            path: shown.display().to_string(),
+            blake3: digest_of(script)?,
+        })
+    }
+
+    /// Where the recorded script is, given the recording's own path.
+    #[must_use]
+    pub fn resolve(&self, recording: &Path) -> PathBuf {
+        recording_dir(recording).join(&self.path)
+    }
+}
+
+/// Hex BLAKE3 of the file at `path`, as `ScriptRef::blake3` holds it.
+///
+/// Errors: `TapeError::Io` when it cannot be read.
+pub fn digest_of(path: &Path) -> Result<String, TapeError> {
+    let bytes = std::fs::read(path).map_err(|source| TapeError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
+fn recording_dir(recording: &Path) -> &Path {
+    match recording.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
+/// `path` written from `base`, both absolute; `None` across Windows drives.
+fn relative_to(path: &Path, base: &Path) -> Option<PathBuf> {
+    let path: Vec<Component<'_>> = path.components().collect();
+    let base: Vec<Component<'_>> = base.components().collect();
+    if path.first() != base.first() {
+        return None;
+    }
+    let shared = path.iter().zip(&base).take_while(|(a, b)| a == b).count();
+    let mut out: PathBuf = base[shared..]
+        .iter()
+        .map(|_| Component::ParentDir)
+        .collect();
+    out.extend(&path[shared..]);
+    Some(out)
+}
+
+/// First line of a recording: everything a replay must pin to get the same
+/// run. `run_id` and `clock_ms` seed `Math.random`, `Date` and the fence
+/// nonce.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TapeHeader {
+    pub format_version: u32,
+    pub script: ScriptRef,
+    pub run_id: String,
+    pub clock_ms: f64,
+    /// The declared `env` values with secret values masked.
+    pub env: BTreeMap<String, String>,
+}
+
+/// When a run-level event happened relative to `run()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TapePhase {
+    /// Before `run_started`: MCP servers coming up.
+    Before,
+    /// After `run_finished`: MCP servers going down.
+    After,
+}
+
+/// How a call settled in the script.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CallResult {
+    /// The promise resolved with this value.
+    Resolved(Value),
+    /// The promise rejected with an `OrnoError` built from this detail.
+    Rejected(Value),
+}
+
+/// What a call charged to the run budget, so a replay spends the same.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CallUsage {
+    pub tokens: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+}
+
+/// One finished host call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallEntry {
+    pub node_id: String,
+    /// Hash of the request and of the declared config it ran under.
+    pub request_hash: String,
+    /// Why the node failed; `None` when it succeeded.
+    pub failure: Option<NodeFailure>,
+    pub result: CallResult,
+    pub usage: CallUsage,
+    /// Everything the call emitted between `node_started` and
+    /// `node_finished`, in order.
+    pub events: Vec<Event>,
+}
+
+impl CallEntry {
+    /// Move the entry, events included, to the call `node_id`.
+    pub(crate) fn renumber(&mut self, node_id: &str) {
+        for event in &mut self.events {
+            if let Some(id) = event.node_id_mut() {
+                *id = node_id.to_string();
+            }
+        }
+        self.node_id = node_id.to_string();
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RunEventLine {
+    pub(crate) phase: TapePhase,
+    pub(crate) event: Event,
+}
+
+/// One line of a recording.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum TapeLine {
+    Header(TapeHeader),
+    RunEvent(RunEventLine),
+    Call(CallEntry),
+}
+
+/// Replacement for every secret value, for callers that build a script's
+/// inputs from a recording and so have no real secrets.
+#[must_use]
+pub fn masked_secrets(names: &[String]) -> BTreeMap<String, String> {
+    names
+        .iter()
+        .map(|name| {
+            (
+                name.clone(),
+                crate::events::redactor::REDACTION_MARKER.to_string(),
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_path_is_written_from_the_recording_directory() {
+        let cases = [
+            ("/repo/pipeline.js", "/repo", "pipeline.js"),
+            (
+                "/repo/examples/a/pipeline.js",
+                "/repo/runs",
+                "../examples/a/pipeline.js",
+            ),
+            ("/a/pipeline.js", "/b/c", "../../a/pipeline.js"),
+        ];
+        for (script, dir, want) in cases {
+            let got = relative_to(Path::new(script), Path::new(dir)).expect("same root");
+            assert_eq!(got, PathBuf::from(want), "{script} from {dir}");
+        }
+    }
+}

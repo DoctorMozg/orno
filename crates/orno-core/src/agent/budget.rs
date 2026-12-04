@@ -1,4 +1,4 @@
-//! Token and tool-call accounting shared down a subagent tree.
+//! Token, cost and tool-call accounting shared down a subagent tree.
 //!
 //! Each loop owns one [`BudgetScope`] linked to its parent's. Spend is
 //! charged to the scope and every ancestor, and every limit up the chain
@@ -10,13 +10,38 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::events::BudgetKind;
 
+/// Cost is counted in whole nano-dollars so the shared counter can be an
+/// integer atomic; a float sum would depend on the order children finish.
+const NANOS_PER_USD: f64 = 1e9;
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to >= 0 first, and float-to-int casts saturate"
+)]
+fn usd_to_nanos(usd: f64) -> u64 {
+    (usd.max(0.0) * NANOS_PER_USD).round() as u64
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "only a reporting figure; limits are compared as integers"
+)]
+fn nanos_to_usd(nanos: u64) -> f64 {
+    nanos as f64 / NANOS_PER_USD
+}
+
 /// Counters and limits for one loop plus the chain of its ancestors.
-/// A limit of `0` means unbounded, matching `AgentPolicy`.
+/// A limit of `0` (`None` for cost) means unbounded, matching `AgentPolicy`.
 #[derive(Debug)]
 pub struct BudgetScope {
     max_tokens: u64,
+    max_cost_nanos: Option<u64>,
     max_tool_calls: u32,
     tokens: AtomicU64,
+    input_tokens: AtomicU64,
+    output_tokens: AtomicU64,
+    cost_nanos: AtomicU64,
     tool_calls: AtomicU32,
     parent: Option<Arc<BudgetScope>>,
 }
@@ -26,22 +51,110 @@ impl BudgetScope {
     #[must_use]
     pub fn new(
         max_tokens: u64,
+        max_cost_usd: Option<f64>,
         max_tool_calls: u32,
         parent: Option<Arc<BudgetScope>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             max_tokens,
+            max_cost_nanos: max_cost_usd.map(usd_to_nanos),
             max_tool_calls,
             tokens: AtomicU64::new(0),
+            input_tokens: AtomicU64::new(0),
+            output_tokens: AtomicU64::new(0),
+            cost_nanos: AtomicU64::new(0),
             tool_calls: AtomicU32::new(0),
             parent,
         })
+    }
+
+    /// USD spent by this loop and its descendants.
+    #[must_use]
+    pub fn cost_used_usd(&self) -> f64 {
+        nanos_to_usd(self.cost_nanos.load(Ordering::Relaxed))
+    }
+
+    /// Smallest cost allowance left anywhere on the chain, in USD; `None`
+    /// when no scope on it is bounded.
+    #[must_use]
+    pub fn cost_remaining_usd(&self) -> Option<f64> {
+        self.chain()
+            .filter_map(|s| {
+                let max = s.max_cost_nanos?;
+                Some(max.saturating_sub(s.cost_nanos.load(Ordering::Relaxed)))
+            })
+            .min()
+            .map(nanos_to_usd)
+    }
+
+    /// True when any scope on the chain has spent its whole cost limit.
+    #[must_use]
+    pub fn cost_exhausted(&self) -> bool {
+        self.chain().any(|s| {
+            s.max_cost_nanos
+                .is_some_and(|max| s.cost_nanos.load(Ordering::Relaxed) >= max)
+        })
+    }
+
+    /// The limit this scope has spent past, if any. Checks this scope only:
+    /// the owner of a root scope asks after the fact, while a loop learns of
+    /// a breach from the `Err` its own charge returns.
+    #[must_use]
+    pub fn over_limit(&self) -> Option<BudgetKind> {
+        if self.max_tokens > 0 && self.tokens_used() > self.max_tokens {
+            return Some(BudgetKind::Tokens);
+        }
+        let over_cost = self
+            .max_cost_nanos
+            .is_some_and(|max| self.cost_nanos.load(Ordering::Relaxed) > max);
+        over_cost.then_some(BudgetKind::Cost)
+    }
+
+    /// Charge `usd` to this scope and all ancestors.
+    ///
+    /// Errors: [`BudgetKind::Cost`] when any scope on the chain is over its limit.
+    pub fn charge_cost(&self, usd: f64) -> Result<(), BudgetKind> {
+        let delta = usd_to_nanos(usd);
+        let mut over = false;
+        for scope in self.chain() {
+            let _ = scope
+                .cost_nanos
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                    Some(old.saturating_add(delta))
+                });
+            over |= scope
+                .max_cost_nanos
+                .is_some_and(|max| scope.cost_nanos.load(Ordering::Relaxed) > max);
+        }
+        if over { Err(BudgetKind::Cost) } else { Ok(()) }
     }
 
     /// Tokens spent by this loop and its descendants.
     #[must_use]
     pub fn tokens_used(&self) -> u64 {
         self.tokens.load(Ordering::Relaxed)
+    }
+
+    /// Prompt tokens spent by this loop and its descendants.
+    #[must_use]
+    pub fn input_tokens_used(&self) -> u64 {
+        self.input_tokens.load(Ordering::Relaxed)
+    }
+
+    /// Completion tokens spent by this loop and its descendants.
+    #[must_use]
+    pub fn output_tokens_used(&self) -> u64 {
+        self.output_tokens.load(Ordering::Relaxed)
+    }
+
+    /// Record the prompt/completion split of a response on this scope and
+    /// all ancestors. Reporting only: limits are enforced on the total by
+    /// [`BudgetScope::charge_tokens`].
+    pub fn record_split(&self, input: u64, output: u64) {
+        for scope in self.chain() {
+            scope.input_tokens.fetch_add(input, Ordering::Relaxed);
+            scope.output_tokens.fetch_add(output, Ordering::Relaxed);
+        }
     }
 
     /// Smallest token allowance left anywhere on the chain, `None` when
@@ -107,9 +220,9 @@ mod tests {
 
     #[test]
     fn descendant_spend_reaches_every_ancestor() {
-        let root = BudgetScope::new(100, 0, None);
-        let child = BudgetScope::new(1_000, 0, Some(Arc::clone(&root)));
-        let grandchild = BudgetScope::new(1_000, 0, Some(Arc::clone(&child)));
+        let root = BudgetScope::new(100, None, 0, None);
+        let child = BudgetScope::new(1_000, None, 0, Some(Arc::clone(&root)));
+        let grandchild = BudgetScope::new(1_000, None, 0, Some(Arc::clone(&child)));
 
         assert!(grandchild.charge_tokens(60).is_ok());
         assert_eq!(root.tokens_used(), 60);
@@ -122,9 +235,42 @@ mod tests {
     }
 
     #[test]
+    fn over_limit_names_the_dimension_that_was_crossed() {
+        let scope = BudgetScope::new(10, Some(1.0), 0, None);
+        assert_eq!(scope.over_limit(), None);
+
+        assert!(scope.charge_tokens(10).is_ok());
+        assert_eq!(
+            scope.over_limit(),
+            None,
+            "spending exactly the limit is fine"
+        );
+
+        assert!(scope.charge_tokens(1).is_err());
+        assert!(matches!(scope.over_limit(), Some(BudgetKind::Tokens)));
+    }
+
+    #[test]
+    fn prompt_and_completion_tokens_are_tracked_up_the_chain() {
+        let root = BudgetScope::new(0, None, 0, None);
+        let child = BudgetScope::new(0, None, 0, Some(Arc::clone(&root)));
+
+        child.record_split(7, 3);
+
+        assert_eq!(
+            (root.input_tokens_used(), root.output_tokens_used()),
+            (7, 3)
+        );
+        assert_eq!(
+            (child.input_tokens_used(), child.output_tokens_used()),
+            (7, 3)
+        );
+    }
+
+    #[test]
     fn tool_calls_are_counted_transitively() {
-        let root = BudgetScope::new(0, 2, None);
-        let child = BudgetScope::new(0, 0, Some(Arc::clone(&root)));
+        let root = BudgetScope::new(0, None, 2, None);
+        let child = BudgetScope::new(0, None, 0, Some(Arc::clone(&root)));
 
         assert!(root.charge_tool_call().is_ok());
         assert!(child.charge_tool_call().is_ok());
@@ -136,7 +282,7 @@ mod tests {
 
     #[test]
     fn unbounded_chain_has_no_remaining_limit() {
-        let root = BudgetScope::new(0, 0, None);
+        let root = BudgetScope::new(0, None, 0, None);
         assert_eq!(root.tokens_remaining(), None);
         assert!(root.charge_tokens(u64::MAX).is_ok());
         assert!(root.charge_tokens(1).is_ok());
@@ -150,7 +296,7 @@ mod tests {
         &[(u64::MAX - 10, true), (10, false), (u64::MAX, false)]
     )]
     fn token_charge_saturates_near_u64_max(#[case] limit: u64, #[case] charges: &[(u64, bool)]) {
-        let scope = BudgetScope::new(limit, 0, None);
+        let scope = BudgetScope::new(limit, None, 0, None);
         for &(delta, within) in charges {
             let result = scope.charge_tokens(delta);
             if within {
@@ -167,5 +313,43 @@ mod tests {
             u64::MAX,
             "the counter must pin, not wrap"
         );
+    }
+
+    #[test]
+    fn descendant_cost_reaches_every_ancestor() {
+        let root = BudgetScope::new(0, Some(1.0), 0, None);
+        let child = BudgetScope::new(0, None, 0, Some(Arc::clone(&root)));
+
+        assert!(child.charge_cost(0.4).is_ok());
+
+        assert!((root.cost_used_usd() - 0.4).abs() < 1e-12);
+        assert!((child.cost_used_usd() - 0.4).abs() < 1e-12);
+        assert!((child.cost_remaining_usd().unwrap() - 0.6).abs() < 1e-12);
+        assert!(matches!(child.charge_cost(0.7), Err(BudgetKind::Cost)));
+    }
+
+    #[test]
+    fn cost_exactly_at_the_limit_is_not_a_breach_but_exhausts_the_budget() {
+        // 0.1 + 0.2 is 0.30000000000000004 as floats; whole nano-dollars
+        // keep it equal to the 0.3 limit.
+        let scope = BudgetScope::new(0, Some(0.3), 0, None);
+
+        assert!(scope.charge_cost(0.1).is_ok());
+        assert!(!scope.cost_exhausted());
+        assert!(scope.charge_cost(0.2).is_ok());
+
+        assert!(scope.cost_exhausted());
+        assert!(matches!(
+            scope.charge_cost(0.000_000_001),
+            Err(BudgetKind::Cost)
+        ));
+    }
+
+    #[test]
+    fn unlimited_cost_never_breaches_and_has_no_remaining() {
+        let scope = BudgetScope::new(0, None, 0, None);
+        assert_eq!(scope.cost_remaining_usd(), None);
+        assert!(scope.charge_cost(1e6).is_ok());
+        assert!(!scope.cost_exhausted());
     }
 }

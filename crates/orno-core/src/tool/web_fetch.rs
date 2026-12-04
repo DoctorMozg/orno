@@ -81,7 +81,9 @@ impl WebFetchHandler {
             default_timeout.unwrap_or_else(|| Duration::from_secs(DEFAULT_TIMEOUT_SECS));
         // `build()` only fails when TLS backend init fails, which is a
         // startup-fatal misconfiguration, same as `Client::new()`.
+        // Some APIs (GitHub's among them) refuse requests that carry no User-Agent.
         let client = reqwest::Client::builder()
+            .user_agent(concat!("orno/", env!("CARGO_PKG_VERSION")))
             .timeout(default_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(dns)
@@ -580,6 +582,34 @@ mod tests {
         assert!(msg.contains(expected), "got: {msg}");
         let requests = server.received_requests().await.expect("recording is on");
         assert_eq!(requests.len(), 1, "the redirect target must not be fetched");
+    }
+
+    /// GitHub's API answers 403 to any request without a User-Agent.
+    #[tokio::test]
+    async fn requests_carry_an_orno_user_agent() {
+        use wiremock::matchers::{header_regex, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(header_regex("user-agent", r"^orno/\d+\.\d+\.\d+"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("hello"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+
+        let port = server.address().port();
+        let out = loopback_handler()
+            .invoke(
+                ToolInvocation::for_test("call-ua"),
+                json!({ "url": format!("http://api.test:{port}/zen") }),
+            )
+            .await
+            .expect("fetch succeeds");
+        assert!(out.starts_with("status: 200"), "{out}");
     }
 
     #[tokio::test]

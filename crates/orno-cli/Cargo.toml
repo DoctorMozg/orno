@@ -1,12 +1,16 @@
 [package]
-name = "orno-cli"
+name = "orno"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Command-line interface for the orno orchestrator."
+homepage.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+description = "CI-native runner for strict agentic loops: bounded, recorded, replayable LLM agent pipelines."
 
 [[bin]]
 name = "orno"

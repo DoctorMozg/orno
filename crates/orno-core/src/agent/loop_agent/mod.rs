@@ -7,7 +7,7 @@
 //!
 //! Entries named `subagent.<child>` in `allowed_tools` map to
 //! [`crate::tool::SubagentHandler`]s holding a `Weak<LoopAgent>`. Depth is
-//! gated here, before any child loop starts. Dotted YAML names become
+//! gated here, before any child loop starts. Dotted declared names become
 //! `subagent_<child>` on the wire because some providers reject dots in
 //! `function.name`, and are mapped back when routing a tool call.
 //!
@@ -29,12 +29,12 @@ use crate::tool::net_guard::{HostResolver, SystemResolver};
 
 /// Default cap on the body excerpt captured into `LlmFailure::ApiError`
 /// when the agent was constructed without a caller-supplied bound.
-/// Mirrors `EngineConfig::default().max_output_bytes` so an embedder
+/// Mirrors `RunnerConfig::default().max_output_bytes` so an embedder
 /// that builds the agent in isolation gets the same truncation policy
 /// the CLI threads through.
 const DEFAULT_BODY_EXCERPT_BYTES: usize = 2048;
 
-/// YAML-facing subagent prefix. A tool name in `allowed_tools` that
+/// declared subagent prefix. A tool name in `allowed_tools` that
 /// starts with this string is routed through the recursion-depth gate
 /// before dispatch. Kept as a constant so a typo in one place does
 /// not silently bypass the gate.
@@ -47,12 +47,12 @@ const SUBAGENT_PREFIX: &str = "subagent.";
 pub struct LoopAgentConfig {
     pub transport: Arc<dyn LlmTransport>,
     pub sink: Arc<dyn EventSink>,
-    /// Redacts `secrets.*` values out of prompt, response, and tool
+    /// Redacts secret values out of prompt, response, and tool
     /// excerpts before they reach the wire.
     pub redactor: Arc<Redactor>,
     /// Cap for body excerpts captured into `LlmFailure::ApiError` and
     /// the `prompt_excerpt` / `system_excerpt` / `content_excerpt` /
-    /// tool-call excerpt fields. Shared with the engine's
+    /// tool-call excerpt fields. Shared with the runner's
     /// `max_output_bytes` so every truncated field looks alike to log
     /// readers.
     pub body_excerpt_max_bytes: usize,
@@ -87,8 +87,8 @@ impl LoopAgent {
     }
 
     /// Convenience constructor for embedders and tests that do not
-    /// thread an `EngineConfig` or a live secret map through. Picks
-    /// the same default the engine ships with for the body cap and a
+    /// thread an `RunnerConfig` or a live secret map through. Picks
+    /// the same default the runner ships with for the body cap and a
     /// no-op redactor; the wire format stays consistent across
     /// construction sites, and a test without secrets pays no
     /// redaction cost (`Redactor::is_noop() == true`).
@@ -113,16 +113,16 @@ impl LoopAgent {
             .redact_bounded(s, self.config.body_excerpt_max_bytes, Keep::Head)
     }
 
-    /// Locate the handler for a tool by its YAML-facing name. Returns
+    /// Locate the handler for a tool by its declared name. Returns
     /// `None` only when the name slipped past the `allowed_tools`
     /// cross-check — treated as `AgentError::UnknownToolCalled` at the
     /// call site.
-    fn find_handler(&self, yaml_name: &str) -> Option<&Arc<dyn ToolHandler>> {
-        self.config.tools.iter().find(|h| h.name() == yaml_name)
+    fn find_handler(&self, tool_name: &str) -> Option<&Arc<dyn ToolHandler>> {
+        self.config.tools.iter().find(|h| h.name() == tool_name)
     }
 }
 
-/// Translate a YAML-facing tool name (possibly containing dots, as
+/// Translate a declared tool name (possibly containing dots, as
 /// in `subagent.contributor_vibes`) into the wire-safe form the LLM
 /// schema presents. Dotless names are returned unchanged; a new
 /// allocation only happens for the subagent case.
@@ -131,20 +131,22 @@ impl LoopAgent {
 /// `orno replay`'s MCP stub registration) can produce the same wire
 /// form without duplicating the logic.
 #[must_use]
-pub fn wire_name_from_yaml(yaml_name: &str) -> String {
-    if yaml_name.contains('.') {
-        yaml_name.replace('.', "_")
+pub fn wire_name(tool_name: &str) -> String {
+    if tool_name.contains('.') {
+        tool_name.replace('.', "_")
     } else {
-        yaml_name.to_string()
+        tool_name.to_string()
     }
 }
 
 #[cfg(test)]
 mod tests {
     mod arc_invariant;
+    mod cost_budget;
     mod events;
     mod helpers;
     mod history_compaction;
+    mod output_schema;
     mod parse_retry;
     mod strictness_effects;
     mod strictness_iteration;
@@ -153,18 +155,18 @@ mod tests {
     mod subagent;
     mod tool_errors;
 
-    use super::wire_name_from_yaml;
+    use super::wire_name;
 
     #[test]
-    fn wire_name_from_yaml_replaces_dots_with_underscores() {
+    fn wire_name_replaces_dots_with_underscores() {
         assert_eq!(
-            wire_name_from_yaml("mcp.filesystem.read_file"),
+            wire_name("mcp.filesystem.read_file"),
             "mcp_filesystem_read_file"
         );
     }
 
     #[test]
-    fn wire_name_from_yaml_passes_through_dotless_names() {
-        assert_eq!(wire_name_from_yaml("Bash"), "Bash");
+    fn wire_name_passes_through_dotless_names() {
+        assert_eq!(wire_name("Bash"), "Bash");
     }
 }
