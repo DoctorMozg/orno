@@ -230,6 +230,25 @@ fn a_throwing_plan_reports_its_message() {
 }
 
 #[test]
+fn plan_prints_the_git_block() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("pipeline.js");
+    std::fs::write(
+        &path,
+        "export function plan() { return { budget: { max_agent_calls: 1, timeout_secs: 60 }, \
+         git: { repo: '.', max_worktrees: 4, merge_into: ['orno/*'] } }; }\n\
+         export async function run() {}\n",
+    )
+    .expect("write script");
+    orno()
+        .arg("plan")
+        .arg(&path)
+        .assert()
+        .success()
+        .stdout(contains("\"max_worktrees\": 4").and(contains("orno/*")));
+}
+
+#[test]
 fn minimal_script_plans_without_any_env() {
     orno()
         .args(["plan", &fixture("minimal.js")])

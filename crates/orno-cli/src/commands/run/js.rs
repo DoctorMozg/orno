@@ -59,6 +59,10 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
     // Before any recording, server or call: a run that needs a sandbox it
     // cannot get must not start.
     let bwrap = prepare_sandboxes(&mut spec)?;
+    if let Some(git) = &spec.git {
+        git.check_repo(Path::new("."))
+            .context("the run needs a git repository it cannot find")?;
+    }
 
     let plan_value = loaded
         .spec

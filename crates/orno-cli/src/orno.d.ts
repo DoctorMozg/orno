@@ -257,10 +257,21 @@ interface SpecBudget {
   max_cost_usd?: number | null;
 }
 
+/** Opt-in git access; without it the script has no worktrees or merges. */
+interface GitSpec {
+  /** Repository path, relative to the working directory. */
+  repo: string;
+  /** Most worktrees the run may create. */
+  max_worktrees: number;
+  /** Ref globs a merge may move, such as `orno/*`. Empty allows no merge. */
+  merge_into?: string[];
+}
+
 /** What `plan()` returns. */
 interface PlanSpec {
   budget: SpecBudget;
   agents?: Record<string, AgentConfig>;
   commands?: Record<string, CommandSpec>;
   mcp_servers?: Record<string, McpServerConfig>;
+  git?: GitSpec | null;
 }
