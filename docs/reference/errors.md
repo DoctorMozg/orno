@@ -147,7 +147,6 @@ The MCP client returns these.
 | `HandshakeFailed`      | `server: String`, `#[source] Box<dyn Error + Send + Sync>`          | The `initialize` + `tools/list` handshake failed (for HTTP: bad URL, headers or auth. For stdio: process exited mid-handshake). |
 | `CallFailed`           | `server: String`, `tool: String`, `#[source] Box<dyn Error + Send + Sync>` | A `tools/call` request failed at the transport level: connection drop, or no reply within `call_timeout_secs`. |
 | `ToolError`            | `server: String`, `tool: String`, `message: String`                 | The server reported `isError: true`. The agent loop surfaces it to the model as `RecoverableKind::ToolReported`.       |
-| `UnsupportedTransport` | `transport: String`                                                 | The server config names a transport or auth mode this build cannot connect (today, `auth: basic` over HTTP).           |
 
 ## See also
 

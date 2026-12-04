@@ -340,9 +340,6 @@ pub enum McpError {
         tool: String,
         message: String,
     },
-
-    #[error("MCP transport `{transport}` is not supported in this build")]
-    UnsupportedTransport { transport: String },
 }
 
 /// Why a tool run failed in a way the model can act on. Matched on by

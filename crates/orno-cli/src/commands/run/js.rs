@@ -10,8 +10,7 @@ use anyhow::{Context, Result, bail};
 
 use orno_core::events::{EventSink, Redactor, StreamingSink};
 use orno_core::execution::{
-    RunnerConfig, ScriptRef, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape,
-    new_run_id,
+    RunnerConfig, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape, new_run_id,
 };
 use orno_core::node::shell::ShellExecutor;
 use orno_core::pipeline::checks::check_endpoint;
@@ -59,7 +58,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
 
     // Before any recording, server or call: a run that needs a sandbox it
     // cannot get must not start.
-    let bwrap = prepare_sandboxes(&mut spec, path)?;
+    let bwrap = prepare_sandboxes(&mut spec)?;
 
     let plan_value = loaded
         .spec
@@ -79,8 +78,8 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
     let streaming_sink = Arc::new(StreamingSink::stdout());
     let recorder = start_recording(
         &flags,
-        HeaderInputs {
-            script: ScriptRef::of_file(path)?,
+        &HeaderInputs {
+            script: path,
             run_id: &run_id,
             clock_ms,
             env: &loaded.env,

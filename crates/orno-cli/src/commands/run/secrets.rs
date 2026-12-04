@@ -36,6 +36,7 @@ pub(crate) fn resolve_declared(
     flags: &RunFlags,
 ) -> Result<ResolvedInputs> {
     let declared_secrets: HashSet<&str> = secret_names.iter().map(String::as_str).collect();
+    let declared_env: HashSet<&str> = env_names.iter().map(String::as_str).collect();
 
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     let mut secrets: BTreeMap<String, String> = BTreeMap::new();
@@ -56,8 +57,15 @@ pub(crate) fn resolve_declared(
         for (k, v) in parse_dotenv(file)? {
             if declared_secrets.contains(k.as_str()) {
                 secrets.insert(k, v);
-            } else {
+            } else if declared_env.contains(k.as_str()) {
                 env.insert(k, v);
+            } else {
+                // A shared .env file often holds keys for other tools, so this is not fatal.
+                tracing::warn!(
+                    env.file = %file.display(),
+                    env.name = %k,
+                    "`--env-file` key is not declared in `export const env` or `secrets`; ignoring it"
+                );
             }
         }
     }
@@ -80,6 +88,11 @@ pub(crate) fn resolve_declared(
         let (k, v) = parse_inline_env(item)?;
         if declared_secrets.contains(k.as_str()) {
             bail!("refusing to accept secret `{k}` via `-e`; use `--secrets-file` instead");
+        }
+        if !declared_env.contains(k.as_str()) {
+            bail!(
+                "`-e {k}=...` names a variable the script does not declare; add `{k}` to `export const env`"
+            );
         }
         env.insert(k, v);
     }

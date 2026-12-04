@@ -22,7 +22,7 @@ export function plan(ctx) {
         model: "gpt-5",
         provider: "openai",
         base_url: "https://llm-gateway.example.com/v1",
-        headers: { Authorization: secret("GATEWAY_TOKEN") },
+        headers: { Authorization: secret("GATEWAY_TOKEN", { prefix: "Bearer " }) },
         policy: {
           max_iterations: 1,
           max_total_tokens: 4000,
@@ -59,7 +59,7 @@ export async function run(ctx) {
 ```bash
 umask 077
 cat > .env.secrets <<'EOF'
-GATEWAY_TOKEN="Bearer sk-gw-..."
+GATEWAY_TOKEN=sk-gw-...
 MCP_TOKEN=tok_...
 DEPLOY_TOKEN=dpl_...
 EOF
@@ -121,10 +121,13 @@ Anywhere else, validation fails and says where handles go:
 agents.a.system: {"$secret":"T"} is not of types "null", "string"; secret handles go in agent headers, MCP env, headers and auth, and command env
 ```
 
-A handle replaces a whole value, so you cannot build `"Bearer " + token`. Two ways around that:
+JS can't concatenate a handle with text, since it never sees the value. To put text before it, pass `prefix`:
 
-- For MCP, use `auth: { kind: "bearer", token: secret("X") }`. orno adds the `Bearer` prefix.
-- For an `Authorization` header, store the full header text (`Bearer sk-gw-...`) as the secret's value.
+```js
+headers: { Authorization: secret("GATEWAY_TOKEN", { prefix: "Bearer " }) },
+```
+
+The header becomes `Bearer <value>`, and only the value is redacted. For MCP, `auth: { kind: "bearer", token: secret("X") }` adds the `Bearer` prefix for you.
 
 Prompts cannot hold secrets. If a model must act with a credential, give it a tool that holds it: an MCP server with `auth` set, or a declared command with the secret in `env`. The model asks for the action and never learns the token.
 

@@ -32,7 +32,7 @@ use call::{CallEnv, CallOutput};
 use tape::Decision;
 pub use tape::{
     CallEntry, CallResult, CallUsage, OnMiss, ReplayTape, ScriptRef, ScriptTape,
-    TAPE_FORMAT_VERSION, TapeHeader, TapePhase, TapeRecorder, masked_secrets,
+    TAPE_FORMAT_VERSION, TapeHeader, TapePhase, TapeRecorder, digest_of, masked_secrets,
 };
 
 /// Lines of the JS stack kept on `RunFinished.error`.

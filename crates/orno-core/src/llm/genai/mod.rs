@@ -20,13 +20,14 @@ use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ChatResponse, StopReaso
 use tracing::instrument;
 
 use crate::error::LlmError;
+use crate::llm::KNOWN_PROVIDERS;
 use crate::pipeline::AgentConfig;
 
 use super::{EndpointOverride, LlmRequest, LlmResponse, LlmTransport, OrnoChatToolCall};
 pub use convert::provider_api_key_env;
 use convert::{
-    KNOWN_PROVIDERS, build_client, build_override_client, convert_usage, is_transient_genai_error,
-    map_genai_error, orno_msg_to_genai, orno_tool_to_genai, request_headers,
+    build_client, build_override_client, convert_usage, is_transient_genai_error, map_genai_error,
+    orno_msg_to_genai, orno_tool_to_genai, request_headers,
 };
 
 /// How many *additional* attempts the transport will make after the

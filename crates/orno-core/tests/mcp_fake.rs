@@ -415,11 +415,19 @@ mod http_transport {
     }
 
     #[tokio::test]
-    async fn http_basic_auth_returns_unsupported_with_guidance() {
+    async fn http_initialize_sends_basic_auth_header() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(header("authorization", "Basic dTpw"))
+            .respond_with(fail_with_500())
+            .expect(1u64..)
+            .mount(&server)
+            .await;
+
         let cfg = McpHttpConfig {
-            // Port 1 will refuse on every platform; we never get there
-            // because Basic auth is rejected before any network call.
-            url: "http://127.0.0.1:1/mcp".to_string(),
+            url: format!("{}/mcp", server.uri()),
             auth: Some(McpAuthConfig::Basic {
                 user: "u".to_string(),
                 password: "p".into(),
@@ -430,19 +438,9 @@ mod http_transport {
 
         let mut client =
             RmcpClient::new_http("http-basic".to_string(), &cfg).expect("client builds");
-        let err = client
-            .initialize()
-            .await
-            .expect_err("Basic auth must surface as UnsupportedTransport");
-
-        let msg = err.to_string();
         assert!(
-            msg.contains("not supported"),
-            "expected UnsupportedTransport, got: {msg}"
-        );
-        assert!(
-            msg.contains("bearer"),
-            "operator-facing message must point at the bearer-auth alternative: {msg}"
+            client.initialize().await.is_err(),
+            "500 from server must surface as an error"
         );
     }
 

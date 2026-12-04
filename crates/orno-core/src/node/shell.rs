@@ -151,7 +151,7 @@ impl ShellExecutor {
             .record(Event::NodeOutputTruncated {
                 run_id: run_id.to_string(),
                 node_id: id.to_string(),
-                node_kind: "shell".to_string(),
+                node_kind: "cmd".to_string(),
                 stream: stream.to_string(),
                 total_bytes: total as u64,
                 cap_bytes: cap as u64,
@@ -607,17 +607,25 @@ mod tests {
             .filter_map(|e| match &e.event {
                 Event::NodeOutputTruncated {
                     node_id,
+                    node_kind,
                     stream,
                     total_bytes,
                     cap_bytes,
                     ..
-                } => Some((node_id.clone(), stream.clone(), *total_bytes, *cap_bytes)),
+                } => Some((
+                    node_id.clone(),
+                    node_kind.clone(),
+                    stream.clone(),
+                    *total_bytes,
+                    *cap_bytes,
+                )),
                 _ => None,
             })
             .collect::<Vec<_>>();
         assert_eq!(trunc.len(), 1, "exactly one truncation event: {envs:?}");
-        let (node_id, stream, captured, cap_reported) = &trunc[0];
+        let (node_id, node_kind, stream, captured, cap_reported) = &trunc[0];
         assert_eq!(node_id, "noisy");
+        assert_eq!(node_kind, "cmd", "same kind as node_started for a command");
         assert_eq!(stream, "stdout");
         assert_eq!(*captured, 65536, "total_bytes must echo total");
         assert_eq!(*cap_reported, cap as u64);

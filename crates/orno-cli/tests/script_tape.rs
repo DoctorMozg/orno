@@ -123,6 +123,39 @@ fn replay_reproduces_the_stream_without_a_model_or_a_process() {
 }
 
 #[test]
+fn a_moved_recording_and_script_still_replay() {
+    let fixture = Fixture::new(GREET_THEN_ECHO);
+    let (original, rec) = recorded(&fixture, "run.ndjson");
+    let header: Value = serde_json::from_str(
+        std::fs::read_to_string(&rec)
+            .expect("read")
+            .lines()
+            .next()
+            .expect("header line"),
+    )
+    .expect("json header");
+    // Relative to the recording, so no machine-specific prefix lands in it.
+    assert_eq!(header["script"]["path"], "pipeline.js");
+
+    let moved = tempfile::tempdir().expect("tempdir");
+    for name in ["pipeline.js", "run.ndjson"] {
+        std::fs::copy(fixture.file(name), moved.path().join(name)).expect("copy");
+    }
+    drop(fixture);
+
+    let out = orno()
+        .current_dir(std::env::temp_dir())
+        .arg("replay")
+        .arg(moved.path().join("run.ndjson"))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(stream(&out), original);
+}
+
+#[test]
 fn replay_with_a_changed_script_is_refused() {
     let fixture = Fixture::new(GREET_THEN_ECHO);
     let (_, rec) = recorded(&fixture, "run.ndjson");

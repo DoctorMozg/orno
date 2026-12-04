@@ -20,6 +20,9 @@ pub use dummy::DummyTransport;
 pub use dummy::ScriptedTransport;
 pub use genai::{GenAiTransport, provider_api_key_env};
 
+/// Every `provider` value an agent may name.
+pub const KNOWN_PROVIDERS: &[&str] = &["openai", "anthropic", "ollama", "openrouter"];
+
 /// Where and how to reach a provider when the agent does not use its
 /// default endpoint. Header values are credentials, so `Debug` hides them
 /// and the type is never serialized.

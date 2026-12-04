@@ -98,6 +98,9 @@ pub const BUILTIN_TOOLS: &[(&str, ToolEffect)] = &[
     ("SetState", ToolEffect::ContextSelf),
 ];
 
+/// Builtins that resolve paths against `roots` and so refuse to run without one.
+pub const JAILED_BUILTINS: &[&str] = &["Read", "Write", "Edit", "Grep", "Glob"];
+
 /// Declared effect of the builtin named `name`, or `None` when it is not a builtin.
 #[must_use]
 pub fn builtin_effect(name: &str) -> Option<ToolEffect> {
@@ -301,5 +304,11 @@ mod builtin_table_tests {
         let actual: Vec<(&str, ToolEffect)> =
             handlers.iter().map(|h| (h.name(), h.effect())).collect();
         assert_eq!(actual, BUILTIN_TOOLS);
+        let jailed: Vec<&str> = handlers
+            .iter()
+            .filter(|h| h.requires_jail())
+            .map(|h| h.name())
+            .collect();
+        assert_eq!(jailed, JAILED_BUILTINS);
     }
 }

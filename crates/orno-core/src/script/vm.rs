@@ -283,6 +283,9 @@ fn load<'js>(
     let declared = Declared {
         env: declared_names(&namespace, "env").map_err(classify)??,
         secrets: declared_names(&namespace, "secrets").map_err(classify)??,
+        exports_run: namespace_function(&namespace, "run")
+            .map_err(classify)?
+            .is_ok(),
     };
     for name in &declared.env {
         if declared.secrets.contains(name) {

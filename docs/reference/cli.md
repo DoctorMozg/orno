@@ -30,8 +30,8 @@ orno run <PIPELINE> [OPTIONS]
 
 | Flag                              | Value     | Description                                                                                                                                                              |
 | --------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `-e`, `--env <KEY=VAL>`           | `KEY=VAL` | Value for a name in the script's `export const env`. Repeatable, and the last flag wins. Refused for names in `export const secrets`, because argv leaks into shell history. A name the script does not declare is ignored. |
-| `--env-file <PATH>`               | path      | Dotenv file with values for the declared `env` names. Repeatable, and later files shadow earlier ones. A binding whose name is declared in `secrets` is routed there instead. |
+| `-e`, `--env <KEY=VAL>`           | `KEY=VAL` | Value for a name in the script's `export const env`. Repeatable, and the last flag wins. Refused for names in `export const secrets`, because argv leaks into shell history. A name the script does not declare is an error. |
+| `--env-file <PATH>`               | path      | Dotenv file with values for the declared `env` names. Repeatable, and later files shadow earlier ones. A binding whose name is declared in `secrets` is routed there instead. Any other undeclared key is ignored with a warning on stderr. |
 | `--secrets-file <PATH>`           | path      | Dotenv file with values for the declared secrets. Repeatable, and later files shadow earlier ones. A key that is not declared in `secrets` is an error.                       |
 | `-v`, `--verbose`                 | flag      | Bumps tracing to `debug` (unless `RUST_LOG` is set) and lifts the default `--stderr-tail-bytes` from 2 KB to 64 KB.                                                      |
 | `--stderr-tail-bytes <BYTES>`     | integer   | Cap on captured stderr in failure diagnostics, and on similar bounded excerpts (event excerpts, `SetState` payloads, error text). Default `2048`, `65536` with `--verbose`. An explicit value always wins. |
@@ -55,7 +55,7 @@ Both use RFC 3339 UTC timestamps, so they join on wall clock. Do not feed them t
 
 ```bash
 # run a pipeline with an env binding and a secrets file
-orno run examples/hello/pipeline.js -e TICKET=482 --secrets-file .env.secrets
+orno run examples/pr-review/pipeline.js -e PR_NUMBER=482 -e BASE_REF=origin/main --secrets-file .env.secrets
 
 # record a run, then resume after a crash and save the combined run
 orno run pipeline.js --record run.ndjson
@@ -76,7 +76,7 @@ orno replay <RECORDING> [--script <PATH>]
 | Argument / flag   | Required | Description                                                                                                       |
 | ----------------- | -------- | ----------------------------------------------------------------------------------------------------------------- |
 | `<RECORDING>`     | yes      | A file written by `orno run --record`.                                                                            |
-| `--script <PATH>` | no       | The pipeline file, when it is not at the path the recording names. Its BLAKE3 hash must equal the recorded one.   |
+| `--script <PATH>` | no       | The pipeline file, when it is not at the path the recording names (resolved from the recording's directory). Its BLAKE3 hash must equal the recorded one. |
 
 The recorded `env` values are used, secrets are masked, and the recorded run id and clock are reused. A call the recording cannot answer ends the run with `run_finished.error.kind: "replay_miss"` and exit `1`. Replay never falls back to a live call. See [Recording, replay and resume](pipeline-js.md#recording-replay-and-resume).
 
@@ -94,7 +94,7 @@ orno validate <PIPELINE> [-e KEY=VAL]... [--env-file PATH]...
 
 `-e` and `--env-file` behave as in [`orno run`](#orno-run) and are the only options. On success it prints `ok: agents=<n> mcp_servers=<n> commands=<n>` to stdout. Warnings print to stderr as `warning: ...`. On failure it prints the errors to stderr and exits `1`. No events are emitted, no secret needs a value, and `bwrap` is not needed.
 
-A declared `env` name with no value is an error, since `plan()` may read it. What `validate` cannot see: unknown `provider` names, missing `roots` for file tools, and a missing `run` export. Those fail at run time.
+A declared `env` name with no value is an error, since `plan()` may read it. It also rejects an unknown `provider`, a file tool (`Read`, `Write`, `Edit`, `Grep`, `Glob`) with no `policy.roots`, and a module without a `run` export.
 
 ## orno plan
 

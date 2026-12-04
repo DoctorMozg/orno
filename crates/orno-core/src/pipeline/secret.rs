@@ -34,13 +34,19 @@ pub struct SecretRef {
     /// Name declared in `export const secrets`.
     #[serde(rename = "$secret")]
     pub name: String,
+    /// Literal text put before the value, as in `Bearer <token>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
 }
 
 impl SecretString {
     /// A reference to the secret `name`.
     #[must_use]
     pub fn secret(name: impl Into<String>) -> Self {
-        Self::Secret(SecretRef { name: name.into() })
+        Self::Secret(SecretRef {
+            name: name.into(),
+            prefix: None,
+        })
     }
 
     /// The referenced secret's name, `None` for literal text.
@@ -79,7 +85,10 @@ impl SecretString {
     pub(crate) fn resolved(&self, secrets: &BTreeMap<String, String>) -> Option<Self> {
         match self {
             Self::Literal(_) => Some(self.clone()),
-            Self::Secret(handle) => secrets.get(&handle.name).cloned().map(Self::Literal),
+            Self::Secret(handle) => secrets.get(&handle.name).map(|value| {
+                let prefix = handle.prefix.as_deref().unwrap_or_default();
+                Self::Literal(format!("{prefix}{value}"))
+            }),
         }
     }
 }
@@ -137,6 +146,21 @@ mod tests {
             json!({ "$secret": "TOKEN" })
         );
         assert_eq!(serde_json::to_value(&text).unwrap(), json!("plain"));
+    }
+
+    #[test]
+    fn a_prefixed_handle_resolves_to_prefix_and_value() {
+        let handle: SecretString =
+            serde_json::from_value(json!({ "$secret": "TOKEN", "prefix": "Bearer " })).unwrap();
+        let secrets = BTreeMap::from([("TOKEN".to_string(), "abc".to_string())]);
+        assert_eq!(
+            handle.resolved(&secrets).unwrap().expose().unwrap(),
+            "Bearer abc"
+        );
+        assert_eq!(
+            serde_json::to_value(&handle).unwrap(),
+            json!({ "$secret": "TOKEN", "prefix": "Bearer " })
+        );
     }
 
     #[test]

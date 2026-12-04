@@ -57,6 +57,8 @@ impl Default for ScriptLimits {
 pub struct Declared {
     pub env: Vec<String>,
     pub secrets: Vec<String>,
+    /// Whether the module exports a `run` function; `plan` alone loads.
+    pub exports_run: bool,
 }
 
 pub(crate) enum Request {

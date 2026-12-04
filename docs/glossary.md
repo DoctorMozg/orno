@@ -106,7 +106,7 @@ Vocabulary you will see in the docs, in the codebase, and in event logs. Terms a
 
 **Stdio transport.** `transport: "stdio"`: orno spawns the server as a subprocess and speaks MCP over its stdin/stdout. Configured with `command` (an argv array) and `env`.
 
-**Streamable-HTTP transport.** `transport: "http"`: orno talks MCP to a URL. Configured with `url`, optional `auth` (`kind: "bearer" | "basic" | "none"`, though `basic` is not supported yet) and optional `headers`.
+**Streamable-HTTP transport.** `transport: "http"`: orno talks MCP to a URL. Configured with `url`, optional `auth` (`kind: "bearer" | "basic" | "none"`) and optional `headers`.
 
 **Tool advertisement.** At server start, orno calls `tools/list` and resolves any `mcp.<server>.*` wildcards in agent `allowed_tools` to the concrete set the server exposes.
 

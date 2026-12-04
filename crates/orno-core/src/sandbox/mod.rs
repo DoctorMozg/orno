@@ -24,8 +24,8 @@ use crate::error::SandboxError;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxSpec {
-    /// Paths mounted read-only. A relative path resolves against the
-    /// directory of the pipeline file.
+    /// Paths mounted read-only. A relative path resolves against the working
+    /// directory, like `policy.roots`.
     #[serde(default)]
     pub ro: Vec<PathBuf>,
     /// Paths mounted writable. Defaults to none. Resolved like `ro`.

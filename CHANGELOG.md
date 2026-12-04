@@ -43,8 +43,24 @@ and the ported `examples/`.
   `--record`, `--resume` and `orno replay` are the only recording mechanism.
 - The `template_render_failed` node failure, and the `plan_node` and
   `plan_summary` output of `orno plan`, which now prints the spec.
+- `McpError::UnsupportedTransport`: `auth: basic` was its only use.
 
 ### Added
+
+- `auth: { kind: "basic", user, password }` on an HTTP MCP server sends
+  `Authorization: Basic ...`. Before, it passed validation and failed at the
+  handshake. Setting `auth` and an `Authorization` header together is a
+  validation error.
+- `secret(name, { prefix })` puts literal text before the value, so
+  `secret("T", { prefix: "Bearer " })` builds a `Bearer <token>` header.
+  Only the value is redacted.
+- `run_finished.error` has a new kind, `mcp_server_failed { server, reason }`,
+  for an MCP server that failed to start or handshake. Before, `error` was
+  absent.
+- `orno validate` (and `plan` and `run`) rejects an unknown `provider`, a
+  file tool (`Read`, `Write`, `Edit`, `Grep`, `Glob`) with no
+  `policy.roots`, and a module without a `run` export. These used to fail
+  only once the run started.
 
 - `orno types` prints the TypeScript declarations (`orno.d.ts`) for pipeline
   scripts. A test fails when the spec schema gains a property the file does
@@ -123,9 +139,11 @@ and the ported `examples/`.
   leaks its head.
 - Two secrets that share bytes (one ends where the other begins) are
   redacted as one span; before, the second one's tail stayed visible.
-- `mcp_server_crashed` reasons are redacted, and the `auth: basic`
-  rejection for an HTTP MCP server no longer echoes the `url`,
-  which can carry userinfo.
+- `mcp_server_crashed` reasons are redacted.
+- **Breaking:** an agent `base_url` or an MCP `url` with credentials
+  (`user:pass@`) is a validation error. The url is printed by `orno plan`
+  and echoed by transport errors, and its userinfo is not a secret handle,
+  so redaction could not reach it. Use `auth` or `headers` with `secret()`.
 - WebFetch redirect warnings log the source and target host instead of
   the full URL, so userinfo and query strings stay out of the logs.
 - `Read`, `Write` and `Edit` open the final path component with
@@ -134,6 +152,23 @@ and the ported `examples/`.
   describes the residual race.
 
 ### Changed
+
+- **Breaking:** `-e NAME=...` for a name the script does not declare in
+  `export const env` is an error, so a typo no longer passes silently. An
+  undeclared `--env-file` key logs a warning and is ignored.
+- **Breaking:** relative sandbox `ro` / `rw` paths resolve against the
+  working directory, like `policy.roots` and the command itself, instead of
+  the pipeline file's directory. `file()` and imports still resolve against
+  the pipeline file.
+- A recording stores its script path relative to the recording's directory,
+  so the two can move together and no machine-specific prefix lands in the
+  file. `orno replay` resolves it from there.
+- Replay matches a call whose own entry's hash differs to the earliest
+  unused entry with the same request hash, and re-stamps that entry's events
+  with the call's id. A call started after an `await` inside `Promise.all`
+  is numbered by which sibling finished first, so a replay used to miss it.
+- `node_output_truncated.node_kind` is `"cmd"`, matching the call's other
+  envelopes. It said `"shell"`.
 
 - The binary package is renamed `orno-cli` -> `orno`, so `cargo run -p orno`
   and `cargo install orno`. The directory stays `crates/orno-cli/`.

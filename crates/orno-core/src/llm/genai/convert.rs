@@ -15,7 +15,7 @@ use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use genai::{Client, ModelIden, ServiceTarget};
 
 use crate::error::LlmError;
-use crate::llm::{OrnoChatMessage, OrnoChatTool, Usage};
+use crate::llm::{KNOWN_PROVIDERS, OrnoChatMessage, OrnoChatTool, Usage};
 
 /// Providers known in v0.1. Kept explicit so a typo in an agent config
 /// surfaces as `ConfigError` at run start, not a confusing genai
@@ -36,8 +36,6 @@ pub fn provider_api_key_env(provider: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-
-pub(super) const KNOWN_PROVIDERS: &[&str] = &["openai", "anthropic", "ollama", "openrouter"];
 
 /// Hard cap on the body bytes preserved on `LlmError::ApiError.body`.
 /// A misbehaving provider can return a multi-megabyte HTML error page

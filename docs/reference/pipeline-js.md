@@ -61,7 +61,7 @@ Values come from, lowest to highest precedence:
 2. `--env-file` files, later files over earlier ones.
 3. `-e KEY=VAL` flags, last flag wins.
 
-A `-e` or env-file key that is not declared is ignored without a message. Env values are not secret: they appear in events and recordings. See [CLI](cli.md#orno-run) for the flags.
+A `-e` flag for an undeclared name is an error. An env-file key that is not declared is ignored with a warning on stderr. Env values are not secret: they appear in events and recordings. See [CLI](cli.md#orno-run) for the flags.
 
 Commands do not inherit `ctx.env`. A child sees only `PATH`, `HOME`, `USER`, `TMPDIR`, `LANG`, `LC_ALL` and `TERM` from orno's environment, plus the command's own `env`. Pass a value on explicitly with `env: { TICKET: ctx.env.TICKET }`.
 
@@ -89,7 +89,7 @@ A handle is accepted only in these fields. Anywhere else the schema check fails 
 | `mcp_servers.<name>.auth.token` / `auth.password` | bearer or basic auth   |
 | `commands.<name>.env.<k>`      | command environment                       |
 
-A handle replaces the whole value: a header such as `Bearer <token>` cannot be built from one. Calling `secret()` while the module loads (outside `plan()`) throws, and so does a name that is not in `export const secrets`.
+`secret(name, { prefix })` puts literal text before the value, so `secret("T", { prefix: "Bearer " })` builds a `Bearer <token>` header. Its handle is `{ "$secret": name, "prefix": "Bearer " }`. Any other option throws. Calling `secret()` while the module loads (outside `plan()`) throws, and so does a name that is not in `export const secrets`.
 
 Provider API keys (`OPENAI_API_KEY` and so on) are separate: see [environment variables](env-vars.md#provider-credentials).
 
@@ -210,7 +210,7 @@ output_schema: {
 
 #### base_url and headers
 
-`base_url` replaces the provider's endpoint (and `OLLAMA_HOST` for `ollama`). It follows the MCP http rule: `https`, or `http` to a loopback host, and a literal blocked IP (private, link-local, metadata) is rejected. With it set, the vendor API key becomes optional, so auth can come from `headers`. A header named like the provider's auth header (`Authorization`, `x-api-key`) replaces the one built from the key. Header names must be valid HTTP names, values valid header text. Error messages never quote the url or a value.
+`base_url` replaces the provider's endpoint (and `OLLAMA_HOST` for `ollama`). It follows the MCP http rule: `https`, or `http` to a loopback host, and a literal blocked IP (private, link-local, metadata) is rejected, as are credentials in the url (`user:pass@`). With it set, the vendor API key becomes optional, so auth can come from `headers`. A header named like the provider's auth header (`Authorization`, `x-api-key`) replaces the one built from the key. Header names must be valid HTTP names, values valid header text. Error messages never quote the url or a value.
 
 ### mcp_servers
 
@@ -221,12 +221,12 @@ output_schema: {
 | `transport`         | required | required | `"stdio"` or `"http"`       |                                                      |
 | `command`           | required |          | string[]                    | argv, not passed through a shell. Must be non-empty. |
 | `env`               | optional |          | map of name to string or secret | Child environment. The child gets `PATH` plus this, nothing else. |
-| `url`               |          | required | string                      | `https`, or `http` to loopback. A literal blocked IP is rejected. |
+| `url`               |          | required | string                      | `https`, or `http` to loopback. A literal blocked IP and `user:pass@` are rejected. |
 | `headers`           |          | optional | map of name to string or secret |                                                  |
-| `auth`              |          | optional | `{ kind: "bearer", token }`, `{ kind: "basic", user, password }` or `{ kind: "none" }` | `basic` passes validation but fails at the handshake: it is not supported yet. |
+| `auth`              |          | optional | `{ kind: "bearer", token }`, `{ kind: "basic", user, password }` or `{ kind: "none" }` | Can't be combined with an `Authorization` entry in `headers`. |
 | `call_timeout_secs` | optional | optional | integer, at least 1         | Per `tools/call` timeout. Default 30. The handshake allows 30 s. |
 
-Server names may not be underscore-prefixes of each other (`a` and `a_b`): wire tool names would be ambiguous. A server that fails to start or handshake ends the run before `run()` with `run_finished.ok: false` and no `error`.
+Server names may not be underscore-prefixes of each other (`a` and `a_b`): wire tool names would be ambiguous. A server that fails to start or handshake ends the run before `run()` with `run_finished.ok: false` and `error.kind: "mcp_server_failed"`.
 
 ### commands
 
@@ -253,7 +253,7 @@ sandbox: { ro: ["."], rw: ["target"], network: false }
 | `ro`      | no       | string[] | Paths mounted read-only. Default `[]`.                                    |
 | `rw`      | no       | string[] | Paths mounted writable. Default `[]`.                                     |
 
-The sandbox is bubblewrap, so Linux only. `/usr`, `/bin`, `/sbin`, `/lib*` and `/etc` are mounted read-only, `/proc`, `/dev` and an empty `/tmp` are provided, and nothing else on the host is visible unless listed. Relative paths resolve against the pipeline file's directory and must exist. Paths may not be empty, contain `..` or NUL, or be `/`.
+The sandbox is bubblewrap, so Linux only. `/usr`, `/bin`, `/sbin`, `/lib*` and `/etc` are mounted read-only, `/proc`, `/dev` and an empty `/tmp` are provided, and nothing else on the host is visible unless listed. Relative paths resolve against orno's working directory, like `roots`, and must exist. Only `file()` and imports resolve against the pipeline file's directory. Paths may not be empty, contain `..` or NUL, or be `/`.
 
 A sandboxed command starts in orno's working directory, which must lie inside a `ro` or `rw` path (`WorkdirNotMounted` otherwise), and a sandboxed `Bash` starts in its `cwd` or `roots[0]`. Any run with a sandbox refuses to start when `bwrap` is missing or the platform is not Linux. `validate` and `plan` need neither. For an agent, every `rw` path must stay inside `roots` once symlinks are resolved. See [Security](../security.md#bubblewrap-sandbox).
 
@@ -394,13 +394,13 @@ The script cannot reach the outside world, so a run is a function of its inputs 
 
 `orno run x.js --record run.ndjson` writes one NDJSON line per finished call, as it ends, so a killed run leaves a usable file. It creates the file with mode 0600 and fails if it exists. The header holds the format version, the script path and its BLAKE3 hash, the run id, the clock `Date` read, and the declared `env`. A call line holds the node id, a request hash, how the promise settled, the tokens and cost charged, the failure, and every event the call emitted. MCP lifecycle events go in as run-level lines.
 
-The request hash covers the call's payload and the agent or command entry from `plan()` (secrets as handles), so a changed prompt, model, system prompt or argv is a different request. Nothing in the file is a secret value: events are redacted as emitted, and results and `env` pass the redactor before writing.
+The request hash covers the call's payload and the agent or command entry from `plan()` (secrets as handles), so a changed prompt, model, system prompt or argv is a different request. A call takes the entry with its own node id when the hashes agree, and otherwise the earliest unused entry with the same hash, whose events are re-stamped with the call's id. Ids count calls in start order, and a call started after an `await` inside `Promise.all` is numbered by which sibling finished first. Nothing in the file is a secret value: events are redacted as emitted, and results and `env` pass the redactor before writing.
 
 `orno replay run.ndjson` runs `run()` again with the recorded run id and clock, so `Math.random`, `Date` and the fence nonce come out the same, and answers every call from the file. No model, process or MCP server is touched, and secrets are masked. The event stream and output equal the recording's apart from timestamps. The script must be the one recorded, checked by hash (`--script` points at it if it moved). A call the recording cannot answer ends the run with `error.kind: "replay_miss"` and exit 1.
 
-`orno run x.js --resume run.ndjson` answers calls from the file while each call's id and request hash match, then goes live. It reuses the recorded run id and clock. The first miss is decided in call order:
+`orno run x.js --resume run.ndjson` answers calls from the file while each call finds an entry, then goes live. It reuses the recorded run id and clock. The first miss is decided in call order:
 
-- The first call whose id is absent, or whose hash differs, runs live.
+- The first call no entry answers runs live.
 - Every call made after it runs live too, even one that still matches, because it may read what the live call changed (a test command after a rewritten fix).
 - Calls before it stay replayed.
 

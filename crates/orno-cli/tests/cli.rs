@@ -294,16 +294,19 @@ fn mcp_init_crash_emits_run_started_and_run_finished() {
         stdout.contains(r#""type":"run_finished""#) && stdout.contains(r#""ok":false"#),
         "{stdout}"
     );
+    assert!(
+        stdout.contains(r#""error":{"kind":"mcp_server_failed","server":"broken""#),
+        "run_finished must name the server that failed: {stdout}"
+    );
 }
 
 #[test]
-fn mcp_crash_event_omits_basic_auth_url() {
+fn credentials_in_an_mcp_url_are_refused_without_echoing_them() {
     let spec = json!({
         "budget": budget(),
         "mcp_servers": { "remote": {
             "transport": "http",
             "url": "https://user:s3cr3tv@mcp.invalid/",
-            "auth": { "kind": "none" },
         } },
     });
     let (_dir, path) = write_script(&[], &spec, "return 1;");
@@ -313,8 +316,8 @@ fn mcp_crash_event_omits_basic_auth_url() {
     let stdout = String::from_utf8(output.stdout.clone()).expect("utf8");
     let stderr = String::from_utf8(output.stderr.clone()).expect("utf8");
     assert!(
-        stdout.contains(r#""type":"mcp_server_crashed""#),
-        "the failure must come from the MCP init path: {stdout}"
+        stderr.contains("must not carry credentials"),
+        "stderr: {stderr}"
     );
     assert!(!stdout.contains("s3cr3tv"), "stdout: {stdout}");
     assert!(!stderr.contains("s3cr3tv"), "stderr: {stderr}");

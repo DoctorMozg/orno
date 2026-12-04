@@ -8,10 +8,11 @@ use std::path::Component;
 use crate::agent::loop_agent::wire_name;
 use crate::agent::output_schema::OutputSchema;
 use crate::error::PipelineError;
+use crate::llm::KNOWN_PROVIDERS;
 use crate::tool::net_guard::{is_blocked_ip, literal_ip};
-use crate::tool::{ToolEffect, builtin_effect};
+use crate::tool::{JAILED_BUILTINS, ToolEffect, builtin_effect};
 
-use super::schema::{AgentConfig, AgentPolicy, McpServerConfig, OnHistoryOverflow};
+use super::schema::{AgentConfig, AgentPolicy, McpAuthConfig, McpServerConfig, OnHistoryOverflow};
 use super::secret::SecretString;
 
 /// One error is reported as is, several as a numbered list.
@@ -27,7 +28,8 @@ pub(crate) fn collect_errors(mut errors: Vec<String>) -> Result<(), PipelineErro
 }
 
 /// Stdio needs a non-empty argv; HTTP needs an http(s) url that is
-/// loopback when plain `http`, and not a blocked literal IP over https.
+/// loopback when plain `http`, not a blocked literal IP over https, and
+/// at most one source of `Authorization`.
 fn mcp_server_error(name: &str, server: &McpServerConfig) -> Option<String> {
     let prefix = format!("mcp_servers.`{name}`");
     match server {
@@ -48,6 +50,20 @@ fn mcp_server_error(name: &str, server: &McpServerConfig) -> Option<String> {
                     "{prefix}: `call_timeout_secs` must be greater than zero"
                 ));
             }
+            let auth_set = matches!(
+                http.auth,
+                Some(McpAuthConfig::Bearer { .. } | McpAuthConfig::Basic { .. })
+            );
+            if auth_set
+                && http
+                    .headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("authorization"))
+            {
+                return Some(format!(
+                    "{prefix}: set either `auth` or an `Authorization` header, not both"
+                ));
+            }
             http_url_error(&http.url).map(|msg| format!("{prefix}: {msg}"))
         },
     }
@@ -63,6 +79,14 @@ fn http_url_error(url: &str) -> Option<String> {
         return Some(format!(
             "url scheme `{scheme}` not permitted; use https or http://localhost"
         ));
+    }
+    // A url is printed by `orno plan` and echoed by transport errors, and its
+    // userinfo is not a secret handle, so redaction cannot reach it.
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Some(
+            "url must not carry credentials (`user:pass@`); use `auth` or `headers` with `secret()`"
+                .to_string(),
+        );
     }
     let host = parsed.host_str().unwrap_or("");
     let host_ip = literal_ip(&parsed);
@@ -166,6 +190,8 @@ pub(crate) fn validate_agents(
     for (name, config) in agents {
         validate_budgets(name, config, errors);
         validate_roots_have_no_parent_dir(name, config, errors);
+        validate_jailed_tools_have_roots(name, config, errors);
+        validate_provider(name, config, errors);
         validate_bash_confinement(name, config, errors);
         validate_wire_name_collisions(name, config, errors);
         validate_output_schema(name, config, errors);
@@ -281,6 +307,34 @@ fn validate_output_schema(name: &str, config: &AgentConfig, errors: &mut Vec<Str
 
 // A `..` component survives the lexical `starts_with` compose-down check
 // (`/work/../etc` starts with `/work`), so it is refused outright.
+fn validate_provider(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
+    if !KNOWN_PROVIDERS.contains(&config.provider.as_str()) {
+        errors.push(format!(
+            "agent `{name}`: unknown provider `{}`; known: {}",
+            config.provider,
+            KNOWN_PROVIDERS.join(", ")
+        ));
+    }
+}
+
+fn validate_jailed_tools_have_roots(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
+    if !config.policy.roots.is_empty() {
+        return;
+    }
+    let jailed: Vec<String> = config
+        .allowed_tools
+        .iter()
+        .filter(|t| JAILED_BUILTINS.contains(&t.as_str()))
+        .map(|t| format!("`{t}`"))
+        .collect();
+    if !jailed.is_empty() {
+        errors.push(format!(
+            "agent `{name}`: `policy.roots` must be non-empty for {}, which resolve paths against it",
+            jailed.join(", ")
+        ));
+    }
+}
+
 fn validate_roots_have_no_parent_dir(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
     for root in &config.policy.roots {
         if root.components().any(|c| c == Component::ParentDir) {

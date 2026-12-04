@@ -144,6 +144,8 @@ pub enum RunFailure {
     /// A replayed run asked for a call its recording does not hold, or
     /// holds with a different request.
     ReplayMiss { node_id: String, reason: String },
+    /// An MCP server failed to start or handshake, so `run()` never ran.
+    McpServerFailed { server: String, reason: String },
 }
 
 impl NodeFailure {
@@ -207,6 +209,9 @@ impl std::fmt::Display for RunFailure {
             Self::Internal { message } => f.write_str(message),
             Self::ReplayMiss { node_id, reason } => {
                 write!(f, "replay cannot answer call `{node_id}`: {reason}")
+            },
+            Self::McpServerFailed { server, reason } => {
+                write!(f, "MCP server `{server}` failed to start: {reason}")
             },
         }
     }

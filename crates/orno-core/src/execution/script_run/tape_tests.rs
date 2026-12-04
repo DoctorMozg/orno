@@ -131,6 +131,61 @@ async fn replay_reproduces_a_serial_fan_out_and_a_caught_failure() {
 }
 
 #[tokio::test]
+async fn replay_answers_calls_numbered_in_a_different_completion_order() {
+    // The fast `wait` finishes first, so live it takes `lens#1`; a replay
+    // settles both waits at once in start order and numbers them the other way.
+    let make = || {
+        let s = script(
+            &spec_json(&json!({ "max_agent_calls": 2, "max_cmd_calls": 2, "timeout_secs": 30 })),
+            "return await Promise.all([\"0.4\", \"0.01\"].map(async (d) => {\n\
+               const w = await ctx.cmd.wait([d]);\n\
+               return (await ctx.agent.lens(w.stdout.trim())).text;\n\
+             }));",
+        );
+        let mut spec = s.spec.clone();
+        spec.commands.insert(
+            "wait".to_string(),
+            serde_json::from_value(json!({ "argv": ["sh", "-c", "sleep \"$0\"; echo \"$0\""] }))
+                .expect("command"),
+        );
+        Script { spec, ..s }
+    };
+    let dir = tmp();
+    let rec = dir.path().join("run.ndjson");
+    let setup = TapeSetup {
+        record_to: Some(rec.clone()),
+        ..TapeSetup::default()
+    };
+    let original = run_script_with(&make(), FakeTransport::echo(), 4, setup).await;
+    assert_eq!(
+        original.outcome.output,
+        Some(json!(["echo: 0.4", "echo: 0.01"]))
+    );
+
+    let setup = TapeSetup {
+        replay: Some(ReplayTape::load(&rec, OnMiss::Fail).expect("recording loads")),
+        ..TapeSetup::default()
+    };
+    let silent = FakeTransport::new(|_| panic!("replay reached the model"));
+    let again = run_script_with(&make(), silent, 4, setup).await;
+
+    assert!(again.outcome.ok, "{:?}", again.outcome.error);
+    assert_eq!(again.outcome.output, original.outcome.output);
+    // A replayed call is one block, and its recorded events take its new id.
+    let mut current = None;
+    for event in &again.events {
+        let event = &event["event"];
+        let id = event["node_id"].as_str();
+        match event["type"].as_str() {
+            Some("node_started") => current = id,
+            Some("node_finished") => current = None,
+            _ if id.is_some() => assert_eq!(id, current, "{event}"),
+            _ => {},
+        }
+    }
+}
+
+#[tokio::test]
 async fn replay_spends_what_the_recorded_calls_spent() {
     let make = || {
         script(

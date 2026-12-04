@@ -6,11 +6,11 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use async_trait::async_trait;
 
 use orno_core::McpError;
-use orno_core::events::{Event, EventSink, Redactor};
+use orno_core::events::{Event, EventSink, Redactor, RunFailure};
 use orno_core::mcp::{McpClient, McpTool, McpToolCallResult, RmcpClient};
 use orno_core::pipeline::McpServerConfig;
 use orno_core::tool::{McpToolHandler, McpToolHandlerConfig, ToolHandler};
@@ -98,11 +98,15 @@ pub(super) async fn spawn_mcp_servers(
                 server_tool_names.insert(server_name.clone(), tool_names);
                 mcp_clients.push(shared);
             },
-            Err(e) => {
+            Err((reason, e)) => {
                 // Drain already-initialized clients in declaration order
                 // so a mid-init crash never leaks live MCP subprocesses.
                 drain_mcp_servers(sink, run_id, &mcp_clients).await;
-                emit_run_lifecycle_failure(sink, run_id).await;
+                let failure = RunFailure::McpServerFailed {
+                    server: server_name.clone(),
+                    reason,
+                };
+                emit_run_lifecycle_failure(sink, run_id, failure).await;
                 return Err(e);
             },
         }
@@ -117,7 +121,8 @@ async fn init_one_mcp_server(
     sink: &Arc<dyn EventSink>,
     run_id: &str,
     excerpts: ExcerptPolicy<'_>,
-) -> Result<(Arc<SharedMcpClient>, Vec<Arc<dyn ToolHandler>>, Vec<String>)> {
+) -> Result<(Arc<SharedMcpClient>, Vec<Arc<dyn ToolHandler>>, Vec<String>), (String, anyhow::Error)>
+{
     let transport_label = match server_cfg {
         McpServerConfig::Stdio(_) => "stdio",
         McpServerConfig::Http(_) => "http",
@@ -136,7 +141,8 @@ async fn init_one_mcp_server(
         McpServerConfig::Http(cfg) => RmcpClient::new_http(server_name.to_string(), cfg)
             .map(|client| Box::new(client) as Box<dyn McpClient>),
         _ => {
-            bail!("unsupported MCP transport for server `{server_name}`");
+            let reason = format!("unsupported MCP transport for server `{server_name}`");
+            return Err((reason.clone(), anyhow::anyhow!(reason)));
         },
     };
     let raw = match built {
@@ -168,22 +174,25 @@ async fn init_one_mcp_server(
     Ok((shared, handlers, tool_names))
 }
 
-/// Emit `McpServerCrashed` for a server that failed to start or handshake
-/// and wrap the cause with the server name.
+/// Emit `McpServerCrashed` for a server that failed to start or handshake.
+/// Returns the redacted reason and the cause wrapped with the server name.
 async fn crashed(
     sink: &Arc<dyn EventSink>,
     run_id: &str,
     server_name: &str,
     cause: McpError,
     excerpts: ExcerptPolicy<'_>,
-) -> anyhow::Error {
+) -> (String, anyhow::Error) {
+    let reason = mcp_crash_reason(&cause, excerpts.redactor);
     sink.record(Event::McpServerCrashed {
         run_id: run_id.to_string(),
         server: server_name.to_string(),
-        reason: mcp_crash_reason(&cause, excerpts.redactor),
+        reason: reason.clone(),
     })
     .await;
-    anyhow::Error::from(cause).context(format!("MCP server `{server_name}` failed to initialize"))
+    let err = anyhow::Error::from(cause)
+        .context(format!("MCP server `{server_name}` failed to initialize"));
+    (reason, err)
 }
 
 /// `McpServerCrashed.reason` text. Redacted as defense in depth: a future
@@ -247,7 +256,7 @@ pub(super) async fn drain_mcp_servers(
 /// owes when a failure before the script starts (an MCP init crash)
 /// prevents the runner from ever emitting them. Keeps the event stream
 /// well-formed: every run gets exactly one `RunStarted`.
-async fn emit_run_lifecycle_failure(sink: &Arc<dyn EventSink>, run_id: &str) {
+async fn emit_run_lifecycle_failure(sink: &Arc<dyn EventSink>, run_id: &str, failure: RunFailure) {
     sink.record(Event::RunStarted {
         run_id: run_id.to_string(),
     })
@@ -257,7 +266,7 @@ async fn emit_run_lifecycle_failure(sink: &Arc<dyn EventSink>, run_id: &str) {
         ok: false,
         failed_nodes: Vec::new(),
         output: None,
-        error: None,
+        error: Some(failure),
     })
     .await;
 }

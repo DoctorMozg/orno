@@ -119,10 +119,11 @@ warning: agent `auditor` lists MCP tools but declares `roots`/`allowed_domains`;
 
 Declare the name in `export const secrets` and place the handle where the server needs it. See [pass secrets](pass-secrets.md) for how values are supplied and redacted.
 
-**Bearer or basic token on an http server:**
+**Bearer or basic auth on an http server:**
 
 ```js
 auth: { kind: "bearer", token: secret("SCANNER_TOKEN") },
+auth: { kind: "basic", user: "ci", password: secret("SCANNER_PASSWORD") },
 ```
 
 **A custom header on an http server:**
@@ -141,7 +142,7 @@ env: { GITHUB_TOKEN: secret("GITHUB_TOKEN") },
 
 The child gets `PATH` and these entries and nothing else, so list every variable the server needs.
 
-A handle replaces the whole value, so use `auth.kind: "bearer"` and let orno add the `Bearer` prefix. `auth: { kind: "basic", ... }` passes validation but fails at the handshake, since it is not supported yet.
+Use `auth` and let orno build the `Bearer` or `Basic` value. Setting `auth` and an `Authorization` header together is a validation error.
 
 ## Run behavior
 
@@ -157,11 +158,10 @@ Events show it: `mcp_server_starting`, `mcp_server_handshaked`, then per call `m
 
 | Failure                                     | What you see                                                                                           |
 | ------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| A server fails to spawn or handshake        | The run ends before `run()` with `run_finished.ok: false` and no `error`, exit code `1`. Read stderr and the `mcp_server_*` events to see which server. |
+| A server fails to spawn or handshake        | The run ends before `run()` with `run_finished.ok: false` and `error.kind: "mcp_server_failed"` naming the server, exit code `1`. |
 | A server crashes mid-run                    | An `mcp_server_crashed` event with the `reason`. The calling agent fails.                              |
 | A tool reports `isError: true`              | `mcp_tool_call_completed` with `ok: false`. The model gets `error: ...` and the loop continues.        |
 | A call gets no reply in `call_timeout_secs`, or the transport drops | `mcp_tool_call_completed` with `ok: false`. The call fails, and `run()` catches an `OrnoError` with `kind: "executor_error"`. |
-| `auth: { kind: "basic" }`                   | Validates, then fails at the handshake.                                                                |
 | A blocked `url` (non-loopback `http`, or a literal private, link-local or metadata IP) | Validation error. |
 
 To handle a flaky server in the script, catch the call's `OrnoError`:

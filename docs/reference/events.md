@@ -62,7 +62,7 @@ Emitted once the run ends, for every outcome after the run started: success, `ru
 | `ok`           | boolean         | `true` when `run()` returned a JSON value (or nothing) within budget. Failed calls the script caught do not make it `false`. |
 | `failed_nodes` | array of string | Calls that finished `ok: false`, in the order they finished, including ones the script caught. Can be non-empty with `ok: true`. |
 | `output`       | any, optional   | What `run()` returned, redacted. Absent for `undefined`, `null` and failed runs.                             |
-| `error`        | RunFailure, optional | Why the run failed. Absent on success, on an interrupt, and when an MCP server failed its handshake.    |
+| `error`        | RunFailure, optional | Why the run failed. Absent on success and on an interrupt.                                                                       |
 
 On SIGINT or SIGTERM `failed_nodes` is the sentinel `["<interrupted>"]` and `error` is absent. See [exit codes](exit-codes.md#orno-run).
 
@@ -78,6 +78,7 @@ Internally tagged on `kind`, `#[non_exhaustive]`. Free text is redacted and boun
 | `memory_limit`    | `limit_bytes`           | The script exceeded the 64 MiB VM heap.                                                            |
 | `internal`        | `message`               | The VM or host failed for a reason that is not the script's, such as a missing `run` export.       |
 | `replay_miss`     | `node_id`, `reason`     | `orno replay` reached a call its recording does not hold, or holds with a different request. The call never starts. |
+| `mcp_server_failed` | `server`, `reason`    | An MCP server failed to spawn or handshake, so `run()` never started. `reason` matches the `mcp_server_crashed` event. |
 
 ### `node_started`
 
@@ -135,7 +136,7 @@ Emitted when a command call's `stdout` or `stderr` exceeded `--max-node-output-b
   "type": "node_output_truncated",
   "run_id": "run_...",
   "node_id": "build#1",
-  "node_kind": "shell",
+  "node_kind": "cmd",
   "stream": "stdout",
   "total_bytes": 12582912,
   "cap_bytes": 8388608
@@ -145,7 +146,7 @@ Emitted when a command call's `stdout` or `stderr` exceeded `--max-node-output-b
 | Field            | Type    | Description                                                                                |
 | ---------------- | ------- | ------------------------------------------------------------------------------------------ |
 | `node_id`        | string  | The command call whose stream overflowed.                                                  |
-| `node_kind`      | string  | Always `"shell"`, although `node_started` / `node_finished` call the same node `"cmd"`.    |
+| `node_kind`      | string  | Always `"cmd"`. |
 | `stream`         | string  | `"stdout"` or `"stderr"`.                                                                  |
 | `total_bytes`    | integer | Total bytes the child wrote on the stream before exiting. Always `>= cap_bytes`.           |
 | `cap_bytes`      | integer | The cap that fired. Echoes the run's `--max-node-output-bytes`.               |

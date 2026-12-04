@@ -14,6 +14,7 @@ declare module "orno" {
   /** A reference to a secret declared in `export const secrets`. */
   export interface SecretRef {
     readonly $secret: string;
+    readonly prefix?: string;
   }
 
   /**
@@ -30,9 +31,10 @@ declare module "orno" {
    * A handle to the secret `name`, which must be listed in
    * `export const secrets`. Only credential fields accept a handle: agent
    * `headers`, MCP server `env`, `headers` and `auth`, and command `env`. Call
-   * it inside `plan()`.
+   * it inside `plan()`. `prefix` is literal text put before the value, as in
+   * `secret("TOKEN", { prefix: "Bearer " })`.
    */
-  export function secret(name: string): SecretRef;
+  export function secret(name: string, options?: { prefix?: string }): SecretRef;
 
   /**
    * Wraps untrusted text in a per-run random delimiter so the model can tell
@@ -163,7 +165,7 @@ interface RunContext {
 interface SandboxSpec {
   /** Share the host network instead of a loopback-only namespace. */
   network: boolean;
-  /** Paths mounted read-only; relative paths resolve against the pipeline directory. */
+  /** Paths mounted read-only; relative paths resolve against the working directory. */
   ro?: string[];
   /** Paths mounted read-write. */
   rw?: string[];

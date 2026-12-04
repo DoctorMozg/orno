@@ -79,7 +79,7 @@ What the child sees:
 - Its own PID, IPC, UTS, user and network namespaces. With `network: false` it has only a down loopback interface. `network: true` shares the host network.
 - A new session (no controlling terminal) and a life tied to the bubblewrap parent.
 
-Relative `ro` / `rw` paths resolve against the directory of the pipeline file. Every path must exist at run start, may not contain `..`, and is canonicalized, so a symlink mounts its target. The working directory must lie inside a `ro` or `rw` path: for a command it is the orno process's working directory, and for `Bash` it is the `cwd` argument (jailed to `roots[0]`) or else `roots[0]`.
+Relative `ro` / `rw` paths resolve against orno's working directory, as `roots` do. Every path must exist at run start, may not contain `..`, and is canonicalized, so a symlink mounts its target. The working directory must lie inside a `ro` or `rw` path: for a command it is the orno process's working directory, and for `Bash` it is the `cwd` argument (jailed to `roots[0]`) or else `roots[0]`.
 
 A run with any sandbox refuses to start, before any call, event or MCP server, when `bwrap` is not on `PATH` or the platform is not Linux. `orno validate` and `orno plan` never need `bwrap`.
 
@@ -150,7 +150,7 @@ The full surface for secrets:
 1. **Declaration.** The pipeline declares `export const secrets = ["NAME", ...]`, and a name can't also be in `export const env`.
 2. **Source.** A value comes from the process environment, then `--secrets-file path.env` (a `KEY=VALUE` dotenv file, later files win, and it must be `chmod 600`). Every key in a secrets file must be declared. `--env-file` entries whose names are declared as secrets are routed to secrets. `-e KEY=VAL` refuses a secret name, since argv leaks into shell history. Provider keys (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) are read from the process env and redacted automatically for the providers a pipeline uses. Names are not normalized.
 3. **Handles, not values.** `secret("NAME")` returns the frozen handle `{ "$secret": "NAME" }`. The script never sees the value, so it can't log it, put it in a prompt or build a string from it. orno swaps handles for values after `plan()`.
-4. **Where handles go.** Only credential fields accept one: `agents.<name>.headers`, `mcp_servers.<name>.env` / `headers` / `auth`, and `commands.<name>.env`. Anywhere else the schema check fails. Because a handle replaces the whole value, `Bearer <token>` can't be assembled from one.
+4. **Where handles go.** Only credential fields accept one: `agents.<name>.headers`, `mcp_servers.<name>.env` / `headers` / `auth`, and `commands.<name>.env`. Anywhere else the schema check fails. A handle can carry a literal `prefix` (`Bearer `), and only the secret's value is redacted.
 5. **Redaction.** Before any event is serialized, text is scanned for known secret values and they are replaced with `***`. This covers event bodies, tracing logs, recordings and `run()`'s output.
 6. **Argv scrubbing.** When a tool (notably `Bash`) takes an argv that includes a secret, the secret is redacted from the `tool_call_recorded` input excerpt before emission.
 7. **Recording integrity.** Recordings contain redacted bodies. `orno replay` does **not** re-fetch the original secret value: secrets are masked. This is intentional: replay is for postmortems, not credential reuse. The request hash covers `plan()` entries with secrets as handles, so no value is needed to check a call.

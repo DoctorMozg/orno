@@ -7,15 +7,15 @@
 //! re-emitted around the run.
 
 use std::cell::Cell;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
 use orno_core::events::{EventSink, Redactor, StreamingSink};
 use orno_core::execution::{
-    OnMiss, ReplayTape, RunnerConfig, ScriptRef, ScriptRunInputs, ScriptRunner, ScriptTape,
-    TapePhase,
+    OnMiss, ReplayTape, RunnerConfig, ScriptRunInputs, ScriptRunner, ScriptTape, TapePhase,
+    digest_of,
 };
 use orno_core::node::NodeRegistry;
 use orno_core::pipeline::PipelineSpec;
@@ -36,15 +36,15 @@ fn prepare(recording: &Path, script: Option<&Path>) -> Result<Prepared> {
     let tape = ReplayTape::load(recording, OnMiss::Fail)
         .with_context(|| format!("loading recording `{}`", recording.display()))?;
     let header = tape.header();
-    let path = script.map_or_else(|| PathBuf::from(&header.script.path), Path::to_path_buf);
-    let found = ScriptRef::of_file(&path)?;
-    if found.blake3 != header.script.blake3 {
+    let path = script.map_or_else(|| header.script.resolve(recording), Path::to_path_buf);
+    let found = digest_of(&path)?;
+    if found != header.script.blake3 {
         bail!(
             "`{}` changed since it was recorded (recorded {}, found {}); \
              replay the recording with the script it was made from, or use `orno run --resume`",
             path.display(),
             header.script.blake3,
-            found.blake3,
+            found,
         );
     }
     let loaded = tokio::task::block_in_place(|| load_script_recorded(&path, &header.env))?;

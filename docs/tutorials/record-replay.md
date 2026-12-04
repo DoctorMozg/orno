@@ -92,7 +92,7 @@ jq -c '[.type, .node_id]' rec.ndjson
 ["call","summarizer#1"]
 ```
 
-The recording is one NDJSON line per finished call, written as each call ends, so a killed run still leaves a usable file. The header holds the format version, the script's path and BLAKE3 hash, the run id, the clock the script saw, and the declared `env`. Each `call` line holds the node id, a hash of the request, how the call settled, the tokens and cost charged, and every event the call emitted.
+The recording is one NDJSON line per finished call, written as each call ends, so a killed run still leaves a usable file. The header holds the format version, the script's path (relative to the recording, so the two can move together) and BLAKE3 hash, the run id, the clock the script saw, and the declared `env`. Each `call` line holds the node id, a hash of the request, how the call settled, the tokens and cost charged, and every event the call emitted.
 
 `orno run` creates the file with mode `0600` and refuses to overwrite one:
 
@@ -207,7 +207,7 @@ Commit the recording next to the pipeline. A change to the script fails the hash
 ## What a recording is tied to
 
 - **The script.** A BLAKE3 hash of the file is in the header. Replay fails if it differs. Resume doesn't check it, and instead compares each call.
-- **The request.** The hash covers the call's payload and its `agents` or `commands` entry from `plan()`, with secrets as handles. Change a prompt, a model, a system prompt, a tool list or a command's `argv`, and that call no longer matches.
+- **The request.** The hash covers the call's payload and its `agents` or `commands` entry from `plan()`, with secrets as handles. Change a prompt, a model, a system prompt, a tool list or a command's `argv`, and that call no longer matches. A call first takes the entry with its own node id. If that entry's hash differs, it takes the earliest unused entry with the same hash, because ids count calls in start order and a call started after an `await` inside `Promise.all` is numbered by which sibling finished first.
 - **The orno version.** The header carries a `format_version`, currently `1`.
 
 Re-record after changing the script, the agent configuration or crossing a format boundary.

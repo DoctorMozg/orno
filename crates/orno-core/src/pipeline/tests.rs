@@ -69,9 +69,22 @@ fn rejection(value: Value) -> String {
     json!({ "transport": "http", "url": "ftp://mcp.example" }),
     "scheme `ftp` not permitted"
 )]
+#[case::credentials_in_url(
+    json!({ "transport": "http", "url": "https://u:p@mcp.example" }),
+    "credentials"
+)]
 #[case::https_to_metadata_ip(
     json!({ "transport": "http", "url": "https://169.254.169.254/" }),
     "blocked range"
+)]
+#[case::auth_and_authorization_header(
+    json!({
+        "transport": "http",
+        "url": "https://mcp.example",
+        "auth": { "kind": "basic", "user": "u", "password": "p" },
+        "headers": { "Authorization": "Bearer x" },
+    }),
+    "either `auth` or an `Authorization` header, not both"
 )]
 fn bad_mcp_server_is_rejected_by_name(#[case] server: Value, #[case] needle: &str) {
     let err = rejection(spec(json!({}), json!({ "broken": server })));
@@ -401,12 +414,15 @@ mod endpoints {
     #[rstest]
     #[case::remote_http("http://api.example", "base_url")]
     #[case::bad_scheme("ftp://api.example", "scheme `ftp`")]
+    #[case::userinfo("https://u:s3cr3t@api.example/v1", "credentials")]
+    #[case::user_only("https://s3cr3t@api.example/v1", "credentials")]
     fn a_bad_base_url_is_rejected_without_quoting_it(#[case] url: &str, #[case] needle: &str) {
         let err = checks::check_endpoint("a", Some(url), &BTreeMap::new())
             .expect_err("url must be rejected")
             .to_string();
         assert!(err.contains("agent `a`") && err.contains(needle), "{err}");
         assert!(!err.contains(url), "the url may carry a secret: {err}");
+        assert!(!err.contains("s3cr3t"), "{err}");
     }
 
     #[test]

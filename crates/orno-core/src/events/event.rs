@@ -274,10 +274,8 @@ pub enum Event {
     NodeOutputTruncated {
         run_id: String,
         node_id: String,
-        /// Discriminator string mirroring `NodeKind`'s serde tag.
-        /// Always `"shell"` today (only shell nodes capture
-        /// subprocess output); carried for symmetry with the rest of
-        /// the per-node envelopes.
+        /// Always `"cmd"` today, since only commands capture subprocess
+        /// output; matches `node_kind` on the call's other envelopes.
         node_kind: String,
         /// `"stdout"` or `"stderr"`.
         stream: String,
@@ -312,13 +310,11 @@ pub enum Event {
     },
 }
 
-impl Event {
-    /// The node an event belongs to; `None` for run-level events (run
-    /// start and end, MCP server lifecycle). A subagent's events name the
-    /// node of the call that dispatched it.
-    #[must_use]
-    pub fn node_id(&self) -> Option<&str> {
-        match self {
+/// The `node_id` (or `parent_node_id`) field of an event, borrowed the way
+/// `$event` is; shared so the read and write accessors cannot drift.
+macro_rules! node_id_field {
+    ($event:expr) => {
+        match $event {
             Self::NodeStarted { node_id, .. }
             | Self::NodeFinished { node_id, .. }
             | Self::AgentIterationStarted { node_id, .. }
@@ -338,5 +334,20 @@ impl Event {
             | Self::SubagentDepthExceeded { parent_node_id, .. } => Some(parent_node_id),
             _ => None,
         }
+    };
+}
+
+impl Event {
+    /// The node an event belongs to; `None` for run-level events (run
+    /// start and end, MCP server lifecycle). A subagent's events name the
+    /// node of the call that dispatched it.
+    #[must_use]
+    pub fn node_id(&self) -> Option<&str> {
+        node_id_field!(self).map(String::as_str)
+    }
+
+    /// Mutable access to the field [`Event::node_id`] reads.
+    pub(crate) fn node_id_mut(&mut self) -> Option<&mut String> {
+        node_id_field!(self)
     }
 }

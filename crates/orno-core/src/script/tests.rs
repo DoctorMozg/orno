@@ -148,6 +148,31 @@ mod spec {
     }
 
     #[test]
+    fn a_secret_prefix_survives_into_the_spec() {
+        let body = format!(
+            "return {{ {BUDGET}, commands: {{ c: {{ argv: [\"true\"], \
+             env: {{ AUTH: secret(\"TOKEN\", {{ prefix: \"Bearer \" }}) }} }} }} }};"
+        );
+        let printed = plan_spec(&body)
+            .expect("valid")
+            .to_plan_value()
+            .expect("prints");
+        assert_eq!(
+            printed["commands"]["c"]["env"]["AUTH"],
+            json!({ "$secret": "TOKEN", "prefix": "Bearer " })
+        );
+    }
+
+    #[rstest]
+    #[case::not_a_string("{ prefix: 1 }", "prefix")]
+    #[case::unknown_option("{ suffix: \"x\" }", "suffix")]
+    fn bad_secret_options_fail_inside_plan(#[case] opts: &str, #[case] needle: &str) {
+        let err = plan_spec(&format!("secret(\"TOKEN\", {opts}); return {{}};"))
+            .expect_err("bad options");
+        assert!(err.contains(needle), "{err}");
+    }
+
+    #[test]
     fn undeclared_secret_fails_inside_plan() {
         let err = plan_spec("secret(\"NOPE\"); return {};").expect_err("undeclared");
         assert!(

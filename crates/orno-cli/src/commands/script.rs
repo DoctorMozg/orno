@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use orno_core::execution::masked_secrets;
 use orno_core::pipeline::PipelineSpec;
 use orno_core::script::{ScriptLimits, ScriptVm};
@@ -81,6 +81,12 @@ fn plan_loaded(
         .with_context(|| format!("running plan() of `{}`", path.display()))?;
     let spec = PipelineSpec::from_plan_value(value, &declared.secrets)
         .with_context(|| format!("validating the spec from `{}`", path.display()))?;
+    if !declared.exports_run {
+        bail!(
+            "`{}` does not export a `run` function; add `export async function run(ctx) {{ ... }}`",
+            path.display()
+        );
+    }
     Ok(LoadedScript {
         vm,
         spec,

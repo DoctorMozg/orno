@@ -89,6 +89,28 @@ fn env_can_come_from_the_process_or_an_env_file() {
 }
 
 #[test]
+fn inline_env_for_an_undeclared_name_is_refused() {
+    orno()
+        .args(["validate", &fixture("valid/pipeline.js"), "-e", "TICKET=1"])
+        .args(["-e", "TIKCET=1"])
+        .assert()
+        .failure()
+        .stderr(contains("TIKCET").and(contains("export const env")));
+}
+
+#[test]
+fn env_file_keys_the_script_does_not_declare_are_named_in_a_warning() {
+    let mut file = tempfile::NamedTempFile::new().expect("tempfile");
+    std::io::Write::write_all(&mut file, b"TICKET=1\nUNUSED_KEY=x\n").expect("write");
+    orno()
+        .args(["validate", &fixture("valid/pipeline.js"), "--env-file"])
+        .arg(file.path())
+        .assert()
+        .success()
+        .stderr(contains("UNUSED_KEY"));
+}
+
+#[test]
 fn missing_declared_env_names_the_variable() {
     orno()
         .args(["validate", &fixture("valid/pipeline.js")])
@@ -161,6 +183,41 @@ fn undeclared_secret_is_rejected() {
         .assert()
         .failure()
         .stderr(contains("MISSING").and(contains("not declared")));
+}
+
+#[test]
+fn a_pipeline_without_run_is_rejected() {
+    orno()
+        .args(["validate", &fixture("invalid/no_run.js")])
+        .assert()
+        .failure()
+        .stderr(contains("`run`"));
+}
+
+#[test]
+fn unknown_provider_is_rejected_with_the_known_list() {
+    orno()
+        .args(["validate", &fixture("invalid/unknown_provider.js")])
+        .assert()
+        .failure()
+        .stderr(
+            contains("agent `a`")
+                .and(contains("opneai"))
+                .and(contains("openrouter")),
+        );
+}
+
+#[test]
+fn file_tool_without_roots_is_rejected() {
+    orno()
+        .args(["validate", &fixture("invalid/read_without_roots.js")])
+        .assert()
+        .failure()
+        .stderr(
+            contains("agent `a`")
+                .and(contains("`Read`"))
+                .and(contains("roots")),
+        );
 }
 
 #[test]

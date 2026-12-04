@@ -35,21 +35,12 @@ pub(super) fn assemble_builtin_tools(
     tools
 }
 
-/// Resolve every sandbox of a pipeline against the directory of its file
-/// and locate `bwrap`. `None` when the spec declares no sandbox.
-pub(super) fn prepare_sandboxes(
-    spec: &mut PipelineSpec,
-    pipeline: &Path,
-) -> Result<Option<Arc<Bwrap>>> {
-    sandbox::prepare(spec.sandbox_sites(), pipeline_dir(pipeline), Bwrap::locate)
+/// Resolve every sandbox of a pipeline against the working directory, as
+/// `roots` and command paths are, and locate `bwrap`. `None` when the spec
+/// declares no sandbox.
+pub(super) fn prepare_sandboxes(spec: &mut PipelineSpec) -> Result<Option<Arc<Bwrap>>> {
+    sandbox::prepare(spec.sandbox_sites(), Path::new("."), Bwrap::locate)
         .context("the run needs a sandbox it cannot set up")
-}
-
-fn pipeline_dir(pipeline: &Path) -> &Path {
-    pipeline
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
 }
 
 /// The executors a run dispatches through: `shell` and the agent loop.

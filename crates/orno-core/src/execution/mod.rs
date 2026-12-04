@@ -9,7 +9,7 @@ pub use config::{DEFAULT_MAX_PARALLEL_CALLS, RunnerConfig};
 pub(crate) use failure::{render_error_chain, typed_agent_failure};
 pub use script_run::{
     OnMiss, ReplayTape, ScriptRef, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape,
-    TAPE_FORMAT_VERSION, TapeHeader, TapePhase, TapeRecorder, masked_secrets,
+    TAPE_FORMAT_VERSION, TapeHeader, TapePhase, TapeRecorder, digest_of, masked_secrets,
 };
 
 /// Generate a fresh run identifier in the form `run_<ULID>`.

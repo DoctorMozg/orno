@@ -7,9 +7,13 @@ use predicates::str::contains;
 use serde_json::Value;
 
 /// A script with one sandboxed command that writes `made.txt` into its `rw`
-/// directory. Paths are relative: they resolve against the script's directory.
+/// directory. Paths are relative: they resolve against the working directory.
 fn pipeline(dir: &std::path::Path) -> std::path::PathBuf {
     std::fs::create_dir(dir.join("out")).expect("mkdir");
+    script_in(dir)
+}
+
+fn script_in(dir: &std::path::Path) -> std::path::PathBuf {
     let path = dir.join("pipeline.js");
     std::fs::write(
         &path,
@@ -95,6 +99,31 @@ fn run_executes_the_command_inside_its_sandbox() {
     assert_eq!(last["event"]["output"], 0);
     assert_eq!(
         std::fs::read_to_string(dir.path().join("out/made.txt")).expect("written"),
+        "hello\n"
+    );
+}
+
+#[test]
+fn sandbox_paths_resolve_against_the_working_directory() {
+    let scripts = tempfile::tempdir().expect("tempdir");
+    let workspace = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(workspace.path().join("out")).expect("mkdir");
+    let script = script_in(scripts.path());
+
+    let output = orno()
+        .arg("run")
+        .arg(&script)
+        .current_dir(workspace.path())
+        .output()
+        .expect("run");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("out/made.txt")).expect("written"),
         "hello\n"
     );
 }

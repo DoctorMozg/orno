@@ -476,7 +476,7 @@
           "type": "boolean"
         },
         "ro": {
-          "description": "Paths mounted read-only. A relative path resolves against the\ndirectory of the pipeline file.",
+          "description": "Paths mounted read-only. A relative path resolves against the working\ndirectory, like `policy.roots`.",
           "type": "array",
           "default": [],
           "items": {
@@ -504,6 +504,13 @@
         "$secret": {
           "description": "Name declared in `export const secrets`.",
           "type": "string"
+        },
+        "prefix": {
+          "description": "Literal text put before the value, as in `Bearer <token>`.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false,
