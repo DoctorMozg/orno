@@ -133,6 +133,8 @@ once the first tagged release ships.
   exits mid-run stays unreaped until its group is killed at shutdown, so the
   kill cannot reach an unrelated process that reused its pid. On shutdown a
   server gets 1 s to exit after its stdin closes and 1 s after `SIGTERM`.
+  Shell nodes and the `Bash` tool follow the same order: the process group
+  is killed before the leader is reaped.
 - On FreeBSD, DragonFly and NetBSD, a symlink refused at open is a
   `Denied` tool error, as on Linux and macOS, not an I/O error.
 - `template_render_failed` keeps the MiniJinja cause in its `error` text.

@@ -4,7 +4,8 @@
 //! grandchild keeps running and keeps the inherited pipes open. The
 //! guard runs the child as a process-group leader (Unix) and SIGKILLs the
 //! whole group when the child exits or the guard is dropped (timeout,
-//! cancellation), and aborts its reader/writer tasks.
+//! cancellation), and aborts its reader/writer tasks. The leader is reaped
+//! only after that kill, so its pid cannot be reused by the time it lands.
 
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
@@ -58,6 +59,7 @@ pub(crate) struct ChildGuard {
     child: Child,
     stdin_payload: Option<String>,
     tasks: Vec<AbortHandle>,
+    /// `None` once the leader is reaped, after which a group kill is unsafe.
     #[cfg(unix)]
     pgid: Option<rustix::process::Pid>,
 }
@@ -124,18 +126,25 @@ impl ChildGuard {
         self.tasks.push(stdout_task.abort_handle());
         self.tasks.push(stderr_task.abort_handle());
 
-        let status = match limit {
-            Some(limit) => match tokio::time::timeout(limit, self.child.wait()).await {
-                Ok(status) => Some(status?),
-                Err(_elapsed) => None,
-            },
-            None => Some(self.child.wait().await?),
+        let timed_out = if let Some(limit) = limit {
+            tokio::time::timeout(limit, self.leader_exit())
+                .await
+                .is_err()
+        } else {
+            self.leader_exit().await;
+            false
         };
-        if status.is_none() {
+        if timed_out {
             self.child.start_kill()?;
         }
-        // The leader is gone (or killed); reap stragglers so they release the pipes.
+        // The leader is gone (or killed); stop stragglers so they release the pipes.
         self.kill_group();
+        let reaped = self.child.wait().await;
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+        let status = if timed_out { None } else { Some(reaped?) };
 
         let joined = tokio::time::timeout(PIPE_DRAIN_GRACE, async {
             tokio::join!(&mut stdout_task, &mut stderr_task)
@@ -163,6 +172,20 @@ impl ChildGuard {
             stderr,
             stdin_error,
         }))
+    }
+
+    /// Wait for the leader to exit. On Unix it stays unreaped where the
+    /// platform allows, so [`kill_group`](Self::kill_group) cannot hit a reused id.
+    async fn leader_exit(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid
+            && super::process_group::wait_exited_unreaped(pgid).await
+        {
+            return;
+        }
+        // Without `waitid` the exit can only be seen by reaping, and the
+        // reap error, if any, resurfaces from the `wait` that follows.
+        drop(self.child.wait().await);
     }
 
     #[cfg(unix)]

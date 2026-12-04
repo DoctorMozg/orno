@@ -366,25 +366,17 @@ async fn exited_within(child: &mut dyn ChildWrapper, limit: Duration) -> bool {
     }
 }
 
-/// `waitid` with `WNOWAIT` reports an exit and leaves the zombie in place.
-#[cfg(all(unix, not(target_os = "openbsd")))]
+/// Reports an exit without reaping. Where that is impossible (no `waitid`)
+/// the grace period is skipped.
+#[cfg(unix)]
 fn has_exited(child: &mut dyn ChildWrapper) -> bool {
-    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
-    let Some(pid) = child
+    use rustix::process::Pid;
+    child
         .id()
         .and_then(|raw| i32::try_from(raw).ok())
         .and_then(Pid::from_raw)
-    else {
-        return true;
-    };
-    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-    waitid(WaitId::Pid(pid), options).map_or(true, |status| status.is_some())
-}
-
-/// OpenBSD has no `waitid`, so it skips the grace period.
-#[cfg(target_os = "openbsd")]
-fn has_exited(_child: &mut dyn ChildWrapper) -> bool {
-    true
+        .and_then(crate::util::process_group::exited_unreaped)
+        .unwrap_or(true)
 }
 
 /// No process groups to kill off Unix, so reaping early is harmless.
