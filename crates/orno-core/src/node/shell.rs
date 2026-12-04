@@ -38,6 +38,8 @@ pub const DEFAULT_MAX_NODE_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 /// `env_clear()` to prevent API keys and MCP bearer tokens from leaking.
 const SAFE_ENV_VARS: &[&str] = &["PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL", "TERM"];
 
+/// [`NodeExecutor`] for `kind: shell` nodes: runs the command with a
+/// scrubbed environment and captures each output stream up to a cap.
 #[derive(Clone)]
 pub struct ShellExecutor {
     /// Per-stream capture cap. Shared with the engine's

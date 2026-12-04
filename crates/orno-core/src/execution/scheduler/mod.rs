@@ -111,6 +111,8 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Build an engine that emits events to `sink`, dispatches nodes through
+    /// `registry`, renders templates with `templates`, and applies `config`.
     #[must_use]
     pub fn new(
         sink: Arc<dyn EventSink>,

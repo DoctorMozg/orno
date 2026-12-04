@@ -4,9 +4,9 @@
 //! bounded-non-determinism guarantee in the strictness contract.
 //!
 //! Tape format: one JSON object per line with `{ "key", "seq", "outcome":
-//! { "kind": "ok"|"err", … } }`. Both successful responses and typed
-//! failures are recorded so a replayed run reproduces both branches of
-//! the original control flow. The request body is not stored: replay
+//! { "kind": "ok"|"err"|"cancelled", … } }`. Both successful responses and
+//! typed failures are recorded so a replayed run reproduces both branches
+//! of the original control flow. The request body is not stored: replay
 //! only needs the key to find the response, and a full message history
 //! per entry would make tapes grow quadratically.
 //!
@@ -66,7 +66,8 @@ pub struct TapeEntry {
     pub tools: Vec<OrnoChatTool>,
     /// Whether the call succeeded or failed, plus the recorded payload
     /// for that branch. `outcome.kind: "ok"` carries the response;
-    /// `outcome.kind: "err"` carries a typed `LlmFailure`.
+    /// `outcome.kind: "err"` carries a typed `LlmFailure`;
+    /// `outcome.kind: "cancelled"` carries nothing.
     pub outcome: TapeOutcome,
 }
 
@@ -93,6 +94,9 @@ pub enum TapeOutcome {
         /// Recorded failure classification.
         err: LlmFailure,
     },
+    /// The call was dropped before completing (node timeout or interrupt).
+    /// Replay holds the matching call open instead of answering it.
+    Cancelled {},
 }
 
 /// Tape key for `req`. `redactor` is `None` on replay, where the
@@ -120,6 +124,7 @@ impl RecordingTransport {
     /// `redactor` is applied to every recorded outcome and to the
     /// request before it is keyed. Pass `Arc::new(Redactor::default())`
     /// when recording in a context that has no secrets (e.g. tests).
+    #[must_use = "the tape file is created on disk; dropping the transport discards the recorder"]
     pub fn create(
         inner: Arc<dyn LlmTransport>,
         path: impl Into<std::path::PathBuf>,
@@ -187,23 +192,24 @@ impl LlmTransport for RecordingTransport {
         fields(llm.provider = %req.provider, llm.model = %req.model),
     )]
     async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
-        // The sequence number is taken before the call starts so it
-        // reflects call order, not completion order.
+        // The sequence number and the unseen tools are claimed before the
+        // call starts so they reflect call order. A call dropped mid-flight
+        // keeps both: the guard tombstones its slot, so later calls with the
+        // same key replay at the right seq and the tools still reach the tape.
         let key = tape_key(&req, Some(&self.redactor));
-        let seq = self.seq.next(&key);
-        let tools = self.unseen_tools(&req);
+        let pending = PendingEntry {
+            recorder: self,
+            seq: self.seq.next(&key),
+            key: Some(key),
+            tools: self.unseen_tools(&req),
+        };
 
         // Capture the inner result instead of `?`-ing it so a failed
         // call still lands on the tape. The original failure is
         // re-raised to the caller after the entry has been written.
         match self.inner.complete(req).await {
             Ok(res) => {
-                let entry = TapeEntry {
-                    key,
-                    seq,
-                    tools,
-                    outcome: TapeOutcome::Ok { res: res.clone() },
-                };
+                let entry = pending.finish(TapeOutcome::Ok { res: res.clone() });
                 self.write_entry(&entry)?;
                 Ok(res)
             },
@@ -213,12 +219,7 @@ impl LlmTransport for RecordingTransport {
                     &self.redactor,
                     RECORDED_API_BODY_EXCERPT_BYTES,
                 );
-                let entry = TapeEntry {
-                    key,
-                    seq,
-                    tools,
-                    outcome: TapeOutcome::Err { err: failure },
-                };
+                let entry = pending.finish(TapeOutcome::Err { err: failure });
                 // If the entry cannot be persisted (disk full, file
                 // vanished), surface the tape error rather than the
                 // original — the missing tape line is the more
@@ -233,6 +234,55 @@ impl LlmTransport for RecordingTransport {
                 }
                 Err(err)
             },
+        }
+    }
+}
+
+/// Tape slot claimed by an in-flight call. Dropping it before `finish`
+/// means the call's future was dropped, so it records a `Cancelled` entry.
+struct PendingEntry<'a> {
+    recorder: &'a RecordingTransport,
+    /// `None` once `finish` has taken the entry.
+    key: Option<String>,
+    seq: u32,
+    tools: Vec<OrnoChatTool>,
+}
+
+impl PendingEntry<'_> {
+    /// Disarm the guard and build the entry for the call's real outcome.
+    fn finish(mut self, outcome: TapeOutcome) -> TapeEntry {
+        TapeEntry {
+            key: self.key.take().unwrap_or_default(),
+            seq: self.seq,
+            tools: std::mem::take(&mut self.tools),
+            outcome,
+        }
+    }
+}
+
+impl Drop for PendingEntry<'_> {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let entry = TapeEntry {
+            key,
+            seq: self.seq,
+            tools: std::mem::take(&mut self.tools),
+            outcome: TapeOutcome::Cancelled {},
+        };
+        tracing::debug!(
+            seq = entry.seq,
+            "LLM call dropped before completing; recording tombstone"
+        );
+        // Drop cannot return an error, and this can run during runtime
+        // shutdown, so a failed write is only reported.
+        if let Err(error) = self.recorder.write_entry(&entry) {
+            tracing::warn!(
+                %error,
+                file.path = %self.recorder.tape.path().display(),
+                "failed to record cancelled LLM call; replay will miss it",
+            );
         }
     }
 }
@@ -278,7 +328,7 @@ mod tests {
             assert!(entry.key.starts_with("openai:gpt-5:"), "{}", entry.key);
             match entry.outcome {
                 TapeOutcome::Ok { res } => assert!(!res.content.is_empty()),
-                TapeOutcome::Err { err } => panic!("dummy transport must not fail: {err:?}"),
+                other => panic!("dummy transport must only record Ok: {other:?}"),
             }
         }
     }
@@ -556,6 +606,76 @@ mod tests {
             .collect();
         assert_eq!(entries[0].tools.len(), 1);
         assert!(entries[1].tools.is_empty(), "already recorded");
+    }
+
+    #[tokio::test]
+    async fn cancelled_call_records_tombstone_and_keeps_later_seq() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::Duration;
+
+        /// The first call never completes; later calls answer "second".
+        struct PendingFirst {
+            calls: AtomicU32,
+        }
+        #[async_trait]
+        impl LlmTransport for PendingFirst {
+            async fn complete(&self, _req: LlmRequest) -> Result<LlmResponse, LlmError> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(LlmResponse {
+                    content: "second".into(),
+                    finish_reason: Some("stop".into()),
+                    usage: None,
+                    tool_calls: Vec::new(),
+                })
+            }
+        }
+
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let path = tmp_dir.path().join("tape.ndjson");
+        let rec = RecordingTransport::create(
+            Arc::new(PendingFirst {
+                calls: AtomicU32::new(0),
+            }),
+            &path,
+            Arc::new(Redactor::default()),
+        )
+        .unwrap();
+        let req = || {
+            LlmRequest::from_prompt("openai", "gpt-5", "p").with_tools(vec![OrnoChatTool {
+                name: "mcp_fs_read".into(),
+                description: "Read".into(),
+                schema: serde_json::json!({"type": "object"}),
+            }])
+        };
+
+        tokio::time::timeout(Duration::from_millis(20), rec.complete(req()))
+            .await
+            .expect_err("precondition: first call never completes");
+        rec.complete(req()).await.unwrap();
+        rec.flush().unwrap();
+        drop(rec);
+
+        let mut entries: Vec<TapeEntry> = crate::util::read_tape(&path).unwrap();
+        entries.sort_by_key(|e| e.seq);
+        assert_eq!(entries.len(), 2, "dropped call must leave a tombstone");
+        assert_eq!(entries[0].key, entries[1].key);
+        assert_eq!(entries[0].seq, 0);
+        assert!(
+            matches!(entries[0].outcome, TapeOutcome::Cancelled {}),
+            "{:?}",
+            entries[0].outcome,
+        );
+        // The tools first seen on the dropped call are not repeated later,
+        // so only the tombstone can carry them for `orno replay`.
+        assert_eq!(entries[0].tools.len(), 1);
+        assert_eq!(entries[1].seq, 1);
+        assert!(
+            matches!(&entries[1].outcome, TapeOutcome::Ok { res } if res.content == "second"),
+            "{:?}",
+            entries[1].outcome,
+        );
     }
 
     #[tokio::test]

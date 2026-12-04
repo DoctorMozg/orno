@@ -9,13 +9,17 @@
 //! buffer, which downstream templates read, so the inner handler runs
 //! again to reapply it. Recorded failures replay from the tape without
 //! touching state.
+//!
+//! A `ToolTapeOutcome::Cancelled` entry marks a call the recorded run
+//! dropped (node timeout or interrupt). Replay holds that call open forever,
+//! so the node's own `timeout:` reproduces the recorded outcome.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tracing::{debug, instrument};
+use tracing::{debug, info, instrument};
 
 use super::record::{ToolTapeEntry, ToolTapeOutcome, tool_tape_key};
 use super::{ToolEffect, ToolHandler, ToolInvocation};
@@ -47,6 +51,7 @@ impl ReplayToolHandler {
     /// Load entries from a tape file. A corrupt line aborts with an
     /// `io::Error` naming the file and line so a half-read tape cannot
     /// silently replay stale data.
+    #[must_use = "dropping the loaded handler discards the tape"]
     pub fn load(
         inner: Arc<dyn ToolHandler>,
         path: impl AsRef<Path>,
@@ -56,6 +61,7 @@ impl ReplayToolHandler {
 
     /// Build a handler from entries already in memory, such as a replay
     /// bundle. Two entries claiming one `(key, seq)` slot are an error.
+    #[must_use = "dropping the built handler discards the entries"]
     pub fn from_entries(
         inner: Arc<dyn ToolHandler>,
         entries: Vec<ToolTapeEntry>,
@@ -90,6 +96,10 @@ impl ToolHandler for ReplayToolHandler {
                 "tool tape miss for key `{key}` — was this call recorded?"
             ))),
         })?;
+        if matches!(outcome, ToolTapeOutcome::Cancelled {}) {
+            info!("recorded tool call was cancelled; holding replayed call open");
+            return std::future::pending().await;
+        }
         if self.inner.effect() == ToolEffect::ContextSelf
             && matches!(outcome, ToolTapeOutcome::Ok { .. })
         {
@@ -610,5 +620,71 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(*buf.lock().unwrap(), json!({}));
+    }
+
+    /// Never completes. Named "Echo" so its tape keys match `EchoHandler`,
+    /// which answers instantly if replay wrongly falls through to it.
+    #[derive(Debug)]
+    struct PendingEcho;
+
+    #[async_trait]
+    impl ToolHandler for PendingEcho {
+        fn name(&self) -> &str {
+            "Echo"
+        }
+        fn description(&self) -> &str {
+            "never answers"
+        }
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::ReadOnly
+        }
+        async fn invoke(
+            &self,
+            _inv: ToolInvocation<'_>,
+            _args: Value,
+        ) -> Result<String, ToolError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_tool_call_tombstone_round_trip() {
+        let limit = std::time::Duration::from_millis(20);
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let path = tmp_dir.path().join("tape.ndjson");
+        let rec = RecordingToolHandler::create(
+            Arc::new(PendingEcho),
+            &path,
+            Arc::new(Redactor::default()),
+        )
+        .unwrap();
+
+        tokio::time::timeout(
+            limit,
+            rec.invoke(ToolInvocation::for_test("c1"), json!({"x": 1})),
+        )
+        .await
+        .expect_err("precondition: inner tool never completes");
+        rec.flush().unwrap();
+        drop(rec);
+
+        let entries: Vec<ToolTapeEntry> = read_tape(&path).unwrap();
+        assert_eq!(entries.len(), 1, "dropped call must leave a tombstone");
+        assert_eq!(entries[0].seq, 0);
+        assert_eq!(entries[0].outcome, ToolTapeOutcome::Cancelled {});
+
+        let replay = ReplayToolHandler::load(Arc::new(EchoHandler), &path).unwrap();
+        let replayed = tokio::time::timeout(
+            limit,
+            replay.invoke(ToolInvocation::for_test("c1"), json!({"x": 1})),
+        )
+        .await;
+        assert!(
+            replayed.is_err(),
+            "cancelled call must stall, got {replayed:?}"
+        );
     }
 }
