@@ -354,11 +354,10 @@ fn render_value(
     }
 }
 
-/// Cheap pre-check — skip the render call when the source obviously
-/// has no template tags. MiniJinja parses literal strings cleanly, so
-/// this is purely a perf hint, not a correctness gate.
+/// Cheap pre-check — skip the render call when the source has no
+/// expression, statement, or comment tags; a missed tag reaches its consumer unrendered.
 pub(super) fn looks_templated(s: &str) -> bool {
-    s.contains("{{") || s.contains("{%")
+    s.contains("{{") || s.contains("{%") || s.contains("{#")
 }
 
 #[cfg(test)]
@@ -403,6 +402,13 @@ mod tests {
         engine.render("c", "literal", &json!({})).expect("renders");
         let inner = engine.inner.lock().expect("mutex");
         assert_eq!(inner.cache.len(), 3);
+    }
+
+    // A comment-only value must still go through MiniJinja so `{# … #}`
+    // is stripped instead of reaching the shell or server config verbatim.
+    #[test]
+    fn comment_only_template_is_detected() {
+        assert!(looks_templated("{# note #}"));
     }
 
     #[test]

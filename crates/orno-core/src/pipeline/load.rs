@@ -356,9 +356,76 @@ mod tests {
         p.mcp_servers.insert("fs".to_string(), stdio_mcp_server());
         p.agents.insert(
             "a".to_string(),
-            agent_config(vec!["mcp.fs.*".to_string()], false, true),
+            agent_config(vec!["mcp.fs.*".to_string()], true, true),
         );
         assert!(validate(&p).is_ok());
+    }
+
+    fn pipeline_with_mcp_agent(tool: &str, policy: AgentPolicy) -> Pipeline {
+        let mut p = pipeline(vec![shell_node("n", &[])]);
+        p.mcp_servers.insert("srv".to_string(), stdio_mcp_server());
+        p.agents.insert(
+            "a".to_string(),
+            agent_config_with_policy(vec![tool.to_string()], policy),
+        );
+        p
+    }
+
+    // MCP tools run out of process with unknown effects, so the load-time
+    // gate treats them like Bash: both flags must be granted.
+    #[rstest::rstest]
+    #[case::neither(false, false, &["2 errors:", "requires mutations but allow_mutations is false", "requires network but allow_network is false"])]
+    #[case::mutations_only(true, false, &["requires network but allow_network is false"])]
+    #[case::network_only(false, true, &["requires mutations but allow_mutations is false"])]
+    #[case::both(true, true, &[])]
+    fn mcp_tool_requires_mutations_and_network(
+        #[case] mutations: bool,
+        #[case] network: bool,
+        #[case] expected: &[&str],
+    ) {
+        let p = pipeline_with_mcp_agent("mcp.srv.x", base_policy(mutations, network));
+        if expected.is_empty() {
+            assert!(validate(&p).is_ok(), "{:?}", validate(&p));
+            return;
+        }
+        let msg = validation_message(&p);
+        for needle in expected {
+            assert!(msg.contains(needle), "expected `{needle}` in: {msg}");
+        }
+        assert!(
+            msg.contains("`mcp.srv.x`"),
+            "error should name the tool: {msg}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::empty_tool("mcp.srv.")]
+    #[case::empty_server("mcp..x")]
+    fn mcp_reference_with_empty_segment_rejected(#[case] tool: &str) {
+        let p = pipeline_with_mcp_agent(tool, base_policy(true, true));
+        let msg = validation_message(&p);
+        assert!(msg.contains("not a valid mcp tool reference"), "{msg}");
+    }
+
+    #[test]
+    fn mcp_dotted_tool_name_accepted() {
+        let p = pipeline_with_mcp_agent("mcp.srv.a.b", base_policy(true, true));
+        assert!(validate(&p).is_ok(), "{:?}", validate(&p));
+    }
+
+    #[rstest::rstest]
+    #[case::roots(|p: &mut AgentPolicy| p.roots = vec!["/w".into()])]
+    #[case::allowed_domains(|p: &mut AgentPolicy| p.allowed_domains = vec!["x.test".to_string()])]
+    fn mcp_with_roots_or_domains_warns(#[case] scope: fn(&mut AgentPolicy)) {
+        let mut policy = base_policy(true, true);
+        scope(&mut policy);
+        let p = pipeline_with_mcp_agent("mcp.srv.x", policy);
+        let warnings = checks::warnings(&p);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("agent `a`") && warnings[0].contains("out of process"),
+            "{warnings:?}"
+        );
     }
 
     #[test]

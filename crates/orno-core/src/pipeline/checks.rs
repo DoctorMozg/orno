@@ -9,11 +9,13 @@ use serde_json::Value;
 
 use crate::agent::loop_agent::wire_name_from_yaml;
 use crate::error::PipelineError;
-use crate::tool::builtin_effect;
 use crate::tool::net_guard::{is_blocked_ip, literal_ip};
+use crate::tool::{ToolEffect, builtin_effect};
 
 use super::graph::DepGraph;
-use super::schema::{AgentConfig, McpServerConfig, Node, NodeKind, OnHistoryOverflow, Pipeline};
+use super::schema::{
+    AgentConfig, AgentPolicy, McpServerConfig, Node, NodeKind, OnHistoryOverflow, Pipeline,
+};
 use super::template::{TemplateEngine, looks_templated};
 
 /// Check an MCP server declaration after its templates were rendered.
@@ -263,23 +265,7 @@ fn validate_tool(
     errors: &mut Vec<String>,
 ) {
     if let Some(effect) = builtin_effect(tool) {
-        let policy = &config.policy;
-        // Silent runtime denials become explicit validation failures.
-        if effect.requires_mutations() && !policy.allow_mutations {
-            errors.push(format!(
-                "agent `{agent}` allowed_tools: `{tool}` requires mutations but allow_mutations is false"
-            ));
-        }
-        if effect.requires_network() && !policy.allow_network {
-            errors.push(format!(
-                "agent `{agent}` allowed_tools: `{tool}` requires network but allow_network is false"
-            ));
-        }
-        if effect.requires_context_writes() && !policy.allow_context_writes {
-            errors.push(format!(
-                "agent `{agent}` allowed_tools: `{tool}` requires context writes but allow_context_writes is false"
-            ));
-        }
+        check_effect(agent, tool, effect, &config.policy, errors);
     } else if let Some(child_name) = tool.strip_prefix("subagent.") {
         match pipeline.agents.get(child_name) {
             Some(child) => validate_compose_down(agent, config, child_name, child, errors),
@@ -289,13 +275,24 @@ fn validate_tool(
         }
     } else if let Some(rest) = tool.strip_prefix("mcp.") {
         match rest.split_once('.') {
-            Some((server, _)) if !pipeline.mcp_servers.contains_key(server) => {
-                errors.push(format!(
-                    "agent `{agent}` allowed_tools: `{tool}` references undeclared MCP server `{server}`"
-                ));
+            Some((server, name)) if !server.is_empty() && !name.is_empty() => {
+                if pipeline.mcp_servers.contains_key(server) {
+                    // The server runs out of process, so its effects are unknown
+                    // and gated like Bash.
+                    check_effect(
+                        agent,
+                        tool,
+                        ToolEffect::MutationsAndNetwork,
+                        &config.policy,
+                        errors,
+                    );
+                } else {
+                    errors.push(format!(
+                        "agent `{agent}` allowed_tools: `{tool}` references undeclared MCP server `{server}`"
+                    ));
+                }
             },
-            Some(_) => {},
-            None => errors.push(format!(
+            _ => errors.push(format!(
                 "agent `{agent}` allowed_tools: `{tool}` is not a valid mcp tool reference \
                  (expected `mcp.<server>.<tool>` or `mcp.<server>.*`)"
             )),
@@ -303,6 +300,31 @@ fn validate_tool(
     } else {
         errors.push(format!(
             "agent `{agent}` allowed_tools: `{tool}` is not a known builtin, subagent reference, or mcp tool"
+        ));
+    }
+}
+
+// Silent runtime denials become explicit validation failures.
+fn check_effect(
+    agent: &str,
+    tool: &str,
+    effect: ToolEffect,
+    policy: &AgentPolicy,
+    errors: &mut Vec<String>,
+) {
+    if effect.requires_mutations() && !policy.allow_mutations {
+        errors.push(format!(
+            "agent `{agent}` allowed_tools: `{tool}` requires mutations but allow_mutations is false"
+        ));
+    }
+    if effect.requires_network() && !policy.allow_network {
+        errors.push(format!(
+            "agent `{agent}` allowed_tools: `{tool}` requires network but allow_network is false"
+        ));
+    }
+    if effect.requires_context_writes() && !policy.allow_context_writes {
+        errors.push(format!(
+            "agent `{agent}` allowed_tools: `{tool}` requires context writes but allow_context_writes is false"
         ));
     }
 }
@@ -358,7 +380,7 @@ fn validate_compose_down(
 pub fn warnings(pipeline: &Pipeline) -> Vec<String> {
     // Domain lists under `allow_network=false` never apply until a later
     // flag flip, so surface them as a possible mistake.
-    pipeline
+    let unused_domains = pipeline
         .agents
         .iter()
         .filter(|(_, c)| {
@@ -370,8 +392,23 @@ pub fn warnings(pipeline: &Pipeline) -> Vec<String> {
                 "agent `{name}`: allowed_domains/blocked_domains is set but \
                  allow_network=false — the domain list will never apply"
             )
+        });
+    // Roots and domain allow-lists only bind builtins, which users may
+    // wrongly assume also confines MCP servers.
+    let unscoped_mcp = pipeline
+        .agents
+        .iter()
+        .filter(|(_, c)| {
+            c.allowed_tools.iter().any(|t| t.starts_with("mcp."))
+                && (!c.policy.roots.is_empty() || !c.policy.allowed_domains.is_empty())
         })
-        .collect()
+        .map(|(name, _)| {
+            format!(
+                "agent `{name}` lists MCP tools but declares `roots`/`allowed_domains`; \
+                 MCP servers run out of process and only URLs in their arguments are gated"
+            )
+        });
+    unused_domains.chain(unscoped_mcp).collect()
 }
 
 /// Compile every template string once and check `nodes.<id>` reads
