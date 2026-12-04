@@ -43,15 +43,15 @@ export const env = ["PR_NUMBER", "BASE_REF"];
 const REPO_ROOT = ".";
 ```
 
-`PR_NUMBER` and `BASE_REF` are the environment names the script may read, as `ctx.env.PR_NUMBER` and `ctx.env.BASE_REF`. `BASE_REF` is the branch the PR targets, such as `origin/main`. `REPO_ROOT` is a plain JavaScript constant: `.` is the directory you run `orno` from, so run it from the root of the checkout under review. There's no templating layer: the script builds its prompts with template literals.
+`PR_NUMBER` and `BASE_REF` are the environment names the script may read, as `ctx.env.PR_NUMBER` and `ctx.env.BASE_REF`. `BASE_REF` is the branch the PR targets, such as `origin/main`. `REPO_ROOT` is a plain JavaScript constant: `.` is the directory you run `orno` from, so run it from the root of the checkout under review. There's no templating layer. The prompts live in `examples/pr-review/prompts/*.md` with `${name}` placeholders, and a six-line `prompt(path, vars)` helper reads one with `file()` and fills it in, throwing on a name with no value. See [Prompts in files](../reference/pipeline-js.md#prompts-in-files).
 
 The three lenses share a shape, so the file builds them with a small helper:
 
 ```js
-const lens = (system, limits) => ({
+const lens = (name, limits) => ({
   model: "anthropic/claude-sonnet-4.5",
   provider: "openrouter",
-  system: `${system}\n\n${LENS_REPLY}`,
+  system: `${prompt(`prompts/${name}.md`)}\n\n${prompt("prompts/lens-reply.md")}`,
   allowed_tools: ["Read"],
   policy: {
     ...limits,
@@ -72,7 +72,7 @@ Next comes the parent, declared in full:
 pr_reviewer: {
   model: "anthropic/claude-sonnet-4.5",
   provider: "openrouter",
-  system: `You are a lead PR reviewer. ...`,
+  system: prompt("prompts/reviewer.md"),
   output_schema: VERDICT_SCHEMA,
   allowed_tools: [
     "subagent.security_lens",
@@ -100,7 +100,7 @@ export async function run(ctx) {
   if (!diff.ok) throw new Error(`git diff failed: ${diff.stderr}`);
 
   const review = await ctx.agent.pr_reviewer(
-    `Review PR #${PR_NUMBER} against ${BASE_REF}. ...`,
+    prompt("prompts/task.md", { PR_NUMBER, BASE_REF }),
     { input: diff.stdout },
   );
   return review.json;
@@ -140,7 +140,11 @@ A reviewer reading this knows the upper bound before anything runs. The lenses r
 
 ## Step 4: Walk the compose-down rule
 
-Copy the pipeline and change `lens()` so the lenses may edit files:
+Copy the pipeline inside its own directory, so `prompts/` still resolves, and change `lens()` so the lenses may edit files:
+
+```bash
+cd examples/pr-review && cp pipeline.js pr-mut.js
+```
 
 ```js
 allowed_tools: ["Read", "Edit"],
@@ -177,6 +181,12 @@ error: validating the spec from `pr-depth.js`: pipeline validation failed: 3 err
 `max_subagent_depth` counts the delegation levels still available below an agent, not an absolute depth. With `1`, the parent can call a lens, and a lens must declare at most `0`. To let a lens delegate to its own helper, raise the parent to `2`, the lens to `1`, and give the helper `0`.
 
 If an agent that declares `max_subagent_depth: 0` still issues a subagent call at runtime, orno emits `subagent_depth_exceeded` and returns a denial to it as a tool result. The denial is non-terminal: the agent decides what to do next.
+
+When you're done, delete the copies and go back to the orno root:
+
+```bash
+rm pr-mut.js pr-depth.js && cd ../..
+```
 
 ## Step 5: Dry-run offline
 

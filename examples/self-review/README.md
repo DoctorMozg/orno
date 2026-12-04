@@ -22,8 +22,10 @@ the pipeline shape.
   the strictness dimensions on the lowest-privilege agent shape.
 - **Trusted vs. untrusted input separation**: the pipeline and rubric come
   from a trusted-master checkout. The PR head being reviewed sits at
-  `PR_REPO`, which is also the agent's `roots`. `file("guidelines.md")` in
-  `plan()` reads the rubric from the directory of the trusted pipeline.
+  `PR_REPO`, which is also the agent's `roots`. The prompts in `prompts/*.md`
+  and the rubric in `guidelines.md` are read with `file()` from the directory
+  of the trusted pipeline, and the rubric fills the system prompt's `${RUBRIC}`
+  placeholder.
 - **`stdin`** on a command call to persist agent output without shell
   expansion over LLM-generated content.
 - **`export const env`** to pull workflow inputs into `plan()` and `run()`.

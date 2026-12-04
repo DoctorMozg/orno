@@ -9,6 +9,7 @@ A single agent equipped with the full builtin set plus two MCP servers. Demonstr
 - Stdio MCP server whose `env` takes a secret handle (`GITHUB_TOKEN: secret("GITHUB_TOKEN")`).
 - `export const env` for visible inputs and `export const secrets` for credential routing.
 - A command fetching the failing CI log, then an agent call consuming it.
+- System and task prompts in `prompts/*.md`, filled with `MAX_RERUNS`, the report path and the env inputs by a small `prompt(path, vars)` helper.
 
 ## Inputs
 

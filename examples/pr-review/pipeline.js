@@ -3,13 +3,22 @@
 // findings into a single verdict object.
 // Run from the root of the checkout under review; BASE_REF is the branch the
 // PR targets, e.g. `origin/main`.
+import { file } from "orno";
+
 export const env = ["PR_NUMBER", "BASE_REF"];
 
 const REPO_ROOT = ".";
 
-const LENS_REPLY = `Return findings as a JSON array of
-  { severity, file, line_range, finding, suggestion }.
-Return [] if nothing found. No prose outside the array.`;
+// Prompts live in prompts/*.md with `${name}` placeholders; a name with no
+// value throws, so a typo fails the run instead of sending "undefined".
+function prompt(path, vars = {}) {
+  return file(path)
+    .trimEnd()
+    .replace(/\$\{(\w+)\}/g, (_, name) => {
+      if (!(name in vars)) throw new Error(`${path}: no value for \${${name}}`);
+      return String(vars[name]);
+    });
+}
 
 const VERDICT_SCHEMA = {
   type: "object",
@@ -36,10 +45,10 @@ const VERDICT_SCHEMA = {
 };
 
 // Lenses are read-only and jailed to the checkout; the parent only delegates.
-const lens = (system, limits) => ({
+const lens = (name, limits) => ({
   model: "anthropic/claude-sonnet-4.5",
   provider: "openrouter",
-  system: `${system}\n\n${LENS_REPLY}`,
+  system: `${prompt(`prompts/${name}.md`)}\n\n${prompt("prompts/lens-reply.md")}`,
   allowed_tools: ["Read"],
   policy: {
     ...limits,
@@ -58,16 +67,7 @@ export function plan() {
       pr_reviewer: {
         model: "anthropic/claude-sonnet-4.5",
         provider: "openrouter",
-        system: `You are a lead PR reviewer. You do not read code directly — you
-delegate to specialist lens subagents (security, performance, docs)
-and synthesize their findings.
-
-For each lens, call its subagent with a prompt that lists the changed
-files by their repo-relative paths, exactly as the diff names them, and
-says what to focus on. Do not paste the diff into the prompt: the lens
-reads the files itself. After all three return, produce a
-single verdict by calling \`Respond\` with a verdict and the findings
-sorted by severity.`,
+        system: prompt("prompts/reviewer.md"),
         // The verdict arrives validated in `result.json`, so run() never
         // parses model text.
         output_schema: VERDICT_SCHEMA,
@@ -88,26 +88,21 @@ sorted by severity.`,
           on_parse_error: "retry_once",
         },
       },
-      security_lens: lens(
-        `You are a security reviewer. Read the files mentioned in the prompt
-and look for: injection (SQL, command, XSS), auth bypass, secret
-exposure in logs/responses, unsafe deserialization, SSRF, IDOR,
-path traversal, open redirects, weak crypto, rate-limit gaps.`,
-        { max_iterations: 12, max_total_tokens: 40000, max_tool_calls: 40 },
-      ),
-      performance_lens: lens(
-        `You are a performance reviewer. Read the files mentioned in the
-prompt and look for: N+1 queries, blocking I/O in async contexts,
-missing DB indexes on new queries, O(n^2) where O(n) is achievable,
-unnecessary allocations in hot paths, inefficient serialization.`,
-        { max_iterations: 12, max_total_tokens: 40000, max_tool_calls: 40 },
-      ),
-      docs_lens: lens(
-        `You are a documentation reviewer. Check whether public API changes
-update docstrings, README entries, and inline comments for non-obvious
-decisions. Missing docs on newly public items is a finding.`,
-        { max_iterations: 12, max_total_tokens: 40000, max_tool_calls: 40 },
-      ),
+      security_lens: lens("security", {
+        max_iterations: 12,
+        max_total_tokens: 40000,
+        max_tool_calls: 40,
+      }),
+      performance_lens: lens("performance", {
+        max_iterations: 12,
+        max_total_tokens: 40000,
+        max_tool_calls: 40,
+      }),
+      docs_lens: lens("docs", {
+        max_iterations: 12,
+        max_total_tokens: 40000,
+        max_tool_calls: 40,
+      }),
     },
     commands: {
       collect_diff: { argv: ["git", "diff", "--unified=3"] },
@@ -121,12 +116,7 @@ export async function run(ctx) {
   if (!diff.ok) throw new Error(`git diff failed: ${diff.stderr}`);
 
   const review = await ctx.agent.pr_reviewer(
-    `Review PR #${PR_NUMBER} against ${BASE_REF}.
-
-Delegate one call each to security_lens, performance_lens, and
-docs_lens. Scope each subagent's prompt to the files that appear in
-the diff. Collect their JSON arrays and synthesize them into the
-verdict through \`Respond\`.`,
+    prompt("prompts/task.md", { PR_NUMBER, BASE_REF }),
     { input: diff.stdout },
   );
   return review.json;

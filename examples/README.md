@@ -1,6 +1,6 @@
 # Example pipelines
 
-Each subdirectory holds one runnable orno pipeline plus any artifacts (scripts, READMEs) that example needs. Pipelines are named `pipeline.js` so the path stays uniform: `examples/<name>/pipeline.js`.
+Each subdirectory holds one runnable orno pipeline plus any artifacts (prompts, scripts, READMEs) that example needs. Pipelines are named `pipeline.js` so the path stays uniform: `examples/<name>/pipeline.js`.
 
 | Example                                              | Surface exercised                                                                                                            | LLM-key required to run live |
 | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
@@ -45,10 +45,14 @@ examples/
   hello/
     pipeline.js
     README.md
+  pr-review/
+    pipeline.js
+    prompts/          # reviewer.md, task.md, ... with ${name} placeholders
+    README.md
   mcp-http-demo/
     pipeline.js
     README.md
     record-replay.sh
 ```
 
-To add an example, create a folder here and name the pipeline `pipeline.js`. Write a short README covering the surface exercised and the inputs needed, then add a row to the table above.
+To add an example, create a folder here and name the pipeline `pipeline.js`. Prompts longer than a line or two go in `prompts/*.md`, read with `file()` and filled in JS. See [Prompts in files](../docs/reference/pipeline-js.md#prompts-in-files). Write a short README covering the surface exercised and the inputs needed, then add a row to the table above.

@@ -369,7 +369,41 @@ import { file, secret, fence } from "orno";
 | `secret(name)`    | handle   | See [secrets](#secrets).                                                                           |
 | `fence(text)`     | string   | See below.                                                                                         |
 
-`file` canonicalizes the path first, so absolute paths, `..` and symlinks that leave the directory throw. It is meant for `plan()` (system prompts, schemas).
+`file` canonicalizes the path first, so absolute paths, `..` and symlinks that leave the directory throw. It works at module load, in `plan()` and in `run()`.
+
+### Prompts in files
+
+orno has no template engine. To keep a long prompt out of the script, put it in a Markdown file next to the pipeline, mark the gaps with `${name}`, and fill them in JS. `prompts/task.md`:
+
+```markdown
+Review PR #${PR_NUMBER} against ${BASE_REF}.
+Collect the lenses' findings and answer through `Respond`.
+```
+
+`pipeline.js`:
+
+```js
+import { file } from "orno";
+
+function prompt(path, vars = {}) {
+  return file(path)
+    .trimEnd()
+    .replace(/\$\{(\w+)\}/g, (_, name) => {
+      if (!(name in vars)) throw new Error(`${path}: no value for \${${name}}`);
+      return String(vars[name]);
+    });
+}
+
+export async function run(ctx) {
+  const { PR_NUMBER, BASE_REF } = ctx.env;
+  const review = await ctx.agent.pr_reviewer(prompt("prompts/task.md", { PR_NUMBER, BASE_REF }));
+  // ...
+}
+```
+
+The `${name}` syntax matches the template literals it replaces, so a prompt moves between the script and a file unchanged. A name with no value throws, so a typo fails the run instead of sending `undefined`. Values are inserted once and not scanned again, so a diff or rubric that contains `${...}` stays as written. Call `prompt()` in `plan()` for system prompts and in `run()` for per-call prompts; `examples/pr-review`, `flaky-test-triage`, `release-notes`, `commit-digest` and `self-review` all do it this way.
+
+A recording checks the script by hash but not the files it reads. An edited prompt file changes the request hash, so `orno replay` ends with `replay_miss` at the first call that sends it.
 
 ### fence
 

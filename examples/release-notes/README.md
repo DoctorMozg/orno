@@ -9,6 +9,7 @@ Writes release notes for the commits between two git tags in three steps: a comm
 - Per-agent policy separation: `issue_enricher` is networked and read-only, and `notes_synthesizer` is mutating and offline.
 - A tight `allowed_domains: ["api.github.com"]` on the enricher.
 - Passing one step's output to the next through `{ input }`, which fences it as untrusted data.
+- Four prompts in `prompts/*.md` with `${name}` placeholders, read with `file()` in both `plan()` and `run()`.
 
 ## Inputs
 

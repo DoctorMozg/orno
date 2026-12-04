@@ -21,6 +21,7 @@ Migrating a pipeline:
 | `needs:` | `await` order; `Promise.all` for parallel calls |
 | `{{ nodes.x.output }}` | the call's result: `.text`, `.json`, `.state`, `.usage`; a command gives `.stdout`, `.stderr`, `.exit_code` |
 | `vars:` and `{{ vars.x }}` | plain JS constants and template literals |
+| a prompt kept in a file with `{{ x }}` | `file("prompts/x.md")` with `${x}` placeholders, filled by a few lines of JS (see [Prompts in files](docs/reference/pipeline-js.md#prompts-in-files)) |
 | `pass_env:` and `{{ env.X }}` | `export const env = ["X"]` and `ctx.env.X` |
 | `secrets:` and `{{ secrets.X }}` | `export const secrets = ["X"]` and `secret("X")` in credential fields |
 | `--record-tape`, `--replay-tape`, `--record-tool-tape`, `--replay-tool-tape`, `--record-bundle` | `--record <file>`, `--resume <file>` and `orno replay <file>` |

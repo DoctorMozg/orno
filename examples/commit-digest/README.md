@@ -8,6 +8,7 @@ A weekly commit digest pipeline that exercises every builtin tool handler at lea
 - Subagent delegation: parent calls `subagent.contributor_vibes` (depth 1, then no recursion).
 - Three commands gather evidence in parallel (`Promise.all`): `recent_commits`, `working_tree` and `current_date`, next to `seed_tracker`. The status writer then runs, then the `next_steps` agent, and the `write_next_steps` command persists its output through `stdin`.
 - `roots: ["."]` for the file tools, with `unconfined_shell: true` acknowledging that `Bash` escapes both `roots` and `allowed_domains`.
+- Prompts in `prompts/*.md`, read with `file()` and filled by a small `prompt(path, vars)` helper.
 - A `seed_tracker` command that prepares the tracker file with a sentinel line so the agent's `Edit` has a unique `old_string` to match.
 
 ## Inputs

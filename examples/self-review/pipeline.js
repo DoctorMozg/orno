@@ -39,36 +39,31 @@ else
   printf '\\n[diff truncated: first %s of %s bytes shown]\\n' "$3" "$total"
 fi`;
 
+// Prompts live in prompts/*.md with `${name}` placeholders; a name with no
+// value throws, so a typo fails the run instead of sending "undefined".
+function prompt(path, vars = {}) {
+  return file(path)
+    .trimEnd()
+    .replace(/\$\{(\w+)\}/g, (_, name) => {
+      if (!(name in vars)) throw new Error(`${path}: no value for \${${name}}`);
+      return String(vars[name]);
+    });
+}
+
 export function plan(ctx) {
   const { PR_REPO } = ctx.env;
-  // The rubric sits next to this file, so it comes from the trusted checkout.
-  const rubric = file("guidelines.md");
   return {
     budget: { max_agent_calls: 1, max_cmd_calls: 4, timeout_secs: 1800 },
     agents: {
       reviewer: {
         model: "anthropic/claude-sonnet-4.5",
         provider: "openrouter",
-        system: `You are a senior code reviewer. Follow the rubric below exactly. The
-user message contains the list of changed files and the unified diff.
-Apply the rubric, write the markdown report, and end with a single
-\`VERDICT: PASS\` or \`VERDICT: FAIL\` line -- nothing after it.
-
-You may call \`Read\` on any file under ${PR_REPO} to confirm a
-finding (e.g. read 30 lines around a flagged hunk). Never browse
-beyond what the diff touches. Network and filesystem mutations are
-denied at the policy level -- your tool surface is \`Read\` only.
-
-If the diff ends with a \`[diff truncated: ...]\` line, review the part
-shown, \`Read\` the most important files from the list that it leaves
-out, and state in the report that the review is partial.
-
-Be concise. Skip files with no issues. Do not invent context the
-diff does not show.
-
-## Review rubric (FOLLOW EXACTLY)
-
-${rubric}`,
+        // The prompts and rubric sit next to this file, so they come from the
+        // trusted checkout.
+        system: prompt("prompts/system.md", {
+          PR_REPO,
+          RUBRIC: file("guidelines.md"),
+        }),
         allowed_tools: ["Read"],
         policy: {
           max_iterations: 30,
@@ -112,13 +107,9 @@ export async function run(ctx) {
     if (!step.ok) throw new Error(`collecting the diff failed: ${step.stderr}`);
   }
 
-  const review = await ctx.agent.reviewer(
-    `Review the change against the rubric in your system prompt.
-
-Reply with the report as your final assistant message -- no extra text.
-The last line must be \`VERDICT: PASS\` or \`VERDICT: FAIL\`.`,
-    { input: { files_changed: files.stdout, diff: diff.stdout } },
-  );
+  const review = await ctx.agent.reviewer(prompt("prompts/task.md"), {
+    input: { files_changed: files.stdout, diff: diff.stdout },
+  });
 
   const saved = await ctx.cmd.save_verdict([verdictPath], { stdin: review.text });
   if (!saved.ok) throw new Error(`saving the verdict failed: ${saved.stderr}`);
@@ -130,6 +121,7 @@ The last line must be \`VERDICT: PASS\` or \`VERDICT: FAIL\`.`,
     "--body-file",
     verdictPath,
   ]);
-  if (!posted.ok) throw new Error(`posting the comment failed: ${posted.stderr}`);
+  if (!posted.ok)
+    throw new Error(`posting the comment failed: ${posted.stderr}`);
   return review.text;
 }
