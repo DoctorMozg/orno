@@ -7,6 +7,19 @@ use serde::{Deserialize, Serialize};
 
 use super::{LlmFailure, NodeFailure, RunFailure, Usage};
 
+/// How one queued branch fared in a `ctx.merge` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum MergeStatus {
+    /// The branch is in `into`; it was already, when git had nothing to add.
+    Merged,
+    /// Git could not combine the branch with `into`; `into` is unchanged.
+    Conflict,
+    /// The verify command failed on the merge; `into` is back where it was.
+    VerifyFailed,
+}
+
 /// Lifecycle events emitted by the script runner. Stays append-only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -18,14 +31,14 @@ pub enum Event {
     NodeStarted {
         run_id: String,
         node_id: String,
-        /// `"agent"`, `"cmd"` or `"worktree"`. Lets downstream consumers filter on kind
+        /// `"agent"`, `"cmd"`, `"worktree"` or `"merge"`. Lets downstream consumers filter on kind
         /// without re-reading the pipeline.
         node_kind: String,
     },
     NodeFinished {
         run_id: String,
         node_id: String,
-        /// `"agent"`, `"cmd"` or `"worktree"`.
+        /// `"agent"`, `"cmd"`, `"worktree"` or `"merge"`.
         node_kind: String,
         ok: bool,
         /// Populated only when `ok: false`; encodes *why* the node
@@ -144,6 +157,21 @@ pub enum Event {
         branch: String,
         base: String,
         base_sha: String,
+    },
+    /// Emitted by a `ctx.merge` call once per queued branch, as that branch
+    /// settles. `sha` is the head of `into` after a merged branch;
+    /// `stderr_tail` is git's or the verify command's output for a branch
+    /// that did not merge.
+    MergeStep {
+        run_id: String,
+        node_id: String,
+        into: String,
+        branch: String,
+        status: MergeStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stderr_tail: Option<String>,
     },
     /// Emitted at the start of a subagent dispatch, before the child
     /// `LoopAgent::run` is entered. `parent_node_id` is the
@@ -344,7 +372,8 @@ macro_rules! node_id_field {
             | Self::McpToolCallCompleted { node_id, .. }
             | Self::NodeOutputTruncated { node_id, .. }
             | Self::HistoryCompacted { node_id, .. }
-            | Self::WorktreeCreated { node_id, .. } => Some(node_id),
+            | Self::WorktreeCreated { node_id, .. }
+            | Self::MergeStep { node_id, .. } => Some(node_id),
             Self::SubagentStarted { parent_node_id, .. }
             | Self::SubagentCompleted { parent_node_id, .. }
             | Self::SubagentFailed { parent_node_id, .. }

@@ -72,10 +72,46 @@ interface CmdCallOptions {
 }
 
 interface WorktreeCreateOptions {
-  /** One plain path component: letters, digits, `.`, `_`, `-`; not `.` or `..`, no leading `-`. Unique within the run. */
+  /** One plain path component: letters, digits, `.`, `_`, `-`; no leading `-` or `.`. Unique within the run. */
   name: string;
   /** Any revision git resolves to a commit. Defaults to `"HEAD"`. */
   base?: string;
+}
+
+interface MergeOptions {
+  /**
+   * Branch to advance, without `refs/heads/`. Must match a `git.merge_into`
+   * glob, where `*` does not cross `/`: `orno/*` covers `orno/integrate`, not
+   * `orno/<run id>/<name>`. Created at the first worktree's base when absent;
+   * refused when it is checked out anywhere.
+   */
+  into: string;
+  /** Worktrees from `ctx.worktree.create`, merged one at a time in this order. At least one. */
+  branches: Worktree[];
+  /** A command declared in `plan()`, run in the merged tree after each merge. A failure undoes that merge. */
+  verify?: string;
+  /** Message of every merge commit. Defaults to `orno: merge <name>`. */
+  message?: string;
+}
+
+type MergeStatus = "merged" | "conflict" | "verify_failed";
+
+interface MergeBranchResult {
+  /** The worktree's name. */
+  name: string;
+  status: MergeStatus;
+  /** Head of `into` after the merge; present when `merged`. */
+  sha?: string;
+  /** Git's or the verify command's output; present when not `merged`. */
+  stderr_tail?: string;
+}
+
+interface MergeResult {
+  into: string;
+  /** Head of `into` once the queue is done. */
+  head_sha: string;
+  /** One entry per branch, in queue order. A conflict or failed verify does not stop the queue. */
+  results: MergeBranchResult[];
 }
 
 /** A checkout of the `git.repo` on its own branch, made by `ctx.worktree.create`. */
@@ -192,6 +228,13 @@ interface RunContext {
   readonly worktree?: {
     create(options: WorktreeCreateOptions): Promise<Worktree>;
   };
+  /**
+   * Present when `plan()` declares a `git` block. Merges worktree branches
+   * into `into` in a staging worktree, never in the checkout. Uncommitted
+   * changes in a worktree are committed as `orno: <name>` first. Calls into
+   * one branch run one after another.
+   */
+  readonly merge?: (options: MergeOptions) => Promise<MergeResult>;
 }
 
 interface SandboxSpec {

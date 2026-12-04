@@ -7,6 +7,7 @@ use std::path::Path;
 use tokio::process::Command;
 
 use super::child_guard::{ChildGuard, Finished};
+use crate::error::WorktreeError;
 use crate::node::shell::SAFE_ENV_VARS;
 
 /// Enough for any git message these calls produce.
@@ -49,6 +50,28 @@ pub(crate) async fn run(dir: &Path, args: &[&str]) -> std::io::Result<GitOutput>
         stdout: String::from_utf8_lossy(&done.stdout.bytes).into_owned(),
         stderr: String::from_utf8_lossy(&done.stderr.bytes).into_owned(),
     })
+}
+
+/// [`run`] with a failure to start git as a [`WorktreeError`].
+pub(crate) async fn attempt(dir: &Path, args: &[&str]) -> Result<GitOutput, WorktreeError> {
+    run(dir, args).await.map_err(|source| WorktreeError::Io {
+        context: format!("cannot run `git {}`", args.join(" ")),
+        source,
+    })
+}
+
+/// [`attempt`] that also turns a non-zero exit into an error and returns
+/// trimmed stdout.
+pub(crate) async fn checked(dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
+    let out = attempt(dir, args).await?;
+    if !out.success {
+        return Err(WorktreeError::Git {
+            args: args.join(" "),
+            status: out.status,
+            stderr: out.stderr.trim().to_string(),
+        });
+    }
+    Ok(out.stdout.trim().to_string())
 }
 
 /// A scratch repository with one commit, for tests that run real git.

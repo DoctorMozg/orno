@@ -68,7 +68,7 @@ pub(crate) fn build_host<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<O
 }
 
 /// `host.dispatch(id, kind, name, seq, payloadJson)`: hands one `ctx.agent`,
-/// `ctx.cmd` or `ctx.worktree` call to the run's owner.
+/// `ctx.cmd`, `ctx.worktree` or `ctx.merge` call to the run's owner.
 fn dispatch_function<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Function<'js>> {
     let calls = Rc::clone(state);
     Function::new(
@@ -85,6 +85,7 @@ fn dispatch_function<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Funct
                 "agent" => HostKind::Agent,
                 "cmd" => HostKind::Cmd,
                 "worktree" => HostKind::Worktree,
+                "merge" => HostKind::Merge,
                 other => {
                     return Err(Exception::throw_message(
                         &ctx,

@@ -172,12 +172,11 @@ fn test_registry(
     transport: Arc<FakeTransport>,
     sink: &Arc<dyn EventSink>,
     setup: &TapeSetup,
+    spec: &PipelineSpec,
 ) -> NodeRegistry {
     let mut registry = NodeRegistry::new();
-    registry.register(
-        "shell",
-        Arc::new(ShellExecutor::default().with_sandbox(setup.bwrap.clone())),
-    );
+    let shell = Arc::new(ShellExecutor::default().with_sandbox(setup.bwrap.clone()));
+    registry.register("shell", shell.clone());
     let tools = if setup.builtin_tools {
         crate::tool::builtin_handlers(&Arc::new(Redactor::default()), 2048, None)
     } else {
@@ -196,13 +195,23 @@ fn test_registry(
         )))),
     );
     if let Some(repo) = setup.repo.clone() {
-        registry.register(
-            "worktree",
-            Arc::new(crate::node::worktree::WorktreeExecutor::new(
-                repo,
-                Arc::clone(sink),
-            )),
-        );
+        let worktrees = Arc::new(crate::node::worktree::WorktreeExecutor::new(
+            repo,
+            Arc::clone(sink),
+        ));
+        registry.register("worktree", worktrees.clone());
+        if let Some(git) = &spec.git {
+            let merge = crate::node::merge::MergeExecutor::new(crate::node::merge::MergeDeps {
+                worktrees,
+                shell,
+                sink: Arc::clone(sink),
+                redactor: Arc::new(Redactor::default()),
+                git: git.clone(),
+                max_output_bytes: 2048,
+            })
+            .expect("merge globs compile");
+            registry.register("merge", Arc::new(merge));
+        }
     }
     registry
 }
@@ -222,7 +231,7 @@ pub(super) async fn run_script_with(
         Some(recorder) => recorder.clone(),
         None => memory.clone(),
     };
-    let registry = test_registry(transport, &sink, &setup);
+    let registry = test_registry(transport, &sink, &setup, &script.spec);
     let config = RunnerConfig {
         max_parallel_calls: max_parallel,
         ..RunnerConfig::default()

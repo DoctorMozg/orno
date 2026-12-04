@@ -43,16 +43,24 @@ pub(super) fn prepare_sandboxes(spec: &mut PipelineSpec) -> Result<Option<Arc<Bw
         .context("the run needs a sandbox it cannot set up")
 }
 
-/// The executors a run dispatches through: `shell` and the agent loop.
+/// The executors of `ctx.worktree` and `ctx.merge`, present with a `git` block.
+pub(crate) struct GitExecutors {
+    pub(crate) worktree: Arc<dyn NodeExecutor>,
+    pub(crate) merge: Arc<dyn NodeExecutor>,
+}
+
+/// The executors a run dispatches through: `shell`, the agent loop and, with
+/// a `git` block, the worktree and merge executors.
 pub(crate) fn build_registry(
     loop_agent: Arc<LoopAgent>,
     shell: Arc<dyn NodeExecutor>,
-    worktree: Option<Arc<dyn NodeExecutor>>,
+    git: Option<GitExecutors>,
 ) -> Arc<NodeRegistry> {
     let mut registry = NodeRegistry::new();
     registry.register("shell", shell);
-    if let Some(worktree) = worktree {
+    if let Some(GitExecutors { worktree, merge }) = git {
         registry.register("worktree", worktree);
+        registry.register("merge", merge);
     }
     let agent: Arc<dyn Agent> = loop_agent;
     registry.register("agent", Arc::new(AgentExecutor::from_agent(agent)));

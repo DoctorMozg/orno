@@ -121,14 +121,15 @@ impl PipelineSpec {
         validate_commands(&self.commands, &mut errors);
         if let Some(git) = &self.git {
             git.validate(&mut errors);
-            // Its calls are the node ids `worktree#<n>`; a command or agent
-            // of that name would share them.
-            if self.agents.contains_key("worktree") || self.commands.contains_key("worktree") {
-                errors.push(
-                    "`worktree` names `ctx.worktree` once `git` is declared; \
-                     rename the agent or command"
-                        .to_string(),
-                );
+            // Their calls are the node ids `worktree#<n>` and `merge#<n>`; a
+            // command or agent of that name would share them.
+            for reserved in ["worktree", "merge"] {
+                if self.agents.contains_key(reserved) || self.commands.contains_key(reserved) {
+                    errors.push(format!(
+                        "`{reserved}` names `ctx.{reserved}` once `git` is declared; \
+                         rename the agent or command"
+                    ));
+                }
             }
         }
         checks::validate_mcp_servers(&self.mcp_servers, &mut errors);
@@ -709,12 +710,17 @@ mod tests {
         assert!(err.contains("git") && err.contains(needle), "{err}");
     }
 
-    #[test]
-    fn a_command_named_worktree_clashes_with_ctx_worktree_only_under_git() {
+    #[rstest::rstest]
+    #[case::worktree("worktree")]
+    #[case::merge("merge")]
+    fn a_command_named_like_a_git_call_clashes_only_under_git(#[case] name: &str) {
         let mut value = with_git(json!({"repo": ".", "max_worktrees": 1}));
-        value["commands"] = json!({ "worktree": {"argv": ["t"]} });
+        value["commands"] = json!({ name: {"argv": ["t"]} });
         let err = parse(value.clone()).expect_err("reserved name");
-        assert!(err.contains("`worktree`"), "{err}");
+        assert!(
+            err.contains(&format!("`{name}` names `ctx.{name}`")),
+            "{err}"
+        );
 
         value.as_object_mut().expect("object").remove("git");
         parse(value).expect("without git the name is free");

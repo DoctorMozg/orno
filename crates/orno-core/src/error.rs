@@ -235,6 +235,55 @@ pub enum WorktreeError {
     },
 }
 
+/// Why `ctx.merge` refused or could not finish a call. A branch that
+/// conflicts or fails verification is a result, not an error.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum MergeError {
+    /// `into` cannot be a branch name git would accept.
+    #[error("invalid merge target `{into}`: {reason}")]
+    InvalidInto { into: String, reason: &'static str },
+
+    /// `into` matches none of the spec's `git.merge_into` globs.
+    #[error(
+        "merge target `{into}` matches no `git.merge_into` glob; `*` does not cross `/`, \
+         so `orno/*` does not cover `orno/a/b`"
+    )]
+    IntoNotAllowed { into: String },
+
+    /// `into` is checked out somewhere else, which a merge must not touch.
+    #[error(
+        "merge target `{into}` is checked out at `{path}`; orno never moves a checked-out branch"
+    )]
+    BranchCheckedOut { into: String, path: String },
+
+    /// The queue names no branch.
+    #[error("`branches` is empty; there is nothing to merge")]
+    NoBranches,
+
+    /// A worktree appears twice in one queue.
+    #[error("worktree `{name}` is queued twice")]
+    DuplicateBranch { name: String },
+
+    /// The recorded base is not a commit of the branch's history.
+    #[error("`{base_sha}` is not a commit the branch of worktree `{name}` was made from")]
+    InvalidBase { name: String, base_sha: String },
+
+    /// Git has no author identity to commit with.
+    #[error(
+        "git has no identity to commit with ({detail}); set `user.name` and `user.email` \
+         with `git config`"
+    )]
+    NoIdentity { detail: String },
+
+    /// The verify command could not be started.
+    #[error("cannot run the verify command")]
+    Verify(#[source] NodeError),
+
+    #[error(transparent)]
+    Git(#[from] WorktreeError),
+}
+
 /// Agent-loop errors surfaced from [`crate::agent::Agent::run`]. Carries
 /// the variants enforced by the strictness contract: `InvalidPolicy`,
 /// `IterationLimitExceeded`, `UnknownToolCalled`, `BudgetExceeded`,

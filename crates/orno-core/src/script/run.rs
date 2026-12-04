@@ -25,6 +25,7 @@ pub enum HostKind {
     Agent,
     Cmd,
     Worktree,
+    Merge,
 }
 
 impl HostKind {
@@ -35,6 +36,7 @@ impl HostKind {
             Self::Agent => "agent",
             Self::Cmd => "cmd",
             Self::Worktree => "worktree",
+            Self::Merge => "merge",
         }
     }
 }
@@ -51,7 +53,8 @@ pub struct HostCall {
     /// What the script passed: `{ prompt, timeout_secs?, workspace? }` for an
     /// agent, `{ args, stdin?, env?, timeout_secs?, workspace? }` for a
     /// command (`workspace` is `{ name, path }`),
-    /// `{ name, base }` for a worktree.
+    /// `{ name, base }` for a worktree and `{ into, branches, verify?, message? }`
+    /// for a merge.
     pub payload: Value,
     reply: Replier,
 }

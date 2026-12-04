@@ -359,6 +359,8 @@ impl<'a> Driver<'a> {
                     return Some(BudgetKind::Worktrees);
                 }
             },
+            // Bounded by the spec's `merge_into` and the run's wall clock.
+            HostKind::Merge => {},
         }
         self.pending.push_back(call);
         None
@@ -498,6 +500,8 @@ impl<'a> Driver<'a> {
     }
 }
 
+#[cfg(test)]
+mod merge_tests;
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 mod sandbox_tests;

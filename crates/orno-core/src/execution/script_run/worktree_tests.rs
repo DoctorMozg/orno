@@ -31,11 +31,11 @@ impl Fixture {
         self.repo.path().canonicalize().expect("repo path")
     }
 
-    fn git(&self, args: &[&str]) -> String {
+    pub(super) fn git(&self, args: &[&str]) -> String {
         test_repo::git(&self.path(), args)
     }
 
-    fn run_dir(&self) -> PathBuf {
+    pub(super) fn run_dir(&self) -> PathBuf {
         self.path().join(".git/orno-worktrees").join(RUN_ID)
     }
 

@@ -198,6 +198,28 @@
     return dispatch("worktree", "worktree", { name: o.name, base: o.base ?? "HEAD" });
   };
 
+  // The queue keeps the worktree objects' name, path and base commit; the host
+  // checks each against what this run created.
+  const mergeCall = async (opts) => {
+    const where = "ctx.merge";
+    const o = checkOpts(where, opts, ["into", "branches", "verify", "message"]);
+    if (typeof o.into !== "string") throw new TypeError(`${where}: into must be a branch name string`);
+    if (!Array.isArray(o.branches) || o.branches.length === 0) {
+      throw new TypeError(`${where}: branches must be a non-empty array of worktrees`);
+    }
+    for (const field of ["verify", "message"]) {
+      if (o[field] !== undefined && typeof o[field] !== "string") {
+        throw new TypeError(`${where}: ${field} must be a string`);
+      }
+    }
+    const branches = o.branches.map((b) => {
+      const ok = b !== null && typeof b === "object" && ["name", "path", "base_sha"].every((k) => typeof b[k] === "string");
+      if (!ok) throw new TypeError(`${where}: branches must be the objects ctx.worktree.create returned`);
+      return { name: b.name, path: b.path, base_sha: b.base_sha };
+    });
+    return dispatch("merge", "merge", { into: o.into, branches, verify: o.verify, message: o.message });
+  };
+
   const makeRunCtx = (env, runId, agents, commands, worktrees) => {
     const base = makeCtx(env, runId);
     const ctx = {
@@ -206,7 +228,10 @@
       agent: known("agent", agents, agentCall),
       cmd: known("cmd", commands, cmdCall),
     };
-    if (worktrees) ctx.worktree = Object.freeze({ create: worktreeCreate });
+    if (worktrees) {
+      ctx.worktree = Object.freeze({ create: worktreeCreate });
+      ctx.merge = mergeCall;
+    }
     return Object.freeze(ctx);
   };
 

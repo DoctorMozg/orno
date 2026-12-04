@@ -6,6 +6,7 @@
 //! rather than add a sibling kind.
 
 pub mod agent;
+pub mod merge;
 pub mod registry;
 pub mod shell;
 pub mod worktree;
@@ -34,6 +35,7 @@ pub enum NodeRequest {
     Agent(Box<AgentNodeRequest>),
     Shell(ShellNodeRequest),
     Worktree(WorktreeNodeRequest),
+    Merge(Box<MergeNodeRequest>),
 }
 
 /// Runtime payload of an agent call. The runner resolves the agent's name
@@ -179,6 +181,33 @@ pub struct WorktreeNodeRequest {
     pub name: String,
     /// Any revision git resolves to a commit, such as `HEAD` or a branch.
     pub base: String,
+}
+
+/// A `ctx.merge` call. The runner has already checked each branch's worktree
+/// against the run; the executor checks `into`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeNodeRequest {
+    /// Branch to advance, without `refs/heads/`.
+    pub into: String,
+    /// Worktrees to merge, in order.
+    pub branches: Vec<MergeBranch>,
+    /// The declared command to run after each merge. Its directory is the
+    /// staging worktree, which only the executor knows.
+    #[serde(default)]
+    pub verify: Option<ShellNodeRequest>,
+    /// Commit message for every merge; `orno: merge <name>` when `None`.
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// One worktree in a merge queue.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeBranch {
+    pub name: String,
+    /// The worktree's directory.
+    pub dir: PathBuf,
+    /// The commit the worktree was made from.
+    pub base_sha: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

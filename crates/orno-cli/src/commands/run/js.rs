@@ -12,15 +12,17 @@ use orno_core::events::{EventSink, Redactor, StreamingSink};
 use orno_core::execution::{
     RunnerConfig, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape, new_run_id,
 };
-use orno_core::node::NodeExecutor;
+use orno_core::node::merge::{MergeDeps, MergeExecutor};
 use orno_core::node::shell::ShellExecutor;
 use orno_core::node::worktree::WorktreeExecutor;
+use orno_core::pipeline::GitSpec;
 use orno_core::pipeline::checks::check_endpoint;
 use orno_core::pipeline::expand_agent_wildcards;
 use orno_core::sandbox::Bwrap;
 
 use super::agent::{
-    BuildLoopAgentArgs, assemble_builtin_tools, build_loop_agent, build_registry, prepare_sandboxes,
+    BuildLoopAgentArgs, GitExecutors, assemble_builtin_tools, build_loop_agent, build_registry,
+    prepare_sandboxes,
 };
 use super::js_tape::{HeaderInputs, open_resume, start_recording};
 use super::transport::build_transport;
@@ -61,10 +63,13 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
     // Before any recording, server or call: a run that needs a sandbox it
     // cannot get must not start.
     let bwrap = prepare_sandboxes(&mut spec)?;
-    let git_repo = spec
+    let git_setup = spec
         .git
         .as_ref()
-        .map(|git| git.check_repo(Path::new(".")))
+        .map(|git| {
+            git.check_repo(Path::new("."))
+                .map(|repo| (repo, git.clone()))
+        })
         .transpose()
         .context("the run needs a git repository it cannot find")?;
 
@@ -100,7 +105,10 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         None => streaming_sink.clone(),
     };
 
-    let worktrees = git_repo.map(|repo| Arc::new(WorktreeExecutor::new(repo, sink.clone())));
+    let git = git_setup.map(|(repo, spec)| GitRun {
+        worktrees: Arc::new(WorktreeExecutor::new(repo, sink.clone())),
+        spec,
+    });
     let transport = build_transport(&spec.agents, &loaded.secrets)?;
 
     let spawn = spawn_mcp_servers(
@@ -115,7 +123,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
     let (mcp_clients, mcp_tools, server_tool_names) = tokio::select! {
         biased;
         sig = signals.recv() => {
-            let kept = kept_worktrees(worktrees.as_deref(), &run_id).await;
+            let kept = kept_worktrees(git.as_ref(), &run_id).await;
             crate::commands::emit_interrupted(&sink, &run_id, false, kept).await;
             return Err(crate::commands::Interrupted(sig).into());
         }
@@ -137,8 +145,8 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         },
         runner_config,
         bwrap,
-        worktrees.clone(),
-    );
+        git.clone(),
+    )?;
 
     let inputs = ScriptRunInputs {
         run_id: run_id.clone(),
@@ -161,7 +169,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
     let outcome = tokio::select! {
         biased;
         sig = signals.recv() => {
-            let kept = kept_worktrees(worktrees.as_deref(), &run_id).await;
+            let kept = kept_worktrees(git.as_ref(), &run_id).await;
             crate::commands::emit_interrupted(&sink, &run_id, runner_started.get(), kept).await;
             loaded.vm.cancel();
             tokio::select! {
@@ -188,11 +196,18 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
 }
 
 /// What an interrupted run left on disk, for its closing `run_finished`.
-async fn kept_worktrees(worktrees: Option<&WorktreeExecutor>, run_id: &str) -> Vec<String> {
-    match worktrees {
-        Some(worktrees) => worktrees.kept(run_id).await,
+async fn kept_worktrees(git: Option<&GitRun>, run_id: &str) -> Vec<String> {
+    match git {
+        Some(git) => git.worktrees.kept(run_id).await,
         None => Vec::new(),
     }
+}
+
+/// What a run with a `git` block needs to build its git executors.
+#[derive(Clone)]
+struct GitRun {
+    worktrees: Arc<WorktreeExecutor>,
+    spec: GitSpec,
 }
 
 /// The executors a script run dispatches through, over one loop agent and
@@ -201,8 +216,8 @@ fn assemble_runner(
     loop_args: BuildLoopAgentArgs<'_>,
     runner_config: RunnerConfig,
     bwrap: Option<Arc<Bwrap>>,
-    worktrees: Option<Arc<WorktreeExecutor>>,
-) -> ScriptRunner {
+    git: Option<GitRun>,
+) -> Result<ScriptRunner> {
     let sink = loop_args.sink.clone();
     let redactor = Arc::clone(&loop_args.redactor);
     let shell = Arc::new(
@@ -213,17 +228,29 @@ fn assemble_runner(
         )
         .with_sandbox(bwrap),
     );
+    let git = git
+        .map(|GitRun { worktrees, spec }| {
+            let merge = MergeExecutor::new(MergeDeps {
+                worktrees: Arc::clone(&worktrees),
+                shell: shell.clone(),
+                sink: sink.clone(),
+                redactor: Arc::clone(&redactor),
+                git: spec,
+                max_output_bytes: runner_config.max_output_bytes,
+            })?;
+            Ok::<_, orno_core::PipelineError>(GitExecutors {
+                worktree: worktrees,
+                merge: Arc::new(merge),
+            })
+        })
+        .transpose()?;
     let loop_agent = build_loop_agent(loop_args);
-    ScriptRunner::new(
+    Ok(ScriptRunner::new(
         sink,
-        build_registry(
-            loop_agent,
-            shell,
-            worktrees.map(|w| w as Arc<dyn NodeExecutor>),
-        ),
+        build_registry(loop_agent, shell, git),
         redactor,
         runner_config,
-    )
+    ))
 }
 
 /// A failed run exits 1 with the reason `run_finished` carries; a broken

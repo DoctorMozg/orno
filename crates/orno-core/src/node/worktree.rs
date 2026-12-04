@@ -15,7 +15,7 @@ use serde_json::json;
 use tokio::sync::Mutex;
 use tracing::{debug, info, instrument, warn};
 
-use crate::error::{NodeError, WorktreeError};
+use crate::error::{MergeError, NodeError, WorktreeError};
 use crate::events::{Event, EventSink};
 use crate::util::git;
 
@@ -69,21 +69,7 @@ impl WorktreeExecutor {
     }
 
     async fn git(&self, args: &[&str]) -> Result<String, WorktreeError> {
-        let shown = args.join(" ");
-        let out = git::run(&self.repo, args)
-            .await
-            .map_err(|source| WorktreeError::Io {
-                context: format!("cannot run `git {shown}`"),
-                source,
-            })?;
-        if !out.success {
-            return Err(WorktreeError::Git {
-                args: shown,
-                status: out.status,
-                stderr: out.stderr.trim().to_string(),
-            });
-        }
-        Ok(out.stdout.trim().to_string())
+        git::checked(&self.repo, args).await
     }
 
     /// `<git-common-dir>/orno-worktrees/<run_id>`, absolute.
@@ -154,13 +140,65 @@ impl WorktreeExecutor {
         Ok(expected)
     }
 
-    /// Drop the worktree and its branch.
+    /// Drop the worktree and its branch. A staging worktree has no branch of
+    /// its own: it sits on the merge target, which outlives the run.
     async fn remove(&self, run_id: &str, name: &str, path: &Path) -> Result<(), WorktreeError> {
         self.git(&["worktree", "remove", "--force", &path.to_string_lossy()])
             .await?;
-        self.git(&["branch", "-D", &branch_of(run_id, name)])
-            .await?;
+        if !is_staging(name) {
+            self.git(&["branch", "-D", &branch_of(run_id, name)])
+                .await?;
+        }
         Ok(())
+    }
+
+    /// The staging worktree `ctx.merge` builds `into` in: made on the first
+    /// merge into it and reused after, so later merges build on earlier ones.
+    /// A missing `into` is created at `base_sha`.
+    ///
+    /// Errors: `MergeError::BranchCheckedOut` when `into` is checked out in
+    /// another worktree, which is never touched.
+    pub(crate) async fn staging(
+        &self,
+        run_id: &str,
+        into: &str,
+        base_sha: &str,
+    ) -> Result<PathBuf, MergeError> {
+        let _held = self.add_lock.lock().await;
+        let path = self.run_dir(run_id).await?.join(staging_name(into));
+        if path.is_dir() {
+            // A run that died mid-merge may have left the staging dirty.
+            git::checked(&path, &["reset", "--hard", "-q"]).await?;
+            git::checked(&path, &["clean", "-fdq"]).await?;
+            return Ok(path);
+        }
+        let path_text = path.to_string_lossy().into_owned();
+        let branch_ref = format!("refs/heads/{into}");
+        let exists = git::attempt(
+            &self.repo,
+            &["rev-parse", "--verify", "--quiet", &branch_ref],
+        )
+        .await?
+        .success;
+        if !exists {
+            self.git(&["worktree", "add", "-b", into, &path_text, base_sha])
+                .await?;
+            return Ok(path);
+        }
+        let listing = self.git(&["worktree", "list", "--porcelain"]).await?;
+        if let Some(at) = checked_out_at(&listing, &branch_ref) {
+            return Err(MergeError::BranchCheckedOut {
+                into: into.to_string(),
+                path: at.to_string(),
+            });
+        }
+        self.git(&["worktree", "add", &path_text, into]).await?;
+        Ok(path)
+    }
+
+    /// The repository's directory, as the run resolved it.
+    pub(crate) fn repo(&self) -> &Path {
+        &self.repo
     }
 }
 
@@ -172,8 +210,38 @@ struct Created {
     base_sha: String,
 }
 
-fn branch_of(run_id: &str, name: &str) -> String {
+pub(crate) fn branch_of(run_id: &str, name: &str) -> String {
     format!("orno/{run_id}/{name}")
+}
+
+/// Directory name of the staging worktree for merge target `into`; the hash
+/// keeps it one safe component whatever the branch name holds.
+fn staging_name(into: &str) -> String {
+    let hash = blake3::hash(into.as_bytes()).to_hex();
+    format!("{STAGING_PREFIX}{}", &hash.as_str()[..8])
+}
+
+const STAGING_PREFIX: &str = ".merge-";
+
+fn is_staging(name: &str) -> bool {
+    name.starts_with(STAGING_PREFIX)
+}
+
+/// The worktree path that has `branch_ref` checked out, per
+/// `git worktree list --porcelain`.
+fn checked_out_at<'a>(listing: &'a str, branch_ref: &str) -> Option<&'a str> {
+    listing.split("\n\n").find_map(|block| {
+        let mut path = None;
+        let mut on_branch = false;
+        for line in block.lines() {
+            if let Some(found) = line.strip_prefix("worktree ") {
+                path = Some(found);
+            } else if line.strip_prefix("branch ") == Some(branch_ref) {
+                on_branch = true;
+            }
+        }
+        path.filter(|_| on_branch)
+    })
 }
 
 /// A name becomes both a directory and the last part of a branch, so it is
@@ -191,6 +259,10 @@ fn check_name(name: &str) -> Result<(), WorktreeError> {
     }
     if name.starts_with('-') {
         return Err(invalid("it must not start with `-`"));
+    }
+    // `.merge-*` directories belong to `ctx.merge`'s staging worktrees.
+    if name.starts_with('.') {
+        return Err(invalid("it must not start with `.`"));
     }
     if !name
         .bytes()
@@ -327,7 +399,6 @@ mod tests {
     #[rstest]
     #[case::plain("task1")]
     #[case::dotted("fix.parser_v2-x")]
-    #[case::leading_dot(".hidden")]
     fn safe_names_pass(#[case] name: &str) {
         check_name(name).expect("safe name");
     }
@@ -337,6 +408,8 @@ mod tests {
     #[case::dot(".")]
     #[case::dotdot("..")]
     #[case::leading_dash("-x")]
+    #[case::leading_dot(".hidden")]
+    #[case::staging_name(".merge-0123abcd")]
     #[case::slash("a/b")]
     #[case::traversal("../x")]
     #[case::space("a b")]
@@ -344,6 +417,27 @@ mod tests {
     fn unsafe_names_fail(#[case] name: &str) {
         let err = check_name(name).expect_err("unsafe name");
         assert!(err.to_string().contains("invalid worktree name"), "{err}");
+    }
+
+    #[test]
+    fn a_branch_is_found_in_the_worktree_that_holds_it() {
+        let listing = "worktree /r\nHEAD aaa\nbranch refs/heads/main\n\n\
+                       worktree /r/.git/w\nHEAD bbb\nbranch refs/heads/orno/x\n\n\
+                       worktree /r/d\nHEAD ccc\ndetached";
+        assert_eq!(
+            checked_out_at(listing, "refs/heads/orno/x"),
+            Some("/r/.git/w")
+        );
+        assert_eq!(checked_out_at(listing, "refs/heads/orno"), None);
+        assert_eq!(checked_out_at(listing, "refs/heads/gone"), None);
+    }
+
+    #[test]
+    fn staging_names_are_stable_per_target_and_never_valid_worktree_names() {
+        assert_eq!(staging_name("orno/a"), staging_name("orno/a"));
+        assert_ne!(staging_name("orno/a"), staging_name("orno/b"));
+        assert!(is_staging(&staging_name("orno/a")));
+        check_name(&staging_name("orno/a")).expect_err("reserved");
     }
 
     fn executor(repo: &Path) -> WorktreeExecutor {

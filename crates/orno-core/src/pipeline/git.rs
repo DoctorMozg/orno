@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use globset::Glob;
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +45,28 @@ impl GitSpec {
         }
     }
 
+    /// The `merge_into` globs as one matcher. `*` stops at `/`, so `orno/*`
+    /// covers `orno/integrate` but not the `orno/<run>/<name>` worktree
+    /// branches.
+    ///
+    /// Errors: `PipelineError::Validation` for a glob that does not compile.
+    pub fn merge_matcher(&self) -> Result<GlobSet, PipelineError> {
+        let mut set = GlobSetBuilder::new();
+        for pattern in &self.merge_into {
+            let glob = GlobBuilder::new(pattern)
+                .literal_separator(true)
+                .build()
+                .map_err(|e| {
+                    PipelineError::Validation(format!(
+                        "git.merge_into `{pattern}` is not a valid glob: {e}"
+                    ))
+                })?;
+            set.add(glob);
+        }
+        set.build()
+            .map_err(|e| PipelineError::Validation(format!("git.merge_into: {e}")))
+    }
+
     /// Checks that `repo`, resolved against `base`, lies inside a git work
     /// tree, and returns its canonical path. Looks for a `.git` entry upward
     /// instead of running `git`, so it needs no binary. Runs at run start,
@@ -80,6 +102,16 @@ mod tests {
             max_worktrees: 1,
             merge_into: vec![],
         }
+    }
+
+    #[test]
+    fn merge_globs_do_not_cross_a_slash() {
+        let mut git = spec(".");
+        git.merge_into = vec!["orno/*".to_string()];
+        let matcher = git.merge_matcher().expect("globs compile");
+        assert!(matcher.is_match("orno/integrate"));
+        assert!(!matcher.is_match("orno/run_x/task"));
+        assert!(!matcher.is_match("main"));
     }
 
     #[test]
