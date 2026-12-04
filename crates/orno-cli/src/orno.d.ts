@@ -222,8 +222,9 @@ interface RunContext {
   >;
   /**
    * Present when `plan()` declares a `git` block. Each worktree counts
-   * against `git.max_worktrees`. A run that succeeds removes its worktrees; a
-   * failed run keeps them and lists them in `run_finished.kept_worktrees`.
+   * against `git.max_worktrees`. A run that succeeds removes its worktrees,
+   * except those with uncommitted changes or commits no other branch has; a
+   * failed run keeps them all. `run_finished.kept_worktrees` lists what stayed.
    */
   readonly worktree?: {
     create(options: WorktreeCreateOptions): Promise<Worktree>;

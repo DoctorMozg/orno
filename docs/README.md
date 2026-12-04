@@ -25,13 +25,15 @@ Task-shaped recipes. Pick the one that matches what you're trying to do.
 - [Pass state between calls](how-to/pass-state-between-calls.md): `SetState`, `result.state` and plain JS variables.
 - [Tighten the budget](how-to/tighten-budget.md): sizing the run budget and per-agent ceilings.
 - [Debug a failed run](how-to/debug-failure.md): reading the streams, identifying the failure kind, replaying a recording.
+- [Run parallel coders](how-to/run-parallel-coders.md): one agent per git worktree, landed through the merge queue behind a test command.
+- [Generate a pipeline](how-to/generate-a-pipeline.md): have a model draft `pipeline.js`, then review it before `orno run`.
 
 ## Reference
 
 Mechanical specs of every public surface, for looking something up. The explanation layer is where to go to understand it.
 
 - [CLI](reference/cli.md): every subcommand and its flags.
-- [Pipeline JS](reference/pipeline-js.md): the pipeline file, covering `plan()`, `run()`, the `orno` module, recording and replay.
+- [Pipeline JS](reference/pipeline-js.md): the pipeline file, covering `plan()`, `run()`, worktrees and the merge queue, the `orno` module, recording and replay.
 - [Tools](reference/tools.md): every builtin tool, its arguments, and its effect class.
 - [Events](reference/events.md): wire format of the NDJSON event stream.
 - [Errors](reference/errors.md): typed error enums and their causes.

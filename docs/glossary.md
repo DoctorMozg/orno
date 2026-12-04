@@ -10,9 +10,9 @@ Vocabulary you will see in the docs, in the codebase, and in event logs. Terms a
 
 **`run()`.** The async export that drives the work with `ctx.agent.<name>(...)` and `ctx.cmd.<name>(...)`. Its JSON return value becomes `run_finished.output`.
 
-**Spec.** The object `plan()` returns: `budget`, and optionally `agents`, `mcp_servers` and `commands`. Checked against a JSON Schema (`orno schema`) and then semantically, with every problem reported at once.
+**Spec.** The object `plan()` returns: `budget`, and optionally `agents`, `mcp_servers`, `commands` and `git`. Checked against a JSON Schema (`orno schema`) and then semantically, with every problem reported at once.
 
-**Call / node.** One `ctx.agent` or `ctx.cmd` invocation. Each call is a node with the id `<name>#<n>`, where `n` counts calls of that name from 1 in the order the script made them. Ids are the same on every run of the same script and inputs.
+**Call / node.** One `ctx.agent`, `ctx.cmd`, `ctx.worktree.create` or `ctx.merge` invocation. Each call is a node with the id `<name>#<n>`, where `n` counts calls of that name from 1 in the order the script made them. Worktree and merge calls are `worktree#<n>` and `merge#<n>`. Ids are the same on every run of the same script and inputs.
 
 **Run.** One execution of a pipeline. Identified by a `run_id` of the form `run_<ULID>`, generated at run start. A resumed or replayed run reuses the recorded id.
 
@@ -38,7 +38,7 @@ Vocabulary you will see in the docs, in the codebase, and in event logs. Terms a
 
 ## Budget and limits
 
-**Run budget.** The `budget` object in the spec: `max_agent_calls` and `timeout_secs` (required), and `max_cmd_calls`, `max_total_tokens` and `max_cost_usd` (optional). A breach ends the run and cancels calls in flight.
+**Run budget.** The `budget` object in the spec: `max_agent_calls` and `timeout_secs` (required), and `max_cmd_calls`, `max_total_tokens` and `max_cost_usd` (optional). `git.max_worktrees` bounds worktree creation the same way. A breach ends the run and cancels calls in flight.
 
 **Wall clock.** The run's `timeout_secs`, also the deadline for `run()`. A script stuck in `while (true) {}` is interrupted at the deadline.
 
@@ -87,6 +87,22 @@ Vocabulary you will see in the docs, in the codebase, and in event logs. Terms a
 **Sandbox.** `sandbox: { ro?, rw?, network }` on a command or an agent policy: runs the child under bubblewrap (Linux only). See [Security](security.md#bubblewrap-sandbox).
 
 **`unconfined_shell`.** Policy flag that accepts `Bash` next to `roots` or `allowed_domains`, which a shell escapes. Not needed when a real sandbox covers it.
+
+## Git
+
+**`git` block.** The opt-in `git: { repo, max_worktrees, merge_into }` in the spec. Without it the script has no `ctx.worktree` and no `ctx.merge`. See [git](reference/pipeline-js.md#git).
+
+**Worktree.** A checkout of `git.repo` on its own branch `orno/<run id>/<name>`, made by `ctx.worktree.create` under the repository's git directory. A call bound to one with `workspace` works there and not in your checkout. Removed after a successful run unless it holds uncommitted changes or unmerged commits. See [Worktrees](reference/pipeline-js.md#worktrees).
+
+**`workspace`.** The option on `ctx.agent.*` and `ctx.cmd.*` calls that binds the call to a worktree: for an agent it replaces `roots[0]`, for a command it sets the working directory.
+
+**Merge queue.** `ctx.merge`: merges worktree branches into one named branch, one at a time, in a staging worktree. A conflicting or failing branch is a result, and the queue goes on. See [Merge queue](reference/pipeline-js.md#merge-queue).
+
+**Staging worktree.** The worktree `ctx.merge` merges in, so your checkout is never touched. Made at the first merge into a branch and reused for the rest of the run.
+
+**Verify.** The declared command `ctx.merge` runs in the staging worktree after each merge. A failure undoes that merge. It does not count against `max_cmd_calls`.
+
+**`kept_worktrees`.** The `run_finished` field listing the worktree paths a run left on disk.
 
 ## Environment, secrets and the VM
 

@@ -8,7 +8,7 @@ This page documents the envelope, every `Event` variant, and the typed failure p
 
 ```json
 {
-  "schema_version": 6,
+  "schema_version": 7,
   "seq": 1,
   "timestamp": "2026-04-21T15:30:00.123456789Z",
   "event": { "type": "...", ... }
@@ -17,18 +17,18 @@ This page documents the envelope, every `Event` variant, and the typed failure p
 
 | Field            | Type    | Description                                                                                      |
 | ---------------- | ------- | ------------------------------------------------------------------------------------------------ |
-| `schema_version` | integer | Currently `6`. Bumped when an existing variant's shape changes.                                  |
+| `schema_version` | integer | Currently `7`. Bumped when an existing variant's shape changes.                                  |
 | `seq`            | integer | Strictly increasing emission order, starting at `1`. The ordering key.                           |
 | `timestamp`      | string  | RFC 3339 UTC instant. Joinable with stderr `tracing` lines on wall clock.                        |
 | `event`          | object  | Internally tagged: `event.type` discriminates.                                                   |
 
 `Event` is `#[non_exhaustive]`: consumers must tolerate unknown `type` values. New variants land without a version bump.
 
-Version history: 5 added `run_finished.output` / `error`, the `cancelled` failure and the `<name>#<n>` node ids with kinds `agent` and `cmd`. 6 removed `node_skipped`, `run_finished.skipped_nodes` and the `template_render_failed` failure with the YAML pipeline format.
+Version history: 5 added `run_finished.output` / `error`, the `cancelled` failure and the `<name>#<n>` node ids with kinds `agent` and `cmd`. 6 removed `node_skipped`, `run_finished.skipped_nodes` and the `template_render_failed` failure with the YAML pipeline format. 7 added `worktree_created`, `merge_step`, `run_finished.kept_worktrees`, the `worktrees` budget kind and the node kinds `worktree` and `merge`.
 
 ## Nodes
 
-Each `ctx.agent.<name>(...)` or `ctx.cmd.<name>(...)` call is a node with the id `<name>#<n>`, where `n` counts calls of that name from 1 in the order the script made them. Ids are the same on every run of the same script and inputs. Nodes start in call order, and with `Promise.all` their later events interleave. A command that exits non-zero finishes `ok: false` with a `node_payload_failure`, although the script still receives its result. A call the script never makes, or that an unknown name or bad argument rejects before dispatch, emits nothing.
+Each `ctx.agent.<name>(...)` or `ctx.cmd.<name>(...)` call is a node with the id `<name>#<n>`, where `n` counts calls of that name from 1 in the order the script made them. A `ctx.worktree.create` call is `worktree#<n>` and a `ctx.merge` call `merge#<n>`. Ids are the same on every run of the same script and inputs. Nodes start in call order, and with `Promise.all` their later events interleave. If a command exits non-zero, it finishes `ok: false` with a `node_payload_failure`, although the script still receives its result. Calls the script never makes, and calls rejected before dispatch for an unknown name or bad argument, emit nothing.
 
 ## Lifecycle events
 
@@ -63,6 +63,7 @@ Emitted once the run ends, for every outcome after the run started: success, `ru
 | `failed_nodes` | array of string | Calls that finished `ok: false`, in the order they finished, including ones the script caught. Can be non-empty with `ok: true`. |
 | `output`       | any, optional   | What `run()` returned, redacted. Absent for `undefined`, `null` and failed runs.                             |
 | `error`        | RunFailure, optional | Why the run failed. Absent on success and on an interrupt.                                                                       |
+| `kept_worktrees` | array of string, optional | Absolute paths of the worktrees the run created and left on disk: all of them when the run failed or was interrupted, and on success those holding uncommitted changes or unmerged commits, or whose removal failed. Absent when empty, and never reproduced by `orno replay`. See [Worktrees](pipeline-js.md#cleanup). |
 
 On SIGINT or SIGTERM `failed_nodes` is the sentinel `["<interrupted>"]` and `error` is absent. See [exit codes](exit-codes.md#orno-run).
 
@@ -88,7 +89,7 @@ Emitted just before a call runs. For a replayed call, just before its recorded e
 { "type": "node_started", "run_id": "run_...", "node_id": "review#1", "node_kind": "agent" }
 ```
 
-`node_kind` is `"agent"` or `"cmd"`.
+`node_kind` is `"agent"`, `"cmd"`, `"worktree"` or `"merge"`.
 
 ### `node_finished`
 
@@ -105,8 +106,8 @@ Emitted just before a call runs. For a replayed call, just before its recorded e
 
 | Field       | Type        | Description                                                                          |
 | ----------- | ----------- | ------------------------------------------------------------------------------------ |
-| `node_kind` | string      | `"agent"` or `"cmd"`.                                                                |
-| `ok`        | boolean     | `false` for any failure, including a command that exits non-zero.                    |
+| `node_kind` | string      | `"agent"`, `"cmd"`, `"worktree"` or `"merge"`.                                       |
+| `ok`        | boolean     | `false` for any failure, including a command that exits non-zero. A merge with a `conflict` or `verify_failed` branch is still `ok: true`. |
 | `failure`   | NodeFailure | Populated only when `ok: false`, and `null` otherwise. See [NodeFailure](#nodefailure).  |
 
 Every `node_started` gets a `node_finished`: calls aborted at run end finish with `cancelled`.
@@ -451,6 +452,63 @@ Emitted when a server exited mid-run unexpectedly. The owning agent terminates w
 }
 ```
 
+## Git events
+
+Both are emitted by a call that needs a [`git` block](pipeline-js.md#git), between its `node_started` and `node_finished`.
+
+### `worktree_created`
+
+Emitted by `ctx.worktree.create` once git has made the worktree.
+
+```json
+{
+  "type": "worktree_created",
+  "run_id": "run_...",
+  "node_id": "worktree#1",
+  "name": "parser",
+  "path": "/repo/.git/orno-worktrees/run_.../parser",
+  "branch": "orno/run_.../parser",
+  "base": "HEAD",
+  "base_sha": "971c06f2c5c57dce7f6c7efeeca673fac4f052a3"
+}
+```
+
+| Field      | Type   | Description                                                                 |
+| ---------- | ------ | --------------------------------------------------------------------------- |
+| `name`     | string | The name the script passed.                                                 |
+| `path`     | string | Absolute path of the worktree.                                              |
+| `branch`   | string | `orno/<run id>/<name>`.                                                     |
+| `base`     | string | The revision the script passed, `HEAD` by default.                          |
+| `base_sha` | string | The commit `base` resolved to, so a later move of `base` changes nothing.  |
+
+A create that fails emits no `worktree_created`: its `node_finished` carries the failure.
+
+### `merge_step`
+
+Emitted by `ctx.merge` once per queued branch, as that branch settles.
+
+```json
+{
+  "type": "merge_step",
+  "run_id": "run_...",
+  "node_id": "merge#1",
+  "into": "orno/integrate",
+  "branch": "parser",
+  "status": "verify_failed",
+  "stderr_tail": "test result: FAILED. 41 passed; 1 failed"
+}
+```
+
+| Field         | Type            | Description                                                                                      |
+| ------------- | --------------- | ------------------------------------------------------------------------------------------------ |
+| `into`        | string          | The branch being advanced.                                                                       |
+| `branch`      | string          | The worktree's name, not its git branch.                                                         |
+| `status`      | string          | `merged`, `conflict` or `verify_failed`. See [Merge queue](pipeline-js.md#result).               |
+| `sha`         | string, optional | The head of `into` after a `merged` branch.                                                     |
+| `stderr_tail` | string, optional | Git's output for a `conflict`, the verify command's stderr for `verify_failed`. Redacted and bounded, and `""` when the command wrote nothing. |
+
+A branch that was never reached because the call failed first has no `merge_step`. The verify command has no events of its own: this one is its record.
+
 ## NodeFailure
 
 Carried on `node_finished.failure` exactly when `ok: false`, and copied onto the script's [`OrnoError`](pipeline-js.md#ornoerror). Internally tagged on `kind`, `#[non_exhaustive]`.
@@ -458,7 +516,7 @@ Carried on `node_finished.failure` exactly when `ok: false`, and copied onto the
 | `kind`                     | Fields                                                     | Cause                                                                                                                                      |
 | -------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
 | `no_executor_registered`   | `node_kind`                                                | No executor is registered for the call's kind. An embedder misconfiguration.                                                                |
-| `executor_error`           | `error`                                                    | The executor returned `Err`: spawn failure, LLM transport error, MCP failure, invalid policy, any agent error without a typed kind. Redacted, bounded. |
+| `executor_error`           | `error`                                                    | The executor returned `Err`: spawn failure, LLM transport error, MCP failure, invalid policy, a refused `ctx.worktree.create` or `ctx.merge`, any agent error without a typed kind. Redacted, bounded. |
 | `node_payload_failure`     | `exit_code?`, `signal?`, `stderr_tail?`                    | A command exited non-zero or was killed. A normal exit sets `exit_code` and `signal` is null. A Unix signal sets `signal` and leaves `exit_code` null. |
 | `iteration_limit_exceeded` | `max_iterations`                                           | The agent used every iteration without a `stop` finish.                                                                                     |
 | `budget_exceeded`          | `budget_kind`                                              | A limit broke. From an agent: `tokens`, `tool_calls`, `cost`. Run-level kinds also appear here when a call crosses the run cap.            |
@@ -469,7 +527,7 @@ Carried on `node_finished.failure` exactly when `ok: false`, and copied onto the
 
 The field is `node_kind` on `no_executor_registered` and `budget_kind` on `budget_exceeded` because `kind` is the serde tag.
 
-`budget_kind` values: `tokens`, `tool_calls`, `cost`, `agent_calls`, `cmd_calls`, `wall_clock`.
+`budget_kind` values: `tokens`, `tool_calls`, `cost`, `agent_calls`, `cmd_calls`, `wall_clock`, `worktrees`.
 
 ## LlmFailure
 

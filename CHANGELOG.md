@@ -5,6 +5,62 @@ All notable changes to orno are recorded here. The format follows
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 once the first tagged release ships.
 
+## 2.1.0 - unreleased
+
+Parallel coding agents that each work in their own git worktree, and a merge
+queue that lands their branches one at a time behind a test command. Every
+pipeline written for 2.0.0 runs unchanged.
+
+```js
+const wts = await Promise.all(tasks.map((t, i) => ctx.worktree.create({ name: `t${i}` })));
+await Promise.all(tasks.map((t, i) => ctx.agent.coder(t, { workspace: wts[i] })));
+const merged = await ctx.merge({ into: "orno/integrate", branches: wts, verify: "test" });
+```
+
+### Added
+
+- A `git` block in the spec `plan()` returns: `repo`, a mandatory
+  `max_worktrees`, and `merge_into`, the branch globs a merge may move (`*`
+  does not cross `/`). Without it a script has no git calls. `orno run`
+  checks that `repo` is inside a git work tree before anything starts.
+- `ctx.worktree.create({ name, base })`: a worktree on branch
+  `orno/<run_id>/<name>` under `.git/orno-worktrees/<run_id>/`, cut from
+  `base` (default `HEAD`). Resolves with `{ name, path, branch, base, base_sha }`.
+- A `workspace` option on agent and command calls. An agent call works in the
+  worktree: it becomes the first of the agent's `roots`, Bash starts there, and
+  sandbox mounts under the old first root move into the worktree. A command
+  runs with the worktree as its working directory.
+- `ctx.merge({ into, branches, verify, message })`: merges the worktree
+  branches into `into` one at a time in a separate staging worktree, runs the
+  declared `verify` command after each, and reports each branch as `merged`,
+  `conflict` or `verify_failed`. A failed branch is rolled back and the queue
+  goes on. Uncommitted work is committed first as `orno: <name>`. `into` must
+  match `merge_into`, and a branch checked out anywhere, including your own
+  checkout, is refused, never touched. Merges into one branch are serialized.
+- Cleanup at run end: a successful run removes its worktrees, except those with
+  uncommitted changes or commits no other branch holds. A failed run keeps them
+  all. `run_finished.kept_worktrees` lists what stayed.
+- Events `worktree_created` and `merge_step`, the `worktrees` budget kind, and
+  `run_finished.kept_worktrees`. The envelope `schema_version` is now `7`.
+- Examples `parallel-worktrees` and `pipeline-writer`, and the how-tos
+  [Run parallel coders](docs/how-to/run-parallel-coders.md) and
+  [Generate a pipeline](docs/how-to/generate-a-pipeline.md).
+
+### Changed
+
+- Bash started without a `cwd` argument now runs in the agent's first root
+  instead of orno's working directory, as the `roots` documentation already
+  said. This affects every agent with `roots` and the `Bash` tool.
+- `worktree` and `merge` are reserved agent and command names when a spec
+  declares `git`.
+
+### Security
+
+- orno's own git commands (worktree, auto-commit, merge) never run git hooks,
+  so a hook an agent writes into a worktree through a relative
+  `core.hooksPath` cannot run outside its sandbox. The `verify` command runs
+  as declared.
+
 ## 2.0.0 - 2026-12-04
 
 **Breaking: YAML pipelines are removed. Pipelines are JavaScript now.**

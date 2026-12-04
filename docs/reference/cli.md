@@ -36,13 +36,13 @@ orno run <PIPELINE> [OPTIONS]
 | `-v`, `--verbose`                 | flag      | Bumps tracing to `debug` (unless `RUST_LOG` is set) and lifts the default `--stderr-tail-bytes` from 2 KB to 64 KB.                                                      |
 | `--stderr-tail-bytes <BYTES>`     | integer   | Cap on captured stderr in failure diagnostics, and on similar bounded excerpts (event excerpts, `SetState` payloads, error text). Default `2048`, `65536` with `--verbose`. An explicit value always wins. |
 | `--max-node-output-bytes <BYTES>` | integer   | Cap on a command's captured `stdout` and `stderr`, per stream. Default 8 MiB. Past the cap the prefix is kept, the child keeps running, and one `node_output_truncated` event is emitted per stream. |
-| `--max-parallel <N>`              | integer   | Most `ctx.agent` / `ctx.cmd` calls in flight at once, and the rest wait in call order. Default 4. `0` is treated as 1.                                                      |
+| `--max-parallel <N>`              | integer   | Most `ctx.agent`, `ctx.cmd`, `ctx.worktree.create` and `ctx.merge` calls in flight at once, and the rest wait in call order. Default 4. `0` is treated as 1.                                                      |
 | `--record <PATH>`                 | path      | Write every agent and command call to this file for `orno replay` and `--resume`. Fails if the file exists. The file is created with mode 0600.                          |
 | `--resume <PATH>`                 | path      | Answer calls from this recording while each call's id and request hash match, then run live from the first miss. Keeps the recorded run id and clock. Add `--record` to save the combined run. |
 
 Dotenv files (`--env-file`, `--secrets-file`) must not be readable by group or others on Unix: use `chmod 600`. The dialect is `KEY=VAL` lines, `#` comments, an optional `export ` prefix, and single or double quotes with no escape processing and no `$VAR` expansion.
 
-Order of work: load and `plan()`, validate, resolve secrets, check agent endpoints, prepare sandboxes (needs `bwrap`), open `--resume` and create `--record`, build the LLM transport, start MCP servers, run. A failure up to the MCP step emits no events: stdout stays empty and the error goes to stderr. After that the run emits `run_started` ... `run_finished`.
+Order of work: load and `plan()`, validate, resolve secrets, check agent endpoints, prepare sandboxes (needs `bwrap`), check that `git.repo` lies in a git work tree (only with a [`git` block](pipeline-js.md#git), and it needs `git` on `PATH`), open `--resume` and create `--record`, build the LLM transport, start MCP servers, run. A failure up to the MCP step emits no events: stdout stays empty and the error goes to stderr. After that the run emits `run_started` ... `run_finished`.
 
 ### Streams
 
@@ -92,7 +92,7 @@ Evaluate `plan()` and run the full spec validation without running anything.
 orno validate <PIPELINE> [-e KEY=VAL]... [--env-file PATH]...
 ```
 
-`-e` and `--env-file` behave as in [`orno run`](#orno-run) and are the only options. On success it prints `ok: agents=<n> mcp_servers=<n> commands=<n>` to stdout. Warnings print to stderr as `warning: ...`. On failure it prints the errors to stderr and exits `1`. No events are emitted, no secret needs a value, and `bwrap` is not needed.
+`-e` and `--env-file` behave as in [`orno run`](#orno-run) and are the only options. On success it prints `ok: agents=<n> mcp_servers=<n> commands=<n>` to stdout. Warnings print to stderr as `warning: ...`. On failure it prints the errors to stderr and exits `1`. No events are emitted, no secret needs a value, and neither `bwrap` nor a git repository is needed.
 
 A declared `env` name with no value is an error, since `plan()` may read it. It also rejects an unknown `provider`, a file tool (`Read`, `Write`, `Edit`, `Grep`, `Glob`) with no `policy.roots`, and a module without a `run` export.
 

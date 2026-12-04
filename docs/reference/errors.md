@@ -19,6 +19,7 @@ The umbrella enum. Wraps each subsystem error so a caller can match on the categ
 | `Script`   | `ScriptError`   | JS VM failure.                                   |
 | `Tape`     | `TapeError`     | Recording read or write failure.                 |
 | `Sandbox`  | `SandboxError`  | Sandbox setup or wrapping failure.               |
+| `Worktree` | `WorktreeError` | A git worktree call failed.                      |
 
 ## `PipelineError`
 
@@ -68,9 +69,38 @@ Failures of the call dispatch path. They surface as `NodeFailure::ExecutorError`
 | `NotImplemented` | `id: String`                                           | A call reached a stub executor.                                                           |
 | `Execution`      | `id: String`, `#[source] Box<dyn Error + Send + Sync>` | The executor returned `Err`: spawn failure, agent-loop error, transport error.            |
 
+## `WorktreeError`
+
+Failures from `ctx.worktree.create`, a `workspace` option, and the git commands under `ctx.merge`. A script sees it as an `OrnoError` of kind `executor_error`.
+
+| Variant         | Fields                       | Cause                                                                                              |
+| --------------- | ---------------------------- | -------------------------------------------------------------------------------------------------- |
+| `InvalidName`   | `name`, `reason`             | The worktree name is empty, starts with `-` or `.`, or holds a character outside letters, digits, `.`, `_` and `-`. |
+| `InvalidBase`   | `base`                       | `base` starts with `-`, which git would read as an option.                                         |
+| `AlreadyExists` | `name`, `path`               | This run already made a worktree of that name.                                                     |
+| `Git`           | `args`, `status`, `stderr`   | A `git` invocation exited non-zero, for example a `base` that resolves to no commit.               |
+| `NotAWorkspace` | `name`, `reason`             | A `workspace` or merge branch is not at the path this run made it at, or is gone.                  |
+| `Io`            | `context`, `#[source]`       | `git` could not be started, or the filesystem refused.                                             |
+
+## `MergeError`
+
+`ctx.merge` raises one of these when it cannot finish. A branch that conflicts or fails verification is a result, not an error. A script sees it as an `OrnoError` of kind `executor_error`.
+
+| Variant           | Fields             | Cause                                                                                         |
+| ----------------- | ------------------ | --------------------------------------------------------------------------------------------- |
+| `InvalidInto`     | `into`, `reason`   | `into` is empty, starts with `-`, or is not a branch name git accepts.                        |
+| `IntoNotAllowed`  | `into`             | `into` matches no `git.merge_into` glob.                                                      |
+| `BranchCheckedOut`| `into`, `path`     | `into` is checked out in a worktree other than the merge's own staging worktree.              |
+| `NoBranches`      |                    | The queue is empty.                                                                           |
+| `DuplicateBranch` | `name`             | A worktree is queued twice.                                                                   |
+| `InvalidBase`     | `name`, `base_sha` | The recorded base is not a commit of the first branch's history.                              |
+| `NoIdentity`      | `detail`           | Git has no `user.name` or `user.email` to commit with.                                        |
+| `Verify`          | `#[source]`        | The verify command could not be started.                                                      |
+| `Git`             | `WorktreeError`    | A git command under the merge failed.                                                         |
+
 ## `AgentError`
 
-Raised by the agent loop. Each variant maps to one of the [five strictness dimensions](../glossary.md#the-five-strictness-dimensions) or to a tool or LLM failure surfaced through the loop.
+The agent loop raises these. Each variant maps to one of the [five strictness dimensions](../glossary.md#the-five-strictness-dimensions) or to a tool or LLM failure surfaced through the loop.
 
 | Variant                  | Fields                                              | Cause                                                                                                                                                                  |
 | ------------------------ | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
