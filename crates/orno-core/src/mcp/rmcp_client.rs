@@ -19,12 +19,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 #[cfg(unix)]
 use process_wrap::tokio::ProcessGroup;
-use process_wrap::tokio::{CommandWrap, KillOnDrop};
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::ServiceExt as _;
 use rmcp::model::{CallToolRequestParams, ContentBlock};
 use rmcp::service::{Peer, RoleClient, RunningService};
-use rmcp::transport::child_process::TokioChildProcess;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, Transport};
 use serde_json::Value;
@@ -33,7 +32,6 @@ use tracing::instrument;
 
 use crate::error::McpError;
 use crate::pipeline::schema::{McpAuthConfig, McpHttpConfig, McpStdioConfig};
-use crate::util::process_group::GroupKill;
 
 use super::{McpClient, McpTool, McpToolCallResult};
 
@@ -45,6 +43,9 @@ const MCP_HANDSHAKE_TIMEOUT_SECS: u64 = 30;
 /// Default `tools/call` timeout when the server config sets no
 /// `call_timeout_secs`.
 const DEFAULT_CALL_TIMEOUT_SECS: u64 = 30;
+/// How long a stdio server may take to exit on its own once its stdin
+/// closes, and again after `SIGTERM`, before its group gets `SIGKILL`.
+const STDIO_EXIT_GRACE: Duration = Duration::from_secs(1);
 
 struct StdioConfig {
     command: Vec<String>,
@@ -66,9 +67,8 @@ enum State {
         tools: Vec<McpTool>,
         /// Held so `shutdown` can call `cancel()`. Taken on first shutdown.
         service: Option<RunningService<RoleClient, ()>>,
-        /// Kills the stdio server's process group on shutdown or drop;
-        /// guards nothing for HTTP.
-        group: GroupKill,
+        /// The stdio server's process; `None` for HTTP.
+        process: Option<ServerProcess>,
     },
     Disconnected,
 }
@@ -160,12 +160,12 @@ impl McpClient for RmcpClient {
             },
         };
 
-        let (service, group) = match config {
-            Config::Stdio(stdio) => spawn_stdio_client(&self.server, stdio).await?,
-            Config::Http(http) => (
-                connect_http_client(&self.server, http).await?,
-                GroupKill::from_pid(None),
-            ),
+        let (service, process) = match config {
+            Config::Stdio(stdio) => {
+                let (service, process) = spawn_stdio_client(&self.server, stdio).await?;
+                (service, Some(process))
+            },
+            Config::Http(http) => (connect_http_client(&self.server, http).await?, None),
         };
 
         let peer = service.peer().clone();
@@ -200,7 +200,7 @@ impl McpClient for RmcpClient {
             peer,
             tools: mcp_tools.clone(),
             service: Some(service),
-            group,
+            process,
         };
         Ok(mcp_tools)
     }
@@ -267,8 +267,10 @@ impl McpClient for RmcpClient {
 
     #[instrument(skip(self), fields(mcp.server = %self.server))]
     async fn shutdown(&mut self) -> Result<(), McpError> {
-        let (service, mut group) = match std::mem::replace(&mut self.state, State::Disconnected) {
-            State::Connected { service, group, .. } => (service, group),
+        let (service, process) = match std::mem::replace(&mut self.state, State::Disconnected) {
+            State::Connected {
+                service, process, ..
+            } => (service, process),
             State::Pending(_) | State::Disconnected => return Ok(()),
         };
 
@@ -290,26 +292,125 @@ impl McpClient for RmcpClient {
                     tracing::error!(
                         mcp.server = %self.server,
                         timeout_secs = MCP_HANDSHAKE_TIMEOUT_SECS,
-                        "MCP shutdown timed out; killing the server's process group",
+                        "MCP shutdown timed out; stopping the server process",
                     );
                 },
                 Ok(Ok(_quit_reason)) => {},
             }
         }
-        // Even after a clean exit the leader's reparented grandchildren
-        // (`npx` -> `node`) are still in the group; this is what stops them.
-        group.kill_now();
+        if let Some(process) = process {
+            process.stop(&self.server).await;
+        }
         Ok(())
     }
 }
 
+/// A stdio server process, led by itself as a process group on Unix.
+///
+/// The leader stays unreaped until its group has been killed: reaping frees
+/// its pid, and a group kill after that could hit whoever reuses the number.
+/// Dropping it without [`stop`](Self::stop) kills the group at once.
+#[derive(Debug)]
+struct ServerProcess {
+    child: Option<Box<dyn ChildWrapper>>,
+}
+
+impl ServerProcess {
+    /// Give the server [`STDIO_EXIT_GRACE`] to exit on its own, then again
+    /// after `SIGTERM`, then `SIGKILL` the group and reap the leader.
+    async fn stop(mut self, server: &str) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if !exited_within(child.as_mut(), STDIO_EXIT_GRACE).await {
+            terminate(child.as_ref(), server);
+            exited_within(child.as_mut(), STDIO_EXIT_GRACE).await;
+        }
+        // Even after a clean exit the leader's reparented helpers
+        // (`npx` -> `node`) are still in the group; this is what stops them.
+        if let Err(e) = child.start_kill() {
+            tracing::debug!(mcp.server = %server, error = %e, "killing mcp server group failed");
+        }
+        match tokio::time::timeout(STDIO_EXIT_GRACE, child.wait()).await {
+            Ok(Ok(status)) => tracing::debug!(mcp.server = %server, %status, "mcp server reaped"),
+            Ok(Err(e)) => {
+                tracing::warn!(mcp.server = %server, error = %e, "reaping mcp server failed");
+            },
+            Err(_) => tracing::warn!(mcp.server = %server, "mcp server not reaped after SIGKILL"),
+        }
+    }
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        // Still unreaped here, so the group id cannot have been reused.
+        if let Some(child) = self.child.as_mut()
+            && let Err(e) = child.start_kill()
+        {
+            tracing::debug!(error = %e, "killing mcp server group on drop failed");
+        }
+    }
+}
+
+/// Poll until the leader has exited or `limit` passes, without reaping it.
+async fn exited_within(child: &mut dyn ChildWrapper, limit: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        if has_exited(child) {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// `waitid` with `WNOWAIT` reports an exit and leaves the zombie in place.
+#[cfg(all(unix, not(target_os = "openbsd")))]
+fn has_exited(child: &mut dyn ChildWrapper) -> bool {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    let Some(pid) = child
+        .id()
+        .and_then(|raw| i32::try_from(raw).ok())
+        .and_then(Pid::from_raw)
+    else {
+        return true;
+    };
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    waitid(WaitId::Pid(pid), options).map_or(true, |status| status.is_some())
+}
+
+/// OpenBSD has no `waitid`, so it skips the grace period.
+#[cfg(target_os = "openbsd")]
+fn has_exited(_child: &mut dyn ChildWrapper) -> bool {
+    true
+}
+
+/// No process groups to kill off Unix, so reaping early is harmless.
+#[cfg(not(unix))]
+fn has_exited(child: &mut dyn ChildWrapper) -> bool {
+    child.try_wait().map_or(true, |status| status.is_some())
+}
+
+#[cfg(unix)]
+fn terminate(child: &dyn ChildWrapper, server: &str) {
+    use rustix::process::Signal;
+    if let Err(e) = child.signal(Signal::TERM.as_raw()) {
+        tracing::debug!(mcp.server = %server, error = %e, "SIGTERM to mcp server group failed");
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate(_child: &dyn ChildWrapper, _server: &str) {}
+
 /// Spawn the server as a process-group leader and complete the handshake.
-/// The returned guard kills the group; on a handshake failure it is
-/// dropped here, so the server and its helpers die with the error.
+/// On a handshake failure the returned process is dropped here, so the
+/// server and its helpers die with the error.
 async fn spawn_stdio_client(
     server_name: &str,
     cfg: &StdioConfig,
-) -> Result<(RunningService<RoleClient, ()>, GroupKill), McpError> {
+) -> Result<(RunningService<RoleClient, ()>, ServerProcess), McpError> {
     if cfg.command.is_empty() {
         return Err(McpError::SpawnFailed {
             server: server_name.to_string(),
@@ -317,6 +418,55 @@ async fn spawn_stdio_client(
         });
     }
 
+    let mut wrap = CommandWrap::from(server_command(cfg));
+    #[cfg(unix)]
+    wrap.wrap(ProcessGroup::leader());
+    wrap.wrap(KillOnDrop);
+    let mut child = wrap.spawn().map_err(|e| McpError::SpawnFailed {
+        server: server_name.to_string(),
+        source: Box::new(e),
+    })?;
+    tracing::debug!(process.pid = ?child.id(), "spawned mcp server as process-group leader");
+    let (stdin, stdout, stderr) = (
+        child.stdin().take(),
+        child.stdout().take(),
+        child.stderr().take(),
+    );
+    let process = ServerProcess { child: Some(child) };
+    if let Some(stderr) = stderr {
+        tokio::spawn(forward_stderr(server_name.to_string(), stderr));
+    }
+    let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
+        return Err(McpError::SpawnFailed {
+            server: server_name.to_string(),
+            source: Box::new(std::io::Error::other(
+                "server stdio pipes were not captured",
+            )),
+        });
+    };
+
+    let service = tokio::time::timeout(
+        Duration::from_secs(MCP_HANDSHAKE_TIMEOUT_SECS),
+        ().serve((stdout, stdin)),
+    )
+    .await
+    .map_err(|_| McpError::HandshakeFailed {
+        server: server_name.to_string(),
+        source: Box::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("stdio handshake timed out after {MCP_HANDSHAKE_TIMEOUT_SECS}s"),
+        )),
+    })?
+    .map_err(|e| McpError::HandshakeFailed {
+        server: server_name.to_string(),
+        source: Box::new(e),
+    })?;
+
+    Ok((service, process))
+}
+
+/// The server command with a scrubbed env and every stdio stream piped.
+fn server_command(cfg: &StdioConfig) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(&cfg.command[0]);
     if cfg.command.len() > 1 {
         cmd.args(&cfg.command[1..]);
@@ -335,44 +485,12 @@ async fn spawn_stdio_client(
     for (k, v) in &cfg.env {
         cmd.env(k, v);
     }
-
     // stderr must not reach orno's own stderr (tracing JSON only), so pipe it
     // into debug logs; it can carry secrets, hence debug level.
-    let mut wrap = CommandWrap::from(cmd);
-    #[cfg(unix)]
-    wrap.wrap(ProcessGroup::leader());
-    wrap.wrap(KillOnDrop);
-    let (transport, child_stderr) = TokioChildProcess::builder(wrap)
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| McpError::SpawnFailed {
-            server: server_name.to_string(),
-            source: Box::new(e),
-        })?;
-    if let Some(stderr) = child_stderr {
-        tokio::spawn(forward_stderr(server_name.to_string(), stderr));
-    }
-    let group = GroupKill::from_pid(transport.id());
-    tracing::debug!(process.pid = ?transport.id(), "spawned mcp server as process-group leader");
-
-    let service = tokio::time::timeout(
-        Duration::from_secs(MCP_HANDSHAKE_TIMEOUT_SECS),
-        ().serve(transport),
-    )
-    .await
-    .map_err(|_| McpError::HandshakeFailed {
-        server: server_name.to_string(),
-        source: Box::new(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("stdio handshake timed out after {MCP_HANDSHAKE_TIMEOUT_SECS}s"),
-        )),
-    })?
-    .map_err(|e| McpError::HandshakeFailed {
-        server: server_name.to_string(),
-        source: Box::new(e),
-    })?;
-
-    Ok((service, group))
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
 }
 
 async fn forward_stderr(server: String, stderr: tokio::process::ChildStderr) {

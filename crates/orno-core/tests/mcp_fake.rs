@@ -27,6 +27,12 @@ if PID_FILE:
         f.write(str(helper.pid))
     os.rename(PID_FILE + ".tmp", PID_FILE)
 
+SERVER_PID_FILE = os.environ.get("FAKE_MCP_SERVER_PID_FILE")
+if SERVER_PID_FILE:
+    with open(SERVER_PID_FILE + ".tmp", "w") as f:
+        f.write(str(os.getpid()))
+    os.rename(SERVER_PID_FILE + ".tmp", SERVER_PID_FILE)
+
 if os.environ.get("FAKE_MCP_EXIT_BEFORE_HANDSHAKE") == "1":
     sys.exit(1)
 
@@ -61,6 +67,8 @@ for raw in sys.stdin:
             for name in ("image", "slow"):
                 tools.append({"name":name,"description":name,"inputSchema":{"type":"object"}})
         send({"jsonrpc":"2.0","id":mid,"result":{"tools":tools}})
+    elif method == "tools/call" and os.environ.get("FAKE_MCP_EXIT_ON_CALL") == "1":
+        sys.exit(0)
     elif method == "tools/call" and msg["params"]["name"] == "image":
         send({"jsonrpc":"2.0","id":mid,"result":{
             "content":[{"type":"image","data":"aGk=","mimeType":"image/png"}],
@@ -509,15 +517,19 @@ mod grandchild {
     }
 
     async fn read_pid(path: &Path) -> ReapOnDrop {
+        ReapOnDrop(read_raw_pid(path).await)
+    }
+
+    async fn read_raw_pid(path: &Path) -> u32 {
         for _ in 0..100 {
             if let Ok(text) = std::fs::read_to_string(path)
                 && let Ok(pid) = text.trim().parse()
             {
-                return ReapOnDrop(pid);
+                return pid;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("grandchild pid file {} never appeared", path.display());
+        panic!("pid file {} never appeared", path.display());
     }
 
     /// True once `pid` has no `ps` row or is a zombie (reaping is up to init).
@@ -579,6 +591,63 @@ mod grandchild {
         assert!(
             pid_gone(helper.0).await,
             "grandchild {} still alive after client drop",
+            helper.0
+        );
+    }
+
+    /// `ps` state of `pid`, empty once it has no row.
+    fn ps_stat(pid: u32) -> String {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps available");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn crashed_server_pid_stays_reserved_until_shutdown() {
+        // Reaping the leader before the group kill would free its pid for
+        // reuse, and the kill could then hit an unrelated process group.
+        if !tool_available("python3") {
+            eprintln!("skipping mcp_fake: python3 not available");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("grandchild.pid");
+        let server_pid_file = dir.path().join("server.pid");
+        let mut cfg = grandchild_config(&pid_file, false);
+        cfg.env.insert(
+            "FAKE_MCP_SERVER_PID_FILE".to_string(),
+            server_pid_file.display().to_string(),
+        );
+        cfg.env
+            .insert("FAKE_MCP_EXIT_ON_CALL".to_string(), "1".to_string());
+
+        let mut client = RmcpClient::new_stdio("fake".to_string(), &cfg);
+        client.initialize().await.expect("initialize");
+        let helper = read_pid(&pid_file).await;
+        // Not `ReapOnDrop`: once reaped, this pid may belong to someone else.
+        let server = read_raw_pid(&server_pid_file).await;
+        client
+            .call_tool("echo", serde_json::json!({"message": "x"}))
+            .await
+            .expect_err("server exits instead of answering");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let stat = ps_stat(server);
+        assert!(
+            stat.starts_with('Z'),
+            "crashed server {server} was reaped before shutdown (ps stat {stat:?})"
+        );
+
+        client.shutdown().await.expect("shutdown");
+        assert!(
+            ps_stat(server).is_empty(),
+            "server {server} not reaped by shutdown"
+        );
+        assert!(
+            pid_gone(helper.0).await,
+            "grandchild {} still alive after shutdown of a crashed server",
             helper.0
         );
     }
