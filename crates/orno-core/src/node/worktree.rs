@@ -7,8 +7,9 @@
 //! a resumed run, whose first calls are answered from a recording, still
 //! finds the worktrees an earlier attempt left there.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use async_trait::async_trait;
 use serde_json::json;
@@ -17,7 +18,7 @@ use tracing::{debug, info, instrument, warn};
 
 use crate::error::{MergeError, NodeError, WorktreeError};
 use crate::events::{Event, EventSink};
-use crate::util::git;
+use crate::util::git::{self, Tree};
 
 use super::{NodeExecutor, NodeRequest, NodeResponse, WorktreeNodeRequest};
 
@@ -30,6 +31,9 @@ pub struct WorktreeExecutor {
     /// Git takes a lock on `.git/worktrees` while it adds one, so parallel
     /// creates would fail on each other instead of waiting their turn.
     add_lock: Mutex<()>,
+    /// Names this process created, to tell a duplicate from a worktree an
+    /// interrupted attempt of the same run left behind.
+    created: std::sync::Mutex<HashSet<String>>,
 }
 
 impl std::fmt::Debug for WorktreeExecutor {
@@ -49,6 +53,7 @@ impl WorktreeExecutor {
             repo,
             sink,
             add_lock: Mutex::new(()),
+            created: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -74,6 +79,10 @@ impl WorktreeExecutor {
 
     /// `<git-common-dir>/orno-worktrees/<run_id>`, absolute.
     async fn run_dir(&self, run_id: &str) -> Result<PathBuf, WorktreeError> {
+        Ok(self.common_dir().await?.join("orno-worktrees").join(run_id))
+    }
+
+    async fn common_dir(&self) -> Result<PathBuf, WorktreeError> {
         let common = self.git(&["rev-parse", "--git-common-dir"]).await?;
         // `common` is relative to `repo` unless git printed an absolute path.
         let common =
@@ -84,7 +93,41 @@ impl WorktreeExecutor {
                     context: format!("cannot resolve the git directory `{common}`"),
                     source,
                 })?;
-        Ok(common.join("orno-worktrees").join(run_id))
+        Ok(common)
+    }
+
+    /// Git access to the worktree at `work`. Its administrative directory is
+    /// found through the repository's records, never through the `.git` file
+    /// in `work`, which whoever writes the worktree can replace.
+    ///
+    /// Errors: `WorktreeError::NotAWorkspace` when no worktree of the
+    /// repository is at `work`.
+    pub(crate) async fn tree(&self, work: &Path) -> Result<Tree, WorktreeError> {
+        let work = work.canonicalize().map_err(|source| WorktreeError::Io {
+            context: format!("cannot resolve the worktree `{}`", work.display()),
+            source,
+        })?;
+        let records = self.common_dir().await?.join("worktrees");
+        let entries = std::fs::read_dir(&records).map_err(|source| WorktreeError::Io {
+            context: format!("cannot list `{}`", records.display()),
+            source,
+        })?;
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(gitfile) = std::fs::read_to_string(entry.path().join("gitdir")) else {
+                continue;
+            };
+            let at = Path::new(gitfile.trim()).parent().map(Path::canonicalize);
+            if matches!(at, Some(Ok(dir)) if dir == work) {
+                return Ok(Tree {
+                    work,
+                    admin: entry.path(),
+                });
+            }
+        }
+        Err(WorktreeError::NotAWorkspace {
+            name: work.to_string_lossy().into_owned(),
+            reason: "is not a worktree of the repository".to_string(),
+        })
     }
 
     async fn create(&self, run_id: &str, name: &str, base: &str) -> Result<Created, WorktreeError> {
@@ -99,14 +142,29 @@ impl WorktreeExecutor {
             .await?;
         let _held = self.add_lock.lock().await;
         let path = self.run_dir(run_id).await?.join(name);
-        if path.exists() {
-            return Err(WorktreeError::AlreadyExists {
-                name: name.to_string(),
-                path: path.to_string_lossy().into_owned(),
-            });
-        }
         let branch = branch_of(run_id, name);
         let path_text = path.to_string_lossy().into_owned();
+        let fresh = self
+            .created
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_string());
+        if path.exists() {
+            if fresh && self.untouched(&path, &branch, &base_sha).await {
+                // A resumed run repeats a create that was cut off after git
+                // made the worktree; nothing can hold a handle to it.
+                info!(worktree.name = %name, "adopting the worktree an interrupted attempt left");
+                return Ok(Created {
+                    path: path_text,
+                    branch,
+                    base_sha,
+                });
+            }
+            return Err(WorktreeError::AlreadyExists {
+                name: name.to_string(),
+                path: path_text,
+            });
+        }
         self.git(&["worktree", "add", "-b", &branch, &path_text, &base_sha])
             .await?;
         Ok(Created {
@@ -114,6 +172,21 @@ impl WorktreeExecutor {
             branch,
             base_sha,
         })
+    }
+
+    /// True when the worktree at `path` is on `branch`, at `base_sha`, clean.
+    async fn untouched(&self, path: &Path, branch: &str, base_sha: &str) -> bool {
+        let Ok(tree) = self.tree(path).await else {
+            return false;
+        };
+        let on = git::checked(&tree, &["symbolic-ref", "-q", "HEAD"]).await;
+        let at = git::checked(&tree, &["rev-parse", "HEAD"]).await;
+        let dirty = git::checked(&tree, &["status", "--porcelain"]).await;
+        matches!(
+            (on, at, dirty),
+            (Ok(on), Ok(at), Ok(dirty))
+                if on == format!("refs/heads/{branch}") && at == base_sha && dirty.is_empty()
+        )
     }
 
     /// The directory of worktree `name`, checked against what this run would
@@ -153,56 +226,56 @@ impl WorktreeExecutor {
     }
 
     /// True when removing the worktree would lose work: uncommitted changes,
-    /// or commits on its branch that no other ref holds (an unmerged branch).
+    /// or commits on its branch or detached HEAD that no other ref holds.
     /// A failed check counts as work, since keeping is the safe mistake.
     async fn holds_unlanded_work(&self, run_id: &str, name: &str, path: &Path) -> bool {
         let branch = branch_of(run_id, name);
         let exclude = format!("--exclude={branch}");
-        let dirty = git::checked(path, &["status", "--porcelain"]).await;
-        // Not `--all`: it counts every worktree's HEAD, including this one's.
-        let unique = self
-            .git(&[
-                "rev-list",
-                "--max-count=1",
-                &branch,
-                "--not",
-                &exclude,
-                "--branches",
-                "--tags",
-                "--remotes",
-            ])
-            .await;
-        match (dirty, unique) {
-            (Ok(dirty), Ok(unique)) => !dirty.is_empty() || !unique.is_empty(),
-            (Err(error), _) | (_, Err(error)) => {
+        let checked = async {
+            let tree = self.tree(path).await?;
+            let dirty = git::checked(&tree, &["status", "--porcelain"]).await?;
+            let head = git::checked(&tree, &["rev-parse", "HEAD"]).await?;
+            // Not `--all`: it counts every worktree's HEAD, including this one's.
+            let unique = self
+                .git(&[
+                    "rev-list",
+                    "--max-count=1",
+                    &branch,
+                    &head,
+                    "--not",
+                    &exclude,
+                    "--branches",
+                    "--tags",
+                    "--remotes",
+                ])
+                .await?;
+            Ok::<_, WorktreeError>(!dirty.is_empty() || !unique.is_empty())
+        };
+        match checked.await {
+            Ok(holds) => holds,
+            Err(error) => {
                 warn!(worktree.name = %name, %error, "cannot tell whether the worktree holds work; keeping it");
                 true
             },
         }
     }
 
-    /// The staging worktree `ctx.merge` builds `into` in: made on the first
-    /// merge into it and reused after, so later merges build on earlier ones.
-    /// A missing `into` is created at `base_sha`.
+    /// The staging worktree `ctx.merge` builds `into` in, on a detached
+    /// HEAD at `into`'s tip so the branch moves only through [`Self::advance`].
+    /// Made on the first merge into `into` and reset to its tip after. A
+    /// missing `into` is created at `base_sha`.
     ///
     /// Errors: `MergeError::BranchCheckedOut` when `into` is checked out in
-    /// another worktree, which is never touched.
+    /// any worktree, which is never touched.
     pub(crate) async fn staging(
         &self,
         run_id: &str,
         into: &str,
         base_sha: &str,
-    ) -> Result<PathBuf, MergeError> {
+    ) -> Result<Tree, MergeError> {
         let _held = self.add_lock.lock().await;
-        let path = self.run_dir(run_id).await?.join(staging_name(into));
-        if path.is_dir() {
-            // A run that died mid-merge may have left the staging dirty.
-            git::checked(&path, &["reset", "--hard", "-q"]).await?;
-            git::checked(&path, &["clean", "-fdq"]).await?;
-            return Ok(path);
-        }
-        let path_text = path.to_string_lossy().into_owned();
         let branch_ref = format!("refs/heads/{into}");
+        self.refuse_checked_out(into, &branch_ref).await?;
         let exists = git::attempt(
             &self.repo,
             &["rev-parse", "--verify", "--quiet", &branch_ref],
@@ -210,19 +283,48 @@ impl WorktreeExecutor {
         .await?
         .success;
         if !exists {
-            self.git(&["worktree", "add", "-b", into, &path_text, base_sha])
-                .await?;
-            return Ok(path);
+            // The empty old value makes this a create that loses any race.
+            self.git(&["update-ref", &branch_ref, base_sha, ""]).await?;
         }
+        let tip = self.git(&["rev-parse", "--verify", &branch_ref]).await?;
+        let path = self.run_dir(run_id).await?.join(staging_name(into));
+        if !path.is_dir() {
+            let path_text = path.to_string_lossy().into_owned();
+            self.git(&["worktree", "add", "--detach", &path_text, &tip])
+                .await?;
+            return Ok(self.tree(&path).await?);
+        }
+        // A run cut off mid-merge or mid-verify left the staging anywhere.
+        let tree = self.tree(&path).await?;
+        if git::attempt(&tree, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+            .await?
+            .success
+        {
+            git::checked(&tree, &["merge", "--abort"]).await?;
+        }
+        git::checked(&tree, &["reset", "--hard", "-q", &tip]).await?;
+        git::checked(&tree, &["clean", "-fdq"]).await?;
+        Ok(tree)
+    }
+
+    /// Move `into` from `old` to `new`. Fails when the branch moved since
+    /// `old` was read or got checked out somewhere in the meantime.
+    pub(crate) async fn advance(&self, into: &str, new: &str, old: &str) -> Result<(), MergeError> {
+        let branch_ref = format!("refs/heads/{into}");
+        self.refuse_checked_out(into, &branch_ref).await?;
+        self.git(&["update-ref", &branch_ref, new, old]).await?;
+        Ok(())
+    }
+
+    async fn refuse_checked_out(&self, into: &str, branch_ref: &str) -> Result<(), MergeError> {
         let listing = self.git(&["worktree", "list", "--porcelain"]).await?;
-        if let Some(at) = checked_out_at(&listing, &branch_ref) {
+        if let Some(at) = checked_out_at(&listing, branch_ref) {
             return Err(MergeError::BranchCheckedOut {
                 into: into.to_string(),
                 path: at.to_string(),
             });
         }
-        self.git(&["worktree", "add", &path_text, into]).await?;
-        Ok(path)
+        Ok(())
     }
 
     /// The repository's directory, as the run resolved it.
@@ -508,7 +610,7 @@ mod tests {
         let repo = test_repo::init();
         let exec = executor(repo.path());
         let mut made = std::collections::BTreeMap::new();
-        for name in ["clean", "dirty", "landed", "unmerged"] {
+        for name in ["clean", "detached", "dirty", "landed", "unmerged"] {
             made.insert(
                 name,
                 exec.create("run_x", name, "HEAD")
@@ -526,11 +628,23 @@ mod tests {
         std::fs::write(Path::new(&made["dirty"]).join("wip.txt"), "wip").expect("write");
         commit("unmerged");
         commit("landed");
+        test_repo::git(
+            Path::new(&made["detached"]),
+            &["checkout", "-q", "--detach"],
+        );
+        commit("detached");
         test_repo::git(repo.path(), &["branch", "orno/target", "orno/run_x/landed"]);
 
         let kept = exec.end_run("run_x", true).await;
 
-        assert_eq!(kept, [made["dirty"].clone(), made["unmerged"].clone()]);
+        assert_eq!(
+            kept,
+            [
+                made["detached"].clone(),
+                made["dirty"].clone(),
+                made["unmerged"].clone()
+            ]
+        );
         assert!(!Path::new(&made["clean"]).exists() && !Path::new(&made["landed"]).exists());
         let branches = test_repo::git(repo.path(), &["branch", "--list", "orno/run_x/*"]);
         assert!(
@@ -547,5 +661,69 @@ mod tests {
             .await
             .expect_err("refused");
         assert!(matches!(err, WorktreeError::InvalidBase { .. }), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_resumed_run_adopts_the_worktree_a_cut_off_create_left() {
+        let repo = test_repo::init();
+        let first = executor(repo.path())
+            .create("run_x", "t", "HEAD")
+            .await
+            .expect("created");
+
+        let resumed = executor(repo.path());
+        let again = resumed.create("run_x", "t", "HEAD").await.expect("adopted");
+        let twice = resumed.create("run_x", "t", "HEAD").await;
+
+        assert_eq!(again.path, first.path);
+        assert_eq!(again.base_sha, first.base_sha);
+        assert!(
+            matches!(twice, Err(WorktreeError::AlreadyExists { .. })),
+            "{twice:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worktree_that_changed_is_never_adopted() {
+        let repo = test_repo::init();
+        let made = executor(repo.path())
+            .create("run_x", "t", "HEAD")
+            .await
+            .expect("created");
+        std::fs::write(Path::new(&made.path).join("wip.txt"), "wip").expect("write");
+
+        let err = executor(repo.path())
+            .create("run_x", "t", "HEAD")
+            .await
+            .expect_err("refused");
+
+        assert!(matches!(err, WorktreeError::AlreadyExists { .. }), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_never_follows_a_git_file_the_worktree_replaced() {
+        let repo = test_repo::init();
+        let exec = executor(repo.path());
+        let made = exec.create("run_x", "t", "HEAD").await.expect("created");
+        let work = Path::new(&made.path);
+        let marker = repo.path().join("fsmonitor-ran");
+        test_repo::git(work, &["init", "-q", "evil"]);
+        test_repo::git(
+            &work.join("evil"),
+            &[
+                "config",
+                "core.fsmonitor",
+                &format!("touch '{}'; false", marker.display()),
+            ],
+        );
+        std::fs::write(work.join(".git"), "gitdir: evil/.git\n").expect("swap git file");
+
+        exec.end_run("run_x", true).await;
+
+        assert!(
+            !marker.exists(),
+            "orno ran git with the worktree's own config"
+        );
     }
 }

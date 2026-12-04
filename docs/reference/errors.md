@@ -95,7 +95,6 @@ Failures from `ctx.worktree.create`, a `workspace` option, and the git commands 
 | `DuplicateBranch` | `name`             | A worktree is queued twice.                                                                   |
 | `InvalidBase`     | `name`, `base_sha` | The recorded base is not a commit of the first branch's history.                              |
 | `NoIdentity`      | `detail`           | Git has no `user.name` or `user.email` to commit with.                                        |
-| `Verify`          | `#[source]`        | The verify command could not be started.                                                      |
 | `Git`             | `WorktreeError`    | A git command under the merge failed.                                                         |
 
 ## `AgentError`

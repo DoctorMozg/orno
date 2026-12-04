@@ -276,10 +276,6 @@ pub enum MergeError {
     )]
     NoIdentity { detail: String },
 
-    /// The verify command could not be started.
-    #[error("cannot run the verify command")]
-    Verify(#[source] NodeError),
-
     #[error(transparent)]
     Git(#[from] WorktreeError),
 }

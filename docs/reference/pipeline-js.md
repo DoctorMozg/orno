@@ -445,13 +445,13 @@ Each entry is `{ name, status, sha?, stderr_tail? }`:
 
 1. `into` and the queue are checked. After that the call waits its turn: merges into one branch run one after another, merges into different branches in parallel.
 2. Git needs an identity. When `user.name` or `user.email` is missing the call rejects before it changes anything.
-3. A worktree with uncommitted changes gets them committed first, on its own branch, as `orno: <name>` (author from your git config), so the agent need not run `git commit`. Whatever is in the tree is committed, conflict markers included.
-4. The merges happen in a staging worktree at `<git directory>/orno-worktrees/<run id>/.merge-<hash>`, never in your checkout. Made at the first merge into a branch, it is reused by later merges in the run, so they build on each other. When `into` does not exist, it is created at the first worktree's `base_sha`.
-5. For each branch: `git merge --no-ff -m <message> <branch>`. On a conflict orno aborts the merge. Then the verify command runs, when there is one.
+3. The merges happen in a staging worktree at `<git directory>/orno-worktrees/<run id>/.merge-<hash>`, never in your checkout. It sits on a detached `HEAD` at `into`'s tip, so it never holds `into` checked out. Made at the first merge into a branch, it is reset to the tip and reused by later merges in the run. When `into` does not exist, it is created at the first worktree's `base_sha`.
+4. A worktree with uncommitted changes gets them committed first, on its own branch, as `orno: <name>` (author from your git config), so the agent need not run `git commit`. Whatever is in the tree is committed, conflict markers included.
+5. For each branch: `git merge --no-ff -m <message> <branch>` in the staging worktree. On a conflict orno aborts the merge. Then the verify command runs, when there is one, and `into` moves to the merge only once it passes. A run cut off during verify leaves `into` where it was.
 
 orno never moves your checkout, your `HEAD` or its index. It refuses an `into` that is checked out in any worktree, yours included (`` merge target `main` is checked out at `...`; orno never moves a checked-out branch ``). Land on a branch of your own, such as `orno/integrate-<run id>`, and merge or push it yourself. orno never pushes.
 
-All of orno's own git commands run with hooks disabled (`core.hooksPath=/dev/null`) and a cleared environment: a hook in a repository an agent can write to is code the agent could make orno run. Commands you declare and tools an agent calls are not affected. A `git commit` there runs hooks as usual.
+An agent can write anything in its worktree, so orno's own git commands never let those files decide what runs. They run with hooks and fsmonitor off (`core.hooksPath=/dev/null`, `core.fsmonitor=false`), without looking inside embedded repositories (`diff.ignoreSubmodules=dirty`), and with a cleared environment. In a worktree, orno names the worktree's git directory from the repository's own records instead of following the `.git` file there, which an agent could point at a repository it made. Commands you declare and tools an agent calls are not affected. A `git commit` there runs hooks as usual.
 
 An error ends the call. Branches already merged stay in `into`. The errors a script can catch are `OrnoError`s of kind `executor_error`, and `e.message` says which:
 
@@ -464,14 +464,13 @@ An error ends the call. Branches already merged stay in `into`. The errors a scr
 | A worktree is not this run's, or is gone             | `` workspace `x` ``                                                           |
 | `verify` names no declared command                   | `` the spec declares no command named `x` ``                                  |
 | No git identity                                      | `git has no identity to commit with`                                          |
-| The verify command cannot start                      | `cannot run the verify command` (the merge is undone first)                   |
 | Git itself fails                                     | `` `git <args>` failed (<status>): <stderr> ``                                |
 
 Each of these is a failed node, so its id (`merge#1`) lands in `failed_nodes` even when the script catches it. An empty `branches` array is a `TypeError` instead.
 
 #### verify
 
-`verify` runs the command's declared `argv`, with no extra arguments, after each merge. Its working directory is the staging worktree, which holds the merged tree. Exit status 0 passes. A non-zero exit, a signal or a timeout fails, and orno resets `into` to where it was before that branch.
+`verify` runs the command's declared `argv`, with no extra arguments, after each merge. Its working directory is the staging worktree, which holds the merged tree. Exit status 0 passes. A non-zero exit, a signal, a timeout or a command that cannot start fails that branch with `verify_failed`, and `into` stays where it was. Whatever verify changes in the tree, tracked files included, is reset before the next merge.
 
 - The command's `env` and `timeout_secs` apply. With a `sandbox`, its mounts move into the staging worktree as for a bound command.
 - The verify run is not a call: it gets no node id, no `node_started` or `node_finished`, takes no `--max-parallel` slot and does not count against `max_cmd_calls`. Its outcome is the `merge_step` event.

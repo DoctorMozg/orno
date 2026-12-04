@@ -2,7 +2,7 @@
 //! never a shell, with the scrubbed environment and process-group
 //! supervision commands get.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tokio::process::Command;
 
@@ -23,21 +23,71 @@ pub(crate) struct GitOutput {
     pub(crate) stderr: String,
 }
 
-/// Run `git -C <dir> <args…>` to completion.
+/// Where a git command runs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum At<'a> {
+    /// A directory of the user's repository; git finds the repository itself.
+    Repo(&'a Path),
+    /// A worktree orno made, addressed by its administrative directory so a
+    /// `.git` file the work tree's writer replaced is never followed.
+    Tree(&'a Tree),
+}
+
+impl<'a> From<&'a Path> for At<'a> {
+    fn from(dir: &'a Path) -> Self {
+        Self::Repo(dir)
+    }
+}
+
+impl<'a> From<&'a PathBuf> for At<'a> {
+    fn from(dir: &'a PathBuf) -> Self {
+        Self::Repo(dir)
+    }
+}
+
+impl<'a> From<&'a Tree> for At<'a> {
+    fn from(tree: &'a Tree) -> Self {
+        Self::Tree(tree)
+    }
+}
+
+/// A linked worktree: its files and the git directory that owns them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Tree {
+    pub(crate) work: PathBuf,
+    /// `<git-common-dir>/worktrees/<id>`, found from the repository's side.
+    pub(crate) admin: PathBuf,
+}
+
+/// Run git at `at` to completion.
 ///
 /// A non-zero exit is not an error here; the caller decides what it means.
 ///
 /// Errors: `std::io::Error` when `git` cannot be started or supervised.
-pub(crate) async fn run(dir: &Path, args: &[&str]) -> std::io::Result<GitOutput> {
+pub(crate) async fn run(at: impl Into<At<'_>>, args: &[&str]) -> std::io::Result<GitOutput> {
     let mut cmd = Command::new("git");
-    // A relative `core.hooksPath` puts hooks inside the worktree an agent
-    // writes, so orno's own commits and merges would run its code unsandboxed.
-    cmd.arg("-C")
-        .arg(dir)
-        .args(["-c", "core.hooksPath=/dev/null"])
+    match at.into() {
+        At::Repo(dir) => {
+            cmd.arg("-C").arg(dir);
+        },
+        At::Tree(tree) => {
+            cmd.current_dir(&tree.work)
+                .arg("--git-dir")
+                .arg(&tree.admin)
+                .arg("--work-tree")
+                .arg(&tree.work);
+        },
+    }
+    // Worktrees hold files an agent wrote, so nothing in them may make git run
+    // a program: hooks (a relative `core.hooksPath` points into the tree), an
+    // fsmonitor, or a status run inside an embedded repository's config.
+    // `-c` values reach the git processes git starts, too.
+    cmd.args(["-c", "core.hooksPath=/dev/null"])
+        .args(["-c", "core.fsmonitor=false"])
+        .args(["-c", "diff.ignoreSubmodules=dirty"])
         .args(args)
         .env_clear();
-    // `GIT_DIR` and friends from an outer hook would redirect `-C`, so the
+    // `GIT_DIR` and friends from an outer hook would redirect git, so the
     // environment is rebuilt from the same allowlist commands get.
     for name in SAFE_ENV_VARS {
         if let Ok(value) = std::env::var(name) {
@@ -59,8 +109,11 @@ pub(crate) async fn run(dir: &Path, args: &[&str]) -> std::io::Result<GitOutput>
 }
 
 /// [`run`] with a failure to start git as a [`WorktreeError`].
-pub(crate) async fn attempt(dir: &Path, args: &[&str]) -> Result<GitOutput, WorktreeError> {
-    run(dir, args).await.map_err(|source| WorktreeError::Io {
+pub(crate) async fn attempt(
+    at: impl Into<At<'_>>,
+    args: &[&str],
+) -> Result<GitOutput, WorktreeError> {
+    run(at, args).await.map_err(|source| WorktreeError::Io {
         context: format!("cannot run `git {}`", args.join(" ")),
         source,
     })
@@ -68,8 +121,8 @@ pub(crate) async fn attempt(dir: &Path, args: &[&str]) -> Result<GitOutput, Work
 
 /// [`attempt`] that also turns a non-zero exit into an error and returns
 /// trimmed stdout.
-pub(crate) async fn checked(dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
-    let out = attempt(dir, args).await?;
+pub(crate) async fn checked(at: impl Into<At<'_>>, args: &[&str]) -> Result<String, WorktreeError> {
+    let out = attempt(at, args).await?;
     if !out.success {
         return Err(WorktreeError::Git {
             args: args.join(" "),

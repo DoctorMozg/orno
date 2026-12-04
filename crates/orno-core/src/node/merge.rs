@@ -2,12 +2,13 @@
 //! a time, in a staging worktree of its own.
 //!
 //! The user's checkout and HEAD are never touched. `into` must match a
-//! `git.merge_into` glob, and a branch that is checked out anywhere else is
-//! refused. A conflict or a failed verify is a per-branch result; the queue
-//! carries on with the next branch.
+//! `git.merge_into` glob, and a branch that is checked out anywhere is
+//! refused. Each merge is made on a detached HEAD and `into` moves to it only
+//! once verify passes, so a run cut off mid-verify leaves `into` unchanged.
+//! A conflict or a failed verify is a per-branch result; the queue carries on
+//! with the next branch.
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::{Arc, PoisonError};
 
 use async_trait::async_trait;
@@ -20,11 +21,12 @@ use crate::error::{MergeError, NodeError, PipelineError, WorktreeError};
 use crate::events::redactor::Keep;
 use crate::events::{Event, EventSink, MergeStatus, Redactor};
 use crate::pipeline::GitSpec;
-use crate::util::git::{self, GitOutput};
+use crate::util::git::{self, GitOutput, Tree};
 
 use super::worktree::{WorktreeExecutor, branch_of};
 use super::{
     MergeBranch, MergeNodeRequest, NodeExecutor, NodeRequest, NodeResponse, ShellNodeRequest,
+    move_sandbox_into,
 };
 
 /// What [`MergeExecutor`] borrows from the rest of the run.
@@ -114,15 +116,16 @@ impl MergeExecutor {
 
     /// Commit what a worktree holds uncommitted, so the merge sees it.
     async fn commit_pending(&self, branch: &MergeBranch) -> Result<(), MergeError> {
-        if git::checked(&branch.dir, &["status", "--porcelain"])
+        let tree = self.deps.worktrees.tree(&branch.dir).await?;
+        if git::checked(&tree, &["status", "--porcelain"])
             .await?
             .is_empty()
         {
             return Ok(());
         }
-        git::checked(&branch.dir, &["add", "-A"]).await?;
+        git::checked(&tree, &["add", "-A"]).await?;
         let message = format!("orno: {}", branch.name);
-        git::checked(&branch.dir, &["commit", "-q", "-m", &message]).await?;
+        git::checked(&tree, &["commit", "-q", "-m", &message]).await?;
         info!(worktree.name = %branch.name, "committed uncommitted changes before merging");
         Ok(())
     }
@@ -138,7 +141,8 @@ impl MergeExecutor {
         if base.is_empty() || base.starts_with('-') {
             return Err(invalid());
         }
-        let ancestor = git::attempt(&first.dir, &["merge-base", "--is-ancestor", base, "HEAD"])
+        let tree = self.deps.worktrees.tree(&first.dir).await?;
+        let ancestor = git::attempt(&tree, &["merge-base", "--is-ancestor", base, "HEAD"])
             .await?
             .success;
         if ancestor { Ok(()) } else { Err(invalid()) }
@@ -172,15 +176,16 @@ impl MergeExecutor {
         let queue = self.queue_of(&into);
         let _turn = queue.lock().await;
         self.require_identity().await?;
-        for branch in &branches {
-            self.commit_pending(branch).await?;
-        }
+        // Staging first: a refused `into` must leave the worktrees as they were.
         let staging = self
             .deps
             .worktrees
             .staging(run_id, &into, &first.base_sha)
             .await?;
-        debug!(merge.into = %into, staging = %staging.display(), "staging ready");
+        debug!(merge.into = %into, staging = %staging.work.display(), "staging ready");
+        for branch in &branches {
+            self.commit_pending(branch).await?;
+        }
 
         let pass = Pass {
             exec: self,
@@ -261,7 +266,7 @@ struct Pass<'a> {
     run_id: &'a str,
     id: &'a str,
     into: &'a str,
-    staging: &'a Path,
+    staging: &'a Tree,
     verify: Option<&'a ShellNodeRequest>,
     message: Option<&'a str>,
 }
@@ -277,6 +282,13 @@ impl Pass<'_> {
             Some(failed) => failed,
             None => self.verified(branch, &before).await?,
         };
+        if let Some(sha) = &step.sha {
+            self.exec
+                .deps
+                .worktrees
+                .advance(self.into, sha, &before)
+                .await?;
+        }
         info!(
             merge.into = %self.into,
             merge.branch = %branch.name,
@@ -312,16 +324,20 @@ impl Pass<'_> {
         )))
     }
 
-    /// Run the verify command on the merge; on failure put `into` back at
-    /// `before`.
+    /// Run the verify command on the merge; on failure put the staging back
+    /// at `before`. Either way the tree is left as the merge made it, since
+    /// a verify that rewrites tracked files would spoil the next merge.
     async fn verified(&self, branch: &MergeBranch, before: &str) -> Result<Step, MergeError> {
         let Some(template) = self.verify else {
             return Ok(Step::merged(self.head().await?));
         };
         let mut request = template.clone();
-        request.cwd = Some(self.staging.to_path_buf());
+        request.cwd = Some(self.staging.work.clone());
         if let Some(sandbox) = request.sandbox.as_mut() {
-            sandbox.rw.push(self.staging.to_path_buf());
+            // Verify runs the merged code, so its mounts under orno's working
+            // directory move into the staging tree, as for a bound command.
+            let here = std::env::current_dir().ok();
+            move_sandbox_into(sandbox, here.as_deref(), &self.staging.work);
         }
         let ran = self
             .exec
@@ -329,35 +345,39 @@ impl Pass<'_> {
             .shell
             .execute(self.run_id, self.id, NodeRequest::Shell(request))
             .await;
-        // Build output is not part of what is being merged.
-        git::checked(self.staging, &["clean", "-fdq"]).await?;
-        let response = match ran {
-            Ok(response) => response,
-            Err(error) => {
-                self.rewind(before).await?;
-                return Err(MergeError::Verify(error));
+        let failure = match &ran {
+            Err(error) => Some(format!("verify could not run: {error}")),
+            Ok(response) => {
+                let output = &response.output;
+                let timed_out = output.get("timed_out").and_then(Value::as_bool) == Some(true);
+                let passed =
+                    !timed_out && output.get("exit_code").and_then(Value::as_i64) == Some(0);
+                (!passed).then(|| {
+                    output
+                        .get("stderr")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string()
+                })
             },
         };
-        let output = &response.output;
-        let timed_out = output.get("timed_out").and_then(Value::as_bool) == Some(true);
-        let passed = !timed_out && output.get("exit_code").and_then(Value::as_i64) == Some(0);
-        if passed {
-            return Ok(Step::merged(self.head().await?));
-        }
-        warn!(merge.branch = %branch.name, timed_out, "verify failed; undoing the merge");
+        let Some(stderr) = failure else {
+            let merged = self.head().await?;
+            self.rewind(&merged).await?;
+            return Ok(Step::merged(merged));
+        };
+        warn!(merge.branch = %branch.name, "verify failed; undoing the merge");
         self.rewind(before).await?;
-        let stderr = output
-            .get("stderr")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
         Ok(Step::failed(
             MergeStatus::VerifyFailed,
-            self.exec.tail(stderr),
+            self.exec.tail(&stderr),
         ))
     }
 
+    /// Put the staging tree at `sha`, dropping what verify left behind.
     async fn rewind(&self, sha: &str) -> Result<(), WorktreeError> {
         git::checked(self.staging, &["reset", "--hard", "-q", sha]).await?;
+        git::checked(self.staging, &["clean", "-fdq"]).await?;
         Ok(())
     }
 }

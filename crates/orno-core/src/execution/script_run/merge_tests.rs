@@ -30,6 +30,11 @@ fn merge_script(body: &str) -> Script {
     spec["commands"]["sh"] = json!({ "argv": ["sh", "-c"] });
     // Fails on any merged tree that holds a file named BAD.
     spec["commands"]["check"] = json!({ "argv": ["sh", "-c", "test ! -e BAD"] });
+    // Notes where the target stood while verify ran.
+    spec["commands"]["seen"] = json!({ "argv": ["sh", "-c",
+        "git rev-parse refs/heads/orno/integrate > \"$(git rev-parse --git-common-dir)/seen\""] });
+    // Passes, but rewrites a tracked file of the merged tree.
+    spec["commands"]["dirty"] = json!({ "argv": ["sh", "-c", "echo junk >> a.txt"] });
     script(&spec, &format!("{PRELUDE}\n{body}"))
 }
 
@@ -540,4 +545,84 @@ async fn replay_serves_a_merge_without_git_or_a_repository() {
         without_kept_worktrees(&recorded.events)
     );
     assert!(!repo.exists(), "replay created nothing");
+}
+
+#[tokio::test]
+async fn the_target_moves_only_after_verify_passes() {
+    let fx = Fixture::new();
+    let s = merge_script(
+        r#"const a = await mk("a"); await put(a, "fa.txt", "A");
+           return { a, res: await ctx.merge({ into, branches: [a], verify: "seen" }) };"#,
+    );
+
+    let done = run(&fx, &s).await;
+
+    let out = output(&done);
+    assert_eq!(statuses(&out["res"]), pairs(&[("a", "merged")]));
+    let seen = std::fs::read_to_string(fx.path().join(".git/seen")).expect("verify ran");
+    assert_eq!(seen.trim(), out["a"]["base_sha"].as_str().expect("base"));
+    assert_eq!(
+        fx.git(&["rev-parse", "orno/integrate"]),
+        out["res"]["head_sha"].as_str().expect("head")
+    );
+}
+
+#[tokio::test]
+async fn a_verify_that_rewrites_tracked_files_does_not_spoil_the_next_merge() {
+    let fx = Fixture::new();
+    let s = merge_script(
+        r#"const a = await mk("a"); const b = await mk("b");
+           await put(a, "fa.txt", "A"); await put(b, "a.txt", "B");
+           return await ctx.merge({ into, branches: [a, b], verify: "dirty" });"#,
+    );
+
+    let done = run(&fx, &s).await;
+
+    assert_eq!(
+        statuses(&output(&done)),
+        pairs(&[("a", "merged"), ("b", "merged")])
+    );
+    assert_eq!(fx.git(&["show", "orno/integrate:a.txt"]), "B");
+}
+
+#[tokio::test]
+async fn a_failed_run_leaves_the_target_free_to_check_out() {
+    let fx = Fixture::new();
+    let s = merge_script(
+        r#"const a = await mk("a"); await put(a, "fa.txt", "A");
+           await ctx.merge({ into, branches: [a] });
+           throw new Error("later step failed");"#,
+    );
+
+    let done = run(&fx, &s).await;
+
+    assert!(!done.outcome.ok);
+    assert!(
+        !staging_dirs(&fx).is_empty(),
+        "a failed run keeps its staging"
+    );
+    fx.git(&["checkout", "-q", "orno/integrate"]);
+    assert!(files_in(&fx, "HEAD").contains(&"fa.txt".to_string()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_git_file_an_agent_replaced_never_makes_orno_run_its_config() {
+    let fx = Fixture::new();
+    let marker = fx.path().join("fsmonitor-ran");
+    let s = merge_script(&format!(
+        r#"const a = await mk("a"); await put(a, "fa.txt", "A");
+           await ctx.cmd.sh([`git init -q evil && git -C evil -c user.name=x -c user.email=x@y.invalid commit -q --allow-empty -m e && git -C evil config core.fsmonitor "touch {}; false" && echo "gitdir: evil/.git" > .git`], {{ workspace: a }});
+           return await ctx.merge({{ into, branches: [a] }});"#,
+        marker.display()
+    ));
+
+    let done = run(&fx, &s).await;
+
+    assert_eq!(statuses(&output(&done)), pairs(&[("a", "merged")]));
+    assert!(files_in(&fx, "orno/integrate").contains(&"fa.txt".to_string()));
+    assert!(
+        !marker.exists(),
+        "orno ran git with the worktree's own config"
+    );
 }

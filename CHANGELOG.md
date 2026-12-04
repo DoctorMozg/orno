@@ -33,10 +33,11 @@ const merged = await ctx.merge({ into: "orno/integrate", branches: wts, verify: 
 - `ctx.merge({ into, branches, verify, message })`: merges the worktree
   branches into `into` one at a time in a separate staging worktree, runs the
   declared `verify` command after each, and reports each branch as `merged`,
-  `conflict` or `verify_failed`. A failed branch is rolled back and the queue
-  goes on. Uncommitted work is committed first as `orno: <name>`. `into` must
+  `conflict` or `verify_failed`. `into` moves only once verify passes, so a
+  failed branch never reaches it and the queue goes on. Uncommitted work is committed first as `orno: <name>`. `into` must
   match `merge_into`, and a branch checked out anywhere, including your own
   checkout, is refused, never touched. Merges into one branch are serialized.
+  A resumed run picks up a worktree an interrupted create left behind.
 - Cleanup at run end: a successful run removes its worktrees, except those with
   uncommitted changes or commits no other branch holds. A failed run keeps them
   all. `run_finished.kept_worktrees` lists what stayed.
@@ -56,10 +57,14 @@ const merged = await ctx.merge({ into: "orno/integrate", branches: wts, verify: 
 
 ### Security
 
-- orno's own git commands (worktree, auto-commit, merge) never run git hooks,
-  so a hook an agent writes into a worktree through a relative
-  `core.hooksPath` cannot run outside its sandbox. The `verify` command runs
-  as declared.
+- orno's own git commands (worktree, auto-commit, merge) never let a worktree's
+  files choose a program to run: hooks and fsmonitor are off, embedded
+  repositories are not looked into, and the worktree's git directory comes
+  from the repository's records rather than a `.git` file an agent can
+  rewrite. The `verify` command runs as declared.
+- Sandbox mounts of a bound call, and of the `verify` command, that sit under
+  the directory the call would otherwise work in move into the worktree, so
+  they cannot write your checkout.
 
 ## 2.0.0 - 2026-12-04
 
