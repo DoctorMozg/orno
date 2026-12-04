@@ -429,10 +429,7 @@ async fn connect_http_client(
         },
         Some(McpAuthConfig::Basic { .. }) => {
             return Err(McpError::UnsupportedTransport {
-                transport: format!(
-                    "http (url={} — `auth: basic` not supported on the streamable-HTTP transport in v0.1; use bearer or a custom Authorization header)",
-                    cfg.url
-                ),
+                transport: "http (`auth: basic` is not supported on the streamable-HTTP transport; use bearer or a custom Authorization header)".to_string(),
             });
         },
         Some(McpAuthConfig::None) | None => {},
@@ -499,4 +496,32 @@ fn build_http_transport(
     config: StreamableHttpClientTransportConfig,
 ) -> impl Transport<RoleClient> + 'static {
     StreamableHttpClientTransport::<reqwest::Client>::from_config(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn basic_auth_error_does_not_echo_url() {
+        // A rendered URL can carry userinfo or a templated secret, and this error lands on events.
+        let cfg = McpHttpConfig {
+            url: "https://u:tok3n@mcp.example/x".to_string(),
+            auth: Some(McpAuthConfig::Basic {
+                user: "u".to_string(),
+                password: "p".to_string(),
+            }),
+            headers: BTreeMap::new(),
+            call_timeout_secs: None,
+        };
+
+        let err = RmcpClient::new_http("s".to_string(), &cfg)
+            .initialize()
+            .await
+            .expect_err("basic auth is rejected before any network call");
+
+        let msg = err.to_string();
+        assert!(!msg.contains("tok3n"), "{msg}");
+        assert!(!msg.contains("mcp.example"), "{msg}");
+    }
 }

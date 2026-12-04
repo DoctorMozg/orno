@@ -1044,6 +1044,41 @@ nodes:
     );
 }
 
+#[test]
+fn mcp_crash_event_omits_basic_auth_url() {
+    let yaml = r#"
+version: 1
+secrets: [TOKEN]
+mcp_servers:
+  remote:
+    transport: http
+    url: "https://mcp.example/{{ secrets.TOKEN }}"
+    auth:
+      kind: basic
+      user: u
+      password: p
+nodes:
+  - id: noop
+    kind: shell
+    command: "true"
+"#;
+    let file = write_pipeline(yaml);
+    let assert = orno()
+        .env("TOKEN", "s3cr3tv")
+        .args(["run", file.path().to_str().unwrap()])
+        .assert()
+        .failure();
+    let output = assert.get_output();
+    let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    assert!(
+        stdout.contains(r#""type":"mcp_server_crashed""#),
+        "the failure must come from the MCP init path: {stdout}",
+    );
+    assert!(!stdout.contains("s3cr3tv"), "stdout: {stdout}");
+    assert!(!stderr.contains("s3cr3tv"), "stderr: {stderr}");
+}
+
 #[cfg(unix)]
 #[test]
 fn run_sigint_exits_130_and_emits_run_finished() {

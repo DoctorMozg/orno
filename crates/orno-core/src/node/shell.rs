@@ -20,7 +20,7 @@ use tokio::process::Command;
 use tracing::{instrument, warn};
 
 use crate::error::NodeError;
-use crate::events::{Event, EventSink};
+use crate::events::{Event, EventSink, Redactor};
 use crate::util::child_guard::{Capture, ChildGuard, Collected, Finished};
 
 use super::{NodeExecutor, NodeRequest, NodeResponse, ShellNodeRequest};
@@ -53,6 +53,9 @@ pub struct ShellExecutor {
     /// sink so truncation envelopes interleave with the rest of the
     /// run's stream.
     sink: Arc<dyn EventSink>,
+    /// The run's secret redactor; captured output is redacted before it
+    /// is bounded so a secret straddling the cap cannot leak a prefix.
+    redactor: Arc<Redactor>,
 }
 
 impl std::fmt::Debug for ShellExecutor {
@@ -71,17 +74,34 @@ impl Default for ShellExecutor {
         Self {
             cap: DEFAULT_MAX_NODE_OUTPUT_BYTES,
             sink: Arc::new(crate::events::InMemorySink::new()),
+            redactor: Arc::new(Redactor::default()),
         }
     }
 }
 
 impl ShellExecutor {
-    /// Construct an executor wired to a real sink and cap. The CLI
-    /// uses this so the run-wide sink receives `NodeOutputTruncated`
+    /// Construct an executor wired to a real sink, cap and redactor. The
+    /// CLI uses this so the run-wide sink receives `NodeOutputTruncated`
     /// envelopes alongside the rest of the lifecycle stream.
     #[must_use]
-    pub fn with_config(sink: Arc<dyn EventSink>, cap: usize) -> Self {
-        Self { cap, sink }
+    pub fn with_config(sink: Arc<dyn EventSink>, cap: usize, redactor: Arc<Redactor>) -> Self {
+        Self {
+            cap,
+            sink,
+            redactor,
+        }
+    }
+
+    /// Redact one captured stream. Only output that overflowed the cap is
+    /// bounded, so a lossy-decoded but complete capture is never cut
+    /// without a matching `NodeOutputTruncated`.
+    fn finish_stream(&self, buf: &[u8], total: usize) -> String {
+        let text = String::from_utf8_lossy(buf);
+        if total > self.cap {
+            self.redactor.redact_capped(&text, self.cap)
+        } else {
+            self.redactor.redact(&text).into_owned()
+        }
     }
 
     /// Warn and emit one `NodeOutputTruncated` for an overflowed pipe.
@@ -166,9 +186,12 @@ impl NodeExecutor for ShellExecutor {
             source: Box::new(e),
         };
         let cap = self.cap;
+        // Capture past the cap by the longest secret pattern so a secret
+        // starting before the cap is seen whole when the stream is redacted.
+        let window = cap.saturating_add(self.redactor.max_secret_len());
         let finished = ChildGuard::spawn(&mut cmd, stdin)
             .map_err(to_node_err)?
-            .run_capped_within(cap, timeout)
+            .run_capped_within(window, timeout)
             .await
             .map_err(to_node_err)?;
         let (status, stdout, stderr) = match finished {
@@ -213,8 +236,8 @@ impl NodeExecutor for ShellExecutor {
                 .await;
         }
 
-        let stdout = String::from_utf8_lossy(&stdout_buf).into_owned();
-        let stderr = String::from_utf8_lossy(&stderr_buf).into_owned();
+        let stdout = self.finish_stream(&stdout_buf, stdout_total);
+        let stderr = self.finish_stream(&stderr_buf, stderr_total);
         // exit_code is `None` exactly when the child was killed by a
         // signal on Unix; the matching `signal` value is populated
         // on the same path. The two fields are mutually exclusive in
@@ -300,7 +323,7 @@ mod tests {
 
     use std::collections::BTreeMap;
 
-    use crate::events::InMemorySink;
+    use crate::events::{InMemorySink, Redactor};
     use crate::pipeline::{AgentPolicy, OnHistoryOverflow, OnParseError};
 
     fn test_policy() -> AgentPolicy {
@@ -524,7 +547,7 @@ mod tests {
         // executes inside the loop, not at EOF.
         let cap = 16 * 1024;
         let sink = Arc::new(InMemorySink::new());
-        let exec = ShellExecutor::with_config(sink.clone(), cap);
+        let exec = ShellExecutor::with_config(sink.clone(), cap, Arc::new(Redactor::default()));
 
         // `yes A | head -c 65536` produces deterministic, easily
         // verifiable bytes without depending on /dev/urandom or shell
@@ -581,7 +604,7 @@ mod tests {
         // prevent stdout from being captured up to the same cap.
         let cap = 8 * 1024;
         let sink = Arc::new(InMemorySink::new());
-        let exec = ShellExecutor::with_config(sink.clone(), cap);
+        let exec = ShellExecutor::with_config(sink.clone(), cap, Arc::new(Redactor::default()));
 
         // 32 KiB of stdout + 32 KiB of stderr, both above the 8 KiB cap.
         let req = NodeRequest::Shell(ShellNodeRequest {
@@ -620,7 +643,7 @@ mod tests {
         // the cap must not produce a NodeOutputTruncated envelope.
         let cap = 1024;
         let sink = Arc::new(InMemorySink::new());
-        let exec = ShellExecutor::with_config(sink.clone(), cap);
+        let exec = ShellExecutor::with_config(sink.clone(), cap, Arc::new(Redactor::default()));
 
         let req = NodeRequest::Shell(ShellNodeRequest {
             command: "echo".to_string(),
@@ -638,6 +661,95 @@ mod tests {
             .iter()
             .any(|e| matches!(e.event, Event::NodeOutputTruncated { .. }));
         assert!(!any_trunc, "no truncation event for under-cap output");
+    }
+
+    #[cfg(unix)]
+    fn secret_redactor(secret: &str) -> Arc<Redactor> {
+        let secrets = BTreeMap::from([("k".to_string(), secret.to_string())]);
+        Arc::new(Redactor::new(&secrets))
+    }
+
+    #[cfg(unix)]
+    fn truncations(sink: &InMemorySink) -> Vec<(String, u64, u64)> {
+        sink.snapshot()
+            .iter()
+            .filter_map(|e| match &e.event {
+                Event::NodeOutputTruncated {
+                    stream,
+                    total_bytes,
+                    cap_bytes,
+                    ..
+                } => Some((stream.clone(), *total_bytes, *cap_bytes)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secret_split_at_capture_cap_is_redacted() {
+        // Capturing exactly `cap` bytes would keep "SECRE", which no pattern matches.
+        let sink = Arc::new(InMemorySink::new());
+        let exec = ShellExecutor::with_config(sink.clone(), 10, secret_redactor("SECRETVALUE"));
+
+        let resp = exec
+            .execute(
+                "run_test",
+                "split",
+                sh_node("printf 'abcdeSECRETVALUEtail'".into()),
+            )
+            .await
+            .unwrap();
+
+        let stdout = resp.output["stdout"].as_str().unwrap();
+        assert_eq!(stdout, "abcde***");
+        assert!(stdout.len() <= 10, "{stdout}");
+        assert!(!stdout.contains("SECRE"), "{stdout}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn redaction_shrinkage_does_not_pull_later_secret_bytes_in() {
+        // Redacting the whole window and then bounding would yield "******SECRETVAL".
+        let sink = Arc::new(InMemorySink::new());
+        let exec = ShellExecutor::with_config(sink.clone(), 20, secret_redactor("SECRETVALUE"));
+
+        let resp = exec
+            .execute(
+                "run_test",
+                "shrink",
+                sh_node("printf 'SECRETVALUESECRETVALUESECRETVALUE'".into()),
+            )
+            .await
+            .unwrap();
+
+        let stdout = resp.output["stdout"].as_str().unwrap();
+        assert!(stdout.len() <= 20, "{stdout}");
+        for fragment in ["SECRET", "SECR", "VALUE"] {
+            assert!(!stdout.contains(fragment), "{fragment} leaked: {stdout}");
+        }
+        assert_eq!(stdout, "******");
+        assert_eq!(
+            truncations(&sink),
+            vec![("stdout".to_string(), 33, 20)],
+            "truncation is keyed on the raw total even though the redacted text fits",
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn empty_redactor_keeps_capture_identical() {
+        // Guard: with no secrets the window adds nothing and the UTF-8 walk-back still applies.
+        let sink = Arc::new(InMemorySink::new());
+        let exec = ShellExecutor::with_config(sink.clone(), 5, Arc::new(Redactor::default()));
+
+        let resp = exec
+            .execute("run_test", "plain", sh_node("printf 'éééééééé'".into()))
+            .await
+            .unwrap();
+
+        assert_eq!(resp.output["stdout"], json!("éé"));
+        assert_eq!(truncations(&sink), vec![("stdout".to_string(), 16, 5)]);
     }
 
     #[tokio::test]

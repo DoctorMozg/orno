@@ -242,12 +242,13 @@ pub async fn run(path: &Path, mut flags: RunFlags) -> Result<()> {
         builtin_tools,
         pipeline: &pipeline,
         sink: sink.clone(),
-        redactor,
+        redactor: Arc::clone(&redactor),
         body_excerpt_max_bytes,
     });
     let shell = Arc::new(ShellExecutor::with_config(
         sink.clone(),
         engine_config.max_node_output_bytes,
+        redactor,
     ));
     let engine = build_engine(sink.clone(), loop_agent, shell, engine_config);
 
@@ -487,7 +488,7 @@ async fn init_one_mcp_server(
             sink.record(Event::McpServerCrashed {
                 run_id: run_id.to_string(),
                 server: server_name.to_string(),
-                reason: e.to_string(),
+                reason: mcp_crash_reason(&e, excerpts.redactor),
             })
             .await;
             return Err(anyhow::Error::from(e))
@@ -505,6 +506,12 @@ async fn init_one_mcp_server(
 
     let (handlers, tool_names) = build_mcp_handlers(server_name, &tools, &shared, sink, excerpts);
     Ok((shared, handlers, tool_names))
+}
+
+/// `McpServerCrashed.reason` text. Redacted as defense in depth: a future
+/// error variant or server name could carry a rendered secret.
+fn mcp_crash_reason(err: &McpError, redactor: &Redactor) -> String {
+    redactor.redact(&err.to_string()).into_owned()
 }
 
 /// Wrap every advertised MCP tool in an `McpToolHandler` bound to the
@@ -689,5 +696,26 @@ mod finish_run_tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("engine boom"), "{msg}");
         assert!(!msg.contains("flush boom"), "{msg}");
+    }
+}
+
+#[cfg(test)]
+mod mcp_crash_reason_tests {
+    use super::*;
+
+    #[test]
+    fn mcp_crash_reason_redacts_secrets() {
+        let redactor = Redactor::new(&BTreeMap::from([("k".to_string(), "hunter2".to_string())]));
+        let err = McpError::ToolError {
+            server: "s".into(),
+            tool: "t".into(),
+            message: "leaked hunter2".into(),
+        };
+
+        let reason = mcp_crash_reason(&err, &redactor);
+
+        assert!(reason.contains("***"), "{reason}");
+        assert!(reason.contains("leaked"), "{reason}");
+        assert!(!reason.contains("hunter2"), "{reason}");
     }
 }

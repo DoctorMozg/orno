@@ -171,9 +171,39 @@ impl Redactor {
         }
     }
 
+    /// Byte length of the longest registered pattern, derived encodings
+    /// included; `0` for a no-op redactor.
+    #[must_use]
+    pub(crate) fn max_secret_len(&self) -> usize {
+        self.values.iter().map(String::len).max().unwrap_or(0)
+    }
+
+    /// Redact `s` and bound the result to `cap` bytes, no marker. `s` may
+    /// run past `cap` by up to [`Self::max_secret_len`] bytes so a secret
+    /// straddling the cap is matched whole.
+    #[must_use]
+    pub(crate) fn redact_capped(&self, s: &str, cap: usize) -> String {
+        if s.len() <= cap {
+            return self.redact(s).into_owned();
+        }
+        let mut cut = s.floor_char_boundary(cap);
+        if let Some(ac) = self.ac.as_ref() {
+            // Only a match starting before the cap may extend the cut;
+            // anything else past the cap is dropped before redaction so
+            // marker shrinkage cannot pull it into the bounded output.
+            for m in ac.find_iter(s).take_while(|m| m.start() < cap) {
+                cut = cut.max(m.end());
+            }
+        }
+        let mut redacted = self.redact(&s[..cut]).into_owned();
+        redacted.truncate(redacted.floor_char_boundary(cap));
+        redacted
+    }
+
     /// Recursively redact string leaves and object keys in place.
     /// Numbers, booleans and nulls are left untouched, and nothing is
-    /// allocated when no secret matches.
+    /// allocated when no secret matches. A redacted key that collides with
+    /// a key already in the object gets a `#2`, `#3`, ... suffix.
     pub fn redact_json(&self, v: &mut Value) {
         if self.ac.is_none() {
             return;
@@ -193,7 +223,15 @@ impl Redactor {
                     .collect();
                 for key in leaking {
                     if let Some(val) = map.remove(&key) {
-                        map.insert(self.redact(&key).into_owned(), val);
+                        let mut target = self.redact(&key).into_owned();
+                        if map.contains_key(&target) {
+                            // `map.len() + 1` candidates cannot all be taken.
+                            target = (2..=map.len() + 2)
+                                .map(|n| format!("{target}#{n}"))
+                                .find(|k| !map.contains_key(k))
+                                .expect("more suffix candidates than keys in the map");
+                        }
+                        map.insert(target, val);
                     }
                 }
                 map.values_mut().for_each(|val| self.redact_json(val));
@@ -259,6 +297,7 @@ impl fmt::Debug for Redactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
     use serde_json::json;
 
     fn redactor_with(secrets: &[(&str, &str)]) -> Redactor {
@@ -485,5 +524,48 @@ mod tests {
         assert!(!tail.contains("ecretvalue"), "{tail}");
         let head = r.redact_bounded(input, 18, Keep::Head);
         assert!(!head.contains("supersecret"), "{head}");
+    }
+
+    #[rstest]
+    #[case::shrinkage_cannot_pull_tail_in("SECRETVALUESECRETVALUESECRETVAL", 20, "******")]
+    #[case::secret_straddling_cap("abcdeSECRETVALUEtail", 10, "abcde***")]
+    #[case::secret_starting_at_cap("0123456789SECRETVALUE", 10, "0123456789")]
+    fn redact_capped_drops_bytes_past_cap_before_redacting(
+        #[case] input: &str,
+        #[case] cap: usize,
+        #[case] expected: &str,
+    ) {
+        let out = redactor_with(&[("k", "SECRETVALUE")]).redact_capped(input, cap);
+        assert_eq!(out, expected);
+        assert!(out.len() <= cap, "{out}");
+    }
+
+    #[test]
+    fn redact_capped_without_secrets_floors_to_a_char_boundary() {
+        let out = Redactor::default().redact_capped(&"é".repeat(8), 5);
+        assert_eq!(out, "éé");
+    }
+
+    #[test]
+    fn max_secret_len_covers_derived_patterns() {
+        assert_eq!(Redactor::default().max_secret_len(), 0);
+        // Hex of the 11-byte secret is 22 bytes, the longest registered form.
+        assert_eq!(redactor_with(&[("k", "SECRETVALUE")]).max_secret_len(), 22);
+    }
+
+    #[test]
+    fn colliding_redacted_keys_are_both_kept() {
+        let r = redactor_with(&[("k", "hunter2")]);
+        // `aHVudGVyMg==` is base64 of the secret, so both keys redact to `***`.
+        let mut v = json!({"hunter2": 1, "aHVudGVyMg==": 2});
+        r.redact_json(&mut v);
+
+        let map = v.as_object().expect("object");
+        let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["***", "***#2"], "{v}");
+        let mut values: Vec<i64> = map.values().filter_map(Value::as_i64).collect();
+        values.sort_unstable();
+        assert_eq!(values, [1, 2], "{v}");
     }
 }
