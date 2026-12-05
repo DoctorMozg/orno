@@ -34,7 +34,7 @@ export async function run(ctx) {
 
 ## File format
 
-A pipeline is an ES module evaluated in a sandboxed QuickJS VM. The file must end in `.js` or `.mjs`. Any other path, a YAML pipeline included, is refused with `NotAScript` before it is read.
+A pipeline is an ES module evaluated in a sandboxed QuickJS VM. The file must end in `.js` or `.mjs`, and any other path, a YAML pipeline included, is refused with `NotAScript` before it is read.
 
 | Export   | Required | Type                    | Purpose                                            |
 | -------- | -------- | ----------------------- | -------------------------------------------------- |
@@ -89,7 +89,7 @@ A handle is accepted only in these fields. Anywhere else the schema check fails 
 | `mcp_servers.<name>.auth.token` / `auth.password` | bearer or basic auth   |
 | `commands.<name>.env.<k>`      | command environment                       |
 
-`secret(name, { prefix })` puts literal text before the value, so `secret("T", { prefix: "Bearer " })` builds a `Bearer <token>` header. Its handle is `{ "$secret": name, "prefix": "Bearer " }`. Any other option throws. Calling `secret()` while the module loads (outside `plan()`) throws, and so does a name that is not in `export const secrets`.
+`secret(name, { prefix })` puts literal text before the value, so `secret("T", { prefix: "Bearer " })` builds a `Bearer <token>` header. Its handle is `{ "$secret": name, "prefix": "Bearer " }`. Passing any other option throws. Calling `secret()` while the module loads (outside `plan()`) throws, and so does a name that is not in `export const secrets`.
 
 Provider API keys (`OPENAI_API_KEY` and so on) are separate: see [environment variables](env-vars.md#provider-credentials).
 
@@ -114,6 +114,7 @@ Provider API keys (`OPENAI_API_KEY` and so on) are separate: see [environment va
 | `agents`      | no       | map of name to agent            | [agents](#agents)          |
 | `mcp_servers` | no       | map of name to server           | [mcp_servers](#mcp_servers) |
 | `commands`    | no       | map of name to command          | [commands](#commands)      |
+| `git`         | no       | object                          | [git](#git)                |
 
 Every object in the spec rejects unknown keys. `orno plan x.js` prints the validated spec with defaults filled in and secrets as handles. `orno schema` prints its JSON Schema and `orno types` its TypeScript declarations (see [Editor support](#editor-support)).
 
@@ -257,6 +258,26 @@ The sandbox is bubblewrap, so Linux only. `/usr`, `/bin`, `/sbin`, `/lib*` and `
 
 A sandboxed command starts in orno's working directory, which must lie inside a `ro` or `rw` path (`WorkdirNotMounted` otherwise), and a sandboxed `Bash` starts in its `cwd` or `roots[0]`. Any run with a sandbox refuses to start when `bwrap` is missing or the platform is not Linux. `validate` and `plan` need neither. For an agent, every `rw` path must stay inside `roots` once symlinks are resolved. See [Security](../security.md#bubblewrap-sandbox).
 
+### git
+
+```js
+git: { repo: ".", max_worktrees: 4, merge_into: ["orno/*"] },
+```
+
+Opt-in access to a git repository. Without the block the script has no `ctx.worktree` and no `ctx.merge`, and nothing in the run touches git. `orno plan` prints the block, so a reviewer sees which branches a run may move before it starts.
+
+| Field           | Required | Type     | Default | Meaning                                                                                       |
+| --------------- | -------- | -------- | ------- | --------------------------------------------------------------------------------------------- |
+| `repo`          | yes      | string   |         | Directory inside the repository. Relative to orno's working directory, non-empty, not absolute. |
+| `max_worktrees` | yes      | integer  |         | Greater than 0. Most `ctx.worktree.create` calls the run may make.                            |
+| `merge_into`    | no       | string[] | `[]`    | Globs for the branch names `ctx.merge` may advance. Empty allows no merge.                    |
+
+`*` does not cross `/`. `orno/*` matches `orno/integrate` and does not match `orno/a/b`, so it can never match a worktree's own branch, `orno/<run id>/<name>`. Each pattern must compile as a glob (`git.merge_into[1] `bad/[x` is not a valid glob: ...`).
+
+Validation also rejects an agent or a command named `worktree` or `merge`, because `ctx.worktree` and `ctx.merge` take those names and their node ids (`worktree#1`, `merge#1`) would collide: `` `merge` names `ctx.merge` once `git` is declared; rename the agent or command``. Without a `git` block both names stay free.
+
+`validate` and `plan` do not look at the repository, so they work anywhere. `orno run` checks that `repo` lies inside a git work tree (a `.git` entry in it or a parent) before the first event. When it does not, the run stops with `error: the run needs a git repository it cannot find: ... git.repo `.` is not inside a git work tree`, exits `1` and leaves stdout empty. The `git` binary must be on `PATH`.
+
 ## RunCtx
 
 `run(ctx)` is an `async` function called once, after `plan()`. Its return value must be JSON. It becomes `output` on the `run_finished` event, redacted. `undefined` and `null` give no `output`. A function or `BigInt` anywhere is `invalid_output`. A throw or a rejection fails the run.
@@ -267,6 +288,8 @@ A sandboxed command starts in orno's working directory, which must lie inside a 
 | `ctx.run.id` | `string`            | The real run id (`run_` plus a 26-character ULID), the one on every event. |
 | `ctx.agent`  | object of functions | One per declared agent.                                           |
 | `ctx.cmd`    | object of functions | One per declared command.                                         |
+| `ctx.worktree` | `{ create }`      | [Worktrees](#worktrees). Present only when `plan()` declares [`git`](#git). |
+| `ctx.merge`  | function            | [Merge queue](#merge-queue). Present only when `plan()` declares `git`. |
 
 Calling an undeclared name rejects with a `TypeError` that lists the declared names (`unknown agent `x`; declared: a, b`). Bad arguments reject with a `TypeError` too. Neither starts a node or counts against the budget.
 
@@ -276,7 +299,7 @@ Calling an undeclared name rejects with a `TypeError` that lists the declared na
 const r = await ctx.agent.triage("Review this change.", { input: diff, timeout_secs: 120 });
 ```
 
-`ctx.agent.<name>(prompt: string, options?)`. Options: `input` (any JSON-serializable value) and `timeout_secs` (positive integer). Unknown options are a `TypeError`.
+`ctx.agent.<name>(prompt: string, options?)`. Options: `input` (any JSON-serializable value), `timeout_secs` (positive integer) and [`workspace`](#workspace). Unknown options are a `TypeError`.
 
 `prompt` is the first user message. `input` is serialized and appended inside a [fence](#fence), so data you did not write is marked as data. Everything else you author reaches the model as written, and `{{ ... }}` is not a template.
 
@@ -299,7 +322,7 @@ const t = await ctx.cmd.tests(["--quiet"], { stdin: "", env: { CI: "1" }, timeou
 if (!t.ok) throw new Error(t.stderr);
 ```
 
-`ctx.cmd.<name>(args?: string[], options?)`. Runs the declared `argv` followed by `args`. Options: `stdin` (a string, and the child's stdin is null otherwise), `env` (object of strings, added to the command's own `env`) and `timeout_secs` (wins over the command's).
+`ctx.cmd.<name>(args?: string[], options?)`. Runs the declared `argv` followed by `args`. Options: `stdin` (a string, and the child's stdin is null otherwise), `env` (object of strings, added to the command's own `env`), `timeout_secs` (wins over the command's) and [`workspace`](#workspace).
 
 A command that exits non-zero, is killed, or times out still resolves: check `ok`. The node is recorded as failed, so the name lands in `failed_nodes`, but the script decides what that means. It rejects only for orno-level failures such as a spawn error or a sandbox that cannot start.
 
@@ -314,9 +337,148 @@ A command that exits non-zero, is killed, or times out still resolves: check `ok
 | `stdout`    | string          | Captured, redacted, capped per stream.                              |
 | `stderr`    | string          |                                                                     |
 
+### Worktrees
+
+```js
+const [parser, lexer] = await Promise.all([
+  ctx.worktree.create({ name: "parser" }),
+  ctx.worktree.create({ name: "lexer", base: "main" }),
+]);
+// parser = { name: "parser", path: "/repo/.git/orno-worktrees/run_.../parser",
+//            branch: "orno/run_.../parser", base: "HEAD", base_sha: "9c88ccc..." }
+```
+
+`ctx.worktree.create({ name, base? })` gives the script its own checkout of `git.repo` on a new branch, so parallel writers do not step on each other or on your checkout. It exists only with a [`git`](#git) block.
+
+| Option | Type   | Default  | Meaning                                                                                      |
+| ------ | ------ | -------- | -------------------------------------------------------------------------------------------- |
+| `name` | string | required | One path component: letters, digits, `.`, `_` and `-`, not starting with `-` or `.`. Unique within the run. |
+| `base` | string | `"HEAD"` | Any revision git resolves to a commit, resolved in `git.repo`. It must not start with `-`.   |
+
+The result is a plain object, a `Worktree`:
+
+| Field      | Type   | Meaning                                                                      |
+| ---------- | ------ | ---------------------------------------------------------------------------- |
+| `name`     | string | As passed.                                                                   |
+| `path`     | string | Absolute: `<git directory>/orno-worktrees/<run id>/<name>`.                  |
+| `branch`   | string | `orno/<run id>/<name>`, created at `base_sha`.                               |
+| `base`     | string | As passed, or `HEAD`.                                                        |
+| `base_sha` | string | The commit `base` resolved to at the call, so moving `base` later changes nothing. |
+
+The worktree lives inside the git directory, so it never shows in `git status` or in tools that walk your file tree. Hand the object itself to [`workspace`](#workspace) and [`ctx.merge`](#merge-queue). orno checks it against what this run created: a copy with another `path`, or one whose directory is gone, is refused.
+
+Every `create` call counts against `git.max_worktrees`, one that fails included. Going over the limit stops the call before it starts and ends the run with `budget_exceeded` (`worktrees`). Git takes a lock while it adds a worktree, so concurrent creates run one at a time. A bad name, a duplicate name or a `base` git cannot resolve rejects with `executor_error`, for example `` invalid worktree name `.x`: it must not start with `.` ``.
+
+#### Cleanup
+
+When the run succeeds (`run_finished.ok: true`), orno removes every worktree the run created, and its branch, unless removing it would lose work:
+
+- The worktree has uncommitted changes, or
+- its branch has commits that no other branch, tag or remote-tracking branch has (it was never merged).
+
+Those stay on disk with their branches. After a failed run, or one stopped by SIGINT or SIGTERM, all of its worktrees stay, merge staging included. Either way `run_finished.kept_worktrees` lists the paths that stayed. orno never prunes them later. To drop one, run `git worktree remove --force <path>` and `git branch -D <branch>` yourself. A removal that fails keeps the worktree and logs a warning.
+
+Keeping the worktrees of a failed run lets you read what the agents did, and lets `--resume` go on in them: a resumed run reuses the run id, hence the same directories.
+
+### workspace
+
+```js
+const r = await ctx.agent.coder("Fix the parser.", { workspace: parser });
+const t = await ctx.cmd.tests([], { workspace: parser });
+```
+
+`workspace` takes a `Worktree` that `ctx.worktree.create` returned in this run and binds the call to it. Anything else is a `TypeError`, and a worktree that is not this run's rejects with `executor_error`. Several calls may share one worktree, in sequence or in parallel.
+
+| Call            | What changes                                                                                                   |
+| --------------- | -------------------------------------------------------------------------------------------------------------- |
+| `ctx.agent.*`   | The worktree replaces `policy.roots[0]` for this call. Other roots stay. An agent with no roots gets the worktree as its only root. Relative file-tool paths, `Grep`, `Glob` and `Bash` all start there. |
+| `ctx.cmd.*`     | The child starts in the worktree. Without `workspace` it starts in orno's working directory.                    |
+
+With a `sandbox`, the worktree is mounted writable, and mounts under the directory the call would otherwise work in move to the same relative path in the worktree, so the call cannot write your checkout through them. For an agent that directory is the old `roots[0]`, and for a command it is orno's working directory. A mount the worktree lacks is dropped, because bubblewrap refuses a missing path. That is how an untracked `target/` disappears from the sandbox. Mounts outside that directory stay as they were.
+
+`Bash` starts in `roots[0]` when the call has no `cwd`, for every agent with roots, bound or not. Before 2.1.0 an unsandboxed `Bash` started in orno's working directory, so a pipeline that ran `Bash` from a root other than that directory now starts somewhere else. With no roots it still starts there.
+
+### Merge queue
+
+```js
+const res = await ctx.merge({
+  into: "orno/integrate",
+  branches: [parser, lexer],
+  verify: "tests",
+  message: "Land the parser and lexer fixes",
+});
+// { into: "orno/integrate", head_sha: "78a674d...", results: [
+//   { name: "parser", status: "merged", sha: "9c88ccc..." },
+//   { name: "lexer", status: "conflict", stderr_tail: "CONFLICT (content): ..." } ] }
+```
+
+`ctx.merge(options)` folds worktree branches into one named branch, one at a time, in the order given. It exists only with a [`git`](#git) block.
+
+| Option     | Type         | Default                | Meaning                                                                                  |
+| ---------- | ------------ | ---------------------- | ---------------------------------------------------------------------------------------- |
+| `into`     | string       | required               | Branch to advance, without `refs/heads/`. Must match a `git.merge_into` glob and be a name git accepts. |
+| `branches` | `Worktree[]` | required               | At least one, each from this run, none twice.                                            |
+| `verify`   | string       | none                   | The name of a command declared under `commands`. See [verify](#verify).                  |
+| `message`  | string       | `orno: merge <name>`   | Message of every merge commit.                                                           |
+
+Unknown options and a wrong type are a `TypeError`.
+
+#### Result
+
+| Field      | Type     | Meaning                                                                       |
+| ---------- | -------- | ----------------------------------------------------------------------------- |
+| `into`     | string   | As passed.                                                                    |
+| `head_sha` | string   | The head of `into` once the queue is done.                                    |
+| `results`  | object[] | One per branch, in queue order.                                               |
+
+Each entry is `{ name, status, sha?, stderr_tail? }`:
+
+| `status`        | Meaning                                                                                          | Fields        |
+| --------------- | ------------------------------------------------------------------------------------------------ | ------------- |
+| `merged`        | The branch is in `into`. `sha` is the head of `into` after it. A branch with nothing new also reads `merged`. | `sha`         |
+| `conflict`      | Git could not combine the branch with `into`. The merge is aborted and `into` is unchanged.      | `stderr_tail` |
+| `verify_failed` | The verify command failed on the merge. `into` is back where it was before this branch.          | `stderr_tail` |
+
+`stderr_tail` is git's output for a conflict and the verify command's stderr for a failed verify, redacted and bounded like a command's. A `conflict` or `verify_failed` does not stop the queue, so the next branch is tried on top of what has landed. Even then the call resolves and its node finishes `ok: true`: the script decides what a non-`merged` status means.
+
+#### How it works
+
+1. `into` and the queue are checked. After that the call waits its turn: merges into one branch run one after another, merges into different branches in parallel.
+2. Git needs an identity. When `user.name` or `user.email` is missing the call rejects before it changes anything.
+3. The merges happen in a staging worktree at `<git directory>/orno-worktrees/<run id>/.merge-<hash>`, never in your checkout. It sits on a detached `HEAD` at `into`'s tip, so it never holds `into` checked out. Made at the first merge into a branch, it is reset to the tip and reused by later merges in the run. When `into` does not exist, it is created at the first worktree's `base_sha`.
+4. A worktree with uncommitted changes gets them committed first, on its own branch, as `orno: <name>` (author from your git config), so the agent need not run `git commit`. Whatever is in the tree is committed, conflict markers included.
+5. For each branch: `git merge --no-ff -m <message> <branch>` in the staging worktree. On a conflict orno aborts the merge. Then the verify command runs, when there is one, and `into` moves to the merge only once it passes. A run cut off during verify leaves `into` where it was.
+
+orno never moves your checkout, your `HEAD` or its index. It refuses an `into` that is checked out in any worktree, yours included (`` merge target `main` is checked out at `...`; orno never moves a checked-out branch ``). Land on a branch of your own, such as `orno/integrate-<run id>`, and merge or push it yourself. orno never pushes.
+
+An agent can write anything in its worktree, so orno's own git commands never let those files decide what runs. They run with hooks and fsmonitor off (`core.hooksPath=/dev/null`, `core.fsmonitor=false`), without looking inside embedded repositories (`diff.ignoreSubmodules=dirty`), and with a cleared environment. In a worktree, orno names the worktree's git directory from the repository's own records instead of following the `.git` file there, which an agent could point at a repository it made. Commands you declare and tools an agent calls are not affected. A `git commit` there runs hooks as usual.
+
+An error ends the call. Branches already merged stay in `into`. The errors a script can catch are `OrnoError`s of kind `executor_error`, and `e.message` says which:
+
+| Cause                                                | Message starts with                                                           |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `into` matches no `merge_into` glob                  | `` merge target `x` matches no `git.merge_into` glob ``                       |
+| `into` is empty, starts with `-`, or is no valid ref | `` invalid merge target `x`: ``                                               |
+| `into` is checked out somewhere                      | `` merge target `x` is checked out at ``                                      |
+| A worktree is queued twice                           | `` worktree `x` is queued twice ``                                            |
+| A worktree is not this run's, or is gone             | `` workspace `x` ``                                                           |
+| `verify` names no declared command                   | `` the spec declares no command named `x` ``                                  |
+| No git identity                                      | `git has no identity to commit with`                                          |
+| Git itself fails                                     | `` `git <args>` failed (<status>): <stderr> ``                                |
+
+Each of these is a failed node, so its id (`merge#1`) lands in `failed_nodes` even when the script catches it. An empty `branches` array is a `TypeError` instead.
+
+#### verify
+
+`verify` runs the command's declared `argv`, with no extra arguments, after each merge. Its working directory is the staging worktree, which holds the merged tree. Exit status 0 passes. A non-zero exit, a signal, a timeout or a command that cannot start fails that branch with `verify_failed`, and `into` stays where it was. Whatever verify changes in the tree, tracked files included, is reset before the next merge.
+
+- The command's `env` and `timeout_secs` apply. With a `sandbox`, its mounts move into the staging worktree as for a bound command.
+- The verify run is not a call: it gets no node id, no `node_started` or `node_finished`, takes no `--max-parallel` slot and does not count against `max_cmd_calls`. Its outcome is the `merge_step` event.
+- Afterwards orno removes the untracked files it left (`git clean -fd`), so one branch's build output cannot make the next look good. Ignored files stay, which keeps incremental builds warm.
+
 ### OrnoError
 
-A failed agent call, or an orno-level failure of a command call, rejects with an `OrnoError`: `name === "OrnoError"`, `message` says what happened, and `kind` plus the fields of the matching [node failure](events.md#nodefailure) are copied onto it. The class is not exported, so test `e.kind`.
+When an agent call fails, or a command call fails at the orno level, it rejects with an `OrnoError`: `name === "OrnoError"`, `message` says what happened, and `kind` plus the fields of the matching [node failure](events.md#nodefailure) are copied onto it. The class is not exported, so test `e.kind`.
 
 | `kind`                     | Extra fields                                     |
 | -------------------------- | ------------------------------------------------ |
@@ -338,18 +500,21 @@ try {
 }
 ```
 
-A run-level breach (`agent_calls`, `cmd_calls`, `wall_clock`, or a call that crosses the run's token or cost cap) is not catchable: the script is never answered.
+`ctx.worktree.create` and `ctx.merge` reject the same way, with `executor_error`: see [Worktrees](#worktrees) and [Merge queue](#merge-queue). A bad argument to either is a `TypeError`.
+
+A run-level breach (`agent_calls`, `cmd_calls`, `worktrees`, `wall_clock`, or a call that crosses the run's token or cost cap) is not catchable: the script is never answered.
 
 ### Concurrency and call ids
 
-Calls start when the script makes them, so `Promise.all([ctx.agent.a(x), ctx.agent.b(y)])` fans out. At most `--max-parallel` calls (default 4) run at once, and the rest queue in call order. Each call is a node with the id `<name>#<n>`, where `n` counts calls of that name from 1 in the order the script made them (agents and commands that share a name share one counter). The ids are identical on every run of the same script and inputs. That is what a recording keys on. Calls from `Promise.all` start in array order.
+Calls start when the script makes them, so `Promise.all([ctx.agent.a(x), ctx.agent.b(y)])` fans out. At most `--max-parallel` calls (default 4) run at once, and the rest queue in call order. Each call is a node with the id `<name>#<n>`, where `n` counts calls of that name from 1 in the order the script made them (agents and commands that share a name share one counter). Worktree calls are `worktree#<n>` and merge calls `merge#<n>`, which is why those two names are reserved when `git` is declared. Both queue behind `--max-parallel` like any call. The ids are identical on every run of the same script and inputs. That is what a recording keys on. Calls from `Promise.all` start in array order.
 
 ### Run budget
 
 | Limit              | What happens on a breach                                                               |
 | ------------------ | -------------------------------------------------------------------------------------- |
 | `max_agent_calls`  | The call that would exceed it never starts, and the run fails with `budget_exceeded` (`agent_calls`). |
-| `max_cmd_calls`    | Same, `cmd_calls`.                                                                     |
+| `max_cmd_calls`    | Same, `cmd_calls`. A `verify` command does not count.                                  |
+| `git.max_worktrees` | Same, `worktrees`, for `ctx.worktree.create`. A call that fails still counts. `ctx.merge` has no budget of its own: `merge_into` bounds what it may move and `timeout_secs` how long. |
 | `max_total_tokens` | Counted across every call, subagents included. The call that crosses it ends with `budget_exceeded` (`tokens`). The run then fails with the same kind and the script is not answered. |
 | `max_cost_usd`     | Same, `cost`.                                                                          |
 | `timeout_secs`     | `wall_clock`. A script stuck in `while (true) {}` is interrupted at the deadline.      |
@@ -401,7 +566,7 @@ export async function run(ctx) {
 }
 ```
 
-The `${name}` syntax matches the template literals it replaces, so a prompt moves between the script and a file unchanged. A name with no value throws, so a typo fails the run instead of sending `undefined`. Values are inserted once and not scanned again, so a diff or rubric that contains `${...}` stays as written. Call `prompt()` in `plan()` for system prompts and in `run()` for per-call prompts; `examples/pr-review`, `flaky-test-triage`, `release-notes`, `commit-digest` and `self-review` all do it this way.
+The `${name}` syntax matches the template literals it replaces, so a prompt moves between the script and a file unchanged. A name with no value throws, so a typo fails the run instead of sending `undefined`. Values are inserted once and not scanned again, so a diff or rubric that contains `${...}` stays as written. Call `prompt()` in `plan()` for system prompts and in `run()` for per-call prompts. `examples/pr-review`, `flaky-test-triage`, `release-notes`, `commit-digest` and `self-review` all do it this way.
 
 A recording checks the script by hash but not the files it reads. An edited prompt file changes the request hash, so `orno replay` ends with `replay_miss` at the first call that sends it.
 
@@ -426,11 +591,13 @@ The script cannot reach the outside world, so a run is a function of its inputs 
 
 ## Recording, replay and resume
 
-`orno run x.js --record run.ndjson` writes one NDJSON line per finished call, as it ends, so a killed run leaves a usable file. It creates the file with mode 0600 and fails if it exists. The header holds the format version, the script path and its BLAKE3 hash, the run id, the clock `Date` read, and the declared `env`. A call line holds the node id, a request hash, how the promise settled, the tokens and cost charged, the failure, and every event the call emitted. MCP lifecycle events go in as run-level lines.
+`orno run x.js --record run.ndjson` writes one NDJSON line per finished call, as it ends, so a killed run leaves a usable file. It creates the file with mode 0600 and fails if it exists. The header holds the format version, the script path and its BLAKE3 hash, the run id, the clock `Date` read, and the declared `env`. Per call, a line holds the node id, a request hash, how the promise settled, the tokens and cost charged, the failure, and every event the call emitted. MCP lifecycle events go in as run-level lines.
 
-The request hash covers the call's payload and the agent or command entry from `plan()` (secrets as handles), so a changed prompt, model, system prompt or argv is a different request. A call takes the entry with its own node id when the hashes agree, and otherwise the earliest unused entry with the same hash, whose events are re-stamped with the call's id. Ids count calls in start order, and a call started after an `await` inside `Promise.all` is numbered by which sibling finished first. Nothing in the file is a secret value: events are redacted as emitted, and results and `env` pass the redactor before writing.
+The request hash covers the call's payload and the agent or command entry from `plan()` (secrets as handles), so a changed prompt, model, system prompt or argv is a different request. When the hashes agree, a call takes the entry with its own node id, and otherwise the earliest unused entry with the same hash, whose events are re-stamped with the call's id. Ids count calls in start order, and a call started after an `await` inside `Promise.all` is numbered by which sibling finished first. Nothing in the file is a secret value: events are redacted as emitted, and results and `env` pass the redactor before writing.
 
-`orno replay run.ndjson` runs `run()` again with the recorded run id and clock, so `Math.random`, `Date` and the fence nonce come out the same, and answers every call from the file. No model, process or MCP server is touched, and secrets are masked. The event stream and output equal the recording's apart from timestamps. The script must be the one recorded, checked by hash (`--script` points at it if it moved). A call the recording cannot answer ends the run with `error.kind: "replay_miss"` and exit 1.
+`ctx.worktree.create` and `ctx.merge` are recorded like any call, and a bound call hashes the worktree's name, not its path, so a recording made in one checkout answers a run in another. A worktree call's hash covers `git.repo`, so raising `max_worktrees` to resume a run that ran out of worktrees is fine. A merge call's covers `repo`, `merge_into` and the verify command's entry.
+
+`orno replay run.ndjson` runs `run()` again with the recorded run id and clock, so `Math.random`, `Date` and the fence nonce come out the same, and answers every call from the file. No model, process, MCP server or git is touched, and secrets are masked. A replay needs no repository: the recorded worktree and merge results come back from the file, and nothing is created or removed on disk. The event stream and output equal the recording's apart from timestamps and `run_finished.kept_worktrees`, which a replay does not reproduce. The script must be the one recorded, checked by hash (`--script` points at it if it moved). If the recording cannot answer a call, the run ends with `error.kind: "replay_miss"` and exit 1.
 
 `orno run x.js --resume run.ndjson` answers calls from the file while each call finds an entry, then goes live. It reuses the recorded run id and clock. The first miss is decided in call order:
 
@@ -457,3 +624,4 @@ Reference `orno.d.ts` from `jsconfig.json`/`tsconfig.json` for completion and `/
 - [Events](events.md): node ids, `run_finished.output` and `error`.
 - [Tools](tools.md), [errors](errors.md), [exit codes](exit-codes.md), [environment variables](env-vars.md).
 - [`examples/hello`](../../examples/hello/README.md): a runnable example.
+- [Run parallel coders](../how-to/run-parallel-coders.md) and [`examples/parallel-worktrees`](../../examples/parallel-worktrees/README.md): worktrees and the merge queue in use.

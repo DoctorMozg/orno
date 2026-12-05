@@ -267,6 +267,7 @@ async fn emit_run_lifecycle_failure(sink: &Arc<dyn EventSink>, run_id: &str, fai
         failed_nodes: Vec::new(),
         output: None,
         error: Some(failure),
+        kept_worktrees: Vec::new(),
     })
     .await;
 }

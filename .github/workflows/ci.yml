@@ -227,6 +227,8 @@ jobs:
           PR_REPO: /tmp/pr-head
           PR_BASE_SHA: 0000000000000000000000000000000000000000
           GH_REPO: acme/widgets
+          GOAL: summarize the open issues
+          REFERENCE: docs/reference/pipeline-js.md
         run: |
           set -euo pipefail
           for ex in examples/*/pipeline.js; do

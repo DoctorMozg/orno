@@ -24,6 +24,8 @@ use super::Request;
 pub enum HostKind {
     Agent,
     Cmd,
+    Worktree,
+    Merge,
 }
 
 impl HostKind {
@@ -33,6 +35,8 @@ impl HostKind {
         match self {
             Self::Agent => "agent",
             Self::Cmd => "cmd",
+            Self::Worktree => "worktree",
+            Self::Merge => "merge",
         }
     }
 }
@@ -42,12 +46,15 @@ impl HostKind {
 #[derive(Debug)]
 pub struct HostCall {
     pub kind: HostKind,
-    /// The declared agent or command name.
+    /// The declared agent or command name; `worktree` for a worktree call.
     pub name: String,
     /// 1-based position among the calls made to `name`, in JS call order.
     pub seq: u32,
-    /// What the script passed: `{ prompt, timeout_secs? }` for an agent,
-    /// `{ args, stdin?, env?, timeout_secs? }` for a command.
+    /// What the script passed: `{ prompt, timeout_secs?, workspace? }` for an
+    /// agent, `{ args, stdin?, env?, timeout_secs?, workspace? }` for a
+    /// command (`workspace` is `{ name, path }`),
+    /// `{ name, base }` for a worktree and `{ into, branches, verify?, message? }`
+    /// for a merge.
     pub payload: Value,
     reply: Replier,
 }
@@ -124,6 +131,8 @@ pub struct RunParams {
     pub agents: Vec<String>,
     /// Names reachable as `ctx.cmd.<name>`.
     pub commands: Vec<String>,
+    /// Whether `ctx.worktree` exists, which is whether the spec declares `git`.
+    pub worktrees: bool,
 }
 
 pub(crate) struct RunRequest {

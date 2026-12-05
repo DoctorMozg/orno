@@ -106,7 +106,7 @@ pub async fn run(recording: &Path, script: Option<&Path>) -> Result<()> {
     let outcome = tokio::select! {
         biased;
         sig = signals.recv() => {
-            super::emit_interrupted(&sink, &header.run_id, started.get()).await;
+            super::emit_interrupted(&sink, &header.run_id, started.get(), Vec::new()).await;
             loaded.vm.cancel();
             return Err(super::Interrupted(sig).into());
         }

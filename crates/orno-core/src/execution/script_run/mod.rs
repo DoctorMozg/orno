@@ -65,6 +65,8 @@ pub struct ScriptRunOutcome {
     pub failed_nodes: Vec<String>,
     pub output: Option<Value>,
     pub error: Option<RunFailure>,
+    /// Worktrees the run left on disk; see `Event::RunFinished`.
+    pub kept_worktrees: Vec<String>,
 }
 
 /// Runs the `run()` of a loaded script against a set of executors.
@@ -77,7 +79,8 @@ pub struct ScriptRunner {
 
 impl ScriptRunner {
     /// `registry` needs an `agent` and a `shell` executor; commands run
-    /// through the latter.
+    /// through the latter. A spec with a `git` block also needs a `worktree`
+    /// executor.
     #[must_use]
     pub fn new(
         sink: Arc<dyn EventSink>,
@@ -115,10 +118,15 @@ impl ScriptRunner {
             tracing::info!(unused, "the recording holds calls this run did not make");
         }
 
-        let outcome = self.outcome_of(end, driver.failed);
+        let mut outcome = self.outcome_of(end, driver.failed);
+        // Replay has no worktree executor, so it neither creates nor cleans.
+        if let Some(worktrees) = self.registry.get("worktree") {
+            outcome.kept_worktrees = worktrees.end_run(&inputs.run_id, outcome.ok).await;
+        }
         tracing::info!(
             ok = outcome.ok,
             failed_nodes = outcome.failed_nodes.len(),
+            kept_worktrees = outcome.kept_worktrees.len(),
             "run finished"
         );
         self.sink
@@ -128,6 +136,7 @@ impl ScriptRunner {
                 failed_nodes: outcome.failed_nodes.clone(),
                 output: outcome.output.clone(),
                 error: outcome.error.clone(),
+                kept_worktrees: outcome.kept_worktrees.clone(),
             })
             .await;
         outcome
@@ -139,6 +148,7 @@ impl ScriptRunner {
             failed_nodes: failed_nodes.clone(),
             output: None,
             error: Some(error),
+            kept_worktrees: Vec::new(),
         };
         match end {
             End::Script(Ok(mut output)) => {
@@ -150,6 +160,7 @@ impl ScriptRunner {
                     failed_nodes,
                     output,
                     error: None,
+                    kept_worktrees: Vec::new(),
                 }
             },
             End::Script(Err(error)) => failure(self.script_failure(error)),
@@ -225,9 +236,12 @@ struct Driver<'a> {
     run_id: String,
     max_agent_calls: u32,
     max_cmd_calls: Option<u32>,
+    /// Zero without a `git` block, where no worktree call can be made.
+    max_worktrees: u32,
     max_parallel: usize,
     agent_calls: u32,
     cmd_calls: u32,
+    worktree_calls: u32,
     pending: VecDeque<HostCall>,
     tasks: JoinSet<(HostCall, CallOutput)>,
     running: HashMap<Id, Running>,
@@ -262,9 +276,11 @@ impl<'a> Driver<'a> {
             run_id: inputs.run_id.clone(),
             max_agent_calls: limits.max_agent_calls,
             max_cmd_calls: limits.max_cmd_calls,
+            max_worktrees: inputs.spec.git.as_ref().map_or(0, |git| git.max_worktrees),
             max_parallel: runner.config.max_parallel_calls.max(1),
             agent_calls: 0,
             cmd_calls: 0,
+            worktree_calls: 0,
             pending: VecDeque::new(),
             tasks: JoinSet::new(),
             running: HashMap::new(),
@@ -282,6 +298,7 @@ impl<'a> Driver<'a> {
             timeout,
             agents: inputs.spec.agents.keys().cloned().collect(),
             commands: inputs.spec.commands.keys().cloned().collect(),
+            worktrees: inputs.spec.git.is_some(),
         };
         let mut script = match vm.run(params) {
             Ok(script) => script,
@@ -336,6 +353,14 @@ impl<'a> Driver<'a> {
                     return Some(BudgetKind::CmdCalls);
                 }
             },
+            HostKind::Worktree => {
+                self.worktree_calls += 1;
+                if self.worktree_calls > self.max_worktrees {
+                    return Some(BudgetKind::Worktrees);
+                }
+            },
+            // Bounded by the spec's `merge_into` and the run's wall clock.
+            HostKind::Merge => {},
         }
         self.pending.push_back(call);
         None
@@ -476,9 +501,15 @@ impl<'a> Driver<'a> {
 }
 
 #[cfg(test)]
+mod merge_tests;
+#[cfg(test)]
 #[cfg(target_os = "linux")]
 mod sandbox_tests;
 #[cfg(test)]
 mod tape_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod workspace_tests;
+#[cfg(test)]
+mod worktree_tests;

@@ -58,6 +58,8 @@ interface AgentCallOptions {
   input?: unknown;
   /** Wall-clock limit for this call, in seconds. */
   timeout_secs?: number;
+  /** Run in this worktree: its path becomes the agent's working root (and `Bash` directory). Needs a `git` block. */
+  workspace?: Worktree;
 }
 
 interface CmdCallOptions {
@@ -65,6 +67,63 @@ interface CmdCallOptions {
   /** Extra environment for the child, on top of the command's own `env`. */
   env?: Record<string, string>;
   timeout_secs?: number;
+  /** Run with this worktree as the working directory. Needs a `git` block. */
+  workspace?: Worktree;
+}
+
+interface WorktreeCreateOptions {
+  /** One plain path component: letters, digits, `.`, `_`, `-`; no leading `-` or `.`. Unique within the run. */
+  name: string;
+  /** Any revision git resolves to a commit. Defaults to `"HEAD"`. */
+  base?: string;
+}
+
+interface MergeOptions {
+  /**
+   * Branch to advance, without `refs/heads/`. Must match a `git.merge_into`
+   * glob, where `*` does not cross `/`: `orno/*` covers `orno/integrate`, not
+   * `orno/<run id>/<name>`. Created at the first worktree's base when absent;
+   * refused when it is checked out anywhere.
+   */
+  into: string;
+  /** Worktrees from `ctx.worktree.create`, merged one at a time in this order. At least one. */
+  branches: Worktree[];
+  /** A command declared in `plan()`, run in the merged tree after each merge. A failure undoes that merge. */
+  verify?: string;
+  /** Message of every merge commit. Defaults to `orno: merge <name>`. */
+  message?: string;
+}
+
+type MergeStatus = "merged" | "conflict" | "verify_failed";
+
+interface MergeBranchResult {
+  /** The worktree's name. */
+  name: string;
+  status: MergeStatus;
+  /** Head of `into` after the merge; present when `merged`. */
+  sha?: string;
+  /** Git's or the verify command's output; present when not `merged`. */
+  stderr_tail?: string;
+}
+
+interface MergeResult {
+  into: string;
+  /** Head of `into` once the queue is done. */
+  head_sha: string;
+  /** One entry per branch, in queue order. A conflict or failed verify does not stop the queue. */
+  results: MergeBranchResult[];
+}
+
+/** A checkout of the `git.repo` on its own branch, made by `ctx.worktree.create`. */
+interface Worktree {
+  name: string;
+  /** Absolute path, inside the repository's git directory. */
+  path: string;
+  /** `orno/<run id>/<name>`. */
+  branch: string;
+  base: string;
+  /** The commit `base` resolved to when the worktree was made. */
+  base_sha: string;
 }
 
 interface TokenUsage {
@@ -110,7 +169,8 @@ type BudgetKind =
   | "cost"
   | "agent_calls"
   | "cmd_calls"
-  | "wall_clock";
+  | "wall_clock"
+  | "worktrees";
 
 /**
  * Why an agent or command call rejected, by `kind`. Its `name` is
@@ -160,6 +220,22 @@ interface RunContext {
   readonly cmd: Readonly<
     Record<string, (args?: string[], options?: CmdCallOptions) => Promise<CmdResult>>
   >;
+  /**
+   * Present when `plan()` declares a `git` block. Each worktree counts
+   * against `git.max_worktrees`. A run that succeeds removes its worktrees,
+   * except those with uncommitted changes or commits no other branch has; a
+   * failed run keeps them all. `run_finished.kept_worktrees` lists what stayed.
+   */
+  readonly worktree?: {
+    create(options: WorktreeCreateOptions): Promise<Worktree>;
+  };
+  /**
+   * Present when `plan()` declares a `git` block. Merges worktree branches
+   * into `into` in a staging worktree, never in the checkout. Uncommitted
+   * changes in a worktree are committed as `orno: <name>` first. Calls into
+   * one branch run one after another.
+   */
+  readonly merge?: (options: MergeOptions) => Promise<MergeResult>;
 }
 
 interface SandboxSpec {
@@ -257,10 +333,21 @@ interface SpecBudget {
   max_cost_usd?: number | null;
 }
 
+/** Opt-in git access; without it the script has no worktrees or merges. */
+interface GitSpec {
+  /** Repository path, relative to the working directory. */
+  repo: string;
+  /** Most worktrees the run may create. */
+  max_worktrees: number;
+  /** Ref globs a merge may move, such as `orno/*`. Empty allows no merge. */
+  merge_into?: string[];
+}
+
 /** What `plan()` returns. */
 interface PlanSpec {
   budget: SpecBudget;
   agents?: Record<string, AgentConfig>;
   commands?: Record<string, CommandSpec>;
   mcp_servers?: Record<string, McpServerConfig>;
+  git?: GitSpec | null;
 }

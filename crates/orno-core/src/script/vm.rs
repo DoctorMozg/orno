@@ -534,6 +534,7 @@ fn start_run<'js>(
         params.run_id.as_str(),
         params.agents.clone(),
         params.commands.clone(),
+        params.worktrees,
     ))?;
     loaded.prelude.start_run.call::<_, ()>((run_fn, run_ctx))?;
     Ok(Ok(()))

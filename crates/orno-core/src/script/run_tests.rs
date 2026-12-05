@@ -32,6 +32,7 @@ fn params(timeout: Duration) -> RunParams {
         timeout,
         agents: vec!["triage".to_string()],
         commands: vec!["build".to_string()],
+        worktrees: false,
     }
 }
 

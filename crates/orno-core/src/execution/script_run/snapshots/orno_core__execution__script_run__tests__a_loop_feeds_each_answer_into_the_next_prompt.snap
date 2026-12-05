@@ -5,7 +5,7 @@ expression: done.events
 - event:
     run_id: run_test
     type: run_started
-  schema_version: 6
+  schema_version: 7
   seq: 1
   timestamp: "<timestamp>"
 - event:
@@ -13,7 +13,7 @@ expression: done.events
     node_kind: agent
     run_id: run_test
     type: node_started
-  schema_version: 6
+  schema_version: 7
   seq: 2
   timestamp: "<timestamp>"
 - event:
@@ -22,7 +22,7 @@ expression: done.events
     node_kind: agent
     run_id: run_test
     type: agent_iteration_started
-  schema_version: 6
+  schema_version: 7
   seq: 3
   timestamp: "<timestamp>"
 - event:
@@ -33,7 +33,7 @@ expression: done.events
     run_id: run_test
     system_excerpt: be brief
     type: llm_request_started
-  schema_version: 6
+  schema_version: 7
   seq: 4
   timestamp: "<timestamp>"
 - event:
@@ -46,7 +46,7 @@ expression: done.events
       completion_tokens: 5
       prompt_tokens: 10
       total_tokens: 15
-  schema_version: 6
+  schema_version: 7
   seq: 5
   timestamp: "<timestamp>"
 - event:
@@ -56,7 +56,7 @@ expression: done.events
     ok: true
     run_id: run_test
     type: node_finished
-  schema_version: 6
+  schema_version: 7
   seq: 6
   timestamp: "<timestamp>"
 - event:
@@ -64,7 +64,7 @@ expression: done.events
     node_kind: agent
     run_id: run_test
     type: node_started
-  schema_version: 6
+  schema_version: 7
   seq: 7
   timestamp: "<timestamp>"
 - event:
@@ -73,7 +73,7 @@ expression: done.events
     node_kind: agent
     run_id: run_test
     type: agent_iteration_started
-  schema_version: 6
+  schema_version: 7
   seq: 8
   timestamp: "<timestamp>"
 - event:
@@ -84,7 +84,7 @@ expression: done.events
     run_id: run_test
     system_excerpt: be brief
     type: llm_request_started
-  schema_version: 6
+  schema_version: 7
   seq: 9
   timestamp: "<timestamp>"
 - event:
@@ -97,7 +97,7 @@ expression: done.events
       completion_tokens: 5
       prompt_tokens: 10
       total_tokens: 15
-  schema_version: 6
+  schema_version: 7
   seq: 10
   timestamp: "<timestamp>"
 - event:
@@ -107,7 +107,7 @@ expression: done.events
     ok: true
     run_id: run_test
     type: node_finished
-  schema_version: 6
+  schema_version: 7
   seq: 11
   timestamp: "<timestamp>"
 - event:
@@ -115,7 +115,7 @@ expression: done.events
     node_kind: agent
     run_id: run_test
     type: node_started
-  schema_version: 6
+  schema_version: 7
   seq: 12
   timestamp: "<timestamp>"
 - event:
@@ -124,7 +124,7 @@ expression: done.events
     node_kind: agent
     run_id: run_test
     type: agent_iteration_started
-  schema_version: 6
+  schema_version: 7
   seq: 13
   timestamp: "<timestamp>"
 - event:
@@ -135,7 +135,7 @@ expression: done.events
     run_id: run_test
     system_excerpt: be brief
     type: llm_request_started
-  schema_version: 6
+  schema_version: 7
   seq: 14
   timestamp: "<timestamp>"
 - event:
@@ -148,7 +148,7 @@ expression: done.events
       completion_tokens: 5
       prompt_tokens: 10
       total_tokens: 15
-  schema_version: 6
+  schema_version: 7
   seq: 15
   timestamp: "<timestamp>"
 - event:
@@ -158,7 +158,7 @@ expression: done.events
     ok: true
     run_id: run_test
     type: node_finished
-  schema_version: 6
+  schema_version: 7
   seq: 16
   timestamp: "<timestamp>"
 - event:
@@ -167,6 +167,6 @@ expression: done.events
     output: "echo: fix: echo: fix: echo: fix: draft"
     run_id: run_test
     type: run_finished
-  schema_version: 6
+  schema_version: 7
   seq: 17
   timestamp: "<timestamp>"

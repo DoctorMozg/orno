@@ -31,6 +31,8 @@ pub enum BudgetKind {
     CmdCalls,
     /// A JS run outlived `budget.timeout_secs`.
     WallClock,
+    /// A JS run asked for more worktrees than `git.max_worktrees`.
+    Worktrees,
 }
 
 impl std::fmt::Display for BudgetKind {
@@ -43,6 +45,7 @@ impl std::fmt::Display for BudgetKind {
             Self::AgentCalls => "agent_calls",
             Self::CmdCalls => "cmd_calls",
             Self::WallClock => "wall_clock",
+            Self::Worktrees => "worktrees",
         })
     }
 }

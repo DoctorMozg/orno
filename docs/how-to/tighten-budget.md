@@ -187,13 +187,13 @@ try {
 }
 ```
 
-A run-level breach is different. `agent_calls`, `cmd_calls` and `wall_clock` stop the run without starting the call or answering the script, and a call that crosses the run's token or cost cap ends the run the same way. No `catch` sees it. The cause is `run_finished.error`:
+A run-level breach is different. `agent_calls`, `cmd_calls`, `worktrees` and `wall_clock` stop the run without starting the call or answering the script, and a call that crosses the run's token or cost cap ends the run the same way. No `catch` sees it. The cause is `run_finished.error`:
 
 ```json
 { "kind": "budget_exceeded", "budget_kind": "cost" }
 ```
 
-The run exits `1`, and calls still in flight finish `ok: false` with `cancelled`. The full list of `budget_kind` values: `tokens`, `tool_calls`, `cost`, `agent_calls`, `cmd_calls`, `wall_clock`.
+The run exits `1`, and calls still in flight finish `ok: false` with `cancelled`. The full list of `budget_kind` values: `tokens`, `tool_calls`, `cost`, `agent_calls`, `cmd_calls`, `wall_clock`, `worktrees`.
 
 ## Step 5: Tighten what is too loose
 

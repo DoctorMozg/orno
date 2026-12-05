@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::*;
+use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::error::LlmError;
 use crate::events::InMemorySink;
 use crate::llm::{LlmRequest, LlmResponse, LlmTransport, Usage};
@@ -147,6 +148,72 @@ pub(super) struct TapeSetup {
     pub(super) replay: Option<ReplayTape>,
     pub(super) redactor: Option<Arc<Redactor>>,
     pub(super) bwrap: Option<Arc<crate::sandbox::Bwrap>>,
+    /// Registers a worktree executor over this repository.
+    pub(super) repo: Option<std::path::PathBuf>,
+    /// Gives agents the builtin tools; without it they can only converse.
+    pub(super) builtin_tools: bool,
+}
+
+fn test_recorder(path: &std::path::Path, inner: Arc<InMemorySink>) -> Arc<TapeRecorder> {
+    let header = TapeHeader {
+        format_version: TAPE_FORMAT_VERSION,
+        script: ScriptRef {
+            path: "pipeline.js".to_string(),
+            blake3: "0".repeat(64),
+        },
+        run_id: "run_test".to_string(),
+        clock_ms: 1_700_000_000_000.0,
+        env: BTreeMap::new(),
+    };
+    TapeRecorder::create(path, header, inner).expect("recording is created")
+}
+
+fn test_registry(
+    transport: Arc<FakeTransport>,
+    sink: &Arc<dyn EventSink>,
+    setup: &TapeSetup,
+    spec: &PipelineSpec,
+) -> NodeRegistry {
+    let mut registry = NodeRegistry::new();
+    let shell = Arc::new(ShellExecutor::default().with_sandbox(setup.bwrap.clone()));
+    registry.register("shell", shell.clone());
+    let tools = if setup.builtin_tools {
+        crate::tool::builtin_handlers(&Arc::new(Redactor::default()), 2048, None)
+    } else {
+        Vec::new()
+    };
+    registry.register(
+        "agent",
+        Arc::new(AgentExecutor::from_agent(Arc::new(LoopAgent::new(
+            LoopAgentConfig {
+                transport,
+                sink: Arc::clone(sink),
+                redactor: Arc::new(Redactor::default()),
+                body_excerpt_max_bytes: 2048,
+                tools,
+            },
+        )))),
+    );
+    if let Some(repo) = setup.repo.clone() {
+        let worktrees = Arc::new(crate::node::worktree::WorktreeExecutor::new(
+            repo,
+            Arc::clone(sink),
+        ));
+        registry.register("worktree", worktrees.clone());
+        if let Some(git) = &spec.git {
+            let merge = crate::node::merge::MergeExecutor::new(crate::node::merge::MergeDeps {
+                worktrees,
+                shell,
+                sink: Arc::clone(sink),
+                redactor: Arc::new(Redactor::default()),
+                git: git.clone(),
+                max_output_bytes: 2048,
+            })
+            .expect("merge globs compile");
+            registry.register("merge", Arc::new(merge));
+        }
+    }
+    registry
 }
 
 pub(super) async fn run_script_with(
@@ -156,32 +223,15 @@ pub(super) async fn run_script_with(
     setup: TapeSetup,
 ) -> Finished {
     let memory = Arc::new(InMemorySink::new());
-    let recorder = setup.record_to.as_deref().map(|path| {
-        let header = TapeHeader {
-            format_version: TAPE_FORMAT_VERSION,
-            script: ScriptRef {
-                path: "pipeline.js".to_string(),
-                blake3: "0".repeat(64),
-            },
-            run_id: "run_test".to_string(),
-            clock_ms: 1_700_000_000_000.0,
-            env: BTreeMap::new(),
-        };
-        TapeRecorder::create(path, header, memory.clone()).expect("recording is created")
-    });
+    let recorder = setup
+        .record_to
+        .as_deref()
+        .map(|path| test_recorder(path, memory.clone()));
     let sink: Arc<dyn EventSink> = match &recorder {
         Some(recorder) => recorder.clone(),
         None => memory.clone(),
     };
-    let mut registry = NodeRegistry::new();
-    registry.register(
-        "shell",
-        Arc::new(ShellExecutor::default().with_sandbox(setup.bwrap)),
-    );
-    registry.register(
-        "agent",
-        Arc::new(AgentExecutor::with_defaults(transport, sink.clone())),
-    );
+    let registry = test_registry(transport, &sink, &setup, &script.spec);
     let config = RunnerConfig {
         max_parallel_calls: max_parallel,
         ..RunnerConfig::default()
@@ -222,6 +272,21 @@ fn normalized(sink: &InMemorySink, script: &Script) -> Vec<Value> {
             value["timestamp"] = json!("<timestamp>");
             let text = value.to_string().replace(&dir, "<dir>");
             serde_json::from_str(&text).expect("still JSON")
+        })
+        .collect()
+}
+
+/// The events without `run_finished.kept_worktrees`, which reports what one
+/// run left on disk; a replay creates nothing, so it never lists any.
+pub(super) fn without_kept_worktrees(events: &[Value]) -> Vec<Value> {
+    events
+        .iter()
+        .cloned()
+        .map(|mut envelope| {
+            if let Some(event) = envelope["event"].as_object_mut() {
+                event.remove("kept_worktrees");
+            }
+            envelope
         })
         .collect()
 }

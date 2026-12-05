@@ -6,12 +6,15 @@
 //! rather than add a sibling kind.
 
 pub mod agent;
+pub mod merge;
 pub mod registry;
 pub mod shell;
+pub mod worktree;
 
 pub use registry::NodeRegistry;
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,6 +34,8 @@ use crate::sandbox::SandboxSpec;
 pub enum NodeRequest {
     Agent(Box<AgentNodeRequest>),
     Shell(ShellNodeRequest),
+    Worktree(WorktreeNodeRequest),
+    Merge(Box<MergeNodeRequest>),
 }
 
 /// Runtime payload of an agent call. The runner resolves the agent's name
@@ -99,6 +104,54 @@ impl AgentNodeRequest {
             parent_budget,
         })
     }
+
+    /// Point the call at a worktree: it becomes the working root and, when
+    /// the agent has a sandbox, a writable mount. Any other roots stay.
+    /// Sandbox mounts under the old working root move to the same relative
+    /// path in the worktree, so the call cannot write the main checkout.
+    pub fn bind_workspace(&mut self, dir: &Path) {
+        let old_root = if let Some(first) = self.policy.roots.first_mut() {
+            Some(std::mem::replace(first, dir.to_path_buf()))
+        } else {
+            self.policy.roots.push(dir.to_path_buf());
+            None
+        };
+        if let Some(sandbox) = self.policy.sandbox.as_mut() {
+            move_sandbox_into(sandbox, old_root.as_deref(), dir);
+        }
+    }
+}
+
+/// Make `dir` the sandbox's writable working tree. Mounts under `old_root`
+/// (the directory the call would otherwise work in) move to the same
+/// relative path in `dir`, so a bound call cannot write the main checkout.
+pub(crate) fn move_sandbox_into(sandbox: &mut SandboxSpec, old_root: Option<&Path>, dir: &Path) {
+    if let Some(old_root) = old_root {
+        // Mounts were canonicalized at run start; a root may still be relative.
+        let old_root = old_root
+            .canonicalize()
+            .or_else(|_| std::path::absolute(old_root))
+            .unwrap_or_else(|_| old_root.to_path_buf());
+        sandbox.rw = rebase_mounts(&sandbox.rw, &old_root, dir);
+        sandbox.ro = rebase_mounts(&sandbox.ro, &old_root, dir);
+    }
+    sandbox.ro.retain(|path| path != dir);
+    if !sandbox.rw.iter().any(|path| path == dir) {
+        sandbox.rw.push(dir.to_path_buf());
+    }
+}
+
+/// Moves mounts under `old_root` to the same place in `dir`, dropping those
+/// the worktree lacks: bwrap refuses to mount a missing path.
+fn rebase_mounts(mounts: &[PathBuf], old_root: &Path, dir: &Path) -> Vec<PathBuf> {
+    mounts
+        .iter()
+        .filter_map(|path| match path.strip_prefix(old_root) {
+            Ok(rel) if rel.as_os_str().is_empty() => Some(dir.to_path_buf()),
+            Ok(rel) => Some(dir.join(rel)).filter(|moved| moved.exists()),
+            Err(_) => Some(path.clone()),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +176,45 @@ pub struct ShellNodeRequest {
     /// been built with `bwrap`; the run refuses to start otherwise.
     #[serde(default)]
     pub sandbox: Option<SandboxSpec>,
+    /// Directory the child starts in; the process's own when `None`.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+}
+
+/// A `ctx.worktree.create` call. `name` is checked by the executor, not
+/// trusted from the script.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeNodeRequest {
+    pub name: String,
+    /// Any revision git resolves to a commit, such as `HEAD` or a branch.
+    pub base: String,
+}
+
+/// A `ctx.merge` call. The runner has already checked each branch's worktree
+/// against the run; the executor checks `into`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeNodeRequest {
+    /// Branch to advance, without `refs/heads/`.
+    pub into: String,
+    /// Worktrees to merge, in order.
+    pub branches: Vec<MergeBranch>,
+    /// The declared command to run after each merge. Its directory is the
+    /// staging worktree, which only the executor knows.
+    #[serde(default)]
+    pub verify: Option<ShellNodeRequest>,
+    /// Commit message for every merge; `orno: merge <name>` when `None`.
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// One worktree in a merge queue.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeBranch {
+    pub name: String,
+    /// The worktree's directory.
+    pub dir: PathBuf,
+    /// The commit the worktree was made from.
+    pub base_sha: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,4 +235,27 @@ pub trait NodeExecutor: Send + Sync {
         id: &str,
         req: NodeRequest,
     ) -> Result<NodeResponse, NodeError>;
+
+    /// Called once when a run ends, after every call has settled. An
+    /// executor that leaves things behind (worktrees) cleans up after a run
+    /// that succeeded; `run_ok` is `false` otherwise and it keeps them.
+    /// Returns what it left in place, as paths, for `run_finished`.
+    async fn end_run(&self, _run_id: &str, _run_ok: bool) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The directory of workspace `name` for `run_id`, when `path` is where
+    /// this run created it and it still exists. Only the executor that makes
+    /// workspaces answers; every other kind refuses.
+    async fn workspace(
+        &self,
+        _run_id: &str,
+        name: &str,
+        _path: &str,
+    ) -> Result<PathBuf, NodeError> {
+        Err(NodeError::Execution {
+            id: name.to_string(),
+            source: "this executor has no workspaces".into(),
+        })
+    }
 }

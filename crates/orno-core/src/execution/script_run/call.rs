@@ -2,6 +2,7 @@
 //! the outcome into what the script and the event stream each see.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,8 @@ use crate::error::NodeError;
 use crate::events::redactor::Keep;
 use crate::events::{Event, EventSink, NodeFailure, Redactor};
 use crate::node::{
-    AgentNodeRequest, NodeExecutor, NodeRegistry, NodeRequest, NodeResponse, ShellNodeRequest,
+    AgentNodeRequest, MergeBranch, MergeNodeRequest, NodeExecutor, NodeRegistry, NodeRequest,
+    NodeResponse, ShellNodeRequest, WorktreeNodeRequest,
 };
 use crate::pipeline::PipelineSpec;
 use crate::script::{HostCall, HostKind};
@@ -79,12 +81,27 @@ impl CallEnv {
     /// Hash of what the script asked for and of the declared config it asks
     /// under. With the node id it identifies a call across runs.
     pub(super) fn request_hash(&self, call: &HostCall) -> String {
-        let section = match call.kind {
-            HostKind::Agent => "agents",
-            HostKind::Cmd => "commands",
+        // A worktree call is bound to the repository, not to a budget the
+        // user may raise to resume a run that ran out of worktrees.
+        let config = match call.kind {
+            HostKind::Agent => self.plan_value["agents"][&call.name].clone(),
+            HostKind::Cmd => self.plan_value["commands"][&call.name].clone(),
+            HostKind::Worktree => self.plan_value["git"]["repo"].clone(),
+            // What may move, where, and under which check.
+            HostKind::Merge => json!([
+                self.plan_value["git"]["repo"],
+                self.plan_value["git"]["merge_into"],
+                call.payload["verify"]
+                    .as_str()
+                    .map(|name| &self.plan_value["commands"][name]),
+            ]),
         };
-        let config = &self.plan_value[section][&call.name];
-        let request = json!([call.kind.as_str(), call.name, call.payload, config]);
+        let request = json!([
+            call.kind.as_str(),
+            call.name,
+            portable_payload(&call.payload),
+            config
+        ]);
         blake3::hash(canonical_json(&request).as_bytes())
             .to_hex()
             .to_string()
@@ -142,6 +159,86 @@ impl CallEnv {
         match call.kind {
             HostKind::Agent => self.run_agent(call, &node_id, &exec).await,
             HostKind::Cmd => self.run_cmd(call, &node_id, &exec).await,
+            HostKind::Worktree => self.run_worktree(call, &node_id, &exec).await,
+            HostKind::Merge => self.run_merge(call, &node_id, &exec).await,
+        }
+    }
+
+    async fn run_merge(
+        &self,
+        call: &HostCall,
+        node_id: &str,
+        exec: &Arc<dyn NodeExecutor>,
+    ) -> CallOutput {
+        let request = match self.merge_request(call, node_id).await {
+            Ok(request) => request,
+            Err(failure) => return CallOutput::rejected(failure),
+        };
+        match exec
+            .execute(&self.run_id, node_id, NodeRequest::Merge(Box::new(request)))
+            .await
+        {
+            Ok(resp) => CallOutput {
+                failure: None,
+                js: Ok(resp.output),
+                usage: CallUsage::default(),
+            },
+            Err(err) => CallOutput::rejected(self.executor_failure(node_id, "merge", &err)),
+        }
+    }
+
+    /// The merge request, with the verify command resolved and every branch
+    /// checked against the worktrees this run created.
+    async fn merge_request(
+        &self,
+        call: &HostCall,
+        node_id: &str,
+    ) -> Result<MergeNodeRequest, NodeFailure> {
+        let verify = match call.payload["verify"].as_str() {
+            Some(name) => Some(self.shell_request(name, &Value::Null, None)?.0),
+            None => None,
+        };
+        let mut branches = Vec::new();
+        for entry in call.payload["branches"].as_array().into_iter().flatten() {
+            let name = entry["name"].as_str().unwrap_or_default();
+            let path = entry["path"].as_str().unwrap_or_default();
+            branches.push(MergeBranch {
+                name: name.to_string(),
+                dir: self.locate_workspace(node_id, name, path).await?,
+                base_sha: entry["base_sha"].as_str().unwrap_or_default().to_string(),
+            });
+        }
+        Ok(MergeNodeRequest {
+            into: call.payload["into"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            branches,
+            verify,
+            message: call.payload["message"].as_str().map(str::to_string),
+        })
+    }
+
+    async fn run_worktree(
+        &self,
+        call: &HostCall,
+        node_id: &str,
+        exec: &Arc<dyn NodeExecutor>,
+    ) -> CallOutput {
+        let request = NodeRequest::Worktree(WorktreeNodeRequest {
+            name: call.payload["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            base: call.payload["base"].as_str().unwrap_or("HEAD").to_string(),
+        });
+        match exec.execute(&self.run_id, node_id, request).await {
+            Ok(resp) => CallOutput {
+                failure: None,
+                js: Ok(resp.output),
+                usage: CallUsage::default(),
+            },
+            Err(err) => CallOutput::rejected(self.executor_failure(node_id, "worktree", &err)),
         }
     }
 
@@ -160,15 +257,21 @@ impl CallEnv {
             .as_str()
             .unwrap_or_default()
             .to_string();
-        let request =
+        let mut request =
             match AgentNodeRequest::for_call(&call.name, prompt, cfg, Some(Arc::clone(&spent))) {
-                Ok(request) => NodeRequest::Agent(Box::new(request)),
+                Ok(request) => request,
                 Err(err) => {
                     return CallOutput::rejected(NodeFailure::ExecutorError {
                         error: err.to_string(),
                     });
                 },
             };
+        match self.workspace_of(call, node_id).await {
+            Ok(Some(dir)) => request.bind_workspace(&dir),
+            Ok(None) => {},
+            Err(failure) => return CallOutput::rejected(failure),
+        }
+        let request = NodeRequest::Agent(Box::new(request));
 
         let result = match self.execute_agent(call, node_id, exec, request).await {
             Ok(result) => result,
@@ -218,18 +321,21 @@ impl CallEnv {
         Err(limit)
     }
 
-    /// The shell request for a `cmd` call, and the limit it runs under.
+    /// The shell request for declared command `name` called with `payload`,
+    /// and the limit it runs under.
     fn shell_request(
         &self,
-        call: &HostCall,
-    ) -> Result<(NodeRequest, Option<Duration>), NodeFailure> {
+        name: &str,
+        payload: &Value,
+        cwd: Option<PathBuf>,
+    ) -> Result<(ShellNodeRequest, Option<Duration>), NodeFailure> {
         let spec = self
             .spec
             .commands
-            .get(&call.name)
-            .ok_or_else(|| unknown("command", &call.name))?;
+            .get(name)
+            .ok_or_else(|| unknown("command", name))?;
         let mut argv = spec.argv.clone();
-        argv.extend(string_list(&call.payload["args"]));
+        argv.extend(string_list(&payload["args"]));
         let program = argv.remove(0);
 
         let mut env = BTreeMap::new();
@@ -239,22 +345,29 @@ impl CallEnv {
             })?;
             env.insert(key.clone(), text.to_string());
         }
-        if let Some(extra) = call.payload["env"].as_object() {
+        if let Some(extra) = payload["env"].as_object() {
             for (key, value) in extra {
                 if let Some(value) = value.as_str() {
                     env.insert(key.clone(), value.to_string());
                 }
             }
         }
-        let limit = timeout_of(&call.payload).or(spec.timeout_secs.map(Duration::from_secs));
-        let request = NodeRequest::Shell(ShellNodeRequest {
-            sandbox: spec.sandbox.clone(),
+        let limit = timeout_of(payload).or(spec.timeout_secs.map(Duration::from_secs));
+        let mut sandbox = spec.sandbox.clone();
+        if let (Some(sandbox), Some(dir)) = (sandbox.as_mut(), &cwd) {
+            // An unbound command works in orno's directory; its mounts there move.
+            let here = std::env::current_dir().ok();
+            crate::node::move_sandbox_into(sandbox, here.as_deref(), dir);
+        }
+        let request = ShellNodeRequest {
+            sandbox,
+            cwd,
             command: program,
             args: argv,
-            stdin: call.payload["stdin"].as_str().map(str::to_string),
+            stdin: payload["stdin"].as_str().map(str::to_string),
             env,
             timeout: limit,
-        });
+        };
         Ok((request, limit))
     }
 
@@ -264,8 +377,12 @@ impl CallEnv {
         node_id: &str,
         exec: &Arc<dyn NodeExecutor>,
     ) -> CallOutput {
-        let (request, limit) = match self.shell_request(call) {
-            Ok(pair) => pair,
+        let cwd = match self.workspace_of(call, node_id).await {
+            Ok(dir) => dir,
+            Err(failure) => return CallOutput::rejected(failure),
+        };
+        let (request, limit) = match self.shell_request(&call.name, &call.payload, cwd) {
+            Ok((request, limit)) => (NodeRequest::Shell(request), limit),
             Err(failure) => return CallOutput::rejected(failure),
         };
 
@@ -320,6 +437,39 @@ impl CallEnv {
             js: Ok(result),
             usage: CallUsage::default(),
         }
+    }
+
+    /// The worktree directory a call is bound to, checked against what this
+    /// run created. Replay never gets here: a recorded answer needs no disk.
+    async fn workspace_of(
+        &self,
+        call: &HostCall,
+        node_id: &str,
+    ) -> Result<Option<PathBuf>, NodeFailure> {
+        let workspace = &call.payload["workspace"];
+        if workspace.is_null() {
+            return Ok(None);
+        }
+        let name = workspace["name"].as_str().unwrap_or_default();
+        let path = workspace["path"].as_str().unwrap_or_default();
+        self.locate_workspace(node_id, name, path).await.map(Some)
+    }
+
+    /// The directory of worktree `name`, if `path` is where this run made it.
+    async fn locate_workspace(
+        &self,
+        node_id: &str,
+        name: &str,
+        path: &str,
+    ) -> Result<PathBuf, NodeFailure> {
+        let Some(exec) = self.registry.get("worktree") else {
+            return Err(NodeFailure::ExecutorError {
+                error: "`workspace` needs a `git` block in the spec".to_string(),
+            });
+        };
+        exec.workspace(&self.run_id, name, path)
+            .await
+            .map_err(|err| self.executor_failure(node_id, "workspace", &err))
     }
 
     /// Shape the executor's payload as the script's `AgentResult`.
@@ -386,6 +536,8 @@ fn executor_key(kind: HostKind) -> &'static str {
     match kind {
         HostKind::Agent => "agent",
         HostKind::Cmd => "shell",
+        HostKind::Worktree => "worktree",
+        HostKind::Merge => "merge",
     }
 }
 
@@ -393,6 +545,25 @@ fn unknown(what: &str, name: &str) -> NodeFailure {
     NodeFailure::ExecutorError {
         error: format!("the spec declares no {what} named `{name}`"),
     }
+}
+
+/// The payload with its workspace and merge branches reduced to names: the
+/// path differs between machines, and a recording must match across them.
+fn portable_payload(payload: &Value) -> Value {
+    let mut payload = payload.clone();
+    if let Some(workspace) = payload.get_mut("workspace")
+        && let Some(name) = workspace.get("name").cloned()
+    {
+        *workspace = name;
+    }
+    if let Some(branches) = payload.get_mut("branches").and_then(Value::as_array_mut) {
+        for branch in branches {
+            if let Some(name) = branch.get("name").cloned() {
+                *branch = name;
+            }
+        }
+    }
+    payload
 }
 
 fn timeout_of(payload: &Value) -> Option<Duration> {

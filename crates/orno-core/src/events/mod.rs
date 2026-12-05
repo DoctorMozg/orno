@@ -22,7 +22,7 @@ pub mod streaming_sink;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-pub use event::Event;
+pub use event::{Event, MergeStatus};
 pub use failure::{BudgetKind, LlmFailure, NodeFailure, RunFailure};
 pub use in_memory_sink::InMemorySink;
 pub use redactor::Redactor;
@@ -69,8 +69,10 @@ impl EventEnvelope {
 /// call ids `<name>#<n>` with kinds `agent` and `cmd`. Version 6 removed
 /// `Event::NodeSkipped`, `RunFinished.skipped_nodes` and
 /// `NodeFailure::TemplateRenderFailed` along with the pipeline format that
-/// produced them.
-pub const CURRENT_SCHEMA_VERSION: u32 = 6;
+/// produced them. Version 7 added `Event::WorktreeCreated`,
+/// `RunFinished.kept_worktrees`, `BudgetKind::Worktrees`, `Event::MergeStep`
+/// and the node kinds `worktree` and `merge`.
+pub const CURRENT_SCHEMA_VERSION: u32 = 7;
 
 /// Keep the head of a string on a UTF-8 boundary, suffixed with `"…"`
 /// when truncation occurred; the result, marker included, fits `max_bytes`.

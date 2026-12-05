@@ -33,6 +33,9 @@ pub enum CoreError {
 
     #[error(transparent)]
     Sandbox(#[from] SandboxError),
+
+    #[error(transparent)]
+    Worktree(#[from] WorktreeError),
 }
 
 /// Why a pipeline spec cannot be used.
@@ -193,6 +196,88 @@ pub enum NodeError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+}
+
+/// Why `ctx.worktree.create` could not make a worktree.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum WorktreeError {
+    /// The name is not a single safe path and ref component.
+    #[error("invalid worktree name `{name}`: {reason}")]
+    InvalidName { name: String, reason: &'static str },
+
+    /// The base would be read by git as an option, not a revision.
+    #[error("invalid worktree base `{base}`: it must not start with `-`")]
+    InvalidBase { base: String },
+
+    /// A worktree of this run already holds the name.
+    #[error("worktree `{name}` already exists in this run at `{path}`")]
+    AlreadyExists { name: String, path: String },
+
+    /// A `git` invocation exited non-zero. `stderr` is git's own message.
+    #[error("`git {args}` failed ({status}): {stderr}")]
+    Git {
+        args: String,
+        status: String,
+        stderr: String,
+    },
+
+    /// A call named a workspace this run did not create, or one that is gone.
+    #[error("workspace `{name}` {reason}")]
+    NotAWorkspace { name: String, reason: String },
+
+    /// `git` could not be started, or the filesystem refused.
+    #[error("{context}")]
+    Io {
+        context: String,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Why `ctx.merge` refused or could not finish a call. A branch that
+/// conflicts or fails verification is a result, not an error.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum MergeError {
+    /// `into` cannot be a branch name git would accept.
+    #[error("invalid merge target `{into}`: {reason}")]
+    InvalidInto { into: String, reason: &'static str },
+
+    /// `into` matches none of the spec's `git.merge_into` globs.
+    #[error(
+        "merge target `{into}` matches no `git.merge_into` glob; `*` does not cross `/`, \
+         so `orno/*` does not cover `orno/a/b`"
+    )]
+    IntoNotAllowed { into: String },
+
+    /// `into` is checked out somewhere else, which a merge must not touch.
+    #[error(
+        "merge target `{into}` is checked out at `{path}`; orno never moves a checked-out branch"
+    )]
+    BranchCheckedOut { into: String, path: String },
+
+    /// The queue names no branch.
+    #[error("`branches` is empty; there is nothing to merge")]
+    NoBranches,
+
+    /// A worktree appears twice in one queue.
+    #[error("worktree `{name}` is queued twice")]
+    DuplicateBranch { name: String },
+
+    /// The recorded base is not a commit of the branch's history.
+    #[error("`{base_sha}` is not a commit the branch of worktree `{name}` was made from")]
+    InvalidBase { name: String, base_sha: String },
+
+    /// Git has no author identity to commit with.
+    #[error(
+        "git has no identity to commit with ({detail}); set `user.name` and `user.email` \
+         with `git config`"
+    )]
+    NoIdentity { detail: String },
+
+    #[error(transparent)]
+    Git(#[from] WorktreeError),
 }
 
 /// Agent-loop errors surfaced from [`crate::agent::Agent::run`]. Carries

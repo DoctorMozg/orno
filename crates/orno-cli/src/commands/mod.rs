@@ -155,7 +155,13 @@ const INTERRUPTED_FAILED_NODE: &str = "<interrupted>";
 
 /// Emit the `RunFinished` that closes the stream of an interrupted run,
 /// preceded by `RunStarted` when the runner never got to emit one.
-pub(crate) async fn emit_interrupted(sink: &Arc<dyn EventSink>, run_id: &str, run_started: bool) {
+/// `kept_worktrees` lists the worktrees the interrupted run left on disk.
+pub(crate) async fn emit_interrupted(
+    sink: &Arc<dyn EventSink>,
+    run_id: &str,
+    run_started: bool,
+    kept_worktrees: Vec<String>,
+) {
     if !run_started {
         sink.record(Event::RunStarted {
             run_id: run_id.to_string(),
@@ -168,6 +174,7 @@ pub(crate) async fn emit_interrupted(sink: &Arc<dyn EventSink>, run_id: &str, ru
         failed_nodes: vec![INTERRUPTED_FAILED_NODE.to_string()],
         output: None,
         error: None,
+        kept_worktrees,
     })
     .await;
 }
@@ -181,7 +188,7 @@ mod emit_interrupted_tests {
     async fn interrupted_events(run_started: bool) -> Vec<Event> {
         let sink = Arc::new(InMemorySink::new());
         let dyn_sink: Arc<dyn EventSink> = sink.clone();
-        emit_interrupted(&dyn_sink, "run_x", run_started).await;
+        emit_interrupted(&dyn_sink, "run_x", run_started, Vec::new()).await;
         sink.snapshot().into_iter().map(|env| env.event).collect()
     }
 

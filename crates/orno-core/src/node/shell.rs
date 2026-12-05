@@ -12,6 +12,7 @@
 //! buffer (the overflow is drained to `/dev/null`). This is the only
 //! built-in defense against a node that prints unbounded output.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -33,7 +34,8 @@ pub const DEFAULT_MAX_NODE_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 /// Allowlist of environment variable names propagated from the orno
 /// process into a shell node child. Everything else is stripped by
 /// `env_clear()` to prevent API keys and MCP bearer tokens from leaking.
-const SAFE_ENV_VARS: &[&str] = &["PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL", "TERM"];
+pub(crate) const SAFE_ENV_VARS: &[&str] =
+    &["PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL", "TERM"];
 
 /// [`NodeExecutor`] for shell calls: runs the command with a
 /// scrubbed environment and captures each output stream up to a cap.
@@ -113,14 +115,13 @@ impl ShellExecutor {
         }
     }
 
-    /// The command wrapped in `bwrap`, starting in the process's working
-    /// directory, which must be inside a mounted path.
+    /// The command wrapped in `bwrap`, starting in `cwd` or else the
+    /// process's working directory, which must be inside a mounted path.
     fn sandboxed_command(
         &self,
         id: &str,
         spec: &SandboxSpec,
-        command: &str,
-        args: &[String],
+        launch: Launch<'_>,
     ) -> Result<Command, NodeError> {
         let fail = |source: SandboxError| NodeError::Execution {
             id: id.to_string(),
@@ -130,10 +131,14 @@ impl ShellExecutor {
             .bwrap
             .as_ref()
             .ok_or_else(|| fail(SandboxError::NotPrepared))?;
-        let cwd = std::env::current_dir().map_err(|e| NodeError::Execution {
-            id: id.to_string(),
-            source: Box::new(e),
-        })?;
+        let Launch { command, args, cwd } = launch;
+        let cwd = match cwd {
+            Some(dir) => dir.to_path_buf(),
+            None => std::env::current_dir().map_err(|e| NodeError::Execution {
+                id: id.to_string(),
+                source: Box::new(e),
+            })?,
+        };
         bwrap.wrap(spec, &cwd, command, args).map_err(fail)
     }
 
@@ -160,6 +165,14 @@ impl ShellExecutor {
     }
 }
 
+/// What a sandboxed child runs, and where it starts.
+#[derive(Clone, Copy)]
+struct Launch<'a> {
+    command: &'a str,
+    args: &'a [String],
+    cwd: Option<&'a Path>,
+}
+
 #[async_trait]
 impl NodeExecutor for ShellExecutor {
     #[instrument(
@@ -179,6 +192,7 @@ impl NodeExecutor for ShellExecutor {
             env,
             timeout,
             sandbox,
+            cwd,
         }) = req
         else {
             return Err(NodeError::Execution {
@@ -199,10 +213,21 @@ impl NodeExecutor for ShellExecutor {
             source: Box::new(e),
         };
         let mut cmd = if let Some(spec) = &sandbox {
-            self.sandboxed_command(id, spec, &command, &args)?
+            self.sandboxed_command(
+                id,
+                spec,
+                Launch {
+                    command: &command,
+                    args: &args,
+                    cwd: cwd.as_deref(),
+                },
+            )?
         } else {
             let mut plain = Command::new(&command);
             plain.args(&args);
+            if let Some(dir) = &cwd {
+                plain.current_dir(dir);
+            }
             plain
         };
 
@@ -366,6 +391,7 @@ mod tests {
         let exec = ShellExecutor::default();
         let req = NodeRequest::Shell(ShellNodeRequest {
             sandbox: None,
+            cwd: None,
             command: "echo".to_string(),
             args: vec!["hi".to_string()],
             stdin: None,
@@ -392,6 +418,7 @@ mod tests {
         let exec = ShellExecutor::default();
         let req = NodeRequest::Shell(ShellNodeRequest {
             sandbox: None,
+            cwd: None,
             command: "false".to_string(),
             args: Vec::new(),
             stdin: None,
@@ -451,6 +478,7 @@ mod tests {
         let exec = ShellExecutor::default();
         let req = NodeRequest::Shell(ShellNodeRequest {
             sandbox: None,
+            cwd: None,
             command: "definitely-not-a-real-program-xyz-12345".to_string(),
             args: Vec::new(),
             stdin: None,
@@ -477,6 +505,7 @@ mod tests {
         let exec = ShellExecutor::default();
         let req = NodeRequest::Shell(ShellNodeRequest {
             sandbox: None,
+            cwd: None,
             command: "cat".to_string(),
             args: Vec::new(),
             stdin: Some("hello over stdin\n".to_string()),
@@ -499,6 +528,7 @@ mod tests {
         let exec = ShellExecutor::default();
         let req = NodeRequest::Shell(ShellNodeRequest {
             sandbox: None,
+            cwd: None,
             command: "cat".to_string(),
             args: Vec::new(),
             stdin: None,
@@ -523,6 +553,7 @@ mod tests {
         let exec = ShellExecutor::default();
         let req = NodeRequest::Shell(ShellNodeRequest {
             sandbox: None,
+            cwd: None,
             command: "cat".to_string(),
             args: Vec::new(),
             stdin: Some(payload.clone()),
@@ -550,6 +581,7 @@ mod tests {
         let exec = ShellExecutor::default();
         let req = NodeRequest::Shell(ShellNodeRequest {
             sandbox: None,
+            cwd: None,
             command: "head".to_string(),
             args: vec!["-c".to_string(), "4".to_string()],
             stdin: Some("A".repeat(256 * 1024)),
@@ -580,6 +612,7 @@ mod tests {
         // child process tree.
         let req = NodeRequest::Shell(ShellNodeRequest {
             sandbox: None,
+            cwd: None,
             command: "sh".to_string(),
             args: vec!["-c".to_string(), "yes A | head -c 65536".to_string()],
             stdin: None,
@@ -643,6 +676,7 @@ mod tests {
         // 32 KiB of stdout + 32 KiB of stderr, both above the 8 KiB cap.
         let req = NodeRequest::Shell(ShellNodeRequest {
             sandbox: None,
+            cwd: None,
             command: "sh".to_string(),
             args: vec![
                 "-c".to_string(),
@@ -682,6 +716,7 @@ mod tests {
 
         let req = NodeRequest::Shell(ShellNodeRequest {
             sandbox: None,
+            cwd: None,
             command: "echo".to_string(),
             args: vec!["small payload".to_string()],
             stdin: None,
@@ -792,6 +827,7 @@ mod tests {
     fn sh_node(script: String) -> NodeRequest {
         NodeRequest::Shell(ShellNodeRequest {
             sandbox: None,
+            cwd: None,
             command: "sh".to_string(),
             args: vec!["-c".to_string(), script],
             stdin: None,

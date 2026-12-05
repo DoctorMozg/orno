@@ -140,17 +140,28 @@
     else entry.reject(new OrnoError(value));
   };
 
+  // Only the shape is checked here; the host decides whether the worktree is
+  // one this run made.
+  const checkWorkspace = (where, workspace) => {
+    if (workspace === undefined) return undefined;
+    const ok = workspace !== null && typeof workspace === "object" &&
+      typeof workspace.name === "string" && typeof workspace.path === "string";
+    if (!ok) throw new TypeError(`${where}: workspace must be the object ctx.worktree.create returned`);
+    return { name: workspace.name, path: workspace.path };
+  };
+
   const agentCall = (name) => async (prompt, opts) => {
     const where = `ctx.agent.${name}`;
     if (typeof prompt !== "string") throw new TypeError(`${where}: prompt must be a string`);
-    const o = checkOpts(where, opts, ["input", "timeout_secs"]);
+    const o = checkOpts(where, opts, ["input", "timeout_secs", "workspace"]);
+    const workspace = checkWorkspace(where, o.workspace);
     let text = prompt;
     if (o.input !== undefined) {
       const json = JSON.stringify(o.input);
       if (json === undefined) throw new TypeError(`${where}: input is not JSON-serializable`);
       text = `${prompt}\n\n${host.fence(json)}`;
     }
-    return dispatch("agent", name, { prompt: text, timeout_secs: o.timeout_secs });
+    return dispatch("agent", name, { prompt: text, timeout_secs: o.timeout_secs, workspace });
   };
 
   const cmdCall = (name) => async (args, opts) => {
@@ -158,7 +169,8 @@
     if (args !== undefined && !(Array.isArray(args) && args.every((a) => typeof a === "string"))) {
       throw new TypeError(`${where}: args must be an array of strings`);
     }
-    const o = checkOpts(where, opts, ["stdin", "env", "timeout_secs"]);
+    const o = checkOpts(where, opts, ["stdin", "env", "timeout_secs", "workspace"]);
+    const workspace = checkWorkspace(where, o.workspace);
     if (o.stdin !== undefined && typeof o.stdin !== "string") {
       throw new TypeError(`${where}: stdin must be a string`);
     }
@@ -171,17 +183,56 @@
       stdin: o.stdin,
       env: o.env,
       timeout_secs: o.timeout_secs,
+      workspace,
     });
   };
 
-  const makeRunCtx = (env, runId, agents, commands) => {
+  // `base` is resolved here so the same call hashes the same on every run.
+  const worktreeCreate = async (opts) => {
+    const where = "ctx.worktree.create";
+    const o = checkOpts(where, opts, ["name", "base"]);
+    if (typeof o.name !== "string") throw new TypeError(`${where}: name must be a string`);
+    if (o.base !== undefined && typeof o.base !== "string") {
+      throw new TypeError(`${where}: base must be a string`);
+    }
+    return dispatch("worktree", "worktree", { name: o.name, base: o.base ?? "HEAD" });
+  };
+
+  // The queue keeps the worktree objects' name, path and base commit; the host
+  // checks each against what this run created.
+  const mergeCall = async (opts) => {
+    const where = "ctx.merge";
+    const o = checkOpts(where, opts, ["into", "branches", "verify", "message"]);
+    if (typeof o.into !== "string") throw new TypeError(`${where}: into must be a branch name string`);
+    if (!Array.isArray(o.branches) || o.branches.length === 0) {
+      throw new TypeError(`${where}: branches must be a non-empty array of worktrees`);
+    }
+    for (const field of ["verify", "message"]) {
+      if (o[field] !== undefined && typeof o[field] !== "string") {
+        throw new TypeError(`${where}: ${field} must be a string`);
+      }
+    }
+    const branches = o.branches.map((b) => {
+      const ok = b !== null && typeof b === "object" && ["name", "path", "base_sha"].every((k) => typeof b[k] === "string");
+      if (!ok) throw new TypeError(`${where}: branches must be the objects ctx.worktree.create returned`);
+      return { name: b.name, path: b.path, base_sha: b.base_sha };
+    });
+    return dispatch("merge", "merge", { into: o.into, branches, verify: o.verify, message: o.message });
+  };
+
+  const makeRunCtx = (env, runId, agents, commands, worktrees) => {
     const base = makeCtx(env, runId);
-    return Object.freeze({
+    const ctx = {
       env: base.env,
       run: base.run,
       agent: known("agent", agents, agentCall),
       cmd: known("cmd", commands, cmdCall),
-    });
+    };
+    if (worktrees) {
+      ctx.worktree = Object.freeze({ create: worktreeCreate });
+      ctx.merge = mergeCall;
+    }
+    return Object.freeze(ctx);
   };
 
   const describe = (error) => {

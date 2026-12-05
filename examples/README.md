@@ -11,6 +11,8 @@ Each subdirectory holds one runnable orno pipeline plus any artifacts (prompts, 
 | [`commit-digest/`](commit-digest/)                   | Exercises the `Bash`, `Read`, `WebFetch`, `Edit` and `Write` builtins, plus a `subagent.contributor_vibes` delegation. Commands gather evidence in parallel with `Promise.all`. | yes                          |
 | [`scoped-state/`](scoped-state/)                     | Demonstrates `SetState` + `policy.allow_context_writes` + reading the agent's `state` from the call result.                  | yes                          |
 | [`self-review/`](self-review/)                       | Dogfood pipeline: command steps around a reviewer agent jailed with `policy.roots`. A command's `env` carries `secret("GH_TOKEN")`. Backs `dogfood-self-review`. | yes                          |
+| [`parallel-worktrees/`](parallel-worktrees/)         | `git` block, `ctx.worktree.create`, `{ workspace }` on agent calls and `ctx.merge`: three coders in parallel worktrees merged into one branch, with a verify command. A scripted-model integration test runs it in CI. | yes (or the scripted transport in `tests/worktree.rs`) |
+| [`pipeline-writer/`](pipeline-writer/)               | An agent writes a pipeline into a jailed `generated/` directory, `orno validate` runs as a command, and its errors feed a bounded repair loop. README covers the review flow before `orno run`. | yes                          |
 | [`mcp-http-demo/`](mcp-http-demo/)                   | Streamable-HTTP MCP transport via the public, no-auth GitMCP server. Record/replay walkthrough script included.               | yes (live and record phases, while replay needs none) |
 
 ## Running an example
@@ -29,7 +31,7 @@ To smoke-test without a key, build with the `test-transport` feature and use the
 ORNO_TEST_LLM_TRANSPORT=dummy cargo run -p orno --features test-transport -- run examples/hello/pipeline.js
 ```
 
-Several examples read environment inputs declared in `export const env`. `pr-review/` wants `PR_NUMBER` and `BASE_REF`, `flaky-test-triage/` wants `TEST_PATH`, `CI_LOG_URL`, and `GITHUB_REPO`, and so on. Each example's own README lists its inputs. Set them in the environment, in an `--env-file`, or with `-e KEY=VAL`.
+Several examples read environment inputs declared in `export const env`. `pr-review/` wants `PR_NUMBER` and `BASE_REF`, `flaky-test-triage/` wants `TEST_PATH`, `CI_LOG_URL`, and `GITHUB_REPO`, `pipeline-writer/` wants `GOAL` and `REFERENCE`, and so on. Each example's own README lists its inputs. Set them in the environment, in an `--env-file`, or with `-e KEY=VAL`.
 
 To check an example without a key or a run, use `validate` or `plan`. Both run `plan()`, so every name in `export const env` needs a value there too. Secrets don't:
 

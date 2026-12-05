@@ -1,11 +1,13 @@
 //! The spec a JS pipeline's `plan()` returns: its types, schema and checks.
 
 pub mod checks;
+pub mod git;
 pub mod schema;
 pub mod secret;
 pub mod spec;
 pub mod wildcards;
 
+pub use git::GitSpec;
 pub use schema::{
     AgentConfig, AgentPolicy, McpAuthConfig, McpHttpConfig, McpServerConfig, McpStdioConfig,
     OnHistoryOverflow, OnParseError, Price,
