@@ -116,6 +116,7 @@ impl LoopAgent {
         let llm_req = LlmRequest {
             provider: Arc::clone(&st.req.provider),
             model: Arc::clone(&st.req.model),
+            effort: st.req.effort,
             prompt: Arc::from(prompt.as_str()),
             system: Some(Arc::from(SUMMARIZER_SYSTEM)),
             temperature: None,

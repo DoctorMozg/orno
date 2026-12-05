@@ -336,6 +336,46 @@ async fn a_changed_agent_config_is_a_different_request() {
 }
 
 #[tokio::test]
+async fn changing_effort_invalidates_recordings_for_agents_that_can_use_it() {
+    let dir = tmp();
+    let rec = dir.path().join("effort.ndjson");
+    let mut spec = spec_json(&budget(8, 30));
+    for name in ["child", "grandchild", "unrelated"] {
+        spec["agents"][name] = spec["agents"]["lens"].clone();
+    }
+    for (name, child, depth) in [("lens", "child", 2), ("child", "grandchild", 1)] {
+        let agent = &mut spec["agents"][name];
+        agent["allowed_tools"] = json!([format!("subagent.{child}")]);
+        agent["policy"]["max_subagent_depth"] = json!(depth);
+        agent["policy"]["max_tool_calls"] = json!(1);
+        agent["effort"] = json!("HIGH");
+    }
+    let body = "return (await ctx.agent.lens(\"x\")).text;";
+    let original = record(&script(&spec, body), FakeTransport::echo(), &rec).await;
+    assert!(original.outcome.ok, "{:?}", original.outcome);
+
+    for (name, expected_live_calls) in [
+        ("lens", 1),
+        ("child", 1),
+        ("grandchild", 1),
+        ("unrelated", 0),
+    ] {
+        let mut changed = spec.clone();
+        changed["agents"][name]["effort"] = json!("MAX");
+        let transport = FakeTransport::echo();
+        let done = replay(
+            &script(&changed, body),
+            transport.clone(),
+            &rec,
+            OnMiss::GoLive,
+        )
+        .await;
+        assert!(done.outcome.ok, "{:?}", done.outcome);
+        assert_eq!(transport.prompts().len(), expected_live_calls, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn a_strict_replay_ends_at_the_call_it_cannot_answer() {
     let dir = tmp();
     let rec = dir.path().join("a.ndjson");

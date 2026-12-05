@@ -12,7 +12,9 @@ use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::agent::{Agent, AgentRequest};
 use crate::error::{AgentError, LlmError};
 use crate::events::{BudgetKind, Event, InMemorySink, Redactor};
-use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage, Usage, dummy::ScriptedTransport};
+use crate::llm::{
+    Effort, LlmResponse, LlmTransport, OrnoChatMessage, Usage, dummy::ScriptedTransport,
+};
 use crate::pipeline::OnHistoryOverflow;
 
 const CAP: usize = 1000;
@@ -113,15 +115,14 @@ async fn summarize_replaces_the_oldest_turn_with_a_summary() {
         summary("done"),
     ]));
 
+    let mut req = capped_request(OnHistoryOverflow::Summarize, 2);
+    req.effort = Some(Effort::Medium);
     let out = agent(transport.clone(), sink.clone())
-        .run(
-            "run_test",
-            "n",
-            capped_request(OnHistoryOverflow::Summarize, 2),
-        )
+        .run("run_test", "n", req)
         .await
         .expect("loop must complete");
     assert_eq!(out.content, "done");
+    assert_eq!(transport.effort_seen(), [Some(Effort::Medium); 4]);
 
     // The third call is the summary: no tools, no history, its own system
     // prompt, the task and the evicted turn flattened into the prompt.

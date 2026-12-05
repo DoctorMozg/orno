@@ -82,6 +82,7 @@ impl NodeExecutor for AgentExecutor {
             system,
             provider,
             model,
+            effort,
             policy,
             allowed_tools,
             output_schema,
@@ -96,6 +97,7 @@ impl NodeExecutor for AgentExecutor {
             system: system.map(Arc::from),
             provider: Arc::from(provider),
             model: Arc::from(model),
+            effort,
             policy,
             allowed_tools,
             // Root agent calls always enter at depth 0. A
@@ -234,6 +236,7 @@ mod tests {
             system: None,
             provider: "openai".into(),
             model: "gpt-5".into(),
+            effort: None,
             policy: policy(),
             allowed_tools: Vec::new(),
             output_schema: None,

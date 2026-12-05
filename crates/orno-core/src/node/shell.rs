@@ -452,6 +452,7 @@ mod tests {
             system: None,
             provider: "openai".into(),
             model: "gpt-5".into(),
+            effort: None,
             policy: test_policy(),
             allowed_tools: Vec::new(),
             output_schema: None,

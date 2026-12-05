@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::PipelineError;
-use crate::llm::{EndpointOverride, Usage};
+use crate::llm::{Effort, EndpointOverride, Usage};
 
 use super::secret::{RedactedValues, SecretString};
 
@@ -24,6 +24,9 @@ pub struct AgentConfig {
     /// slash-prefixed route (`openai/gpt-5`); for direct-vendor
     /// providers this is the vendor's own model name.
     pub model: String,
+    /// Optional reasoning effort for the configured model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
     /// `LlmTransport` provider key. Default in v0.1 is `openrouter`.
     pub provider: String,
     /// Optional system prompt.
@@ -88,6 +91,7 @@ impl fmt::Debug for AgentConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AgentConfig")
             .field("model", &self.model)
+            .field("effort", &self.effort)
             .field("provider", &self.provider)
             .field("system", &self.system)
             .field("allowed_tools", &self.allowed_tools)

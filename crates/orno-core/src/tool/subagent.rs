@@ -220,6 +220,7 @@ impl ToolHandler for SubagentHandler {
             system: self.child_config.system.clone().map(Arc::from),
             provider: Arc::from(self.child_config.provider.as_str()),
             model: Arc::from(self.child_config.model.as_str()),
+            effort: self.child_config.effort,
             policy: self.child_config.policy.clone(),
             allowed_tools: self.child_config.allowed_tools.clone(),
             depth: child_depth,

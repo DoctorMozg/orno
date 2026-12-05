@@ -39,12 +39,6 @@ fn final_state(buf: &Mutex<Value>) -> Option<Value> {
     }
 }
 
-/// What one iteration decided.
-enum Turn {
-    Continue,
-    Done(AgentOutput),
-}
-
 /// What dispatching one tool call decided.
 enum Dispatched {
     Continue,
@@ -96,7 +90,7 @@ impl Agent for LoopAgent {
         let mut st = self.new_run_state(run_id, node_id, &req, &state_buffer)?;
 
         for iteration in 0..req.policy.max_iterations {
-            if let Turn::Done(output) = self.iterate(&mut st, iteration).await? {
+            if let Some(output) = self.iterate(&mut st, iteration).await? {
                 return Ok(output);
             }
         }
@@ -224,7 +218,11 @@ impl LoopAgent {
         })
     }
 
-    async fn iterate(&self, st: &mut RunState<'_>, iteration: u32) -> Result<Turn, AgentError> {
+    async fn iterate(
+        &self,
+        st: &mut RunState<'_>,
+        iteration: u32,
+    ) -> Result<Option<AgentOutput>, AgentError> {
         self.config
             .sink
             .record(Event::AgentIterationStarted {
@@ -241,7 +239,7 @@ impl LoopAgent {
 
         if response.tool_calls.is_empty() {
             let Some(contract) = st.output.as_mut() else {
-                return Ok(Turn::Done(Self::finish(st, response, iteration, None)));
+                return Ok(Some(Self::finish(st, response, iteration, None)));
             };
             match contract.missing_respond() {
                 Verdict::Retry(_) => {
@@ -255,7 +253,7 @@ impl LoopAgent {
                         content: missing_respond_feedback(),
                     });
                     self.compact_history(st).await?;
-                    return Ok(Turn::Continue);
+                    return Ok(None);
                 },
                 Verdict::Exhausted(errors) => return Err(Self::schema_violation(errors)),
                 Verdict::Accepted => unreachable!("a missing Respond is never accepted"),
@@ -267,18 +265,13 @@ impl LoopAgent {
         });
         for tool_call in &response.tool_calls {
             if let Dispatched::Responded(value) = self.dispatch_tool(st, tool_call).await? {
-                return Ok(Turn::Done(Self::finish(
-                    st,
-                    response,
-                    iteration,
-                    Some(value),
-                )));
+                return Ok(Some(Self::finish(st, response, iteration, Some(value))));
             }
         }
         // After every result is in, so a multi-call turn is never cut
         // between a call and its result.
         self.compact_history(st).await?;
-        Ok(Turn::Continue)
+        Ok(None)
     }
 
     /// Completion cap for the next call: what is left on the tightest limit
@@ -313,6 +306,7 @@ impl LoopAgent {
         Ok(LlmRequest {
             provider: Arc::clone(&st.req.provider),
             model: Arc::clone(&st.req.model),
+            effort: st.req.effort,
             prompt: Arc::clone(&st.req.initial_prompt),
             system: st.req.system.clone(),
             temperature: None,
