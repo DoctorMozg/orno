@@ -9,6 +9,7 @@ use crate::agent::loop_agent::wire_name;
 use crate::agent::output_schema::OutputSchema;
 use crate::error::PipelineError;
 use crate::llm::KNOWN_PROVIDERS;
+use crate::llm::genai::has_legacy_effort_suffix;
 use crate::tool::net_guard::{is_blocked_ip, literal_ip};
 use crate::tool::{JAILED_BUILTINS, ToolEffect, builtin_effect};
 
@@ -192,6 +193,11 @@ pub(crate) fn validate_agents(
         validate_roots_have_no_parent_dir(name, config, errors);
         validate_jailed_tools_have_roots(name, config, errors);
         validate_provider(name, config, errors);
+        if config.effort.is_some() && has_legacy_effort_suffix(&config.provider, &config.model) {
+            errors.push(format!(
+                "agent `{name}`: `effort` conflicts with a model effort suffix; remove the suffix"
+            ));
+        }
         validate_bash_confinement(name, config, errors);
         validate_wire_name_collisions(name, config, errors);
         validate_output_schema(name, config, errors);

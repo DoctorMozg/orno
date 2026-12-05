@@ -67,6 +67,17 @@
             "null"
           ]
         },
+        "effort": {
+          "description": "Optional reasoning effort for the configured model.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "headers": {
           "description": "Extra request headers. A value may be a secret handle; every value is\nredacted from logs, events and recordings like a secret. A\nheader named like the provider's auth header (`Authorization`,\n`x-api-key`) replaces the one built from the API key.",
           "type": "object",
@@ -283,6 +294,18 @@
       "additionalProperties": false,
       "required": [
         "argv"
+      ]
+    },
+    "Effort": {
+      "description": "Requested reasoning effort, in increasing order. Each provider maps it\nonto the settings the configured model supports.",
+      "type": "string",
+      "enum": [
+        "NONE",
+        "LOW",
+        "MEDIUM",
+        "HIGH",
+        "XHIGH",
+        "MAX"
       ]
     },
     "GitSpec": {

@@ -31,6 +31,12 @@ pub use error::{
 /// Render the JSON Schema of the `PipelineSpec` a pipeline's `plan()` returns
 /// as a pretty-printed string. Used by the `orno schema` subcommand.
 pub fn pipeline_json_schema_string() -> Result<String, serde_json::Error> {
-    let schema = schemars::schema_for!(pipeline::PipelineSpec);
+    let mut schema = schemars::schema_for!(pipeline::PipelineSpec);
+    // Keep the generated file stable when dependencies enable serde_json's preserve_order.
+    let root = schema.ensure_object();
+    root.sort_keys();
+    for value in root.values_mut() {
+        value.sort_all_objects();
+    }
     serde_json::to_string_pretty(&schema)
 }

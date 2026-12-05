@@ -7,6 +7,9 @@
 //! to `OpenAI` on the model prefix.
 
 mod convert;
+mod effort;
+#[cfg(test)]
+mod effort_tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -16,7 +19,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use genai::Client;
-use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ChatResponse, StopReason};
+use genai::chat::{
+    ChatMessage, ChatOptions, ChatRequest, ChatResponse, ReasoningEffort, StopReason,
+};
 use tracing::instrument;
 
 use crate::error::LlmError;
@@ -29,6 +34,14 @@ use convert::{
     build_client, build_override_client, convert_usage, is_transient_genai_error, map_genai_error,
     orno_msg_to_genai, orno_tool_to_genai, request_headers,
 };
+use effort::EffortResolver;
+
+pub(crate) fn has_legacy_effort_suffix(provider: &str, model: &str) -> bool {
+    let (_, model) = model.split_once("::").unwrap_or(("", model));
+    matches!(provider, "openai" | "openrouter" | "anthropic")
+        && (ReasoningEffort::from_model_name(model).0.is_some()
+            || (provider == "anthropic" && model.ends_with("-None")))
+}
 
 /// How many *additional* attempts the transport will make after the
 /// initial call fails on a transient error. Each retry doubles the
@@ -57,6 +70,7 @@ pub struct GenAiTransport {
     /// `Debug` never prints it.
     secrets: BTreeMap<String, String>,
     overridden: Mutex<HashMap<ClientKey, Arc<Client>>>,
+    effort: EffortResolver,
 }
 
 impl fmt::Debug for GenAiTransport {
@@ -115,6 +129,7 @@ impl GenAiTransport {
             clients,
             secrets: secrets.clone(),
             overridden: Mutex::new(HashMap::new()),
+            effort: EffortResolver::default(),
         })
     }
 
@@ -184,6 +199,7 @@ impl LlmTransport for GenAiTransport {
             options = options.with_max_tokens(max);
         }
 
+        let options = self.effort.apply(&client, &req, options).await;
         let response = exec_chat_with_retry(&client, &req, &options).await?;
         chat_response_to_llm_response(response)
     }
@@ -260,6 +276,13 @@ async fn exec_chat_with_retry(
     options: &ChatOptions,
 ) -> Result<ChatResponse, LlmError> {
     let (provider, model) = (&*req.provider, &*req.model);
+    let (model, legacy_effort) = if req.effort.is_none() {
+        legacy_effort(provider, model)
+    } else {
+        (model, None)
+    };
+    let legacy_options = legacy_effort.map(|effort| options.clone().with_reasoning_effort(effort));
+    let options = legacy_options.as_ref().unwrap_or(options);
     let mut attempt: u32 = 0;
     loop {
         let call = client.exec_chat(model, build_chat(req), Some(options));
@@ -314,11 +337,32 @@ async fn within<T>(limit: Duration, call: impl Future<Output = T>) -> Result<T, 
     })
 }
 
+// Keep the old wire meaning of suffixes that genai 0.7 interprets differently.
+fn legacy_effort<'a>(provider: &str, model: &'a str) -> (&'a str, Option<ReasoningEffort>) {
+    let result = match provider {
+        "openai" | "openrouter" if has_legacy_effort_suffix(provider, model) => model
+            .strip_suffix("-max")
+            .map(|base| (base, ReasoningEffort::XHigh)),
+        "anthropic" => match model.rsplit_once('-') {
+            Some((base, "None")) => Some((base, ReasoningEffort::Low)),
+            Some((base, "max" | "xhigh")) if base.contains("claude-opus-4-6") => {
+                Some((base, ReasoningEffort::Max))
+            },
+            Some((base, "max" | "xhigh")) if base.contains("claude-sonnet-4-6") => {
+                Some((base, ReasoningEffort::High))
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    result.map_or((model, None), |(base, effort)| (base, Some(effort)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn default_policy() -> crate::pipeline::AgentPolicy {
+    pub(super) fn default_policy() -> crate::pipeline::AgentPolicy {
         crate::pipeline::AgentPolicy {
             max_iterations: 1,
             max_total_tokens: 0,
@@ -348,6 +392,7 @@ mod tests {
             AgentConfig {
                 model: "x".into(),
                 provider: "not-a-real-provider".into(),
+                effort: None,
                 system: None,
                 allowed_tools: Vec::new(),
                 output_schema: None,
@@ -443,7 +488,8 @@ mod tests {
             &Endpoint::from_owned(ollama_endpoint(Some(&server.uri()))),
             &AuthData::None,
             AdapterKind::Ollama,
-        );
+        )
+        .unwrap();
 
         let response = client
             .exec_chat(
@@ -471,6 +517,7 @@ mod tests {
             AgentConfig {
                 model: "gpt-5".into(),
                 provider: "openai".into(),
+                effort: None,
                 system: None,
                 allowed_tools: Vec::new(),
                 output_schema: None,

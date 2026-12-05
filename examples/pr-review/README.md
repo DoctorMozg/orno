@@ -8,6 +8,7 @@ A parent reviewer agent delegates to three read-only lens subagents (security, p
 - Multi-agent compose-down rule: a child cannot relax `allow_mutations` / `allow_network` past its parent.
 - `ctx.cmd.collect_diff` feeds the reviewer, and the diff goes in through `{ input }`, which fences it as untrusted data.
 - Read-only lenses: each lens has only the builtin `Read`, confined to `roots`.
+- The reviewer requests `HIGH` reasoning effort and each lens requests `MEDIUM` on the same Claude Sonnet 4.6 route. See [Reasoning effort](../../docs/reference/pipeline-js.md#effort).
 - `export const env` for the `PR_NUMBER` and `BASE_REF` inputs.
 - Prompts in `prompts/*.md`, read with `file()` and filled by a small `prompt(path, vars)` helper (`${name}` placeholders, a missing name throws).
 - `output_schema` on the parent: the verdict comes back validated as `review.json`, so `run()` never parses model text.

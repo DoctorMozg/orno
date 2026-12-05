@@ -283,9 +283,13 @@ interface AgentPolicy {
   sandbox?: SandboxSpec | null;
 }
 
+type AgentEffort = "NONE" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH" | "MAX";
+
 interface AgentConfig {
   model: string;
   provider: string;
+  /** Requested reasoning effort. Use an unsuffixed model ID when setting this field. */
+  effort?: AgentEffort | null;
   policy: AgentPolicy;
   system?: string | null;
   /**

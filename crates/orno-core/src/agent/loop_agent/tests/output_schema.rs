@@ -238,6 +238,7 @@ async fn uncompilable_schema_is_an_invalid_policy() {
 fn child_config() -> AgentConfig {
     AgentConfig {
         model: "gpt-5".into(),
+        effort: None,
         provider: "openai".into(),
         system: None,
         allowed_tools: Vec::new(),

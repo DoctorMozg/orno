@@ -10,6 +10,7 @@ export function plan() {
       greeter: {
         model: "openai/gpt-5",
         provider: "openrouter",
+        effort: "NONE",
         policy: {
           max_iterations: 1,
           max_total_tokens: 1000,
@@ -140,6 +141,7 @@ Errors read `budget.max_agent_calls must be greater than zero` or `budget.max_co
 | --------------- | -------- | ---------------------------- | ------- | ----------------------------------------------------------------------- |
 | `model`         | yes      | string                       |         | Provider-side model id. For `openrouter` it is the route (`openai/gpt-5`). |
 | `provider`      | yes      | string                       |         | `openai`, `anthropic`, `ollama` or `openrouter`. Checked when the run starts, not by `validate`: anything else is a config error `unknown provider`. |
+| `effort`        | no       | [Reasoning effort](#effort) or `null` | omitted | Requested reasoning effort for this agent.                        |
 | `system`        | no       | string                       | none    | System prompt.                                                          |
 | `allowed_tools` | no       | string[]                     | `[]`    | The tool allowlist, below. Empty means no tools.                        |
 | `output_schema` | no       | JSON Schema object           | none    | [Structured final answer](#output_schema).                              |
@@ -147,6 +149,18 @@ Errors read `budget.max_agent_calls must be greater than zero` or `budget.max_co
 | `headers`       | no       | map of name to string or secret | `{}` | Extra request headers.                                                  |
 | `price`         | no       | `{ input_usd_per_mtok, output_usd_per_mtok }` | none | USD per million tokens, each a finite number, 0 or more. No built-in table exists, so prices cannot go stale. Cache reads are charged at the input price. |
 | `policy`        | yes      | object                       |         | [policy](#policy).                                                      |
+
+#### effort
+
+Set `effort` to `"NONE"`, `"LOW"`, `"MEDIUM"`, `"HIGH"`, `"XHIGH"`, or `"MAX"`. Orno normalizes values to uppercase. Omitting the field or setting it to `null` keeps the existing behavior, including model names with legacy effort suffixes. Setting an effort level and an effort suffix together is a validation error for providers that recognize those suffixes.
+
+- `NONE` turns reasoning off when the model allows it. Otherwise it picks the lowest supported level.
+- `LOW`, `MEDIUM`, `HIGH`, and `XHIGH` use the exact level when available. If the level is missing, Orno selects the highest enabled level below it, or the lowest enabled level above it when there is no lower level. For example, `XHIGH` becomes `HIGH` on a model that tops out at `HIGH`.
+- `MAX` picks the configured model's highest supported level.
+
+Orno uses provider capability metadata where available and falls back to documented model capabilities. With a custom `base_url`, the configured `provider` still selects the request format. When Orno cannot determine a supported setting, it logs a warning with a link to [open an issue](https://github.com/DoctorMozg/orno/issues/new) and uses the endpoint's default behavior.
+
+The [hello example](../../examples/hello/) requests `NONE` for a short reply. The [PR review example](../../examples/pr-review/) requests `HIGH` for the reviewer and `MEDIUM` for each lens.
 
 #### allowed_tools
 
@@ -607,7 +621,7 @@ The script cannot reach the outside world, so a run is a function of its inputs 
 
 `orno run x.js --record run.ndjson` writes one NDJSON line per finished call, as it ends, so a killed run leaves a usable file. It creates the file with mode 0600 and fails if it exists. The header holds the format version, the script path and its BLAKE3 hash, the run id, the clock `Date` read, and the declared `env`. Per call, a line holds the node id, a request hash, how the promise settled, the tokens and cost charged, the failure, and every event the call emitted. MCP lifecycle events go in as run-level lines.
 
-The request hash covers the call's payload and the agent or command entry from `plan()` (secrets as handles), so a changed prompt, model, system prompt or argv is a different request. When the hashes agree, a call takes the entry with its own node id, and otherwise the earliest unused entry with the same hash, whose events are re-stamped with the call's id. Ids count calls in start order, and a call started after an `await` inside `Promise.all` is numbered by which sibling finished first. Nothing in the file is a secret value: events are redacted as emitted, and results and `env` pass the redactor before writing.
+The request hash covers the call's payload and the agent or command entry from `plan()` (secrets as handles), so a changed prompt, model, effort, system prompt or argv is a different request. An agent call's hash also covers the effort settings of its reachable subagents. When the hashes agree, a call takes the entry with its own node id, and otherwise the earliest unused entry with the same hash, whose events are re-stamped with the call's id. Ids count calls in start order, and a call started after an `await` inside `Promise.all` is numbered by which sibling finished first. Nothing in the file is a secret value: events are redacted as emitted, and results and `env` pass the redactor before writing.
 
 `ctx.worktree.create` and `ctx.merge` are recorded like any call, and a bound call hashes the worktree's name, not its path, so a recording made in one checkout answers a run in another. A worktree call's hash covers `git.repo`, so raising `max_worktrees` to resume a run that ran out of worktrees is fine. A merge call's covers `repo`, `merge_into` and the verify command's entry.
 

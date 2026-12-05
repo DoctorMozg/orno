@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AgentError;
-use crate::llm::{EndpointOverride, Usage};
+use crate::llm::{Effort, EndpointOverride, Usage};
 use crate::pipeline::schema::{AgentPolicy, Price};
 
 pub use budget::BudgetScope;
@@ -48,6 +48,9 @@ pub struct AgentRequest {
     pub provider: Arc<str>,
     /// Provider-side model identifier.
     pub model: Arc<str>,
+    /// Reasoning effort from the agent configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
     /// Strictness knobs. Enforced inside the agent impl.
     pub policy: AgentPolicy,
     /// Tool allowlist. Each name must match a `ToolHandler` registered

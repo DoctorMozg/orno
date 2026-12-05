@@ -1,7 +1,7 @@
 //! One host call: build the node request, run it under its limits, and turn
 //! the outcome into what the script and the event stream each see.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,6 +12,7 @@ use crate::agent::BudgetScope;
 use crate::error::NodeError;
 use crate::events::redactor::Keep;
 use crate::events::{CallMetadata, Event, EventSink, NodeFailure, Redactor};
+use crate::llm::Effort;
 use crate::node::{
     AgentNodeRequest, MergeBranch, MergeNodeRequest, NodeExecutor, NodeRegistry, NodeRequest,
     NodeResponse, ShellNodeRequest, WorktreeNodeRequest,
@@ -71,8 +72,8 @@ pub(super) struct CallEnv {
     pub(super) budget: Arc<BudgetScope>,
     pub(super) max_output_bytes: usize,
     /// The spec as `plan()` returned it, secrets still handles. A call's
-    /// request hash covers its agent or command entry, so a changed model
-    /// or argv is a different request.
+    /// request hash covers its agent or command entry and any effort set
+    /// on reachable subagents, so a changed model or argv is a different request.
     pub(super) plan_value: Value,
     pub(super) recorder: Option<Arc<TapeRecorder>>,
 }
@@ -92,7 +93,16 @@ impl CallEnv {
         // A worktree call is bound to the repository, not to a budget the
         // user may raise to resume a run that ran out of worktrees.
         let config = match call.kind {
-            HostKind::Agent => self.plan_value["agents"][&call.name].clone(),
+            HostKind::Agent => {
+                let config = &self.plan_value["agents"][&call.name];
+                let subagent_efforts = self.subagent_efforts(&call.name);
+                // Keep the old hash when no child sets effort so existing tapes match.
+                if subagent_efforts.is_empty() {
+                    config.clone()
+                } else {
+                    json!([config, subagent_efforts])
+                }
+            },
             HostKind::Cmd => self.plan_value["commands"][&call.name].clone(),
             HostKind::Worktree => self.plan_value["git"]["repo"].clone(),
             // What may move, where, and under which check.
@@ -113,6 +123,32 @@ impl CallEnv {
         blake3::hash(canonical_json(&request).as_bytes())
             .to_hex()
             .to_string()
+    }
+
+    fn subagent_efforts<'a>(&'a self, root: &'a str) -> BTreeMap<&'a str, Effort> {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![root];
+        let mut efforts = BTreeMap::new();
+        while let Some(name) = pending.pop() {
+            let Some(config) = self.spec.agents.get(name) else {
+                continue;
+            };
+            if !seen.insert(name) {
+                continue;
+            }
+            if name != root
+                && let Some(effort) = config.effort
+            {
+                efforts.insert(name, effort);
+            }
+            pending.extend(
+                config
+                    .allowed_tools
+                    .iter()
+                    .filter_map(|tool| tool.strip_prefix("subagent.")),
+            );
+        }
+        efforts
     }
 
     /// Re-emit what a recorded call emitted and spend what it spent.
