@@ -7,8 +7,10 @@
 //   import { file, secret } from "orno";
 //   export const env = ["TICKET"];
 //   export const secrets = ["API_TOKEN"];
-//   export function plan(ctx: PlanContext): PlanSpec { ... }
-//   export async function run(ctx: RunContext) { ... }
+//   /** @param {PlanContext} ctx @returns {PlanSpec} */
+//   export function plan(ctx) { ... }
+//   /** @param {RunContext} ctx */
+//   export async function run(ctx) { ... }
 
 declare module "orno" {
   /** A reference to a secret declared in `export const secrets`. */
@@ -18,8 +20,8 @@ declare module "orno" {
   }
 
   /**
-   * Reads a UTF-8 text file. The path is relative to the pipeline file's
-   * directory and may not leave it. Call it inside `plan()`.
+   * Reads up to 4 MiB of UTF-8 text. The path resolves inside the entry
+   * script's directory. Available at module load, in `plan()`, and in `run()`.
    */
   export const file: {
     (path: string): string;
@@ -37,9 +39,8 @@ declare module "orno" {
   export function secret(name: string, options?: { prefix?: string }): SecretRef;
 
   /**
-   * Wraps untrusted text in a per-run random delimiter so the model can tell
-   * it from your instructions. `ctx.agent.<name>(prompt, { input })` does
-   * this for you.
+   * Marks untrusted text with a delimiter from the seeded random sequence.
+   * `ctx.agent.<name>(prompt, { input })` serializes and fences `input`.
    */
   export function fence(text: string): string;
 }

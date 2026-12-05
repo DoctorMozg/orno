@@ -12,7 +12,8 @@ orno is a CI-native runner for strict agentic loops. This directory holds the do
 
 End-to-end walkthroughs. If you're new to orno, work through them in order.
 
-- [Your first pipeline](tutorials/first-pipeline.md): write, validate, plan, and run a small `plan()` + `run()` pipeline.
+- [Write a JavaScript pipeline](tutorials/first-js-script.md). Validate, run, and replay a command-only script without an API key.
+- [Your first agent pipeline](tutorials/first-pipeline.md). Pass command output to an agent and return its answer.
 - [Record and replay a run](tutorials/record-replay.md): record a run, replay it offline, and resume a killed one.
 - [Multi-agent PR review](tutorials/multi-agent-pr-review.md): `subagent.<name>` delegation and the compose-down rule.
 

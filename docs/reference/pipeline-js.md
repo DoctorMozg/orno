@@ -1,6 +1,8 @@
 # Pipeline JS
 
-A pipeline is one JavaScript module. `plan(ctx)` returns the spec (budget, agents, MCP servers, commands). `run(ctx)` drives the calls. This page is the full reference for both, for the `orno` module, and for how runs are recorded and replayed.
+A pipeline has a JavaScript entry module. `plan(ctx)` returns the spec, including the budget and the agents, MCP servers, and commands the pipeline can use. `run(ctx)` orchestrates those calls. For a runnable example that needs no API key, start with [Write a JavaScript pipeline](../tutorials/first-js-script.md).
+
+[File format](#file-format) · [Plan spec](#plan) · [Run context](#runctx) · [Concurrency](#concurrency-and-call-ids) · [Runtime helpers](#orno-module) · [Replay](#recording-replay-and-resume) · [Editor support](#editor-support)
 
 ```js
 export function plan() {
@@ -39,12 +41,12 @@ A pipeline is an ES module evaluated in a sandboxed QuickJS VM. The file must en
 
 | Export   | Required | Type                    | Purpose                                            |
 | -------- | -------- | ----------------------- | -------------------------------------------------- |
-| `plan`   | yes      | `(ctx: PlanCtx) => PlanSpec` | Synchronous. Returns the spec.                |
-| `run`    | yes      | `async (ctx: RunCtx) => JSON` | Drives agent and command calls. |
+| `plan`   | yes      | `(ctx: PlanContext) => PlanSpec` | Synchronous. Returns the spec.                |
+| `run`    | yes      | `(ctx: RunContext) => unknown` | Drives host calls. Orno awaits the result and serializes it to JSON. |
 | `env`    | no       | `string[]`              | Environment names the script may read.             |
 | `secrets`| no       | `string[]`              | Credential names the script may reference.         |
 
-Imports: only `"orno"` and relative specifiers (`./x.js`, `../y.mjs`) that resolve, symlinks followed, inside the directory of the pipeline file. The target must end in `.js` or `.mjs`. Bare names, `node:` builtins, URLs, absolute paths, `.json` and other extensions are rejected with a message naming the importer and the specifier.
+The runtime is embedded in orno. Import from `"orno"` or use a relative specifier such as `./lib/prompts.js`. Relative imports resolve from the importing module, must end in `.js` or `.mjs`, and must stay under the entry script's directory after symlink resolution. Use [`file.json()`](#orno-module) to read adjacent JSON data. Package imports, `node:` builtins, URLs, absolute paths and other file extensions are rejected with a message naming the importer and specifier.
 
 ### env
 
@@ -99,6 +101,8 @@ Provider API keys (`OPENAI_API_KEY` and so on) are separate: see [environment va
 `plan(ctx)` runs once, synchronously. It must return a JSON-serializable object. A promise (`plan() must be synchronous but returned a promise`), `undefined`, or a non-JSON value is an error. The result is checked against the spec schema first, so unknown fields are rejected and errors carry a field path (`agents.triage.policy.max_iterations`), then secret handles are checked, then the semantic checks below run. Every problem found is reported at once as `N errors:` with one bullet each.
 
 ### PlanCtx
+
+The generated TypeScript declarations name this type `PlanContext`.
 
 | Field    | Type                       | Value                                     |
 | -------- | -------------------------- | ----------------------------------------- |
@@ -294,7 +298,9 @@ Validation also rejects an agent or a command named `worktree` or `merge`, becau
 
 ## RunCtx
 
-`run(ctx)` is an `async` function called once, after `plan()`. Its return value must be JSON. It becomes `output` on the `run_finished` event, redacted. `undefined` and `null` give no `output`. A function or `BigInt` anywhere is `invalid_output`. A throw or a rejection fails the run.
+Orno calls `run(ctx)` once after `plan()` and waits for its result. The function can return a value directly or return a promise. The generated TypeScript declarations name the context type `RunContext`.
+
+Orno serializes the result with `JSON.stringify()` and puts the redacted value in `run_finished.output`. Returning `undefined` or `null` omits `output`. Return plain JSON data to preserve its shape. For example, serialization drops function-valued object properties and fails on cycles or `BigInt` values. Returning a top-level function or symbol also produces `invalid_output`. A throw or a rejected promise fails the run.
 
 | Field        | Type                | Value                                                             |
 | ------------ | ------------------- | ----------------------------------------------------------------- |
@@ -327,7 +333,7 @@ Orno redacts and bounds these strings before attaching them to lifecycle events 
 const r = await ctx.agent.triage("Review this change.", { input: diff, timeout_secs: 120 });
 ```
 
-`ctx.agent.<name>(prompt: string, options?)`. Options: `input` (any JSON-serializable value), `timeout_secs` (positive integer) and [`workspace`](#workspace). Unknown options are a `TypeError`.
+`ctx.agent.<name>(prompt: string, options?)` accepts `input` (any JSON-serializable value), `timeout_secs` (positive integer), [`workspace`](#workspace), and [call metadata](#call-metadata). Unknown options reject with a `TypeError`.
 
 `prompt` is the first user message. `input` is serialized and appended inside a [fence](#fence), so data you did not write is marked as data. Everything else you author reaches the model as written, and `{{ ... }}` is not a template.
 
@@ -350,9 +356,9 @@ const t = await ctx.cmd.tests(["--quiet"], { stdin: "", env: { CI: "1" }, timeou
 if (!t.ok) throw new Error(t.stderr);
 ```
 
-`ctx.cmd.<name>(args?: string[], options?)`. Runs the declared `argv` followed by `args`. Options: `stdin` (a string, and the child's stdin is null otherwise), `env` (object of strings, added to the command's own `env`), `timeout_secs` (wins over the command's) and [`workspace`](#workspace).
+`ctx.cmd.<name>(args?: string[], options?)` runs the declared `argv` followed by `args`. Options include `stdin` (a string, with stdin connected to the null device when omitted), `env` (string values overlaid on the command's own `env`), `timeout_secs` (overrides the command timeout), [`workspace`](#workspace), and [call metadata](#call-metadata). Pass `[]` as the first argument when supplying options without extra arguments.
 
-A command that exits non-zero, is killed, or times out still resolves: check `ok`. The node is recorded as failed, so the name lands in `failed_nodes`, but the script decides what that means. It rejects only for orno-level failures such as a spawn error or a sandbox that cannot start.
+A command that exits non-zero, is killed, or times out still resolves. Its node ID appears in `run_finished.failed_nodes`. The script decides whether that should fail the run by checking `ok` and throwing. Host failures such as a spawn error or a sandbox that cannot start reject the promise.
 
 #### CmdResult
 
@@ -365,6 +371,8 @@ A command that exits non-zero, is killed, or times out still resolves: check `ok
 | `stdout`    | string          | Captured, redacted, capped per stream.                              |
 | `stderr`    | string          |                                                                     |
 
+The default capture limit is 8 MiB per stream. `--max-node-output-bytes` changes it. Orno keeps the captured prefix and emits `node_output_truncated` when it discards excess bytes, so a command can have `ok: true` with incomplete output.
+
 ### Worktrees
 
 ```js
@@ -376,7 +384,7 @@ const [parser, lexer] = await Promise.all([
 //            branch: "orno/run_.../parser", base: "HEAD", base_sha: "9c88ccc..." }
 ```
 
-`ctx.worktree.create({ name, base? })` gives the script its own checkout of `git.repo` on a new branch, so parallel writers do not step on each other or on your checkout. It exists only with a [`git`](#git) block.
+`ctx.worktree.create({ name, base? })` gives the script its own checkout of `git.repo` on a new branch, so parallel writers do not step on each other or on your checkout. It exists only with a [`git`](#git) block and accepts [call metadata](#call-metadata).
 
 | Option | Type   | Default  | Meaning                                                                                      |
 | ------ | ------ | -------- | -------------------------------------------------------------------------------------------- |
@@ -440,7 +448,7 @@ const res = await ctx.merge({
 //   { name: "lexer", status: "conflict", stderr_tail: "CONFLICT (content): ..." } ] }
 ```
 
-`ctx.merge(options)` folds worktree branches into one named branch, one at a time, in the order given. It exists only with a [`git`](#git) block.
+`ctx.merge(options)` folds worktree branches into one named branch, one at a time, in the order given. It exists only with a [`git`](#git) block and accepts [call metadata](#call-metadata).
 
 | Option     | Type         | Default                | Meaning                                                                                  |
 | ---------- | ------------ | ---------------------- | ---------------------------------------------------------------------------------------- |
@@ -534,7 +542,11 @@ A run-level breach (`agent_calls`, `cmd_calls`, `worktrees`, `wall_clock`, or a 
 
 ### Concurrency and call ids
 
-Calls start when the script makes them, so `Promise.all([ctx.agent.a(x), ctx.agent.b(y)])` fans out. At most `--max-parallel` calls (default 4) run at once, and the rest queue in call order. Each call is a node with the id `<name>#<n>`, where `n` counts calls of that name from 1 in the order the script made them (agents and commands that share a name share one counter). Worktree calls are `worktree#<n>` and merge calls `merge#<n>`, which is why those two names are reserved when `git` is declared. Both queue behind `--max-parallel` like any call. The ids are identical on every run of the same script and inputs. That is what a recording keys on. Calls from `Promise.all` start in array order.
+Calling `ctx.agent`, `ctx.cmd`, `ctx.worktree.create` or `ctx.merge` submits work immediately. For example, `Promise.all([ctx.agent.a(x), ctx.agent.b(y)])` submits both calls in array order and returns results in that order, even if `b` finishes first. At most `--max-parallel` host calls run at once (default 4). Remaining live calls queue in submission order. This cap is independent of the total call budget.
+
+Each node gets an ID of the form `<name>#<n>` in submission order, starting at 1 for each name. Agents and commands with the same name share a counter. Worktree and merge calls use `worktree#<n>` and `merge#<n>`. A follow-up call issued after an `await` inside a concurrent task can receive a different ID when another task finishes first.
+
+`Promise.all` rejects on the first rejected promise. Use `Promise.allSettled` when the script needs all outcomes before deciding how to finish. A non-zero command still appears as a fulfilled promise with `ok: false`.
 
 ### Run budget
 
@@ -562,7 +574,7 @@ import { file, secret, fence } from "orno";
 | `secret(name)`    | handle   | See [secrets](#secrets).                                                                           |
 | `fence(text)`     | string   | See below.                                                                                         |
 
-`file` canonicalizes the path first, so absolute paths, `..` and symlinks that leave the directory throw. It works at module load, in `plan()` and in `run()`.
+Both file helpers work at module load, in `plan()` and in `run()`. They resolve relative to the entry script's directory, even when called in an imported module. Absolute paths and paths that resolve outside that directory throw. For example, `./prompts/../settings.json` works if its canonical path stays inside the directory.
 
 ### Prompts in files
 
@@ -596,15 +608,17 @@ export async function run(ctx) {
 
 The `${name}` syntax matches the template literals it replaces, so a prompt moves between the script and a file unchanged. A name with no value throws, so a typo fails the run instead of sending `undefined`. Values are inserted once and not scanned again, so a diff or rubric that contains `${...}` stays as written. Call `prompt()` in `plan()` for system prompts and in `run()` for per-call prompts. `examples/pr-review`, `flaky-test-triage`, `release-notes`, `commit-digest` and `self-review` all do it this way.
 
-A recording checks the script by hash but not the files it reads. An edited prompt file changes the request hash, so `orno replay` ends with `replay_miss` at the first call that sends it.
+The recording hashes the entry script. Replay loads its helpers and prompt files from disk again. Keep those files at their recorded revisions to reproduce the run. If an edited prompt changes a request and no recorded entry matches it, replay ends with `replay_miss`.
 
 ### fence
 
-`fence(text)` returns the text between `<untrusted-NONCE>` and `</untrusted-NONCE>` lines. The 64-bit nonce is 16 hex digits drawn from the run's seeded generator, so the text cannot predict it and a run is still repeatable. Use it for anything the model must not read as instructions. `ctx.agent.<name>(prompt, { input })` already does it for `input`.
+`fence(text)` returns the text between `<untrusted-NONCE>` and `</untrusted-NONCE>` lines. The nonce is 16 hex digits drawn from the same seeded generator as `Math.random()`. Pair the delimiters with prompt instructions that identify the enclosed text as data. `ctx.agent.<name>(prompt, { input })` serializes and fences `input` automatically.
+
+The resulting delimiters are part of the request hash. When concurrent tasks create prompts after an `await`, their completion order can change which nonce each prompt gets. For a recorded multi-stage fan-out, allocate fences in stable input order before starting the tasks. The [staged review example](../../examples/staged-review/README.md) shows this pattern for data that only a later stage can fill in.
 
 ## Determinism and VM limits
 
-The script cannot reach the outside world, so a run is a function of its inputs and the answers to its calls.
+Script behavior depends on its declared inputs, local modules and data files, and the results of host calls. The VM supplies a fixed clock and a seeded random sequence.
 
 | Aspect          | Behavior                                                                                         |
 | --------------- | ------------------------------------------------------------------------------------------------ |
@@ -621,11 +635,13 @@ The script cannot reach the outside world, so a run is a function of its inputs 
 
 `orno run x.js --record run.ndjson` writes one NDJSON line per finished call, as it ends, so a killed run leaves a usable file. It creates the file with mode 0600 and fails if it exists. The header holds the format version, the script path and its BLAKE3 hash, the run id, the clock `Date` read, and the declared `env`. Per call, a line holds the node id, a request hash, how the promise settled, the tokens and cost charged, the failure, and every event the call emitted. MCP lifecycle events go in as run-level lines.
 
-The request hash covers the call's payload and the agent or command entry from `plan()` (secrets as handles), so a changed prompt, model, effort, system prompt or argv is a different request. An agent call's hash also covers the effort settings of its reachable subagents. When the hashes agree, a call takes the entry with its own node id, and otherwise the earliest unused entry with the same hash, whose events are re-stamped with the call's id. Ids count calls in start order, and a call started after an `await` inside `Promise.all` is numbered by which sibling finished first. Nothing in the file is a secret value: events are redacted as emitted, and results and `env` pass the redactor before writing.
+The request hash covers the call's payload and the agent or command entry from `plan()` (secrets as handles), so a changed prompt, model, effort, system prompt or argv is a different request. An agent call's hash also covers the effort settings of its reachable subagents. Replay prefers the entry with the same node ID and request hash. Otherwise it uses the earliest unused entry with the same hash and re-stamps its events with the current call's ID. Orno redacts known secret values from events as it emits them and from results and `env` before writing the recording.
 
 `ctx.worktree.create` and `ctx.merge` are recorded like any call, and a bound call hashes the worktree's name, not its path, so a recording made in one checkout answers a run in another. A worktree call's hash covers `git.repo`, so raising `max_worktrees` to resume a run that ran out of worktrees is fine. A merge call's covers `repo`, `merge_into` and the verify command's entry.
 
-`orno replay run.ndjson` runs `run()` again with the recorded run id and clock, so `Math.random`, `Date` and the fence nonce come out the same, and answers every call from the file. No model, process, MCP server or git is touched, and secrets are masked. A replay needs no repository: the recorded worktree and merge results come back from the file, and nothing is created or removed on disk. The event stream and output equal the recording's apart from timestamps and `run_finished.kept_worktrees`, which a replay does not reproduce. The script must be the one recorded, checked by hash (`--script` points at it if it moved). If the recording cannot answer a call, the run ends with `error.kind: "replay_miss"` and exit 1.
+`orno replay run.ndjson` evaluates `plan()` again using the recorded environment and calls `run()` with the recorded run ID and clock. All host calls are answered from the recording offline and secret values are masked. The entry script must match the recorded hash. Use `--script` if it moved. If the recording cannot answer a call, the run ends with `error.kind: "replay_miss"` and exits 1.
+
+Replay preserves the clock and random sequence, but concurrent tasks can consume that sequence in a different order. Node events can be re-stamped with new IDs, event timestamps and global ordering can differ, and replay omits `run_finished.kept_worktrees`. The pipeline computes its output again from the recorded call results and the files it loads.
 
 `orno run x.js --resume run.ndjson` answers calls from the file while each call finds an entry, then goes live. It reuses the recorded run id and clock. The first miss is decided in call order:
 
@@ -640,11 +656,25 @@ Add `--record` to a resumed run to save the combined run: the replayed prefix fo
 ## Editor support
 
 ```bash
-orno types > orno.d.ts   # TypeScript declarations: orno module, PlanCtx, RunCtx, every spec type
+orno types > orno.d.ts   # TypeScript declarations for the orno module and pipeline types
 orno schema              # JSON Schema of the spec plan() returns
 ```
 
-Reference `orno.d.ts` from `jsconfig.json`/`tsconfig.json` for completion and `// @ts-check`.
+Place `orno.d.ts` next to the pipeline. The following `jsconfig.json` enables checks for the script and its helper modules in a TypeScript-aware editor.
+
+```json
+{
+  "compilerOptions": {
+    "checkJs": true,
+    "noEmit": true,
+    "target": "ES2022",
+    "module": "ESNext"
+  },
+  "include": ["orno.d.ts", "**/*.js", "**/*.mjs"]
+}
+```
+
+Annotate `plan()` with `/** @returns {PlanSpec} */` and `run(ctx)` with `/** @param {RunContext} ctx */`. Use `PlanContext` if `plan()` takes `ctx`. Run `orno validate` to check the returned spec and declaration rules. The editor declarations describe data shapes, while the actual allowed agent and command names come from `plan()`.
 
 ## See also
 
