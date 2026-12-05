@@ -30,7 +30,7 @@ Version history: 5 added `run_finished.output` / `error`, the `cancelled` failur
 
 Each `ctx.agent.<name>(...)` or `ctx.cmd.<name>(...)` call is a node with the id `<name>#<n>`, where `n` counts calls of that name from 1 in the order the script made them. A `ctx.worktree.create` call is `worktree#<n>` and a `ctx.merge` call `merge#<n>`. Ids are the same on every run of the same script and inputs. Nodes start in call order, and with `Promise.all` their later events interleave. If a command exits non-zero, it finishes `ok: false` with a `node_payload_failure`, although the script still receives its result. Calls the script never makes, and calls rejected before dispatch for an unknown name or bad argument, emit nothing.
 
-Calls with [display metadata](pipeline-js.md#call-metadata) include optional `phase` and `label` strings on both `node_started` and `node_finished`. The node ID remains the event correlation key. Older recordings omit both fields.
+Calls with [display metadata](pipeline-js.md#call-metadata) include optional `phase` and `label` strings on both `node_started` and `node_finished`. The node ID remains the event correlation key. When a recording omits both fields, replay progress shows the node ID in the unphased group.
 
 ## Lifecycle events
 

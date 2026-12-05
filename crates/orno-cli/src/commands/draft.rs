@@ -125,10 +125,18 @@ async fn generate(
 }
 
 fn source_text(reply: &str) -> &str {
-    let fenced = reply.trim().split_once('\n').and_then(|(opening, body)| {
-        matches!(opening.trim_end(), "```js" | "```javascript" | "```")
-            .then(|| body.strip_suffix("\n```"))
-            .flatten()
-    });
-    fenced.unwrap_or(reply)
+    let Some((opening, body)) = reply.trim().split_once('\n') else {
+        return reply;
+    };
+    if !matches!(opening.trim_end(), "```js" | "```javascript" | "```") {
+        return reply;
+    }
+    let mut offset = 0;
+    for line in body.split_inclusive('\n') {
+        if line.trim_end() == "```" {
+            return &body[..offset];
+        }
+        offset += line.len();
+    }
+    reply
 }
