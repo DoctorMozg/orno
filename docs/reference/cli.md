@@ -123,6 +123,8 @@ orno draft <GOAL> --provider <PROVIDER> --model <MODEL> --output <PATH>
 
 The provider uses its [usual credentials](env-vars.md#provider-credentials). The output path must end in `.js` or `.mjs` and its parent directory must already exist. Orno evaluates and validates the draft's `plan()` in a private directory. Validation errors go back to the model for up to three attempts total. Only a validated draft is published, and an existing output path is an error.
 
+Orno accepts plain JavaScript or a reply that starts with a triple-backtick fence, optionally tagged `js` or `javascript`. When it finds the closing fence, it uses the code inside and ignores any commentary that follows.
+
 On success, stdout contains one JSON document with `path`, `rounds`, and the resolved `plan`. On failure, stdout stays empty and stderr carries the error. Review the source for behavior and dependencies used by `run()` before invoking `orno run`.
 
 ## orno schema
