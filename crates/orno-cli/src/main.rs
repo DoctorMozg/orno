@@ -66,6 +66,7 @@ async fn dispatch(args: Cli) -> Result<()> {
             max_parallel,
             record,
             resume,
+            progress,
         } => {
             let flags = commands::run::RunFlags {
                 inline_env: env,
@@ -83,18 +84,27 @@ async fn dispatch(args: Cli) -> Result<()> {
                 }),
                 record,
                 resume,
+                progress,
             };
             commands::run::run_script(&pipeline, flags).await
         },
-        Command::Replay { recording, script } => {
-            commands::replay::run(&recording, script.as_deref()).await
-        },
+        Command::Replay {
+            recording,
+            script,
+            progress,
+        } => commands::replay::run(&recording, script.as_deref(), progress).await,
         Command::Validate { pipeline, env } => {
             commands::validate::run(&pipeline, &commands::run::RunFlags::from(env))
         },
         Command::Plan { pipeline, env } => {
             commands::plan::run(&pipeline, &commands::run::RunFlags::from(env))
         },
+        Command::Draft {
+            goal,
+            provider,
+            model,
+            output,
+        } => commands::draft::run(&goal, &provider, &model, &output).await,
         Command::Schema => commands::schema::run(),
         Command::Types => commands::types::run(),
         Command::Completions { shell } => commands::completions::run(shell),

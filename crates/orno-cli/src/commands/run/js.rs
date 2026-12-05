@@ -29,7 +29,7 @@ use super::transport::build_transport;
 use super::{
     ExcerptPolicy, RunFlags, drain_mcp_servers, runner_config, secrets, spawn_mcp_servers,
 };
-use crate::commands::script::load_script;
+use crate::commands::{progress::with_progress, script::load_script};
 
 fn clock_now_ms() -> f64 {
     let since_epoch = SystemTime::now()
@@ -89,6 +89,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         &loaded.secrets,
     )));
     let streaming_sink = Arc::new(StreamingSink::stdout());
+    let event_sink = with_progress(streaming_sink.clone(), flags.progress);
     let recorder = start_recording(
         &flags,
         &HeaderInputs {
@@ -98,18 +99,19 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
             env: &loaded.env,
             redactor: &redactor,
         },
-        streaming_sink.clone(),
+        event_sink.clone(),
     )?;
     let sink: Arc<dyn EventSink> = match &recorder {
         Some(recorder) => recorder.clone(),
-        None => streaming_sink.clone(),
+        None => event_sink,
     };
 
     let git = git_setup.map(|(repo, spec)| GitRun {
         worktrees: Arc::new(WorktreeExecutor::new(repo, sink.clone())),
         spec,
     });
-    let transport = build_transport(&spec.agents, &loaded.secrets)?;
+    let providers = spec.agents.values().map(|agent| agent.provider.as_str());
+    let transport = build_transport(providers, &loaded.secrets)?;
 
     let spawn = spawn_mcp_servers(
         &spec.mcp_servers,

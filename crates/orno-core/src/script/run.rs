@@ -15,6 +15,7 @@ use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::error::ScriptError;
+use crate::events::CallMetadata;
 
 use super::Request;
 
@@ -56,6 +57,8 @@ pub struct HostCall {
     /// `{ name, base }` for a worktree and `{ into, branches, verify?, message? }`
     /// for a merge.
     pub payload: Value,
+    /// Phase and label for events, separate from the request payload.
+    pub metadata: CallMetadata,
     reply: Replier,
 }
 
@@ -153,6 +156,7 @@ pub(crate) struct CallRequest {
     pub(crate) name: String,
     pub(crate) seq: u32,
     pub(crate) payload: Value,
+    pub(crate) metadata: CallMetadata,
 }
 
 impl RunLink {
@@ -162,12 +166,14 @@ impl RunLink {
             name,
             seq,
             payload,
+            metadata,
         } = request;
         let call = HostCall {
             kind,
             name,
             seq,
             payload,
+            metadata,
             reply: Replier {
                 id,
                 requests: self.requests.clone(),

@@ -53,7 +53,14 @@ interface PlanContext {
   readonly run: { readonly id: string };
 }
 
-interface AgentCallOptions {
+interface CallMetadata {
+  /** Groups this call with other calls in the progress summary. */
+  phase?: string;
+  /** Display name for this call in progress, events, and recordings. */
+  label?: string;
+}
+
+interface AgentCallOptions extends CallMetadata {
   /** JSON-serializable data, appended to the prompt inside a fence. */
   input?: unknown;
   /** Wall-clock limit for this call, in seconds. */
@@ -62,7 +69,7 @@ interface AgentCallOptions {
   workspace?: Worktree;
 }
 
-interface CmdCallOptions {
+interface CmdCallOptions extends CallMetadata {
   stdin?: string;
   /** Extra environment for the child, on top of the command's own `env`. */
   env?: Record<string, string>;
@@ -71,14 +78,14 @@ interface CmdCallOptions {
   workspace?: Worktree;
 }
 
-interface WorktreeCreateOptions {
+interface WorktreeCreateOptions extends CallMetadata {
   /** One plain path component: letters, digits, `.`, `_`, `-`; no leading `-` or `.`. Unique within the run. */
   name: string;
   /** Any revision git resolves to a commit. Defaults to `"HEAD"`. */
   base?: string;
 }
 
-interface MergeOptions {
+interface MergeOptions extends CallMetadata {
   /**
    * Branch to advance, without `refs/heads/`. Must match a `git.merge_into`
    * glob, where `*` does not cross `/`: `orno/*` covers `orno/integrate`, not

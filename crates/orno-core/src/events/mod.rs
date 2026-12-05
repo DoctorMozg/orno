@@ -22,7 +22,7 @@ pub mod streaming_sink;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-pub use event::{Event, MergeStatus};
+pub use event::{CallMetadata, Event, MergeStatus};
 pub use failure::{BudgetKind, LlmFailure, NodeFailure, RunFailure};
 pub use in_memory_sink::InMemorySink;
 pub use redactor::Redactor;

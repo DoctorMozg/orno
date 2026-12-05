@@ -12,7 +12,6 @@ use anyhow::{Context, Result};
 #[cfg(any(test, feature = "test-transport"))]
 use orno_core::llm::{DummyTransport, ScriptedTransport};
 use orno_core::llm::{GenAiTransport, LlmTransport};
-use orno_core::pipeline::AgentConfig;
 
 /// Test-only escape hatch: when set to `dummy`, `orno run` swaps
 /// `GenAiTransport` for `DummyTransport` so integration tests can
@@ -29,15 +28,15 @@ const TEST_TRANSPORT_ENV: &str = "ORNO_TEST_LLM_TRANSPORT";
 /// escape hatch (`dummy` / `scripted`) only when the `test-transport`
 /// feature is enabled (or in `cfg(test)` builds); production binaries
 /// fall straight through to `GenAiTransport`.
-pub(super) fn build_transport(
-    agents: &BTreeMap<String, AgentConfig>,
+pub(crate) fn build_transport<'a>(
+    providers: impl IntoIterator<Item = &'a str>,
     secrets: &BTreeMap<String, String>,
 ) -> Result<Arc<dyn LlmTransport>> {
     if let Some(transport) = try_test_transport()? {
         return Ok(transport);
     }
-    let transport = GenAiTransport::from_agents(agents, secrets)
-        .context("constructing LLM transport from pipeline agents")?;
+    let transport =
+        GenAiTransport::from_providers(providers, secrets).context("constructing LLM transport")?;
     Ok(Arc::new(transport))
 }
 

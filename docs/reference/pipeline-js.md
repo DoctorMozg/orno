@@ -31,7 +31,7 @@ export async function run(ctx) {
 }
 ```
 
-`orno validate` and `orno plan` load the module and call `plan()`. `orno run` also calls `run()`. A file with `plan` but no `run` validates, and `orno run` then fails with `pipeline file does not export `run``.
+`orno validate` and `orno plan` require both exports and call `plan()` only. `orno run` also calls `run()`.
 
 ## File format
 
@@ -40,7 +40,7 @@ A pipeline is an ES module evaluated in a sandboxed QuickJS VM. The file must en
 | Export   | Required | Type                    | Purpose                                            |
 | -------- | -------- | ----------------------- | -------------------------------------------------- |
 | `plan`   | yes      | `(ctx: PlanCtx) => PlanSpec` | Synchronous. Returns the spec.                |
-| `run`    | for `orno run` | `async (ctx: RunCtx) => JSON` | Drives agent and command calls. |
+| `run`    | yes      | `async (ctx: RunCtx) => JSON` | Drives agent and command calls. |
 | `env`    | no       | `string[]`              | Environment names the script may read.             |
 | `secrets`| no       | `string[]`              | Credential names the script may reference.         |
 
@@ -306,6 +306,20 @@ Validation also rejects an agent or a command named `worktree` or `merge`, becau
 | `ctx.merge`  | function            | [Merge queue](#merge-queue). Present only when `plan()` declares `git`. |
 
 Calling an undeclared name rejects with a `TypeError` that lists the declared names (`unknown agent `x`; declared: a, b`). Bad arguments reject with a `TypeError` too. Neither starts a node or counts against the budget.
+
+### Call metadata
+
+Agent, command, worktree and merge calls accept optional `phase` and `label` strings. A phase groups related calls, including calls that run concurrently. A label identifies the work item.
+
+```js
+const reply = await ctx.agent.triage("Review this file.", {
+  input: { path },
+  phase: "Review",
+  label: path,
+});
+```
+
+Orno redacts and bounds these strings before attaching them to lifecycle events and recorded calls. `--progress` shows them on stderr. They have no effect on request hashes. Offline replay uses the recorded metadata, and a resumed script uses the metadata it declares on each call.
 
 ### Agent calls
 

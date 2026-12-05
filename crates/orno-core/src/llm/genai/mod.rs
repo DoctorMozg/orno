@@ -102,13 +102,28 @@ impl GenAiTransport {
         agents: &BTreeMap<String, AgentConfig>,
         secrets: &BTreeMap<String, String>,
     ) -> Result<Self, LlmError> {
+        Self::from_providers(
+            agents.values().map(|agent| agent.provider.as_str()),
+            secrets,
+        )
+    }
+
+    /// Build the default client for each selected provider.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a provider is unknown or its client cannot be configured.
+    pub fn from_providers<'a>(
+        providers: impl IntoIterator<Item = &'a str>,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<Self, LlmError> {
         let mut clients: HashMap<String, Arc<Client>> = HashMap::new();
-        for cfg in agents.values() {
-            if clients.contains_key(&cfg.provider) {
+        for provider in providers {
+            if clients.contains_key(provider) {
                 continue;
             }
-            let client = build_client(&cfg.provider, secrets)?;
-            clients.insert(cfg.provider.clone(), Arc::new(client));
+            let client = build_client(provider, secrets)?;
+            clients.insert(provider.to_owned(), Arc::new(client));
         }
         Ok(Self {
             clients,

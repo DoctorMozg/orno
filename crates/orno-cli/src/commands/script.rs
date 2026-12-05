@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use orno_core::execution::masked_secrets;
 use orno_core::pipeline::PipelineSpec;
 use orno_core::script::{ScriptLimits, ScriptVm};
@@ -27,8 +27,7 @@ pub struct LoadedScript {
 /// `flags` supplies the values of the names the script declares in
 /// `export const env`: the process environment, then `--env-file`, then `-e`.
 pub fn load_script(path: &Path, flags: &RunFlags) -> Result<LoadedScript> {
-    let vm = ScriptVm::load(path, &ScriptLimits::default())
-        .with_context(|| format!("loading pipeline `{}`", path.display()))?;
+    let vm = load_vm(path)?;
     let declared = vm.declared();
 
     let resolved = resolve_declared(&declared.env, &declared.secrets, flags)?;
@@ -49,11 +48,21 @@ pub fn load_script(path: &Path, flags: &RunFlags) -> Result<LoadedScript> {
     plan_loaded(vm, path, env, resolved.secrets)
 }
 
+/// Validate a model-generated draft without binding any process inputs.
+pub(super) fn load_draft_spec(path: &Path) -> Result<PipelineSpec> {
+    let vm = load_vm(path)?;
+    let declared = vm.declared();
+    ensure!(
+        declared.env.is_empty() && declared.secrets.is_empty(),
+        "add environment and secret declarations after reviewing the draft"
+    );
+    Ok(plan_loaded(vm, path, BTreeMap::new(), BTreeMap::new())?.spec)
+}
+
 /// `load_script` for a replay: `env` comes from the recording and every
 /// secret is a mask, since a replay never reads the process environment.
 pub fn load_script_recorded(path: &Path, env: &BTreeMap<String, String>) -> Result<LoadedScript> {
-    let vm = ScriptVm::load(path, &ScriptLimits::default())
-        .with_context(|| format!("loading pipeline `{}`", path.display()))?;
+    let vm = load_vm(path)?;
     let declared = vm.declared();
     let env = declared
         .env
@@ -67,6 +76,11 @@ pub fn load_script_recorded(path: &Path, env: &BTreeMap<String, String>) -> Resu
         .collect::<Result<BTreeMap<_, _>>>()?;
     let secrets = masked_secrets(&declared.secrets);
     plan_loaded(vm, path, env, secrets)
+}
+
+fn load_vm(path: &Path) -> Result<ScriptVm> {
+    ScriptVm::load(path, &ScriptLimits::default())
+        .with_context(|| format!("loading pipeline `{}`", path.display()))
 }
 
 fn plan_loaded(

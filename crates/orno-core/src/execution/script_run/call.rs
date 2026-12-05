@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::agent::BudgetScope;
 use crate::error::NodeError;
 use crate::events::redactor::Keep;
-use crate::events::{Event, EventSink, NodeFailure, Redactor};
+use crate::events::{CallMetadata, Event, EventSink, NodeFailure, Redactor};
 use crate::llm::Effort;
 use crate::node::{
     AgentNodeRequest, MergeBranch, MergeNodeRequest, NodeExecutor, NodeRegistry, NodeRequest,
@@ -79,6 +79,14 @@ pub(super) struct CallEnv {
 }
 
 impl CallEnv {
+    pub(super) fn scrub_metadata(&self, metadata: &CallMetadata) -> CallMetadata {
+        let redact = |text: &str| self.redactor.redact_capped(text, self.max_output_bytes);
+        CallMetadata {
+            phase: metadata.phase.as_deref().map(redact),
+            label: metadata.label.as_deref().map(redact),
+        }
+    }
+
     /// Hash of what the script asked for and of the declared config it asks
     /// under. With the node id it identifies a call across runs.
     pub(super) fn request_hash(&self, call: &HostCall) -> String {
@@ -160,7 +168,13 @@ impl CallEnv {
     }
 
     /// Append the call to the recording, if one is being written.
-    pub(super) fn record(&self, call: &HostCall, hash: &str, output: &CallOutput) {
+    pub(super) fn record(
+        &self,
+        node_id: String,
+        request_hash: String,
+        metadata: CallMetadata,
+        output: &CallOutput,
+    ) {
         let Some(recorder) = &self.recorder else {
             return;
         };
@@ -169,8 +183,9 @@ impl CallEnv {
             Err(detail) => CallResult::Rejected(self.scrubbed(detail)),
         };
         recorder.complete(FinishedCall {
-            node_id: call.node_id(),
-            request_hash: hash.to_string(),
+            node_id,
+            metadata,
+            request_hash,
             failure: output.failure.clone(),
             result,
             usage: output.usage,

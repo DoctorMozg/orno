@@ -98,6 +98,10 @@ pub enum Command {
         /// save the combined run.
         #[arg(long = "resume", value_name = "PATH")]
         resume: Option<PathBuf>,
+
+        /// Show per-call progress and a phase summary on stderr.
+        #[arg(long)]
+        progress: bool,
     },
 
     /// Replay a recorded run. No LLM calls, no network, no MCP servers,
@@ -111,6 +115,10 @@ pub enum Command {
         /// recording names.
         #[arg(long = "script", value_name = "PATH")]
         script: Option<PathBuf>,
+
+        /// Show per-call progress and a phase summary on stderr.
+        #[arg(long)]
+        progress: bool,
     },
 
     /// Evaluate a pipeline's `plan()` and validate the spec it returns,
@@ -131,6 +139,21 @@ pub enum Command {
 
         #[command(flatten)]
         env: EnvArgs,
+    },
+
+    /// Generate and validate a pipeline without executing its run function.
+    Draft {
+        /// Describe the workflow to generate.
+        goal: String,
+        /// Provider to use for drafting.
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(orno_core::llm::KNOWN_PROVIDERS.iter().copied()))]
+        provider: String,
+        /// Provider-side model identifier for drafting.
+        #[arg(long)]
+        model: String,
+        /// Path to a new .js or .mjs file.
+        #[arg(long)]
+        output: PathBuf,
     },
 
     /// Print the JSON Schema of the spec `plan()` returns to stdout.

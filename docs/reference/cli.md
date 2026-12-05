@@ -1,6 +1,6 @@
 # CLI reference
 
-The `orno` binary has seven subcommands. Every subcommand exits `0` on success and non-zero on failure. See [exit codes](exit-codes.md).
+The `orno` binary has eight subcommands. Every subcommand exits `0` on success and non-zero on failure. See [exit codes](exit-codes.md).
 
 ```
 orno <COMMAND> [OPTIONS]
@@ -14,6 +14,7 @@ orno <COMMAND> [OPTIONS]
 | [`replay`](#orno-replay)      | Re-run a recorded run with no model, network or commands.      |
 | [`validate`](#orno-validate)  | Evaluate `plan()` and check the spec.                          |
 | [`plan`](#orno-plan)          | Print the validated spec as JSON.                              |
+| [`draft`](#orno-draft)        | Generate and validate a new pipeline file.                     |
 | [`schema`](#orno-schema)      | Print the JSON Schema of the spec.                             |
 | [`types`](#orno-types)        | Print TypeScript declarations for pipeline scripts.            |
 | [`completions`](#orno-completions) | Print shell completions.                                  |
@@ -37,6 +38,7 @@ orno run <PIPELINE> [OPTIONS]
 | `--stderr-tail-bytes <BYTES>`     | integer   | Cap on captured stderr in failure diagnostics, and on similar bounded excerpts (event excerpts, `SetState` payloads, error text). Default `2048`, `65536` with `--verbose`. An explicit value always wins. |
 | `--max-node-output-bytes <BYTES>` | integer   | Cap on a command's captured `stdout` and `stderr`, per stream. Default 8 MiB. Past the cap the prefix is kept, the child keeps running, and one `node_output_truncated` event is emitted per stream. |
 | `--max-parallel <N>`              | integer   | Most `ctx.agent`, `ctx.cmd`, `ctx.worktree.create` and `ctx.merge` calls in flight at once, and the rest wait in call order. Default 4. `0` is treated as 1.                                                      |
+| `--progress`                     | flag      | Show call starts, finishes, and counts by phase on stderr. |
 | `--record <PATH>`                 | path      | Write every agent and command call to this file for `orno replay` and `--resume`. Fails if the file exists. The file is created with mode 0600.                          |
 | `--resume <PATH>`                 | path      | Answer calls from this recording while each call's id and request hash match, then run live from the first miss. Keeps the recorded run id and clock. Add `--record` to save the combined run. |
 
@@ -49,7 +51,7 @@ Order of work: load and `plan()`, validate, resolve secrets, check agent endpoin
 - **stdout**: [`EventEnvelope`](events.md) NDJSON. Downstream tools consume this.
 - **stderr**: `tracing` JSON logs, including the script's `console.*` output, plus a final `error: ...` line on failure.
 
-Both use RFC 3339 UTC timestamps, so they join on wall clock. Do not feed them to one consumer: the schemas differ.
+Events and tracing logs use RFC 3339 UTC timestamps and can be joined on wall clock. With `--progress`, stderr also includes human-readable lines prefixed with `progress`. For a JSON log consumer, leave that flag off.
 
 ### Examples
 
@@ -70,13 +72,14 @@ orno run pipeline.js --max-parallel 2 -v
 Re-run a recorded run. No LLM calls, no network, no MCP servers, no commands: every call is answered from the recording.
 
 ```
-orno replay <RECORDING> [--script <PATH>]
+orno replay <RECORDING> [--script <PATH>] [--progress]
 ```
 
 | Argument / flag   | Required | Description                                                                                                       |
 | ----------------- | -------- | ----------------------------------------------------------------------------------------------------------------- |
 | `<RECORDING>`     | yes      | A file written by `orno run --record`.                                                                            |
 | `--script <PATH>` | no       | The pipeline file, when it is not at the path the recording names (resolved from the recording's directory). Its BLAKE3 hash must equal the recorded one. |
+| `--progress`     | no       | Show replayed calls and counts by phase on stderr. |
 
 The recorded `env` values are used, secrets are masked, and the recorded run id and clock are reused. A call the recording cannot answer ends the run with `run_finished.error.kind: "replay_miss"` and exit `1`. Replay never falls back to a live call. See [Recording, replay and resume](pipeline-js.md#recording-replay-and-resume).
 
@@ -109,6 +112,20 @@ Same options as `validate`. Stdout is one pretty-printed JSON document: keys sor
 ```bash
 orno plan examples/hello/pipeline.js
 ```
+
+## orno draft
+
+Ask an explicitly selected model for a self-contained workflow.
+
+```
+orno draft <GOAL> --provider <PROVIDER> --model <MODEL> --output <PATH>
+```
+
+The provider uses its [usual credentials](env-vars.md#provider-credentials). The output path must end in `.js` or `.mjs` and its parent directory must already exist. Orno evaluates and validates the draft's `plan()` in a private directory. Validation errors go back to the model for up to three attempts total. Only a validated draft is published, and an existing output path is an error.
+
+Orno accepts plain JavaScript or a reply that starts with a triple-backtick fence, optionally tagged `js` or `javascript`. When it finds the closing fence, it uses the code inside and ignores any commentary that follows.
+
+On success, stdout contains one JSON document with `path`, `rounds`, and the resolved `plan`. On failure, stdout stays empty and stderr carries the error. Review the source for behavior and dependencies used by `run()` before invoking `orno run`.
 
 ## orno schema
 

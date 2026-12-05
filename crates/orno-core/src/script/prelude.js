@@ -101,9 +101,15 @@
     if (opts === null || typeof opts !== "object" || Array.isArray(opts)) {
       throw new TypeError(`${where}: options must be an object`);
     }
+    const keys = [...allowed, "phase", "label"];
     for (const key of Object.keys(opts)) {
-      if (!allowed.includes(key)) {
-        throw new TypeError(`${where}: unknown option \`${key}\` (allowed: ${allowed.join(", ")})`);
+      if (!keys.includes(key)) {
+        throw new TypeError(`${where}: unknown option \`${key}\` (allowed: ${keys.join(", ")})`);
+      }
+    }
+    for (const key of ["phase", "label"]) {
+      if (opts[key] !== undefined && typeof opts[key] !== "string") {
+        throw new TypeError(`${where}: ${key} must be a string`);
       }
     }
     if (opts.timeout_secs !== undefined && !(Number.isInteger(opts.timeout_secs) && opts.timeout_secs > 0)) {
@@ -117,14 +123,14 @@
   const pending = new Map();
   const seqByName = new Map();
   let nextCall = 0;
-  const dispatch = (kind, name, payload) =>
+  const dispatch = (kind, name, payload, { phase, label }) =>
     new Promise((resolve, reject) => {
       const seq = (seqByName.get(name) ?? 0) + 1;
       seqByName.set(name, seq);
       const id = ++nextCall;
       pending.set(id, { resolve, reject });
       try {
-        host.dispatch(id, kind, name, seq, JSON.stringify(payload));
+        host.dispatch(id, kind, name, seq, JSON.stringify({ payload, phase, label }));
       } catch (e) {
         pending.delete(id);
         reject(e);
@@ -161,7 +167,7 @@
       if (json === undefined) throw new TypeError(`${where}: input is not JSON-serializable`);
       text = `${prompt}\n\n${host.fence(json)}`;
     }
-    return dispatch("agent", name, { prompt: text, timeout_secs: o.timeout_secs, workspace });
+    return dispatch("agent", name, { prompt: text, timeout_secs: o.timeout_secs, workspace }, o);
   };
 
   const cmdCall = (name) => async (args, opts) => {
@@ -184,7 +190,7 @@
       env: o.env,
       timeout_secs: o.timeout_secs,
       workspace,
-    });
+    }, o);
   };
 
   // `base` is resolved here so the same call hashes the same on every run.
@@ -195,7 +201,7 @@
     if (o.base !== undefined && typeof o.base !== "string") {
       throw new TypeError(`${where}: base must be a string`);
     }
-    return dispatch("worktree", "worktree", { name: o.name, base: o.base ?? "HEAD" });
+    return dispatch("worktree", "worktree", { name: o.name, base: o.base ?? "HEAD" }, o);
   };
 
   // The queue keeps the worktree objects' name, path and base commit; the host
@@ -217,7 +223,7 @@
       if (!ok) throw new TypeError(`${where}: branches must be the objects ctx.worktree.create returned`);
       return { name: b.name, path: b.path, base_sha: b.base_sha };
     });
-    return dispatch("merge", "merge", { into: o.into, branches, verify: o.verify, message: o.message });
+    return dispatch("merge", "merge", { into: o.into, branches, verify: o.verify, message: o.message }, o);
   };
 
   const makeRunCtx = (env, runId, agents, commands, worktrees) => {

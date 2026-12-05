@@ -24,7 +24,9 @@ use super::RunnerConfig;
 use crate::agent::BudgetScope;
 use crate::error::ScriptError;
 use crate::events::redactor::Keep;
-use crate::events::{BudgetKind, Event, EventSink, NodeFailure, Redactor, RunFailure};
+use crate::events::{
+    BudgetKind, CallMetadata, Event, EventSink, NodeFailure, Redactor, RunFailure,
+};
 use crate::node::NodeRegistry;
 use crate::pipeline::PipelineSpec;
 use crate::script::{HostCall, HostKind, RunParams, ScriptEvent, ScriptVm};
@@ -226,6 +228,7 @@ fn stack_tail(stack: &str) -> String {
 struct Running {
     node_id: String,
     kind: HostKind,
+    metadata: CallMetadata,
 }
 
 /// The mutable state of one run: queue, running tasks, counters.
@@ -381,9 +384,9 @@ impl<'a> Driver<'a> {
             let node_id = call.node_id();
             let kind = call.kind;
             let hash = self.env.request_hash(&call);
-            let decision = match self.replay.as_mut() {
-                Some(tape) => tape.decide(&node_id, &hash),
-                None => Decision::Live,
+            let (offline, decision) = match self.replay.as_mut() {
+                Some(tape) => (tape.is_offline(), tape.decide(&node_id, &hash)),
+                None => (false, Decision::Live),
             };
             if let Decision::Miss(reason) = decision {
                 return Some(End::ReplayMiss { node_id, reason });
@@ -395,18 +398,28 @@ impl<'a> Driver<'a> {
                 replayed = matches!(decision, Decision::Replay(_)),
                 "host call starting"
             );
+            // Resume uses the current labels so editing them keeps cached results usable.
+            let metadata = match &decision {
+                Decision::Replay(entry) if offline => entry.metadata.clone(),
+                _ => self.env.scrub_metadata(&call.metadata),
+            };
             self.runner
                 .sink
                 .record(Event::NodeStarted {
                     run_id: self.run_id.clone(),
                     node_id: node_id.clone(),
                     node_kind: kind.as_str().to_string(),
+                    metadata: metadata.clone(),
                 })
                 .await;
-            let running = Running { node_id, kind };
+            let running = Running {
+                node_id: node_id.clone(),
+                kind,
+                metadata: metadata.clone(),
+            };
             if let Decision::Replay(entry) = decision {
                 let output = self.env.replay(&entry).await;
-                self.env.record(&call, &hash, &output);
+                self.env.record(node_id, hash, metadata, &output);
                 if let Some(end) = self.settle(&running, call, output).await {
                     return Some(end);
                 }
@@ -415,7 +428,7 @@ impl<'a> Driver<'a> {
             let env = Arc::clone(&self.env);
             let handle = self.tasks.spawn(async move {
                 let output = env.execute(&call).await;
-                env.record(&call, &hash, &output);
+                env.record(node_id, hash, metadata, &output);
                 (call, output)
             });
             self.running.insert(handle.id(), running);
@@ -472,6 +485,7 @@ impl<'a> Driver<'a> {
                 run_id: self.run_id.clone(),
                 node_id: running.node_id.clone(),
                 node_kind: running.kind.as_str().to_string(),
+                metadata: running.metadata.clone(),
                 ok: failure.is_none(),
                 failure: failure.cloned(),
             })
