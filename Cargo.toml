@@ -69,13 +69,8 @@ time = { version = "0.3", default-features = false, features = [
 # time-ordered. Default features are already minimal.
 ulid = "1"
 
-# LLM transport. Pinned to a single beta lineage (`0.6.0-beta.17`)
-# rather than `=` so `cargo update -p genai` can pick up a newer
-# beta point release without a Cargo.toml edit; cargo's SemVer
-# pre-release rules keep this requirement narrow (same `0.6.0-beta`
-# stream only). genai has no `[features]` table, so the workspace-
-# wide `default-features = false` discipline does not apply.
-genai = "0.6.0-beta.17"
+# The Ollama adapter needs native `think` support for per-agent effort.
+genai = { version = "0.7.7", default-features = false, features = ["rustls-tls", "system-proxy"] }
 
 # HTTP client for WebFetchHandler. Pinned to the same major
 # that genai pulls transitively. Only `rustls` is enabled (reqwest 0.13
@@ -118,7 +113,7 @@ aho-corasick = { version = "1", default-features = false, features = ["std", "pe
 # Encoding-aware secret redaction. The `Redactor` registers every secret
 # value plus its base64 (standard + URL-safe-no-pad) and hex encodings so
 # an LLM cannot bypass redaction by encoding a secret before exfiltrating
-# it. `base64 0.22` is already pulled transitively by `genai`, `reqwest`,
+# it. `base64 0.22` is already pulled transitively by `reqwest`,
 # and `hyper-util`, so adding a direct dep does not multiply versions.
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 

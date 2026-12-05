@@ -146,7 +146,11 @@ fn warn_if_ollama_remote(endpoint: &str) {
 /// silently routing to `OpenAI` by genai's prefix detection. The auth is
 /// captured by clone, so the resolver never consults `std::env` at
 /// request time.
-pub(super) fn pinned_client(endpoint: &Endpoint, auth: &AuthData, adapter: AdapterKind) -> Client {
+pub(super) fn pinned_client(
+    endpoint: &Endpoint,
+    auth: &AuthData,
+    adapter: AdapterKind,
+) -> Result<Client, LlmError> {
     let (endpoint, auth) = (endpoint.clone(), auth.clone());
     Client::builder()
         .with_service_target_resolver(ServiceTargetResolver::from_resolver_fn(
@@ -159,6 +163,7 @@ pub(super) fn pinned_client(endpoint: &Endpoint, auth: &AuthData, adapter: Adapt
             },
         ))
         .build()
+        .map_err(|error| LlmError::ConfigError(format!("could not build provider client: {error}")))
 }
 
 /// Endpoint, auth and adapter a provider is pinned to. Pure apart from
@@ -237,7 +242,7 @@ pub(super) fn build_override_client(
 ) -> Result<Client, LlmError> {
     let (endpoint, auth, adapter) =
         override_target(provider, base_url, secrets, |name| std::env::var(name).ok())?;
-    Ok(pinned_client(&endpoint, &auth, adapter))
+    pinned_client(&endpoint, &auth, adapter)
 }
 
 /// Header the adapter builds from the API key, which a user header of the
@@ -282,7 +287,7 @@ pub(super) fn build_client(
     if adapter == AdapterKind::Ollama {
         warn_if_ollama_remote(endpoint.base_url());
     }
-    Ok(pinned_client(&endpoint, &auth, adapter))
+    pinned_client(&endpoint, &auth, adapter)
 }
 
 /// Classify a `genai::Error` as transient (worth retrying) vs
@@ -683,7 +688,8 @@ mod tests {
             &Endpoint::from_owned(format!("{}/v1/", server.uri())),
             &AuthData::from_single("k"),
             AdapterKind::OpenAI,
-        );
+        )
+        .unwrap();
 
         let err = client
             .exec_chat(

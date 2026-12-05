@@ -12,6 +12,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::LlmError;
@@ -22,6 +23,57 @@ pub use genai::{GenAiTransport, provider_api_key_env};
 
 /// Every `provider` value an agent may name.
 pub const KNOWN_PROVIDERS: &[&str] = &["openai", "anthropic", "ollama", "openrouter"];
+
+/// Requested reasoning effort, in increasing order. Each provider maps it
+/// onto the settings the configured model supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, JsonSchema)]
+#[serde(rename_all = "UPPERCASE")]
+#[non_exhaustive]
+pub enum Effort {
+    None,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl Effort {
+    const VALUES: [Self; 6] = [
+        Self::None,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Max,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::Low => "LOW",
+            Self::Medium => "MEDIUM",
+            Self::High => "HIGH",
+            Self::XHigh => "XHIGH",
+            Self::Max => "MAX",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Effort {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::VALUES
+            .into_iter()
+            .find(|effort| effort.as_str().eq_ignore_ascii_case(&value))
+            .ok_or_else(|| {
+                serde::de::Error::custom(format_args!(
+                    "unknown effort `{value}`; expected NONE, LOW, MEDIUM, HIGH, XHIGH or MAX"
+                ))
+            })
+    }
+}
 
 /// Where and how to reach a provider when the agent does not use its
 /// default endpoint. Header values are credentials, so `Debug` hides them
@@ -53,6 +105,9 @@ pub struct LlmRequest {
     pub provider: Arc<str>,
     /// Provider-side model identifier.
     pub model: Arc<str>,
+    /// Reasoning effort; an absent value leaves the endpoint default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
     /// First user message.
     pub prompt: Arc<str>,
     /// System prompt, when the agent has one.
@@ -89,6 +144,7 @@ impl LlmRequest {
         Self {
             provider: provider.into(),
             model: model.into(),
+            effort: None,
             prompt: prompt.into(),
             system: None,
             temperature: None,

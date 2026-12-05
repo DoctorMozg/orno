@@ -7,6 +7,7 @@ The smallest pipeline that exercises a real agent loop. One command call, one ag
 - `plan()` returning the spec: a run budget, one agent, one command.
 - `run(ctx)` calling `ctx.cmd.today()` and `ctx.agent.greeter(...)`, then returning a value.
 - Strict policy with every effect denied.
+- The greeter requests `effort: "NONE"`. GPT-5 requires reasoning, so Orno uses the lowest level the route offers. See [Reasoning effort](../../docs/reference/pipeline-js.md#effort).
 - Provider key discovery: the pipeline declares no `secrets`, so `OPENROUTER_API_KEY` is read from the process environment. A `--secrets-file` can't carry it, because every key in that file must be declared in `export const secrets`.
 
 ## Inputs
