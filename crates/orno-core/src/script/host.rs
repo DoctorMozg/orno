@@ -4,6 +4,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rquickjs::{Ctx, Exception, Function, Object, Result};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::events::CallMetadata;
 
 use super::jail::PipelineDir;
 use super::run::{CallRequest, HostKind, RunLink};
@@ -67,13 +71,20 @@ pub(crate) fn build_host<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<O
     Ok(host)
 }
 
-/// `host.dispatch(id, kind, name, seq, payloadJson)`: hands one `ctx.agent`,
+#[derive(Deserialize)]
+struct CallData {
+    payload: Value,
+    #[serde(flatten)]
+    metadata: CallMetadata,
+}
+
+/// `host.dispatch(id, kind, name, seq, callJson)`: hands one `ctx.agent`,
 /// `ctx.cmd`, `ctx.worktree` or `ctx.merge` call to the run's owner.
 fn dispatch_function<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Function<'js>> {
     let calls = Rc::clone(state);
     Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, id: u32, kind: String, name: String, seq: u32, payload: String| {
+        move |ctx: Ctx<'js>, id: u32, kind: String, name: String, seq: u32, data: String| {
             let link = calls.run.borrow();
             let Some(link) = link.as_ref() else {
                 return Err(Exception::throw_message(
@@ -93,7 +104,7 @@ fn dispatch_function<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Funct
                     ));
                 },
             };
-            let payload = serde_json::from_str(&payload)
+            let CallData { payload, metadata } = serde_json::from_str(&data)
                 .map_err(|e| Exception::throw_message(&ctx, &format!("host call payload: {e}")))?;
             link.call(
                 id,
@@ -102,6 +113,7 @@ fn dispatch_function<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Funct
                     name,
                     seq,
                     payload,
+                    metadata,
                 },
             );
             Ok(())

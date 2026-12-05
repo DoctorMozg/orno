@@ -7,6 +7,15 @@ use serde::{Deserialize, Serialize};
 
 use super::{LlmFailure, NodeFailure, RunFailure, Usage};
 
+/// Presentation metadata on a top-level pipeline call.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CallMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
 /// How one queued branch fared in a `ctx.merge` call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,12 +43,16 @@ pub enum Event {
         /// `"agent"`, `"cmd"`, `"worktree"` or `"merge"`. Lets downstream consumers filter on kind
         /// without re-reading the pipeline.
         node_kind: String,
+        #[serde(flatten)]
+        metadata: CallMetadata,
     },
     NodeFinished {
         run_id: String,
         node_id: String,
         /// `"agent"`, `"cmd"`, `"worktree"` or `"merge"`.
         node_kind: String,
+        #[serde(flatten)]
+        metadata: CallMetadata,
         ok: bool,
         /// Populated only when `ok: false`; encodes *why* the node
         /// failed so downstream tools (UIs, CI annotations, log

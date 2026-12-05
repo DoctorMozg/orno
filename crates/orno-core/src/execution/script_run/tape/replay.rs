@@ -129,6 +129,10 @@ impl ReplayTape {
         self.calls.len()
     }
 
+    pub(crate) fn is_offline(&self) -> bool {
+        matches!(self.on_miss, OnMiss::Fail)
+    }
+
     /// Decide how to answer the call `node_id` with request `hash`.
     pub(crate) fn decide(&mut self, node_id: &str, hash: &str) -> Decision {
         if self.closed {

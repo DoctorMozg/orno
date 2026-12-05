@@ -128,7 +128,7 @@ pub(super) fn redaction_values(
     out
 }
 
-fn provider_key_values<'a>(
+pub(crate) fn provider_key_values<'a>(
     secrets: &BTreeMap<String, String>,
     providers: impl Iterator<Item = &'a str>,
     lookup: impl Fn(&str) -> Option<String>,
