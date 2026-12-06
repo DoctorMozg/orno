@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use orno_core::error::ScriptError;
 use orno_core::events::Redactor;
 use orno_core::execution::masked_secrets;
 use orno_core::middleware::privacy::{self, Boundary, Disposition, Payload};
@@ -127,7 +128,27 @@ pub fn load_script_recorded(path: &Path, env: &BTreeMap<String, String>) -> Resu
 
 fn load_vm(path: &Path) -> Result<ScriptVm> {
     ScriptVm::load(path, &ScriptLimits::default())
-        .with_context(|| format!("loading pipeline `{}`", path.display()))
+        .map_err(|error| startup_failure("module load", &error))
+}
+
+fn startup_failure(phase: &str, error: &ScriptError) -> anyhow::Error {
+    let category = match error {
+        ScriptError::Io { .. } => "could not read the pipeline",
+        ScriptError::NotAScript { .. } => "expected a .js or .mjs pipeline",
+        ScriptError::ModuleRejected { .. } => {
+            "module import rejected; check allowed imports and the pipeline directory"
+        },
+        ScriptError::Exception { .. } => "JavaScript exception",
+        ScriptError::Timeout { .. } => "execution deadline exceeded",
+        ScriptError::MemoryLimit { .. } => "JavaScript memory limit exceeded",
+        ScriptError::MissingExport { .. } => "required export is missing",
+        ScriptError::InvalidExport { .. } => "an export has an invalid value",
+        ScriptError::PlanResult { .. } => "plan result is not usable JSON",
+        ScriptError::Cancelled => "execution cancelled",
+        _ => "JavaScript engine failure",
+    };
+    // The CLI prints the full chain, so the unresolved error must stay here.
+    anyhow!("pipeline {phase} failed ({category})")
 }
 
 fn plan_loaded(
@@ -139,7 +160,7 @@ fn plan_loaded(
     let declared = vm.declared().clone();
     let value = vm
         .plan(env.clone())
-        .with_context(|| format!("running plan() of `{}`", path.display()))?;
+        .map_err(|error| startup_failure("plan()", &error))?;
     let spec = PipelineSpec::from_plan_value(value, &declared.secrets)
         .with_context(|| format!("validating the spec from `{}`", path.display()))?;
     if !declared.exports_run {

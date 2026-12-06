@@ -15,7 +15,7 @@ mod watchdog;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -25,8 +25,9 @@ use crate::error::ScriptError;
 use crate::events::Redactor;
 use crate::pipeline::PipelineSpec;
 
-use host::{Console, ConsolePolicy};
+use host::ConsolePolicy;
 use jail::PipelineDir;
+pub(crate) use run::Thrown;
 pub use run::{HostCall, HostKind, RunParams, ScriptEvent, ScriptRun};
 use run::{Reply, RunLink, RunRequest};
 
@@ -69,6 +70,11 @@ pub(crate) enum Request {
         env: BTreeMap<String, String>,
         reply: mpsc::Sender<Result<Value, ScriptError>>,
     },
+    AdmitConsole {
+        policy: Box<ConsolePolicy>,
+        subscriber: tracing::Dispatch,
+        reply: mpsc::Sender<bool>,
+    },
     Run(Box<RunRequest>),
     /// An answer to a host call of the running `run()`.
     Reply(Reply),
@@ -85,7 +91,6 @@ pub struct ScriptVm {
     cancel: Arc<AtomicBool>,
     declared: Declared,
     file: PathBuf,
-    console: Arc<Mutex<Console>>,
 }
 
 impl ScriptVm {
@@ -109,12 +114,9 @@ impl ScriptVm {
         let cancel = Arc::new(AtomicBool::new(false));
         let (requests, inbox) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let console = Arc::new(Mutex::new(Console::default()));
-
         let boot = vm::Boot {
             jail,
             main,
-            console: Arc::clone(&console),
             limits: limits.clone(),
             cancel: Arc::clone(&cancel),
         };
@@ -141,7 +143,6 @@ impl ScriptVm {
             cancel,
             declared,
             file: file.to_path_buf(),
-            console,
         })
     }
 
@@ -162,11 +163,16 @@ impl ScriptVm {
             redactor: Arc::clone(redactor),
             metadata_only,
         };
-        let admitted = self
-            .console
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .admit(policy);
+        let Some(requests) = &self.requests else {
+            return;
+        };
+        let (reply, answer) = mpsc::channel();
+        let request = Request::AdmitConsole {
+            policy: Box::new(policy),
+            subscriber: tracing::dispatcher::get_default(Clone::clone),
+            reply,
+        };
+        let admitted = requests.send(request).is_ok() && answer.recv().unwrap_or(false);
         if admitted {
             let env = self.declared.env.len();
             let secrets = self.declared.secrets.len();

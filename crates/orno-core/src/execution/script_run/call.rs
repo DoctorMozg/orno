@@ -25,6 +25,7 @@ use crate::pipeline::PipelineSpec;
 use crate::script::{HostCall, HostKind};
 use crate::util::canonical_json;
 
+use super::Running;
 use super::tape::{CallEntry, CallResult, CallUsage, FinishedCall, TapeRecorder};
 
 use super::super::{render_error_chain, typed_agent_failure};
@@ -54,7 +55,7 @@ impl CallOutput {
     }
 
     /// The answer a recording holds for a call.
-    fn from_entry(entry: &CallEntry) -> Self {
+    pub(super) fn from_entry(entry: &CallEntry) -> Self {
         Self {
             failure: entry.failure.clone(),
             js: match &entry.result {
@@ -134,7 +135,11 @@ impl CallEnv {
 
     /// Hash of what the script asked for and of the declared config it asks
     /// under. With the node id it identifies a call across runs.
-    pub(super) fn request_hash(&self, call: &HostCall) -> String {
+    pub(super) fn request_hash(
+        &self,
+        call: &HostCall,
+        prepared_prompt: Option<&Result<String, NodeFailure>>,
+    ) -> String {
         // A worktree call is bound to the repository, not to a budget the
         // user may raise to resume a run that ran out of worktrees.
         let config = match call.kind {
@@ -159,12 +164,14 @@ impl CallEnv {
                     .map(|name| &self.plan_value["commands"][name]),
             ]),
         };
-        let request = json!([
-            call.kind.as_str(),
-            call.name,
-            portable_payload(&call.payload),
-            config
-        ]);
+        let mut payload = portable_payload(&call.payload);
+        match prepared_prompt {
+            Some(Ok(prompt)) => payload["prompt"] = json!(prompt),
+            // A refusal cannot reuse a recording made before structured admission.
+            Some(Err(_)) => payload["input_refused"] = json!(true),
+            None => {},
+        }
+        let request = json!([call.kind.as_str(), call.name, payload, config]);
         blake3::hash(canonical_json(&request).as_bytes())
             .to_hex()
             .to_string()
@@ -201,7 +208,11 @@ impl CallEnv {
         for event in &entry.events {
             self.sink.record(event.clone()).await;
         }
-        let usage = entry.usage;
+        self.replay_charge(entry.usage);
+        CallOutput::from_entry(entry)
+    }
+
+    pub(super) fn replay_charge(&self, usage: CallUsage) {
         self.budget
             .record_split(usage.input_tokens, usage.output_tokens);
         // A breach shows through `over_limit` once the call settles.
@@ -209,17 +220,16 @@ impl CallEnv {
         if let Some(cost) = usage.cost_usd {
             let _ = self.budget.charge_cost(cost);
         }
-        CallOutput::from_entry(entry)
+    }
+
+    pub(super) fn records_order(&self) -> bool {
+        self.recorder
+            .as_ref()
+            .is_some_and(|recorder| recorder.records_order())
     }
 
     /// Append the call to the recording, if one is being written.
-    pub(super) fn record(
-        &self,
-        node_id: String,
-        request_hash: String,
-        metadata: CallMetadata,
-        output: &CallOutput,
-    ) {
+    pub(super) fn record(&self, running: &Running, output: &CallOutput) {
         let Some(recorder) = &self.recorder else {
             return;
         };
@@ -228,16 +238,21 @@ impl CallEnv {
             Err(detail) => CallResult::Rejected(detail.clone()),
         };
         recorder.complete(FinishedCall {
-            node_id,
-            metadata,
-            request_hash,
+            node_id: running.node_id.clone(),
+            metadata: running.metadata.clone(),
+            request_hash: running.request_hash.clone(),
             failure: output.failure.clone(),
             result,
             usage: output.usage,
         });
     }
 
-    pub(super) async fn execute(&self, call: &HostCall, policy: &ResolvedMiddleware) -> CallOutput {
+    pub(super) async fn execute(
+        &self,
+        call: &HostCall,
+        policy: &ResolvedMiddleware,
+        prepared_prompt: Option<Result<String, NodeFailure>>,
+    ) -> CallOutput {
         let node_id = call.node_id();
         let kind = call.kind.as_str();
         let Some(exec) = self.registry.get(executor_key(call.kind)) else {
@@ -255,7 +270,12 @@ impl CallEnv {
         }
         let dispatch = async {
             match call.kind {
-                HostKind::Agent => self.run_agent(call, &node_id, &exec, policy).await,
+                HostKind::Agent => {
+                    match prepared_prompt.unwrap_or_else(|| self.admit_prompt(call, policy)) {
+                        Ok(prompt) => self.run_agent(call, &node_id, &exec, prompt).await,
+                        Err(failure) => CallOutput::rejected(failure),
+                    }
+                },
                 HostKind::Cmd => self.run_cmd(call, &node_id, &exec).await,
                 HostKind::Worktree => self.run_worktree(call, &node_id, &exec).await,
                 HostKind::Merge => self.run_merge(call, &node_id, &exec).await,
@@ -468,22 +488,13 @@ impl CallEnv {
         call: &HostCall,
         node_id: &str,
         exec: &Arc<dyn NodeExecutor>,
-        policy: &ResolvedMiddleware,
+        prompt: String,
     ) -> CallOutput {
         let Some(cfg) = self.spec.agents.get(&call.name) else {
             return CallOutput::rejected(unknown("agent", &call.name));
         };
         // Its own scope under the run's, so the call's spend can be recorded.
         let spent = BudgetScope::new(0, None, 0, Some(Arc::clone(&self.budget)));
-        let mut payload = call.payload.clone();
-        let boundary = Boundary::Structured {
-            protected: &["/workspace", "/timeout_secs"],
-            is_valid: &|value| value["prompt"].is_string(),
-        };
-        if !self.redactor.protect_json(&mut payload, policy, boundary) {
-            return CallOutput::rejected(NodeFailure::PrivacyBlocked);
-        }
-        let prompt = payload["prompt"].as_str().unwrap_or_default().to_string();
         let mut request =
             match AgentNodeRequest::for_call(&call.name, prompt, cfg, Some(Arc::clone(&spent))) {
                 Ok(request) => request,
@@ -522,6 +533,64 @@ impl CallEnv {
                 output.usage = usage_of(&spent);
                 output
             },
+        }
+    }
+
+    /// Admit active, structured input before a tape hit can settle the call.
+    pub(super) fn prepare_agent_input(
+        &self,
+        call: &HostCall,
+        policy: &ResolvedMiddleware,
+    ) -> Option<Result<String, NodeFailure>> {
+        let input = call.agent_input.as_ref()?;
+        policy.pii.as_ref()?;
+        Some((|| {
+            if !input.inspectable {
+                return Err(NodeFailure::PrivacyBlocked);
+            }
+            let original: Value =
+                serde_json::from_str(&input.json).map_err(|_| NodeFailure::PrivacyBlocked)?;
+            let mut payload = call.payload.clone();
+            payload["prompt"] = json!(input.prompt);
+            payload["input"] = original.clone();
+            self.admit_agent_payload(&mut payload, policy)?;
+
+            // Keep the JS serializer's exact JSON bytes whenever policy left them alone.
+            let mut allowed = std::borrow::Cow::Borrowed(input.json.as_str());
+            if payload["input"] != original {
+                allowed = std::borrow::Cow::Owned(payload["input"].to_string());
+            }
+            let prompt = input.fence(payload["prompt"].as_str().unwrap_or_default(), &allowed);
+            // A rule on the legacy /prompt field still covers the whole rendered prompt.
+            let mut rendered = json!({ "prompt": prompt });
+            self.admit_agent_payload(&mut rendered, policy)?;
+            Ok(rendered["prompt"].as_str().unwrap_or_default().to_string())
+        })())
+    }
+
+    fn admit_prompt(
+        &self,
+        call: &HostCall,
+        policy: &ResolvedMiddleware,
+    ) -> Result<String, NodeFailure> {
+        let mut payload = call.payload.clone();
+        self.admit_agent_payload(&mut payload, policy)?;
+        Ok(payload["prompt"].as_str().unwrap_or_default().to_string())
+    }
+
+    fn admit_agent_payload(
+        &self,
+        payload: &mut Value,
+        policy: &ResolvedMiddleware,
+    ) -> Result<(), NodeFailure> {
+        let boundary = Boundary::Structured {
+            protected: &["/workspace", "/timeout_secs"],
+            is_valid: &|value| value["prompt"].is_string(),
+        };
+        if self.redactor.protect_json(payload, policy, boundary) {
+            Ok(())
+        } else {
+            Err(NodeFailure::PrivacyBlocked)
         }
     }
 

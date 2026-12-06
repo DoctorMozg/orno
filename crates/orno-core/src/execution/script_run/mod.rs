@@ -32,13 +32,13 @@ use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::Boundary;
 use crate::node::NodeRegistry;
 use crate::pipeline::PipelineSpec;
-use crate::script::{HostCall, HostKind, RunParams, ScriptEvent, ScriptVm};
+use crate::script::{HostCall, HostKind, RunParams, ScriptEvent, ScriptVm, Thrown};
 use call::{CallEnv, CallOutput};
-use tape::Decision;
 pub use tape::{
     CallEntry, CallResult, CallUsage, OnMiss, ReplayTape, ScriptRef, ScriptTape,
     TAPE_FORMAT_VERSION, TapeHeader, TapePhase, TapeRecorder, digest_of, masked_secrets,
 };
+use tape::{Decision, OrderedCall, Publication};
 
 /// Lines of the JS stack kept on `RunFinished.error`.
 const STACK_TAIL_LINES: usize = 8;
@@ -186,7 +186,7 @@ impl ScriptRunner {
             kept_worktrees: Vec::new(),
         };
         match end {
-            End::Script(Ok(mut output)) => {
+            End::Script(Ok(mut output), _) => {
                 if let Some(value) = output.as_mut()
                     && !self
                         .redactor
@@ -204,12 +204,14 @@ impl ScriptRunner {
                     kept_worktrees: Vec::new(),
                 }
             },
-            End::Script(Err(error)) => failure(self.script_failure(error, defaults, metadata_only)),
+            End::Script(Err(error), thrown) => {
+                failure(self.script_failure(error, thrown, defaults, metadata_only))
+            },
             End::Breach(budget_kind) => failure(RunFailure::BudgetExceeded { budget_kind }),
             End::Internal(message) => failure(RunFailure::Internal {
                 message: self.protect_diagnostic(message, defaults, metadata_only),
             }),
-            End::ReplayMiss { node_id, reason } => {
+            End::ReplayMiss(ReplayMiss { node_id, reason }) => {
                 failure(RunFailure::ReplayMiss { node_id, reason })
             },
         }
@@ -218,13 +220,20 @@ impl ScriptRunner {
     fn script_failure(
         &self,
         error: ScriptError,
+        thrown: Option<Thrown>,
         defaults: &ResolvedMiddleware,
         metadata_only: bool,
     ) -> RunFailure {
         match error {
-            ScriptError::Exception { message, stack } => {
-                self.exception(message, &stack, defaults, metadata_only)
-            },
+            ScriptError::Exception { message, stack } => self.exception(
+                ScriptException {
+                    message,
+                    stack,
+                    thrown,
+                },
+                defaults,
+                metadata_only,
+            ),
             ScriptError::Timeout { .. } => RunFailure::BudgetExceeded {
                 budget_kind: BudgetKind::WallClock,
             },
@@ -242,8 +251,7 @@ impl ScriptRunner {
 
     fn exception(
         &self,
-        message: String,
-        stack: &str,
+        exception: ScriptException,
         defaults: &ResolvedMiddleware,
         metadata_only: bool,
     ) -> RunFailure {
@@ -254,19 +262,31 @@ impl ScriptRunner {
         if metadata_only {
             return omitted();
         }
-        let mut message = message;
-        if defaults.pii.is_some()
-            && let Ok(mut thrown @ (Value::Array(_) | Value::Object(_))) =
-                serde_json::from_str::<Value>(&message)
-        {
-            // QuickJS describes structured thrown values as JSON text.
-            if !self
-                .redactor
-                .protect_json(&mut thrown, defaults, Boundary::Content)
-            {
-                return omitted();
+        let ScriptException {
+            mut message,
+            stack,
+            thrown,
+        } = exception;
+        if defaults.pii.is_some() {
+            let (structured, prefix) = match thrown {
+                Some(Thrown::Opaque) => return omitted(),
+                Some(Thrown::Json(value)) => (Some(value), "thrown non-error value: "),
+                None => (
+                    serde_json::from_str::<Value>(&message)
+                        .ok()
+                        .filter(|value| value.is_array() || value.is_object()),
+                    "",
+                ),
+            };
+            if let Some(mut value) = structured {
+                if !self
+                    .redactor
+                    .protect_json(&mut value, defaults, Boundary::Content)
+                {
+                    return omitted();
+                }
+                message = format!("{prefix}{value}");
             }
-            message = thrown.to_string();
         }
         let mut detail = json!({ "message": message, "stack": stack });
         if !self
@@ -304,23 +324,34 @@ impl ScriptRunner {
     }
 }
 
+struct ScriptException {
+    message: String,
+    stack: String,
+    thrown: Option<Thrown>,
+}
+
+struct ReplayMiss {
+    node_id: String,
+    reason: String,
+}
+
 /// How the driving loop ended.
 enum End {
-    Script(Result<Option<Value>, ScriptError>),
+    Script(Result<Option<Value>, ScriptError>, Option<Thrown>),
     Breach(BudgetKind),
     Internal(String),
-    ReplayMiss { node_id: String, reason: String },
+    ReplayMiss(ReplayMiss),
 }
 
 impl End {
     /// Why calls still in flight were cut off.
     fn reason(&self) -> String {
         match self {
-            Self::Script(Ok(_)) => "run() returned while the call was in flight".to_string(),
-            Self::Script(Err(_)) => "run() ended with an error".to_string(),
+            Self::Script(Ok(_), _) => "run() returned while the call was in flight".to_string(),
+            Self::Script(Err(_), _) => "run() ended with an error".to_string(),
             Self::Breach(kind) => format!("the run's {kind} budget was exceeded"),
             Self::Internal(_) => "the run failed internally".to_string(),
-            Self::ReplayMiss { .. } => "the recording could not answer a call".to_string(),
+            Self::ReplayMiss(_) => "the recording could not answer a call".to_string(),
         }
     }
 }
@@ -332,10 +363,19 @@ fn stack_tail(stack: &str) -> String {
 }
 
 /// A call whose task is running.
+#[derive(Clone)]
 struct Running {
     node_id: String,
     kind: HostKind,
     metadata: CallMetadata,
+    request_hash: String,
+}
+
+struct CallStart {
+    running: Running,
+    decision: Decision,
+    policy: ResolvedMiddleware,
+    prepared_prompt: Option<Result<String, NodeFailure>>,
 }
 
 /// The mutable state of one run: queue, running tasks, counters.
@@ -357,6 +397,8 @@ struct Driver<'a> {
     running: HashMap<Id, Running>,
     failed: Vec<String>,
     replay: Option<ReplayTape>,
+    publications: VecDeque<Publication>,
+    ordered_calls: HashMap<String, OrderedCall>,
 }
 
 impl<'a> Driver<'a> {
@@ -379,6 +421,10 @@ impl<'a> Driver<'a> {
             plan_value: inputs.plan_value.clone(),
             recorder: inputs.tape.recorder.clone(),
         });
+        let mut replay = inputs.tape.replay.clone();
+        let publications = replay
+            .as_mut()
+            .map_or_else(VecDeque::new, ReplayTape::take_publications);
         Self {
             runner,
             env,
@@ -395,7 +441,9 @@ impl<'a> Driver<'a> {
             tasks: JoinSet::new(),
             running: HashMap::new(),
             failed: Vec::new(),
-            replay: inputs.tape.replay.clone(),
+            replay,
+            publications,
+            ordered_calls: HashMap::new(),
         }
     }
 
@@ -434,15 +482,19 @@ impl<'a> Driver<'a> {
                         return end;
                     }
                 },
-                event = script.next() => match event {
-                    Some(ScriptEvent::Call(call)) => {
-                        if let Some(kind) = self.admit(call) {
-                            script.abort();
-                            return End::Breach(kind);
+                event = script.next_with_throw() => {
+                    let Some(event) = event else {
+                        return End::Internal("the script VM stopped unexpectedly".to_string());
+                    };
+                    match event.event {
+                        ScriptEvent::Call(call) => {
+                            if let Some(kind) = self.admit(call) {
+                                script.abort();
+                                return End::Breach(kind);
+                            }
                         }
-                    },
-                    Some(ScriptEvent::Finished(result)) => return End::Script(result),
-                    None => return End::Internal("the script VM stopped unexpectedly".to_string()),
+                        ScriptEvent::Finished(result) => return End::Script(result, event.thrown),
+                    }
                 },
             }
         }
@@ -476,71 +528,104 @@ impl<'a> Driver<'a> {
         None
     }
 
-    /// Start queued calls while there is room. Starting in queue order,
-    /// here and nowhere else, keeps `node_started` in JS call order and
-    /// makes the replay decision for each call in that same order.
-    /// `Some` when a replay cannot answer a call.
-    ///
-    /// A replayed call settles right here instead of on a task, so replayed
-    /// calls never interleave: each call's events are one block, in call
-    /// order, however the recording was interleaved.
+    /// Start queued calls in JS call order. Legacy and resume hits settle as
+    /// call blocks, while strict replay can use the recording's publications.
     async fn start_ready(&mut self) -> Option<End> {
+        if let Some(end) = self.replay_ready().await {
+            return Some(end);
+        }
         while self.tasks.len() < self.max_parallel
             && let Some(call) = self.pending.pop_front()
         {
-            let node_id = call.node_id();
-            let kind = call.kind;
-            let hash = self.env.request_hash(&call);
-            let (offline, decision) = match self.replay.as_mut() {
-                Some(tape) => (tape.is_offline(), tape.decide(&node_id, &hash)),
-                None => (false, Decision::Live),
+            let CallStart {
+                running,
+                decision,
+                policy,
+                prepared_prompt,
+            } = match self.prepare_call(&call, None) {
+                Ok(start) => start,
+                Err(miss) => return Some(End::ReplayMiss(miss)),
             };
-            if let Decision::Miss(reason) = decision {
-                return Some(End::ReplayMiss { node_id, reason });
-            }
-            tracing::debug!(
-                node.id = %node_id,
-                node.kind = kind.as_str(),
-                call.hash = %hash,
-                replayed = matches!(decision, Decision::Replay(_)),
-                "host call starting"
-            );
-            let policy = self.env.policy(&call);
-            let metadata = match &decision {
-                Decision::Replay(entry) if offline => entry.metadata.clone(),
-                _ => self.env.scrub_metadata(&call.metadata, &policy),
-            };
-            self.runner
-                .sink
-                .record(Event::NodeStarted {
-                    run_id: self.run_id.clone(),
-                    node_id: node_id.clone(),
-                    node_kind: kind.as_str().to_string(),
-                    metadata: metadata.clone(),
-                })
-                .await;
-            let running = Running {
-                node_id: node_id.clone(),
-                kind,
-                metadata: metadata.clone(),
-            };
+            self.start_node(&running).await;
             if let Decision::Replay(entry) = decision {
                 let output = self.env.replay(&entry).await;
-                self.env.record(node_id, hash, metadata, &output);
+                if !self.env.records_order() {
+                    self.env.record(&running, &output);
+                }
                 if let Some(end) = self.settle(&running, call, output).await {
                     return Some(end);
                 }
                 continue;
             }
             let env = Arc::clone(&self.env);
+            let legacy_recording =
+                (env.recorder.is_some() && !env.records_order()).then(|| running.clone());
             let handle = self.tasks.spawn(async move {
-                let output = env.execute(&call, &policy).await;
-                env.record(node_id, hash, metadata, &output);
+                let output = env.execute(&call, &policy, prepared_prompt).await;
+                if let Some(recording) = legacy_recording {
+                    env.record(&recording, &output);
+                }
                 (call, output)
             });
             self.running.insert(handle.id(), running);
         }
         None
+    }
+
+    fn prepare_call(
+        &mut self,
+        call: &HostCall,
+        ordered_node: Option<&str>,
+    ) -> Result<CallStart, ReplayMiss> {
+        let node_id = call.node_id();
+        let policy = self.env.policy(call);
+        let prepared_prompt = self.env.prepare_agent_input(call, &policy);
+        let request_hash = self.env.request_hash(call, prepared_prompt.as_ref());
+        let (offline, decision) = match self.replay.as_mut() {
+            Some(tape) => (
+                tape.is_offline(),
+                tape.decide(&node_id, &request_hash, ordered_node),
+            ),
+            None => (false, Decision::Live),
+        };
+        if let Decision::Miss(reason) = decision {
+            return Err(ReplayMiss { node_id, reason });
+        }
+        tracing::debug!(
+            node.id = %node_id,
+            node.kind = call.kind.as_str(),
+            call.hash = %request_hash,
+            replayed = matches!(decision, Decision::Replay(_)),
+            "host call starting"
+        );
+        let metadata = match &decision {
+            Decision::Replay(entry) if offline => entry.metadata.clone(),
+            _ => self.env.scrub_metadata(&call.metadata, &policy),
+        };
+        let running = Running {
+            node_id,
+            kind: call.kind,
+            metadata,
+            request_hash,
+        };
+        Ok(CallStart {
+            running,
+            decision,
+            policy,
+            prepared_prompt,
+        })
+    }
+
+    async fn start_node(&self, running: &Running) {
+        self.runner
+            .sink
+            .record(Event::NodeStarted {
+                run_id: self.run_id.clone(),
+                node_id: running.node_id.clone(),
+                node_kind: running.kind.as_str().to_string(),
+                metadata: running.metadata.clone(),
+            })
+            .await;
     }
 
     /// Record a finished call and answer the script. `Some` when the call
@@ -572,6 +657,9 @@ impl<'a> Driver<'a> {
         output: CallOutput,
     ) -> Option<End> {
         self.finish_node(running, output.failure.as_ref()).await;
+        if self.env.records_order() {
+            self.env.record(running, &output);
+        }
         if let Some(kind) = self.budget.over_limit() {
             return Some(End::Breach(kind));
         }
@@ -603,19 +691,26 @@ impl<'a> Driver<'a> {
     /// `node_finished`. A call that finished at the same moment keeps its
     /// own outcome.
     async fn cancel_in_flight(&mut self, reason: &str) {
+        self.cancel_ordered(reason).await;
         self.tasks.abort_all();
         while let Some(joined) = self.tasks.join_next_with_id().await {
-            let (id, own_failure) = match joined {
-                Ok((id, (_, output))) => (id, output.failure),
-                Err(error) => (
-                    error.id(),
-                    Some(NodeFailure::Cancelled {
-                        reason: reason.to_string(),
-                    }),
-                ),
-            };
-            if let Some(running) = self.running.remove(&id) {
-                self.finish_node(&running, own_failure.as_ref()).await;
+            match joined {
+                Ok((id, (_, output))) => {
+                    if let Some(running) = self.running.remove(&id) {
+                        self.finish_node(&running, output.failure.as_ref()).await;
+                        if self.env.records_order() {
+                            self.env.record(&running, &output);
+                        }
+                    }
+                },
+                Err(error) => {
+                    if let Some(running) = self.running.remove(&error.id()) {
+                        let failure = NodeFailure::Cancelled {
+                            reason: reason.to_string(),
+                        };
+                        self.finish_node(&running, Some(&failure)).await;
+                    }
+                },
             }
         }
     }

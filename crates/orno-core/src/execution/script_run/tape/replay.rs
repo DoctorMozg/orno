@@ -1,13 +1,14 @@
 //! The reading side of a recording: loads it and decides, call by call,
 //! whether a call is answered from it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
 use crate::error::TapeError;
 use crate::events::Event;
 use crate::util::read_tape;
 
+use super::order::Publication;
 use super::{CallEntry, TAPE_FORMAT_VERSION, TapeHeader, TapeLine, TapePhase};
 
 /// What to do with a call the recording cannot answer.
@@ -35,11 +36,12 @@ pub(crate) enum Decision {
 ///
 /// A call takes the entry with its node id when the request hash agrees,
 /// and otherwise the earliest unused entry with the same hash. Ids count
-/// calls in start order, and a call started after an `await` inside
-/// `Promise.all` gets its id from which sibling finished first, which a
-/// replay does not reproduce. Equal hashes mean equal requests, so either
-/// recorded answer is valid. The driver asks in start order, which is JS
-/// call order. The first call no entry answers is the miss. With `OnMiss::GoLive` the tape is
+/// calls in start order. On a tape without active publication ordering, sibling
+/// completion can differ from the recording. Equal hashes mean equal requests,
+/// so either recorded answer is valid. Configured strict replay with complete
+/// ordering data matches requests against the recorded start positions.
+/// The driver asks in JS call order. The first call no entry answers is the
+/// miss. With `OnMiss::GoLive` the tape is
 /// then closed: that call and every call started after it run live, even
 /// one whose key would still match. A later call may read what the live
 /// one changed, such as a test command run after a rewritten fix, so its
@@ -52,6 +54,7 @@ pub struct ReplayTape {
     /// Keyed by node id, with each entry's line order for tie-breaking.
     calls: HashMap<String, (usize, CallEntry)>,
     run_events: Vec<(TapePhase, Event)>,
+    publications: VecDeque<Publication>,
     on_miss: OnMiss,
     closed: bool,
 }
@@ -68,27 +71,30 @@ impl ReplayTape {
             path: shown.clone(),
             source,
         })?;
-        let header_error = |reason: &str| TapeError::Header {
-            path: shown.clone(),
-            expected: TAPE_FORMAT_VERSION,
-            reason: reason.to_string(),
-        };
         let mut lines = lines.into_iter();
-        let Some(TapeLine::Header(header)) = lines.next() else {
-            return Err(header_error("the first line is not a header"));
-        };
-        if header.format_version != TAPE_FORMAT_VERSION {
-            return Err(header_error(&format!(
-                "it is version {}",
-                header.format_version
-            )));
-        }
+        let header = read_header(lines.next(), &shown)?;
         let mut calls = HashMap::new();
         let mut run_events = Vec::new();
+        let mut capture_order = header.policy_digest.is_some() && on_miss == OnMiss::Fail;
+        let mut positions = Vec::new();
         for (order, line) in lines.enumerate() {
             match line {
-                TapeLine::Call(entry) => {
+                TapeLine::Call(line) => {
+                    let entry = line.entry;
                     let node_id = entry.node_id.clone();
+                    if capture_order
+                        && !line.order.is_some_and(|call_order| {
+                            Publication::collect(
+                                &mut positions,
+                                &node_id,
+                                entry.events.len(),
+                                call_order,
+                            )
+                        })
+                    {
+                        capture_order = false;
+                        positions.clear();
+                    }
                     if calls.insert(node_id.clone(), (order, entry)).is_some() {
                         return Err(TapeError::DuplicateCall {
                             path: shown,
@@ -97,14 +103,20 @@ impl ReplayTape {
                     }
                 },
                 TapeLine::RunEvent(line) => run_events.push((line.phase, line.event)),
-                TapeLine::Header(_) => return Err(header_error("a second header follows")),
+                TapeLine::Header(_) => return Err(header_error(&shown, "a second header follows")),
             }
         }
-        tracing::debug!(calls = calls.len(), "recording loaded");
+        let publications = Publication::schedule(positions);
+        tracing::debug!(
+            calls = calls.len(),
+            ordered_publications = publications.len(),
+            "recording loaded"
+        );
         Ok(Self {
             header,
             calls,
             run_events,
+            publications,
             on_miss,
             closed: false,
         })
@@ -133,14 +145,29 @@ impl ReplayTape {
         matches!(self.on_miss, OnMiss::Fail)
     }
 
+    pub(crate) fn take_publications(&mut self) -> VecDeque<Publication> {
+        std::mem::take(&mut self.publications)
+    }
+
     /// Decide how to answer the call `node_id` with request `hash`.
-    pub(crate) fn decide(&mut self, node_id: &str, hash: &str) -> Decision {
+    pub(crate) fn decide(
+        &mut self,
+        node_id: &str,
+        hash: &str,
+        ordered_node: Option<&str>,
+    ) -> Decision {
         if self.closed {
             return Decision::Live;
         }
-        let own_matches = self.calls.get(node_id).map(|(_, e)| e.request_hash == hash);
+        let recorded_id = ordered_node.unwrap_or(node_id);
+        let own_matches = self
+            .calls
+            .get(recorded_id)
+            .map(|(_, e)| e.request_hash == hash);
         let key = if own_matches == Some(true) {
-            Some(node_id.to_string())
+            Some(recorded_id.to_string())
+        } else if ordered_node.is_some() {
+            None
         } else {
             self.calls
                 .iter()
@@ -163,7 +190,7 @@ impl ReplayTape {
             Some(_) => "its request differs from the recorded one".to_string(),
             None => "the recording has no such call".to_string(),
         };
-        self.calls.remove(node_id);
+        self.calls.remove(recorded_id);
         match self.on_miss {
             OnMiss::Fail => Decision::Miss(reason),
             OnMiss::GoLive => {
@@ -172,5 +199,26 @@ impl ReplayTape {
                 Decision::Live
             },
         }
+    }
+}
+
+fn read_header(line: Option<TapeLine>, path: &str) -> Result<TapeHeader, TapeError> {
+    let Some(TapeLine::Header(header)) = line else {
+        return Err(header_error(path, "the first line is not a header"));
+    };
+    if header.format_version != TAPE_FORMAT_VERSION {
+        return Err(header_error(
+            path,
+            format!("it is version {}", header.format_version),
+        ));
+    }
+    Ok(header)
+}
+
+fn header_error(path: &str, reason: impl Into<String>) -> TapeError {
+    TapeError::Header {
+        path: path.to_string(),
+        expected: TAPE_FORMAT_VERSION,
+        reason: reason.into(),
     }
 }

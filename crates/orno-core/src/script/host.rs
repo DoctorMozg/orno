@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use rquickjs::{Ctx, Exception, Function, Object, Result};
 use serde::Deserialize;
@@ -13,13 +13,13 @@ use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 
 use super::jail::PipelineDir;
-use super::run::{CallRequest, HostKind, RunLink};
+use super::run::{AgentInput, CallRequest, HostKind, RunLink};
 
 /// State behind the host functions. `declared_secrets` is `None` until the
 /// module has loaded, because `export const secrets` cannot be read earlier.
 pub(crate) struct HostState {
     pub(crate) jail: PipelineDir,
-    pub(crate) console: Arc<Mutex<Console>>,
+    pub(crate) console: RefCell<Option<Box<ConsolePolicy>>>,
     pub(crate) declared_secrets: RefCell<Option<Vec<String>>>,
     /// Set while `run()` executes; the only time a host call has somewhere to go.
     pub(crate) run: RefCell<Option<RunLink>>,
@@ -30,14 +30,13 @@ pub(crate) struct HostState {
 pub(crate) fn build_host<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Object<'js>> {
     let host = Object::new(ctx.clone())?;
 
-    let console = Arc::clone(&state.console);
+    let console = Rc::clone(state);
     host.set(
         "log",
         Function::new(ctx.clone(), move |level: String, arguments: String| {
-            console
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .record(level, arguments);
+            if let Some(policy) = console.console.borrow().as_ref() {
+                log_line(&level, &policy.render(&arguments));
+            }
         })?,
     )?;
 
@@ -82,6 +81,7 @@ pub(crate) fn build_host<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<O
 #[derive(Deserialize)]
 struct CallData {
     payload: Value,
+    agent_input: Option<AgentInput>,
     #[serde(flatten)]
     metadata: CallMetadata,
 }
@@ -112,8 +112,19 @@ fn dispatch_function<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Funct
                     ));
                 },
             };
-            let CallData { payload, metadata } = serde_json::from_str(&data)
+            let CallData {
+                mut payload,
+                mut agent_input,
+                metadata,
+            } = serde_json::from_str(&data)
                 .map_err(|e| Exception::throw_message(&ctx, &format!("host call payload: {e}")))?;
+            if let Some(input) = agent_input.as_mut() {
+                let prompt = payload["prompt"].as_str().ok_or_else(|| {
+                    Exception::throw_message(&ctx, "agent input requires a prompt")
+                })?;
+                input.prompt = prompt.to_string();
+                payload["prompt"] = Value::String(input.fence(prompt, &input.json));
+            }
             link.call(
                 id,
                 CallRequest {
@@ -122,6 +133,7 @@ fn dispatch_function<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Funct
                     seq,
                     payload,
                     metadata,
+                    agent_input,
                 },
             );
             Ok(())
@@ -129,52 +141,13 @@ fn dispatch_function<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Funct
     )
 }
 
-const MAX_PENDING_CONSOLE_BYTES: usize = 1024 * 1024;
 const OMITTED_ARGUMENT: &str = "[console argument omitted by privacy policy]";
-
-#[derive(Default)]
-pub(crate) struct Console {
-    pending: Vec<(String, String)>,
-    pending_bytes: usize,
-    dropped: usize,
-    policy: Option<ConsolePolicy>,
-}
 
 pub(crate) struct ConsolePolicy {
     pub(crate) middleware: ResolvedMiddleware,
     pub(crate) redactor: Arc<Redactor>,
     /// There is agent-only privacy and no single policy for a shared log.
     pub(crate) metadata_only: bool,
-}
-
-impl Console {
-    fn record(&mut self, level: String, arguments: String) {
-        if let Some(policy) = &self.policy {
-            log_line(&level, &policy.render(&arguments));
-        } else {
-            let bytes = level.len() + arguments.len() + size_of::<(String, String)>();
-            if bytes <= MAX_PENDING_CONSOLE_BYTES - self.pending_bytes {
-                self.pending_bytes += bytes;
-                self.pending.push((level, arguments));
-            } else {
-                self.dropped += 1;
-            }
-        }
-    }
-
-    pub(crate) fn admit(&mut self, policy: ConsolePolicy) -> bool {
-        if self.policy.is_some() {
-            return false;
-        }
-        for (level, arguments) in self.pending.drain(..) {
-            log_line(&level, &policy.render(&arguments));
-        }
-        if self.dropped > 0 {
-            tracing::debug!(records = self.dropped, "pending JS console limit exceeded");
-        }
-        self.policy = Some(policy);
-        true
-    }
 }
 
 #[derive(Deserialize)]

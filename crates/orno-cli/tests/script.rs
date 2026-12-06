@@ -120,7 +120,7 @@ fn missing_declared_env_names_the_variable() {
 }
 
 #[test]
-fn undeclared_env_access_fails_naming_the_variable() {
+fn undeclared_env_access_fails_without_naming_the_variable() {
     orno()
         .args([
             "validate",
@@ -130,7 +130,8 @@ fn undeclared_env_access_fails_naming_the_variable() {
         ])
         .assert()
         .failure()
-        .stderr(contains("OTHER").and(contains("not declared")));
+        .stderr(contains("pipeline plan() failed (JavaScript exception)"))
+        .stderr(contains("OTHER").not());
 }
 
 #[test]
@@ -164,7 +165,9 @@ fn import_outside_the_pipeline_directory_is_rejected() {
         .args(["validate", &fixture("invalid/import_escape.js")])
         .assert()
         .failure()
-        .stderr(contains("../valid/lib/policy.js").and(contains("outside the pipeline directory")));
+        .stderr(contains("module import rejected"))
+        .stderr(contains("check allowed imports and the pipeline directory"))
+        .stderr(contains("../valid/lib/policy.js").not());
 }
 
 #[test]
@@ -182,7 +185,8 @@ fn undeclared_secret_is_rejected() {
         .args(["validate", &fixture("invalid/undeclared_secret.js")])
         .assert()
         .failure()
-        .stderr(contains("MISSING").and(contains("not declared")));
+        .stderr(contains("pipeline plan() failed (JavaScript exception)"))
+        .stderr(contains("MISSING").not());
 }
 
 #[test]
@@ -221,12 +225,13 @@ fn file_tool_without_roots_is_rejected() {
 }
 
 #[test]
-fn a_throwing_plan_reports_its_message() {
+fn a_throwing_plan_reports_its_phase_and_category() {
     orno()
         .args(["plan", &fixture("invalid/throws.js")])
         .assert()
         .failure()
-        .stderr(contains("plan blew up"));
+        .stderr(contains("pipeline plan() failed (JavaScript exception)"))
+        .stderr(contains("plan blew up").not());
 }
 
 #[test]
@@ -664,6 +669,174 @@ export async function run() {}
         .stderr(contains("opaque-unresolved-payload").count(1));
 }
 
+fn assert_private_fatal_startup(module_load: &str, plan: &str, phase: &str) {
+    let source = r#"
+export const env = ["ORNO_FATAL_STARTUP_EFFECT"];
+function fatal() {
+  const error = new Error("opaque-fatal-startup-message");
+  error.stack = "opaque-fatal-startup-stack";
+  throw error;
+}
+console.warn("opaque-fatal-startup-module-console");
+MODULE_LOAD
+export function plan(ctx) {
+  console.error("opaque-fatal-startup-plan-console");
+  PLAN_BODY
+  return {
+    budget: { max_agent_calls: 1, max_cmd_calls: 1, timeout_secs: 60 },
+    commands: { mark: { argv: ["touch", ctx.env.ORNO_FATAL_STARTUP_EFFECT] } },
+  };
+}
+export async function run(ctx) { await ctx.cmd.mark(); }
+"#;
+    let source = source
+        .replace("MODULE_LOAD", module_load)
+        .replace("PLAN_BODY", plan);
+    let (dir, path) = write_script("opaque-fatal-startup-path.js", &source);
+    let tape = dir.path().join("startup.ndjson");
+    let effect = dir.path().join("effect");
+
+    let result = traced_script("run", &path)
+        .env("ORNO_FATAL_STARTUP_EFFECT", &effect)
+        .arg("--record")
+        .arg(&tape)
+        .assert()
+        .code(1)
+        .stdout(predicates::str::is_empty())
+        .stderr(contains("opaque-fatal-startup-").not())
+        .stderr(contains("\"js.level\"").not());
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    let terminal: Vec<_> = stderr
+        .lines()
+        .filter(|line| !line.starts_with('{'))
+        .collect();
+    let expected = format!("error: pipeline {phase} failed (JavaScript exception)");
+    assert_eq!(terminal, [expected.as_str()]);
+    assert!(!tape.exists(), "fatal startup created a recording");
+    assert!(!effect.exists(), "fatal startup ran a command");
+}
+
+#[test]
+fn module_exception_reports_safe_startup_metadata_before_recording() {
+    assert_private_fatal_startup("fatal();", "", "module load");
+}
+
+#[test]
+fn plan_exception_reports_safe_startup_metadata_before_recording() {
+    assert_private_fatal_startup("", "fatal();", "plan()");
+}
+
+#[test]
+fn console_preserves_late_startup_records_above_the_old_pending_limit() {
+    let (_dir, path) = write_script(
+        "pipeline.js",
+        r#"
+for (let i = 0; i < 16; i++) {
+  console.log(`startup-${i}-`.padEnd(65472, "x"));
+}
+console.debug("late-load", "y".repeat(512));
+export function plan() {
+  console.warn("late-plan", "z".repeat(512));
+  return { budget: { max_agent_calls: 1, timeout_secs: 60 }, middleware: { pii: false } };
+}
+export async function run() { console.info("run-after-startup"); }
+"#,
+    );
+    let result = traced_script("run", &path).assert().success();
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    let rows = console_rows(&stderr);
+    let messages: Vec<_> = rows
+        .iter()
+        .map(|row| row["fields"]["message"].as_str().expect("console message"))
+        .collect();
+    let late_load = format!("late-load {}", "y".repeat(512));
+    let late_plan = format!("late-plan {}", "z".repeat(512));
+    assert!(
+        messages.contains(&late_load.as_str()),
+        "late load record lost"
+    );
+    assert!(
+        messages.contains(&late_plan.as_str()),
+        "late plan record lost"
+    );
+    assert_eq!(rows.len(), 19);
+    for (i, message) in messages[..16].iter().enumerate() {
+        let prefix = format!("startup-{i}-");
+        let body = message
+            .strip_prefix(&prefix)
+            .expect("startup record in order");
+        assert_eq!(message.len(), 65_472);
+        assert!(body.bytes().all(|byte| byte == b'x'));
+    }
+    assert_eq!(
+        messages[16..],
+        [late_load.as_str(), late_plan.as_str(), "run-after-startup"]
+    );
+    for (row, (js_level, level)) in
+        rows[16..]
+            .iter()
+            .zip([("debug", "DEBUG"), ("warn", "WARN"), ("info", "INFO")])
+    {
+        assert_eq!(row["fields"]["js.level"], js_level);
+        assert_eq!(row["level"], level);
+    }
+}
+
+#[test]
+fn console_protects_object_shaped_custom_serialization_and_keeps_safe_siblings() {
+    let source = r#"
+function logObject(log, stage) {
+  const value = {
+    private_value: `opaque-custom-console-${stage}`,
+    toJSON() { return { representation: [this.private_value] }; },
+  };
+  log(`visible-custom-${stage}`, value, "visible-tail");
+}
+logObject(console.debug, "load");
+export function plan() {
+  logObject(console.warn, "plan");
+  return { budget: { max_agent_calls: 1, timeout_secs: 60 }, middleware: { pii: CONSOLE_PII } };
+}
+export async function run() { logObject(console.error, "run"); }
+"#;
+    for (pii, privacy_active) in [(CONSOLE_FIELD_RULE, true), ("false", false)] {
+        let (_dir, path) = write_script("pipeline.js", &source.replace("CONSOLE_PII", pii));
+        let result = traced_script("run", &path).assert().success();
+        let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+        let stdout = String::from_utf8_lossy(&result.get_output().stdout);
+        let rows = console_rows(&stderr);
+        assert_eq!(rows.len(), 3, "{stderr}");
+        assert!(!stdout.contains("opaque-custom-console-"), "{stdout}");
+        for (row, (stage, js_level, level)) in rows.iter().zip([
+            ("load", "debug", "DEBUG"),
+            ("plan", "warn", "WARN"),
+            ("run", "error", "ERROR"),
+        ]) {
+            assert_eq!(row["fields"]["js.level"], js_level);
+            assert_eq!(row["level"], level);
+            let message = row["fields"]["message"].as_str().expect("console message");
+            let canary = format!("opaque-custom-console-{stage}");
+            if privacy_active {
+                assert!(!stderr.contains(&canary), "{stderr}");
+                assert_eq!(
+                    message,
+                    format!(
+                        "visible-custom-{stage} [console argument omitted by privacy policy] visible-tail"
+                    )
+                );
+            } else {
+                assert_eq!(
+                    message,
+                    format!(
+                        r#"visible-custom-{stage} {{"representation":["{canary}"]}} visible-tail"#
+                    )
+                );
+                assert_eq!(stderr.matches(canary.as_str()).count(), 1, "{stderr}");
+            }
+        }
+    }
+}
+
 #[test]
 fn console_withholds_load_and_plan_messages_when_tape_admission_fails() {
     let (dir, path) = write_script(
@@ -853,4 +1026,87 @@ export async function run() {
         end["error"]["stack_tail"],
         "pipeline frame for [REDACTED:EMAIL]"
     );
+}
+
+#[test]
+fn run_reports_the_legacy_primitive_throw_with_privacy_disabled() {
+    let (_dir, path) = write_script(
+        "pipeline.js",
+        r#"
+export function plan() {
+  return { budget: { max_agent_calls: 1, timeout_secs: 60 }, middleware: { pii: false } };
+}
+export async function run() { throw "primitive throw fixture"; }
+"#,
+    );
+    let expected = "thrown non-error value: primitive throw fixture";
+    let result = traced_script("run", &path)
+        .assert()
+        .code(1)
+        .stderr(contains(format!("run failed: run() threw: {expected}")));
+    let events = envelopes(&result.get_output().stdout);
+    let end = last_event(&events);
+    assert_eq!(end["type"], "run_finished");
+    assert_eq!(end["ok"], false);
+    assert_eq!(end["error"]["kind"], "exception");
+    assert_eq!(end["error"]["message"], expected);
+    assert_eq!(end["error"]["stack_tail"], "");
+}
+
+const STRUCTURED_THROW_SCRIPT: &str = r#"
+export function plan() {
+  return { budget: { max_agent_calls: 1, timeout_secs: 60 }, middleware: { pii: {
+    fields: [{ id: "private-exception", pointer: "/private_value", action: "THROW_ACTION" }],
+  } } };
+}
+export async function run() {
+  throw { private_value: "opaque-structured-throw", sibling: "visible-structured-throw" };
+}
+"#;
+
+#[test]
+fn run_applies_field_privacy_to_structured_thrown_values() {
+    let (_dir, path) = write_script(
+        "pipeline.js",
+        &STRUCTURED_THROW_SCRIPT.replace("THROW_ACTION", "redact"),
+    );
+    let result = traced_script("run", &path)
+        .assert()
+        .code(1)
+        .stderr(contains("visible-structured-throw").and(contains("[REDACTED:FIELD]")))
+        .stderr(contains("opaque-structured-throw").not())
+        .stdout(contains("opaque-structured-throw").not());
+    let events = envelopes(&result.get_output().stdout);
+    let end = last_event(&events);
+    assert_eq!(end["type"], "run_finished");
+    assert_eq!(end["ok"], false);
+    assert_eq!(end["error"]["kind"], "exception");
+    assert_eq!(end["error"]["stack_tail"], "");
+    let message = end["error"]["message"]
+        .as_str()
+        .expect("exception diagnostic");
+    assert!(message.contains("visible-structured-throw"), "{message}");
+    assert!(message.contains("[REDACTED:FIELD]"), "{message}");
+}
+
+#[test]
+fn run_reports_only_safe_exception_metadata_when_a_thrown_field_is_blocked() {
+    let (_dir, path) = write_script(
+        "pipeline.js",
+        &STRUCTURED_THROW_SCRIPT.replace("THROW_ACTION", "block"),
+    );
+    let diagnostic = "script exception details omitted by privacy policy";
+    let result = traced_script("run", &path)
+        .assert()
+        .code(1)
+        .stderr(contains(format!("run failed: run() threw: {diagnostic}")))
+        .stderr(contains("-structured-throw").not())
+        .stdout(contains("-structured-throw").not());
+    let events = envelopes(&result.get_output().stdout);
+    let end = last_event(&events);
+    assert_eq!(end["type"], "run_finished");
+    assert_eq!(end["ok"], false);
+    assert_eq!(end["error"]["kind"], "exception");
+    assert_eq!(end["error"]["message"], diagnostic);
+    assert_eq!(end["error"]["stack_tail"], "");
 }
