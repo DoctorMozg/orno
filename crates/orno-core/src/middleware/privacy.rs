@@ -652,6 +652,12 @@ impl<'rules, 'policy> Evaluation<'rules, 'policy> {
         spans: &mut TextSpans,
     ) -> Result<(), BlockReason> {
         for found in LUHN_CANDIDATE.find_iter(text) {
+            // Spaces alone cannot establish separate fields within a valid
+            // grouped identifier. Mask that whole span before considering parts.
+            if valid_luhn_span(text, found.range()) {
+                self.span(rule, EntityType::Luhn, found.range(), spans)?;
+                continue;
+            }
             let mut group_start = found.start();
             let mut start = group_start;
             // A complete contiguous match can stand on its own at a space.
@@ -959,7 +965,8 @@ mod tests {
     #[rstest]
     #[case::leading_field("202406 4111111111111111", "202406 [REDACTED:LUHN]", 1)]
     #[case::trailing_field("4111111111111111 202406", "[REDACTED:LUHN] 202406", 1)]
-    #[case::joined_checksum("00 4111111111111111", "00 [REDACTED:LUHN]", 1)]
+    #[case::joined_checksum("00 4111111111111111", "[REDACTED:LUHN]", 1)]
+    #[case::delimited_fields("00, 4111111111111111", "00, [REDACTED:LUHN]", 1)]
     #[case::two_tokens(
         "4111111111111111 4111111111111111",
         "[REDACTED:LUHN] [REDACTED:LUHN]",
@@ -970,7 +977,7 @@ mod tests {
         "[REDACTED:LUHN] [REDACTED:LUHN]",
         2
     )]
-    fn luhn_retains_independent_numeric_fields(
+    fn luhn_selects_complete_matches(
         #[case] fixture: &str,
         #[case] expected: &str,
         #[case] count: usize,
