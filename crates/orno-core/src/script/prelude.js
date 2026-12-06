@@ -4,7 +4,7 @@
 // receive.
 (host, cfg, isProxy) => {
   const stringify = JSON.stringify;
-  const string = String;
+  const apply = Reflect.apply;
   const { create, getOwnPropertyDescriptor, getOwnPropertyNames, getPrototypeOf, hasOwn, keys, setPrototypeOf } = Object;
   const objectPrototype = Object.prototype;
   const arrayPrototype = Array.prototype;
@@ -55,6 +55,12 @@
   };
 
   const jsonSnapshot = (value) => {
+    // The legacy serializer can change between input, display and dispatch.
+    const jsonObject = JSON;
+    const serializer = jsonObject.stringify;
+    if (serializer !== stringify) {
+      return { json: apply(serializer, jsonObject, [value]), inspectable: false };
+    }
     let plain;
     try {
       const copy = plainSnapshot(value, new Ancestors());
@@ -68,7 +74,7 @@
     } catch {
       // Protected consumers must not inspect a replacement produced by user code.
     }
-    const json = stringify(value);
+    const json = apply(serializer, jsonObject, [value]);
     return { json, inspectable: json !== undefined && json === plain };
   };
 
@@ -77,13 +83,13 @@
     try {
       const { json, inspectable } = jsonSnapshot(v);
       if (json !== undefined) {
-        return { kind: inspectable ? "json" : "opaque", value: json };
+        return { kind: inspectable ? "json" : "opaque", value: typeof json === "string" ? json : String(json) };
       }
     } catch {
       // Preserve the legacy fallback for cyclic objects when privacy is off.
     }
     try {
-      return { kind: "opaque", value: string(v) };
+      return { kind: "opaque", value: String(v) };
     } catch {
       return { kind: "opaque", value: "[unprintable value]" };
     }
@@ -229,7 +235,7 @@
       const id = ++nextCall;
       pending.set(id, { resolve, reject });
       try {
-        host.dispatch(id, kind, name, seq, stringify({ payload, phase, label }), inputJson);
+        host.dispatch(id, kind, name, seq, JSON.stringify({ payload, phase, label }), inputJson);
       } catch (e) {
         pending.delete(id);
         reject(e);
@@ -265,6 +271,7 @@
     if (o.input !== undefined) {
       const { json, inspectable } = jsonSnapshot(o.input);
       if (json === undefined) throw new TypeError(`${where}: input is not JSON-serializable`);
+      if (typeof json !== "string") throw new TypeError("fence(text) needs a string");
       const tag = fenceTag();
       // Serialization hooks see the same fenced prompt as in the legacy payload.
       text = `${prompt}\n\n${fenceWithTag(json, tag)}`;

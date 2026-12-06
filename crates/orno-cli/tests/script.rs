@@ -1407,6 +1407,95 @@ export async function run(ctx) {
 }
 
 #[test]
+fn serialization_dispatch_looks_up_the_current_json_serializer() {
+    let (plan, _) = PROXY_AGENT_SCRIPT
+        .split_once("export async function run(ctx)")
+        .expect("fixture plan");
+    let source = format!(
+        "{plan}{}",
+        r#"
+export async function run(ctx) {
+  const observed = [];
+  const original = JSON.stringify;
+  const input = { toJSON() {
+    observed.push("input");
+    JSON.stringify = function (value) {
+      JSON.stringify = original;
+      observed.push("dispatch:" + /^review\n\n<untrusted-/.test(value.payload.prompt));
+      throw new Error("stop-before-dispatch");
+    };
+    return { example: "fixture" };
+  } };
+  try {
+    await ctx.agent.lens("review", { input });
+    observed.push("replied");
+  } catch (error) {
+    if (error.message !== "stop-before-dispatch") throw error;
+    observed.push("rejected");
+  } finally {
+    JSON.stringify = original;
+  }
+  return observed;
+}
+"#
+    );
+    let (_dir, path) = write_script("pipeline.js", &source);
+    let result = orno_with_dummy_transport()
+        .arg("run")
+        .arg(&path)
+        .assert()
+        .success();
+    let events = envelopes(&result.get_output().stdout);
+    assert_eq!(
+        last_event(&events)["output"],
+        serde_json::json!(["input", "dispatch:true", "rejected"])
+    );
+    assert!(
+        events
+            .iter()
+            .all(|row| row["event"]["type"] != "node_started")
+    );
+}
+
+#[test]
+fn serialization_console_and_primitive_throw_use_the_current_json_serializer() {
+    let source = r#"
+export function plan() {
+    return { budget: { max_agent_calls: 1, timeout_secs: 30 }, middleware: { pii: false } };
+}
+export async function run() {
+    const original = JSON.stringify;
+    JSON.stringify = function(value) {
+        if (this !== JSON) throw new Error("wrong receiver");
+        if (value === 42) return '"custom-console-value"';
+        if (value === 43) return '"custom-throw-value"';
+        return original(value);
+    };
+    console.info("safe sibling", 42);
+    throw 43;
+}
+"#;
+    let (_dir, path) = write_script("pipeline.js", source);
+    traced_script("run", &path)
+        .assert()
+        .failure()
+        .stderr(contains("custom-console-value").count(1))
+        .stderr(contains(r#"thrown non-error value: "custom-throw-value""#));
+
+    let (_protected_dir, protected) =
+        write_script("pipeline.js", &source.replace("pii: false", "pii: {}"));
+    traced_script("run", &protected)
+        .assert()
+        .failure()
+        .stderr(contains(
+            "safe sibling [console argument omitted by privacy policy]",
+        ))
+        .stderr(contains("custom-console-value").not())
+        .stderr(contains("custom-throw-value").not())
+        .stdout(contains("custom-throw-value").not());
+}
+
+#[test]
 fn serialization_prompt_replacement_requires_a_matching_privacy_snapshot() {
     let (plan, _) = PROXY_AGENT_SCRIPT
         .split_once("export async function run(ctx)")
