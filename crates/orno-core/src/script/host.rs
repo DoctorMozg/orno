@@ -117,22 +117,20 @@ fn dispatch_function<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Funct
                     ));
                 },
             };
-            let CallData {
-                mut payload,
-                metadata,
-            } = serde_json::from_str(&data)
+            let CallData { payload, metadata } = serde_json::from_str(&data)
                 .map_err(|e| Exception::throw_message(&ctx, &format!("host call payload: {e}")))?;
             let mut agent_input = input_json
                 .as_deref()
                 .map(serde_json::from_str::<AgentInput>)
                 .transpose()
                 .map_err(|e| Exception::throw_message(&ctx, &format!("host agent input: {e}")))?;
-            if let Some(input) = agent_input.as_mut() {
-                let prompt = payload["prompt"].as_str().ok_or_else(|| {
-                    Exception::throw_message(&ctx, "agent input requires a prompt")
-                })?;
-                input.prompt = prompt.to_string();
-                payload["prompt"] = Value::String(input.fence(prompt, &input.json));
+            if let Some(input) = agent_input.as_mut()
+                && input.inspectable
+            {
+                // A dispatch serialization hook can replace the rendered prompt.
+                // An unrelated snapshot cannot establish its structured shape.
+                let expected = input.fence(&input.prompt, &input.json);
+                input.inspectable = payload["prompt"].as_str() == Some(expected.as_str());
             }
             link.call(
                 id,

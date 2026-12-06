@@ -69,7 +69,6 @@ pub(crate) struct AgentInput {
     pub(crate) json: String,
     pub(crate) inspectable: bool,
     tag: String,
-    #[serde(skip)]
     pub(crate) prompt: String,
 }
 

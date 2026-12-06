@@ -150,10 +150,10 @@
 
   const hex8 = () => Math.floor(rand() * 4294967296).toString(16).padStart(8, "0");
   const fenceTag = () => `untrusted-${hex8()}${hex8()}`;
+  const fenceWithTag = (text, tag) => `<${tag}>\n${text}\n</${tag}>`;
   host.fence = (text) => {
     if (typeof text !== "string") throw new TypeError("fence(text) needs a string");
-    const tag = fenceTag();
-    return `<${tag}>\n${text}\n</${tag}>`;
+    return fenceWithTag(text, fenceTag());
   };
 
   const makeCtx = (env, runId) => {
@@ -261,14 +261,17 @@
     const o = checkOpts(where, opts, ["input", "timeout_secs", "workspace"]);
     const workspace = checkWorkspace(where, o.workspace);
     let inputJson;
+    let text = prompt;
     if (o.input !== undefined) {
       const { json, inspectable } = jsonSnapshot(o.input);
       if (json === undefined) throw new TypeError(`${where}: input is not JSON-serializable`);
-      // Keep snapshot metadata out of the legacy payload traversal.
-      inputJson = `{"json":${stringify(json)},"inspectable":${inspectable},"tag":${stringify(fenceTag())}}`;
+      const tag = fenceTag();
+      // Serialization hooks see the same fenced prompt as in the legacy payload.
+      text = `${prompt}\n\n${fenceWithTag(json, tag)}`;
+      inputJson = `{"json":${stringify(json)},"inspectable":${inspectable},"tag":${stringify(tag)},"prompt":${stringify(prompt)}}`;
     }
     // Input serialization can change an option before dispatch.
-    const payload = { prompt, timeout_secs: o.timeout_secs, workspace };
+    const payload = { prompt: text, timeout_secs: o.timeout_secs, workspace };
     return dispatch("agent", name, payload, o, inputJson);
   };
 
@@ -346,12 +349,17 @@
   const describe = (error) => {
     try {
       if (error instanceof Error) {
-        const { name, message, stack } = error;
+        const name = error.name;
+        const label = name === "Error" ? name : error.name;
+        const prefix = name === "Error" ? "" : `${label}: `;
+        const message = error.message;
+        const detail = `${prefix}${message}`;
+        const stack = error.stack;
         return {
-          message: name === "Error" ? String(message) : `${name}: ${message}`,
+          message: detail,
           stack: String(stack ?? ""),
-          opaque_throw: isProxy(error) || typeof name !== "string" || typeof message !== "string" ||
-            (stack != null && typeof stack !== "string"),
+          opaque_throw: isProxy(error) || typeof name !== "string" || typeof label !== "string" ||
+            typeof message !== "string" || (stack != null && typeof stack !== "string"),
         };
       }
     } catch {

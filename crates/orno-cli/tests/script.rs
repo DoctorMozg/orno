@@ -1360,6 +1360,146 @@ fn assert_legacy_agent_input(script: &str) {
 }
 
 #[test]
+fn serialization_dispatch_hook_observes_the_fenced_prompt() {
+    let (plan, _) = PROXY_AGENT_SCRIPT
+        .split_once("export async function run(ctx)")
+        .expect("fixture plan");
+    let source = format!(
+        "{plan}{}",
+        r#"
+export async function run(ctx) {
+  const observed = [];
+  const input = { toJSON(key) {
+    observed.push("input:" + key);
+    Object.prototype.toJSON = function (key) {
+      delete Object.prototype.toJSON;
+      observed.push("dispatch:" + key + ":" +
+        /^review\n\n<untrusted-/.test(this.payload.prompt));
+      throw new Error("stop-before-dispatch");
+    };
+    return { example: "fixture" };
+  } };
+  try {
+    await ctx.agent.lens("review", { input, timeout_secs: 5 });
+  } catch (error) {
+    if (error.message !== "stop-before-dispatch") throw error;
+  }
+  return observed;
+}
+"#
+    );
+    let (_dir, path) = write_script("pipeline.js", &source);
+    let result = orno_with_dummy_transport()
+        .arg("run")
+        .arg(&path)
+        .assert()
+        .success();
+    let events = envelopes(&result.get_output().stdout);
+    assert_eq!(
+        last_event(&events)["output"],
+        serde_json::json!(["input:", "dispatch::true"])
+    );
+    assert!(
+        events
+            .iter()
+            .all(|row| row["event"]["type"] != "node_started")
+    );
+}
+
+#[test]
+fn serialization_prompt_replacement_requires_a_matching_privacy_snapshot() {
+    let (plan, _) = PROXY_AGENT_SCRIPT
+        .split_once("export async function run(ctx)")
+        .expect("fixture plan");
+    for pii in ["false", "{}"] {
+        let plan = plan.replace("pii: false", &format!("pii: {pii}"));
+        let source = format!(
+            "{plan}{}",
+            r#"
+export async function run(ctx) {
+  let phaseReads = 0;
+  await ctx.agent.lens("review", {
+    input: { safe: "fixture" },
+    get phase() {
+      if (++phaseReads === 3) {
+        Object.prototype.toJSON = function () {
+          delete Object.prototype.toJSON;
+          this.payload.prompt = "replacement prompt";
+          return this;
+        };
+      }
+      return "Review";
+    },
+  });
+}
+"#
+        );
+        let (_dir, path) = write_script("pipeline.js", &source);
+        let output = orno_with_dummy_transport()
+            .arg("run")
+            .arg(&path)
+            .output()
+            .expect("run the pipeline");
+        let events = envelopes(&output.stdout);
+        let request = events
+            .iter()
+            .map(|row| &row["event"])
+            .find(|event| event["type"] == "llm_request_started");
+        if pii == "false" {
+            assert!(output.status.success());
+            assert_eq!(
+                request.expect("model request")["prompt_excerpt"],
+                "replacement prompt"
+            );
+        } else {
+            assert!(!output.status.success());
+            assert!(request.is_none());
+            assert!(
+                events
+                    .iter()
+                    .any(|row| row["event"]["failure"]["kind"] == "privacy_blocked")
+            );
+        }
+    }
+}
+
+#[test]
+fn serialization_error_proxy_preserves_legacy_getter_order() {
+    let (_dir, path) = write_script(
+        "pipeline.js",
+        r#"
+export function plan() {
+  return { budget: { max_agent_calls: 1, timeout_secs: 30 }, middleware: { pii: false } };
+}
+export async function run() {
+  let reads = 0;
+  throw new Proxy(new TypeError("fixture"), {
+    get(target, key) {
+      console.info("exception-get-" + String(key));
+      if (key === "name") return "Fixture" + ++reads;
+      return Reflect.get(target, key);
+    }
+  });
+}
+"#,
+    );
+    let result = traced_script("run", &path)
+        .assert()
+        .failure()
+        .stderr(contains("Fixture2: fixture"));
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    let getters: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| {
+            ["name", "message", "stack"]
+                .into_iter()
+                .find(|key| line.contains(&format!("exception-get-{key}")))
+        })
+        .collect();
+    assert_eq!(getters, ["name", "name", "message", "stack"]);
+}
+
+#[test]
 fn serialization_non_error_proxy_throw_preserves_legacy_diagnostic_and_hooks() {
     let script = r#"
 export function plan() {
