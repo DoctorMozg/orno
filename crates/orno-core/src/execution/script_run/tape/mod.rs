@@ -14,6 +14,7 @@
 //!
 //! Resume semantics are on [`ReplayTape`].
 
+mod order;
 mod recorder;
 mod replay;
 
@@ -31,6 +32,7 @@ use crate::middleware::privacy;
 use crate::pipeline::PipelineSpec;
 use crate::util::canonical_json;
 
+pub(super) use order::{OrderedCall, Publication};
 pub(crate) use recorder::FinishedCall;
 pub use recorder::TapeRecorder;
 pub(crate) use replay::Decision;
@@ -233,13 +235,22 @@ pub(crate) struct RunEventLine {
     pub(crate) event: Event,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CallLine {
+    #[serde(flatten)]
+    entry: CallEntry,
+    /// Positions of the start, each call event, and the finish publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    order: Option<Vec<u64>>,
+}
+
 /// One line of a recording.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum TapeLine {
     Header(TapeHeader),
     RunEvent(RunEventLine),
-    Call(CallEntry),
+    Call(CallLine),
 }
 
 /// Replacement for every secret value, for callers that build a script's

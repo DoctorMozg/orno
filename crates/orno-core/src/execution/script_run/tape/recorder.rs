@@ -11,7 +11,9 @@ use crate::error::TapeError;
 use crate::events::{CallMetadata, Event, EventSink};
 use crate::util::TapeFile;
 
-use super::{CallEntry, CallResult, CallUsage, RunEventLine, TapeHeader, TapeLine, TapePhase};
+use super::{
+    CallEntry, CallLine, CallResult, CallUsage, RunEventLine, TapeHeader, TapeLine, TapePhase,
+};
 use crate::events::NodeFailure;
 
 /// Sink decorator that records a run. Hand it the sink events normally go
@@ -20,14 +22,34 @@ pub struct TapeRecorder {
     inner: Arc<dyn EventSink>,
     file: TapeFile,
     state: Mutex<State>,
+    /// Serializes capture and downstream publication together when order is recorded.
+    publication: Option<tokio::sync::Mutex<()>>,
 }
 
 struct State {
     phase: TapePhase,
     /// Events of calls still running, by node id.
-    pending: HashMap<String, Vec<Event>>,
+    pending: HashMap<String, CapturedCall>,
+    next_position: Option<u64>,
     /// First write failure; later writes are skipped and `finish` reports it.
     failed: Option<String>,
+}
+
+#[derive(Default)]
+struct CapturedCall {
+    events: Vec<Event>,
+    positions: Vec<u64>,
+}
+
+impl State {
+    fn capture_call(&mut self, node_id: &str, event: Option<&Event>) {
+        let call = self.pending.entry(node_id.to_string()).or_default();
+        if let Some(position) = &mut self.next_position {
+            call.positions.push(*position);
+            *position += 1;
+        }
+        call.events.extend(event.cloned());
+    }
 }
 
 impl std::fmt::Debug for TapeRecorder {
@@ -62,13 +84,16 @@ impl TapeRecorder {
             source,
         };
         let file = TapeFile::create(path).map_err(io)?;
+        let ordered = header.policy_digest.is_some();
         file.append(&TapeLine::Header(header)).map_err(io)?;
         Ok(Arc::new(Self {
             inner,
             file,
+            publication: ordered.then(|| tokio::sync::Mutex::new(())),
             state: Mutex::new(State {
                 phase: TapePhase::Before,
                 pending: HashMap::new(),
+                next_position: ordered.then_some(0),
                 failed: None,
             }),
         }))
@@ -77,7 +102,7 @@ impl TapeRecorder {
     /// Append the entry of a finished call, with the events captured for it.
     pub(crate) fn complete(&self, call: FinishedCall) {
         let mut state = self.lock();
-        let events = state.pending.remove(&call.node_id).unwrap_or_default();
+        let captured = state.pending.remove(&call.node_id).unwrap_or_default();
         let entry = CallEntry {
             node_id: call.node_id,
             metadata: call.metadata,
@@ -85,9 +110,14 @@ impl TapeRecorder {
             failure: call.failure,
             result: call.result,
             usage: call.usage,
-            events,
+            events: captured.events,
         };
-        self.append(&mut state, &TapeLine::Call(entry));
+        let order = self.records_order().then_some(captured.positions);
+        self.append(&mut state, &TapeLine::Call(CallLine { entry, order }));
+    }
+
+    pub(crate) fn records_order(&self) -> bool {
+        self.publication.is_some()
     }
 
     /// Fsync the recording and report a write that failed along the way.
@@ -108,16 +138,15 @@ impl TapeRecorder {
         let mut state = self.lock();
         match event {
             Event::RunFinished { .. } => state.phase = TapePhase::After,
-            // The driver emits these around every call itself, live or
-            // replayed, and the run's own bookends are not a call's.
-            Event::RunStarted { .. } | Event::NodeStarted { .. } | Event::NodeFinished { .. } => {},
+            Event::RunStarted { .. } => {},
+            Event::NodeStarted { node_id, .. } | Event::NodeFinished { node_id, .. } => {
+                if self.records_order() {
+                    state.capture_call(node_id, None);
+                }
+            },
             other => {
                 if let Some(node_id) = other.node_id() {
-                    state
-                        .pending
-                        .entry(node_id.to_string())
-                        .or_default()
-                        .push(other.clone());
+                    state.capture_call(node_id, Some(other));
                 } else {
                     let line = TapeLine::RunEvent(RunEventLine {
                         phase: state.phase,
@@ -147,6 +176,10 @@ impl TapeRecorder {
 #[async_trait]
 impl EventSink for TapeRecorder {
     async fn record(&self, event: Event) {
+        let _publication = match &self.publication {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         self.capture(&event);
         self.inner.record(event).await;
     }

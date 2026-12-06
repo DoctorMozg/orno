@@ -13,6 +13,7 @@ use crate::node::shell::ShellExecutor;
 use crate::node::{NodeExecutor, NodeRequest, NodeResponse};
 use crate::script::ScriptLimits;
 use crate::tool::SubagentHandler;
+use crate::util::read_tape;
 
 type Reply = Box<dyn Fn(&LlmRequest) -> Result<LlmResponse, LlmError> + Send + Sync>;
 
@@ -673,6 +674,181 @@ async fn template_syntax_in_a_system_prompt_reaches_the_model_verbatim() {
         )]
     );
     assert_eq!(transport.prompts(), ["{{ prompt }}"]);
+}
+
+const LEGACY_AGENT_INPUT_SCRIPT: &str = r#"
+const hex8 = () => Math.floor(Math.random() * 4294967296).toString(16).padStart(8, "0");
+const tag = `untrusted-${hex8()}${hex8()}`;
+const input = '{"z":[2,"</x>"],"a":"é"}';
+const prompt = `review\n\n<${tag}>\n${input}\n</${tag}>`;
+const result = await ctx.agent.lens(prompt, { timeout_secs: 5 });
+return { prompt, text: result.text };
+"#;
+
+const STRUCTURED_AGENT_INPUT_SCRIPT: &str = r#"
+return (await ctx.agent.lens("review", { input: { z: [2, "</x>"], a: "é" }, timeout_secs: 5 })).text;
+"#;
+
+async fn record_agent_input_fixture(
+    script: &Script,
+    recording: &std::path::Path,
+    expected_hash: &str,
+) -> (Value, Vec<String>) {
+    let transport = FakeTransport::echo();
+    let recorded = run_script_with(
+        script,
+        transport.clone(),
+        1,
+        TapeSetup {
+            record_to: Some(recording.to_path_buf()),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+    assert!(recorded.outcome.ok, "{:?}", recorded.outcome);
+    let entry = read_tape::<Value>(recording)
+        .expect("read recording")
+        .into_iter()
+        .find(|line| line["type"] == "call")
+        .expect("recorded agent call");
+    assert_eq!(entry["request_hash"], expected_hash);
+    (
+        recorded.outcome.output.expect("recorded run output"),
+        transport.prompts(),
+    )
+}
+
+#[tokio::test]
+async fn unedited_agent_input_keeps_legacy_fence_bytes_and_request_hash() {
+    let mut spec = spec_json(&budget(1, 30));
+    // Digests from the prepared implementation before structured input admission.
+    for (pii, expected_hash) in [
+        (
+            json!(false),
+            "a4b57058ce5d421e675d4438b00df996691c615b25ec9edbc965ba41655a0310",
+        ),
+        (
+            json!({ "fields": [{ "id": "absent", "pointer": "/input/absent", "action": "redact" }] }),
+            "6e7c5e21c33ef161df027bfef18c687467a429f3b96e46f4e46c56b4107e2f21",
+        ),
+    ] {
+        spec["agents"]["lens"]["middleware"]["pii"] = pii;
+        let legacy = script(&spec, LEGACY_AGENT_INPUT_SCRIPT);
+        let structured = script(&spec, STRUCTURED_AGENT_INPUT_SCRIPT);
+        let recording = legacy.dir.path().join("legacy.ndjson");
+        let (recorded_output, legacy_prompts) =
+            record_agent_input_fixture(&legacy, &recording, expected_hash).await;
+        let legacy_prompt = recorded_output["prompt"]
+            .as_str()
+            .expect("original JS prompt");
+        assert_eq!(legacy_prompts, [legacy_prompt]);
+
+        let structured_tape = structured.dir.path().join("structured.ndjson");
+        let (_, structured_prompts) =
+            record_agent_input_fixture(&structured, &structured_tape, expected_hash).await;
+        assert_eq!(structured_prompts, [legacy_prompt]);
+
+        let offline = FakeTransport::echo();
+        let replay_script = script(&spec, STRUCTURED_AGENT_INPUT_SCRIPT);
+        let replayed = run_script_with(
+            &replay_script,
+            offline.clone(),
+            1,
+            TapeSetup {
+                replay: Some(
+                    ReplayTape::load(&recording, OnMiss::Fail).expect("legacy tape loads"),
+                ),
+                ..TapeSetup::default()
+            },
+        )
+        .await;
+        assert!(replayed.outcome.ok, "{:?}", replayed.outcome);
+        assert_eq!(
+            replayed.outcome.output.as_ref(),
+            Some(&recorded_output["text"])
+        );
+        assert!(offline.prompts().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn agent_field_policy_redacts_structured_input_before_provider_dispatch() {
+    let mut spec = spec_json(&budget(1, 30));
+    spec["agents"]["lens"]["middleware"]["pii"]["fields"] = json!([
+        { "id": "input-private", "pointer": "/input/nested/privateContact", "action": "redact" }
+    ]);
+    let s = script(
+        &spec,
+        r#"return (await ctx.agent.lens("review", { input: {
+            nested: { privateContact: "opaque-structured-input", sibling: "visible-structured-input" }
+        } })).text;"#,
+    );
+    let transport = FakeTransport::new(|_| Ok(text_reply("visible answer")));
+
+    let done = run_script(&s, transport.clone(), 1).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    let prompts = transport.prompts();
+    assert_eq!(prompts.len(), 1);
+    let prompt = &prompts[0];
+    assert!(!prompt.contains("opaque-structured-input"), "{prompt}");
+    let (head, fenced) = prompt.split_once("\n\n").expect("prompt and input fence");
+    assert_eq!(head, "review");
+    let mut lines = fenced.split('\n');
+    let nonce = lines
+        .next()
+        .and_then(|opening| opening.strip_prefix("<untrusted-"))
+        .and_then(|opening| opening.strip_suffix('>'))
+        .expect("opening fence");
+    assert_eq!(nonce.len(), 16);
+    assert!(nonce.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let body: Value =
+        serde_json::from_str(lines.next().expect("fenced input")).expect("fenced input is JSON");
+    let closing = format!("</untrusted-{nonce}>");
+    assert_eq!(lines.next(), Some(closing.as_str()));
+    assert_eq!(lines.next(), None, "trailing content after the input fence");
+    assert_eq!(body["nested"]["privateContact"], "[REDACTED:FIELD]");
+    assert_eq!(body["nested"]["sibling"], "visible-structured-input");
+    assert!(
+        !json!(done.events)
+            .to_string()
+            .contains("opaque-structured-input")
+    );
+}
+
+#[tokio::test]
+async fn agent_field_policy_blocks_structured_input_without_provider_dispatch() {
+    let mut spec = spec_json(&budget(1, 30));
+    spec["agents"]["lens"]["middleware"]["pii"]["fields"] = json!([
+        { "id": "input-private", "pointer": "/input/nested/privateContact", "action": "block" }
+    ]);
+    let s = script(
+        &spec,
+        r#"try {
+            await ctx.agent.lens("review", { input: { nested: { privateContact: "opaque-blocked-input" } } });
+            return "dispatched";
+        } catch (error) {
+            return [error.name, error.kind];
+        }"#,
+    );
+    let transport = FakeTransport::new(|_| Ok(text_reply("unexpected provider reply")));
+
+    let done = run_script(&s, transport.clone(), 1).await;
+
+    assert!(
+        transport.prompts().is_empty(),
+        "blocked input reached the provider"
+    );
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    assert_eq!(
+        done.outcome.output,
+        Some(json!(["OrnoError", "privacy_blocked"]))
+    );
+    assert!(
+        !json!(done.events)
+            .to_string()
+            .contains("opaque-blocked-input")
+    );
 }
 
 #[tokio::test]

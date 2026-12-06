@@ -4,23 +4,74 @@
 // receive.
 (host, cfg) => {
   const stringify = JSON.stringify;
+  const { create, getOwnPropertyDescriptor, getPrototypeOf, keys, setPrototypeOf } = Object;
+  const objectPrototype = Object.prototype;
+  const arrayPrototype = Array.prototype;
+  const isArray = Array.isArray;
+  const plainSnapshot = (value, ancestors) => {
+    if (value === null || typeof value !== "object") return value;
+    const array = isArray(value);
+    const prototype = getPrototypeOf(value);
+    if ((array ? prototype !== arrayPrototype : prototype !== objectPrototype && prototype !== null) ||
+        getOwnPropertyDescriptor(value, "toJSON") || getOwnPropertyDescriptor(objectPrototype, "toJSON") ||
+        (array && getOwnPropertyDescriptor(arrayPrototype, "toJSON")) || ancestors.has(value)) {
+      throw new TypeError("opaque JSON value");
+    }
+    ancestors.add(value);
+    const copy = array ? setPrototypeOf([], null) : create(null);
+    if (array) copy.length = getOwnPropertyDescriptor(value, "length").value;
+    for (const key of keys(value)) {
+      const property = getOwnPropertyDescriptor(value, key);
+      if (!property || !Object.hasOwn(property, "value") ||
+          (array && !(String(key >>> 0) === key && (key >>> 0) < copy.length))) {
+        throw new TypeError("opaque JSON property");
+      }
+      copy[key] = plainSnapshot(property.value, ancestors);
+    }
+    ancestors.delete(value);
+    return copy;
+  };
+
+  const jsonSnapshot = (value) => {
+    let plain;
+    try {
+      plain = stringify(plainSnapshot(value, new Set()));
+    } catch {
+      // Protected consumers must not inspect a replacement produced by user code.
+    }
+    const json = stringify(value);
+    return { json, inspectable: json !== undefined && json === plain };
+  };
+
   const snapshot = (v) => {
     if (typeof v === "string") return { text: v };
     try {
-      const json = stringify(v);
+      const { json, inspectable } = jsonSnapshot(v);
       if (json !== undefined) {
-        // A custom toJSON can render an object as a scalar, losing its fields.
-        if (v !== null && typeof v === "object" && json[0] !== "{" && json[0] !== "[") {
-          return { opaque: json };
-        }
-        return { json };
+        return inspectable ? { json } : { opaque: json };
       }
     } catch {
       // Preserve the legacy fallback for cyclic objects when privacy is off.
     }
-    return { opaque: String(v) };
+    try {
+      return { opaque: String(v) };
+    } catch {
+      return { opaque: "[unprintable value]" };
+    }
   };
-  const logger = (level) => (...args) => host.log(level, stringify(args.map(snapshot)));
+
+  // Keep deferred snapshots in the VM heap so they count toward its memory limit.
+  let pendingConsole = [];
+  const logger = (level) => (...args) => {
+    const record = stringify(args.map(snapshot));
+    if (pendingConsole) pendingConsole.push([level, record]);
+    else host.log(level, record);
+  };
+  const flushConsole = () => {
+    const records = pendingConsole;
+    pendingConsole = undefined;
+    for (const [level, record] of records) host.log(level, record);
+  };
   globalThis.console = Object.freeze({
     log: logger("log"),
     info: logger("info"),
@@ -59,10 +110,11 @@
   };
 
   const hex8 = () => Math.floor(rand() * 4294967296).toString(16).padStart(8, "0");
+  const fenceTag = () => `untrusted-${hex8()}${hex8()}`;
   host.fence = (text) => {
     if (typeof text !== "string") throw new TypeError("fence(text) needs a string");
-    const nonce = hex8() + hex8();
-    return `<untrusted-${nonce}>\n${text}\n</untrusted-${nonce}>`;
+    const tag = fenceTag();
+    return `<${tag}>\n${text}\n</${tag}>`;
   };
 
   const makeCtx = (env, runId) => {
@@ -131,14 +183,14 @@
   const pending = new Map();
   const seqByName = new Map();
   let nextCall = 0;
-  const dispatch = (kind, name, payload, { phase, label }) =>
+  const dispatch = (kind, name, payload, { phase, label }, agent_input) =>
     new Promise((resolve, reject) => {
       const seq = (seqByName.get(name) ?? 0) + 1;
       seqByName.set(name, seq);
       const id = ++nextCall;
       pending.set(id, { resolve, reject });
       try {
-        host.dispatch(id, kind, name, seq, JSON.stringify({ payload, phase, label }));
+        host.dispatch(id, kind, name, seq, stringify({ payload, phase, label, agent_input }));
       } catch (e) {
         pending.delete(id);
         reject(e);
@@ -169,13 +221,11 @@
     if (typeof prompt !== "string") throw new TypeError(`${where}: prompt must be a string`);
     const o = checkOpts(where, opts, ["input", "timeout_secs", "workspace"]);
     const workspace = checkWorkspace(where, o.workspace);
-    let text = prompt;
-    if (o.input !== undefined) {
-      const json = JSON.stringify(o.input);
-      if (json === undefined) throw new TypeError(`${where}: input is not JSON-serializable`);
-      text = `${prompt}\n\n${host.fence(json)}`;
-    }
-    return dispatch("agent", name, { prompt: text, timeout_secs: o.timeout_secs, workspace }, o);
+    const payload = { prompt, timeout_secs: o.timeout_secs, workspace };
+    if (o.input === undefined) return dispatch("agent", name, payload, o);
+    const { json, inspectable } = jsonSnapshot(o.input);
+    if (json === undefined) throw new TypeError(`${where}: input is not JSON-serializable`);
+    return dispatch("agent", name, payload, o, { json, inspectable, tag: fenceTag() });
   };
 
   const cmdCall = (name) => async (args, opts) => {
@@ -250,11 +300,26 @@
   };
 
   const describe = (error) => {
-    if (error instanceof Error) {
-      const message = error.name === "Error" ? error.message : `${error.name}: ${error.message}`;
-      return { message, stack: String(error.stack ?? "") };
+    try {
+      if (error instanceof Error) {
+        const { name, message, stack } = error;
+        return {
+          message: name === "Error" ? String(message) : `${name}: ${message}`,
+          stack: String(stack ?? ""),
+          opaque_throw: typeof name !== "string" || typeof message !== "string" ||
+            (stack != null && typeof stack !== "string"),
+        };
+      }
+    } catch {
+      return { message: "unprintable exception", stack: "", opaque_throw: true };
     }
-    return { message: `thrown non-error value: ${show(error)}`, stack: "" };
+    const { text, json, opaque } = snapshot(error);
+    return {
+      message: `thrown non-error value: ${text ?? json ?? opaque}`,
+      stack: "",
+      thrown_json: json,
+      opaque_throw: opaque !== undefined,
+    };
   };
 
   const finish = (value) => {
@@ -280,5 +345,5 @@
   };
   const takeOutcome = () => outcome;
 
-  return { makeCtx, makeRunCtx, configure, settle, startRun, takeOutcome };
+  return { makeCtx, makeRunCtx, configure, flushConsole, settle, startRun, takeOutcome };
 }
