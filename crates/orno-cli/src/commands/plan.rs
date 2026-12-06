@@ -102,11 +102,7 @@ fn mask_plan_values(redactor: &Redactor, declared: &[String], plan: &mut Value, 
             );
             mask_credentials(redactor, agent, "headers", configured, |_| false);
             if let Some(schema) = agent.get_mut("output_schema") {
-                if configured {
-                    mask_output_schema(redactor, schema);
-                } else {
-                    mask_text(redactor, schema);
-                }
+                mask_output_schema(redactor, schema);
             }
             for pointer in ["/allowed_tools", "/middleware/context_budget/tools"] {
                 if let Some(tools) = agent.pointer_mut(pointer) {
@@ -272,7 +268,9 @@ fn mask_output_schema(redactor: &Redactor, schema: &mut Value) {
     let mut names = BTreeSet::new();
     collect_schema_names(schema, &mut names);
     let aliases = key_aliases(redactor, names);
-    mask_schema_node(redactor, &aliases, schema, false);
+    // Inspect pointer paths against the original, before any keys are renamed.
+    let original = schema.clone();
+    mask_schema_node(redactor, &aliases, schema, &original);
 }
 
 fn collect_schema_names<'a>(value: &'a Value, names: &mut BTreeSet<&'a str>) {
@@ -381,12 +379,12 @@ fn mask_schema_node(
     redactor: &Redactor,
     aliases: &BTreeMap<String, String>,
     schema: &mut Value,
-    property_names: bool,
+    original: &Value,
 ) {
     match schema {
         Value::Array(schemas) => {
             for schema in schemas {
-                mask_schema_node(redactor, aliases, schema, property_names);
+                mask_schema_node(redactor, aliases, schema, original);
             }
         },
         Value::Object(node) => {
@@ -395,20 +393,13 @@ fn mask_schema_node(
                 match keyword.as_str() {
                     "$ref" | "$recursiveRef" | "$dynamicRef" => {
                         if let Value::String(reference) = value {
-                            mask_schema_reference(redactor, aliases, reference);
+                            mask_schema_reference(redactor, aliases, reference, original);
                         }
                     },
                     "required" => mask_names(redactor, aliases, value),
                     "type" | "$schema" => {},
-                    "enum" if property_names => mask_names(redactor, aliases, value),
-                    "const" if property_names => mask_name(redactor, aliases, value),
                     keyword if schema_child(keyword) => {
-                        mask_schema_node(
-                            redactor,
-                            aliases,
-                            value,
-                            property_names || keyword == "propertyNames",
-                        );
+                        mask_schema_node(redactor, aliases, value, original);
                     },
                     keyword if schema_name_map(keyword) => {
                         if let Some(map) = value.as_object_mut() {
@@ -417,15 +408,35 @@ fn mask_schema_node(
                                 if child.is_array() {
                                     mask_names(redactor, aliases, child);
                                 } else {
-                                    mask_schema_node(redactor, aliases, child, false);
+                                    mask_schema_node(redactor, aliases, child, original);
                                 }
                             }
                         }
                     },
-                    _ => redactor.redact_json(value),
+                    _ => mask_schema_data(redactor, aliases, value),
                 }
             }
         },
+        _ => {},
+    }
+}
+
+fn mask_schema_data(redactor: &Redactor, aliases: &BTreeMap<String, String>, value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            rename_keys(map, aliases, |_| true);
+            for child in map.values_mut() {
+                mask_schema_data(redactor, aliases, child);
+            }
+        },
+        Value::Array(values) => {
+            for value in values {
+                mask_schema_data(redactor, aliases, value);
+            }
+        },
+        // Reuse the name alias in exact values, including enum/const definitions
+        // that a propertyNames constraint reaches through a local reference.
+        Value::String(_) => mask_name(redactor, aliases, value),
         _ => {},
     }
 }
@@ -450,37 +461,75 @@ fn mask_schema_reference(
     redactor: &Redactor,
     aliases: &BTreeMap<String, String>,
     reference: &mut String,
+    original: &Value,
 ) {
     let parsed = reference
         .split_once('#')
-        .and_then(|(resource, fragment)| Some((resource, decode_fragment(fragment)?)))
-        .filter(|(_, pointer)| pointer.starts_with('/'));
-    let Some((resource, pointer)) = parsed else {
+        .and_then(|(resource, fragment)| Some((resource, decode_fragment(fragment)?)));
+    let Some((resource, fragment)) = parsed else {
         if let Cow::Owned(masked) = redactor.redact(reference) {
             *reference = masked;
         }
         return;
     };
-    let mut masked = String::new();
-    let mut name_slot = false;
-    for token in pointer[1..].split('/') {
-        masked.push('/');
-        if name_slot {
-            let name = token.replace("~1", "/").replace("~0", "~");
-            if let Some(alias) = aliases.get(&name) {
-                masked.push_str(&alias.replace('~', "~0").replace('/', "~1"));
-            } else {
-                masked.push_str(token);
-            }
-        } else {
-            masked.push_str(token);
-        }
-        name_slot = !name_slot && schema_name_map(token);
-    }
     let masked_resource = redactor.redact(resource);
-    if masked != pointer || matches!(masked_resource, Cow::Owned(_)) {
+    let masked = if let Some(pointer) = fragment.strip_prefix('/') {
+        mask_pointer(redactor, aliases, pointer, original)
+    } else {
+        aliases
+            .get(&fragment)
+            .cloned()
+            .unwrap_or_else(|| redactor.redact(&fragment).into_owned())
+    };
+    if masked != fragment || matches!(masked_resource, Cow::Owned(_)) {
         *reference = format!("{masked_resource}{}", encode_pointer_fragment(&masked));
     }
+}
+
+#[derive(Clone, Copy)]
+enum SchemaPath {
+    Schema,
+    NameMap,
+    Data,
+}
+
+fn mask_pointer(
+    redactor: &Redactor,
+    aliases: &BTreeMap<String, String>,
+    pointer: &str,
+    original: &Value,
+) -> String {
+    let mut rendered = String::new();
+    let mut role = SchemaPath::Schema;
+    let mut parent = Some(original);
+    for token in pointer.split('/') {
+        rendered.push('/');
+        let key = token.replace("~1", "/").replace("~0", "~");
+        if parent.is_some_and(Value::is_array) {
+            parent = parent.and_then(|value| value.get(key.parse::<usize>().ok()?));
+            rendered.push_str(token);
+            continue;
+        }
+        parent = parent.and_then(|value| value.get(&key));
+        let (fixed, next) = match role {
+            SchemaPath::Schema if schema_name_map(&key) => (true, SchemaPath::NameMap),
+            SchemaPath::Schema if schema_child(&key) => (true, SchemaPath::Schema),
+            SchemaPath::Schema => (standard_schema_keyword(&key), SchemaPath::Data),
+            SchemaPath::NameMap => (false, SchemaPath::Schema),
+            SchemaPath::Data => (false, SchemaPath::Data),
+        };
+        role = next;
+        if fixed {
+            rendered.push_str(token);
+        } else {
+            let alias = aliases.get(&key).map_or_else(
+                || redactor.redact(&key),
+                |alias| Cow::Borrowed(alias.as_str()),
+            );
+            rendered.push_str(&alias.replace('~', "~0").replace('/', "~1"));
+        }
+    }
+    rendered
 }
 
 fn decode_fragment(fragment: &str) -> Option<String> {

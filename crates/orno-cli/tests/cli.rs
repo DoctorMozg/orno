@@ -293,6 +293,7 @@ fn legacy_credential_spec() -> Value {
     worker["policy"]["allow_mutations"] = json!(true);
     worker["policy"]["allow_network"] = json!(true);
     worker["policy"]["roots"] = json!(["/tmp/declared-root"]);
+    worker["output_schema"] = json!({ "type": "object", "x-stdio-canary": "stdio-canary" });
     json!({
         "budget": budget(),
         "agents": { "worker": worker },
@@ -347,6 +348,7 @@ fn legacy_plan_keeps_configuration_visible_and_masks_credentials() {
     assert_eq!(worker["headers"]["Authorization"], "***");
     assert_eq!(worker["system"], "keep ordinary text, mask *** and ***");
     assert_eq!(worker["model"], "model-***");
+    assert_eq!(worker["output_schema"]["x-***"], "***");
     let tools = worker["allowed_tools"].as_array().unwrap();
     assert_ne!(tools[0], tools[1]);
     assert_eq!(worker["policy"]["roots"], json!(["/tmp/declared-root"]));
@@ -385,22 +387,29 @@ fn configured_credential_spec() -> Value {
     });
     worker["output_schema"] = json!({
         "type": "object",
-        "x-selector-canary": "selector-canary",
+        "x-selector-canary": { "type": "object", "x-nested": { "selector-canary": { "type": "boolean" } } },
         "x-***": "existing annotation",
         "properties": {
             "selector-canary": { "$ref": "#/$defs/selector-canary~1item" },
             "***": { "type": "boolean" },
             "***#2": { "type": "integer" },
             "properties": { "type": "string" },
-            "indirect": { "$ref": "#/properties/%70roperties" }
+            "indirect": { "$ref": "#/properties/%70roperties" },
+            "extension": { "$ref": "#/x-selector-canary/x-nested/%73elector-canary" }
         },
         "required": ["selector-canary", "***", "properties"],
         "propertyNames": { "anyOf": [
             { "enum": ["selector-canary", "***", "properties", "***#2", "indirect"] },
-            { "const": "selector-canary" }
+            { "const": "selector-canary" },
+            { "$ref": "#/$defs/name-choices" },
+            { "$ref": "#/$defs/one-name" }
         ] },
         "dependentRequired": { "selector-canary": ["***"], "***": ["selector-canary"] },
-        "$defs": { "selector-canary/item": { "type": "string" } }
+        "$defs": {
+            "selector-canary/item": { "type": "string" },
+            "name-choices": { "enum": ["selector-canary", "***", "extension"] },
+            "one-name": { "const": "selector-canary" }
+        }
     });
     json!({
         "budget": budget(),
@@ -465,7 +474,6 @@ fn middleware_plan_preserves_schema_name_relationships() {
     let plan = print_configured_credential_plan();
     let schema = &plan["agents"]["worker"]["output_schema"];
     assert_eq!(schema["x-***"], "existing annotation");
-    assert_eq!(schema["x-***#2"], "***");
     let required = schema["required"].as_array().unwrap();
     assert_eq!(&required[1], "***");
     assert!(
@@ -478,6 +486,16 @@ fn middleware_plan_preserves_schema_name_relationships() {
     assert_eq!(names[0]["enum"][0], renamed);
     assert_eq!(names[0]["enum"][1], "***");
     assert_eq!(names[1]["const"], renamed);
+    assert_eq!(
+        schema["$defs"]["name-choices"]["enum"],
+        json!([renamed, "***", "extension"])
+    );
+    assert_eq!(schema["$defs"]["one-name"]["const"], renamed);
+    assert_eq!(
+        schema["properties"]["extension"]["$ref"],
+        format!("#/x-***%232/x-nested/{}", renamed.replace('#', "%23"))
+    );
+    assert_eq!(schema["x-***#2"]["x-nested"][renamed]["type"], "boolean");
     let reference = schema["properties"][renamed]["$ref"].as_str().unwrap();
     assert_eq!(
         schema
