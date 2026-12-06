@@ -210,7 +210,7 @@ impl ResolvedMiddleware {
     }
 
     /// Effective settings safe for plan inspection. Keep raw rules out of the display.
-    pub(crate) fn summary(&self) -> Value {
+    pub(crate) fn summary(&self, allowed_tools: Option<&[String]>) -> Value {
         let mut value = json!({});
         for (key, enabled) in [
             ("command_filter", self.command_filter.is_some()),
@@ -222,7 +222,15 @@ impl ResolvedMiddleware {
             }
         }
         if let Some(settings) = &self.context_budget {
-            value["context_budget"] = json!(settings);
+            let mut budget = json!(settings);
+            if let Some(allowed_tools) = allowed_tools {
+                let tools = settings.selected_declarations(allowed_tools);
+                if tools.iter().any(|name| name.starts_with("mcp.")) {
+                    budget["mcp_expansion_pending"] = json!(true);
+                }
+                budget["tools"] = json!(tools);
+            }
+            value["context_budget"] = budget;
         }
         if let Some(settings) = &self.pii {
             value["pii"] = json!({

@@ -177,7 +177,13 @@ impl PipelineSpec {
     ) -> Result<Self, PipelineError> {
         let mut resolved = self.clone();
         let mut missing = Vec::new();
-        for text in resolved.secret_strings_mut() {
+        let credentials =
+            Self::credential_strings_mut(&mut resolved.agents, &mut resolved.mcp_servers);
+        let command_env = resolved
+            .commands
+            .values_mut()
+            .flat_map(|command| command.env.values_mut());
+        for text in credentials.into_iter().chain(command_env) {
             match text.resolved(secrets) {
                 Some(value) => *text = value,
                 None => missing.extend(text.secret_name().map(str::to_string)),
@@ -205,7 +211,8 @@ impl PipelineSpec {
         serde_json::to_value(self)
     }
 
-    /// The plan for CLI inspection, with credentials and raw privacy rules masked.
+    /// The plan for CLI inspection, with headers, MCP credentials and raw
+    /// privacy rules masked. The CLI also masks known credentials in free text.
     ///
     /// Errors: a settings value cannot be serialized as JSON.
     pub fn to_plan_display_value(&self) -> Result<Value, serde_json::Error> {
@@ -214,24 +221,26 @@ impl PipelineSpec {
         for agent in visible.agents.values_mut() {
             agent.middleware = MiddlewareConfig::default();
         }
-        for credential in visible.secret_strings_mut() {
+        for credential in
+            Self::credential_strings_mut(&mut visible.agents, &mut visible.mcp_servers)
+        {
             if credential.literal().is_some() {
                 *credential = SecretString::from("***");
             }
         }
         let mut value = visible.to_plan_value()?;
-        let defaults = self.middleware.resolve(None);
-        let mut configured = !defaults.is_empty();
-        for (name, agent) in &self.agents {
-            let effective = self.middleware.resolve(Some(&agent.middleware));
-            if !effective.is_empty() {
-                value["agents"][name]["middleware"] = effective.summary();
-                configured = true;
+        if !self.middleware.is_empty()
+            || self
+                .agents
+                .values()
+                .any(|agent| !agent.middleware.is_empty())
+        {
+            for (name, agent) in &self.agents {
+                let effective = self.middleware.resolve(Some(&agent.middleware));
+                value["agents"][name]["middleware"] = effective.summary(Some(&agent.allowed_tools));
             }
-        }
-        if configured {
             value["middleware"] = json!({
-                "defaults": defaults.summary(),
+                "defaults": self.middleware.resolve(None).summary(None),
                 "stage_order": STAGE_ORDER,
             });
         }
@@ -279,15 +288,15 @@ impl PipelineSpec {
         out
     }
 
-    /// [`Self::secret_strings`], mutably.
-    fn secret_strings_mut(&mut self) -> Vec<&mut SecretString> {
+    /// Fields that carry credential literals as well as secret handles.
+    /// Command environment entries can also carry ordinary configuration.
+    fn credential_strings_mut<'a>(
+        agents: &'a mut BTreeMap<String, AgentConfig>,
+        mcp_servers: &'a mut BTreeMap<String, McpServerConfig>,
+    ) -> Vec<&'a mut SecretString> {
         let mut out: Vec<&mut SecretString> = Vec::new();
-        out.extend(
-            self.agents
-                .values_mut()
-                .flat_map(|a| a.headers.values_mut()),
-        );
-        for server in self.mcp_servers.values_mut() {
+        out.extend(agents.values_mut().flat_map(|a| a.headers.values_mut()));
+        for server in mcp_servers.values_mut() {
             match server {
                 McpServerConfig::Stdio(stdio) => out.extend(stdio.env.values_mut()),
                 McpServerConfig::Http(http) => {
@@ -300,7 +309,6 @@ impl PipelineSpec {
                 },
             }
         }
-        out.extend(self.commands.values_mut().flat_map(|c| c.env.values_mut()));
         out
     }
 
@@ -497,15 +505,7 @@ fn middleware_shape_error(error: &jsonschema::ValidationError<'_>, path: &str) -
         && error.instance().is_object()
         && let Some(branch) = context.first()
     {
-        let mut paths: Vec<_> = branch
-            .iter()
-            .map(|e| {
-                e.instance_path()
-                    .to_string()
-                    .trim_start_matches('/')
-                    .replace('/', ".")
-            })
-            .collect();
+        let mut paths: Vec<_> = branch.iter().flat_map(middleware_error_paths).collect();
         paths.sort();
         paths.dedup();
         if !paths.is_empty() {
@@ -513,6 +513,30 @@ fn middleware_shape_error(error: &jsonschema::ValidationError<'_>, path: &str) -
         }
     }
     format!("{path}: invalid middleware declaration")
+}
+
+fn middleware_error_paths(error: &jsonschema::ValidationError<'_>) -> Vec<String> {
+    use jsonschema::error::ValidationErrorKind;
+
+    // A recognizer's tagged union can report errors from unrelated variants.
+    // Only descend into the branch whose discriminator matched.
+    if let ValidationErrorKind::OneOfNotValid { context } = error.kind()
+        && let Some(branch) = context.iter().find(|branch| {
+            !branch.iter().any(|error| {
+                matches!(error.kind(), ValidationErrorKind::Constant { .. })
+                    && error.instance_path().to_string().ends_with("/kind")
+            })
+        })
+    {
+        return branch.iter().flat_map(middleware_error_paths).collect();
+    }
+    vec![
+        error
+            .instance_path()
+            .to_string()
+            .trim_start_matches('/')
+            .replace('/', "."),
+    ]
 }
 
 #[cfg(test)]
@@ -562,7 +586,23 @@ mod tests {
             let plan = spec.to_plan_value().unwrap();
             assert!(plan.get("middleware").is_none());
             assert!(plan["agents"]["worker"].get("middleware").is_none());
+            assert_eq!(spec.to_plan_display_value().unwrap(), plan);
         }
+    }
+
+    #[test]
+    fn an_explicit_disable_counts_as_configured_for_plan_display() {
+        let mut input = minimal();
+        input["agents"] = json!({ "worker": agent() });
+        input["agents"]["worker"]["middleware"] = json!({ "pii": false });
+        let spec = parse(input).unwrap();
+        let display = spec.to_plan_display_value().unwrap();
+        assert_eq!(display["middleware"]["defaults"], json!({}));
+        assert_eq!(display["agents"]["worker"]["middleware"], json!({}));
+        assert_eq!(
+            spec.to_plan_value().unwrap()["agents"]["worker"]["middleware"]["pii"],
+            false
+        );
     }
 
     #[test]
@@ -647,7 +687,18 @@ mod tests {
         let mut input = minimal();
         input["agents"] = json!({ "worker": worker });
         input["mcp_servers"] = json!({ "repo": { "transport": "stdio", "command": ["repo"] } });
-        assert!(parse(input.clone()).is_ok());
+        let mut spec = parse(input.clone()).unwrap();
+        assert_eq!(
+            spec.to_plan_display_value().unwrap()["agents"]["worker"]["middleware"]["context_budget"]
+                ["tools"],
+            json!(["mcp.repo.lookup.item"])
+        );
+        let allowed_mcp_tools = BTreeMap::from([("repo".into(), vec!["lookup.item".into()])]);
+        crate::pipeline::expand_agent_wildcards(&mut spec.agents, &allowed_mcp_tools);
+        assert_eq!(
+            spec.agents["worker"].allowed_tools,
+            ["mcp.repo.lookup.item"]
+        );
         for name in [
             "mcp.repo_other.lookup",
             "mcp.repo..lookup",
@@ -656,6 +707,37 @@ mod tests {
             input["agents"]["worker"]["middleware"]["context_budget"]["tools"] = json!([name]);
             assert!(parse(input.clone()).unwrap_err().contains("tools[0]"));
         }
+        input["agents"]["worker"]["allowed_tools"] = json!(["mcp.repo.lookup.*"]);
+        input["agents"]["worker"]["middleware"]["context_budget"]["tools"] =
+            json!(["mcp.repo.lookup.item"]);
+        let error = parse(input).unwrap_err();
+        assert!(error.contains("is not a valid mcp tool reference"));
+        assert!(error.contains("tools[0]"));
+    }
+
+    #[rstest::rstest]
+    #[case(json!({"context_budget": {"window_tokens": 4_294_967_296_u64, "completion_reserve": 1}}))]
+    #[case(json!({"context_budget": {"window_tokens": 4096, "completion_reserve": 4_294_967_296_u64}}))]
+    #[case(json!({"pii": {"fields": [{"id": "invalid id", "pointer": "/x", "action": "redact"}]}}))]
+    #[case(json!({"pii": {"fields": [{"id": "valid-until-newline\n", "pointer": "/x", "action": "redact"}]}}))]
+    #[case(json!({"pii": {"recognizers": [{"id": "invalid id", "kind": "email", "action": "redact"}]}}))]
+    #[case(json!({"pii": {"recognizers": [{"id": "invalid id", "kind": "luhn", "action": "redact"}]}}))]
+    #[case(json!({"pii": {"recognizers": [{"id": "invalid id", "kind": "regex", "pattern": "abc", "action": "redact"}]}}))]
+    fn published_schema_rejects_invalid_middleware_limits_and_ids(#[case] middleware: Value) {
+        let schema: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../schemas/pipeline.schema.json"
+        )))
+        .unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let mut input = minimal();
+        input["middleware"] = json!({
+            "context_budget": { "window_tokens": u32::MAX, "completion_reserve": u32::MAX - 1 },
+            "pii": { "fields": [{ "id": "a_z-9", "pointer": "/x", "action": "redact" }] }
+        });
+        assert!(validator.is_valid(&input));
+        input["middleware"] = middleware;
+        assert!(!validator.is_valid(&input));
     }
 
     #[test]
