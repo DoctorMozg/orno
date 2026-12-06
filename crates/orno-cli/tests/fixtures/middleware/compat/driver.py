@@ -1,0 +1,520 @@
+"""Synthetic loopback interoperability probes. Print one JSON object per case."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import importlib.metadata
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+
+HOST = "127.0.0.1"
+CALL_ID = "call_fixture_read"
+EMAIL = "fixture-owner@example.invalid"
+EVIDENCE = "fixture-check-ID-17"
+ANSWER = "fixture-accepted"
+ROUTES = {"openai": "/v1/chat/completions", "anthropic": "/v1/messages"}
+MODELS = {"openai": "gpt-4o-mini", "anthropic": "claude-sonnet-4-20250514"}
+USAGE = ((13, 4), (27, 7))
+EXPECTED_USAGE = {"input_tokens": 40, "output_tokens": 11}
+PRESIDIO_MODEL_VERSION = "3.8.0"
+RETRIEVAL_MARKERS = re.compile(
+    r"headroom_retrieve|ccr[_:-]|\[ref:|read_original|expand_context|gateway_search_tools",
+    re.IGNORECASE,
+)
+PINS = {
+    "rtk": "1.3.0",
+    "headroom": "0.45.0",
+    "tamp": "0.9.1",
+    "paritok": "1.3.16",
+    "presidio": "2.2.366",
+}
+ENDPOINTS = {
+    "rtk": ("command",),
+    "headroom": tuple(ROUTES),
+    "tamp": tuple(ROUTES),
+    "paritok": tuple(ROUTES),
+    "presidio": ("local",),
+}
+
+# The shape varies by wire dialect; each probe checks the fields it consumes.
+Json = dict[str, Any]
+
+
+def require(condition: bool, reason: str) -> None:
+    if not condition:
+        raise ValueError(reason)
+
+
+def tool_name(dialect: str, schema: Json) -> str:
+    if dialect == "openai":
+        return schema["function"]["name"]
+    return schema["name"]
+
+
+def result_for_call(dialect: str, body: Json, call_id: str) -> Json:
+    """Require the provider-format result to follow the matching assistant call."""
+    messages = body["messages"]
+    if dialect == "openai":
+        for index, message in enumerate(messages[:-1]):
+            if message["role"] != "assistant":
+                continue
+            if not any(
+                call["id"] == call_id and call["function"]["name"] == "Read"
+                for call in message.get("tool_calls", [])
+            ):
+                continue
+            result = messages[index + 1]
+            if result["role"] == "tool" and result["tool_call_id"] == call_id:
+                return result
+    else:
+        for assistant, user in zip(messages, messages[1:]):
+            if assistant["role"] != "assistant" or user["role"] != "user":
+                continue
+            if any(
+                block["type"] == "tool_use" and block["id"] == call_id
+                and block["name"] == "Read"
+                for block in assistant["content"]
+            ):
+                for result in user["content"]:
+                    if result["type"] == "tool_result" and result["tool_use_id"] == call_id:
+                        require(not result.get("is_error", False), "read_tool_error")
+                        return result
+    raise ValueError("wrong_call_id")
+
+
+def check_turn(dialect: str, body: Json, turn: int) -> str | None:
+    require(body.get("model") == MODELS[dialect], "unexpected_model")
+    require(not body.get("stream", False), "unexpected_stream_mode")
+    require(not RETRIEVAL_MARKERS.search(json.dumps(body)), "retrieval_marker_or_callback")
+    tools = [tool_name(dialect, entry) for entry in body["tools"]]
+    require(tools == ["Read"], "unexpected_tool_schema")
+    if turn == 0:
+        require("Read the fixture" in json.dumps(body["messages"]), "missing_prompt")
+        return None
+    require(turn == 1, "unexpected_request_count")
+    result = json.dumps(result_for_call(dialect, body, CALL_ID)["content"])
+    require(EVIDENCE in result and "fixture.rs:17" in result, "missing_evidence")
+    return result
+
+
+def check_negative_controls(dialect: str, body: Json) -> list[str]:
+    wrong_id = copy.deepcopy(body)
+    result = result_for_call(dialect, wrong_id, CALL_ID)
+    id_key = "tool_call_id" if dialect == "openai" else "tool_use_id"
+    result[id_key] = "different_fixture_call"
+    missing = json.loads(json.dumps(body).replace(EVIDENCE, "incorrect-fixture-value"))
+    recall = copy.deepcopy(body)
+    recall["messages"].append({"role": "user", "content": "[REF:fixture]"})
+    controls = {
+        "wrong_call_id": wrong_id,
+        "missing_evidence": missing,
+        "retrieval_marker_or_callback": recall,
+    }
+    for reason, changed in controls.items():
+        try:
+            check_turn(dialect, changed, 1)
+        except ValueError as error:
+            require(str(error) == reason, "wrong_negative_control_failure")
+        else:
+            raise ValueError("negative_control_accepted")
+    return list(controls)
+
+
+def reply(dialect: str, turn: int, file: Path) -> Json:
+    model = MODELS[dialect]
+    input_tokens, output_tokens = USAGE[turn]
+    args = {"path": str(file)}
+    if dialect == "openai":
+        message: Json = {"role": "assistant", "content": ANSWER}
+        if turn == 0:
+            message = {
+                "role": "assistant", "content": None,
+                "tool_calls": [{
+                    "id": CALL_ID, "type": "function",
+                    "function": {"name": "Read", "arguments": json.dumps(args)},
+                }],
+            }
+        return {
+            "id": "chatcmpl-fixture", "object": "chat.completion", "created": 1, "model": model,
+            "choices": [{
+                "index": 0, "message": message, "finish_reason": "tool_calls" if turn == 0 else "stop",
+            }],
+            "usage": {
+                "prompt_tokens": input_tokens, "completion_tokens": output_tokens,
+                "total_tokens": input_tokens + output_tokens,
+            },
+        }
+    content = [{"type": "text", "text": ANSWER}]
+    if turn == 0:
+        content = [{"type": "tool_use", "id": CALL_ID, "name": "Read", "input": args}]
+    return {
+        "id": "msg_fixture", "type": "message", "role": "assistant", "model": model,
+        "content": content, "stop_reason": "tool_use" if turn == 0 else "end_turn",
+        "stop_sequence": None, "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
+    }
+
+
+class Upstream(ThreadingHTTPServer):
+    def __init__(self, dialect: str, fixture: Path) -> None:
+        super().__init__((HOST, 0), SyntheticHandler)
+        self.dialect = dialect
+        self.fixture = fixture
+        self.requests: list[Json] = []
+        self.request_bytes: list[int] = []
+        self.errors: list[str] = []
+        self.lock = threading.Lock()
+
+    @property
+    def url(self) -> str:
+        return f"http://{HOST}:{self.server_port}"
+
+
+class SyntheticHandler(BaseHTTPRequestHandler):
+    server: Upstream
+
+    def setup(self) -> None:
+        super().setup()
+        self.connection.settimeout(5)
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+    def do_POST(self) -> None:
+        with self.server.lock:
+            try:
+                require(self.path == ROUTES[self.server.dialect], "unexpected_upstream_route")
+                size = int(self.headers["Content-Length"])
+                require(0 < size <= 262_144, "unexpected_request_size")
+                body = json.loads(self.rfile.read(size))
+                turn = len(self.server.requests)
+                self.server.requests.append(body)
+                self.server.request_bytes.append(size)
+                check_turn(self.server.dialect, body, turn)
+                response = reply(self.server.dialect, turn, self.server.fixture)
+                status = 200
+            except (ValueError, KeyError, TypeError, OSError) as error:
+                reason = str(error) if type(error) is ValueError else type(error).__name__
+                self.server.errors.append(reason)
+                response = {"error": {"message": "synthetic upstream contract rejected request"}}
+                status = 400
+        data = json.dumps(response).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+@contextmanager
+def upstream(dialect: str, fixture: Path) -> Iterator[Upstream]:
+    with Upstream(dialect, fixture) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def local_env(home: Path) -> dict[str, str]:
+    return {
+        "PATH": os.environ.get("PATH", os.defpath), "HOME": str(home), "LANG": "C",
+        "NO_PROXY": "*", "CARGO_NET_OFFLINE": "true", "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
+    }
+
+
+def run_cli(orno: Path, dialect: str, base_url: str, root: Path) -> tuple[Json, list[Json]]:
+    plan = {
+        "budget": {"max_agent_calls": 1, "timeout_secs": 20},
+        "agents": {
+            "probe": {
+                "provider": dialect, "model": MODELS[dialect], "base_url": f"{base_url}/v1",
+                "allowed_tools": ["Read"],
+                "policy": {
+                    "roots": [str(root)], "max_iterations": 2, "max_tool_calls": 1,
+                    "max_total_tokens": 1000, "max_subagent_depth": 0,
+                    "allow_mutations": False, "allow_network": False, "on_parse_error": "fail",
+                },
+            },
+        },
+    }
+    script = root / "pipeline.js"
+    script.write_text(
+        f"export function plan() {{ return {json.dumps(plan)}; }}\n"
+        'export async function run(ctx) { return await ctx.agent.probe("Read the fixture"); }\n',
+        encoding="utf-8",
+    )
+    process = subprocess.run(
+        [orno, "run", script], cwd=root, env=local_env(root),
+        capture_output=True, text=True, timeout=25, check=False,
+    )
+    if process.returncode != 0:
+        # This child sees only synthetic fixture data. Keep full event bodies out of evidence.
+        raise ValueError(f"orno_exit_{process.returncode}: {process.stderr[-1000:].strip()}")
+    events = [json.loads(line)["event"] for line in process.stdout.splitlines()]
+    finished = events[-1]
+    require(finished["type"] == "run_finished" and finished["ok"], "orno_run_not_finished")
+    usage = [event["usage"] for event in events if event["type"] == "llm_response_received"]
+    return finished["output"], usage
+
+
+def assert_wire(orno: Path, tool: str, dialect: str, binary: str | None, root: Path) -> Json:
+    fixture = root / "tool-output.txt"
+    fixture.write_text(
+        "unchanged repeated synthetic debug line\n" * 140
+        + f"assertion {EVIDENCE} failed at fixture.rs:17\nowner={EMAIL}\n"
+        + "control=not-an-email\n",
+        encoding="utf-8",
+    )
+    process_home = root / "proxy"
+    with upstream(dialect, fixture) as server:
+        try:
+            if binary is None:
+                output, turn_usage = run_cli(orno, dialect, server.url, root)
+            else:
+                process_home.mkdir()
+                with proxy(tool, binary, server.url, process_home) as url:
+                    output, turn_usage = run_cli(orno, dialect, url, root)
+        except ValueError:
+            if server.errors:
+                raise ValueError(server.errors[0]) from None
+            raise
+        require(not server.errors and len(server.requests) == 2, "unexpected_request_count")
+        result = json.dumps(result_for_call(dialect, server.requests[1], CALL_ID)["content"])
+        requests = json.dumps(server.requests)
+        evidence = {
+            "requests": len(server.requests), "tool_round_trip": True,
+            "request_bytes": server.request_bytes,
+            "upstream_usage": [dict(input_tokens=i, output_tokens=o) for i, o in USAGE],
+            "orno_turn_usage": turn_usage,
+            "usage": output["usage"], "retrieval": "absent_on_wire",
+            "pii": {
+                "synthetic_email": "visible" if EMAIL in requests else "absent",
+                "non_pii_control": "visible" if "not-an-email" in result else "absent",
+            },
+            "negative_controls": check_negative_controls(dialect, server.requests[1]),
+        }
+    require(output["text"] == ANSWER, "unexpected_answer")
+    require(turn_usage == [
+        dict(prompt_tokens=i, completion_tokens=o, total_tokens=i + o) for i, o in USAGE
+    ], "upstream_turn_usage_changed")
+    require(output["usage"] == EXPECTED_USAGE, "upstream_usage_changed")
+    if binary is not None:
+        evidence["retention_probe"] = retention_probe(process_home)
+    return evidence
+
+
+def retention_probe(root: Path) -> Json:
+    visible, inspected, unread = 0, 0, 0
+    for path in root.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            with path.open("rb") as stream:
+                contents = stream.read(1_048_577)
+            unread += int(len(contents) > 1_048_576)
+            inspected += 1
+            visible += int(EMAIL.encode() in contents[:1_048_576])
+        except OSError:
+            unread += 1
+    return {"files_inspected": inspected, "files_partial_or_unread": unread, "canary_hits": visible}
+
+
+def proxy_invocation(tool: str, binary: str, upstream_url: str, port: int) -> tuple[list[str], dict[str, str]]:
+    if tool == "headroom":
+        return [
+            binary, "proxy", "--host", HOST, "--port", str(port),
+            "--mode", "token", "--no-ccr", "--no-cache", "--no-learn", "--no-memory-tools",
+            "--no-memory-context", "--no-telemetry", "--retry-max-attempts", "1",
+            "--anthropic-api-url", upstream_url, "--openai-api-url", upstream_url,
+            "--gemini-api-url", upstream_url,
+        ], {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+    return [binary, "-y"], {
+        "TAMP_HOST": HOST, "TAMP_PORT": str(port),
+        "TAMP_UPSTREAM": upstream_url, "TAMP_UPSTREAM_OPENAI": upstream_url,
+        "TAMP_UPSTREAM_GEMINI": upstream_url, "TAMP_UPSTREAM_KIMI": upstream_url,
+        "TAMP_UPSTREAM_MOONSHOT": upstream_url, "TAMP_UPSTREAM_CHATGPT": upstream_url,
+        "TAMP_STAGES": "minify,strip-lines,whitespace,dedup", "TAMP_OUTPUT_MODE": "off",
+        "TAMP_REPLAY": "false", "TAMP_REDACT": "true", "TAMP_LOG": "false",
+    }
+
+
+@contextmanager
+def proxy(tool: str, binary: str, upstream_url: str, home: Path) -> Iterator[str]:
+    with socket.socket() as reservation:
+        reservation.bind((HOST, 0))
+        port = reservation.getsockname()[1]
+    argv, settings = proxy_invocation(tool, binary, upstream_url, port)
+    with (home / "process.log").open("wb") as log:
+        process = subprocess.Popen(argv, cwd=home, env=local_env(home) | settings, stdout=log, stderr=log)
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                require(process.poll() is None, "proxy_exited_during_startup")
+                try:
+                    with socket.create_connection((HOST, port), timeout=0.25):
+                        break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                raise ValueError("proxy_startup_timeout")
+            yield f"http://{HOST}:{port}"
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+
+
+def execute(argv: list[str], root: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv, cwd=root, env=local_env(root), text=True, capture_output=True, timeout=45, check=False,
+    )
+
+
+def rtk_case(binary: str, root: Path) -> Json:
+    require(execute(["git", "init", "-q"], root).returncode == 0, "git_init_failed")
+    (root / "tracked.txt").write_text("before\n", encoding="utf-8")
+    require(execute(["git", "add", "tracked.txt"], root).returncode == 0, "git_add_failed")
+    (root / "tracked.txt").write_text(f"after {EVIDENCE}\n", encoding="utf-8")
+    # A standalone dependency-free crate keeps the raw and filtered runs fully offline.
+    (root / "Cargo.toml").write_text(
+        '[package]\nname = "fixture"\nversion = "0.0.0"\nedition = "2021"\n', encoding="utf-8",
+    )
+    (root / "src").mkdir()
+    (root / "src/lib.rs").write_text(
+        f'#[test]\nfn fixture_failure() {{ assert_eq!(0, 1, "{EVIDENCE}"); }}\n', encoding="utf-8",
+    )
+    require(execute(["cargo", "generate-lockfile", "--offline"], root).returncode == 0, "lockfile_failed")
+    require(execute(["cargo", "test", "--no-run", "--offline", "--locked"], root).returncode == 0,
+            "fixture_build_failed")
+    cases = [
+        (["git", "status", "--short"], 0, ["tracked.txt"]),
+        (["git", "diff", "--", "tracked.txt"], 0, [EVIDENCE, "tracked.txt"]),
+        (["cargo", "test", "--offline", "--locked"], 101, [EVIDENCE, "src/lib.rs:2", "fixture_failure"]),
+    ]
+    evidence = []
+    for argv, status, required in cases:
+        raw = execute(argv, root)
+        filtered = execute([binary, *argv], root)
+        raw_text = raw.stdout + raw.stderr
+        filtered_text = filtered.stdout + filtered.stderr
+        passed = (
+            raw.returncode == filtered.returncode == status
+            and all(item in raw_text and item in filtered_text for item in required)
+        )
+        evidence.append({
+            "raw_argv": argv, "rtk_argv": ["rtk", *argv], "expected_exit": status,
+            "raw_exit": raw.returncode, "rtk_exit": filtered.returncode,
+            "raw_bytes": len(raw_text.encode()), "rtk_bytes": len(filtered_text.encode()),
+            "status": "pass" if passed else "fail",
+        })
+    return {"status": "pass" if all(item["status"] == "pass" for item in evidence) else "fail",
+            "commands": evidence}
+
+
+def presidio_case() -> Json:
+    packages = ("presidio-analyzer", "presidio-anonymizer")
+    try:
+        versions = {package: importlib.metadata.version(package) for package in packages}
+        versions["en-core-web-lg"] = importlib.metadata.version("en-core-web-lg")
+    except importlib.metadata.PackageNotFoundError as error:
+        return {"status": "skipped", "reason": "dependency_missing", "dependency": error.name}
+    if (any(versions[package] != PINS["presidio"] for package in packages)
+            or versions["en-core-web-lg"] != PRESIDIO_MODEL_VERSION):
+        return {"status": "fail", "reason": "version_mismatch", "installed_versions": versions}
+    from presidio_analyzer import AnalyzerEngine
+    from presidio_anonymizer import AnonymizerEngine
+
+    analyzer = AnalyzerEngine()
+    anonymizer = AnonymizerEngine()
+    record = {"contact": {"email": EMAIL}, "ticket": "ticket-1007"}
+    samples = [
+        ("contact.email", record["contact"]["email"], True),
+        ("ticket", record["ticket"], False),
+        ("free_text", f"Send the fixture to {EMAIL}.", True),
+        ("negative_control", "The fixture owner is owner_at_example.", False),
+    ]
+    results = []
+    for label, sample, positive in samples:
+        findings = analyzer.analyze(text=sample, language="en", entities=["EMAIL_ADDRESS"])
+        expected = [] if not positive else [(sample.index(EMAIL), sample.index(EMAIL) + len(EMAIL))]
+        spans = [(finding.start, finding.end) for finding in findings]
+        output = anonymizer.anonymize(text=sample, analyzer_results=findings).text
+        wanted = sample.replace(EMAIL, "<EMAIL_ADDRESS>") if positive else sample
+        results.append({"label": label, "expected_pii": positive, "detections": len(spans),
+                        "pass": spans == expected and output == wanted})
+    return {"status": "pass" if all(item["pass"] for item in results) else "fail",
+            "installed_versions": versions, "pii": results}
+
+
+def run_case(orno: Path, tool: str, dialect: str, selected: str | None, root: Path) -> Json:
+    if tool == "orno":
+        return assert_wire(orno, tool, dialect, None, root)
+    if tool == "paritok":
+        return {"status": "unsupported", "reason": "retrieval_disabled_mode_unavailable"}
+    if tool != selected:
+        return {"status": "skipped", "reason": "opt_in_required"}
+    if tool == "presidio":
+        return presidio_case()
+    binary = shutil.which(tool)
+    if binary is None:
+        return {"status": "skipped", "reason": "dependency_missing", "dependency": tool}
+    binary = str(Path(binary).absolute())
+    version = execute([binary, "--version"], root)
+    versions = re.findall(r"(?<![\w.])v?(\d+\.\d+\.\d+)(?![\w.\-+])", version.stdout + version.stderr)
+    if version.returncode != 0 or versions != [PINS[tool]]:
+        return {"status": "fail", "reason": "version_mismatch", "reported_versions": versions}
+    if tool == "rtk":
+        if any(shutil.which(command) is None for command in ("git", "cargo")):
+            return {"status": "skipped", "reason": "dependency_missing", "dependency": "git/cargo"}
+        return rtk_case(binary, root)
+    return assert_wire(orno, tool, dialect, binary, root)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--orno", required=True, type=Path)
+    parser.add_argument("--tool", choices=PINS, help="opt in to one installed pinned comparator")
+    args = parser.parse_args()
+    orno = args.orno.resolve()
+    failed = False
+    for tool, dialects in (("orno", tuple(ROUTES)), *ENDPOINTS.items()):
+        for dialect in dialects:
+            with TemporaryDirectory(prefix="orno-compat-") as temp:
+                root = Path(temp)
+                row = {"tool": tool, "dialect": dialect, "status": "pass",
+                       "version": PINS.get(tool), "retention": "unverified"}
+                try:
+                    if tool == "orno":
+                        version = subprocess.check_output(
+                            [orno, "--version"], env=local_env(root), text=True, timeout=5,
+                        )
+                        row["version"] = version.strip().removeprefix("orno ")
+                    row.update(run_case(orno, tool, dialect, args.tool, root))
+                except (ValueError, KeyError, TypeError, OSError, ImportError, subprocess.SubprocessError) as error:
+                    row.update(status="fail", reason=str(error))
+                failed |= row["status"] == "fail"
+                print(json.dumps(row, sort_keys=True), flush=True)
+    return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
