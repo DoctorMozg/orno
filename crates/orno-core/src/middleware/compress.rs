@@ -274,6 +274,7 @@ fn has_diagnostic(text: &str) -> bool {
     ]
     .iter()
     .any(|diagnostic| lowercase.contains(diagnostic))
+        || has_labeled_nonzero_status(&lowercase)
         // A three-digit failure status can be bare or adjacent to punctuation.
         || text.split(|ch: char| !ch.is_ascii_digit()).any(|digits| {
             matches!(digits.as_bytes(), [b'4' | b'5', b'0'..=b'9', b'0'..=b'9'])
@@ -282,6 +283,36 @@ fn has_diagnostic(text: &str) -> bool {
         || text.as_bytes().windows(3).any(|bytes| {
             bytes[0].is_ascii_alphanumeric() && bytes[1] == b':' && bytes[2].is_ascii_digit()
         })
+}
+
+fn has_labeled_nonzero_status(text: &str) -> bool {
+    let mut after_label = false;
+    for word in text
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        if after_label
+            && word.bytes().all(|byte| byte.is_ascii_digit())
+            && word.bytes().any(|byte| byte != b'0')
+        {
+            return true;
+        }
+        if after_label && matches!(word, "is" | "was" | "of") {
+            continue;
+        }
+        after_label = matches!(
+            word,
+            "status"
+                | "code"
+                | "signal"
+                | "errno"
+                | "exitcode"
+                | "exitstatus"
+                | "returncode"
+                | "returnstatus"
+        );
+    }
+    false
 }
 
 #[cfg(test)]
@@ -445,6 +476,39 @@ mod tests {
                 format!("INFO Worker completed with {label} after the scheduler checkpoint\n")
                     .repeat(4);
             assert_eq!(compress(&log), log);
+        }
+    }
+
+    #[test]
+    fn keeps_explicit_nonzero_status_in_paired_tool_results() {
+        for message in [
+            "Worker completed with return status 17 after the scheduler checkpoint",
+            "Worker completed with exit  status 17 after the scheduler checkpoint",
+            "Worker exited with status 17 after the scheduler checkpoint",
+            "The observed status was -17 after the scheduler checkpoint",
+        ] {
+            for payload in [
+                format!("INFO {message}\n").repeat(4),
+                json!(vec![json!({"message": message}); 4]).to_string(),
+            ] {
+                let mut request = request(vec![
+                    OrnoChatMessage::ToolCalls {
+                        calls: vec![OrnoChatToolCall {
+                            call_id: "status".into(),
+                            fn_name: "mcp_fixture_status".into(),
+                            fn_arguments: json!({}),
+                        }],
+                    },
+                    result("status", payload),
+                ]);
+                let original = serde_json::to_vec(&request).unwrap();
+                assert_eq!(
+                    apply(&mut request, CompressionSettings {}, 0),
+                    0,
+                    "{message}"
+                );
+                assert_eq!(serde_json::to_vec(&request).unwrap(), original);
+            }
         }
     }
 
