@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::agent::loop_agent::wire_name;
 use crate::agent::output_schema::RESPOND_TOOL;
@@ -196,6 +197,7 @@ pub fn fit(
     fitted.tools = select_tools(request, settings, allowed, require_respond)?;
     let available_input_tokens = window_tokens - completion_reserve;
     let mut remaining_bytes = input_bytes(&fitted);
+    let anthropic = &*fitted.provider == "anthropic";
     let mut evicted = 0;
     let mut units = evictable_history_units(&request.messages);
     while tokens(remaining_bytes) > available_input_tokens
@@ -205,7 +207,7 @@ pub fn fit(
         // iterator always leaves the newest unit in the array.
         remaining_bytes -= unit
             .iter()
-            .map(|message| json_bytes(message) + 1)
+            .map(|message| message_bytes(message, anthropic) + 1)
             .sum::<usize>();
         evicted += unit.len();
     }
@@ -235,8 +237,9 @@ pub fn fit(
 
 /// Estimate input size for the request as supplied, including after a final
 /// privacy pass. The estimate rounds up four UTF-8 bytes per token over the
-/// serialized Orno model input, including JSON framing and each schema once.
-/// Provider tokenization and adapter envelopes can differ from this estimate.
+/// provider-shaped model input, including JSON framing and each schema once.
+/// Ollama uses the larger OpenAI-compatible estimate. This is a byte proxy
+/// for context use, independent of provider tokenization and billing.
 #[must_use]
 pub fn estimate_input_tokens(request: &LlmRequest) -> u32 {
     tokens(input_bytes(request))
@@ -248,23 +251,81 @@ fn tokens(bytes: usize) -> u32 {
 }
 
 fn input_bytes(request: &LlmRequest) -> usize {
-    #[derive(Serialize)]
-    struct Input<'a> {
-        system: Option<&'a str>,
-        prompt: &'a str,
-        messages: &'a [OrnoChatMessage],
-        tools: &'a [OrnoChatTool],
+    let anthropic = &*request.provider == "anthropic";
+    let mut bytes = r#"{"messages":[]}"#.len() + text_message_bytes("user", &request.prompt);
+    if let Some(system) = &request.system {
+        bytes += if anthropic {
+            r#","system":"#.len() + json_bytes(&**system)
+        } else {
+            text_message_bytes("system", system) + 1
+        };
     }
-
-    json_bytes(&Input {
-        system: request.system.as_deref(),
-        prompt: &request.prompt,
-        messages: &request.messages,
-        tools: &request.tools,
-    })
+    bytes += request
+        .messages
+        .iter()
+        .map(|message| message_bytes(message, anthropic) + 1)
+        .sum::<usize>();
+    if !request.tools.is_empty() {
+        bytes += r#","tools":[]"#.len() + request.tools.len() - 1;
+        bytes += request
+            .tools
+            .iter()
+            .map(|tool| tool_schema_bytes(tool, anthropic))
+            .sum::<usize>();
+    }
+    bytes
 }
 
-fn json_bytes(input: &impl Serialize) -> usize {
+fn text_message_bytes(role: &str, content: &str) -> usize {
+    json_bytes(&json!({"role": role, "content": content}))
+}
+
+fn message_bytes(message: &OrnoChatMessage, anthropic: bool) -> usize {
+    match message {
+        OrnoChatMessage::User { content } => text_message_bytes("user", content),
+        OrnoChatMessage::Assistant { content } => text_message_bytes("assistant", content),
+        OrnoChatMessage::ToolCalls { calls } => {
+            let calls: Vec<_> = calls.iter().map(|call| {
+                if anthropic {
+                    let input = if call.fn_arguments.is_null() { json!({}) } else { call.fn_arguments.clone() };
+                    json!({"type": "tool_use", "id": call.call_id, "name": call.fn_name, "input": input})
+                } else {
+                    json!({"type": "function", "id": call.call_id, "function": {
+                        "name": call.fn_name, "arguments": call.fn_arguments.to_string()
+                    }})
+                }
+            }).collect();
+            if anthropic {
+                json_bytes(&json!({"role": "assistant", "content": calls}))
+            } else {
+                json_bytes(&json!({"role": "assistant", "content": "", "tool_calls": calls}))
+            }
+        },
+        OrnoChatMessage::ToolResult { call_id, content } => {
+            if anthropic {
+                json_bytes(&json!({"role": "user", "content": [{
+                    "type": "tool_result", "tool_use_id": call_id, "content": content
+                }]}))
+            } else {
+                json_bytes(&json!({"role": "tool", "tool_call_id": call_id, "content": content}))
+            }
+        },
+    }
+}
+
+fn tool_schema_bytes(tool: &OrnoChatTool, anthropic: bool) -> usize {
+    if anthropic {
+        json_bytes(
+            &json!({"name": tool.name, "description": tool.description, "input_schema": tool.schema}),
+        )
+    } else {
+        json_bytes(&json!({"type": "function", "function": {
+            "name": tool.name, "description": tool.description, "parameters": tool.schema, "strict": false
+        }}))
+    }
+}
+
+fn json_bytes(input: &(impl Serialize + ?Sized)) -> usize {
     #[derive(Default)]
     struct ByteCount(usize);
 
@@ -356,20 +417,77 @@ mod tests {
                 tool("Read", json!({"type": "object", "title": "a\"b"})),
             ]);
         request.system = Some(Arc::from("System instruction"));
-        request.messages = Arc::new(turn(&["first", "second"], "result \"quoted\""));
+        let argument = json!({"path": "\\\"".repeat(32)});
+        let mut history = turn(&["first", "second"], "result \"quoted\"");
+        if let OrnoChatMessage::ToolCalls { calls } = &mut history[0] {
+            for call in calls {
+                call.fn_arguments = argument.clone();
+            }
+        }
+        request.messages = Arc::new(history);
+        let argument_text = argument.to_string();
         let serialized = json!({
-            "system": request.system,
-            "prompt": request.prompt,
-            "messages": request.messages,
-            "tools": request.tools,
+            "messages": [
+                {"role": "system", "content": "System instruction"},
+                {"role": "user", "content": "Original task\nλ"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"type":"function","id":"first","function":{"name":"Read","arguments":argument_text}},
+                    {"type":"function","id":"second","function":{"name":"Read","arguments":argument_text}}
+                ]},
+                {"role": "tool", "tool_call_id": "second", "content": "result \"quoted\""},
+                {"role": "tool", "tool_call_id": "first", "content": "result \"quoted\""}
+            ],
+            "tools": [{"type":"function","function":{
+                "name":"Read","description":"Definition for Read",
+                "parameters":{"type":"object","title":"a\"b"},"strict":false
+            }}],
         });
         let expected = u32::try_from(serialized.to_string().len().div_ceil(4)).unwrap();
         assert_eq!(estimate_input_tokens(&request), expected);
+        assert!(matches!(
+            fit(&request, &settings(expected + 15), &["Read".into()], false),
+            Err(ContextBudgetError::ProtectedInputOverflow { .. })
+        ));
+        assert_eq!(
+            fit(&request, &settings(expected + 16), &["Read".into()], false)
+                .unwrap()
+                .max_tokens,
+            Some(16)
+        );
 
         request.max_tokens = Some(200);
         assert_eq!(estimate_input_tokens(&request), expected);
         request.messages = Arc::new(turn(&["first", "second"], "[redacted]"));
         assert!(estimate_input_tokens(&request) < expected);
+    }
+
+    #[test]
+    fn estimator_counts_anthropic_content_blocks() {
+        let mut request = LlmRequest::from_prompt("anthropic", "fake-model", "Task")
+            .with_tools(vec![tool("Read", json!({"type": "object"}))]);
+        request.system = Some(Arc::from("System"));
+        let mut history = turn(&["first"], "quoted \"λ\"");
+        if let OrnoChatMessage::ToolCalls { calls } = &mut history[0] {
+            calls[0].fn_arguments = serde_json::Value::Null;
+        }
+        request.messages = Arc::new(history);
+        let serialized = json!({
+            "system": "System",
+            "messages": [
+                {"role": "user", "content": "Task"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "first", "name": "Read", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "first", "content": "quoted \"λ\""}
+                ]}
+            ],
+            "tools": [{"name": "Read", "description": "Definition for Read", "input_schema": {"type": "object"}}]
+        });
+        assert_eq!(
+            estimate_input_tokens(&request),
+            tokens(serialized.to_string().len())
+        );
     }
 
     #[rstest]
