@@ -389,7 +389,10 @@ fn configured_credential_spec() -> Value {
         "type": "object",
         "x-selector-canary": { "type": "object", "x-nested": {
             "selector-canary": { "$ref": "#/$defs/%73elector-canary" },
-            "plain": { "$ref": "#/$defs/selector-canary" }
+            "plain": {
+                "$ref": "#/$defs/selector-canary",
+                "properties": { "untouched": { "type": "string" } }
+            }
         } },
         "x-***": "existing annotation",
         "properties": {
@@ -398,7 +401,8 @@ fn configured_credential_spec() -> Value {
             "***#2": { "type": "integer" },
             "properties": { "type": "string" },
             "indirect": { "$ref": "#/properties/%70roperties" },
-            "extension": { "$ref": "#/x-selector-canary/x-nested/%73elector-canary" }
+            "extension": { "$ref": "#/x-selector-canary/x-nested/%73elector-canary" },
+            "extension_plain": { "$ref": "#/x-selector-canary/x-nested/plain" }
         },
         "required": ["selector-canary", "***", "properties"],
         "propertyNames": { "anyOf": [
@@ -504,6 +508,11 @@ fn middleware_plan_preserves_schema_name_relationships() {
     assert_eq!(definitions[renamed]["type"], "boolean");
     assert_eq!(definitions["***"]["type"], "integer");
     let nested = &schema["x-***#2"]["x-nested"];
+    assert_eq!(
+        schema["properties"]["extension_plain"]["$ref"],
+        "#/x-***%232/x-nested/plain"
+    );
+    assert_eq!(nested["plain"]["properties"]["untouched"]["type"], "string");
     for source in [renamed, "plain"] {
         assert_eq!(
             nested[source]["$ref"],
@@ -523,15 +532,111 @@ fn middleware_plan_preserves_schema_name_relationships() {
         schema["properties"][required[2].as_str().unwrap()]["type"],
         "string"
     );
-    assert_eq!(
-        schema["properties"]["indirect"]["$ref"],
-        format!(
-            "#/properties/{}",
-            required[2].as_str().unwrap().replace('#', "%23")
-        )
-    );
+    assert_eq!(schema["properties"]["indirect"]["$ref"], "***");
     assert_eq!(schema["dependentRequired"][renamed], json!(["***"]));
     assert_eq!(schema["dependentRequired"]["***"], json!([renamed]));
+}
+
+fn inspect_schema(schema: &Value, credential: &str, configured: bool) -> Value {
+    let mut worker = agent("openai", &strict_policy());
+    worker["policy"]["max_tool_calls"] = json!(1);
+    worker["headers"] = json!({ "Authorization": credential });
+    worker["output_schema"] = schema.clone();
+    let mut spec = json!({ "agents": { "worker": worker }, "budget": budget() });
+    if configured {
+        spec["middleware"] =
+            json!({ "context_budget": { "window_tokens": 4096, "completion_reserve": 128 } });
+    }
+    let (_dir, path) = write_script(&[], &spec, "");
+    let output = orno().args(["plan", &path]).assert().success();
+    let mut plan: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(plan["middleware"].is_object(), configured);
+    assert_eq!(plan["agents"]["worker"]["headers"]["Authorization"], "***");
+    plan["agents"]["worker"]["output_schema"].take()
+}
+
+#[test]
+fn plan_schema_masks_credentials_spanning_reference_tokens() {
+    let credential = "review-group/nested-entry";
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "plain": { "$ref": "#/x-review-group~1nested-entry" },
+            "encoded": { "$ref": "#/x-encoded" }
+        },
+        "x-review-group/nested-entry": { "$ref": "#/x-container/review-group/nested-entry" },
+        "x-***": { "type": "boolean" },
+        "x-encoded": { "$ref": "#/x-container/review-group/%6Eested-entry" },
+        "x-container": { "review-group": { "nested-entry": { "type": "string" } } }
+    });
+    for configured in [false, true] {
+        let plan = inspect_schema(&schema, credential, configured);
+        assert_eq!(plan["properties"]["plain"]["$ref"], "#/x-***%232");
+        assert_eq!(plan["x-***"]["type"], "boolean");
+        assert_eq!(plan["x-***#2"]["$ref"], "***");
+        assert_eq!(plan["x-encoded"]["$ref"], "***");
+        assert_eq!(plan["x-container"], schema["x-container"]);
+    }
+}
+
+#[test]
+fn plan_schema_keeps_reference_shaped_literal_data() {
+    let schema = json!({
+        "type": "object",
+        "properties": { "field": {
+            "const": { "$ref": "#/asset~2region" },
+            "default": { "$ref": "#/x-unreached" },
+            "examples": [{ "$recursiveRef": "#/asset~2region", "$dynamicRef": 1 }]
+        } },
+        "x-unreached": { "type": "credential-canary", "$ref": "#/asset~2region" }
+    });
+    for configured in [false, true] {
+        let plan = inspect_schema(&schema, "credential-canary", configured);
+        assert_eq!(plan["properties"]["field"], schema["properties"]["field"]);
+        assert_eq!(
+            plan["x-unreached"],
+            json!({ "type": "***", "$ref": "#/asset~2region" })
+        );
+    }
+}
+
+#[test]
+fn plan_schema_rewrites_reachable_self_uri_chains() {
+    let schema = json!({
+        "$id": "https://example.invalid/root.json",
+        "type": "object",
+        "allOf": [{ "$ref": "#/x-entry/0" }],
+        "x-entry": [{
+            "if": { "$ref": "root.json#/x-%73ample-credential" },
+            "then": { "$ref": "https://example.invalid/root.json#/x-sample-credential" },
+            "else": { "$recursiveRef": "https://elsewhere.invalid/root.json#/x-foreign" }
+        }],
+        "x-***": { "type": "boolean" },
+        "x-foreign": { "type": "sample-credential" },
+        "x-sample-credential": {
+            "type": "string",
+            "not": { "$ref": "#/x-entry/0" }
+        }
+    });
+    for configured in [false, true] {
+        let plan = inspect_schema(&schema, "sample-credential", configured);
+        let entry = &plan["x-entry"][0];
+        for (keyword, resource) in [
+            ("if", "root.json"),
+            ("then", "https://example.invalid/root.json"),
+        ] {
+            let reference = entry[keyword]["$ref"].as_str().unwrap();
+            assert_eq!(reference, format!("{resource}#/x-***%232"));
+            let (_, pointer) = reference.split_once('#').unwrap();
+            let pointer = pointer.replace("%23", "#");
+            let target = plan.pointer(&pointer).unwrap();
+            assert_eq!(target["type"], "string");
+            assert_eq!(target["not"]["$ref"], "#/x-entry/0");
+        }
+        assert_eq!(entry["else"], schema["x-entry"][0]["else"]);
+        assert_eq!(plan["x-foreign"]["type"], "***");
+        assert_eq!(plan["x-***"]["type"], "boolean");
+    }
 }
 
 #[test]

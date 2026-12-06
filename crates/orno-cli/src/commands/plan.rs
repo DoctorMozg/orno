@@ -270,7 +270,14 @@ fn mask_output_schema(redactor: &Redactor, schema: &mut Value) {
     let aliases = key_aliases(redactor, names);
     // Inspect pointer paths against the original, before any keys are renamed.
     let original = schema.clone();
-    mask_schema_node(redactor, &aliases, schema, &original);
+    let mut inspection = SchemaMask {
+        redactor,
+        aliases: &aliases,
+        original: &original,
+        resources: BTreeMap::new(),
+    };
+    inspection.classify();
+    inspection.mask(schema, "");
 }
 
 fn collect_schema_names<'a>(value: &'a Value, names: &mut BTreeSet<&'a str>) {
@@ -375,92 +382,6 @@ fn standard_schema_keyword(keyword: &str) -> bool {
         )
 }
 
-fn mask_schema_node(
-    redactor: &Redactor,
-    aliases: &BTreeMap<String, String>,
-    schema: &mut Value,
-    original: &Value,
-) {
-    match schema {
-        Value::Array(schemas) => {
-            for schema in schemas {
-                mask_schema_node(redactor, aliases, schema, original);
-            }
-        },
-        Value::Object(node) => {
-            rename_keys(node, aliases, |keyword| !standard_schema_keyword(keyword));
-            for (keyword, value) in node {
-                match keyword.as_str() {
-                    keyword if REFERENCE_KEYWORDS.contains(&keyword) => {
-                        if let Value::String(reference) = value {
-                            mask_schema_reference(redactor, aliases, reference, original);
-                        }
-                    },
-                    "required" => mask_names(redactor, aliases, value),
-                    "type" | "$schema" => {},
-                    keyword if schema_child(keyword) => {
-                        mask_schema_node(redactor, aliases, value, original);
-                    },
-                    keyword if schema_name_map(keyword) => {
-                        if let Some(map) = value.as_object_mut() {
-                            rename_keys(map, aliases, |_| true);
-                            for child in map.values_mut() {
-                                if child.is_array() {
-                                    mask_names(redactor, aliases, child);
-                                } else {
-                                    mask_schema_node(redactor, aliases, child, original);
-                                }
-                            }
-                        }
-                    },
-                    _ => mask_schema_data(redactor, aliases, value, original),
-                }
-            }
-        },
-        _ => {},
-    }
-}
-
-fn is_local_reference(value: &Value) -> bool {
-    value.as_str().is_some_and(|text| text.starts_with('#'))
-}
-
-fn mask_schema_data(
-    redactor: &Redactor,
-    aliases: &BTreeMap<String, String>,
-    value: &mut Value,
-    original: &Value,
-) {
-    match value {
-        Value::Object(map) => {
-            // A local pointer can target an extension that contains another reference.
-            let references: Vec<_> = REFERENCE_KEYWORDS
-                .into_iter()
-                .filter(|key| map.get(*key).is_some_and(is_local_reference))
-                .collect();
-            rename_keys(map, aliases, |key| !references.contains(&key));
-            for (key, child) in map {
-                if references.contains(&key.as_str())
-                    && let Value::String(reference) = child
-                {
-                    mask_schema_reference(redactor, aliases, reference, original);
-                } else {
-                    mask_schema_data(redactor, aliases, child, original);
-                }
-            }
-        },
-        Value::Array(values) => {
-            for value in values {
-                mask_schema_data(redactor, aliases, value, original);
-            }
-        },
-        // Reuse the name alias in exact values, including enum/const definitions
-        // that a propertyNames constraint reaches through a local reference.
-        Value::String(_) => mask_name(redactor, aliases, value),
-        _ => {},
-    }
-}
-
 fn mask_names(redactor: &Redactor, aliases: &BTreeMap<String, String>, value: &mut Value) {
     if let Some(names) = value.as_array_mut() {
         for name in names {
@@ -477,83 +398,291 @@ fn mask_name(redactor: &Redactor, aliases: &BTreeMap<String, String>, value: &mu
     }
 }
 
-fn mask_schema_reference(
-    redactor: &Redactor,
-    aliases: &BTreeMap<String, String>,
-    reference: &mut String,
-    original: &Value,
-) {
-    let parsed = reference
-        .split_once('#')
-        .and_then(|(resource, fragment)| Some((resource, decode_fragment(fragment)?)));
-    let Some((resource, fragment)) = parsed else {
-        if let Cow::Owned(masked) = redactor.redact(reference) {
-            *reference = masked;
+struct SchemaMask<'a> {
+    redactor: &'a Redactor,
+    aliases: &'a BTreeMap<String, String>,
+    original: &'a Value,
+    // A schema path maps to the root of its resource, in the authored document.
+    resources: BTreeMap<String, String>,
+}
+
+impl SchemaMask<'_> {
+    fn classify(&mut self) {
+        let mut children = vec![String::new()];
+        let mut targets = Vec::new();
+        // Visit standard positions before following references into extensions.
+        while let Some(path) = children.pop().or_else(|| targets.pop()) {
+            if self.resources.contains_key(&path) {
+                continue;
+            }
+            let Some(node) = self.original.pointer(&path).and_then(Value::as_object) else {
+                continue;
+            };
+            let base = if node.get("$id").is_some_and(Value::is_string) {
+                path.clone()
+            } else {
+                self.resource_at(&path).to_owned()
+            };
+            self.resources.insert(path.clone(), base);
+
+            for (key, child) in node {
+                let child_path = pointer_child(&path, key);
+                if schema_name_map(key) && key != "dependentRequired" {
+                    if let Some(map) = child.as_object() {
+                        children.extend(map.keys().map(|name| pointer_child(&child_path, name)));
+                    }
+                } else if schema_child(key) {
+                    if let Some(items) = child.as_array() {
+                        if matches!(
+                            key.as_str(),
+                            "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items"
+                        ) {
+                            children.extend(
+                                (0..items.len())
+                                    .map(|index| pointer_child(&child_path, &index.to_string())),
+                            );
+                        }
+                    } else {
+                        children.push(child_path);
+                    }
+                } else if REFERENCE_KEYWORDS.contains(&key.as_str())
+                    && let Some((resource, fragment)) = child.as_str().and_then(split_reference)
+                    && let Some(base) = self.local_base(&path, resource)
+                    && fragment.starts_with('/')
+                    && valid_pointer(&fragment)
+                {
+                    targets.push(format!("{base}{fragment}"));
+                }
+            }
         }
-        return;
-    };
-    let masked_resource = redactor.redact(resource);
-    let masked = if let Some(pointer) = fragment.strip_prefix('/') {
-        mask_pointer(redactor, aliases, pointer, original)
-    } else {
-        aliases
-            .get(&fragment)
-            .cloned()
-            .unwrap_or_else(|| redactor.redact(&fragment).into_owned())
-    };
-    if masked != fragment || matches!(masked_resource, Cow::Owned(_)) {
-        *reference = format!("{masked_resource}{}", encode_pointer_fragment(&masked));
     }
-}
 
-#[derive(Clone, Copy)]
-enum SchemaPath {
-    Schema,
-    NameMap,
-    Data,
-}
-
-fn mask_pointer(
-    redactor: &Redactor,
-    aliases: &BTreeMap<String, String>,
-    pointer: &str,
-    original: &Value,
-) -> String {
-    let mut rendered = String::new();
-    let mut role = SchemaPath::Schema;
-    let mut parent = Some(original);
-    for token in pointer.split('/') {
-        rendered.push('/');
-        let key = token.replace("~1", "/").replace("~0", "~");
-        if parent.is_some_and(Value::is_array) {
-            parent = parent.and_then(|value| value.get(key.parse::<usize>().ok()?));
-            rendered.push_str(token);
-            continue;
+    fn resource_at(&self, mut path: &str) -> &str {
+        loop {
+            if let Some(base) = self.resources.get(path) {
+                return base;
+            }
+            let Some((parent, _)) = path.rsplit_once('/') else {
+                return "";
+            };
+            path = parent;
         }
-        parent = parent.and_then(|value| value.get(&key));
-        let (fixed, next) = match role {
-            SchemaPath::Schema if schema_name_map(&key) => (true, SchemaPath::NameMap),
-            SchemaPath::Schema if schema_child(&key) => (true, SchemaPath::Schema),
-            SchemaPath::Schema => (standard_schema_keyword(&key), SchemaPath::Data),
-            SchemaPath::NameMap => (false, SchemaPath::Schema),
-            SchemaPath::Data => (
-                REFERENCE_KEYWORDS.contains(&key.as_str())
-                    && parent.is_some_and(is_local_reference),
-                SchemaPath::Data,
-            ),
-        };
-        role = next;
-        if fixed {
-            rendered.push_str(token);
+    }
+
+    fn local_base(&self, path: &str, resource: &str) -> Option<&str> {
+        let base = self.resource_at(path);
+        let id = self
+            .original
+            .pointer(base)?
+            .get("$id")
+            .and_then(Value::as_str);
+        if resource.is_empty() || id.is_some_and(|id| same_resource(id, resource)) {
+            Some(base)
         } else {
-            let alias = aliases.get(&key).map_or_else(
-                || redactor.redact(&key),
-                |alias| Cow::Borrowed(alias.as_str()),
-            );
-            rendered.push_str(&alias.replace('~', "~0").replace('/', "~1"));
+            // An absolute self-reference can also leave an embedded resource.
+            self.original["$id"]
+                .as_str()
+                .filter(|id| *id == resource && resource.contains(':'))?;
+            Some("")
         }
     }
-    rendered
+
+    fn fixed_key(&self, path: &str, key: &str) -> bool {
+        self.resources.contains_key(path) && standard_schema_keyword(key)
+    }
+
+    fn mask(&self, value: &mut Value, path: &str) {
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map.iter_mut() {
+                    if self.fixed_key(path, key) {
+                        if matches!(key.as_str(), "type" | "$schema") {
+                            continue;
+                        }
+                        if REFERENCE_KEYWORDS.contains(&key.as_str())
+                            && let Value::String(reference) = child
+                        {
+                            self.mask_reference(reference, path);
+                            continue;
+                        }
+                    }
+                    self.mask(child, &pointer_child(path, key));
+                }
+                rename_keys(map, self.aliases, |key| !self.fixed_key(path, key));
+            },
+            Value::Array(items) => {
+                for (index, item) in items.iter_mut().enumerate() {
+                    self.mask(item, &pointer_child(path, &index.to_string()));
+                }
+            },
+            // Exact enum/const names share aliases with property declarations.
+            Value::String(_) => mask_name(self.redactor, self.aliases, value),
+            _ => {},
+        }
+    }
+
+    fn mask_reference(&self, reference: &mut String, path: &str) {
+        if let Some((resource, fragment)) = split_reference(reference)
+            && let Some(base) = self.local_base(path, resource)
+        {
+            let masked = if fragment.starts_with('/') {
+                self.mask_pointer(base, &fragment)
+            } else {
+                self.aliases.get(&fragment).cloned()
+            };
+            if let Some(masked) = masked.filter(|masked| *masked != fragment) {
+                *reference = format!("{resource}{}", encode_pointer_fragment(&masked));
+            }
+        }
+        // An alias can still leave a credential spanning multiple pointer tokens.
+        // Rewriting those tokens independently could point at a different schema.
+        let contains_secret = |text: &str| matches!(self.redactor.redact(text), Cow::Owned(_));
+        if contains_secret(reference)
+            || decode_fragment(reference)
+                .as_deref()
+                .is_some_and(contains_secret)
+            || split_reference(reference).is_some_and(|(_, fragment)| contains_secret(&fragment))
+        {
+            *reference = "***".into();
+        }
+    }
+
+    fn mask_pointer(&self, base: &str, pointer: &str) -> Option<String> {
+        if !valid_pointer(pointer) {
+            return None;
+        }
+        let mut path = base.to_owned();
+        let mut parent = self.original.pointer(base)?;
+        let mut rendered = String::new();
+        for token in pointer.strip_prefix('/')?.split('/') {
+            let key = token.replace("~1", "/").replace("~0", "~");
+            let display_key = if parent.is_object() && !self.fixed_key(&path, &key) {
+                self.aliases.get(&key).unwrap_or(&key)
+            } else {
+                &key
+            };
+            parent = if parent.is_array() {
+                parent.pointer(&format!("/{token}"))?
+            } else {
+                parent.get(&key)?
+            };
+            push_pointer_token(&mut rendered, display_key);
+            push_pointer_token(&mut path, &key);
+        }
+        Some(rendered)
+    }
+}
+
+fn pointer_child(parent: &str, key: &str) -> String {
+    let mut path = parent.to_owned();
+    push_pointer_token(&mut path, key);
+    path
+}
+
+fn push_pointer_token(path: &mut String, key: &str) {
+    path.push('/');
+    path.push_str(&key.replace('~', "~0").replace('/', "~1"));
+}
+
+fn valid_pointer(pointer: &str) -> bool {
+    pointer
+        .split('~')
+        .skip(1)
+        .all(|part| part.starts_with(['0', '1']))
+}
+
+fn split_reference(reference: &str) -> Option<(&str, String)> {
+    let (resource, fragment) = reference.split_once('#')?;
+    Some((resource, decode_fragment(fragment)?))
+}
+
+fn same_resource(id: &str, resource: &str) -> bool {
+    let id = id.split('#').next().unwrap_or_default();
+    if resource == id {
+        return true;
+    }
+
+    let (id_path, id_query) = split_uri_query(id);
+    let (path, query) = split_uri_query(resource);
+    if id_query != query {
+        return false;
+    }
+    if path.is_empty() {
+        return true;
+    }
+
+    let (origin, id_path) = split_uri_origin(id_path);
+    if let Some(network_path) = path.strip_prefix("//") {
+        let (_, authority) = origin.split_once("://").unwrap_or_default();
+        let end = network_path.find('/').unwrap_or(network_path.len());
+        let (host, path) = network_path.split_at(end);
+        return !authority.is_empty()
+            && host == authority
+            && normalized_uri_path(if path.is_empty() { "/" } else { path })
+                == normalized_uri_path(id_path);
+    }
+    let (reference_origin, path) = split_uri_origin(path);
+    if !reference_origin.is_empty() && reference_origin != origin {
+        return false;
+    }
+    if !reference_origin.is_empty() || path.starts_with('/') {
+        return normalized_uri_path(path) == normalized_uri_path(id_path);
+    }
+    if path
+        .split('/')
+        .next()
+        .is_some_and(|first| first.contains(':'))
+    {
+        return false;
+    }
+    let directory = id_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let merged = if directory.is_empty() && !id_path.starts_with('/') && origin.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{directory}/{path}")
+    };
+    normalized_uri_path(&merged) == normalized_uri_path(id_path)
+}
+
+fn split_uri_query(uri: &str) -> (&str, Option<&str>) {
+    uri.split_once('?')
+        .map_or((uri, None), |(path, query)| (path, Some(query)))
+}
+
+fn split_uri_origin(uri: &str) -> (&str, &str) {
+    let Some((scheme, remainder)) = uri.split_once("://") else {
+        return ("", uri);
+    };
+    if !scheme.starts_with(|ch: char| ch.is_ascii_alphabetic())
+        || !scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
+    {
+        return ("", uri);
+    }
+    let end = remainder.find('/').unwrap_or(remainder.len());
+    let (origin, path) = uri.split_at(scheme.len() + 3 + end);
+    (origin, if path.is_empty() { "/" } else { path })
+}
+
+fn normalized_uri_path(path: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let absolute = path.starts_with('/');
+    let tail = path.rsplit('/').next();
+    for segment in path.split('/') {
+        match segment {
+            "." => {},
+            ".." if segments.len() > usize::from(absolute) && segments.last() != Some(&"..") => {
+                segments.pop();
+            },
+            ".." if absolute => {},
+            _ => segments.push(segment),
+        }
+    }
+    if matches!(tail, Some("." | "..")) {
+        segments.push("");
+    }
+    segments
 }
 
 fn decode_fragment(fragment: &str) -> Option<String> {
