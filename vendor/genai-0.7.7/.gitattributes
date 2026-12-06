@@ -1,0 +1,2 @@
+# Preserve trailing whitespace from the published archive in this source file.
+/src/adapter/adapters/zai/mod.rs whitespace=-blank-at-eol

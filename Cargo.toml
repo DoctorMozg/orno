@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
 members = ["crates/orno-core", "crates/orno-cli"]
+exclude = ["vendor/genai-0.7.7"]
+
+# Use the checked usage parsers for builds of this workspace.
+[patch.crates-io]
+genai = { path = "vendor/genai-0.7.7" }
 
 [workspace.package]
 version = "2.1.0"

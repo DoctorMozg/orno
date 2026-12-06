@@ -676,8 +676,9 @@ mod tests {
 #[cfg(test)]
 mod cache_usage_tests {
     use super::*;
-    use crate::agent::{Agent, AgentRequest, LoopAgent};
-    use crate::events::{Event, InMemorySink};
+    use crate::agent::{Agent, AgentRequest, BudgetScope, LoopAgent};
+    use crate::error::AgentError;
+    use crate::events::{Event, InMemorySink, LlmFailure};
     use crate::llm::{ScriptedTransport, Usage};
     use crate::middleware::cache::ReportedUsage;
     use crate::pipeline::Price;
@@ -696,6 +697,7 @@ mod cache_usage_tests {
         output_usd_per_mtok: 20.0,
     };
     const STANDARD_LEGACY: Option<LegacyCounts> = Some((50, 7, 57));
+    const MAX_ADAPTER_TOKENS: u32 = 2_147_483_647;
 
     fn reported_counts(usage: &ReportedUsage) -> ReportedCounts {
         (
@@ -772,6 +774,29 @@ mod cache_usage_tests {
         };
         usage.as_object_mut().unwrap().extend(details);
         usage
+    }
+
+    fn anthropic_answer(usage: Value) -> Value {
+        let mut answer = json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude",
+            "content": [{"type": "text", "text": "hello"}], "stop_reason": "end_turn",
+            "stop_sequence": null,
+        });
+        if !usage.is_null() {
+            answer["usage"] = usage;
+        }
+        answer
+    }
+
+    fn ollama_answer(prompt: u32, read: Option<u32>) -> Value {
+        let mut answer = json!({
+            "model": "local", "message": {"role": "assistant", "content": "hello"},
+            "done": true, "done_reason": "stop", "prompt_eval_count": prompt, "eval_count": 7,
+        });
+        if let Some(count) = read {
+            answer["prompt_eval_cached_count"] = json!(count);
+        }
+        answer
     }
 
     async fn complete_openai(answer: Value) -> LlmResponse {
@@ -918,6 +943,7 @@ mod cache_usage_tests {
     #[case::partial(json!({"output_tokens": 7}), Some((None, Some(7), None, None)), Some((0, 7, 7)))]
     #[case::omitted_base_input(json!({"output_tokens": 7, "cache_read_input_tokens": 30, "cache_creation_input_tokens": 10}), Some((None, Some(7), Some(30), Some(10))), Some((40, 7, 47)))]
     #[case::absent(Value::Null, None, None)]
+    #[case::max_aggregate(anthropic_usage(MAX_ADAPTER_TOKENS - 47, json!({"cache_read_input_tokens": 30, "cache_creation_input_tokens": 10})), Some((Some(MAX_ADAPTER_TOKENS - 7), Some(7), Some(30), Some(10))), Some((MAX_ADAPTER_TOKENS - 7, 7, MAX_ADAPTER_TOKENS)))]
     #[tokio::test]
     async fn anthropic_logical_input_adds_each_cache_count_once(
         #[case] usage: Value,
@@ -925,18 +951,10 @@ mod cache_usage_tests {
         #[case] legacy: Option<LegacyCounts>,
     ) {
         let server = MockServer::start().await;
-        let mut answer = json!({
-            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude",
-            "content": [{"type": "text", "text": "hello"}], "stop_reason": "end_turn",
-            "stop_sequence": null,
-        });
-        if !usage.is_null() {
-            answer["usage"] = usage;
-        }
         mount(
             &server,
             "/v1/messages",
-            ResponseTemplate::new(200).set_body_json(answer),
+            ResponseTemplate::new(200).set_body_json(anthropic_answer(usage)),
             1,
         )
         .await;
@@ -949,23 +967,21 @@ mod cache_usage_tests {
     }
 
     #[rstest]
-    #[case::warm(Some(30))]
-    #[case::cold(Some(0))]
-    #[case::omitted(None)]
+    #[case::warm(50, Some(30), 57)]
+    #[case::cold(50, Some(0), 57)]
+    #[case::omitted(50, None, 57)]
+    #[case::max_aggregate(MAX_ADAPTER_TOKENS - 7, Some(30), MAX_ADAPTER_TOKENS)]
     #[tokio::test]
-    async fn ollama_input_is_inclusive(#[case] read: Option<u32>) {
+    async fn ollama_input_is_inclusive(
+        #[case] prompt: u32,
+        #[case] read: Option<u32>,
+        #[case] total: u32,
+    ) {
         let server = MockServer::start().await;
-        let mut answer = json!({
-            "model": "local", "message": {"role": "assistant", "content": "hello"},
-            "done": true, "done_reason": "stop", "prompt_eval_count": 50, "eval_count": 7,
-        });
-        if let Some(count) = read {
-            answer["prompt_eval_cached_count"] = json!(count);
-        }
         mount(
             &server,
             "/api/chat",
-            ResponseTemplate::new(200).set_body_json(answer),
+            ResponseTemplate::new(200).set_body_json(ollama_answer(prompt, read)),
             1,
         )
         .await;
@@ -975,8 +991,8 @@ mod cache_usage_tests {
             .unwrap();
         assert_usage_and_charge(
             response,
-            Some((Some(50), Some(7), read, None)),
-            STANDARD_LEGACY,
+            Some((Some(prompt), Some(7), read, None)),
+            Some((prompt, 7, total)),
         )
         .await;
     }
@@ -1046,6 +1062,82 @@ mod cache_usage_tests {
         assert!(
             canaries.iter().all(|&canary| !rendered.contains(canary)),
             "response body escaped into {surface}"
+        );
+    }
+
+    #[rstest]
+    #[case::anthropic_prompt("anthropic", "claude-sonnet-4-6", "/v1/messages", anthropic_answer(anthropic_usage(MAX_ADAPTER_TOKENS - 1, json!({"cache_read_input_tokens": 1, "cache_creation_input_tokens": 1}))), "Anthropic usage prompt_tokens exceeds the signed 32-bit range")]
+    #[case::anthropic_total("anthropic", "claude-sonnet-4-6", "/v1/messages", anthropic_answer(anthropic_usage(MAX_ADAPTER_TOKENS - 46, json!({"cache_read_input_tokens": 30, "cache_creation_input_tokens": 10}))), "Anthropic usage total_tokens exceeds the signed 32-bit range")]
+    #[case::ollama_total("ollama", "local", "/api/chat", ollama_answer(MAX_ADAPTER_TOKENS - 6, Some(30)), "Ollama usage total_tokens exceeds the signed 32-bit range")]
+    #[tokio::test]
+    async fn usage_aggregate_overflow_is_permanent_and_uncharged(
+        #[case] provider: &str,
+        #[case] model: &str,
+        #[case] route: &str,
+        #[case] mut answer: Value,
+        #[case] expected: &str,
+    ) {
+        const BODY_CANARY: &str = "u6-overflow-body-canary";
+        const TRACE_MARKER: &str = "U6 overflow trace capture is active";
+        answer["unrecognized"] = json!(BODY_CANARY);
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            route,
+            ResponseTemplate::new(200).set_body_json(answer),
+            1,
+        )
+        .await;
+
+        let budget = BudgetScope::new(0, None, 0, None);
+        let mut req = budget_request(false, MAX_ADAPTER_TOKENS, 50_000.0);
+        req.provider = Arc::from(provider);
+        req.model = Arc::from(model);
+        req.endpoint = request(&server, provider, model).endpoint;
+        req.parent_budget = Some(budget.clone());
+        let sink = Arc::new(InMemorySink::new());
+        let agent = LoopAgent::with_defaults(Arc::new(transport(provider)), sink.clone());
+
+        let traces = TraceBuffer::default();
+        let writer = traces.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let err = async {
+            tracing::trace!("{TRACE_MARKER}");
+            agent.run("run_test", "cache_usage", req).await
+        }
+        .with_subscriber(subscriber)
+        .await
+        .expect_err("an unrepresentable aggregate must reject the response");
+
+        assert!(
+            matches!(&err, AgentError::Llm(LlmError::ParseError(message)) if message == expected)
+        );
+        assert_eq!(budget.tokens_used(), 0);
+        assert!(budget.cost_used_usd().abs() < f64::EPSILON);
+        server.verify().await;
+
+        let events = sink.snapshot();
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event.event, Event::LlmResponseReceived { .. }))
+        );
+        assert!(events.iter().any(|event| matches!(&event.event,
+            Event::LlmRequestFailed { provider: actual_provider, model: actual_model,
+                failure: LlmFailure::ParseError { message }, .. }
+            if actual_provider == provider && actual_model == model && message == expected)));
+        let diagnostic = String::from_utf8(traces.0.lock().unwrap().clone()).unwrap();
+        assert!(diagnostic.contains(TRACE_MARKER));
+        assert!(!diagnostic.contains("LLM transient error; retrying after backoff"));
+        assert_canaries_absent(&diagnostic, &[BODY_CANARY], "tracing");
+        assert_canaries_absent(&format!("{err}\n{err:?}"), &[BODY_CANARY], "the error");
+        assert_canaries_absent(
+            &serde_json::to_string(&events).unwrap(),
+            &[BODY_CANARY],
+            "events",
         );
     }
 
