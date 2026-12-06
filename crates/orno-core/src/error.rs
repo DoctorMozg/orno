@@ -310,6 +310,10 @@ pub enum AgentError {
     #[error("agent exceeded budget: {kind:?}")]
     BudgetExceeded { kind: crate::events::BudgetKind },
 
+    /// The provider request could not fit under its configured context budget.
+    #[error(transparent)]
+    ContextOverflow(crate::middleware::budget::ContextBudgetError),
+
     /// The model never produced an answer matching `output_schema`: the
     /// correction budget for invalid or missing `Respond` calls ran out.
     /// `errors` holds the violations from the last attempt.

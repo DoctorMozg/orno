@@ -57,7 +57,7 @@ impl EventEnvelope {
     pub fn new(seq: u64, event: Event) -> Self {
         let schema_version = match &event {
             Event::NodeFinished {
-                failure: Some(NodeFailure::PrivacyBlocked),
+                failure: Some(NodeFailure::PrivacyBlocked | NodeFailure::ContextOverflow { .. }),
                 ..
             } => CURRENT_SCHEMA_VERSION,
             _ => 7,
@@ -175,6 +175,7 @@ mod tests {
             node_id: "n".into(),
             finish_reason: None,
             usage: None,
+            reported_usage: None,
             cost_usd,
             content_excerpt: String::new(),
         };

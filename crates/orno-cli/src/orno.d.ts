@@ -195,6 +195,7 @@ interface OrnoError extends Error {
     | "tool_denied"
     | "output_schema_violation"
     | "privacy_blocked"
+    | "context_overflow"
     | "timed_out"
     | "cancelled";
   /** `executor_error`: the error chain. */
@@ -210,6 +211,7 @@ interface OrnoError extends Error {
   budget_kind?: BudgetKind;
   /** `tool_denied`. */
   tool_name?: string;
+  /** `tool_denied` or `context_overflow`. */
   reason?: string;
   /** `output_schema_violation`: the last attempt's violations. */
   errors?: string[];

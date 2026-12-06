@@ -21,9 +21,12 @@ mod run;
 
 use std::sync::Arc;
 
+use crate::error::{AgentError, LlmError};
 use crate::events::redactor::Keep;
 use crate::events::{EventSink, Redactor};
-use crate::llm::LlmTransport;
+use crate::llm::{LlmRequest, LlmTransport, OrnoChatMessage};
+use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy::{self, Boundary, Decision, Disposition, Payload};
 use crate::tool::ToolHandler;
 use crate::tool::net_guard::{HostResolver, SystemResolver};
 
@@ -111,6 +114,165 @@ impl LoopAgent {
         self.config
             .redactor
             .redact_bounded(s, self.config.body_excerpt_max_bytes, Keep::Head)
+    }
+
+    pub(super) fn apply_privacy(
+        &self,
+        middleware: &ResolvedMiddleware,
+        payload: Payload<'_>,
+        boundary: Boundary<'_>,
+    ) -> Result<Decision, AgentError> {
+        let decision = privacy::apply(payload, boundary, middleware, Some(&self.config.redactor));
+        match decision.disposition {
+            Disposition::Blocked(reason) => {
+                tracing::warn!(
+                    privacy.reason = ?reason,
+                    privacy.rules = ?decision.rules,
+                    "privacy policy blocked payload",
+                );
+                Err(AgentError::PrivacyBlocked { decision })
+            },
+            Disposition::Redacted => {
+                tracing::debug!(privacy.rules = ?decision.rules, "privacy policy redacted payload");
+                Ok(decision)
+            },
+            Disposition::Unchanged => Ok(decision),
+        }
+    }
+
+    pub(super) fn protect_text(
+        &self,
+        middleware: &ResolvedMiddleware,
+        text: &mut String,
+    ) -> Result<(), AgentError> {
+        self.apply_privacy(middleware, Payload::Text(text), Boundary::Content)?;
+        Ok(())
+    }
+
+    /// Protect the full diagnostic so consumers can safely bound its excerpt.
+    pub(super) fn safe_diagnostic(&self, middleware: &ResolvedMiddleware, text: &str) -> String {
+        let mut safe = text.to_owned();
+        if self.protect_text(middleware, &mut safe).is_ok() {
+            safe
+        } else {
+            String::new()
+        }
+    }
+
+    /// Protect the request copy, keeping transport credentials and local history intact.
+    pub(super) fn protect_provider_request(
+        &self,
+        middleware: &ResolvedMiddleware,
+        request: &mut LlmRequest,
+    ) -> Result<(), AgentError> {
+        if middleware.pii.is_none() {
+            return Ok(());
+        }
+        self.protect_request_string(middleware, &mut request.provider, Boundary::Identity)?;
+        self.protect_request_string(middleware, &mut request.model, Boundary::Identity)?;
+        self.protect_request_string(middleware, &mut request.prompt, Boundary::Content)?;
+        if let Some(system) = &mut request.system {
+            self.protect_request_string(middleware, system, Boundary::Content)?;
+        }
+        for message in Arc::make_mut(&mut request.messages) {
+            self.protect_request_message(middleware, message)?;
+        }
+        for tool in Arc::make_mut(&mut request.tools) {
+            for text in [&mut tool.name, &mut tool.description] {
+                self.apply_privacy(middleware, Payload::Text(text), Boundary::Identity)?;
+            }
+            self.apply_privacy(
+                middleware,
+                Payload::Json(&mut tool.schema),
+                Boundary::Identity,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn protect_request_string(
+        &self,
+        middleware: &ResolvedMiddleware,
+        text: &mut Arc<str>,
+        boundary: Boundary<'_>,
+    ) -> Result<(), AgentError> {
+        let mut candidate = text.to_string();
+        let decision = self.apply_privacy(middleware, Payload::Text(&mut candidate), boundary)?;
+        if decision.disposition == Disposition::Redacted {
+            *text = Arc::from(candidate);
+        }
+        Ok(())
+    }
+
+    fn protect_request_message(
+        &self,
+        middleware: &ResolvedMiddleware,
+        message: &mut OrnoChatMessage,
+    ) -> Result<(), AgentError> {
+        match message {
+            OrnoChatMessage::User { content } | OrnoChatMessage::Assistant { content } => {
+                self.protect_text(middleware, content)?;
+            },
+            OrnoChatMessage::ToolResult { call_id, content } => {
+                self.apply_privacy(middleware, Payload::Text(call_id), Boundary::Identity)?;
+                self.protect_text(middleware, content)?;
+            },
+            OrnoChatMessage::ToolCalls { calls } => {
+                for call in calls {
+                    for text in [&mut call.call_id, &mut call.fn_name] {
+                        self.apply_privacy(middleware, Payload::Text(text), Boundary::Identity)?;
+                    }
+                    self.apply_privacy(
+                        middleware,
+                        Payload::Json(&mut call.fn_arguments),
+                        Boundary::Content,
+                    )?;
+                }
+            },
+        }
+        Ok(())
+    }
+
+    /// Keep the provider failure classification while protecting its diagnostics.
+    pub(super) fn protect_llm_error(
+        &self,
+        middleware: &ResolvedMiddleware,
+        error: LlmError,
+    ) -> LlmError {
+        if middleware.pii.is_none() {
+            return error;
+        }
+        let safe = |text: &str| self.safe_diagnostic(middleware, text);
+        match error {
+            LlmError::Rejected(message) => LlmError::Rejected(safe(&message)),
+            LlmError::AuthFailed { provider } => LlmError::AuthFailed {
+                provider: safe(&provider),
+            },
+            LlmError::RateLimited { provider } => LlmError::RateLimited {
+                provider: safe(&provider),
+            },
+            LlmError::ModelNotFound { provider, model } => LlmError::ModelNotFound {
+                provider: safe(&provider),
+                model: safe(&model),
+            },
+            LlmError::ApiError {
+                provider,
+                status,
+                body,
+            } => LlmError::ApiError {
+                provider: safe(&provider),
+                status,
+                body: safe(&body),
+            },
+            LlmError::Transport(source) => {
+                // Keeping the original source could expose raw contents via Debug or source().
+                LlmError::Transport(Box::new(std::io::Error::other(safe(&format!(
+                    "{source:#}"
+                )))))
+            },
+            LlmError::ConfigError(message) => LlmError::ConfigError(safe(&message)),
+            LlmError::ParseError(message) => LlmError::ParseError(safe(&message)),
+        }
     }
 
     /// Locate the handler for a tool by its declared name. Returns

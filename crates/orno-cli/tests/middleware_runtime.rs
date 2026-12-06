@@ -1,19 +1,24 @@
 //! Opt-in behavior at the production CLI, transport, and tool boundaries.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use assert_cmd::Command;
+use orno_core::llm::{EndpointOverride, GenAiTransport, LlmRequest, LlmTransport as _};
+use orno_core::middleware::budget::{ContextBudgetSettings, fit};
 use serde_json::{Value, json};
 
 const MODEL: &str = "gpt-5-mini";
 const PROVIDER_KEY: &str = "fixture-key";
 const DEFAULT_TASK: &str = "Synthetic task safe@example.test";
 const SHORT_TIMEOUT: Duration = Duration::from_secs(15);
+// Leave room for the complete sibling and the Bash headers around a full prefix.
+const SPLIT_PIPE_RENDER_CAP: u32 = 264_000;
 
 struct Upstream {
     url: String,
@@ -157,12 +162,21 @@ fn spec(url: &str, tools: &[&str]) -> Value {
     })
 }
 
+fn context(window_tokens: u64, completion_reserve: u64) -> Value {
+    json!({"window_tokens":window_tokens,"completion_reserve":completion_reserve})
+}
+
+fn email_pii() -> Value {
+    json!({"recognizers":[{"id":"synthetic_email","kind":"email","action":"redact"}]})
+}
+
 struct Run {
     status: std::process::ExitStatus,
     stdout: String,
     stderr: String,
     envelopes: Vec<Value>,
     requests: Vec<Value>,
+    request_bodies: Vec<String>,
 }
 
 impl Run {
@@ -183,8 +197,32 @@ impl Run {
             .collect()
     }
 
+    fn llm_lifecycle(&self) -> Vec<&Value> {
+        self.envelopes
+            .iter()
+            .map(|envelope| &envelope["event"])
+            .filter(|event| {
+                matches!(
+                    event["type"].as_str(),
+                    Some("llm_request_started" | "llm_response_received" | "llm_request_failed")
+                )
+            })
+            .collect()
+    }
+
     fn output(&self) -> &Value {
         &self.events("run_finished")[0]["output"]
+    }
+
+    fn require_privacy_failure(&self) {
+        assert!(!self.status.success());
+        let finished = self
+            .envelopes
+            .iter()
+            .find(|envelope| envelope["event"]["type"] == "node_finished")
+            .expect("privacy refusal finishes the node");
+        assert_eq!(finished["event"]["failure"]["kind"], "privacy_blocked");
+        assert_eq!(finished["schema_version"], 8);
     }
 
     fn excludes(&self, canaries: &[&str]) {
@@ -214,7 +252,7 @@ impl Default for RunOptions<'_> {
     fn default() -> Self {
         Self {
             task: DEFAULT_TASK,
-            excerpt_bytes: 2048,
+            excerpt_bytes: SPLIT_PIPE_RENDER_CAP,
         }
     }
 }
@@ -257,7 +295,7 @@ export async function run(ctx) {{
         .env_remove("OPENAI_API_KEY")
         .env("NO_PROXY", "127.0.0.1")
         .env("no_proxy", "127.0.0.1")
-        .env("RUST_LOG", "orno_core=trace,orno=trace,rmcp=trace")
+        .env("RUST_LOG", "orno_core=trace,orno=trace")
         .timeout(SHORT_TIMEOUT)
         .output();
     drop(stop);
@@ -279,6 +317,1991 @@ export async function run(ctx) {{
         stderr,
         envelopes,
         requests,
+        request_bodies,
+    }
+}
+
+fn model_input_tokens(request: &Value) -> u64 {
+    let mut projection = json!({"messages":request["messages"]});
+    if let Some(tools) = request
+        .get("tools")
+        .filter(|tools| tools.as_array().is_some_and(|tools| !tools.is_empty()))
+    {
+        projection["tools"] = tools.clone();
+    }
+    serde_json::to_vec(&projection).unwrap().len().div_ceil(4) as u64
+}
+
+fn provider_cap(request: &Value) -> u64 {
+    request["max_completion_tokens"]
+        .as_u64()
+        .expect("GPT-5 completion limit is present on the wire")
+}
+
+fn assert_provider_cap(request: &Value, expected: u64, window: u64) {
+    let cap = provider_cap(request);
+    assert!(request.get("max_tokens").is_none(), "wrong dialect field");
+    assert_eq!(cap, expected);
+    assert!(model_input_tokens(request) + cap <= window);
+}
+
+fn absent_cap_control() {
+    let upstream = Upstream::start();
+    let url = upstream.url.clone();
+    let (stop, done) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || upstream.serve(vec![text("ok", 4, 2)], &done));
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "send_fitted_request_without_preexisting_cap",
+        ])
+        .env("ORNO_U8_TEST_ABSENT_CAP_LOOPBACK", url)
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .env_remove("OPENAI_API_KEY")
+        .timeout(SHORT_TIMEOUT)
+        .output();
+    drop(stop);
+    let seen = server.join().unwrap();
+    let child = child.unwrap();
+    assert!(
+        child.status.success(),
+        "absent-cap child stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr),
+    );
+    assert_eq!(seen.len(), 1);
+    let request = serde_json::from_str(&seen[0]).expect("provider request is JSON");
+    assert_provider_cap(&request, 31, 100);
+}
+
+#[test]
+#[ignore = "spawned by absent_cap_control with isolated proxy settings"]
+fn send_fitted_request_without_preexisting_cap() {
+    let Ok(loopback) = std::env::var("ORNO_U8_TEST_ABSENT_CAP_LOOPBACK") else {
+        absent_cap_control();
+        return;
+    };
+    let port: u16 = loopback
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|url| url.strip_suffix("/v1"))
+        .expect("fixture endpoint is loopback")
+        .parse()
+        .unwrap();
+    let mut req = LlmRequest::from_prompt("openai", MODEL, "no initial cap");
+    req.endpoint = Some(Arc::new(EndpointOverride {
+        base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+        headers: BTreeMap::from([("authorization".into(), format!("Bearer {PROVIDER_KEY}"))]),
+    }));
+    assert!(req.max_tokens.is_none());
+    let settings = ContextBudgetSettings {
+        window_tokens: 100,
+        completion_reserve: 31,
+        tools: None,
+    };
+    let fitted = fit(&req, &settings, &[], false).expect("request fits with no pre-fit cap");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let transport = GenAiTransport::from_providers(["openai"], &BTreeMap::new()).unwrap();
+    let response = runtime
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), transport.complete(fitted)).await
+        })
+        .expect("loopback transport responds within fixture timeout");
+    assert_eq!(response.unwrap().content, "ok");
+}
+
+#[test]
+fn runtime_applies_reserved_completion_and_keeps_any_tighter_spend_cap() {
+    absent_cap_control();
+    for (spend, expected) in [(23, 23), (8192, 41)] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &[]);
+        plan["agents"]["a"]["policy"]["max_total_tokens"] = json!(spend);
+        plan["middleware"]["context_budget"] = context(150, 41);
+        let run = run(upstream, &plan, vec![text("ok", 4, 2)], dir.path());
+        run.require_success();
+        assert_eq!(run.requests.len(), 1);
+        assert_provider_cap(&run.requests[0], expected, 150);
+    }
+}
+
+fn tool_result<'a>(request: &'a Value, call_id: &str) -> &'a str {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|msg| msg["role"] == "tool" && msg["tool_call_id"] == call_id)
+        .expect("paired tool result")["content"]
+        .as_str()
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn tool_history_wire_order(request: &Value) -> Vec<(&str, &str)> {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| match message["role"].as_str()? {
+            "assistant" => {
+                let calls = message.get("tool_calls")?.as_array().unwrap();
+                assert_eq!(calls.len(), 1, "the fixture creates one call per turn");
+                Some(("call", calls[0]["id"].as_str().unwrap()))
+            },
+            "tool" => Some(("result", message["tool_call_id"].as_str().unwrap())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+const SUMMARY_REPLY_BYTES: usize = 128;
+#[cfg(unix)]
+const SUMMARY_HISTORY_BYTES: u64 = 1024;
+#[cfg(unix)]
+const SUMMARY_REPLY_LEFT: &str = "summary-reply-left-edge-before-truncation";
+#[cfg(unix)]
+const SUMMARY_REPLY_RIGHT: &str = "@summary-response-canary.example.test";
+#[cfg(unix)]
+const SUMMARY_MATCH: &str = "TOOL RESULT older-turn:\nINFO summary canary U8SUMMARYTOKEN";
+#[cfg(unix)]
+const SUMMARY_MATCH_PATTERN: &str = r"TOOL RESULT older-turn:\nINFO summary canary U8SUMMARYTOKEN";
+
+#[cfg(unix)]
+fn summary_reply(value: &str) -> String {
+    let prefix = "summary body keeps prior decision";
+    let pad = SUMMARY_REPLY_BYTES - '…'.len_utf8() - SUMMARY_REPLY_LEFT.len() - prefix.len() - 2;
+    format!("{prefix} {} {value} keeps the next step", "x".repeat(pad))
+}
+
+#[cfg(unix)]
+fn raw_summary_reply() -> String {
+    summary_reply(&format!("{SUMMARY_REPLY_LEFT}{SUMMARY_REPLY_RIGHT}"))
+}
+
+#[test]
+#[cfg(unix)]
+fn paid_summary_uses_its_own_cap_and_is_charged_once() {
+    assert_paid_summary(
+        &paid_summary_run(false, true, DEFAULT_TASK, DEFAULT_PAID_SUMMARY_BUDGET),
+        false,
+        1500,
+        [67, 67, 32, 67],
+    );
+
+    let budget = PaidSummaryBudget {
+        reserve: 29,
+        spend: 50,
+        ..DEFAULT_PAID_SUMMARY_BUDGET
+    };
+    let remaining_after_tool_turns = budget.spend - 2 * (4 + 2);
+    let summary_ceiling = SUMMARY_HISTORY_BYTES / 8 / 4;
+    assert!(budget.reserve < remaining_after_tool_turns);
+    assert!(budget.reserve < summary_ceiling);
+
+    let fitted = paid_summary_run(false, true, DEFAULT_TASK, budget);
+    assert_paid_summary(&fitted, false, budget.window, [29, 29, 29, 28]);
+
+    let spend_limited = PaidSummaryBudget {
+        spend: 40,
+        ..DEFAULT_PAID_SUMMARY_BUDGET
+    };
+    let remaining_after_tool_turns = spend_limited.spend - 2 * (4 + 2);
+    assert!(remaining_after_tool_turns < spend_limited.reserve);
+    assert!(remaining_after_tool_turns < summary_ceiling);
+    let fitted = paid_summary_run(false, true, DEFAULT_TASK, spend_limited);
+    assert_paid_summary(&fitted, false, spend_limited.window, [40, 34, 28, 18]);
+}
+
+#[test]
+#[cfg(unix)]
+fn structured_output_retains_respond_around_a_single_toolless_paid_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let mut plan = spec(&upstream.url, &["Bash"]);
+    configure_paid_summary(&mut plan);
+    plan["agents"]["a"]["policy"]["max_total_tokens"] = json!(57);
+    plan["agents"]["a"]["output_schema"] =
+        json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]});
+    plan["middleware"]["context_budget"] =
+        json!({"window_tokens":1500,"completion_reserve":67,"tools":[]});
+    plan["middleware"]["pii"] = email_pii();
+    plan["middleware"]["cache_telemetry"] = json!({});
+    let args = json!({"command":"printf '%0650d' 0"});
+    let marker = dir.path().join("unsolicited-summary-effect");
+    let mut summary_reply = response(
+        &json!({
+            "role":"assistant","content":"summary body keeps prior decision",
+            "tool_calls":[tool_call("unsolicited-summary-tool", "Bash", &marker_command(&marker))]
+        }),
+        "tool_calls",
+        7,
+        3,
+    );
+    summary_reply["usage"]["prompt_tokens_details"]["cached_tokens"] = json!(5);
+    let result = run(
+        upstream,
+        &plan,
+        vec![
+            tool("older-turn", "Bash", &args),
+            tool("newer-turn", "Bash", &args),
+            summary_reply,
+            tool(
+                "final-respond",
+                "Respond",
+                &json!({"answer":"keep this answer"}),
+            ),
+        ],
+        dir.path(),
+    );
+    result.require_success();
+    assert_structured_summary_requests(&result);
+    assert_structured_summary_usage(&result);
+    assert!(!marker.exists());
+    assert!(
+        result
+            .events("tool_call_recorded")
+            .iter()
+            .all(|event| event["call_id"] != "unsolicited-summary-tool")
+    );
+    assert_eq!(
+        result.output()["json"],
+        json!({"answer":"keep this answer"})
+    );
+    assert_eq!(
+        result.output()["usage"],
+        json!({"input_tokens":19,"output_tokens":9,"cost_usd":37})
+    );
+    result.excludes(&["safe@example.test"]);
+}
+
+#[cfg(unix)]
+fn assert_structured_summary_requests(result: &Run) {
+    assert_eq!(result.requests.len(), 4);
+    assert_only_respond_advertised(&result.requests[..2]);
+    assert_only_respond_advertised(&result.requests[3..]);
+    let summary = summary_prompt_on_wire(result);
+    assert!(summary.contains("TOOL CALL older-turn"));
+    assert!(summary.contains("TOOL RESULT older-turn:"));
+    assert!(summary.contains("Synthetic task [REDACTED:EMAIL]"));
+    assert!(summary_reply_on_wire(result).ends_with("summary body keeps prior decision"));
+    assert_eq!(
+        tool_history_wire_order(&result.requests[3]),
+        [("call", "newer-turn"), ("result", "newer-turn")]
+    );
+    for (request, cap) in result.requests.iter().zip([57, 51, 32, 35]) {
+        assert_provider_cap(request, cap, 1500);
+    }
+}
+
+#[cfg(unix)]
+fn assert_structured_summary_usage(result: &Run) {
+    assert_eq!(result.events("history_compacted").len(), 1);
+    let responses = result.events("llm_response_received");
+    assert_eq!(responses.len(), 4);
+    assert_eq!(
+        responses[2]["content_excerpt"],
+        "summary body keeps prior decision"
+    );
+    assert_eq!(
+        responses[2]["usage"],
+        json!({"prompt_tokens":7,"completion_tokens":3,"total_tokens":10})
+    );
+    assert_eq!(responses[2]["cost_usd"], 13.0);
+    assert_eq!(
+        responses[2]["reported_usage"],
+        json!({"input_tokens":7,"output_tokens":3,"cache_read_tokens":5,"cache_write_tokens":null})
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn paid_summary_compresses_evicted_mcp_history() {
+    let legacy = paid_summary_run(true, false, DEFAULT_TASK, DEFAULT_PAID_SUMMARY_BUDGET);
+    legacy.require_success();
+    assert_eq!(legacy.requests.len(), 4);
+    assert!(summary_prompt_on_wire(&legacy).contains(
+        "TOOL RESULT older-turn:\nINFO summary canary U8SUMMARYTOKEN safely retained neighbor"
+    ));
+    assert_legacy_summary_reply(&legacy);
+
+    let protected = paid_summary_run(true, true, DEFAULT_TASK, DEFAULT_PAID_SUMMARY_BUDGET);
+    assert_paid_summary(&protected, true, 1500, [67, 67, 32, 67]);
+    assert_summary_redacts_flattened_mcp_history(&protected);
+
+    let uncompressed = paid_summary_run(
+        true,
+        true,
+        DEFAULT_TASK,
+        PaidSummaryBudget {
+            mcp_compression: false,
+            ..DEFAULT_PAID_SUMMARY_BUDGET
+        },
+    );
+    uncompressed.require_success();
+    assert_eq!(uncompressed.requests.len(), 4);
+    assert_eq!(
+        summary_prompt_on_wire(&uncompressed)
+            .matches(MCP_HEARTBEAT)
+            .count(),
+        18
+    );
+    let window = protected
+        .requests
+        .iter()
+        .map(|request| model_input_tokens(request) + provider_cap(request))
+        .max()
+        .unwrap()
+        + 8;
+    assert!(
+        model_input_tokens(&uncompressed.requests[2]) + provider_cap(&uncompressed.requests[2])
+            > window
+    );
+    let tight = paid_summary_run(
+        true,
+        true,
+        DEFAULT_TASK,
+        PaidSummaryBudget {
+            window,
+            ..DEFAULT_PAID_SUMMARY_BUDGET
+        },
+    );
+    assert_paid_summary(&tight, true, window, [67, 67, 32, 67]);
+    assert_eq!(tight.requests[..2], protected.requests[..2]);
+    assert_eq!(
+        summary_prompt_on_wire(&tight),
+        summary_prompt_on_wire(&protected)
+    );
+}
+
+#[cfg(unix)]
+fn assert_summary_redacts_flattened_mcp_history(protected: &Run) {
+    let summary_prompt = summary_prompt_on_wire(protected);
+    assert!(summary_prompt.contains("[REDACTED:REGEX] safely retained neighbor"));
+    assert!(!summary_prompt.contains("U8SUMMARYTOKEN"));
+    assert!(tool_result(&protected.requests[1], "older-turn").contains("U8SUMMARYTOKEN"));
+    let summary_start = protected.events("llm_request_started")[2];
+    let excerpt = summary_start["prompt_excerpt"].as_str().unwrap();
+    assert!(excerpt.contains("[REDACTED:REGEX] safely retained neighbor"));
+    assert!(!excerpt.contains("U8SUMMARYTOKEN"));
+    for envelope in &protected.envelopes {
+        assert!(!contains_flattened_summary_match(envelope), "{envelope}");
+    }
+    for line in protected.stderr.lines() {
+        let record = serde_json::from_str(line).unwrap_or_else(|_| Value::String(line.to_owned()));
+        assert!(!contains_flattened_summary_match(&record), "{line}");
+    }
+}
+
+#[cfg(unix)]
+fn assert_legacy_summary_reply(run: &Run) {
+    let raw = raw_summary_reply();
+    assert_eq!(
+        run.events("llm_response_received")[2]["content_excerpt"],
+        raw
+    );
+    let retained = format!("{}…", &raw[..SUMMARY_REPLY_BYTES - '…'.len_utf8()]);
+    assert!(retained.ends_with(&format!("{SUMMARY_REPLY_LEFT}…")));
+    let history = summary_reply_on_wire(run);
+    assert!(history.ends_with(&retained), "{history}");
+    assert!(!history.contains(SUMMARY_REPLY_RIGHT));
+}
+
+#[cfg(unix)]
+fn contains_flattened_summary_match(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains(SUMMARY_MATCH) || text.contains(SUMMARY_MATCH_PATTERN),
+        Value::Array(items) => items.iter().any(contains_flattened_summary_match),
+        Value::Object(fields) => fields.values().any(contains_flattened_summary_match),
+        _ => false,
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn paid_summary_redacts_the_task_before_bounding_its_excerpt() {
+    const TASK_EXCERPT_BYTES: usize = 8192;
+    const WINDOW: u64 = 4000;
+    const LEFT: &str = "summary-cutoff-left";
+    const RIGHT: &str = "@summary-end.example.test";
+    const NEIGHBOR: &str = "summary task safe boundary";
+    let pad =
+        TASK_EXCERPT_BYTES - '…'.len_utf8() - DEFAULT_TASK.len() - NEIGHBOR.len() - LEFT.len() - 3;
+    let task = format!(
+        "{DEFAULT_TASK}\n{}\n{NEIGHBOR} {LEFT}{RIGHT}",
+        "x".repeat(pad)
+    );
+
+    let budget = PaidSummaryBudget {
+        window: WINDOW,
+        ..DEFAULT_PAID_SUMMARY_BUDGET
+    };
+    let legacy = paid_summary_run(false, false, &task, budget);
+    legacy.require_success();
+    assert_eq!(legacy.requests.len(), 4);
+    assert!(
+        legacy.requests[0]["messages"]
+            .to_string()
+            .contains(&format!("{LEFT}{RIGHT}"))
+    );
+    let raw_excerpt = format!("{NEIGHBOR} {LEFT}…\n</task>");
+    assert!(summary_prompt_on_wire(&legacy).contains(&raw_excerpt));
+    assert!(
+        legacy.events("llm_request_started")[2]["prompt_excerpt"]
+            .as_str()
+            .unwrap()
+            .contains(&raw_excerpt)
+    );
+
+    let protected = paid_summary_run(false, true, &task, budget);
+    assert_paid_summary(&protected, false, WINDOW, [67, 67, 32, 67]);
+    let safe_excerpt = format!("{NEIGHBOR} [REDACTED:EMAIL]");
+    assert!(summary_prompt_on_wire(&protected).contains(&safe_excerpt));
+    assert!(
+        protected.events("llm_request_started")[2]["prompt_excerpt"]
+            .as_str()
+            .unwrap()
+            .contains(&safe_excerpt)
+    );
+    protected.excludes(&[LEFT, RIGHT]);
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct PaidSummaryBudget {
+    window: u64,
+    reserve: u64,
+    spend: u64,
+    mcp_compression: bool,
+}
+
+#[cfg(unix)]
+const DEFAULT_PAID_SUMMARY_BUDGET: PaidSummaryBudget = PaidSummaryBudget {
+    window: 1500,
+    reserve: 67,
+    spend: 8192,
+    mcp_compression: true,
+};
+
+#[cfg(unix)]
+fn paid_summary_run(
+    mcp_history: bool,
+    pii_enabled: bool,
+    task: &str,
+    budget: PaidSummaryBudget,
+) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let (mut plan, tool_name, args) = if mcp_history {
+        (
+            mcp_plan(&upstream.url, dir.path(), "summary_repeat"),
+            "mcp_fake_echo",
+            json!({"message":"inspect synthetic output"}),
+        )
+    } else {
+        (
+            spec(&upstream.url, &["Bash"]),
+            "Bash",
+            json!({"command":"printf '%0650d' 0"}),
+        )
+    };
+    configure_paid_summary(&mut plan);
+    plan["agents"]["a"]["policy"]["max_total_tokens"] = json!(budget.spend);
+    plan["middleware"]["context_budget"] = context(budget.window, budget.reserve);
+    if mcp_history && budget.mcp_compression {
+        plan["middleware"]["compression"] = json!({});
+    }
+    if pii_enabled {
+        let mut pii = email_pii();
+        if mcp_history {
+            pii["recognizers"].as_array_mut().unwrap().push(json!({
+                "id":"summary_only","kind":"regex","action":"redact",
+                "pattern":SUMMARY_MATCH_PATTERN
+            }));
+        }
+        plan["middleware"]["pii"] = pii;
+    }
+    run_with_options(
+        upstream,
+        &plan,
+        vec![
+            tool("older-turn", tool_name, &args),
+            tool("newer-turn", tool_name, &args),
+            text(&raw_summary_reply(), 7, 3),
+            text("final", 5, 1),
+        ],
+        dir.path(),
+        RunOptions {
+            task,
+            ..RunOptions::default()
+        },
+    )
+}
+
+#[cfg(unix)]
+fn configure_paid_summary(plan: &mut Value) {
+    plan["agents"]["a"]["policy"]["max_message_history_bytes"] = json!(SUMMARY_HISTORY_BYTES);
+    plan["agents"]["a"]["policy"]["on_history_overflow"] = json!("summarize");
+    plan["agents"]["a"]["price"] =
+        json!({"input_usd_per_mtok":1_000_000,"output_usd_per_mtok":2_000_000});
+}
+
+#[cfg(unix)]
+fn assert_paid_summary(run: &Run, compress: bool, window: u64, caps: [u64; 4]) {
+    run.require_success();
+    assert_eq!(run.requests.len(), 4);
+    let summary_prompt = summary_prompt_on_wire(run);
+    assert!(summary_prompt.contains("TOOL CALL older-turn"));
+    assert!(!summary_prompt.contains("newer-turn"));
+    if compress {
+        assert_eq!(summary_prompt.matches(MCP_HEARTBEAT).count(), 1);
+        assert!(summary_prompt.contains("17 identical lines"));
+        assert!(summary_prompt.contains(MCP_NOVEL_LINE));
+        assert_eq!(
+            run.events("mcp_tool_call_completed")[0]["output_excerpt"]
+                .as_str()
+                .unwrap()
+                .matches(MCP_HEARTBEAT)
+                .count(),
+            18
+        );
+    }
+    for (request, cap) in run.requests.iter().zip(caps) {
+        assert_provider_cap(request, cap, window);
+    }
+    let safe_reply = summary_reply("[REDACTED:EMAIL]");
+    assert!(summary_reply_on_wire(run).ends_with(&safe_reply));
+    assert_eq!(
+        run.output()["usage"],
+        json!({"input_tokens":20,"output_tokens":8,"cost_usd":36})
+    );
+    assert_summary_lifecycle(run, &safe_reply);
+    assert_eq!(run.events("history_compacted").len(), 1);
+    run.excludes(&["safe@example.test", SUMMARY_REPLY_LEFT, SUMMARY_REPLY_RIGHT]);
+}
+
+#[cfg(unix)]
+fn summary_reply_on_wire(run: &Run) -> &str {
+    run.requests[3]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .find(|content| content.contains("summary body keeps prior decision"))
+        .expect("the request after compaction includes the summary reply")
+}
+
+#[cfg(unix)]
+fn summary_prompt_on_wire(run: &Run) -> &str {
+    let summary = &run.requests[2];
+    assert!(
+        summary
+            .get("tools")
+            .is_none_or(|v| v.as_array().unwrap().is_empty())
+    );
+    let [system, task] = summary["messages"].as_array().unwrap().as_slice() else {
+        panic!("paid summary uses only its own system and user messages");
+    };
+    assert_eq!(system["role"], "system");
+    assert!(
+        system["content"]
+            .as_str()
+            .unwrap()
+            .contains("compress the earlier part")
+    );
+    assert_eq!(task["role"], "user");
+    task["content"].as_str().unwrap()
+}
+
+#[cfg(unix)]
+fn assert_summary_lifecycle(run: &Run, safe_reply: &str) {
+    let lifecycle = run.llm_lifecycle();
+    assert_eq!(lifecycle.len(), 8);
+    let node = run.events("node_started")[0];
+    for (index, (pair, (prompt, completion, excerpt))) in lifecycle
+        .chunks_exact(2)
+        .zip([(4, 2, ""), (4, 2, ""), (7, 3, safe_reply), (5, 1, "final")])
+        .enumerate()
+    {
+        let start = pair[0];
+        let response = pair[1];
+        assert_eq!(start["type"], "llm_request_started");
+        assert_eq!(response["type"], "llm_response_received");
+        for field in ["run_id", "node_id"] {
+            assert_eq!(start[field], node[field]);
+            assert_eq!(response[field], node[field]);
+        }
+        assert_eq!(start["provider"], "openai");
+        assert_eq!(start["model"], MODEL);
+        assert_eq!(response["usage"]["prompt_tokens"], prompt);
+        assert_eq!(response["usage"]["completion_tokens"], completion);
+        assert_eq!(response["content_excerpt"], excerpt);
+        let prompt_excerpt = start["prompt_excerpt"].as_str().unwrap();
+        if index == 2 {
+            assert!(prompt_excerpt.contains("The agent's task:"));
+        }
+        assert!(prompt_excerpt.contains("Synthetic task [REDACTED:EMAIL]"));
+    }
+}
+
+#[test]
+fn tool_selection_preserves_required_respond_and_legacy_dispatch_authority() {
+    let mut denied = Vec::new();
+    for selected in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &["SetState"]);
+        plan["agents"]["a"]["policy"]["allow_context_writes"] = json!(true);
+        plan["agents"]["a"]["output_schema"] = json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]});
+        if selected {
+            plan["middleware"]["context_budget"] =
+                json!({"window_tokens":1000,"completion_reserve":31,"tools":[]});
+        }
+        let result = run(
+            upstream,
+            &plan,
+            vec![
+                tool(
+                    "state-call",
+                    "SetState",
+                    &json!({"key":"visible","value":true}),
+                ),
+                tool("produce-answer", "Respond", &json!({"answer":"done"})),
+            ],
+            dir.path(),
+        );
+        result.require_success();
+        assert_eq!(result.output()["state"], json!({"visible":true}));
+        assert_eq!(result.output()["json"], json!({"answer":"done"}));
+        denied.push(unlisted_bash_failure(dir.path(), &mut plan));
+        let names: Vec<_> = result.requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["function"]["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"Respond"));
+        assert_eq!(names.contains(&"SetState"), !selected);
+    }
+    assert_eq!(denied[0], denied[1]);
+}
+
+fn unlisted_bash_failure(cwd: &Path, plan: &mut Value) -> Value {
+    let upstream = Upstream::start();
+    plan["agents"]["a"]["base_url"] = json!(upstream.url);
+    let marker = cwd.join("unexpected-effect");
+    let denied = run(
+        upstream,
+        plan,
+        vec![tool("unlisted-call", "Bash", &marker_command(&marker))],
+        cwd,
+    );
+    assert!(
+        !denied.status.success(),
+        "unlisted tool terminates the call"
+    );
+    assert_eq!(denied.requests.len(), 1);
+    assert!(!marker.exists());
+    assert!(
+        denied
+            .envelopes
+            .iter()
+            .all(|envelope| envelope["schema_version"] == 7)
+    );
+    let failure = &denied.events("node_finished")[0]["failure"];
+    assert_eq!(
+        failure,
+        &json!({
+            "kind":"executor_error",
+            "error":"node `a#1` failed: agent called unknown tool `Bash`"
+        })
+    );
+    failure.clone()
+}
+
+fn marker_command(marker: &Path) -> Value {
+    json!({"command":format!("touch '{}'", marker.display())})
+}
+
+#[test]
+fn nonempty_selection_advertises_only_selected_schema_and_respond() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let mut plan = spec(&upstream.url, &["SetState", "WebFetch"]);
+    let agent = &mut plan["agents"]["a"];
+    agent["policy"]["allow_context_writes"] = json!(true);
+    agent["output_schema"] = json!({"type":"object","required":["answer"],
+        "properties":{"answer":{"type":"string"}}});
+    plan["middleware"]["context_budget"] =
+        json!({"window_tokens":1000,"completion_reserve":31,"tools":["WebFetch"]});
+    let run = run(
+        upstream,
+        &plan,
+        vec![tool("answer", "Respond", &json!({"answer":"done"}))],
+        dir.path(),
+    );
+    run.require_success();
+    assert_eq!(run.requests.len(), 1);
+    let names: Vec<_> = run.requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["WebFetch", "Respond"]);
+    assert_eq!(
+        run.requests[0]["tools"][1]["function"]["parameters"],
+        plan["agents"]["a"]["output_schema"]
+    );
+    assert_eq!(run.output()["json"], json!({"answer":"done"}));
+}
+
+fn missing_respond_fixture(url: &str) -> (Value, Vec<Value>) {
+    let mut plan = spec(url, &[]);
+    plan["agents"]["a"]["output_schema"] =
+        json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]});
+    plan["agents"]["a"]["policy"]["on_parse_error"] = json!("retry_once");
+    let replies = vec![
+        text("text that needs correction success-text@example.test", 4, 2),
+        tool(
+            "respond-fixed",
+            "Respond",
+            &json!({"answer":"output@example.test"}),
+        ),
+    ];
+    (plan, replies)
+}
+
+#[test]
+fn correction_is_fitted_and_final_respond_is_sanitized_then_revalidated() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let (mut plan, replies) = missing_respond_fixture(&upstream.url);
+    plan["middleware"] = json!({"context_budget":context(1000, 47),"pii":email_pii()});
+    let result = run(upstream, &plan, replies, dir.path());
+    result.require_success();
+    assert_eq!(result.requests.len(), 2);
+    for request in &result.requests {
+        assert_provider_cap(request, 47, 1000);
+        assert_eq!(request["tools"][0]["function"]["name"], "Respond");
+        assert_eq!(
+            request["tools"][0]["function"]["parameters"],
+            plan["agents"]["a"]["output_schema"]
+        );
+    }
+    let answer = result.output()["json"]["answer"].as_str().unwrap();
+    assert_eq!(answer, "[REDACTED:EMAIL]");
+    let [start, response, correction_start, correction_response]: [&Value; 4] =
+        result.llm_lifecycle().try_into().unwrap();
+    for (start, response) in [(start, response), (correction_start, correction_response)] {
+        assert_eq!(start["type"], "llm_request_started");
+        assert_eq!(response["type"], "llm_response_received");
+        for field in ["run_id", "node_id"] {
+            assert_eq!(start[field], response[field]);
+        }
+        assert_eq!(start["run_id"], result.events("run_started")[0]["run_id"]);
+        assert_eq!(start["node_id"], "a#1");
+        assert_eq!(start["prompt_excerpt"], "Synthetic task [REDACTED:EMAIL]");
+        assert_eq!(start["system_excerpt"], "Synthetic runtime fixture.");
+    }
+    assert_eq!(
+        response["content_excerpt"],
+        "text that needs correction [REDACTED:EMAIL]"
+    );
+    assert_eq!(correction_response["content_excerpt"], "");
+    result.excludes(&[
+        "safe@example.test",
+        "output@example.test",
+        "success-text@example.test",
+    ]);
+}
+
+#[test]
+fn privacy_sanitizes_generated_missing_respond_correction() {
+    const MATCH: &str = "was not delivered";
+    const INSTRUCTION: &str = "Call the `Respond` tool with your final answer.";
+    for protect in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let (mut plan, replies) = missing_respond_fixture(&upstream.url);
+        if protect {
+            plan["middleware"]["pii"] = json!({"recognizers":[{
+                "id":"missing_respond_instruction","kind":"regex","action":"redact","pattern":MATCH
+            }]});
+        }
+        let result = run(upstream, &plan, replies, dir.path());
+        result.require_success();
+        assert_eq!(result.requests.len(), 2);
+        assert_eq!(
+            result.output()["json"],
+            json!({"answer":"output@example.test"})
+        );
+        assert!(!result.request_bodies[0].contains(MATCH));
+        let wire = &result.request_bodies[1];
+        assert_eq!(
+            wire.contains(MATCH),
+            !protect,
+            "second HTTP request: {wire}"
+        );
+        assert!(wire.contains(INSTRUCTION));
+        let correction = result.requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(correction["role"], "user");
+        let replacement = if protect { "[REDACTED:REGEX]" } else { MATCH };
+        assert_eq!(
+            correction["content"],
+            format!("Your answer {replacement}. {INSTRUCTION}")
+        );
+        if protect {
+            result.excludes(&[MATCH]);
+        }
+    }
+}
+
+#[test]
+fn privacy_refuses_respond_invalidated_by_redaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let (mut plan, _) = missing_respond_fixture(&upstream.url);
+    plan["middleware"]["pii"] = email_pii();
+    plan["agents"]["a"]["output_schema"]["properties"]["answer"]["format"] = json!("email");
+    plan["agents"]["a"]["output_schema"]["properties"]["answer"]["pattern"] = json!("@");
+    let invalidated = run(
+        upstream,
+        &plan,
+        vec![tool(
+            "only-raw-valid",
+            "Respond",
+            &json!({"answer":"output@example.test"}),
+        )],
+        dir.path(),
+    );
+    assert_eq!(invalidated.requests.len(), 1);
+    invalidated.excludes(&["output@example.test"]);
+    invalidated.require_privacy_failure();
+}
+
+#[test]
+fn privacy_sanitizes_synthesized_invalid_respond_feedback() {
+    const MATCH: &str = "/answer: true";
+    for protect in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &[]);
+        plan["agents"]["a"]["output_schema"] = json!({"type":"object","properties":{"answer":{"type":"integer"}},"required":["answer"]});
+        if protect {
+            plan["middleware"]["context_budget"] = context(1000, 47);
+            plan["middleware"]["pii"] = json!({"recognizers":[{
+                "id":"correction_only","kind":"regex","action":"redact","pattern":MATCH
+            }]});
+        }
+        let result = run(
+            upstream,
+            &plan,
+            vec![
+                tool("invalid-answer", "Respond", &json!({"answer":true})),
+                tool("fixed-answer", "Respond", &json!({"answer":42})),
+            ],
+            dir.path(),
+        );
+        result.require_success();
+        assert_eq!(result.requests.len(), 2);
+        assert!(!result.requests[0].to_string().contains(MATCH));
+        let feedback = tool_result(&result.requests[1], "invalid-answer");
+        let recorded = result.events("tool_call_recorded");
+        assert_eq!(recorded[0]["call_id"], "invalid-answer");
+        assert_eq!(recorded[0]["output_excerpt"], feedback);
+        assert!(feedback.starts_with("error: arguments do not match the output schema:"));
+        assert!(feedback.ends_with("Call `Respond` again with corrected arguments."));
+        assert_eq!(result.output()["json"], json!({"answer":42}));
+        if protect {
+            assert!(feedback.contains(r#"[REDACTED:REGEX] is not of type "integer""#));
+            for request in &result.requests {
+                assert_provider_cap(request, 47, 1000);
+            }
+            result.excludes(&[MATCH]);
+        } else {
+            assert!(feedback.contains(r#"/answer: true is not of type "integer""#));
+        }
+    }
+}
+
+#[test]
+fn exhausted_respond_keeps_its_typed_failure_with_safe_diagnostics() {
+    const RAW: &str = "/answer: true";
+    for protect in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let (mut plan, _) = missing_respond_fixture(&upstream.url);
+        plan["agents"]["a"]["output_schema"]["properties"]["answer"]["type"] = json!("integer");
+        if protect {
+            plan["middleware"]["pii"] = json!({"recognizers":[{
+                "id":"terminal_validation","kind":"regex","action":"redact","pattern":RAW
+            }]});
+        }
+        let result = run(
+            upstream,
+            &plan,
+            vec![
+                text("missing the first Respond", 4, 2),
+                text("missing the second Respond", 4, 2),
+                tool("terminal-invalid", "Respond", &json!({"answer":true})),
+            ],
+            dir.path(),
+        );
+        assert!(!result.status.success());
+        assert_eq!(result.requests.len(), 3);
+        let node = &result.events("node_finished")[0]["failure"];
+        assert_eq!(node["kind"], "output_schema_violation");
+        let subject = if protect { "[REDACTED:REGEX]" } else { RAW };
+        let expected = format!(r#"{subject} is not of type "integer""#);
+        assert_eq!(node["errors"], json!([expected]));
+        let propagated = &result.events("run_finished")[0]["error"];
+        assert_eq!(propagated["kind"], "exception");
+        assert!(propagated["message"].as_str().unwrap().contains(&expected));
+        assert!(result.stderr.contains("run failed:"));
+        assert!(result.stderr.contains(subject));
+        if protect {
+            result.excludes(&[RAW]);
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn correction_selects_respond_and_compresses_paired_tool_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let mut plan = mcp_plan(&upstream.url, dir.path(), "repeat");
+    plan["middleware"] = json!({
+        "context_budget":{"window_tokens":1000,"completion_reserve":47,"tools":[]},
+        "compression":{},"pii":email_pii()
+    });
+    plan["agents"]["a"]["output_schema"] =
+        json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]});
+    plan["agents"]["a"]["policy"]["on_parse_error"] = json!("retry_once");
+    let result = run(
+        upstream,
+        &plan,
+        vec![
+            tool(
+                "omitted-call",
+                "mcp_fake_echo",
+                &json!({"message":"collect evidence"}),
+            ),
+            text("ordinary answer correction-canary@example.test", 4, 2),
+            tool(
+                "respond-corrected",
+                "Respond",
+                &json!({"answer":"accepted"}),
+            ),
+        ],
+        dir.path(),
+    );
+    result.require_success();
+    assert_eq!(result.requests.len(), 3);
+    let completed = result.events("mcp_tool_call_completed");
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0]["call_id"], "omitted-call");
+    assert_eq!(completed[0]["ok"], true);
+    assert_only_respond_advertised(&result.requests);
+    let correction = &result.requests[2];
+    assert_provider_cap(correction, 47, 1000);
+    assert!(
+        correction["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Call the `Respond` tool")
+            })
+    );
+    assert_eq!(
+        tool_history_wire_order(correction),
+        [("call", "omitted-call"), ("result", "omitted-call")]
+    );
+    let history = tool_result(correction, "omitted-call");
+    assert_eq!(history.matches(MCP_HEARTBEAT).count(), 1);
+    assert!(history.contains("89 identical lines"));
+    assert!(history.contains(MCP_NOVEL_LINE));
+    assert_eq!(result.output()["json"], json!({"answer":"accepted"}));
+    result.excludes(&["correction-canary@example.test"]);
+}
+
+#[cfg(unix)]
+fn assert_only_respond_advertised(requests: &[Value]) {
+    for request in requests {
+        let tools = request["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1, "only the mandatory Respond is offered");
+        assert_eq!(tools[0]["function"]["name"], "Respond");
+        assert_eq!(
+            tools[0]["function"]["parameters"],
+            json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]})
+        );
+    }
+}
+
+#[test]
+fn protected_input_overflow_is_typed_and_skips_provider() {
+    const WINDOW: u64 = 120;
+    const RESERVE: u64 = 10;
+    const CANARY: &str = "Q7U8";
+    let run_case = |window, system: &str, privacy_enabled| {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &[]);
+        plan["middleware"]["context_budget"] = context(window, RESERVE);
+        plan["agents"]["a"]["system"] = json!(system);
+        if privacy_enabled {
+            plan["middleware"]["pii"] = json!({"recognizers":[{
+                "id":"short_canary","kind":"regex","pattern":CANARY,"action":"redact"
+            }]});
+        }
+        run(upstream, &plan, vec![text("done", 4, 2)], dir.path())
+    };
+
+    let sensitive_system = format!("{CANARY} ").repeat(40);
+    let raw = run_case(WINDOW, &sensitive_system, false);
+    raw.require_success();
+    let [raw_request] = raw.requests.as_slice() else {
+        panic!("the original input must reach the provider once");
+    };
+    assert!(model_input_tokens(raw_request) + RESERVE <= WINDOW);
+
+    let oversized_system = "protected input ".repeat(100);
+    for (case, window, system, privacy_enabled) in [
+        ("expanded by privacy", WINDOW, &sensitive_system, true),
+        ("already oversized", 80, &oversized_system, false),
+    ] {
+        let result = run_case(window, system, privacy_enabled);
+        assert_initial_context_overflow(&result, case, CANARY);
+    }
+
+    let wide = run_case(2 * WINDOW, &sensitive_system, true);
+    wide.require_success();
+    let [expanded_request] = wide.requests.as_slice() else {
+        panic!("the wider window must send the expanded input once");
+    };
+    let mut expected_messages = raw_request["messages"].clone();
+    let system_message = expected_messages
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|message| message["role"] == "system")
+        .expect("system prompt reaches the provider");
+    assert_eq!(system_message["content"], sensitive_system);
+    system_message["content"] = json!(sensitive_system.replace(CANARY, "[REDACTED:REGEX]"));
+    assert_eq!(expanded_request["messages"], expected_messages);
+    assert!(model_input_tokens(expanded_request) > WINDOW);
+    wide.excludes(&[CANARY]);
+}
+
+fn assert_initial_context_overflow(result: &Run, case: &str, canary: &str) {
+    assert!(result.requests.is_empty(), "{case}: reached the provider");
+    assert!(
+        result.llm_lifecycle().is_empty(),
+        "{case}: local refusal started an LLM lifecycle"
+    );
+    assert!(!result.status.success(), "{case}");
+    assert_eq!(
+        result.events("node_finished")[0]["failure"]["kind"],
+        "context_overflow",
+        "{case}"
+    );
+    assert!(result.envelopes.iter().any(|envelope| {
+        envelope["event"]["type"] == "node_finished" && envelope["schema_version"] == 8
+    }));
+    result.excludes(&[canary]);
+}
+
+#[test]
+fn privacy_shrinkage_makes_previously_oversized_input_sendable() {
+    const RESERVE: u64 = 23;
+    const EMAIL: &str = "provider-budget-canary@long-synthetic-domain-for-testing.example.test";
+    let system = format!("{EMAIL} ").repeat(16);
+    let run_case = |window, protect| {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &[]);
+        plan["agents"]["a"]["system"] = json!(system);
+        plan["middleware"]["context_budget"] = context(window, RESERVE);
+        if protect {
+            plan["middleware"]["pii"] = email_pii();
+        }
+        run(upstream, &plan, vec![text("done", 4, 2)], dir.path())
+    };
+    let raw = run_case(2000, false);
+    raw.require_success();
+    assert_eq!(raw.requests.len(), 1);
+    let mut redacted = raw.requests[0].clone();
+    redacted["messages"][0]["content"] = json!(system.replace(EMAIL, "[REDACTED:EMAIL]"));
+    redacted["messages"][1]["content"] =
+        json!(DEFAULT_TASK.replace("safe@example.test", "[REDACTED:EMAIL]"));
+    let window = model_input_tokens(&redacted) + RESERVE + 1;
+    assert!(model_input_tokens(&raw.requests[0]) + RESERVE > window);
+
+    let protected = run_case(window, true);
+    protected.require_success();
+    assert_eq!(protected.requests.len(), 1);
+    assert_eq!(protected.requests[0]["messages"], redacted["messages"]);
+    assert_provider_cap(&protected.requests[0], RESERVE, window);
+    protected.excludes(&[EMAIL]);
+
+    let disabled = run_case(window, false);
+    assert!(!disabled.status.success());
+    assert!(disabled.requests.is_empty());
+    assert_eq!(
+        disabled.events("node_finished")[0]["failure"]["kind"],
+        "context_overflow"
+    );
+}
+
+#[test]
+fn protected_correction_overflow_refuses_before_the_second_send() {
+    const RESERVE: u64 = 47;
+    const RAW: &str = "Your answer was not delivered.";
+    let run_case = |window, protect| run_correction_budget_fixture(window, RESERVE, protect);
+    let raw = run_case(1500, false);
+    raw.require_success();
+    assert_eq!(raw.requests.len(), 2);
+    assert!(raw.request_bodies[1].contains(RAW));
+
+    let raw_minimum = minimum_correction_request(&raw.requests[1]);
+    let mut expanded_minimum = raw_minimum.clone();
+    let correction = expanded_minimum["messages"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap();
+    assert_eq!(correction["role"], "user");
+    correction["content"] = json!(
+        correction["content"]
+            .as_str()
+            .unwrap()
+            .replace(RAW, "Your answer [REDACTED:REGEX] not [REDACTED:REGEX].",)
+    );
+    let window = model_input_tokens(&raw_minimum) + RESERVE + 1;
+    assert!(model_input_tokens(&raw.requests[0]) + RESERVE <= window);
+    assert!(model_input_tokens(&raw.requests[1]) + RESERVE > window);
+    assert!(model_input_tokens(&expanded_minimum) + RESERVE > window);
+
+    let fitting = run_case(window, false);
+    let refused = run_case(window, true);
+    assert!(!refused.status.success());
+    assert_eq!(refused.requests, raw.requests[..1]);
+    assert_provider_cap(&refused.requests[0], RESERVE, window);
+    let lifecycle = refused.llm_lifecycle();
+    assert_eq!(lifecycle.len(), 2);
+    assert_eq!(lifecycle[0]["type"], "llm_request_started");
+    assert_eq!(lifecycle[1]["type"], "llm_response_received");
+    assert!(refused.envelopes.iter().any(|envelope| {
+        envelope["event"]["type"] == "node_finished"
+            && envelope["event"]["failure"]["kind"] == "context_overflow"
+            && envelope["schema_version"] == 8
+    }));
+    refused.excludes(&[RAW]);
+
+    fitting.require_success();
+    assert_eq!(fitting.requests.len(), 2);
+    assert_eq!(fitting.requests[1], raw_minimum);
+    assert_provider_cap(&fitting.requests[1], RESERVE, window);
+
+    let expanded = run_case(1500, true);
+    expanded.require_success();
+    assert_eq!(expanded.requests.len(), 2);
+    assert_eq!(expanded.requests[0], raw.requests[0]);
+    assert_eq!(
+        minimum_correction_request(&expanded.requests[1]),
+        expanded_minimum
+    );
+    expanded.excludes(&[RAW]);
+}
+
+fn run_correction_budget_fixture(window: u64, reserve: u64, protect: bool) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let (mut plan, replies) = missing_respond_fixture(&upstream.url);
+    plan["middleware"]["context_budget"] = context(window, reserve);
+    if protect {
+        plan["middleware"]["pii"] = json!({"recognizers":[{
+            "id":"correction_words","kind":"regex","action":"redact",
+            "pattern":r"\b(?:was|delivered)\b"
+        }]});
+    }
+    run(upstream, &plan, replies, dir.path())
+}
+
+fn minimum_correction_request(request: &Value) -> Value {
+    // The older assistant turn can be evicted. The initial instructions,
+    // Respond schema and newest User correction must still fit together.
+    let mut projected = request.clone();
+    projected["messages"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|message| message["role"] != "assistant");
+    projected
+}
+
+#[test]
+fn opt_in_cache_usage_is_separate_from_charge_and_disabled_wire_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    for (read, write) in [(Some(2), Some(1)), (Some(0), Some(0)), (None, None)] {
+        let mut provider_reply = text("done complete@fixture.test", 4, 2);
+        let usage = provider_reply["usage"].as_object_mut().unwrap();
+        if let (Some(read), Some(write)) = (read, write) {
+            usage.insert(
+                "prompt_tokens_details".into(),
+                json!({"cached_tokens":read,"cache_creation_tokens":write}),
+            );
+        } else {
+            usage.remove("prompt_tokens_details");
+        }
+        let mut observed = Vec::new();
+        for enabled in [None, Some(false), Some(true)] {
+            let result = run_cache_telemetry(dir.path(), enabled, provider_reply.clone());
+            result.require_success();
+            assert_eq!(result.requests.len(), 1);
+            assert_eq!(result.events("llm_request_started").len(), 1);
+            let events = result.events("llm_response_received");
+            assert_eq!(events.len(), 1);
+            let response = events[0];
+            assert_eq!(response["usage"]["total_tokens"], 6);
+            assert_eq!(response["cost_usd"], 8.0);
+            assert_eq!(
+                result.output()["usage"],
+                json!({"input_tokens":4,"output_tokens":2,"cost_usd":8})
+            );
+            if enabled == Some(true) {
+                assert_eq!(
+                    response["reported_usage"],
+                    json!({
+                        "input_tokens":4,"output_tokens":2,
+                        "cache_read_tokens":read,"cache_write_tokens":write
+                    })
+                );
+            } else {
+                assert_legacy_llm_wire_shape(&result);
+            }
+            let wire_events: Vec<_> = result
+                .envelopes
+                .iter()
+                .map(|envelope| {
+                    let mut event = envelope["event"].clone();
+                    event.as_object_mut().unwrap().remove("run_id");
+                    (envelope["schema_version"].clone(), event)
+                })
+                .collect();
+            observed.push((result.requests[0].clone(), wire_events));
+        }
+        assert_eq!(
+            observed[0], observed[1],
+            "explicit disable preserves legacy wire shape"
+        );
+        assert_eq!(
+            observed[0].0, observed[2].0,
+            "telemetry leaves provider request intact"
+        );
+    }
+}
+
+fn run_cache_telemetry(cwd: &Path, enabled: Option<bool>, provider_reply: Value) -> Run {
+    let upstream = Upstream::start();
+    let mut plan = spec(&upstream.url, &[]);
+    plan["agents"]["a"]["price"] =
+        json!({"input_usd_per_mtok":1_000_000,"output_usd_per_mtok":2_000_000});
+    if let Some(enabled) = enabled {
+        plan["middleware"]["cache_telemetry"] = json!({});
+        if !enabled {
+            plan["agents"]["a"]["middleware"]["cache_telemetry"] = json!(false);
+        }
+    }
+    run(upstream, &plan, vec![provider_reply], cwd)
+}
+
+fn assert_legacy_llm_wire_shape(run: &Run) {
+    assert_eq!(provider_cap(&run.requests[0]), 8192);
+    assert!(run.requests[0].get("max_tokens").is_none());
+    assert!(
+        run.envelopes
+            .iter()
+            .all(|event| event["schema_version"] == 7)
+    );
+    let events = run.llm_lifecycle();
+    let [start, response] = events.as_slice() else {
+        panic!("a legacy one-request run emits a start and a response");
+    };
+    let run_id = run.events("run_started")[0]["run_id"].as_str().unwrap();
+    assert!(!run_id.is_empty());
+    assert_eq!(
+        **start,
+        json!({
+            "type":"llm_request_started","run_id":run_id,"node_id":"a#1",
+            "provider":"openai","model":MODEL,
+            "prompt_excerpt":"Synthetic task safe@example.test",
+            "system_excerpt":"Synthetic runtime fixture."
+        })
+    );
+    assert_eq!(
+        **response,
+        json!({
+            "type":"llm_response_received","run_id":run_id,"node_id":"a#1",
+            "finish_reason":"stop","usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6},
+            "cost_usd":8.0,"content_excerpt":"done complete@fixture.test"
+        })
+    );
+}
+
+#[cfg(unix)]
+const MCP_HEARTBEAT: &str = "INFO periodic fixture heartbeat completed";
+#[cfg(unix)]
+const MCP_NOVEL_LINE: &str = "ERROR preserved synthetic failure";
+#[cfg(unix)]
+const MCP_FIXTURE: &str = r#"
+import json
+from pathlib import Path
+import sys
+
+path, mode = Path(sys.argv[1]), sys.argv[2]
+print("server-stderr-canary@example.test", file=sys.stderr, flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        result = {"protocolVersion":"2024-11-05","capabilities":{"tools":{}},
+                  "serverInfo":{"name":"fixture","version":"1"}}
+    elif method == "tools/list":
+        if mode == "discovery_error":
+            err = {"code":-32603,"message":"DISCOVERY_DIAGNOSTIC_SENTINEL"}
+            print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"error":err}), flush=True)
+            continue
+        schema = {"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}
+        if mode == "pattern":
+            schema["properties"]["message"]["pattern"] = "@"
+        if mode == "numeric_field":
+            schema["properties"]["details"] = {"type":"object","properties":{
+                "private_id":{"type":"integer"}},"required":["private_id"]}
+            schema["required"].append("details")
+        if mode == "sensitive_schema":
+            schema["properties"]["message"]["description"] = "Schema fixture " * 12 + "schema-owner@example.test"
+        if mode == "nested_target":
+            endpoint = {"type":"object","properties":{"endpoint":{"type":"string"}},"required":["endpoint"]}
+            route = {"type":"object","properties":{"targets":{"type":"array","items":endpoint}},"required":["targets"]}
+            schema["properties"]["route"] = route
+            schema["required"].append("route")
+        result = {"tools":[{"name":"echo","description":"Synthetic fixture","inputSchema":schema}]}
+    elif method == "tools/call":
+        with path.open("a") as received:
+            received.write(json.dumps(msg["params"]["arguments"]) + "\n")
+        print("SHARED_MCP_STDERR_SENTINEL", file=sys.stderr, flush=True)
+        if mode == "protocol_error":
+            err = {"code":-32603,"message":"rpc-reject-canary@example.test"}
+            print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"error":err}), flush=True)
+            continue
+        if mode in ("repeat", "summary_repeat"):
+            repeated = 18 if mode == "summary_repeat" else 90
+            contents = "INFO periodic fixture heartbeat completed\n" * repeated + "ERROR preserved synthetic failure"
+            if mode == "summary_repeat":
+                contents = "INFO summary canary U8SUMMARYTOKEN safely retained neighbor\n" + contents
+        elif mode == "tool_error":
+            contents = "x"*83 + " rejected-mcp-canary@example.test"
+        else:
+            contents = "x"*83 + " returned-mcp-canary@example.test"
+        result = {"content":[{"type":"text","text":contents}],"isError":mode=="tool_error"}
+    else:
+        continue
+    print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}), flush=True)
+"#;
+
+#[cfg(unix)]
+fn mcp_plan(url: &str, dir: &Path, mode: &str) -> Value {
+    let script = dir.join("server.py");
+    std::fs::write(&script, MCP_FIXTURE).unwrap();
+    let mut plan = spec(url, &["mcp.fake.echo"]);
+    plan["mcp_servers"] = json!({
+        "fake":{"transport":"stdio","command":["python3",script,dir.join("mcp.jsonl"),mode]}
+    });
+    plan
+}
+
+#[test]
+#[cfg(unix)]
+fn compression_reduces_only_provider_copy_and_keeps_tool_pairing() {
+    let disabled = run_mcp_compression_fixture(false);
+    disabled.require_success();
+    assert_eq!(disabled.requests.len(), 3);
+    let heartbeats = format!("{MCP_HEARTBEAT}\n").repeat(90);
+    let original_output = format!("{heartbeats}{MCP_NOVEL_LINE}");
+    for (index, id) in [(1, "turn-one"), (2, "turn-one"), (2, "turn-two")] {
+        assert_eq!(tool_result(&disabled.requests[index], id), original_output);
+    }
+
+    let result = run_mcp_compression_fixture(true);
+    result.require_success();
+    assert_eq!(
+        tool_history_wire_order(&result.requests[2]),
+        [
+            ("call", "turn-one"),
+            ("result", "turn-one"),
+            ("call", "turn-two"),
+            ("result", "turn-two"),
+        ],
+    );
+    let first_shortened = tool_result(&result.requests[1], "turn-one");
+    assert_eq!(
+        first_shortened,
+        tool_result(&result.requests[2], "turn-one")
+    );
+    for shortened in [
+        first_shortened,
+        tool_result(&result.requests[2], "turn-two"),
+    ] {
+        assert_eq!(shortened.matches(MCP_HEARTBEAT).count(), 1);
+        assert!(shortened.contains("89 identical lines"));
+        assert!(shortened.contains(MCP_NOVEL_LINE));
+    }
+    assert_mcp_events_keep_original_output(&result, &original_output);
+    assert!(
+        result.requests[2]["messages"]
+            .to_string()
+            .contains("Synthetic runtime fixture.")
+    );
+    assert_eq!(
+        tool_history_wire_order(&disabled.requests[2]),
+        tool_history_wire_order(&result.requests[2])
+    );
+    for (index, id) in [(1, "turn-one"), (2, "turn-one"), (2, "turn-two")] {
+        assert_ne!(tool_result(&result.requests[index], id), original_output);
+    }
+}
+
+#[cfg(unix)]
+fn run_mcp_compression_fixture(compress: bool) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let mut plan = mcp_plan(&upstream.url, dir.path(), "repeat");
+    if compress {
+        plan["middleware"]["compression"] = json!({});
+    }
+    run(
+        upstream,
+        &plan,
+        vec![
+            tool("turn-one", "mcp_fake_echo", &json!({"message":"first"})),
+            tool("turn-two", "mcp_fake_echo", &json!({"message":"second"})),
+            text("done", 4, 2),
+        ],
+        dir.path(),
+    )
+}
+
+#[cfg(unix)]
+fn assert_mcp_events_keep_original_output(result: &Run, original_output: &str) {
+    let completed = result.events("mcp_tool_call_completed");
+    assert_eq!(completed.len(), 2);
+    assert_eq!(completed[1]["call_id"], "turn-two");
+    assert_eq!(completed[1]["ok"], true);
+    assert_eq!(
+        completed[1]["output_excerpt"]
+            .as_str()
+            .unwrap()
+            .matches("INFO periodic fixture heartbeat completed")
+            .count(),
+        90,
+    );
+    let recorded = result.events("tool_call_recorded");
+    assert_eq!(recorded.len(), 2);
+    for (event, call_id) in recorded.iter().zip(["turn-one", "turn-two"]) {
+        assert_eq!(event["call_id"], call_id);
+        assert_eq!(event["output_excerpt"].as_str().unwrap(), original_output);
+    }
+}
+
+#[cfg(unix)]
+const CONTEXT_HISTORY_RESERVE: u64 = 45;
+
+#[cfg(unix)]
+fn context_history_fixture(
+    dir: &Path,
+    window: u64,
+    summary_history_cap: Option<u32>,
+    pii: Option<Value>,
+) -> Run {
+    let upstream = Upstream::start();
+    let mut plan = mcp_plan(&upstream.url, dir, "repeat");
+    plan["middleware"]["context_budget"] = context(window, CONTEXT_HISTORY_RESERVE);
+    if let Some(pii) = pii {
+        plan["middleware"]["pii"] = pii;
+    }
+    let mut responses = vec![
+        tool("old", "mcp_fake_echo", &json!({"message":"first"})),
+        tool("new", "mcp_fake_echo", &json!({"message":"second"})),
+    ];
+    if let Some(cap) = summary_history_cap {
+        plan["agents"]["a"]["policy"]["max_message_history_bytes"] = json!(cap);
+        plan["agents"]["a"]["policy"]["on_history_overflow"] = json!("summarize");
+        plan["agents"]["a"]["policy"]["max_total_tokens"] = json!(57);
+        responses.push(text("summary", 6, 2));
+    }
+    responses.push(text("done", 4, 2));
+    run(upstream, &plan, responses, dir)
+}
+
+#[test]
+#[cfg(unix)]
+fn context_fit_evicts_whole_oldest_turn_and_preserves_newest_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let wide = context_history_fixture(dir.path(), 4000, None, None);
+    wide.require_success();
+    assert_eq!(wide.requests.len(), 3);
+    assert_eq!(
+        tool_history_wire_order(&wide.requests[2]),
+        [
+            ("call", "old"),
+            ("result", "old"),
+            ("call", "new"),
+            ("result", "new")
+        ],
+    );
+
+    let mut expected = wide.requests[2].clone();
+    expected["messages"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|message| {
+            message["tool_call_id"] != "old" && message["tool_calls"][0]["id"] != "old"
+        });
+    let input_without_oldest = model_input_tokens(&expected);
+    let input_before_newest = model_input_tokens(&wide.requests[1]);
+    let window = input_without_oldest.max(input_before_newest) + 45 + 8;
+    assert!(model_input_tokens(&wide.requests[2]) + 45 > window);
+
+    let dir = tempfile::tempdir().unwrap();
+    let narrow = context_history_fixture(dir.path(), window, None, None);
+    narrow.require_success();
+    assert_eq!(narrow.requests.len(), 3);
+    assert_eq!(
+        tool_history_wire_order(&narrow.requests[1]),
+        [("call", "old"), ("result", "old")]
+    );
+    assert_eq!(
+        tool_history_wire_order(&narrow.requests[2]),
+        [("call", "new"), ("result", "new")]
+    );
+    assert_eq!(narrow.requests[2]["messages"], expected["messages"]);
+    assert_eq!(narrow.requests[2]["tools"], expected["tools"]);
+    assert!(narrow.events("history_compacted").is_empty());
+    assert_provider_cap(&narrow.requests[2], 45, window);
+}
+
+#[test]
+#[cfg(unix)]
+fn protected_summary_overflow_does_not_send_or_recurse() {
+    let dir = tempfile::tempdir().unwrap();
+    let fitted = context_history_fixture(dir.path(), 4000, Some(5000), None);
+    fitted.require_success();
+    assert_eq!(fitted.requests.len(), 4);
+    assert_eq!(fitted.events("history_compacted").len(), 1);
+    assert_provider_cap(&fitted.requests[3], 37, 4000);
+    let summary = &fitted.requests[2];
+    assert!(
+        summary["messages"]
+            .to_string()
+            .contains("compress the earlier part")
+    );
+    let pre_summary_total = fitted.requests[..2]
+        .iter()
+        .map(|request| model_input_tokens(request) + provider_cap(request))
+        .max()
+        .unwrap();
+    // Leave some slack for benign adapter framing differences while forcing
+    // the protected summary (which has its own longer system prompt) to fail.
+    let window = pre_summary_total + 8;
+    assert!(model_input_tokens(summary) + provider_cap(summary) > window);
+
+    let strict_dir = tempfile::tempdir().unwrap();
+    let protected = context_history_fixture(strict_dir.path(), window, Some(5000), None);
+    assert!(!protected.status.success());
+    assert_eq!(
+        protected.requests.len(),
+        2,
+        "summary never reaches transport"
+    );
+    assert_eq!(protected.events("llm_response_received").len(), 2);
+    for request in &protected.requests {
+        assert!(model_input_tokens(request) + provider_cap(request) <= window);
+    }
+    assert!(protected.events("history_compacted").is_empty());
+    assert_eq!(
+        protected.events("node_finished")[0]["failure"]["kind"],
+        "context_overflow"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn privacy_expansion_refuses_a_previously_fitting_summary() {
+    const DELIMITERS: [&str; 2] = ["<task>", "</task>"];
+    let pii = json!({"recognizers":[{
+        "id":"summary_delimiters","kind":"regex","pattern":"<[/]?task>","action":"redact"
+    }]});
+    let run_case = |window, pii| {
+        let dir = tempfile::tempdir().unwrap();
+        context_history_fixture(dir.path(), window, Some(5000), pii)
+    };
+    let wide = run_case(4000, None);
+    wide.require_success();
+    assert_eq!(wide.requests.len(), 4);
+    let window = model_input_tokens(&wide.requests[2]) + CONTEXT_HISTORY_RESERVE;
+
+    let clean = run_case(window, None);
+    clean.require_success();
+    assert_eq!(clean.requests.len(), 4);
+    assert_eq!(clean.events("history_compacted").len(), 1);
+    assert_provider_cap(&clean.requests[2], CONTEXT_HISTORY_RESERVE, window);
+    assert_eq!(
+        model_input_tokens(&clean.requests[2]) + CONTEXT_HISTORY_RESERVE,
+        window
+    );
+    let raw_prompt = summary_prompt_on_wire(&clean);
+    for delimiter in DELIMITERS {
+        assert_eq!(raw_prompt.matches(delimiter).count(), 1);
+    }
+
+    let expected_prompt = DELIMITERS
+        .into_iter()
+        .fold(raw_prompt.to_owned(), |prompt, delimiter| {
+            prompt.replace(delimiter, "[REDACTED:REGEX]")
+        });
+    let mut expected_request = clean.requests[2].clone();
+    assert_eq!(expected_request["messages"][1]["role"], "user");
+    expected_request["messages"][1]["content"] = json!(expected_prompt);
+    assert!(model_input_tokens(&expected_request) + CONTEXT_HISTORY_RESERVE > window);
+
+    let refused = run_case(window, Some(pii.clone()));
+    assert_refused_summary(&refused, &clean.requests[..2], window, &DELIMITERS);
+
+    let expanded = run_case(4000, Some(pii));
+    expanded.require_success();
+    assert_eq!(expanded.requests.len(), 4);
+    assert_provider_cap(&expanded.requests[2], CONTEXT_HISTORY_RESERVE, 4000);
+    assert_eq!(summary_prompt_on_wire(&expanded), expected_prompt);
+    expanded.excludes(&DELIMITERS);
+}
+
+#[cfg(unix)]
+fn assert_refused_summary(refused: &Run, previous: &[Value], window: u64, delimiters: &[&str]) {
+    assert!(!refused.status.success());
+    assert_eq!(refused.requests, previous);
+    for request in &refused.requests {
+        assert_provider_cap(request, CONTEXT_HISTORY_RESERVE, window);
+    }
+    assert_eq!(refused.events("llm_request_started").len(), 2);
+    assert_eq!(refused.events("llm_response_received").len(), 2);
+    assert!(refused.events("llm_request_failed").is_empty());
+    assert!(refused.events("history_compacted").is_empty());
+    let finished = refused
+        .envelopes
+        .iter()
+        .find(|envelope| envelope["event"]["type"] == "node_finished")
+        .expect("context refusal finishes the node");
+    assert_eq!(finished["schema_version"], 8);
+    assert_eq!(finished["event"]["failure"]["kind"], "context_overflow");
+    refused.excludes(delimiters);
+}
+
+#[test]
+#[cfg(unix)]
+fn selected_mcp_schema_must_pass_full_provider_egress_privacy_check() {
+    const CANARY: &str = "schema-owner@example.test";
+    for (privacy, omit_schema) in [(false, false), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = mcp_plan(&upstream.url, dir.path(), "sensitive_schema");
+        let tools = if omit_schema {
+            json!([])
+        } else {
+            json!(["mcp.fake.echo"])
+        };
+        plan["middleware"]["context_budget"] = context(1500, 43);
+        plan["middleware"]["context_budget"]["tools"] = tools;
+        if privacy {
+            plan["agents"]["a"]["middleware"]["pii"] = email_pii();
+        }
+        let result = run_with_options(
+            upstream,
+            &plan,
+            vec![text("done", 4, 2)],
+            dir.path(),
+            RunOptions {
+                excerpt_bytes: 96,
+                ..RunOptions::default()
+            },
+        );
+        assert_eq!(result.events("mcp_server_handshaked")[0]["tool_count"], 1);
+        assert!(!dir.path().join("mcp.jsonl").exists());
+        if privacy && !omit_schema {
+            result.require_privacy_failure();
+            assert!(
+                result.requests.is_empty(),
+                "blocked schema reached the provider"
+            );
+            assert!(result.llm_lifecycle().is_empty());
+            result.excludes(&[CANARY]);
+            continue;
+        }
+
+        result.require_success();
+        assert_eq!(result.requests.len(), 1);
+        if omit_schema {
+            assert!(
+                result.requests[0]["tools"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty)
+            );
+            assert_provider_cap(&result.requests[0], 43, 1500);
+            result.excludes(&[CANARY, "safe@example.test"]);
+        } else {
+            assert_sensitive_schema_on_wire(&result.requests[0], CANARY);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn assert_sensitive_schema_on_wire(request: &Value, canary: &str) {
+    let function = &request["tools"][0]["function"];
+    assert_eq!(function["name"], "mcp_fake_echo");
+    assert_eq!(
+        function["parameters"],
+        json!({
+            "type":"object",
+            "properties":{"message":{
+                "type":"string",
+                "description":format!("{}{canary}", "Schema fixture ".repeat(12))
+            }},
+            "required":["message"]
+        })
+    );
+}
+
+#[test]
+fn provider_rejection_pairs_with_sanitized_request_lifecycle() {
+    for after_success in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = spec(
+            &upstream.url,
+            if after_success { &["SetState"] } else { &[] },
+        );
+        plan["middleware"]["pii"] = email_pii();
+        let mut replies = Vec::new();
+        if after_success {
+            plan["agents"]["a"]["policy"]["allow_context_writes"] = json!(true);
+            let mut reply = tool(
+                "before-rejection",
+                "SetState",
+                &json!({"key":"flag","value":true}),
+            );
+            reply["choices"][0]["message"]["content"] = json!("Safe tool setup");
+            replies.push(reply);
+        }
+        replies.push(json!({"error":{"message":"provider-reply-canary@example.test"}}));
+        let result = run(upstream, &plan, replies, dir.path());
+        assert!(!result.status.success());
+        assert_eq!(result.requests.len(), 1 + usize::from(after_success));
+        let events = result.llm_lifecycle();
+        let (start, failure) = match events.as_slice() {
+            [start, failure] if !after_success => (*start, *failure),
+            [first_start, response, start, failure] if after_success => {
+                assert_eq!(first_start["type"], "llm_request_started");
+                assert_eq!(response["type"], "llm_response_received");
+                for field in ["run_id", "node_id"] {
+                    assert_eq!(first_start[field], response[field]);
+                    assert_eq!(response[field], start[field]);
+                }
+                assert_eq!(response["content_excerpt"], "Safe tool setup");
+                (*start, *failure)
+            },
+            _ => panic!("unexpected request lifecycle: {events:?}"),
+        };
+        assert_eq!(start["type"], "llm_request_started");
+        assert_eq!(failure["type"], "llm_request_failed");
+        for field in ["run_id", "node_id", "provider", "model"] {
+            assert_eq!(start[field], failure[field]);
+        }
+        assert_eq!(start["run_id"], result.events("run_started")[0]["run_id"]);
+        assert_eq!(start["node_id"], "a#1");
+        assert_eq!(start["provider"], "openai");
+        assert_eq!(start["model"], MODEL);
+        assert_eq!(start["prompt_excerpt"], "Synthetic task [REDACTED:EMAIL]");
+        assert_eq!(start["system_excerpt"], "Synthetic runtime fixture.");
+        assert_eq!(
+            failure["failure"],
+            json!({"kind":"api_error","status":400,"body_excerpt":""})
+        );
+        result.excludes(&["safe@example.test", "provider-reply-canary@example.test"]);
+    }
+}
+
+const SPLIT_EMAIL_EXCERPT_CAP: u32 = 96;
+
+struct SplitEmailExcerpt {
+    left: &'static str,
+    right: &'static str,
+    prefix: String,
+    raw: String,
+}
+
+impl SplitEmailExcerpt {
+    fn new(label: &str, left: &'static str, right: &'static str) -> Self {
+        let pad = SPLIT_EMAIL_EXCERPT_CAP as usize - '…'.len_utf8() - left.len() - label.len() - 2;
+        let prefix = format!("{label} {} ", "x".repeat(pad));
+        let raw = format!("{prefix}{left}{right} keep");
+        Self {
+            left,
+            right,
+            prefix,
+            raw,
+        }
+    }
+
+    fn assert_excerpt(&self, excerpt: &Value, content: &Value, protect: bool) {
+        let excerpt = excerpt.as_str().unwrap();
+        if protect {
+            let expected = format!("{}[REDACTED:EMAIL] keep", self.prefix);
+            assert_eq!(excerpt, expected);
+            assert_eq!(content, &expected);
+            assert!(excerpt.len() <= SPLIT_EMAIL_EXCERPT_CAP as usize);
+        } else {
+            assert_eq!(excerpt, format!("{}{}…", self.prefix, self.left));
+            assert_eq!(excerpt.len(), SPLIT_EMAIL_EXCERPT_CAP as usize);
+            assert_eq!(content, &self.raw);
+        }
+    }
+}
+
+#[test]
+fn ordinary_request_redacts_prompt_and_system_before_the_event_excerpt_cap() {
+    let prompt = SplitEmailExcerpt::new(
+        "prompt fixture",
+        "event-prompt-split-left-unique",
+        "@event-prompt-right.example.test",
+    );
+    let system = SplitEmailExcerpt::new(
+        "system fixture",
+        "event-system-split-left-unique",
+        "@event-system-right.example.test",
+    );
+    let reply = SplitEmailExcerpt::new(
+        "response fixture",
+        "event-response-split-left-unique",
+        "@event-response-right.example.test",
+    );
+    for protect in [false, true] {
+        let result = run_excerpt_fixture(&prompt.raw, &system.raw, &reply.raw, protect);
+        result.require_success();
+        assert_eq!(result.requests.len(), 1);
+        let [start, response]: [&Value; 2] = result.llm_lifecycle().try_into().unwrap();
+        assert_eq!(start["type"], "llm_request_started");
+        assert_eq!(response["type"], "llm_response_received");
+        assert_eq!(start["run_id"], response["run_id"]);
+        assert_eq!(start["node_id"], response["node_id"]);
+        let [system_msg, prompt_msg] = result.requests[0]["messages"]
+            .as_array()
+            .unwrap()
+            .as_slice()
+        else {
+            panic!("ordinary request must carry one system and one user message");
+        };
+        prompt.assert_excerpt(&start["prompt_excerpt"], &prompt_msg["content"], protect);
+        system.assert_excerpt(&start["system_excerpt"], &system_msg["content"], protect);
+        reply.assert_excerpt(
+            &response["content_excerpt"],
+            &result.output()["text"],
+            protect,
+        );
+        if protect {
+            result.excludes(&[
+                prompt.left,
+                prompt.right,
+                system.left,
+                system.right,
+                reply.left,
+                reply.right,
+            ]);
+        }
+    }
+}
+
+fn run_excerpt_fixture(prompt: &str, system: &str, reply: &str, protect: bool) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let mut plan = spec(&upstream.url, &[]);
+    plan["agents"]["a"]["system"] = json!(system);
+    if protect {
+        plan["middleware"]["pii"] = email_pii();
+    }
+    run_with_options(
+        upstream,
+        &plan,
+        vec![text(reply, 4, 2)],
+        dir.path(),
+        RunOptions {
+            task: prompt,
+            excerpt_bytes: SPLIT_EMAIL_EXCERPT_CAP,
+        },
+    )
+}
+
+#[test]
+fn configured_block_refuses_mutable_provider_prompt_before_lifecycle() {
+    const CANARY: &str = "blocked-request@example.test";
+    let task = format!("Use synthetic task {CANARY}");
+    let dir = tempfile::tempdir().unwrap();
+    for protect in [false, true] {
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &[]);
+        if protect {
+            plan["middleware"]["pii"] = json!({"recognizers":[{
+                "id":"block_request_email","kind":"email","action":"block"
+            }]});
+        }
+        let result = run_with_options(
+            upstream,
+            &plan,
+            vec![text("done", 4, 2)],
+            dir.path(),
+            RunOptions {
+                task: &task,
+                ..RunOptions::default()
+            },
+        );
+        if protect {
+            result.require_privacy_failure();
+            assert!(result.requests.is_empty());
+            assert!(result.llm_lifecycle().is_empty());
+            result.excludes(&[CANARY]);
+        } else {
+            result.require_success();
+            assert_eq!(result.requests.len(), 1);
+            assert_eq!(result.requests[0]["messages"][1]["content"], task);
+            assert_eq!(
+                result.events("llm_request_started")[0]["prompt_excerpt"],
+                task
+            );
+        }
     }
 }
 
@@ -467,4 +2490,173 @@ fn assert_child_fetch_privacy(
                 .contains("allowed_domains")
         );
     }
+}
+
+#[test]
+fn context_fit_retains_or_evicts_complete_multi_call_turns() {
+    const RESERVE: u64 = 45;
+    let dir = tempfile::tempdir().unwrap();
+    let turns = write_multi_call_read_files(dir.path());
+    let calls = turns.each_ref().map(|turn| {
+        let batch = turn
+            .each_ref()
+            .map(|(id, path, _)| tool_call(id, "Read", &json!({"path": path})));
+        json!(batch)
+    });
+    let run_case = |window| run_multi_call_read_fixture(dir.path(), window, RESERVE, &calls);
+
+    let wide = run_case(4000);
+    wide.require_success();
+    assert_eq!(wide.requests.len(), 3);
+    let prefix_len = wide.requests[0]["messages"].as_array().unwrap().len();
+    let full = &wide.requests[2];
+    let history = &full["messages"].as_array().unwrap()[prefix_len..];
+    assert_eq!(history.len(), 6);
+    for (index, group) in history.chunks_exact(3).enumerate() {
+        assert_eq!(
+            group[0],
+            json!({"role":"assistant","content":"","tool_calls":calls[index]})
+        );
+        for (result, (id, _, content)) in group[1..].iter().zip(&turns[index]) {
+            assert_eq!(
+                result,
+                &json!({"role":"tool","tool_call_id":id,"content":content})
+            );
+        }
+    }
+
+    let window = model_input_tokens(full) + RESERVE - 1;
+    for request in &wide.requests[..2] {
+        assert!(model_input_tokens(request) + RESERVE <= window);
+    }
+    assert_incomplete_older_turns_fit(full, prefix_len, RESERVE, window);
+    let mut expected = full.clone();
+    expected["messages"]
+        .as_array_mut()
+        .unwrap()
+        .drain(prefix_len..prefix_len + 3);
+
+    let narrow = run_case(window);
+    narrow.require_success();
+    assert_eq!(narrow.requests.len(), 3);
+    assert_eq!(narrow.requests[2]["messages"], expected["messages"]);
+    assert_eq!(narrow.requests[2], expected);
+    assert_eq!(narrow.requests[..2], wide.requests[..2]);
+    assert!(narrow.events("history_compacted").is_empty());
+    for request in &narrow.requests {
+        assert_provider_cap(request, RESERVE, window);
+    }
+}
+
+type ReadCall = (&'static str, &'static str, String);
+
+fn write_multi_call_read_files(dir: &Path) -> [[ReadCall; 2]; 2] {
+    let turns = [
+        [
+            ("old-left", "old-left.txt", "old left evidence\n".repeat(10)),
+            (
+                "old-right",
+                "old-right.txt",
+                "old right evidence\n".repeat(10),
+            ),
+        ],
+        [
+            ("new-left", "new-left.txt", "new left evidence\n".repeat(20)),
+            (
+                "new-right",
+                "new-right.txt",
+                "new right evidence\n".repeat(20),
+            ),
+        ],
+    ];
+    for (_, path, content) in turns.iter().flatten() {
+        std::fs::write(dir.join(path), content).unwrap();
+    }
+    turns
+}
+
+fn run_multi_call_read_fixture(dir: &Path, window: u64, reserve: u64, calls: &[Value; 2]) -> Run {
+    let upstream = Upstream::start();
+    let mut plan = spec(&upstream.url, &["Read"]);
+    plan["agents"]["a"]["policy"]["roots"] = json!([dir]);
+    plan["middleware"]["context_budget"] = context(window, reserve);
+    let mut replies = calls
+        .iter()
+        .map(|batch| {
+            response(
+                &json!({"role":"assistant","content":null,"tool_calls":batch}),
+                "tool_calls",
+                4,
+                2,
+            )
+        })
+        .collect::<Vec<_>>();
+    replies.push(text("done", 4, 2));
+    run(upstream, &plan, replies, dir)
+}
+
+fn assert_incomplete_older_turns_fit(full: &Value, prefix_len: usize, reserve: u64, window: u64) {
+    // Either incomplete older batch would fit. The runtime must drop both pairs together.
+    for removed in [0, 1] {
+        let mut partial = full.clone();
+        let messages = partial["messages"].as_array_mut().unwrap();
+        messages.remove(prefix_len + 1 + removed);
+        messages[prefix_len]["tool_calls"]
+            .as_array_mut()
+            .unwrap()
+            .remove(removed);
+        assert!(model_input_tokens(&partial) + reserve <= window);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn paid_summary_keeps_compressible_read_result_verbatim() {
+    use orno_core::llm::OrnoChatMessage;
+    use orno_core::middleware::compress::{CompressionSettings, apply};
+
+    const WINDOW: u64 = 1500;
+    const RESERVE: u64 = 29;
+    let dir = tempfile::tempdir().unwrap();
+    let raw = "INFO production scheduler checked worker availability\n".repeat(14);
+    let newest = "newer local evidence\n".repeat(18);
+    std::fs::write(dir.path().join("read-history.log"), &raw).unwrap();
+    std::fs::write(dir.path().join("read-current.txt"), &newest).unwrap();
+
+    // Prove these exact bytes can be compressed when Read's identity is missing.
+    let mut anonymous = LlmRequest::from_prompt("openai", MODEL, "control");
+    anonymous.messages = Arc::new(vec![OrnoChatMessage::ToolResult {
+        call_id: "older-read".into(),
+        content: raw.clone(),
+    }]);
+    assert_eq!(apply(&mut anonymous, CompressionSettings {}, 0), 1);
+
+    let upstream = Upstream::start();
+    let mut plan = spec(&upstream.url, &["Read"]);
+    configure_paid_summary(&mut plan);
+    plan["agents"]["a"]["policy"]["roots"] = json!([dir.path()]);
+    plan["middleware"]["context_budget"] = context(WINDOW, RESERVE);
+    plan["middleware"]["compression"] = json!({});
+    let result = run(
+        upstream,
+        &plan,
+        vec![
+            tool("older-read", "Read", &json!({"path":"read-history.log"})),
+            tool("newer-read", "Read", &json!({"path":"read-current.txt"})),
+            text("summary body keeps prior decision", 7, 3),
+            text("done", 5, 1),
+        ],
+        dir.path(),
+    );
+    result.require_success();
+    assert_eq!(result.requests.len(), 4);
+    assert_eq!(tool_result(&result.requests[1], "older-read"), raw);
+    let summary = summary_prompt_on_wire(&result);
+    assert!(summary.contains(r#"TOOL CALL older-read Read({"path":"read-history.log"})"#));
+    let (_, flattened_result) = summary.split_once("TOOL RESULT older-read:\n").unwrap();
+    let (contents, _) = flattened_result.split_once("\n\n</turns>").unwrap();
+    assert_eq!(contents, raw);
+    assert_eq!(tool_result(&result.requests[3], "newer-read"), newest);
+    assert_eq!(result.events("history_compacted").len(), 1);
+    assert_provider_cap(&result.requests[2], RESERVE, WINDOW);
 }
