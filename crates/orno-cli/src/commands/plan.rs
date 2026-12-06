@@ -277,6 +277,7 @@ fn mask_output_schema(redactor: &Redactor, schema: &mut Value) {
         original: &original,
         resources: BTreeMap::new(),
         resource_uris: BTreeMap::new(),
+        anchors: BTreeMap::new(),
         active: HashSet::new(),
     };
     inspection.classify();
@@ -407,6 +408,7 @@ struct SchemaMask<'a> {
     original: &'a Value,
     resources: BTreeMap<String, SchemaSite>,
     resource_uris: BTreeMap<String, String>,
+    anchors: BTreeMap<String, BTreeMap<String, Option<String>>>,
     active: HashSet<String>,
 }
 
@@ -467,8 +469,6 @@ impl SchemaMask<'_> {
                     }
                     if active_reference(draft, key)
                         && let Some((resource, fragment)) = child.as_str().and_then(split_reference)
-                        && fragment.starts_with('/')
-                        && valid_pointer(&fragment)
                     {
                         references.push((path.clone(), resource, fragment));
                     } else if !matches!(key.as_str(), "$defs" | "definitions") {
@@ -482,10 +482,10 @@ impl SchemaMask<'_> {
                 }
             }
             references.retain(|(path, resource, fragment)| {
-                let Some(base) = self.local_base(path, resource) else {
+                let Some(target) = self.reference_target(path, resource, fragment) else {
                     return true;
                 };
-                children.push(format!("{base}{fragment}"));
+                children.push(target);
                 false
             });
         }
@@ -516,6 +516,18 @@ impl SchemaMask<'_> {
         } else {
             parent.to_owned()
         };
+        for name in schema_anchors(draft, schema) {
+            self.anchors
+                .entry(base.clone())
+                .or_default()
+                .entry(name.to_owned())
+                .and_modify(|target| {
+                    if target.as_deref() != Some(path) {
+                        *target = None;
+                    }
+                })
+                .or_insert_with(|| Some(path.to_owned()));
+        }
         self.resources.insert(
             path.to_owned(),
             SchemaSite {
@@ -549,6 +561,17 @@ impl SchemaMask<'_> {
             .filter(|(_, known)| **known == uri);
         let (path, _) = matches.next()?;
         matches.next().is_none().then_some(path.as_str())
+    }
+
+    fn reference_target(&self, path: &str, resource: &str, fragment: &str) -> Option<String> {
+        let base = self.local_base(path, resource)?;
+        if fragment.is_empty() {
+            Some(base.to_owned())
+        } else if fragment.starts_with('/') {
+            valid_pointer(fragment).then(|| format!("{base}{fragment}"))
+        } else {
+            self.anchors.get(base)?.get(fragment)?.clone()
+        }
     }
 
     fn fixed_key(&self, path: &str, key: &str) -> bool {
@@ -650,6 +673,21 @@ impl SchemaMask<'_> {
     }
 }
 
+fn schema_anchors(draft: SchemaDraft, schema: &Value) -> impl Iterator<Item = &str> {
+    let anchor = |key: &str| schema.get(key).and_then(Value::as_str);
+    let names = match draft {
+        SchemaDraft::Draft201909 => [anchor("$anchor"), None],
+        SchemaDraft::Draft202012 | SchemaDraft::Unknown => {
+            [anchor("$anchor"), anchor("$dynamicAnchor")]
+        },
+        _ => [
+            anchor(draft.id_keyword()).and_then(|id| id.strip_prefix('#')),
+            None,
+        ],
+    };
+    names.into_iter().flatten()
+}
+
 fn active_reference(draft: SchemaDraft, key: &str) -> bool {
     match key {
         "$ref" => true,
@@ -747,7 +785,7 @@ fn valid_pointer(pointer: &str) -> bool {
 }
 
 fn split_reference(reference: &str) -> Option<(&str, String)> {
-    let (resource, fragment) = reference.split_once('#')?;
+    let (resource, fragment) = reference.split_once('#').unwrap_or((reference, ""));
     Some((resource, decode_fragment(fragment)?))
 }
 

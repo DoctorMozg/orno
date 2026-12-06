@@ -788,6 +788,54 @@ fn plan_schema_indexes_resources_in_ignored_branches() {
 }
 
 #[test]
+fn plan_schema_preserves_referenced_resource_and_anchor_types() {
+    for draft in ["04", "06", "07"] {
+        let id = if draft == "04" { "id" } else { "$id" };
+        let schema = json!({
+            "$schema": format!("http://json-schema.org/draft-{draft}/schema#"),
+            (id): "https://example.invalid/root.json",
+            "type": "object",
+            "properties": {
+                "whole": { "$ref": "types.json" },
+                "empty_fragment": { "$ref": "other.json#" },
+                "named": { "$ref": "#text" }
+            },
+            "definitions": {
+                "whole": { (id): "types.json", "type": "string" },
+                "empty_fragment": { (id): "other.json", "type": "string" },
+                "named": { (id): "#text", "type": "string" },
+                "unused": { "type": "string" }
+            }
+        });
+        for configured in [false, true] {
+            let plan = inspect_schema(&schema, "string", configured);
+            assert_eq!(plan["properties"], schema["properties"]);
+            for target in ["whole", "empty_fragment", "named"] {
+                assert_eq!(plan["definitions"][target], schema["definitions"][target]);
+            }
+            assert_eq!(plan["definitions"]["unused"]["type"], "***");
+        }
+    }
+
+    let schema = json!({
+        "$id": "https://example.invalid/root.json",
+        "type": "object",
+        "properties": {
+            "named": { "$ref": "#text" },
+            "embedded": { "$dynamicRef": "types.json#text" }
+        },
+        "$defs": {
+            "named": { "$anchor": "text", "type": "string" },
+            "embedded": { "$id": "types.json", "$dynamicAnchor": "text", "type": "string" }
+        }
+    });
+    for configured in [false, true] {
+        let plan = inspect_schema(&schema, "string", configured);
+        assert_eq!(plan, schema);
+    }
+}
+
+#[test]
 fn plan_schema_rewrites_draft_four_resource_ids() {
     let schema = json!({
         "$schema": "http://json-schema.org/draft-04/schema#",
