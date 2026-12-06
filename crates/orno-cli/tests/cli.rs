@@ -899,6 +899,37 @@ fn plan_schema_preserves_dynamically_scoped_anchor_types() {
 }
 
 #[test]
+fn plan_schema_masks_unused_recursive_resource_types() {
+    for (keyword, outer_anchor, inner_anchor, displayed_type) in [
+        ("$recursiveRef", true, true, "***"),
+        ("$ref", true, true, "string"),
+        ("$recursiveRef", false, true, "string"),
+        ("$recursiveRef", true, false, "string"),
+    ] {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2019-09/schema",
+            "$id": "https://example.invalid/root.json",
+            "$recursiveAnchor": outer_anchor,
+            "type": "object",
+            "description": "string",
+            "properties": { "field": { "$ref": "child.json#/$defs/use" } },
+            "$defs": { "child": {
+                "$id": "child.json",
+                "$recursiveAnchor": inner_anchor,
+                "type": "string",
+                "$defs": { "use": { (keyword): "#" } }
+            } }
+        });
+        for configured in [false, true] {
+            let plan = inspect_schema(&schema, "string", configured);
+            assert_eq!(plan["$defs"]["child"]["type"], displayed_type);
+            assert_eq!(plan["description"], "***");
+            assert_eq!(plan["$defs"]["child"]["$defs"]["use"][keyword], "#");
+        }
+    }
+}
+
+#[test]
 fn plan_schema_rewrites_draft_four_resource_ids() {
     let schema = json!({
         "$schema": "http://json-schema.org/draft-04/schema#",

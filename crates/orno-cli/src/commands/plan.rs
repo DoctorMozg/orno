@@ -425,14 +425,27 @@ struct SchemaAnchor {
 #[derive(Clone, Default, Eq, Hash, PartialEq)]
 struct SchemaVisit {
     path: String,
+    scope: SchemaScope,
+}
+
+#[derive(Clone, Default, Eq, Hash, PartialEq)]
+struct SchemaScope {
     dynamic_anchors: BTreeMap<String, String>,
+    recursive_anchor: Option<String>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SchemaReferenceKind {
+    Static,
+    Dynamic,
+    Recursive,
 }
 
 struct SchemaReference<'a> {
     source: SchemaVisit,
     resource: &'a str,
     fragment: String,
-    dynamic: bool,
+    kind: SchemaReferenceKind,
 }
 
 impl SchemaMask<'_> {
@@ -486,14 +499,14 @@ impl SchemaMask<'_> {
                     if !active_schema_keyword(draft, node, key) {
                         continue;
                     }
-                    if active_reference(draft, key)
+                    if let Some(kind) = active_reference(draft, key)
                         && let Some((resource, fragment)) = child.as_str().and_then(split_reference)
                     {
                         references.push(SchemaReference {
                             source: visit.clone(),
                             resource,
                             fragment,
-                            dynamic: key == "$dynamicRef",
+                            kind,
                         });
                     } else if !matches!(key.as_str(), "$defs" | "definitions") {
                         collect_schema_children(
@@ -506,7 +519,7 @@ impl SchemaMask<'_> {
                 }
                 pending.extend(children.into_iter().map(|path| SchemaVisit {
                     path,
-                    dynamic_anchors: visit.dynamic_anchors.clone(),
+                    scope: visit.scope.clone(),
                 }));
             }
             references.retain(|reference| {
@@ -515,7 +528,7 @@ impl SchemaMask<'_> {
                 };
                 pending.push(SchemaVisit {
                     path,
-                    dynamic_anchors: reference.source.dynamic_anchors.clone(),
+                    scope: reference.source.scope.clone(),
                 });
                 false
             });
@@ -526,11 +539,16 @@ impl SchemaMask<'_> {
         // The validator can resolve an ID in an inactive branch.
         self.discover_resources(visit.path.clone());
         let site = &self.resources[&visit.path];
+        if visit.scope.recursive_anchor.is_none() && self.has_recursive_anchor(&site.resource_root)
+        {
+            visit.scope.recursive_anchor = Some(site.resource_root.clone());
+        }
         if let Some(anchors) = self.anchors.get(&site.resource_root) {
             for (name, anchor) in anchors {
                 if let Some(anchor) = anchor.as_ref().filter(|anchor| anchor.dynamic) {
                     // An inner resource cannot override an anchor already in scope.
                     visit
+                        .scope
                         .dynamic_anchors
                         .entry(name.clone())
                         .or_insert_with(|| anchor.path.clone());
@@ -622,6 +640,20 @@ impl SchemaMask<'_> {
     }
 
     fn reference_target(&self, reference: &SchemaReference<'_>) -> Option<String> {
+        if reference.kind == SchemaReferenceKind::Recursive {
+            let current = self.local_base(&reference.source.path, "")?;
+            let target = if self.has_recursive_anchor(current) {
+                reference
+                    .source
+                    .scope
+                    .recursive_anchor
+                    .as_deref()
+                    .unwrap_or(current)
+            } else {
+                current
+            };
+            return Some(target.to_owned());
+        }
         let base = self.local_base(&reference.source.path, reference.resource)?;
         let fragment = &reference.fragment;
         if fragment.is_empty() {
@@ -630,9 +662,10 @@ impl SchemaMask<'_> {
             valid_pointer(fragment).then(|| format!("{base}{fragment}"))
         } else {
             let anchor = self.anchors.get(base)?.get(fragment)?.as_ref()?;
-            let target = if reference.dynamic && anchor.dynamic {
+            let target = if reference.kind == SchemaReferenceKind::Dynamic && anchor.dynamic {
                 reference
                     .source
+                    .scope
                     .dynamic_anchors
                     .get(fragment)
                     .unwrap_or(&anchor.path)
@@ -641,6 +674,14 @@ impl SchemaMask<'_> {
             };
             Some(target.clone())
         }
+    }
+
+    fn has_recursive_anchor(&self, resource: &str) -> bool {
+        self.original
+            .pointer(resource)
+            .and_then(|schema| schema.get("$recursiveAnchor"))
+            .and_then(Value::as_bool)
+            == Some(true)
     }
 
     fn fixed_key(&self, path: &str, key: &str) -> bool {
@@ -669,7 +710,7 @@ impl SchemaMask<'_> {
                             self.mask_reference(
                                 reference,
                                 path,
-                                active && active_reference(site.draft, key),
+                                active && active_reference(site.draft, key).is_some(),
                             );
                             continue;
                         }
@@ -760,12 +801,16 @@ fn schema_anchors(draft: SchemaDraft, schema: &Value) -> impl Iterator<Item = (&
     names.into_iter().flatten()
 }
 
-fn active_reference(draft: SchemaDraft, key: &str) -> bool {
+fn active_reference(draft: SchemaDraft, key: &str) -> Option<SchemaReferenceKind> {
     match key {
-        "$ref" => true,
-        "$recursiveRef" => draft == SchemaDraft::Draft201909,
-        "$dynamicRef" => matches!(draft, SchemaDraft::Draft202012 | SchemaDraft::Unknown),
-        _ => false,
+        "$ref" => Some(SchemaReferenceKind::Static),
+        "$recursiveRef" if draft == SchemaDraft::Draft201909 => {
+            Some(SchemaReferenceKind::Recursive)
+        },
+        "$dynamicRef" if matches!(draft, SchemaDraft::Draft202012 | SchemaDraft::Unknown) => {
+            Some(SchemaReferenceKind::Dynamic)
+        },
+        _ => None,
     }
 }
 
