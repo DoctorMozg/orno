@@ -113,6 +113,18 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
     let providers = spec.agents.values().map(|agent| agent.provider.as_str());
     let transport = build_transport(providers, &loaded.secrets)?;
 
+    // MCP connections are shared across agents, and their background diagnostics
+    // do not have a calling policy to attribute them to.
+    let mcp_metadata_only = spec.middleware.resolve(None).pii.is_some()
+        || spec.agents.values().any(|agent| {
+            spec.middleware
+                .resolve(Some(&agent.middleware))
+                .pii
+                .is_some()
+        });
+    if mcp_metadata_only {
+        crate::suppress_mcp_dependency_tracing();
+    }
     let spawn = spawn_mcp_servers(
         &spec.mcp_servers,
         &sink,
@@ -120,6 +132,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         ExcerptPolicy {
             max_bytes: body_excerpt_max_bytes,
             redactor: &redactor,
+            metadata_only: mcp_metadata_only,
         },
     );
     let (mcp_clients, mcp_tools, server_tool_names) = tokio::select! {

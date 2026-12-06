@@ -31,6 +31,7 @@ use crate::agent::{Agent, AgentRequest, LoopAgent};
 use crate::error::ToolError;
 use crate::events::{Event, EventSink};
 use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 use crate::pipeline::{AgentConfig, AgentPolicy};
 
 #[derive(Clone)]
@@ -265,7 +266,23 @@ impl ToolHandler for SubagentHandler {
                 Ok(output.content)
             },
             Err(err) => {
-                let rendered = format!("{err:#}");
+                let mut rendered = format!("{err:#}");
+                // This event belongs to the caller, including when the child opts out.
+                if let Some(middleware) = inv.middleware {
+                    let decision = privacy::apply(
+                        Payload::Text(&mut rendered),
+                        Boundary::Content,
+                        middleware,
+                        inv.redactor,
+                    );
+                    if matches!(decision.disposition, Disposition::Blocked(_)) {
+                        warn!(
+                            ?decision,
+                            "child diagnostic blocked by parent privacy policy"
+                        );
+                        rendered.clear();
+                    }
+                }
                 self.sink
                     .record(Event::SubagentFailed {
                         run_id: inv.run_id.to_string(),

@@ -253,6 +253,7 @@ struct RunOptions<'a> {
     task: &'a str,
     excerpt_bytes: u32,
     fixture_path: Option<&'a Path>,
+    trace_filter: &'a str,
 }
 
 impl Default for RunOptions<'_> {
@@ -261,6 +262,7 @@ impl Default for RunOptions<'_> {
             task: DEFAULT_TASK,
             excerpt_bytes: SPLIT_PIPE_RENDER_CAP,
             fixture_path: None,
+            trace_filter: "orno_core=trace,orno=trace",
         }
     }
 }
@@ -306,7 +308,7 @@ export async function run(ctx) {{
         .env_remove("OPENAI_API_KEY")
         .env("NO_PROXY", "127.0.0.1")
         .env("no_proxy", "127.0.0.1")
-        .env("RUST_LOG", "orno_core=trace,orno=trace")
+        .env("RUST_LOG", options.trace_filter)
         .timeout(SHORT_TIMEOUT)
         .output();
     drop(stop);
@@ -1714,11 +1716,14 @@ for line in sys.stdin:
             schema["required"].append("route")
         result = {"tools":[{"name":"echo","description":"Synthetic fixture","inputSchema":schema}]}
     elif method == "tools/call":
+        assert msg["params"]["name"] == "echo"
         with path.open("a") as received:
             received.write(json.dumps(msg["params"]["arguments"]) + "\n")
         print("SHARED_MCP_STDERR_SENTINEL", file=sys.stderr, flush=True)
+        if mode == "success":
+            print("malformed-decoder-canary@example.test", flush=True)
         if mode == "protocol_error":
-            err = {"code":-32603,"message":"rpc-reject-canary@example.test"}
+            err = {"code":-32603,"message":"safe context for rpc-reject-canary@example.test before retry"}
             print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"error":err}), flush=True)
             continue
         if mode in ("repeat", "summary_repeat"):
@@ -4017,5 +4022,738 @@ fn bash_redacts_complete_stdout_before_bounding_the_event() {
             assert!(!excerpt.contains(RAW), "{excerpt}");
             assert!(excerpt.ends_with('…'), "{excerpt}");
         }
+    }
+}
+
+#[test]
+fn recursive_children_use_their_own_policy_and_receive_sanitized_handoff() {
+    const RETURN_CANARY: &str = "child-return@example.test";
+    const PARENT_ONLY_MATCH: &str = "PARENT_OVERRIDE_PAYLOAD";
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let mut plan = spec(
+        &upstream.url,
+        &["subagent.child_enabled", "subagent.child_disabled"],
+    );
+    plan["middleware"] = json!({
+        "pii":email_pii(),"cache_telemetry":{},"context_budget":context(1500, 71)
+    });
+    let mut child = plan["agents"]["a"].clone();
+    child["allowed_tools"] = json!([]);
+    child["system"] = json!(format!(
+        "Child system enabled@example.test {PARENT_ONLY_MATCH}"
+    ));
+    plan["agents"]["child_enabled"] = child.clone();
+    plan["agents"]["child_enabled"]["middleware"]["context_budget"] = context(1500, 39);
+    child["system"] = json!("Child system disabled@example.test");
+    child["middleware"] = json!({"pii":false,"cache_telemetry":false});
+    plan["agents"]["child_disabled"] = child;
+    plan["agents"]["a"]["policy"]["max_subagent_depth"] = json!(1);
+    let mut parent_pii = email_pii();
+    parent_pii["recognizers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id":"parent_only","kind":"regex","action":"redact","pattern":PARENT_ONLY_MATCH
+        }));
+    plan["agents"]["a"]["middleware"] =
+        json!({"pii":parent_pii,"context_budget":context(1500, 73)});
+    plan["agents"]["a"]["system"] = json!(format!("Parent system {PARENT_ONLY_MATCH}"));
+    let result = run(
+        upstream,
+        &plan,
+        vec![
+            tool(
+                "enabled-child",
+                "subagent_child_enabled",
+                &json!({"prompt":"enabled task delegate1@example.test"}),
+            ),
+            text("enabled child finished", 4, 2),
+            tool(
+                "disabled-child",
+                "subagent_child_disabled",
+                &json!({"prompt":"disabled task delegate2@example.test"}),
+            ),
+            text(&format!("disabled child finished {RETURN_CANARY}"), 4, 2),
+            text("parent finished", 4, 2),
+        ],
+        dir.path(),
+    );
+    result.require_success();
+    assert_recursive_child_policies(&result);
+    assert_parent_policy_override(&result, PARENT_ONLY_MATCH);
+    assert_protected_parent_handoff(&result, RETURN_CANARY);
+}
+
+fn assert_parent_policy_override(result: &Run, parent_only: &str) {
+    let parent = result.requests[0]["messages"].to_string();
+    assert!(parent.contains("Parent system [REDACTED:REGEX]"));
+    assert!(!parent.contains(parent_only));
+    assert!(
+        result.requests[1]["messages"]
+            .to_string()
+            .contains(parent_only)
+    );
+}
+
+#[test]
+fn opted_out_child_failure_is_sanitized_at_the_parent_boundary() {
+    const RAW: &str = "/answer: true";
+    const CHILD_SYSTEM: &str = "Opted-out child system child-local@example.test";
+    for protect in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &["subagent.child_disabled"]);
+        plan["agents"]["a"]["policy"]["max_subagent_depth"] = json!(1);
+        plan["middleware"]["context_budget"] = context(1500, 71);
+        if protect {
+            let mut pii = email_pii();
+            pii["recognizers"].as_array_mut().unwrap().push(json!({
+                "id":"child_failure","kind":"regex","action":"redact","pattern":RAW
+            }));
+            plan["middleware"]["pii"] = pii;
+        }
+        let mut child = plan["agents"]["a"].clone();
+        child["policy"]["max_subagent_depth"] = json!(0);
+        child["system"] = json!(CHILD_SYSTEM);
+        child["allowed_tools"] = json!([]);
+        child["middleware"] = json!({"pii":false});
+        child["output_schema"] = json!({"type":"object","properties":{"answer":{"type":"integer"}},"required":["answer"]});
+        plan["agents"]["child_disabled"] = child;
+        let result = run(
+            upstream,
+            &plan,
+            vec![
+                tool(
+                    "failed-child",
+                    "subagent_child_disabled",
+                    &json!({"prompt":"perform child task"}),
+                ),
+                text("first missing Respond", 4, 2),
+                text("second missing Respond", 4, 2),
+                tool("terminal-answer", "Respond", &json!({"answer":true})),
+                text("parent recovered", 4, 2),
+            ],
+            dir.path(),
+        );
+        assert_opted_out_child_failure(&result, protect, RAW, CHILD_SYSTEM);
+    }
+}
+
+fn assert_opted_out_child_failure(result: &Run, protect: bool, raw: &str, child_system: &str) {
+    result.require_success();
+    assert_eq!(result.requests.len(), 5);
+    assert_eq!(result.output()["text"], "parent recovered");
+    assert!(
+        result.requests[1]["messages"]
+            .to_string()
+            .contains(child_system)
+    );
+    assert!(result.events("subagent_completed").is_empty());
+    let [failed]: [&Value; 1] = result.events("subagent_failed").try_into().unwrap();
+    let recorded = result.events("tool_call_recorded");
+    let parent_call = recorded
+        .into_iter()
+        .find(|event| event["call_id"] == "failed-child")
+        .unwrap();
+    let paired = tool_result(&result.requests[4], "failed-child");
+    assert_eq!(failed["child_agent"], "child_disabled");
+    assert_eq!(failed["depth"], 1);
+    assert_eq!(failed["run_id"], parent_call["run_id"]);
+    assert_eq!(failed["parent_node_id"], parent_call["node_id"]);
+    assert_eq!(parent_call["output_excerpt"], paired);
+    assert!(paired.starts_with("error: subagent `child_disabled` failed:"));
+    let cause = failed["error"].as_str().unwrap();
+    let expected = if protect { "[REDACTED:REGEX]" } else { raw };
+    for failure in [cause, paired] {
+        assert!(failure.contains("agent output did not match output_schema"));
+        assert!(failure.contains(&format!(r#"{expected} is not of type "integer""#)));
+    }
+    if protect {
+        let first_child_event = result
+            .envelopes
+            .iter()
+            .position(|envelope| envelope["event"]["type"] == "subagent_started")
+            .unwrap();
+        let failed_event = result
+            .envelopes
+            .iter()
+            .position(|envelope| envelope["event"] == *failed)
+            .unwrap();
+        assert!(first_child_event < failed_event);
+        for envelope in result.envelopes[..=first_child_event]
+            .iter()
+            .chain(&result.envelopes[failed_event..])
+        {
+            assert!(!envelope.to_string().contains(raw), "{envelope}");
+        }
+        for index in [0, 4] {
+            assert!(!result.requests[index].to_string().contains(raw));
+        }
+        assert_parent_trace_after_child(&result.stderr, parent_call, raw);
+    }
+}
+
+fn assert_recursive_child_policies(result: &Run) {
+    assert_eq!(result.requests.len(), 5);
+    for (request, reserve) in result.requests.iter().zip([73, 39, 73, 71, 73]) {
+        assert_provider_cap(request, reserve, 1500);
+    }
+    let enabled_child = result.requests[1]["messages"].to_string();
+    assert!(enabled_child.contains("Child system") && enabled_child.contains("enabled task"));
+    let disabled_child = result.requests[3]["messages"].to_string();
+    assert!(
+        disabled_child.contains("disabled@example.test")
+            && disabled_child.contains("disabled task")
+    );
+    result.excludes(&[
+        "enabled@example.test",
+        "delegate1@example.test",
+        "delegate2@example.test",
+        "safe@example.test",
+    ]);
+    let responses = result.events("llm_response_received");
+    assert_eq!(responses.len(), 5);
+    assert_eq!(responses[1]["reported_usage"]["cache_read_tokens"], 0);
+    assert!(responses[3].get("reported_usage").is_none());
+    assert_eq!(result.events("subagent_completed").len(), 2);
+}
+
+fn assert_protected_parent_handoff(run: &Run, canary: &str) {
+    for index in [0, 2, 4] {
+        assert!(!run.requests[index].to_string().contains(canary));
+    }
+    let safe_result = "disabled child finished [REDACTED:EMAIL]";
+    assert!(tool_result(&run.requests[4], "disabled-child").contains(safe_result));
+    let recorded = run.events("tool_call_recorded");
+    let parent_result = recorded
+        .iter()
+        .find(|event| event["call_id"] == "disabled-child")
+        .expect("the parent records the disabled child's tool result");
+    assert!(
+        parent_result["output_excerpt"]
+            .as_str()
+            .unwrap()
+            .contains(safe_result)
+    );
+
+    // Subagents share the parent's node ID, so attribute events by the nested lifecycle.
+    let child_boundary = |kind| {
+        run.envelopes
+            .iter()
+            .position(|envelope| {
+                let event = &envelope["event"];
+                event["type"] == kind && event["child_agent"] == "child_disabled"
+            })
+            .expect("the disabled child has a lifecycle boundary")
+    };
+    let start = child_boundary("subagent_started");
+    let end = child_boundary("subagent_completed");
+    assert!(run.envelopes[start + 1..end].iter().any(|envelope| {
+        let event = &envelope["event"];
+        event["type"] == "llm_response_received"
+            && event["content_excerpt"] == format!("disabled child finished {canary}")
+    }));
+    for envelope in run.envelopes[..=start].iter().chain(&run.envelopes[end..]) {
+        assert!(!envelope.to_string().contains(canary), "{envelope}");
+    }
+    assert_parent_trace_after_child(&run.stderr, parent_result, canary);
+}
+
+fn assert_parent_trace_after_child(stderr: &str, parent_result: &Value, canary: &str) {
+    let mut saw_disabled_child_fit = false;
+    let mut saw_parent_fit_after_child = false;
+    for line in stderr.lines() {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            assert!(!line.contains(canary), "unattributed diagnostic: {line}");
+            continue;
+        };
+        let spans = record["spans"].as_array().map_or(&[][..], Vec::as_slice);
+        let in_child_loop = spans.iter().any(|span| span["agent.depth"] == 1);
+        let from_disabled_child = in_child_loop
+            && spans
+                .iter()
+                .any(|span| span["subagent.child"] == "child_disabled");
+        assert!(
+            from_disabled_child || !line.contains(canary),
+            "parent or unattributed diagnostic: {line}"
+        );
+        let in_parent_run = spans.iter().any(|span| {
+            span["agent.depth"] == 0
+                && span["pipeline.run_id"] == parent_result["run_id"]
+                && span["node.id"] == parent_result["node_id"]
+        });
+        if in_parent_run && record["fields"]["estimated_input_tokens"].is_u64() {
+            saw_disabled_child_fit |= from_disabled_child;
+            saw_parent_fit_after_child |= saw_disabled_child_fit && !in_child_loop;
+        }
+    }
+    assert!(
+        saw_parent_fit_after_child,
+        "the context-fit trace must return to the same parent run and node after the opted-out child"
+    );
+}
+
+#[cfg(unix)]
+const MCP_STDERR_SENTINEL: &str = "SHARED_MCP_STDERR_SENTINEL";
+#[cfg(unix)]
+const MCP_TRACE_FILTER: &str = "orno_core=trace,orno=trace,rmcp=trace";
+
+#[test]
+#[cfg(unix)]
+fn opted_out_child_mcp_traffic_stays_local_to_the_child() {
+    const SENT: &str = "child-mcp-arg@example.test";
+    const RETURNED: &str = "returned-mcp-canary@example.test";
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let mut plan = mcp_plan(&upstream.url, dir.path(), "success");
+    let mut child = plan["agents"]["a"].clone();
+    child["middleware"]["pii"] = json!(false);
+    plan["agents"]["child_disabled"] = child;
+    plan["agents"]["a"]["allowed_tools"] = json!(["subagent.child_disabled"]);
+    plan["agents"]["a"]["policy"]["max_subagent_depth"] = json!(1);
+    plan["middleware"] = json!({"pii":email_pii(),"context_budget":context(1500, 71)});
+    let args = json!({"message":format!("synthetic request {SENT}")});
+    let result = run_with_options(
+        upstream,
+        &plan,
+        vec![
+            tool(
+                "mcp-child",
+                "subagent_child_disabled",
+                &json!({"prompt":"get fixture result"}),
+            ),
+            tool("child-mcp", "mcp_fake_echo", &args),
+            text(&format!("child returns MCP result {RETURNED}"), 4, 2),
+            text("parent finished", 4, 2),
+        ],
+        dir.path(),
+        RunOptions {
+            trace_filter: MCP_TRACE_FILTER,
+            ..RunOptions::default()
+        },
+    );
+    result.require_success();
+    assert_eq!(result.requests.len(), 4);
+    let received: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("mcp.jsonl")).unwrap())
+            .unwrap();
+    assert_eq!(received, args);
+    assert!(tool_result(&result.requests[2], "child-mcp").contains(RETURNED));
+    assert!(result.request_bodies[2].contains(SENT));
+
+    assert_opted_out_mcp_handoff(&result, SENT, RETURNED);
+}
+
+#[cfg(unix)]
+fn assert_opted_out_mcp_handoff(result: &Run, sent: &str, returned: &str) {
+    let child_lifecycle = |kind: &str| {
+        result
+            .envelopes
+            .iter()
+            .position(|envelope| {
+                let event = &envelope["event"];
+                event["type"] == kind && event["child_agent"] == "child_disabled"
+            })
+            .unwrap()
+    };
+    let start = child_lifecycle("subagent_started");
+    let end = child_lifecycle("subagent_completed");
+    let attributable = &result.envelopes[start + 1..end];
+    for (kind, excerpt, expected) in [
+        ("mcp_tool_call_sent", "input_excerpt", sent),
+        ("mcp_tool_call_completed", "output_excerpt", returned),
+    ] {
+        let child_event = attributable
+            .iter()
+            .map(|envelope| &envelope["event"])
+            .find(|event| event["type"] == kind && event["call_id"] == "child-mcp")
+            .unwrap();
+        assert!(child_event[excerpt].as_str().unwrap().contains(expected));
+    }
+    let recorded = result.events("tool_call_recorded");
+    let parent = recorded
+        .iter()
+        .find(|event| event["call_id"] == "mcp-child")
+        .unwrap();
+    let safe = "child returns MCP result [REDACTED:EMAIL]";
+    let paired = tool_result(&result.requests[3], "mcp-child");
+    assert!(paired.contains(safe));
+    assert_eq!(parent["output_excerpt"], paired);
+    for raw in [sent, returned] {
+        for envelope in result.envelopes[..=start]
+            .iter()
+            .chain(&result.envelopes[end..])
+        {
+            assert!(!envelope.to_string().contains(raw), "{envelope}");
+        }
+        for index in [0, 3] {
+            assert!(!result.request_bodies[index].contains(raw));
+        }
+        assert_parent_trace_after_child(&result.stderr, parent, raw);
+    }
+    assert_metadata_only_mcp_stderr(result);
+    result.excludes(&[MCP_STDERR_SENTINEL, "server-stderr-canary@example.test"]);
+}
+
+#[cfg(unix)]
+fn excerpted_mcp_run(
+    mode: &str,
+    pipeline_pii: Option<Value>,
+    agent_pii: Option<Value>,
+    protect_other_agent: bool,
+) -> (Run, Value) {
+    let cap = if mode == "protocol_error" { 256 } else { 96 };
+    excerpted_mcp_run_with_cap(mode, pipeline_pii, agent_pii, protect_other_agent, cap)
+}
+
+#[cfg(unix)]
+fn excerpted_mcp_run_with_cap(
+    mode: &str,
+    pipeline_pii: Option<Value>,
+    agent_pii: Option<Value>,
+    protect_other_agent: bool,
+    cap: u32,
+) -> (Run, Value) {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let mut plan = mcp_plan(&upstream.url, dir.path(), mode);
+    plan["agents"]["a"]["headers"]["x-fixture-credential"] = json!(FIXTURE_SECRET);
+    if let Some(pii) = pipeline_pii {
+        plan["middleware"]["pii"] = pii;
+    }
+    if let Some(pii) = agent_pii {
+        plan["agents"]["a"]["middleware"]["pii"] = pii;
+    }
+    if protect_other_agent {
+        plan["agents"]["protected"] = plan["agents"]["a"].clone();
+        plan["agents"]["protected"]["middleware"]["pii"] = email_pii();
+    }
+    let result = run_with_options(
+        upstream,
+        &plan,
+        vec![
+            tool(
+                "mcp-call",
+                "mcp_fake_echo",
+                &json!({
+                    "message":format!("{} sent-mcp-canary@example.test","x".repeat(70)),
+                    "zz_credential":format!("safe {FIXTURE_SECRET} suffix")
+                }),
+            ),
+            text("done", 4, 2),
+        ],
+        dir.path(),
+        RunOptions {
+            excerpt_bytes: cap,
+            trace_filter: MCP_TRACE_FILTER,
+            ..RunOptions::default()
+        },
+    );
+    let received = std::fs::read_to_string(dir.path().join("mcp.jsonl"))
+        .expect("configured server received the call");
+    let args = serde_json::from_str(received.trim_end()).expect("one MCP call");
+    (result, args)
+}
+
+#[test]
+#[cfg(unix)]
+fn agent_only_mcp_privacy_covers_sent_received_rejected_and_unattributed_diagnostics() {
+    for (mode, fragment) in [("success", "returned-"), ("tool_error", "rejected-")] {
+        let (legacy, raw) = excerpted_mcp_run(mode, None, None, false);
+        legacy.require_success();
+        assert!(legacy.stderr.contains("server-stderr-canary@example.test"));
+        assert!(legacy.stderr.lines().any(|line| {
+            line.contains(r#""target":"rmcp::service""#) && line.contains(fragment)
+        }));
+        assert!(
+            raw["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("sent-mcp-canary@example.test")
+        );
+        let input = legacy.events("mcp_tool_call_sent")[0]["input_excerpt"]
+            .as_str()
+            .unwrap();
+        let output = legacy.events("mcp_tool_call_completed")[0]["output_excerpt"]
+            .as_str()
+            .unwrap();
+        assert!(input.ends_with("sent-mcp-c…"), "{input}");
+        assert!(output.ends_with(&format!("{fragment}…")), "{output}");
+
+        let (result, received) = excerpted_mcp_run(mode, None, Some(email_pii()), false);
+        result.require_success();
+        assert_protected_mcp_call(&result, mode);
+        assert_eq!(
+            received["message"],
+            format!("{} [REDACTED:EMAIL]", "x".repeat(70))
+        );
+        assert_eq!(received["zz_credential"], "safe *** suffix");
+        result.excludes(&[
+            "sent-mcp-c",
+            fragment,
+            "server-stderr-canary",
+            "safe@example.test",
+            FIXTURE_SECRET,
+        ]);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn blocked_mcp_result_never_reaches_attributable_excerpts() {
+    for (mode, fragment) in [("success", "returned-"), ("tool_error", "rejected-")] {
+        let (legacy, sent_args) = excerpted_mcp_run(mode, None, None, false);
+        legacy.require_success();
+        let canary = format!("{fragment}mcp-canary@example.test");
+        assert!(tool_result(&legacy.requests[1], "mcp-call").contains(&canary));
+        let legacy_excerpt = legacy.events("mcp_tool_call_completed")[0]["output_excerpt"]
+            .as_str()
+            .unwrap();
+        assert!(legacy_excerpt.ends_with(&format!("{fragment}…")));
+
+        let pii = json!({"recognizers":[{
+            "id":"fixture_mcp_result","kind":"regex","action":"block",
+            "pattern":format!(r"{fragment}mcp-canary@example\.test")
+        }]});
+        let (protected, observed_args) = excerpted_mcp_run(mode, None, Some(pii), false);
+        assert_eq!(observed_args["message"], sent_args["message"]);
+        let [sent]: [&Value; 1] = protected.events("mcp_tool_call_sent").try_into().unwrap();
+        assert_eq!(sent["call_id"], "mcp-call");
+        assert_eq!(sent["server"], "fake");
+        assert_eq!(sent["tool"], "echo");
+        protected.require_privacy_failure();
+        assert_eq!(protected.requests.len(), 1);
+        let completed = protected.events("mcp_tool_call_completed");
+        assert!(completed.len() <= 1);
+        if let Some(event) = completed.first() {
+            assert_eq!(event["call_id"], "mcp-call");
+            assert_eq!(event["server"], "fake");
+            assert_eq!(event["tool"], "echo");
+            assert!(event["output_excerpt"].as_str().is_none_or(str::is_empty));
+        }
+        protected.excludes(&[fragment, &canary, &"x".repeat(83)]);
+    }
+}
+
+#[cfg(unix)]
+fn assert_protected_mcp_call(result: &Run, mode: &str) {
+    assert_eq!(result.requests.len(), 2, "{mode}");
+    let sent = result.events("mcp_tool_call_sent");
+    let completed = result.events("mcp_tool_call_completed");
+    assert_eq!(sent.len(), 1, "{mode}");
+    assert_eq!(completed.len(), 1, "{mode}");
+    for (field, expected) in [
+        ("server", "fake"),
+        ("tool", "echo"),
+        ("call_id", "mcp-call"),
+    ] {
+        assert_eq!(sent[0][field], expected, "{mode}");
+        assert_eq!(completed[0][field], expected, "{mode}");
+    }
+    let input = sent[0]["input_excerpt"].as_str().unwrap();
+    assert!(
+        input.starts_with(&format!(r#"{{"message":"{} [REDACTED:"#, "x".repeat(70))),
+        "{mode}: {input}"
+    );
+    assert!(input.ends_with('…') && input.len() <= 96, "{mode}: {input}");
+    assert_eq!(completed[0]["ok"], mode == "success");
+    let safe_prefix = "x".repeat(83);
+    let safe_payload = format!("{safe_prefix} [REDACTED:EMAIL]");
+    let provider_result = tool_result(&result.requests[1], "mcp-call");
+    assert!(
+        provider_result.contains(&safe_payload),
+        "{mode}: {provider_result}"
+    );
+    let output = completed[0]["output_excerpt"].as_str().unwrap();
+    assert!(
+        output.starts_with(&format!("{safe_prefix} [REDACTED")),
+        "{mode}: {output}"
+    );
+    assert!(
+        output.ends_with('…') && output.len() <= 96,
+        "{mode}: {output}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn protocol_mcp_error_keeps_failure_identity_without_raw_diagnostics() {
+    let (legacy, _) = excerpted_mcp_run("protocol_error", None, None, false);
+    assert!(legacy.stderr.contains("rpc-reject-canary@example.test"));
+    let (protected, received) = excerpted_mcp_run("protocol_error", None, Some(email_pii()), false);
+    assert_eq!(
+        received["message"],
+        format!("{} [REDACTED:EMAIL]", "x".repeat(70))
+    );
+    for result in [&legacy, &protected] {
+        assert!(!result.status.success());
+        assert_eq!(result.requests.len(), 1);
+        let completed = result.events("mcp_tool_call_completed");
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0]["call_id"], "mcp-call");
+        assert_eq!(completed[0]["server"], "fake");
+        assert_eq!(completed[0]["tool"], "echo");
+        assert_eq!(completed[0]["ok"], false);
+        assert!(
+            completed[0]["output_excerpt"]
+                .as_str()
+                .unwrap()
+                .contains("failed")
+        );
+        assert_eq!(
+            result.events("node_finished")[0]["failure"]["kind"],
+            "executor_error"
+        );
+        assert_eq!(result.events("run_finished")[0]["ok"], false);
+    }
+    let protected_excerpt = protected.events("mcp_tool_call_completed")[0]["output_excerpt"]
+        .as_str()
+        .unwrap();
+    assert!(protected_excerpt.contains("safe context for [REDACTED:EMAIL] before retry"));
+    protected.excludes(&[
+        "rpc-reject-canary",
+        "server-stderr-canary",
+        "sent-mcp-c",
+        FIXTURE_SECRET,
+    ]);
+    assert_protocol_error_is_protected_before_excerpt_cap(protected_excerpt);
+}
+
+#[cfg(unix)]
+fn assert_protocol_error_is_protected_before_excerpt_cap(wide: &str) {
+    const MARKER: &str = "[REDACTED:EMAIL]";
+    let end_marker = wide.find(MARKER).unwrap() + MARKER.len();
+    let cap = u32::try_from(end_marker + '…'.len_utf8()).unwrap();
+    let (protected, _) =
+        excerpted_mcp_run_with_cap("protocol_error", None, Some(email_pii()), false, cap);
+    let completed = protected.events("mcp_tool_call_completed");
+    assert_eq!(completed[0]["ok"], false);
+    assert_eq!(
+        completed[0]["output_excerpt"],
+        format!("{}…", &wide[..end_marker])
+    );
+    assert_eq!(
+        protected.events("node_finished")[0]["failure"]["kind"],
+        "executor_error"
+    );
+    protected.excludes(&["rpc-reject-canary", "server-stderr-canary"]);
+}
+
+#[test]
+#[cfg(unix)]
+fn completed_mcp_calls_keep_shared_stderr_metadata_under_both_privacy_scopes() {
+    let (legacy, _) = excerpted_mcp_run("success", None, None, false);
+    legacy.require_success();
+    assert!(legacy.stderr.contains(MCP_STDERR_SENTINEL));
+    assert!(legacy.stderr.lines().any(|line| {
+        line.contains(r#""target":"rmcp::transport::async_rw""#)
+            && line.contains("malformed-decoder-canary@example.test")
+    }));
+
+    for (pipeline, agent, protect_other_agent) in [
+        (None, email_pii(), false),
+        (Some(email_pii()), json!(false), false),
+        (None, json!(false), true),
+    ] {
+        let caller_opts_out = agent == json!(false);
+        let (result, received) =
+            excerpted_mcp_run("success", pipeline, Some(agent), protect_other_agent);
+        result.require_success();
+        assert_eq!(result.requests.len(), 2);
+        assert_eq!(result.events("mcp_tool_call_completed")[0]["ok"], true);
+        assert_metadata_only_mcp_stderr(&result);
+        assert!(!result.stderr.lines().any(|line| {
+            line.contains(r#""target":"rmcp::"#)
+                && (line.contains("sent-mcp-canary") || line.contains("returned-mcp-canary"))
+        }));
+        if caller_opts_out {
+            assert!(
+                tool_result(&result.requests[1], "mcp-call")
+                    .contains("returned-mcp-canary@example.test")
+            );
+            assert!(
+                received["message"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("sent-mcp-canary@example.test")
+            );
+        }
+        result.excludes(&[
+            MCP_STDERR_SENTINEL,
+            "server-stderr-canary",
+            "malformed-decoder-canary",
+        ]);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn agent_only_pii_suppresses_free_text_in_shared_mcp_discovery_failure() {
+    let legacy = shared_mcp_discovery_failure(None, None);
+    assert!(legacy.stderr.contains("DISCOVERY_DIAGNOSTIC_SENTINEL"));
+    shared_mcp_discovery_failure(None, Some(email_pii()))
+        .excludes(&["DISCOVERY_DIAGNOSTIC_SENTINEL", "server-stderr-canary"]);
+}
+
+#[test]
+#[cfg(unix)]
+fn pipeline_pii_suppresses_shared_mcp_diagnostics_when_sole_agent_opts_out() {
+    shared_mcp_discovery_failure(Some(email_pii()), Some(json!(false)))
+        .excludes(&["DISCOVERY_DIAGNOSTIC_SENTINEL", "server-stderr-canary"]);
+}
+
+#[cfg(unix)]
+fn shared_mcp_discovery_failure(pipeline_pii: Option<Value>, agent_pii: Option<Value>) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let mut plan = mcp_plan(&upstream.url, dir.path(), "discovery_error");
+    if let Some(pii) = pipeline_pii {
+        plan["middleware"]["pii"] = pii;
+    }
+    if let Some(pii) = agent_pii {
+        plan["agents"]["a"]["middleware"]["pii"] = pii;
+    }
+    let result = run_with_options(
+        upstream,
+        &plan,
+        Vec::new(),
+        dir.path(),
+        RunOptions {
+            trace_filter: MCP_TRACE_FILTER,
+            ..RunOptions::default()
+        },
+    );
+    assert!(!result.status.success());
+    assert!(result.requests.is_empty());
+    assert!(!dir.path().join("mcp.jsonl").exists());
+    assert!(
+        result.stderr.contains("fake"),
+        "failure has server identity"
+    );
+    let crashed = result.events("mcp_server_crashed");
+    assert_eq!(crashed.len(), 1);
+    assert_eq!(crashed[0]["server"], "fake");
+    let finished = result.events("run_finished");
+    assert_eq!(finished[0]["ok"], false);
+    assert_eq!(finished[0]["error"]["kind"], "mcp_server_failed");
+    assert_eq!(finished[0]["error"]["server"], "fake");
+    assert!(result.events("mcp_server_handshaked").is_empty());
+    result
+}
+
+#[cfg(unix)]
+fn assert_metadata_only_mcp_stderr(result: &Run) {
+    let records: Vec<Value> = result
+        .stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|record| record["fields"]["message"] == "mcp server stderr")
+        .collect();
+    // The process emits a startup line and a distinct line during tools/call.
+    assert!(records.len() >= 2, "{}", result.stderr);
+    for record in records {
+        assert_eq!(record["fields"]["mcp.server"], "fake");
+        assert!(record["fields"].get("line").is_none(), "{record}");
     }
 }

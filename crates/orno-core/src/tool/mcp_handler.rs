@@ -13,10 +13,13 @@ use serde_json::Value;
 use tracing::instrument;
 
 use super::{ToolEffect, ToolHandler, ToolInvocation};
-use crate::error::{RecoverableKind, ToolError};
+use crate::error::{McpError, RecoverableKind, ToolError};
 use crate::events::redactor::Keep;
 use crate::events::{Event, EventSink, Redactor};
+use crate::execution::render_error_chain;
 use crate::mcp::McpClient;
+use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 
 /// Static metadata for one MCP tool. Grouped so `McpToolHandler::new` stays
 /// under the project's four-parameter threshold (clippy.toml §too-many-arguments).
@@ -69,6 +72,77 @@ impl McpToolHandler {
             .redact_bounded(text, self.config.body_excerpt_max_bytes, Keep::Head)
     }
 
+    fn protect_text(
+        &self,
+        text: &mut String,
+        middleware: &ResolvedMiddleware,
+    ) -> Result<(), ToolError> {
+        let decision = privacy::apply(
+            Payload::Text(text),
+            Boundary::Content,
+            middleware,
+            Some(&self.config.redactor),
+        );
+        if matches!(decision.disposition, Disposition::Blocked(_)) {
+            tracing::warn!(?decision, "MCP payload blocked by privacy policy");
+            return Err(ToolError::PrivacyBlocked { decision });
+        }
+        Ok(())
+    }
+
+    fn protect_error(&self, error: &mut McpError, middleware: &ResolvedMiddleware) {
+        let protect = |text: &mut String| {
+            if self.protect_text(text, middleware).is_err() {
+                text.clear();
+            }
+        };
+        let protect_source = |source: &mut Box<dyn std::error::Error + Send + Sync>| {
+            // The original transport error can expose its payload through Debug and source().
+            let mut diagnostic = render_error_chain(source.as_ref());
+            protect(&mut diagnostic);
+            *source = Box::new(std::io::Error::other(diagnostic));
+        };
+        match error {
+            McpError::SpawnFailed { server, source }
+            | McpError::HandshakeFailed { server, source } => {
+                protect(server);
+                protect_source(source);
+            },
+            McpError::CallFailed {
+                server,
+                tool,
+                source,
+            } => {
+                protect(server);
+                protect(tool);
+                protect_source(source);
+            },
+            McpError::ToolError {
+                server,
+                tool,
+                message,
+            } => {
+                protect(server);
+                protect(tool);
+                protect(message);
+            },
+        }
+    }
+
+    async fn record_completion(&self, inv: &ToolInvocation<'_>, ok: bool, text: &str) {
+        self.sink
+            .record(Event::McpToolCallCompleted {
+                run_id: inv.run_id.to_string(),
+                node_id: inv.node_id.to_string(),
+                server: self.config.server.clone(),
+                tool: self.config.tool.clone(),
+                call_id: inv.call_id.to_string(),
+                ok,
+                output_excerpt: self.excerpt(text),
+            })
+            .await;
+    }
+
     /// Bind one MCP tool to the shared `client`; calls emit events on `sink`.
     #[must_use]
     pub fn new(
@@ -111,6 +185,7 @@ impl ToolHandler for McpToolHandler {
         )
     )]
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
+        // The loop has already checked and transformed the dispatched arguments.
         let input_excerpt = self.excerpt(&serde_json::to_string(&args).unwrap_or_default());
 
         self.sink
@@ -124,21 +199,17 @@ impl ToolHandler for McpToolHandler {
             })
             .await;
 
-        let call_result = self.client.call_tool(&self.config.tool, args).await;
+        let pii = inv.middleware.filter(|middleware| middleware.pii.is_some());
 
-        match call_result {
-            Ok(result) => {
-                let output_excerpt = self.excerpt(&result.content);
-                self.sink
-                    .record(Event::McpToolCallCompleted {
-                        run_id: inv.run_id.to_string(),
-                        node_id: inv.node_id.to_string(),
-                        server: self.config.server.clone(),
-                        tool: self.config.tool.clone(),
-                        call_id: inv.call_id.to_string(),
-                        ok: result.ok,
-                        output_excerpt,
-                    })
+        match self.client.call_tool(&self.config.tool, args).await {
+            Ok(mut result) => {
+                if let Some(middleware) = pii
+                    && let Err(error) = self.protect_text(&mut result.content, middleware)
+                {
+                    self.record_completion(&inv, false, "").await;
+                    return Err(error);
+                }
+                self.record_completion(&inv, result.ok, &result.content)
                     .await;
                 if result.ok {
                     Ok(result.content)
@@ -150,22 +221,17 @@ impl ToolHandler for McpToolHandler {
                     })
                 }
             },
-            Err(e) => {
-                let reason = e.to_string();
-                self.sink
-                    .record(Event::McpToolCallCompleted {
-                        run_id: inv.run_id.to_string(),
-                        node_id: inv.node_id.to_string(),
-                        server: self.config.server.clone(),
-                        tool: self.config.tool.clone(),
-                        call_id: inv.call_id.to_string(),
-                        ok: false,
-                        output_excerpt: self.excerpt(&reason),
-                    })
-                    .await;
+            Err(mut error) => {
+                let reason = if let Some(middleware) = pii {
+                    self.protect_error(&mut error, middleware);
+                    render_error_chain(&error)
+                } else {
+                    error.to_string()
+                };
+                self.record_completion(&inv, false, &reason).await;
                 Err(ToolError::Invocation {
                     name: self.config.tool_name.clone(),
-                    source: Box::new(e),
+                    source: Box::new(error),
                 })
             },
         }
