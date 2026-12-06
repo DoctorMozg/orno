@@ -178,7 +178,7 @@ impl PipelineSpec {
         let mut resolved = self.clone();
         let mut missing = Vec::new();
         let credentials =
-            Self::credential_strings_mut(&mut resolved.agents, &mut resolved.mcp_servers);
+            Self::credential_strings_mut(&mut resolved.agents, &mut resolved.mcp_servers, true);
         let command_env = resolved
             .commands
             .values_mut()
@@ -222,7 +222,7 @@ impl PipelineSpec {
             agent.middleware = MiddlewareConfig::default();
         }
         for credential in
-            Self::credential_strings_mut(&mut visible.agents, &mut visible.mcp_servers)
+            Self::credential_strings_mut(&mut visible.agents, &mut visible.mcp_servers, false)
         {
             if credential.literal().is_some() {
                 *credential = SecretString::from("***");
@@ -251,7 +251,7 @@ impl PipelineSpec {
     /// Every field that accepts a secret handle, with its path: agent
     /// headers, MCP env, headers and auth, and command env.
     fn secret_strings(&self) -> Vec<(String, &SecretString)> {
-        let mut out = self.credential_strings();
+        let mut out = self.credential_strings(true);
         for (name, cmd) in &self.commands {
             for (key, value) in &cmd.env {
                 out.push((format!("commands.{name}.env.{key}"), value));
@@ -260,8 +260,7 @@ impl PipelineSpec {
         out
     }
 
-    /// Agent and MCP fields whose literals are always treated as credentials.
-    fn credential_strings(&self) -> Vec<(String, &SecretString)> {
+    fn credential_strings(&self, include_stdio_env: bool) -> Vec<(String, &SecretString)> {
         let mut out: Vec<(String, &SecretString)> = Vec::new();
         for (agent, cfg) in &self.agents {
             for (header, value) in &cfg.headers {
@@ -271,11 +270,12 @@ impl PipelineSpec {
         for (name, server) in &self.mcp_servers {
             let at = format!("mcp_servers.{name}");
             match server {
-                McpServerConfig::Stdio(stdio) => {
+                McpServerConfig::Stdio(stdio) if include_stdio_env => {
                     for (key, value) in &stdio.env {
                         out.push((format!("{at}.env.{key}"), value));
                     }
                 },
+                McpServerConfig::Stdio(_) => {},
                 McpServerConfig::Http(http) => {
                     for (header, value) in &http.headers {
                         out.push((format!("{at}.headers.{header}"), value));
@@ -295,25 +295,29 @@ impl PipelineSpec {
         out
     }
 
-    /// Agent and MCP literals masked in the inspection display. The CLI
-    /// uses these as patterns to mask copies in display text.
+    /// Header and auth literals masked in the inspection display. The CLI
+    /// also classifies environment entries, which may be ordinary settings.
     pub fn inspection_literal_credentials(&self) -> impl Iterator<Item = &str> {
-        self.credential_strings()
+        self.credential_strings(false)
             .into_iter()
             .filter_map(|(_, value)| value.literal())
     }
 
     /// Fields that carry credential literals as well as secret handles.
-    /// Command environment entries can also carry ordinary configuration.
+    /// Command and MCP environment entries can carry ordinary configuration.
     fn credential_strings_mut<'a>(
         agents: &'a mut BTreeMap<String, AgentConfig>,
         mcp_servers: &'a mut BTreeMap<String, McpServerConfig>,
+        include_stdio_env: bool,
     ) -> Vec<&'a mut SecretString> {
         let mut out: Vec<&mut SecretString> = Vec::new();
         out.extend(agents.values_mut().flat_map(|a| a.headers.values_mut()));
         for server in mcp_servers.values_mut() {
             match server {
-                McpServerConfig::Stdio(stdio) => out.extend(stdio.env.values_mut()),
+                McpServerConfig::Stdio(stdio) if include_stdio_env => {
+                    out.extend(stdio.env.values_mut());
+                },
+                McpServerConfig::Stdio(_) => {},
                 McpServerConfig::Http(http) => {
                     out.extend(http.headers.values_mut());
                     match &mut http.auth {

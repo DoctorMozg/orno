@@ -287,6 +287,11 @@ fn legacy_credential_spec() -> Value {
     worker["headers"] = json!({ "Authorization": "policy" });
     worker["price"] = json!({ "input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0 });
     worker["system"] = json!("keep ordinary text, mask stdio-canary and bearer-canary");
+    worker["model"] = json!("model-literal-token-canary");
+    worker["allowed_tools"] = json!(["mcp.repo.literal-token-canary", "mcp.repo.stdio-canary"]);
+    worker["policy"]["max_tool_calls"] = json!(2);
+    worker["policy"]["allow_mutations"] = json!(true);
+    worker["policy"]["allow_network"] = json!(true);
     worker["policy"]["roots"] = json!(["/tmp/declared-root"]);
     json!({
         "budget": budget(),
@@ -301,7 +306,8 @@ fn legacy_credential_spec() -> Value {
             }
         } },
         "mcp_servers": {
-            "repo": { "transport": "stdio", "command": ["unused"], "env": { "AUTH": "stdio-canary" } },
+            "repo": { "transport": "stdio", "command": ["unused", "--mode", "local-only"],
+                "env": { "AUTH": "stdio-canary", "SERVER_MODE": "local-only" } },
             "remote": { "transport": "http", "url": "https://example.com", "headers": { "X-Key": "http-canary" },
                 "auth": { "kind": "basic", "user": "service", "password": "password-canary" }
             },
@@ -340,6 +346,9 @@ fn legacy_plan_keeps_configuration_visible_and_masks_credentials() {
     assert_eq!(worker["policy"]["on_parse_error"], "fail");
     assert_eq!(worker["headers"]["Authorization"], "***");
     assert_eq!(worker["system"], "keep ordinary text, mask *** and ***");
+    assert_eq!(worker["model"], "model-***");
+    let tools = worker["allowed_tools"].as_array().unwrap();
+    assert_ne!(tools[0], tools[1]);
     assert_eq!(worker["policy"]["roots"], json!(["/tmp/declared-root"]));
     assert_eq!(
         plan["commands"]["inspect"]["argv"],
@@ -355,11 +364,17 @@ fn legacy_plan_keeps_configuration_visible_and_masks_credentials() {
         })
     );
     assert_eq!(plan["mcp_servers"]["remote"]["auth"]["kind"], "basic");
+    let repo = &plan["mcp_servers"]["repo"];
+    assert_eq!(repo["command"], json!(["unused", "--mode", "local-only"]));
+    assert_eq!(
+        repo["env"],
+        json!({ "AUTH": "***", "SERVER_MODE": "local-only" })
+    );
 }
 
 fn configured_credential_spec() -> Value {
     let mut worker = agent("openai", &strict_policy());
-    worker["allowed_tools"] = json!(["mcp.repo.selector-canary"]);
+    worker["allowed_tools"] = json!(["mcp.repo.other-tool-canary", "mcp.repo.selector-canary"]);
     worker["policy"]["max_tool_calls"] = json!(2);
     worker["policy"]["allow_mutations"] = json!(true);
     worker["policy"]["allow_network"] = json!(true);
@@ -370,6 +385,8 @@ fn configured_credential_spec() -> Value {
     });
     worker["output_schema"] = json!({
         "type": "object",
+        "x-selector-canary": "selector-canary",
+        "x-***": "existing annotation",
         "properties": {
             "selector-canary": { "$ref": "#/$defs/selector-canary~1item" },
             "***": { "type": "boolean" },
@@ -378,6 +395,10 @@ fn configured_credential_spec() -> Value {
             "indirect": { "$ref": "#/properties/%70roperties" }
         },
         "required": ["selector-canary", "***", "properties"],
+        "propertyNames": { "anyOf": [
+            { "enum": ["selector-canary", "***", "properties", "***#2", "indirect"] },
+            { "const": "selector-canary" }
+        ] },
         "dependentRequired": { "selector-canary": ["***"], "***": ["selector-canary"] },
         "$defs": { "selector-canary/item": { "type": "string" } }
     });
@@ -386,7 +407,7 @@ fn configured_credential_spec() -> Value {
         "agents": { "worker": worker },
         "commands": { "inspect": {
             "argv": ["unused", "properties"],
-            "env": { "selector-canary": "visible", "API_TOKEN": "properties" }
+            "env": { "selector-canary": "visible", "API_TOKEN": "properties", "COOKIE": "other-tool-canary" }
         } },
         "mcp_servers": { "repo": { "transport": "stdio", "command": ["unused"] } },
         "middleware": {
@@ -397,8 +418,7 @@ fn configured_credential_spec() -> Value {
     })
 }
 
-#[test]
-fn middleware_plan_masks_dynamic_keys_references_and_tool_selectors() {
+fn print_configured_credential_plan() -> Value {
     let spec = configured_credential_spec();
     let (_dir, path) = write_script(&["BOUND"], &spec, "");
     let output = orno()
@@ -407,15 +427,25 @@ fn middleware_plan_masks_dynamic_keys_references_and_tool_selectors() {
         .args(["plan", &path])
         .assert()
         .success()
-        .stdout(contains("selector-canary").not());
-    let plan: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        .stdout(
+            contains("selector-canary")
+                .not()
+                .and(contains("other-tool-canary").not()),
+        );
+    serde_json::from_slice(&output.get_output().stdout).unwrap()
+}
+
+#[test]
+fn middleware_plan_masks_dynamic_keys_and_tool_selectors() {
+    let plan = print_configured_credential_plan();
     let worker = &plan["agents"]["worker"];
+    let allowed = worker["allowed_tools"].as_array().unwrap();
+    assert_ne!(allowed[0], allowed[1]);
     for tools in [
-        &worker["allowed_tools"],
         &worker["middleware"]["context_budget"]["tools"],
         &plan["middleware"]["defaults"]["context_budget"]["tools"],
     ] {
-        assert_eq!(tools, &json!(["mcp.repo.***"]));
+        assert_eq!(tools, &json!([allowed[1]]));
     }
     let command = &plan["commands"]["inspect"];
     assert_eq!(command["env"]["***"], "visible");
@@ -428,7 +458,14 @@ fn middleware_plan_masks_dynamic_keys_references_and_tool_selectors() {
         headers["X-***#3"],
         json!({ "$secret": "BOUND", "prefix": "Bearer " })
     );
-    let schema = &worker["output_schema"];
+}
+
+#[test]
+fn middleware_plan_preserves_schema_name_relationships() {
+    let plan = print_configured_credential_plan();
+    let schema = &plan["agents"]["worker"]["output_schema"];
+    assert_eq!(schema["x-***"], "existing annotation");
+    assert_eq!(schema["x-***#2"], "***");
     let required = schema["required"].as_array().unwrap();
     assert_eq!(&required[1], "***");
     assert!(
@@ -437,6 +474,10 @@ fn middleware_plan_masks_dynamic_keys_references_and_tool_selectors() {
             .all(|name| schema["properties"].get(name.as_str().unwrap()).is_some())
     );
     let renamed = required[0].as_str().unwrap();
+    let names = &schema["propertyNames"]["anyOf"];
+    assert_eq!(names[0]["enum"][0], renamed);
+    assert_eq!(names[0]["enum"][1], "***");
+    assert_eq!(names[1]["const"], renamed);
     let reference = schema["properties"][renamed]["$ref"].as_str().unwrap();
     assert_eq!(
         schema

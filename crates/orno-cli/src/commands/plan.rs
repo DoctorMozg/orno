@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use orno_core::events::Redactor;
-use orno_core::pipeline::PipelineSpec;
+use orno_core::pipeline::{McpServerConfig, PipelineSpec};
 use serde_json::{Map, Value};
 
 use super::run::RunFlags;
@@ -44,10 +44,16 @@ fn inspection_redactor(
     } else {
         BTreeMap::new()
     };
-    let command_literals = spec
+    let stdio_env = spec.mcp_servers.values().filter_map(|server| match server {
+        McpServerConfig::Stdio(server) => Some(&server.env),
+        _ => None,
+    });
+    let env_literals = spec
         .commands
         .values()
-        .flat_map(|command| &command.env)
+        .map(|command| &command.env)
+        .chain(stdio_env)
+        .flatten()
         .filter(|(key, _)| credential_env_key(key, declared))
         .filter_map(|(_, value)| value.literal());
     // Number the entries so equally named slots in different scopes all contribute.
@@ -56,18 +62,39 @@ fn inspection_redactor(
         .chain(providers.values())
         .map(String::as_str)
         .chain(spec.inspection_literal_credentials())
-        .chain(command_literals)
+        .chain(env_literals)
         .enumerate()
         .map(|(index, value)| (index.to_string(), value.to_owned()))
         .collect();
     Redactor::new(&patterns)
 }
 
+fn tool_selector_aliases(redactor: &Redactor, plan: &Value) -> BTreeMap<String, String> {
+    let tool_names = plan["agents"]
+        .as_object()
+        .into_iter()
+        .flat_map(Map::values)
+        .flat_map(|agent| {
+            [
+                agent.get("allowed_tools"),
+                agent.pointer("/middleware/context_budget/tools"),
+            ]
+        })
+        .chain([plan.pointer("/middleware/defaults/context_budget/tools")])
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    key_aliases(redactor, tool_names)
+}
+
 fn mask_plan_values(redactor: &Redactor, declared: &[String], plan: &mut Value, configured: bool) {
+    let tool_aliases = tool_selector_aliases(redactor, plan);
     // Declaration IDs and protocol values have their own roles in the inspection.
     if let Some(agents) = plan["agents"].as_object_mut() {
         for agent in agents.values_mut() {
-            mask_fields(redactor, agent, &["system", "base_url"]);
+            mask_fields(redactor, agent, &["system", "base_url", "model"]);
             mask_fields(
                 redactor,
                 &mut agent["policy"],
@@ -81,18 +108,20 @@ fn mask_plan_values(redactor: &Redactor, declared: &[String], plan: &mut Value, 
                     mask_text(redactor, schema);
                 }
             }
-            if configured {
-                mask_fields(redactor, agent, &["allowed_tools", "model"]);
-                mask_budget_tools(redactor, agent.get_mut("middleware"));
+            for pointer in ["/allowed_tools", "/middleware/context_budget/tools"] {
+                if let Some(tools) = agent.pointer_mut(pointer) {
+                    mask_names(redactor, &tool_aliases, tools);
+                }
             }
         }
     }
     if let Some(servers) = plan["mcp_servers"].as_object_mut() {
         for server in servers.values_mut() {
             mask_fields(redactor, server, &["command", "url"]);
-            for field in ["env", "headers"] {
-                mask_credentials(redactor, server, field, configured, |_| false);
-            }
+            mask_credentials(redactor, server, "headers", configured, |_| false);
+            mask_credentials(redactor, server, "env", configured, |key| {
+                credential_env_key(key, declared)
+            });
             if let Some(auth) = server.get_mut("auth") {
                 mask_fields(redactor, auth, &["user"]);
                 for field in ["password", "token"] {
@@ -114,18 +143,15 @@ fn mask_plan_values(redactor: &Redactor, declared: &[String], plan: &mut Value, 
     if let Some(git) = plan.get_mut("git") {
         mask_fields(redactor, git, &["repo", "merge_into"]);
     }
-    mask_budget_tools(redactor, plan.pointer_mut("/middleware/defaults"));
-}
-
-fn mask_budget_tools(redactor: &Redactor, middleware: Option<&mut Value>) {
-    if let Some(tools) = middleware.and_then(|value| value.pointer_mut("/context_budget/tools")) {
-        mask_text(redactor, tools);
+    if let Some(tools) = plan.pointer_mut("/middleware/defaults/context_budget/tools") {
+        mask_names(redactor, &tool_aliases, tools);
     }
 }
 
 fn credential_env_key(key: &str, declared: &[String]) -> bool {
     let upper = key.to_ascii_uppercase();
     declared.iter().any(|name| name == key)
+        || upper == "AUTH"
         || [
             "TOKEN",
             "PASSWORD",
@@ -164,7 +190,7 @@ fn mask_credentials(
     }
     if mask_keys {
         let aliases = key_aliases(redactor, map.keys().map(String::as_str).collect());
-        rename_keys(map, &aliases);
+        rename_keys(map, &aliases, |_| true);
     }
 }
 
@@ -221,9 +247,14 @@ fn key_aliases(redactor: &Redactor, names: BTreeSet<&str>) -> BTreeMap<String, S
     aliases
 }
 
-fn rename_keys(map: &mut Map<String, Value>, aliases: &BTreeMap<String, String>) {
+fn rename_keys(
+    map: &mut Map<String, Value>,
+    aliases: &BTreeMap<String, String>,
+    rename: impl Fn(&str) -> bool,
+) {
     let renames: Vec<_> = map
         .keys()
+        .filter(|name| rename(name))
         .filter_map(|name| aliases.get_key_value(name))
         .collect();
     for (name, alias) in renames {
@@ -241,7 +272,7 @@ fn mask_output_schema(redactor: &Redactor, schema: &mut Value) {
     let mut names = BTreeSet::new();
     collect_schema_names(schema, &mut names);
     let aliases = key_aliases(redactor, names);
-    mask_schema_node(redactor, &aliases, schema);
+    mask_schema_node(redactor, &aliases, schema, false);
 }
 
 fn collect_schema_names<'a>(value: &'a Value, names: &mut BTreeSet<&'a str>) {
@@ -253,12 +284,11 @@ fn collect_schema_names<'a>(value: &'a Value, names: &mut BTreeSet<&'a str>) {
         },
         Value::Array(items) => {
             for item in items {
-                if let Some(name) = item.as_str() {
-                    names.insert(name);
-                } else {
-                    collect_schema_names(item, names);
-                }
+                collect_schema_names(item, names);
             }
+        },
+        Value::String(name) => {
+            names.insert(name);
         },
         _ => {},
     }
@@ -277,14 +307,90 @@ fn schema_name_map(keyword: &str) -> bool {
     )
 }
 
-fn mask_schema_node(redactor: &Redactor, aliases: &BTreeMap<String, String>, schema: &mut Value) {
+fn schema_child(keyword: &str) -> bool {
+    matches!(
+        keyword,
+        "allOf"
+            | "anyOf"
+            | "oneOf"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "items"
+            | "additionalItems"
+            | "prefixItems"
+            | "contains"
+            | "propertyNames"
+            | "additionalProperties"
+            | "unevaluatedProperties"
+            | "unevaluatedItems"
+            | "contentSchema"
+    )
+}
+
+fn standard_schema_keyword(keyword: &str) -> bool {
+    schema_name_map(keyword)
+        || schema_child(keyword)
+        || matches!(
+            keyword,
+            "$schema"
+                | "$id"
+                | "id"
+                | "$ref"
+                | "$dynamicRef"
+                | "$recursiveRef"
+                | "$anchor"
+                | "$dynamicAnchor"
+                | "$recursiveAnchor"
+                | "$vocabulary"
+                | "$comment"
+                | "type"
+                | "enum"
+                | "const"
+                | "multipleOf"
+                | "maximum"
+                | "minimum"
+                | "exclusiveMaximum"
+                | "exclusiveMinimum"
+                | "maxLength"
+                | "minLength"
+                | "pattern"
+                | "maxItems"
+                | "minItems"
+                | "uniqueItems"
+                | "maxContains"
+                | "minContains"
+                | "maxProperties"
+                | "minProperties"
+                | "required"
+                | "format"
+                | "contentEncoding"
+                | "contentMediaType"
+                | "title"
+                | "description"
+                | "default"
+                | "deprecated"
+                | "readOnly"
+                | "writeOnly"
+                | "examples"
+        )
+}
+
+fn mask_schema_node(
+    redactor: &Redactor,
+    aliases: &BTreeMap<String, String>,
+    schema: &mut Value,
+    property_names: bool,
+) {
     match schema {
         Value::Array(schemas) => {
             for schema in schemas {
-                mask_schema_node(redactor, aliases, schema);
+                mask_schema_node(redactor, aliases, schema, property_names);
             }
         },
         Value::Object(node) => {
+            rename_keys(node, aliases, |keyword| !standard_schema_keyword(keyword));
             for (keyword, value) in node {
                 match keyword.as_str() {
                     "$ref" | "$recursiveRef" | "$dynamicRef" => {
@@ -292,34 +398,26 @@ fn mask_schema_node(redactor: &Redactor, aliases: &BTreeMap<String, String>, sch
                             mask_schema_reference(redactor, aliases, reference);
                         }
                     },
-                    "required" => mask_property_names(redactor, aliases, value),
+                    "required" => mask_names(redactor, aliases, value),
                     "type" | "$schema" => {},
-                    "allOf"
-                    | "anyOf"
-                    | "oneOf"
-                    | "not"
-                    | "if"
-                    | "then"
-                    | "else"
-                    | "items"
-                    | "additionalItems"
-                    | "prefixItems"
-                    | "contains"
-                    | "propertyNames"
-                    | "additionalProperties"
-                    | "unevaluatedProperties"
-                    | "unevaluatedItems"
-                    | "contentSchema" => {
-                        mask_schema_node(redactor, aliases, value);
+                    "enum" if property_names => mask_names(redactor, aliases, value),
+                    "const" if property_names => mask_name(redactor, aliases, value),
+                    keyword if schema_child(keyword) => {
+                        mask_schema_node(
+                            redactor,
+                            aliases,
+                            value,
+                            property_names || keyword == "propertyNames",
+                        );
                     },
                     keyword if schema_name_map(keyword) => {
                         if let Some(map) = value.as_object_mut() {
-                            rename_keys(map, aliases);
+                            rename_keys(map, aliases, |_| true);
                             for child in map.values_mut() {
                                 if child.is_array() {
-                                    mask_property_names(redactor, aliases, child);
+                                    mask_names(redactor, aliases, child);
                                 } else {
-                                    mask_schema_node(redactor, aliases, child);
+                                    mask_schema_node(redactor, aliases, child, false);
                                 }
                             }
                         }
@@ -332,15 +430,19 @@ fn mask_schema_node(redactor: &Redactor, aliases: &BTreeMap<String, String>, sch
     }
 }
 
-fn mask_property_names(redactor: &Redactor, aliases: &BTreeMap<String, String>, value: &mut Value) {
+fn mask_names(redactor: &Redactor, aliases: &BTreeMap<String, String>, value: &mut Value) {
     if let Some(names) = value.as_array_mut() {
         for name in names {
-            if let Some(alias) = name.as_str().and_then(|name| aliases.get(name)) {
-                *name = Value::String(alias.clone());
-            } else {
-                mask_text(redactor, name);
-            }
+            mask_name(redactor, aliases, name);
         }
+    }
+}
+
+fn mask_name(redactor: &Redactor, aliases: &BTreeMap<String, String>, value: &mut Value) {
+    if let Some(alias) = value.as_str().and_then(|name| aliases.get(name)) {
+        *value = Value::String(alias.clone());
+    } else {
+        mask_text(redactor, value);
     }
 }
 
