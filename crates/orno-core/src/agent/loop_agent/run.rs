@@ -20,7 +20,7 @@ use crate::llm::{LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool, OrnoCha
 use crate::middleware::budget::{self, ContextBudgetError};
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::middleware::{ResolvedMiddleware, compress};
-use crate::tool::mcp_handler::check_rendered_json;
+use crate::tool::mcp_handler::{check_json_cap, check_rendered_json};
 use crate::tool::net_guard::DomainRules;
 use crate::tool::{StateHandle, ToolInvocation};
 
@@ -704,6 +704,8 @@ impl LoopAgent {
             // Check the exact history entry before it or the generic tool
             // event can be published. A head cap can split a JSON document
             // or introduce a new text match via its omission marker.
+            check_json_cap(rendered, &content)
+                .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
             self.protect_text(middleware, &mut content)?;
             if content.len() > cap {
                 return Err(AgentError::PrivacyBlocked {

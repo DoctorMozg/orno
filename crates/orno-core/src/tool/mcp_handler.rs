@@ -11,7 +11,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde::de::{Deserialize, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{
+    Deserialize, DeserializeOwned, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 use serde_json::{Deserializer, Value};
 use tracing::instrument;
 
@@ -293,6 +295,22 @@ struct JsonDocument {
     value: Value,
 }
 
+pub(crate) fn check_json_cap(rendered: &str, bounded: &str) -> Result<(), Decision> {
+    for document in json_documents(rendered)? {
+        if bounded.get(document.range.clone()) != Some(&rendered[document.range]) {
+            return Err(scan_limit());
+        }
+    }
+    Ok(())
+}
+
+fn scan_limit() -> Decision {
+    Decision {
+        disposition: Disposition::Blocked(BlockReason::Limit),
+        rules: Vec::new(),
+    }
+}
+
 fn malformed() -> Decision {
     Decision {
         disposition: Disposition::Blocked(BlockReason::Malformed),
@@ -303,6 +321,9 @@ fn malformed() -> Decision {
 fn json_documents(text: &str) -> Result<Vec<JsonDocument>, Decision> {
     let mut documents = Vec::new();
     let mut offset = 0;
+    // Charge bytes read by both decoders, including failed attempts at
+    // overlapping openers. Line checks and successful spans are disjoint.
+    let mut scan_bytes = text.len().saturating_mul(8);
     while offset < text.len() {
         let rest = &text[offset..];
         if offset == 0 || text.as_bytes()[offset - 1] == b'\n' {
@@ -337,9 +358,9 @@ fn json_documents(text: &str) -> Result<Vec<JsonDocument>, Decision> {
         }
         // Objects and arrays have self-delimiting boundaries, even when
         // surrounded by prose or spread over multiple MCP content blocks.
-        let mut stream = Deserializer::from_str(&text[offset..]).into_iter::<Value>();
-        if let Some(Ok(value)) = stream.next() {
-            let end = offset + stream.byte_offset();
+        let remaining = &text[offset..];
+        if let Some((value, length)) = scan_prefix::<Value>(remaining, &mut scan_bytes)? {
+            let end = offset + length;
             check_unique_keys(&text[offset..end], &value)?;
             documents.push(JsonDocument {
                 range: offset..end,
@@ -349,14 +370,30 @@ fn json_documents(text: &str) -> Result<Vec<JsonDocument>, Decision> {
         } else {
             // Syntax can be valid even when Value cannot represent a number
             // or nested shape. Such a document cannot safely use text rules alone.
-            let mut syntax = Deserializer::from_str(&text[offset..]).into_iter::<IgnoredAny>();
-            if matches!(syntax.next(), Some(Ok(_))) {
+            if scan_prefix::<IgnoredAny>(remaining, &mut scan_bytes)?.is_some() {
                 return Err(malformed());
             }
             offset += 1;
         }
     }
     Ok(documents)
+}
+
+fn scan_prefix<T: DeserializeOwned>(
+    text: &str,
+    scan_bytes: &mut usize,
+) -> Result<Option<(T, usize)>, Decision> {
+    let supplied = text.len().min(*scan_bytes);
+    let mut reader = &text.as_bytes()[..supplied];
+    let mut stream = Deserializer::from_reader(&mut reader).into_iter::<T>();
+    let result = stream.next().and_then(Result::ok);
+    let length = stream.byte_offset();
+    let consumed = supplied - reader.len();
+    *scan_bytes -= consumed;
+    if result.is_none() && *scan_bytes == 0 && consumed < text.len() {
+        return Err(scan_limit());
+    }
+    Ok(result.map(|value| (value, length)))
 }
 
 fn check_unique_keys(text: &str, value: &Value) -> Result<(), Decision> {
@@ -543,6 +580,32 @@ mod tests {
     use crate::error::McpError;
     use crate::events::InMemorySink;
     use crate::mcp::{McpTool, McpToolCallResult};
+
+    #[test]
+    fn failed_value_and_syntax_checks_share_the_same_read_budget() {
+        let incomplete = r#"{"label":"unfinished"#;
+        let mut remaining = incomplete.len() + 2;
+        assert!(
+            scan_prefix::<Value>(incomplete, &mut remaining)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(remaining, 2);
+        let decision = scan_prefix::<IgnoredAny>(incomplete, &mut remaining).unwrap_err();
+        assert_eq!(
+            decision.disposition,
+            Disposition::Blocked(BlockReason::Limit)
+        );
+        assert_eq!(remaining, 0);
+
+        let mut remaining = 40;
+        let (value, length) = scan_prefix::<Value>("[1,2] ordinary text", &mut remaining)
+            .unwrap()
+            .unwrap();
+        assert_eq!(value, json!([1, 2]));
+        assert_eq!(length, "[1,2]".len());
+        assert!(remaining >= 34);
+    }
 
     struct AlwaysOkClient {
         server_name: String,
