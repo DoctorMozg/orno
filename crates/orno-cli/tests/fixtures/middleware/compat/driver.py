@@ -105,7 +105,7 @@ def result_for_call(dialect: str, body: Json, call_id: str) -> Json:
     raise ValueError("wrong_call_id")
 
 
-def check_turn(dialect: str, body: Json, turn: int) -> str | None:
+def check_turn(dialect: str, body: Json, turn: int) -> None:
     require(body.get("model") == MODELS[dialect], "unexpected_model")
     require(not body.get("stream", False), "unexpected_stream_mode")
     require(not RETRIEVAL_MARKERS.search(json.dumps(body)), "retrieval_marker_or_callback")
@@ -113,12 +113,9 @@ def check_turn(dialect: str, body: Json, turn: int) -> str | None:
     require(tools == ["Read"], "unexpected_tool_schema")
     if turn == 0:
         require("Read the fixture" in json.dumps(body["messages"]), "missing_prompt")
-        return None
+        return
     require(turn == 1, "unexpected_request_count")
-    return json.dumps(result_for_call(dialect, body, CALL_ID)["content"])
-
-
-def check_result_evidence(result: str) -> None:
+    result = json.dumps(result_for_call(dialect, body, CALL_ID)["content"])
     require(EVIDENCE in result and "fixture.rs:17" in result, "missing_evidence")
 
 
@@ -137,7 +134,7 @@ def check_negative_controls(dialect: str, body: Json) -> list[str]:
     }
     for reason, changed in controls.items():
         try:
-            check_result_evidence(check_turn(dialect, changed, 1) or "")
+            check_turn(dialect, changed, 1)
         except ValueError as error:
             require(str(error) == reason, "wrong_negative_control_failure")
         else:
@@ -188,7 +185,6 @@ class Upstream(ThreadingHTTPServer):
         self.request_bytes: list[int] = []
         self.errors: list[str] = []
         self.seen_canaries: set[str] = set()
-        self.tool_result_seen = False
         self.lock = threading.Lock()
 
     @property
@@ -220,9 +216,17 @@ class SyntheticHandler(BaseHTTPRequestHandler):
 
     def decode_observed_json(self, payload: bytes) -> object:
         self.observe_canaries(payload)
-        body: object = json.loads(payload)
+        body: object = json.loads(payload, object_pairs_hook=self.observe_replaced_values)
         self.observe_canaries(json.dumps(body).encode())
         return body
+
+    def observe_replaced_values(self, members: list[tuple[str, object]]) -> dict[str, object]:
+        decoded: dict[str, object] = {}
+        for key, value in members:
+            if key in decoded:
+                self.observe_canaries(json.dumps(decoded[key]).encode())
+            decoded[key] = value
+        return decoded
 
     def send_error(
         self, code: int, message: str | None = None, explain: str | None = None,
@@ -249,10 +253,7 @@ class SyntheticHandler(BaseHTTPRequestHandler):
                 require(isinstance(body, dict), "unexpected_request_body")
                 require(self.path == ROUTES[self.server.dialect], "unexpected_upstream_route")
                 turn = len(self.server.requests)
-                result = check_turn(self.server.dialect, body, turn)
-                if result is not None:
-                    self.server.tool_result_seen = True
-                    check_result_evidence(result)
+                check_turn(self.server.dialect, body, turn)
                 response = reply(self.server.dialect, turn, self.server.fixture)
                 self.server.requests.append(body)
                 self.server.request_bytes.append(len(payload))
@@ -361,7 +362,7 @@ def assert_wire(orno: Path, tool: str, dialect: str, binary: str | None, root: P
         except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
             evidence.update(status="fail", reason=server.errors[0] if server.errors else str(error))
         with server.lock:
-            undetected = "absent" if server.tool_result_seen else "unobserved"
+            undetected = "absent" if len(server.requests) == 2 else "unobserved"
             evidence.update(requests=len(server.requests), request_bytes=server.request_bytes.copy())
             evidence["pii"] = {
                 label: "visible" if label in server.seen_canaries else undetected for label in WIRE_CANARIES

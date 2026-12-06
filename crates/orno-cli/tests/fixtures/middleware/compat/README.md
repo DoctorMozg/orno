@@ -56,11 +56,11 @@ only verify usage propagation. Retrieval checks cover the advertised tool
 surface, request bodies, and traffic reaching the fixture listener.
 
 Failed round trips retain observed email and non-PII control evidence from
-bounded request bodies, including rejected requests. The driver reports a
-canary as `absent` only after observing the matching tool result on the expected
-route. An unseen canary is otherwise `unobserved`. Absence on the wire can
-result from redaction or compression. The driver checks readable
-files in the temporary proxy home after shutdown, up to 1 MiB per file, even
+bounded request bodies, including rejected requests and escaped JSON values.
+The driver reports a canary as `absent` only after the fixture accepts the
+matching tool result. An unseen canary is otherwise `unobserved`. Absence on the
+wire can result from redaction or compression. The driver checks readable files
+in the temporary proxy home after shutdown, up to 1 MiB per file, even
 when the round trip fails. A hit reports `plaintext_observed` for that run's
 local files. Zero hits leave retention unverified. The probe covers the
 reported files and cannot inspect process memory or external storage.

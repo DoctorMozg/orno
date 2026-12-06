@@ -51,11 +51,14 @@ class EvidenceTests(unittest.TestCase):
         literal_object = json.dumps({"owner": email})
         escaped_object = literal_object.replace("@", r"\u0040")
         escaped_array = json.dumps([email]).replace("@", r"\u0040")
+        duplicate_owner = escaped_object[:-1] + ', "owner": "removed"}'
         for method, path, payload, status, reason in (
             ("POST", "/wrong-route", literal_object, 400, "unexpected_upstream_route"),
             ("PUT", OPENAI_ROUTE, literal_object, 501, "unexpected_upstream_method"),
             ("PUT", OPENAI_ROUTE, escaped_object, 501, "unexpected_upstream_method"),
             ("POST", OPENAI_ROUTE, escaped_array, 400, "unexpected_request_body"),
+            ("PUT", OPENAI_ROUTE, duplicate_owner, 501, "unexpected_upstream_method"),
+            ("POST", "/wrong-route", duplicate_owner, 400, "unexpected_upstream_route"),
         ):
             with (
                 self.subTest(method=method, path=path, escaped=email not in payload),
@@ -80,20 +83,21 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(row["reason"], "unexpected_upstream_route")
         self.assertEqual(row["pii"], {"synthetic_email": "unobserved", "non_pii_control": "unobserved"})
 
-    def test_absence_requires_the_matching_tool_result(self) -> None:
+    def test_absence_requires_an_accepted_matching_tool_result(self) -> None:
         def rejected_cli(orno: Path, dialect: str, base_url: str, root: Path) -> None:
             self.assertEqual(request_status(base_url, "POST", OPENAI_ROUTE, first_turn()), 200)
             body = json.loads(first_turn())
             body["messages"].extend([
                 {"role": "assistant", "tool_calls": [{"id": DRIVER["CALL_ID"], "function": {"name": "Read"}}]},
-                {"role": "tool", "tool_call_id": call_id, "content": "redacted"},
+                {"role": "tool", "tool_call_id": call_id, "content": content},
             ])
-            self.assertEqual(request_status(base_url, "POST", OPENAI_ROUTE, json.dumps(body)), 400)
+            self.assertEqual(request_status(base_url, "POST", OPENAI_ROUTE, json.dumps(body)), status)
             raise ValueError("orno_exit_1")
 
-        for call_id, reason, observation in (
-            (DRIVER["CALL_ID"], "missing_evidence", "absent"),
-            ("unrelated_call", "wrong_call_id", "unobserved"),
+        for call_id, content, status, reason, observation in (
+            (DRIVER["CALL_ID"], f'{DRIVER["EVIDENCE"]} fixture.rs:17', 200, "orno_exit_1", "absent"),
+            (DRIVER["CALL_ID"], "redacted", 400, "missing_evidence", "unobserved"),
+            ("unrelated_call", "redacted", 400, "wrong_call_id", "unobserved"),
         ):
             with (
                 self.subTest(reason=reason),
