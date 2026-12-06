@@ -9,7 +9,7 @@ use crate::events::Event;
 use crate::util::read_tape;
 
 use super::order::Publication;
-use super::{CallEntry, CallResult, TAPE_FORMAT_VERSION, TapeHeader, TapeLine, TapePhase};
+use super::{CallEntry, TAPE_FORMAT_VERSION, TapeHeader, TapeLine, TapePhase};
 
 /// What to do with a call the recording cannot answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,8 +40,8 @@ pub(crate) enum Decision {
 /// completion can differ from the recording. Equal hashes mean equal requests,
 /// so either recorded answer is valid. Configured strict replay with complete
 /// ordering data matches requests against the recorded start positions.
-/// A matching unsettled entry can only publish in ordered replay. It is a
-/// miss on resume, where a hit must supply an answer.
+/// A matching entry without a reply can only publish in ordered replay. It
+/// is a miss on resume, where a hit must supply an answer.
 /// The driver asks in JS call order. The first call no entry answers is the
 /// miss. With `OnMiss::GoLive` the tape is
 /// then closed: that call and every call started after it run live, even
@@ -166,7 +166,7 @@ impl ReplayTape {
         let own_matches = own.is_some_and(|entry| entry.request_hash == hash);
         let lacks_reply = ordered_node.is_none()
             && own_matches
-            && own.is_some_and(|entry| matches!(entry.result, CallResult::Unsettled));
+            && own.is_some_and(|entry| !entry.result.has_reply());
         let reason = if lacks_reply {
             "the recorded call has no reply"
         } else if own.is_some() {
@@ -181,9 +181,7 @@ impl ReplayTape {
         } else {
             self.calls
                 .iter()
-                .filter(|(_, (_, entry))| {
-                    entry.request_hash == hash && !matches!(entry.result, CallResult::Unsettled)
-                })
+                .filter(|(_, (_, entry))| entry.request_hash == hash && entry.result.has_reply())
                 .min_by_key(|(_, (order, _))| *order)
                 .map(|(id, _)| id.clone())
         };

@@ -641,8 +641,7 @@ impl<'a> Driver<'a> {
             .await;
     }
 
-    /// Record a finished call and answer the script. `Some` when the call
-    /// pushed the run over a budget; the script is then never answered.
+    /// Publish a finished call and answer the script if the run is within budget.
     async fn complete(
         &mut self,
         joined: Result<(Id, (HostCall, CallOutput)), JoinError>,
@@ -670,11 +669,21 @@ impl<'a> Driver<'a> {
         output: CallOutput,
     ) -> Option<End> {
         self.finish_node(running, output.failure.as_ref()).await;
+        if let Some(budget_kind) = self.budget.over_limit() {
+            if self.env.records_order() {
+                // In-flight siblings may already have charged the run. Preserve
+                // this decision even if their usage is published later.
+                self.env.record_result(
+                    running,
+                    output.failure.as_ref(),
+                    CallResult::BudgetExceeded { budget_kind },
+                    output.usage,
+                );
+            }
+            return Some(End::Breach(budget_kind));
+        }
         if self.env.records_order() {
             self.env.record(running, &output);
-        }
-        if let Some(kind) = self.budget.over_limit() {
-            return Some(End::Breach(kind));
         }
         match output.js {
             Ok(value) => call.resolve(&value),
@@ -704,11 +713,12 @@ impl<'a> Driver<'a> {
         &mut self,
         running: &Running,
         failure: Option<&NodeFailure>,
+        result: CallResult,
         usage: CallUsage,
     ) {
         self.finish_node(running, failure).await;
         if self.env.records_order() {
-            self.env.record_unsettled(running, failure, usage);
+            self.env.record_result(running, failure, result, usage);
         }
     }
 
@@ -730,7 +740,7 @@ impl<'a> Driver<'a> {
             };
             if let Some(running) = self.running.remove(&id) {
                 let usage = call::usage_of(running.call_budget.as_deref());
-                self.finish_unsettled(&running, failure.as_ref(), usage)
+                self.finish_unsettled(&running, failure.as_ref(), CallResult::Unsettled, usage)
                     .await;
             }
         }
