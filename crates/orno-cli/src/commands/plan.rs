@@ -277,6 +277,7 @@ fn mask_output_schema(redactor: &Redactor, schema: &mut Value) {
         original: &original,
         resources: BTreeMap::new(),
         resource_uris: BTreeMap::new(),
+        active: HashSet::new(),
     };
     inspection.classify();
     inspection.mask(schema, "");
@@ -406,6 +407,7 @@ struct SchemaMask<'a> {
     original: &'a Value,
     resources: BTreeMap<String, SchemaSite>,
     resource_uris: BTreeMap<String, String>,
+    active: HashSet<String>,
 }
 
 struct SchemaSite {
@@ -414,20 +416,47 @@ struct SchemaSite {
 }
 
 impl SchemaMask<'_> {
+    fn discover_resources(&mut self, root: String) {
+        let mut pending = vec![root];
+        let original = self.original;
+        while let Some(path) = pending.pop() {
+            if self.resources.contains_key(&path) {
+                continue;
+            }
+            let Some(schema @ Value::Object(node)) = original.pointer(&path) else {
+                continue;
+            };
+            let draft = self.register_schema(&path, schema);
+            let subresources = draft
+                .subresources_of(schema)
+                .map(std::ptr::from_ref)
+                .collect();
+            for (key, child) in node {
+                collect_schema_children(
+                    pointer_child(&path, key),
+                    child,
+                    &subresources,
+                    &mut pending,
+                );
+            }
+        }
+    }
+
     fn classify(&mut self) {
         let mut children = vec![String::new()];
         let mut references = Vec::new();
         let original = self.original;
         while !children.is_empty() {
-            // Register embedded resources before following references into them.
             while let Some(path) = children.pop() {
-                if self.resources.contains_key(&path) {
+                if !self.active.insert(path.clone()) {
                     continue;
                 }
                 let Some(schema @ Value::Object(node)) = original.pointer(&path) else {
                     continue;
                 };
-                let draft = self.register_schema(&path, schema);
+                // The validator can resolve an ID in an inactive branch.
+                self.discover_resources(path.clone());
+                let draft = self.resources[&path].draft;
                 let subresources = draft
                     .subresources_of(schema)
                     .map(std::ptr::from_ref)
@@ -442,7 +471,7 @@ impl SchemaMask<'_> {
                         && valid_pointer(&fragment)
                     {
                         references.push((path.clone(), resource, fragment));
-                    } else {
+                    } else if !matches!(key.as_str(), "$defs" | "definitions") {
                         collect_schema_children(
                             pointer_child(&path, key),
                             child,
@@ -536,7 +565,10 @@ impl SchemaMask<'_> {
                 for (key, child) in map.iter_mut() {
                     if let Some((site, original)) = scope {
                         let active = active_schema_keyword(site.draft, original, key);
-                        if active && fixed_schema_value(key, child) {
+                        if active
+                            && (key != "type" || self.active.contains(path))
+                            && fixed_schema_value(key, child)
+                        {
                             continue;
                         }
                         if REFERENCE_KEYWORDS.contains(&key.as_str())

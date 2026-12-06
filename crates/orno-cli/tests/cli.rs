@@ -721,10 +721,14 @@ fn plan_schema_respects_legacy_ref_siblings_and_tuple_items() {
             "array": { "additionalItems": { "$ref": "#/x-no-tuple" } },
             "tuple": { "items": [{ "type": "integer" }], "additionalItems": { "$ref": "#/x-active" } }
         },
-        "definitions": { "actual": { "type": "number" } },
+        "definitions": {
+            "actual": { "type": "number" },
+            "unused": { "$ref": "#/x-unused" }
+        },
         "x-ignored": { "type": "string" },
         "x-conditional": { "type": "string" },
         "x-no-tuple": { "type": "string" },
+        "x-unused": { "type": "string" },
         "x-active": { "type": "string" }
     });
     for configured in [false, true] {
@@ -734,10 +738,52 @@ fn plan_schema_respects_legacy_ref_siblings_and_tuple_items() {
             "#/definitions/actual"
         );
         assert_eq!(plan["properties"]["reference"]["type"], "***");
-        for key in ["x-ignored", "x-conditional", "x-no-tuple"] {
+        for key in ["x-ignored", "x-conditional", "x-no-tuple", "x-unused"] {
             assert_eq!(plan[key]["type"], "***", "inactive extension {key}");
         }
         assert_eq!(plan["x-active"]["type"], "string");
+    }
+}
+
+#[test]
+fn plan_schema_indexes_resources_in_ignored_branches() {
+    for draft in ["04", "06", "07"] {
+        let id = if draft == "04" { "id" } else { "$id" };
+        let schema = json!({
+            "$schema": format!("http://json-schema.org/draft-{draft}/schema#"),
+            (id): "https://example.invalid/schema/root.json",
+            "type": "object",
+            "properties": {
+                "reference": {
+                    "$ref": "child.json#/definitions/entry-%72eview-canary",
+                    "allOf": [{ (id): "child.json", "definitions": {
+                        "entry-review-canary": { "type": "number" },
+                        "entry-***": { "type": "boolean" }
+                    } }]
+                },
+                "inactive": { "additionalItems": { (id): "other.json", "definitions": {
+                    "entry-review-canary": { "type": "number" }
+                } } },
+                "other": { "$ref": "other.json#/definitions/entry-review-canary" }
+            }
+        });
+        for configured in [false, true] {
+            let plan = inspect_schema(&schema, "review-canary", configured);
+            let reference = &plan["properties"]["reference"];
+            assert_eq!(reference["$ref"], "child.json#/definitions/entry-***%232");
+            assert_eq!(
+                reference["allOf"][0]["definitions"]["entry-***#2"]["type"],
+                "number"
+            );
+            assert_eq!(
+                reference["allOf"][0]["definitions"]["entry-***"]["type"],
+                "boolean"
+            );
+            assert_eq!(
+                plan["properties"]["other"]["$ref"],
+                "other.json#/definitions/entry-***%232"
+            );
+        }
     }
 }
 
