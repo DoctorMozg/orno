@@ -253,7 +253,6 @@ pub(crate) fn project_with_stderr_progress(
             &stderr_lines,
             code,
             !stderr.omitted.is_empty(),
-            model_cap.min(baseline - 1),
             &mut rendered,
         )?;
     } else {
@@ -440,7 +439,6 @@ fn project_cargo_stderr(
     lines: &StreamLines<'_>,
     code: i32,
     has_gap: bool,
-    budget: usize,
     out: &mut String,
 ) -> Option<()> {
     if has_gap
@@ -457,90 +455,20 @@ fn project_cargo_stderr(
     }
     let mut in_compile_progress = has_gap || code == 0;
     let mut omitted = 0;
-    let mut status = None;
-    let mut before_tests = true;
-    let mut in_warning = false;
-    let mut rows = lines.iter().peekable();
-    while let Some(line) = rows.next() {
-        let compilation = is_compile_progress(line);
-        if in_compile_progress && compilation {
+    for line in lines.iter() {
+        if in_compile_progress && is_compile_progress(line) {
             omitted += 1;
             continue;
         }
         in_compile_progress = false;
-        // Cargo announces its first test executable immediately after the
-        // build finishes. Later status-shaped rows may come from the tests.
-        if before_tests
-            && is_finished_status(line)
-            && let Some(running) = rows.next_if(|row| is_running_status(row))
-        {
-            status = Some((out.len(), line, running));
-            before_tests = false;
-            continue;
-        }
-        if compilation {
-            in_warning = false;
-        } else if before_tests && !line.is_empty() {
-            if line.starts_with("warning: ") || line.starts_with("warning[") && line.contains("]: ")
-            {
-                in_warning = true;
-            } else {
-                before_tests = in_warning && is_warning_continuation(line.trim_start());
-            }
-        }
+        // Cargo and its test runner share stderr. Even the first Finished and
+        // Running rows may be test evidence and must count toward the cap.
         let _ = writeln!(out, "{line}");
     }
     if omitted > 0 {
         let _ = writeln!(out, "[{omitted} compilation progress rows omitted]");
     }
-    if let Some((position, finished, running)) = status {
-        let remaining = budget.saturating_sub(out.len());
-        let marker = "[2 Cargo progress rows omitted]\n";
-        if finished.len() + running.len() + 2 <= remaining {
-            out.insert_str(position, &format!("{finished}\n{running}\n"));
-        } else if marker.len() <= remaining {
-            out.insert_str(position, marker);
-        }
-    }
     Some(())
-}
-
-fn is_warning_continuation(line: &str) -> bool {
-    ["--> ", "::: ", "|", "= note: ", "= help: "]
-        .iter()
-        .any(|prefix| line.starts_with(prefix))
-        || line
-            .split_once(" |")
-            .is_some_and(|(line_number, _)| number(line_number.trim_end()).is_some())
-}
-
-fn is_finished_status(line: &str) -> bool {
-    line.strip_prefix("    Finished `")
-        .and_then(|row| row.split_once("` profile ["))
-        .filter(|(profile, _)| !profile.is_empty() && profile.bytes().all(literal_byte))
-        .and_then(|(_, row)| row.rsplit_once("] target(s) in "))
-        .and_then(|(_, elapsed)| elapsed.strip_suffix('s'))
-        .and_then(|elapsed| elapsed.rsplit_once('.'))
-        .is_some_and(|(seconds, fraction)| number(seconds).is_some() && number(fraction).is_some())
-}
-
-fn is_running_status(line: &str) -> bool {
-    line.strip_prefix("     Running ")
-        .and_then(|target| target.rsplit_once(" ("))
-        .is_some_and(|(target, executable)| {
-            target
-                .strip_prefix("unittests ")
-                .or_else(|| target.starts_with("tests/").then_some(target))
-                .is_some_and(|path| {
-                    path.bytes().all(literal_byte)
-                        && std::path::Path::new(path)
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
-                })
-                && executable
-                    .strip_suffix(')')
-                    .is_some_and(|path| !path.is_empty() && path.bytes().all(literal_byte))
-        })
 }
 
 pub(crate) fn is_compile_progress(line: &str) -> bool {
@@ -1119,7 +1047,7 @@ mod tests {
     }
 
     #[test]
-    fn cargo_budgets_status_rows_after_compiler_warnings() {
+    fn cargo_preserves_ambiguous_status_rows_and_declines_if_they_do_not_fit() {
         let passing = "test fixture::uninteresting_passing_test ... ok\n".repeat(40);
         let stdout = format!(
             "running 41 tests\n{passing}test fixture::failed ... FAILED\nfailures:\n---- fixture::failed stdout ----\nthread 'fixture::failed' panicked at tests/fail.rs:7:8:\nassertion failed: fixture marker\nfailures:\n    fixture::failed\ntest result: FAILED. 40 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n"
@@ -1131,20 +1059,24 @@ mod tests {
         let stderr = format!(
             "warning: unused variable\n --> tests/warning.rs:19:7\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s\n{status}\n     Running tests/fixture-output.rs (fixture-evidence)\nerror: test failed, to rerun pass `--lib`\n"
         );
-        let result = project(
-            CommandIdentity::CargoTest,
-            &complete(stdout.as_bytes()),
-            &complete(stderr.as_bytes()),
-            Termination::Exit(101),
-            600,
-        )
-        .expect("compiler and test diagnostics fit without build status");
+        let project_at_cap = |cap| {
+            project(
+                CommandIdentity::CargoTest,
+                &complete(stdout.as_bytes()),
+                &complete(stderr.as_bytes()),
+                Termination::Exit(101),
+                cap,
+            )
+        };
+        assert!(project_at_cap(600).is_none());
+        let result = project_at_cap(1_200).expect("full diagnostics fit");
         for expected in [
             "warning: unused variable",
             "tests/warning.rs:19:7",
             "assertion failed: fixture marker",
             "tests/fail.rs:7:8",
-            "2 Cargo progress rows omitted",
+            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s",
+            status.as_str(),
             "Running tests/fixture-output.rs (fixture-evidence)",
             "exit_code: 101",
         ] {
@@ -1153,7 +1085,6 @@ mod tests {
                 "missing {expected:?} in {result}"
             );
         }
-        assert!(!result.contains(&status));
     }
 
     #[test]

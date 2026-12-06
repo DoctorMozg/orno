@@ -775,7 +775,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    async fn capture_large_cargo_failure(stderr_variant: &str) -> BashCapture {
+    async fn capture_large_cargo_failure(stderr_variant: &str, status_width: &str) -> BashCapture {
         let script = r#"
             printf 'running 20001 tests\n'
             i=0
@@ -798,13 +798,13 @@ mod tests {
                 'failures:' '    fixture::stdout_assertion' \
                 'test result: FAILED. 20000 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'
             printf '    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s\n' >&2
-            printf '     Running unittests src/lib.rs (target/debug/deps/%0460d)\n' 0 >&2
+            printf '     Running unittests src/lib.rs (target/debug/deps/%0*d)\n' "$2" 0 >&2
             printf '%s\n' "thread 'fixture::stderr_assertion' panicked at tests/stderr_fixture.rs:73:5:" \
                 'assertion failed: stderr marker' 'error: test failed, to rerun pass `--lib`' >&2
             exit 101
         "#;
         let mut child = Command::new("/bin/sh");
-        child.args(["-c", script, "fixture", stderr_variant]);
+        child.args(["-c", script, "fixture", stderr_variant, status_width]);
         capture_command(&mut child, 5, CommandIdentity::identify("cargo test"))
             .await
             .unwrap()
@@ -813,7 +813,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn projects_failure_evidence_beyond_the_prefix_on_both_streams() {
-        let captured = capture_large_cargo_failure("progress").await;
+        let captured = capture_large_cargo_failure("progress", "16").await;
         let Finished::Exited(done) = &captured.finished else {
             panic!("fixture timed out")
         };
@@ -821,13 +821,14 @@ mod tests {
         assert_eq!(done.status.code(), Some(101));
         let baseline = captured.render_fallback().unwrap();
         assert!(!baseline.contains("stdout_assertion") && !baseline.contains("stderr_assertion"));
-        let expanded = captured
-            .projection(2_000)
-            .expect("projection with progress");
-        assert!(expanded.contains("Running unittests"), "{expanded}");
-        assert!(expanded.len() > 900);
-        let projected = captured.render(Some(900)).unwrap();
-        assert!(projected.len() <= 900);
+        let expanded = captured.projection(2_000).expect("full diagnostics fit");
+        assert!(
+            expanded.len() <= 1_000,
+            "{} bytes: {expanded}",
+            expanded.len()
+        );
+        let projected = captured.render(Some(1_000)).unwrap();
+        assert_eq!(projected, expanded);
         let (header, streams) = projected.split_once("\nstdout:\n").unwrap();
         let (stdout, stderr) = streams.split_once("\nstderr:\n").unwrap();
         assert!(header.starts_with("exit_code: 101\n"), "{header}");
@@ -847,7 +848,8 @@ mod tests {
             "fixture::stderr_assertion",
             "tests/stderr_fixture.rs:73:5",
             "assertion failed: stderr marker",
-            "2 Cargo progress rows omitted",
+            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s",
+            "     Running unittests src/lib.rs (target/debug/deps/0000000000000000)",
         ] {
             assert!(
                 stderr.contains(expected),
@@ -858,9 +860,23 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn falls_back_when_ambiguous_cargo_status_rows_exceed_cap() {
+        let captured = capture_large_cargo_failure("progress", "460").await;
+        let expanded = captured.projection(2_000).expect("full diagnostics fit");
+        assert!(expanded.len() > 1_000);
+        assert!(expanded.contains("Running unittests"), "{expanded}");
+        assert!(captured.projection(1_000).is_none());
+        assert_eq!(
+            captured.render(Some(1_000)).unwrap(),
+            captured.render_fallback().unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn rejects_stderr_gap_with_warning_inside_identical_windows() {
-        let progress = capture_large_cargo_failure("progress").await;
-        let warning = capture_large_cargo_failure("warning").await;
+        let progress = capture_large_cargo_failure("progress", "16").await;
+        let warning = capture_large_cargo_failure("warning", "16").await;
         let Finished::Exited(done) = &progress.finished else {
             panic!("fixture timed out")
         };
@@ -873,13 +889,13 @@ mod tests {
         assert_eq!(with_warning.stderr.prefix.total, done.stderr.prefix.total);
         assert_eq!(with_warning.stderr.gap(), done.stderr.gap());
         assert_eq!(with_warning.stderr.reached_eof, done.stderr.reached_eof);
-        assert!(progress.projection(900).is_some());
+        assert!(progress.projection(1_000).is_some());
         assert!(
-            warning.projection(900).is_none(),
+            warning.projection(1_000).is_none(),
             "stderr gap hid a diagnostic"
         );
         assert_eq!(
-            warning.render(Some(900)).unwrap(),
+            warning.render(Some(1_000)).unwrap(),
             progress.render_fallback().unwrap()
         );
     }
