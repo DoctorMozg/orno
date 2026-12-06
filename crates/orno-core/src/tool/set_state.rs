@@ -22,6 +22,7 @@ use tracing::{debug, instrument};
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::ToolError;
 use crate::events::Redactor;
+use crate::middleware::privacy::{BlockReason, Decision, Disposition};
 
 const TOOL_NAME: &str = "SetState";
 
@@ -82,7 +83,7 @@ impl ToolHandler for SetStateHandler {
     }
 
     #[instrument(
-        skip(self, args),
+        skip(self, inv, args),
         fields(tool.name = TOOL_NAME, tool.call_id = %inv.call_id, node.id = %inv.node_id),
     )]
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
@@ -91,6 +92,14 @@ impl ToolHandler for SetStateHandler {
                 name: TOOL_NAME.to_string(),
                 message: e.to_string(),
             })?;
+        if self.redactor.redact(&key) != key {
+            return Err(ToolError::PrivacyBlocked {
+                decision: Decision {
+                    disposition: Disposition::Blocked(BlockReason::Identity),
+                    rules: Vec::new(),
+                },
+            });
+        }
         validate_key(&key)?;
 
         // Redact secret leaves before storage so the returned state
@@ -230,6 +239,8 @@ mod tests {
             roots: &[],
             domains: DomainRules::default(),
             sandbox: None,
+            middleware: None,
+            redactor: None,
         }
     }
 
@@ -465,17 +476,7 @@ mod tests {
     #[tokio::test]
     async fn missing_state_handle_is_invocation_error() {
         let h = handler(Redactor::default(), 1024);
-        let inv = ToolInvocation {
-            run_id: "run_test",
-            node_id: "n",
-            call_id: "c1",
-            depth: 0,
-            state_handle: None,
-            budget: None,
-            roots: &[],
-            domains: DomainRules::default(),
-            sandbox: None,
-        };
+        let inv = ToolInvocation::for_test("c1");
         let err = h
             .invoke(inv, json!({ "key": "plan", "value": 1 }))
             .await

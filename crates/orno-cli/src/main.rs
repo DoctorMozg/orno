@@ -7,12 +7,15 @@ mod cli;
 mod commands;
 
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use clap::Parser;
 use time::format_description::well_known::Rfc3339;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::dynamic_filter_fn;
 use tracing_subscriber::fmt::time::UtcTime;
+use tracing_subscriber::prelude::*;
 
 use crate::cli::{Cli, Command};
 use crate::commands::Interrupted;
@@ -23,6 +26,13 @@ use orno_core::execution::{DEFAULT_MAX_PARALLEL_CALLS, RunnerConfig};
 /// is opt-in for operators who already accept that tool output may
 /// surface; the higher cap matches the intent.
 const VERBOSE_DEFAULT_TAIL_BYTES: usize = 65_536;
+
+static SUPPRESS_MCP_DEPENDENCY_TRACING: AtomicBool = AtomicBool::new(false);
+
+fn suppress_mcp_dependency_tracing() {
+    // Keep the filter active until exit because background tasks can log during shutdown.
+    SUPPRESS_MCP_DEPENDENCY_TRACING.store(true, Ordering::Relaxed);
+}
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
@@ -118,9 +128,8 @@ async fn dispatch(args: Cli) -> Result<()> {
 /// so a run's stdout and stderr are trivially joinable on wall clock.
 ///
 /// `verbose` bumps the default filter from `info` to `debug` so users
-/// get richer tracing without touching `RUST_LOG`. An explicit
-/// `RUST_LOG` always wins — operators who pinned a level intentionally
-/// are not overridden.
+/// get richer tracing without touching `RUST_LOG`. An explicit `RUST_LOG`
+/// sets the log levels within the run's privacy restrictions.
 fn init_tracing(verbose: bool) {
     let default_level = if verbose { "debug" } else { "info" };
     let filter =
@@ -130,5 +139,11 @@ fn init_tracing(verbose: bool) {
         .with_env_filter(filter)
         .with_timer(UtcTime::new(Rfc3339))
         .json()
+        .finish()
+        .with(dynamic_filter_fn(|metadata, _| {
+            let target = metadata.target();
+            !(SUPPRESS_MCP_DEPENDENCY_TRACING.load(Ordering::Relaxed)
+                && (target == "rmcp" || target.starts_with("rmcp::")))
+        }))
         .init();
 }

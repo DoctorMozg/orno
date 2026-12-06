@@ -118,6 +118,9 @@ pub enum Event {
         node_id: String,
         finish_reason: Option<String>,
         usage: Option<Usage>,
+        /// Separate provider observations, emitted only under opt-in policy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reported_usage: Option<crate::middleware::cache::ReportedUsage>,
         /// Cost of this call in USD; absent when the agent has no `price`
         /// or the provider reported no usage.
         #[serde(default, skip_serializing_if = "Option::is_none")]

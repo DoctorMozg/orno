@@ -25,6 +25,10 @@ pub(crate) fn typed_agent_failure(
         AgentError::BudgetExceeded { kind } => {
             Some(NodeFailure::BudgetExceeded { budget_kind: *kind })
         },
+        AgentError::PrivacyBlocked { .. } => Some(NodeFailure::PrivacyBlocked),
+        AgentError::ContextOverflow(error) => Some(NodeFailure::ContextOverflow {
+            reason: error.to_string(),
+        }),
         AgentError::Tool {
             name,
             source: ToolError::Denied { reason },

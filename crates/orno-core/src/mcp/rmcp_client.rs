@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -33,6 +34,7 @@ use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tracing::instrument;
 
 use crate::error::McpError;
+use crate::events::Redactor;
 use crate::pipeline::schema::{McpAuthConfig, McpHttpConfig, McpStdioConfig};
 use crate::pipeline::secret::SecretString;
 
@@ -53,6 +55,13 @@ const STDIO_EXIT_GRACE: Duration = Duration::from_secs(1);
 struct StdioConfig {
     command: Vec<String>,
     env: BTreeMap<String, String>,
+    stderr_policy: StderrPolicy,
+}
+
+#[derive(Clone, Default)]
+struct StderrPolicy {
+    redactor: Option<Arc<Redactor>>,
+    metadata_only: bool,
 }
 
 struct HttpConfig {
@@ -139,8 +148,21 @@ impl RmcpClient {
             state: State::Pending(Config::Stdio(StdioConfig {
                 command: cfg.command.clone(),
                 env,
+                stderr_policy: StderrPolicy::default(),
             })),
         })
+    }
+
+    /// Configure diagnostics for a shared stdio server before starting it.
+    #[must_use]
+    pub fn with_stderr_policy(mut self, redactor: Arc<Redactor>, metadata_only: bool) -> Self {
+        if let State::Pending(Config::Stdio(config)) = &mut self.state {
+            config.stderr_policy = StderrPolicy {
+                redactor: Some(redactor),
+                metadata_only,
+            };
+        }
+        self
     }
 
     /// Construct for an HTTP-transport server. Connection is deferred to
@@ -327,8 +349,12 @@ impl McpClient for RmcpClient {
             )
             .await
             {
-                Ok(Err(e)) => {
-                    tracing::warn!(mcp.server = %self.server, error = %e, "mcp shutdown task panicked");
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        mcp.server = %self.server,
+                        cancelled = error.is_cancelled(),
+                        "mcp shutdown task did not finish normally"
+                    );
                 },
                 Err(_) => {
                     tracing::error!(
@@ -468,7 +494,11 @@ async fn spawn_stdio_client(
     );
     let process = ServerProcess { child: Some(child) };
     if let Some(stderr) = stderr {
-        tokio::spawn(forward_stderr(server_name.to_string(), stderr));
+        tokio::spawn(forward_stderr(
+            server_name.to_string(),
+            stderr,
+            cfg.stderr_policy.clone(),
+        ));
     }
     let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
         return Err(McpError::SpawnFailed {
@@ -527,11 +557,18 @@ fn server_command(cfg: &StdioConfig) -> tokio::process::Command {
     cmd
 }
 
-async fn forward_stderr(server: String, stderr: tokio::process::ChildStderr) {
+async fn forward_stderr(server: String, stderr: tokio::process::ChildStderr, policy: StderrPolicy) {
+    if policy.metadata_only {
+        return forward_stderr_metadata(&server, stderr).await;
+    }
     let mut lines = BufReader::new(stderr).lines();
     loop {
         match lines.next_line().await {
             Ok(Some(line)) => {
+                let line = policy.redactor.as_ref().map_or_else(
+                    || std::borrow::Cow::Borrowed(line.as_str()),
+                    |redactor| redactor.redact(&line),
+                );
                 tracing::debug!(mcp.server = %server, line = %line, "mcp server stderr");
             },
             Ok(None) => break,
@@ -539,6 +576,34 @@ async fn forward_stderr(server: String, stderr: tokio::process::ChildStderr) {
                 tracing::debug!(mcp.server = %server, error = %e, "mcp stderr read failed");
                 break;
             },
+        }
+    }
+}
+
+async fn forward_stderr_metadata(server: &str, stderr: tokio::process::ChildStderr) {
+    let mut reader = BufReader::new(stderr);
+    let mut partial = 0usize;
+    loop {
+        let buffer = match reader.fill_buf().await {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                tracing::debug!(mcp.server = %server, error.kind = ?error.kind(), "mcp stderr read failed");
+                break;
+            },
+        };
+        if buffer.is_empty() {
+            if partial > 0 {
+                tracing::debug!(mcp.server = %server, stderr.bytes = partial, "mcp server stderr");
+            }
+            break;
+        }
+        let newline = buffer.iter().position(|byte| *byte == b'\n');
+        let consumed = newline.map_or(buffer.len(), |offset| offset + 1);
+        partial = partial.saturating_add(consumed);
+        reader.consume(consumed);
+        if newline.is_some() {
+            tracing::debug!(mcp.server = %server, stderr.bytes = partial, "mcp server stderr");
+            partial = 0;
         }
     }
 }

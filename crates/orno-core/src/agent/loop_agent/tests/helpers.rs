@@ -86,6 +86,7 @@ pub(super) fn request() -> AgentRequest {
         model: Arc::from("gpt-5"),
         effort: None,
         policy: policy(),
+        middleware: Arc::default(),
         allowed_tools: Vec::new(),
         depth: 0,
         parent_budget: None,

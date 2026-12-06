@@ -6,6 +6,7 @@
 //! emission, policy checks — lives inside the injected `Agent` impl
 //! (`LoopAgent` today).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -16,11 +17,13 @@ use crate::agent::{Agent, AgentOutput, AgentRequest, LoopAgent, LoopAgentConfig}
 use crate::error::{AgentError, NodeError};
 use crate::events::EventSink;
 use crate::llm::LlmTransport;
+use crate::middleware::ResolvedMiddleware;
 
 use super::{AgentNodeRequest, NodeExecutor, NodeRequest, NodeResponse};
 
 pub struct AgentExecutor {
     agent: Arc<dyn Agent>,
+    middleware: BTreeMap<String, Arc<ResolvedMiddleware>>,
 }
 
 impl AgentExecutor {
@@ -29,7 +32,20 @@ impl AgentExecutor {
     /// a fake agent implementation.
     #[must_use]
     pub fn from_agent(agent: Arc<dyn Agent>) -> Self {
-        Self { agent }
+        Self {
+            agent,
+            middleware: BTreeMap::new(),
+        }
+    }
+
+    /// Use the pipeline's resolved policies when constructing root agent requests.
+    #[must_use]
+    pub fn with_middleware(
+        mut self,
+        middleware: BTreeMap<String, Arc<ResolvedMiddleware>>,
+    ) -> Self {
+        self.middleware = middleware;
+        self
     }
 
     /// Construct an adapter backed by a fresh [`LoopAgent`] built from
@@ -92,6 +108,7 @@ impl NodeExecutor for AgentExecutor {
         } = *agent_node;
 
         let agent_req = AgentRequest {
+            middleware: self.middleware.get(&agent).cloned().unwrap_or_default(),
             agent_name: agent,
             initial_prompt: Arc::from(initial_prompt),
             system: system.map(Arc::from),

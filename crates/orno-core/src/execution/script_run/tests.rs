@@ -179,31 +179,15 @@ fn test_registry(
     let mut registry = NodeRegistry::new();
     let shell = Arc::new(ShellExecutor::default().with_sandbox(setup.bwrap.clone()));
     registry.register("shell", shell.clone());
-    let tools = if setup.builtin_tools {
-        crate::tool::builtin_handlers(&Arc::new(Redactor::default()), 2048, None)
-    } else {
-        Vec::new()
-    };
-    let agent = Arc::new_cyclic(|parent| {
-        let mut tools = tools;
-        for (name, config) in &spec.agents {
-            tools.push(Arc::new(SubagentHandler::new(
-                format!("subagent.{name}"),
-                name.clone(),
-                config.clone(),
-                parent.clone(),
-                sink.clone(),
-            )));
-        }
-        LoopAgent::new(LoopAgentConfig {
+    registry.register(
+        "agent",
+        Arc::new(test_agent_executor(
             transport,
-            sink: Arc::clone(sink),
-            redactor: Arc::new(Redactor::default()),
-            body_excerpt_max_bytes: 2048,
-            tools,
-        })
-    });
-    registry.register("agent", Arc::new(AgentExecutor::from_agent(agent)));
+            sink,
+            setup.builtin_tools,
+            spec,
+        )),
+    );
     if let Some(repo) = setup.repo.clone() {
         let worktrees = Arc::new(crate::node::worktree::WorktreeExecutor::new(
             repo,
@@ -224,6 +208,50 @@ fn test_registry(
         }
     }
     registry
+}
+
+fn test_agent_executor(
+    transport: Arc<FakeTransport>,
+    sink: &Arc<dyn EventSink>,
+    builtin_tools: bool,
+    spec: &PipelineSpec,
+) -> AgentExecutor {
+    let tools = if builtin_tools {
+        crate::tool::builtin_handlers(&Arc::new(Redactor::default()), 2048, None)
+    } else {
+        Vec::new()
+    };
+    let middleware: BTreeMap<_, _> = spec
+        .agents
+        .iter()
+        .map(|(name, config)| {
+            let resolved = spec.middleware.resolve(Some(&config.middleware));
+            (name.clone(), Arc::new(resolved))
+        })
+        .collect();
+    let agent = Arc::new_cyclic(|parent| {
+        let mut tools = tools;
+        for (name, config) in &spec.agents {
+            tools.push(Arc::new(
+                SubagentHandler::new(
+                    format!("subagent.{name}"),
+                    name.clone(),
+                    config.clone(),
+                    parent.clone(),
+                    sink.clone(),
+                )
+                .with_middleware(Arc::clone(&middleware[name])),
+            ));
+        }
+        LoopAgent::new(LoopAgentConfig {
+            transport,
+            sink: Arc::clone(sink),
+            redactor: Arc::new(Redactor::default()),
+            body_excerpt_max_bytes: 2048,
+            tools,
+        })
+    });
+    AgentExecutor::from_agent(agent).with_middleware(middleware)
 }
 
 pub(super) async fn run_script_with(

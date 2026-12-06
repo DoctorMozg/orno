@@ -875,6 +875,7 @@ mod cache_usage_tests {
             model: "gpt-5".into(),
             effort: None,
             policy,
+            middleware: Arc::default(),
             allowed_tools: Vec::new(),
             depth: 0,
             parent_budget: None,

@@ -21,7 +21,7 @@ use orno_core::pipeline::expand_agent_wildcards;
 use orno_core::sandbox::Bwrap;
 
 use super::agent::{
-    BuildLoopAgentArgs, GitExecutors, assemble_builtin_tools, build_loop_agent, build_registry,
+    BuildLoopAgentArgs, GitExecutors, assemble_builtin_tools, build_agent_executor, build_registry,
     prepare_sandboxes,
 };
 use super::js_tape::{HeaderInputs, open_resume, start_recording};
@@ -113,6 +113,18 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
     let providers = spec.agents.values().map(|agent| agent.provider.as_str());
     let transport = build_transport(providers, &loaded.secrets)?;
 
+    // MCP connections are shared across agents, and their background diagnostics
+    // do not have a calling policy to attribute them to.
+    let mcp_metadata_only = spec.middleware.resolve(None).pii.is_some()
+        || spec.agents.values().any(|agent| {
+            spec.middleware
+                .resolve(Some(&agent.middleware))
+                .pii
+                .is_some()
+        });
+    if mcp_metadata_only {
+        crate::suppress_mcp_dependency_tracing();
+    }
     let spawn = spawn_mcp_servers(
         &spec.mcp_servers,
         &sink,
@@ -120,6 +132,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         ExcerptPolicy {
             max_bytes: body_excerpt_max_bytes,
             redactor: &redactor,
+            metadata_only: mcp_metadata_only,
         },
     );
     let (mcp_clients, mcp_tools, server_tool_names) = tokio::select! {
@@ -140,7 +153,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         BuildLoopAgentArgs {
             transport,
             builtin_tools,
-            agents: &spec.agents,
+            spec: &spec,
             sink: sink.clone(),
             redactor,
             body_excerpt_max_bytes,
@@ -246,10 +259,10 @@ fn assemble_runner(
             })
         })
         .transpose()?;
-    let loop_agent = build_loop_agent(loop_args);
+    let agent = build_agent_executor(loop_args);
     Ok(ScriptRunner::new(
         sink,
-        build_registry(loop_agent, shell, git),
+        build_registry(agent, shell, git),
         redactor,
         runner_config,
     ))
