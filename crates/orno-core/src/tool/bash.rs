@@ -783,6 +783,8 @@ mod tests {
                 "thread 'fixture::stdout_assertion' panicked at tests/stdout_fixture.rs:41:9:" 'assertion `left == right` failed: stdout marker' \
                 'failures:' '    fixture::stdout_assertion' \
                 'test result: FAILED. 20000 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'
+            printf '    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s\n' >&2
+            printf '     Running unittests src/lib.rs (target/debug/deps/%0460d)\n' 0 >&2
             printf '%s\n' "thread 'fixture::stderr_assertion' panicked at tests/stderr_fixture.rs:73:5:" \
                 'assertion failed: stderr marker' 'error: test failed, to rerun pass `--lib`' >&2
             exit 101
@@ -799,7 +801,12 @@ mod tests {
         assert_eq!(done.status.code(), Some(101));
         let baseline = captured.render_fallback().unwrap();
         assert!(!baseline.contains("stdout_assertion") && !baseline.contains("stderr_assertion"));
-        let projected = captured.projection(900).expect("bounded projection");
+        let expanded = captured
+            .projection(2_000)
+            .expect("projection with progress");
+        assert!(expanded.contains("Running unittests"), "{expanded}");
+        assert!(expanded.len() > 900);
+        let projected = captured.render(Some(900)).unwrap();
         assert!(projected.len() <= 900);
         for expected in [
             "fixture::stdout_assertion",
@@ -812,6 +819,7 @@ mod tests {
             "20000 passed; 1 failed",
             "stdout omitted",
             "stderr omitted",
+            "2 Cargo progress rows omitted",
         ] {
             assert!(
                 projected.contains(expected),
