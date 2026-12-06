@@ -18,6 +18,7 @@ pub mod subagent;
 pub mod web_fetch;
 pub mod write;
 
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -145,7 +146,7 @@ pub fn builtin_handlers(
 /// the shared sink. `SetStateHandler` uses `state_handle` to persist
 /// its writes without relying on global state. Builtin handlers that
 /// care about none of these typically ignore every field but `call_id`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ToolInvocation<'a> {
     /// Run identifier the parent agent is executing under (`run_<ULID>`).
     pub run_id: &'a str,
@@ -187,6 +188,14 @@ pub struct ToolInvocation<'a> {
     pub middleware: Option<&'a ResolvedMiddleware>,
     /// Configured credential redaction, applied alongside local privacy.
     pub redactor: Option<&'a Redactor>,
+}
+
+impl fmt::Debug for ToolInvocation<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolInvocation")
+            .field("depth", &self.depth)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Borrow-scoped pointer to a single node's `state` buffer. Held for
@@ -298,6 +307,18 @@ pub trait ToolHandler: Send + Sync {
     ///
     /// Must not check policy — callers are already cleared to call this.
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError>;
+
+    /// Invoke with the model's output budget available to handlers that
+    /// can preserve evidence when rendering bounded output.
+    #[doc(hidden)]
+    async fn invoke_bounded(
+        &self,
+        inv: ToolInvocation<'_>,
+        args: Value,
+        _model_cap: usize,
+    ) -> Result<String, ToolError> {
+        self.invoke(inv, args).await
+    }
 }
 
 #[cfg(test)]

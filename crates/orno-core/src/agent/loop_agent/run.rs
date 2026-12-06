@@ -24,7 +24,7 @@ use crate::tool::net_guard::DomainRules;
 use crate::tool::{StateHandle, ToolInvocation};
 
 use super::history::History;
-use super::policy::ToolCall;
+use super::policy::{ToolCall, ToolFeedback};
 use super::{LoopAgent, SUBAGENT_PREFIX, wire_name};
 
 /// Per-call cap on tool output appended to the history when the policy
@@ -44,7 +44,7 @@ fn final_state(buf: &Mutex<Value>) -> Option<Value> {
 
 /// What dispatching one tool call decided.
 enum Dispatched {
-    Continue,
+    Continue(ToolFeedback),
     /// A valid `Respond` call; the carried value is the final answer.
     Responded(Value),
 }
@@ -63,6 +63,15 @@ pub(super) struct RunState<'a> {
     parse_retry_spent: bool,
     /// `Some` when the request carries an `output_schema`.
     output: Option<OutputContract>,
+}
+
+impl RunState<'_> {
+    fn model_output_cap(&self) -> usize {
+        self.req
+            .policy
+            .max_tool_output_bytes
+            .unwrap_or(DEFAULT_MAX_TOOL_OUTPUT_BYTES)
+    }
 }
 
 #[async_trait]
@@ -260,16 +269,24 @@ impl LoopAgent {
             }
         }
 
-        st.history.push(OrnoChatMessage::ToolCalls {
-            calls: response.tool_calls.clone(),
-        });
+        let mut calls = Vec::with_capacity(response.tool_calls.len());
+        let mut results = Vec::with_capacity(response.tool_calls.len());
         for tool_call in &response.tool_calls {
-            if let Dispatched::Responded(value) = self.dispatch_tool(st, tool_call).await? {
-                return Ok(Some(Self::finish(st, response, iteration, Some(value))));
+            match self.dispatch_tool(st, tool_call).await? {
+                Dispatched::Responded(value) => {
+                    return Ok(Some(Self::finish(st, response, iteration, Some(value))));
+                },
+                Dispatched::Continue(feedback) => {
+                    results.push(self.record_tool_feedback(st, &feedback).await);
+                    calls.push(feedback.call);
+                },
             }
         }
-        // After every result is in, so a multi-call turn is never cut
-        // between a call and its result.
+        // Add the full paired turn before history compaction can inspect it.
+        st.history.push(OrnoChatMessage::ToolCalls { calls });
+        for result in results {
+            st.history.push(result);
+        }
         self.compact_history(st).await?;
         Ok(None)
     }
@@ -543,7 +560,7 @@ impl LoopAgent {
         }
     }
 
-    /// Runs one tool call and appends its redacted result to the history.
+    /// Runs one authorized call and prepares its paired history messages.
     async fn dispatch_tool(
         &self,
         st: &mut RunState<'_>,
@@ -572,8 +589,10 @@ impl LoopAgent {
             });
         }
 
-        let result_content = if let Some(denial) = self.subagent_depth_denial(st, tool_name).await {
-            denial
+        let mut feedback = if let Some(content) = self.subagent_depth_denial(st, tool_name).await {
+            let mut call = tool_call.clone();
+            self.protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
+            ToolFeedback { call, content }
         } else {
             // Copied out because `invoke_tool` already borrows `st`.
             let mut parse_retry_spent = st.parse_retry_spent;
@@ -584,8 +603,8 @@ impl LoopAgent {
             content?
         };
 
-        self.push_tool_result(st, tool_call, &result_content).await;
-        Ok(Dispatched::Continue)
+        self.protect_text(&st.req.middleware, &mut feedback.content)?;
+        Ok(Dispatched::Continue(feedback))
     }
 
     /// Validates a `Respond` call against the output schema. A valid call
@@ -634,10 +653,31 @@ impl LoopAgent {
                     Payload::Json(&mut call.fn_arguments),
                     Boundary::Content,
                 )?;
-                self.push_tool_result(st, &call, &feedback).await;
-                Ok(Dispatched::Continue)
+                self.config.redactor.redact_json(&mut call.fn_arguments);
+                Ok(Dispatched::Continue(ToolFeedback {
+                    call,
+                    content: feedback,
+                }))
             },
             Verdict::Exhausted(errors) => Err(self.schema_violation(middleware, errors)),
+        }
+    }
+
+    async fn record_tool_feedback(
+        &self,
+        st: &RunState<'_>,
+        feedback: &ToolFeedback,
+    ) -> OrnoChatMessage {
+        self.record_tool_call(st, &feedback.call, &feedback.content)
+            .await;
+        let content = self.config.redactor.redact_bounded(
+            &feedback.content,
+            st.model_output_cap(),
+            Keep::Head,
+        );
+        OrnoChatMessage::ToolResult {
+            call_id: feedback.call.call_id.clone(),
+            content,
         }
     }
 
@@ -660,32 +700,6 @@ impl LoopAgent {
                 output_excerpt: self.excerpt_for_wire(result_content),
             })
             .await;
-    }
-
-    /// Records the call and appends its bounded, redacted result to the history.
-    async fn push_tool_result(
-        &self,
-        st: &mut RunState<'_>,
-        tool_call: &OrnoChatToolCall,
-        result_content: &str,
-    ) {
-        self.record_tool_call(st, tool_call, result_content).await;
-
-        let cap = st
-            .req
-            .policy
-            .max_tool_output_bytes
-            .unwrap_or(DEFAULT_MAX_TOOL_OUTPUT_BYTES);
-        // Redact before bounding so a secret straddling the cap is still
-        // matched; the history is replayed on the next request.
-        let content = self
-            .config
-            .redactor
-            .redact_bounded(result_content, cap, Keep::Head);
-        st.history.push(OrnoChatMessage::ToolResult {
-            call_id: tool_call.call_id.clone(),
-            content,
-        });
     }
 
     /// The denial string fed back to the model when a subagent call would
@@ -721,7 +735,7 @@ impl LoopAgent {
         tool_name: &str,
         tool_call: &OrnoChatToolCall,
         parse_retry_spent: &mut bool,
-    ) -> Result<String, AgentError> {
+    ) -> Result<ToolFeedback, AgentError> {
         let handler =
             self.find_handler(tool_name)
                 .ok_or_else(|| AgentError::UnknownToolCalled {
@@ -744,10 +758,11 @@ impl LoopAgent {
             redactor: Some(&self.config.redactor),
         };
         let call = ToolCall {
-            handler,
+            handler: handler.as_ref(),
             tool_call,
             policy: &st.req.policy,
-            wire_to_declared: &st.wire_to_declared,
+            middleware: &st.req.middleware,
+            model_cap: st.model_output_cap(),
         };
         self.invoke_with_parse_retry(&call, inv, parse_retry_spent)
             .await

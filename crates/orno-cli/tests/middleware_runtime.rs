@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 
 const MODEL: &str = "gpt-5-mini";
 const PROVIDER_KEY: &str = "fixture-key";
+#[cfg(unix)]
+const FIXTURE_SECRET: &str = "ORNO_SYNTHETIC_SECRET_Q7B9K2";
 const DEFAULT_TASK: &str = "Synthetic task safe@example.test";
 const SHORT_TIMEOUT: Duration = Duration::from_secs(15);
 // Leave room for the complete sibling and the Bash headers around a full prefix.
@@ -231,7 +233,11 @@ impl Run {
             assert!(!self.stdout.contains(canary), "event leaked {canary}");
             assert!(!self.stderr.contains(canary), "diagnostic leaked {canary}");
             assert!(
-                !provider.contains(canary),
+                !provider.contains(canary)
+                    && self
+                        .request_bodies
+                        .iter()
+                        .all(|body| !body.contains(canary)),
                 "provider request leaked {canary}"
             );
         }
@@ -246,6 +252,7 @@ fn run(upstream: Upstream, spec: &Value, replies: Vec<Value>, cwd: &Path) -> Run
 struct RunOptions<'a> {
     task: &'a str,
     excerpt_bytes: u32,
+    fixture_path: Option<&'a Path>,
 }
 
 impl Default for RunOptions<'_> {
@@ -253,6 +260,7 @@ impl Default for RunOptions<'_> {
         Self {
             task: DEFAULT_TASK,
             excerpt_bytes: SPLIT_PIPE_RENDER_CAP,
+            fixture_path: None,
         }
     }
 }
@@ -282,8 +290,11 @@ export async function run(ctx) {{
     .unwrap();
     let (stop, done) = std::sync::mpsc::channel();
     let server = thread::spawn(move || upstream.serve(replies, &done));
-    let output = Command::cargo_bin("orno")
-        .unwrap()
+    let mut command = Command::cargo_bin("orno").unwrap();
+    if let Some(path) = options.fixture_path {
+        command.env("PATH", path);
+    }
+    let output = command
         .current_dir(cwd)
         .args([
             "run",
@@ -1026,7 +1037,7 @@ fn unlisted_bash_failure(cwd: &Path, plan: &mut Value) -> Value {
 }
 
 fn marker_command(marker: &Path) -> Value {
-    json!({"command":format!("touch '{}'", marker.display())})
+    json!({"command":format!(": > '{}'", marker.display())})
 }
 
 #[test]
@@ -1692,7 +1703,7 @@ for line in sys.stdin:
             schema["properties"]["message"]["pattern"] = "@"
         if mode == "numeric_field":
             schema["properties"]["details"] = {"type":"object","properties":{
-                "private_id":{"type":"integer"}},"required":["private_id"]}
+                "private_id":{"type":["integer","string"]}},"required":["private_id"]}
             schema["required"].append("details")
         if mode == "sensitive_schema":
             schema["properties"]["message"]["description"] = "Schema fixture " * 12 + "schema-owner@example.test"
@@ -2261,6 +2272,7 @@ fn run_excerpt_fixture(prompt: &str, system: &str, reply: &str, protect: bool) -
         RunOptions {
             task: prompt,
             excerpt_bytes: SPLIT_EMAIL_EXCERPT_CAP,
+            ..RunOptions::default()
         },
     )
 }
@@ -2659,4 +2671,1351 @@ fn paid_summary_keeps_compressible_read_result_verbatim() {
     assert_eq!(tool_result(&result.requests[3], "newer-read"), newest);
     assert_eq!(result.events("history_compacted").len(), 1);
     assert_provider_cap(&result.requests[2], RESERVE, WINDOW);
+}
+
+#[test]
+#[cfg(unix)]
+fn privacy_blocks_a_matched_unknown_tool_name_before_dispatch() {
+    const UNKNOWN_NAME: &str = "unknown_u8_private_73106";
+    for protect in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &["Bash"]);
+        if protect {
+            plan["middleware"]["pii"] = json!({"recognizers":[{
+                "id":"private_tool_name","kind":"regex",
+                "pattern":format!("^{UNKNOWN_NAME}$"),"action":"redact"
+            }]});
+        }
+        let marker = dir.path().join("unexpected-effect");
+        let args = marker_command(&marker);
+        let mut reply = tool("unknown-call", UNKNOWN_NAME, &args);
+        reply["choices"][0]["message"]["tool_calls"]
+            .as_array_mut()
+            .unwrap()
+            .push(tool_call("allowed-call", "Bash", &args));
+
+        let result = run(upstream, &plan, vec![reply], dir.path());
+        assert!(!result.status.success());
+        assert_eq!(result.requests.len(), 1);
+        assert_eq!(result.requests[0]["tools"][0]["function"]["name"], "Bash");
+        assert!(!marker.exists());
+        assert!(result.events("tool_call_recorded").is_empty());
+        assert!(result.events("tool_denied").is_empty());
+        assert_unknown_tool_failure(&result, UNKNOWN_NAME, protect);
+        if !protect {
+            let upstream = Upstream::start();
+            plan["agents"]["a"]["base_url"] = json!(upstream.url);
+            let allowed = run(
+                upstream,
+                &plan,
+                vec![tool("allowed-call", "Bash", &args), text("done", 4, 2)],
+                dir.path(),
+            );
+            allowed.require_success();
+            assert!(
+                marker.is_file(),
+                "the allowed call performs the fixture effect"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+fn assert_unknown_tool_failure(result: &Run, name: &str, protect: bool) {
+    let finished = result.events("run_finished");
+    assert_eq!(finished[0]["ok"], false);
+    assert_eq!(finished[0]["error"]["kind"], "exception");
+    assert!(result.stderr.contains("run failed:"));
+    assert!(
+        result
+            .stderr
+            .contains("built client for overridden endpoint")
+    );
+
+    if protect {
+        result.require_privacy_failure();
+        result.excludes(&[name]);
+    } else {
+        let failure = &result.events("node_finished")[0]["failure"];
+        let reason = format!("agent called unknown tool `{name}`");
+        assert_eq!(failure["kind"], "executor_error");
+        assert!(failure["error"].as_str().unwrap().contains(&reason));
+        assert!(
+            finished[0]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&reason)
+        );
+        assert!(result.stderr.contains(&reason));
+    }
+}
+
+#[cfg(unix)]
+fn write_bash_fixture_executable(dir: &Path, name: &str, source: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let executable = dir.join(name);
+    std::fs::write(&executable, source).unwrap();
+    std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+const CARGO_FAILURE_FIXTURE: &str = r#"#!/usr/bin/python3
+import sys
+assert sys.argv[1:] == ["test"]
+with open("cargo-invocations", "a") as count:
+    count.write("ran\n")
+print("running 20001 tests")
+for i in range(20000):
+    print(f"test fixture::passing_case_{i} ... ok")
+    print(f"   Compiling synthetic_fixture_{i} v0.1.0", file=sys.stderr)
+print("""test fixture::stdout_assertion ... FAILED
+
+failures:
+
+---- fixture::stdout_assertion stdout ----
+thread 'fixture::stdout_assertion' panicked at tests/stdout_fixture.rs:41:9:
+assertion failed: stdout marker
+
+failures:
+    fixture::stdout_assertion
+
+test result: FAILED. 20000 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s""")
+print("""    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src/lib.rs (target/debug/deps/0000000000000000)
+thread 'fixture::stderr_assertion' panicked at tests/stderr_fixture.rs:73:5:
+assertion failed: stderr marker
+error: test failed, to rerun pass `--lib`""", file=sys.stderr)
+sys.exit(101)
+"#;
+
+#[cfg(unix)]
+fn cargo_with_middleware(cwd: &Path, command: &str, model_cap: u32, pii: Option<Value>) -> Run {
+    let mut middleware = json!({});
+    if matches!(command, "cargo test" | "command cargo test") {
+        middleware["command_filter"] = json!({});
+    }
+    if let Some(pii) = pii {
+        middleware["pii"] = pii;
+    }
+    bash_fixture(cwd, command, model_cap, middleware)
+}
+
+#[cfg(unix)]
+fn bash_fixture(cwd: &Path, command: &str, model_cap: u32, middleware: Value) -> Run {
+    let upstream = Upstream::start();
+    let mut plan = spec(&upstream.url, &["Bash"]);
+    plan["agents"]["a"]["policy"]["max_tool_output_bytes"] = json!(model_cap);
+    if !middleware.as_object().unwrap().is_empty() {
+        plan["middleware"] = middleware;
+    }
+    run_with_options(
+        upstream,
+        &plan,
+        vec![
+            tool("cargo-check", "Bash", &json!({"command":command})),
+            text("done", 4, 2),
+        ],
+        cwd,
+        RunOptions {
+            fixture_path: Some(cwd),
+            ..RunOptions::default()
+        },
+    )
+}
+
+#[test]
+#[cfg(unix)]
+fn literal_cargo_projection_retains_both_failure_tails_within_model_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    write_bash_fixture_executable(dir.path(), "cargo", CARGO_FAILURE_FIXTURE);
+    let result = cargo_with_middleware(dir.path(), "cargo test", 1000, None);
+    result.require_success();
+    let count = dir.path().join("cargo-invocations");
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "ran\n");
+    let projected = tool_result(&result.requests[1], "cargo-check");
+    assert!(projected.len() <= 1000);
+    for evidence in [
+        "exit_code: 101",
+        "fixture::stdout_assertion",
+        "tests/stdout_fixture.rs:41:9",
+        "assertion failed: stdout marker",
+        "fixture::stderr_assertion",
+        "tests/stderr_fixture.rs:73:5",
+        "assertion failed: stderr marker",
+    ] {
+        assert!(
+            projected.contains(evidence),
+            "missing {evidence} in {projected}"
+        );
+    }
+
+    let nonliteral = cargo_with_middleware(dir.path(), "command cargo test", 1000, None);
+    nonliteral.require_success();
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "ran\nran\n");
+    let fallback = tool_result(&nonliteral.requests[1], "cargo-check");
+    assert!(fallback.len() <= 1000, "{fallback}");
+    assert!(fallback.contains("exit_code: 101"));
+    assert!(fallback.contains("fixture::passing_case_0"), "{fallback}");
+    assert!(
+        !fallback.contains("tests/stdout_fixture.rs:41:9"),
+        "{fallback}"
+    );
+    assert!(
+        !fallback.contains("tests/stderr_fixture.rs:73:5"),
+        "{fallback}"
+    );
+
+    let tiny = cargo_with_middleware(dir.path(), "cargo test", 128, None);
+    tiny.require_success();
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "ran\nran\nran\n");
+    let omission = tool_result(&tiny.requests[1], "cargo-check");
+    assert!(omission.len() <= 128, "{omission}");
+    assert!(omission.contains("101"), "{omission}");
+    assert!(
+        omission.contains("evidence") && omission.contains("cap"),
+        "{omission}"
+    );
+
+    let disabled = bash_fixture(dir.path(), "cargo test", 1000, json!({}));
+    disabled.require_success();
+    assert_eq!(
+        std::fs::read_to_string(&count).unwrap(),
+        "ran\nran\nran\nran\n"
+    );
+    let unprojected = tool_result(&disabled.requests[1], "cargo-check");
+    assert_eq!(unprojected, fallback);
+    assert_ne!(unprojected, projected);
+}
+
+#[test]
+#[cfg(unix)]
+fn bash_redacts_cross_row_matches_before_projecting_complete_captures() {
+    const DROPPED: &str = "CROSS_ROW_DROPPED";
+    const RETAINED: &str = "CROSS_ROW_RETAINED";
+    let dir = tempfile::tempdir().unwrap();
+    write_bash_fixture_executable(
+        dir.path(),
+        "cargo",
+        r#"#!/usr/bin/python3
+import sys
+
+assert sys.argv[1:] == ["test"]
+print("running 1 test\ntest fixture::passes ... ok")
+print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s")
+for i in range(16):
+    print(f"   Compiling synthetic_fixture_{i} v0.1.0", file=sys.stderr)
+print("   Compiling CROSS_ROW_DROPPED v0.1.0", file=sys.stderr)
+print("    Finished CROSS_ROW_RETAINED safe cargo detail", file=sys.stderr)
+print("     Running unittests src/lib.rs", file=sys.stderr)
+"#,
+    );
+    let fallback = cargo_with_middleware(dir.path(), "command cargo test", 2048, None);
+    fallback.require_success();
+    let raw = tool_result(&fallback.requests[1], "cargo-check");
+    assert!(raw.contains(&format!("{DROPPED} v0.1.0\n    Finished {RETAINED}")));
+    assert!(!raw.contains("progress rows omitted"));
+
+    let unmasked = cargo_with_middleware(dir.path(), "cargo test", 2048, None);
+    unmasked.require_success();
+    let raw_projection = tool_result(&unmasked.requests[1], "cargo-check");
+    assert!(raw_projection.contains("[17 compilation progress rows omitted]"));
+    assert!(raw_projection.contains(RETAINED));
+    assert!(!raw_projection.contains(DROPPED));
+
+    let pii = json!({"recognizers":[{
+        "id":"complete_cargo_match","kind":"regex","action":"redact",
+        "pattern":r"CROSS_ROW_DROPPED v0\.1\.0\n    Finished CROSS_ROW_RETAINED"
+    }]});
+    let protected = cargo_with_middleware(dir.path(), "cargo test", 2048, Some(pii));
+    protected.require_success();
+    let wire = tool_result(&protected.requests[1], "cargo-check");
+    let recorded = protected.events("tool_call_recorded");
+    assert_eq!(recorded[0]["call_id"], "cargo-check");
+    let excerpt = recorded[0]["output_excerpt"].as_str().unwrap();
+    for boundary in [wire, excerpt] {
+        for safe in [
+            "exit_code: 0",
+            "1 passed; 0 failed",
+            "[16 compilation progress rows omitted]",
+            "[REDACTED:REGEX] safe cargo detail",
+            "Running unittests src/lib.rs",
+        ] {
+            assert!(boundary.contains(safe), "missing {safe} in {boundary}");
+        }
+        assert!(boundary.len() <= 2048);
+    }
+    protected.excludes(&[DROPPED, RETAINED]);
+}
+
+#[cfg(unix)]
+const SPLIT_BASH_FIXTURE: &str = r#"#!/usr/bin/python3
+import os
+from pathlib import Path
+import signal
+import sys
+
+assert sys.argv[1:] in [[], ["test"], ["timeout"], ["short-timeout"]]
+stream = Path("stream.txt").read_text()
+assert stream in {"stdout", "stderr"}
+if sys.argv[1:] == ["short-timeout"]:
+    assert stream == "stdout"
+    print("complete-sibling sibling-canary@example.test", file=sys.stderr, flush=True)
+    os.close(2)
+    print("ordinary-short-timeout-row\nTIMEOUT_PARTIAL", flush=True)
+    signal.pause()
+prefix_size = 256 * 1024
+tail_size = 32 * 1024
+head_left = b"CANARY_HEAD_LEFT"
+tail_right = b"TAIL_RIGHT"
+title = b"retained-prefix"
+stdout_failure = b"""test fixture::gap_test ... FAILED
+
+failures:
+
+---- fixture::gap_test stdout ----
+thread 'fixture::gap_test' panicked at tests/split_pipe.rs:73:5:
+assertion failed: projection-tail-evidence
+
+failures:
+    fixture::gap_test
+
+test result: FAILED. 14000 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+"""
+stderr_failure = b"""    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running tests/split_pipe.rs (target/debug/deps/split_pipe) stderr-fixture-routine-row
+thread 'fixture::gap_test' panicked at tests/split_pipe.rs:73:5:
+assertion failed: projection-tail-evidence
+error: test failed, to rerun pass `--lib`
+"""
+if stream == "stdout":
+    start, end = b"test ", b" ... ok\n"
+    header = b"running 14001 tests\n" + start + title + end
+    failure = stdout_failure
+    sibling = b"complete-sibling sibling-canary@example.test\n"
+else:
+    start, end = b"   Compiling ", b" v0.1.0\n"
+    header = start + title + end
+    failure = stderr_failure
+    sibling = b"running 1 test\n" + stdout_failure.replace(
+        b"projection-tail-evidence", b"complete-sibling sibling-canary@example.test"
+    ).replace(b"14000 passed", b"0 passed")
+
+routine = start + b"routine_fixture_case" + end
+head_rows, head_pad = divmod(
+    prefix_size - len(header) - len(head_left) - len(start), len(routine)
+)
+head = header + routine * head_rows + start + b"p" * head_pad + head_left
+tail_row = tail_right + end
+tail_rows, tail_pad = divmod(
+    tail_size - len(tail_row) - len(failure) - len(start) - len(end), len(routine)
+)
+tail = tail_row + routine * tail_rows + start + b"t" * tail_pad + end + failure
+gap_rows = 14000 - (head_rows + tail_rows + 4)
+out = head + b"HEAD_RIGHT" + end + routine * gap_rows + start + b"CANARY_TAIL_LEFT" + tail
+assert out[prefix_size-len(head_left):prefix_size] == head_left
+assert out[-tail_size:-tail_size+len(tail_right)] == tail_right
+assert len(tail) == tail_size
+if stream == "stdout":
+    assert out.count(end) == 14000
+    sys.stdout.buffer.write(out)
+    sys.stderr.buffer.write(sibling)
+else:
+    sys.stdout.buffer.write(sibling)
+    sys.stderr.buffer.write(out)
+if sys.argv[1:] == ["timeout"]:
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.close(2 if stream == "stdout" else 1)
+    signal.pause()
+sys.exit(101)
+"#;
+
+#[cfg(unix)]
+fn split_stream_policy() -> Value {
+    let mut pii = email_pii();
+    pii["recognizers"].as_array_mut().unwrap().push(json!({
+        "id":"split_case","kind":"regex","action":"redact",
+        "pattern":"CANARY_(HEAD_LEFTHEAD_RIGHT|TAIL_LEFTTAIL_RIGHT)|TIMEOUT_PARTIAL_END"
+    }));
+    pii
+}
+
+#[cfg(unix)]
+fn assert_only_stream_omission(feedback: &str, stream: &str) {
+    let (header, body) = feedback.split_once("\nstdout:\n").expect("stdout section");
+    let (stdout, stderr) = body.split_once("\nstderr:\n").expect("stderr section");
+    let suppressed = if stream == "stdout" { stdout } else { stderr };
+    let mut lines = suppressed.lines().filter(|line| !line.trim().is_empty());
+    if let Some(omission) = lines.next() {
+        assert!(omission.contains("omitt"), "{feedback}");
+        assert!(lines.next().is_none(), "{feedback}");
+    } else {
+        assert!(
+            header
+                .lines()
+                .any(|line| line.contains(stream) && line.contains("omitt")),
+            "{feedback}"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn inspect_split_stream(cwd: &Path, stream: &str) {
+    std::fs::write(cwd.join("stream.txt"), stream).unwrap();
+    let prefix = cargo_with_middleware(
+        cwd,
+        "/usr/bin/python3 split.py",
+        SPLIT_PIPE_RENDER_CAP,
+        None,
+    );
+    prefix.require_success();
+    let output = tool_result(&prefix.requests[1], "cargo-check");
+    assert!(output.contains("retained-prefix") && output.contains("CANARY_HEAD_LEFT"));
+    assert!(output.contains("sibling-canary@example.test"));
+    assert!(output.contains("routine_fixture_case"));
+
+    for command in ["/usr/bin/python3 split.py", "cargo test"] {
+        let protected = cargo_with_middleware(
+            cwd,
+            command,
+            SPLIT_PIPE_RENDER_CAP,
+            Some(split_stream_policy()),
+        );
+        protected.require_success();
+        let output = tool_result(&protected.requests[1], "cargo-check");
+        let completed = protected.events("tool_call_recorded");
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0]["call_id"], "cargo-check");
+        let excerpt = completed[0]["output_excerpt"].as_str().unwrap();
+        for feedback in [output, excerpt] {
+            assert!(feedback.contains("complete-sibling [REDACTED:EMAIL]"));
+            assert!(
+                feedback.lines().any(|line| line == "exit_code: 101"),
+                "{feedback}"
+            );
+            assert!(
+                feedback
+                    .lines()
+                    .any(|line| line.contains(stream) && line.contains("omitt")),
+                "missing {stream} omission metadata in {feedback}"
+            );
+            assert_only_stream_omission(feedback, stream);
+        }
+        protected.excludes(&[
+            "CANARY_HEAD_LEFT",
+            "HEAD_RIGHT",
+            "CANARY_TAIL_LEFT",
+            "TAIL_RIGHT",
+            "retained-prefix",
+            "routine_fixture_case",
+            "projection-tail-evidence",
+            "running 14001 tests",
+            "stderr-fixture-routine-row",
+            "sibling-canary@example.test",
+        ]);
+    }
+
+    assert_split_stream_projects_without_privacy(cwd);
+}
+
+#[cfg(unix)]
+fn assert_split_stream_projects_without_privacy(cwd: &Path) {
+    let projection = cargo_with_middleware(cwd, "cargo test", 1000, None);
+    projection.require_success();
+    let output = tool_result(&projection.requests[1], "cargo-check");
+    assert!(output.contains("projection-tail-evidence"), "{output}");
+    assert!(output.contains("tests/split_pipe.rs:73:5"), "{output}");
+    assert!(
+        output.contains("partial boundary lines excluded"),
+        "{output}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn bash_suppresses_real_incomplete_streams_with_and_without_projection() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("split.py"), SPLIT_BASH_FIXTURE).unwrap();
+    write_bash_fixture_executable(dir.path(), "cargo", SPLIT_BASH_FIXTURE);
+    for stream in ["stdout", "stderr"] {
+        inspect_split_stream(dir.path(), stream);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn bash_timeout_suppresses_the_incomplete_stream_and_keeps_its_complete_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("split.py"), SPLIT_BASH_FIXTURE).unwrap();
+    std::fs::write(dir.path().join("stream.txt"), "stdout").unwrap();
+    for (mode, row, partial) in [
+        ("timeout", "running 14001 tests", "CANARY_HEAD_LEFT"),
+        (
+            "short-timeout",
+            "ordinary-short-timeout-row",
+            "TIMEOUT_PARTIAL",
+        ),
+    ] {
+        for protect in [false, true] {
+            let upstream = Upstream::start();
+            let mut plan = spec(&upstream.url, &["Bash"]);
+            plan["agents"]["a"]["policy"]["max_tool_output_bytes"] = json!(SPLIT_PIPE_RENDER_CAP);
+            if protect {
+                plan["middleware"]["pii"] = split_stream_policy();
+            }
+            let result = run(
+                upstream,
+                &plan,
+                vec![
+                    tool(
+                        "timed-out",
+                        "Bash",
+                        &json!({"command":format!("exec /usr/bin/python3 split.py {mode}"),"timeout_secs":2}),
+                    ),
+                    text("done", 4, 2),
+                ],
+                dir.path(),
+            );
+            result.require_success();
+            assert_bash_timeout_feedback(&result, protect, row, partial);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn assert_bash_timeout_feedback(result: &Run, protect: bool, row: &str, partial: &str) {
+    assert_eq!(result.requests.len(), 2);
+    assert!(
+        result
+            .stderr
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|record| {
+                record["fields"]["tool.name"] == "Bash"
+                    && record["fields"]["error.kind"] == "timeout"
+            })
+    );
+    let output = tool_result(&result.requests[1], "timed-out");
+    let recorded = result.events("tool_call_recorded");
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0]["call_id"], "timed-out");
+    let excerpt = recorded[0]["output_excerpt"].as_str().unwrap();
+    for feedback in [output, excerpt] {
+        assert!(feedback.contains("timed out"), "{feedback}");
+        if protect {
+            assert!(
+                feedback.contains("stdout") && feedback.contains("omitt"),
+                "{feedback}"
+            );
+            assert!(
+                feedback.contains("complete-sibling [REDACTED:EMAIL]"),
+                "{feedback}"
+            );
+            assert_only_stream_omission(feedback, "stdout");
+        } else {
+            assert!(feedback.contains(row));
+            assert!(feedback.contains(partial));
+            assert!(feedback.contains("complete-sibling sibling-canary@example.test"));
+        }
+    }
+    if protect {
+        result.excludes(&[
+            "CANARY_HEAD_LEFT",
+            "HEAD_RIGHT",
+            "CANARY_TAIL_LEFT",
+            "TAIL_RIGHT",
+            "retained-prefix",
+            "routine_fixture_case",
+            "projection-tail-evidence",
+            row,
+            partial,
+            "sibling-canary@example.test",
+        ]);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn privacy_refuses_unsafe_executable_arg_before_child_effect() {
+    const RAW: &str = "mutation@example.test";
+    for (protect, payload) in [(false, RAW), (true, "clean"), (true, RAW)] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &["Bash"]);
+        if protect {
+            plan["middleware"]["pii"] = email_pii();
+        }
+        let command = format!("printf '%s\\n' '{payload}' > effect-marker");
+        let result = run(
+            upstream,
+            &plan,
+            vec![
+                tool("unsafe", "Bash", &json!({"command":command})),
+                text("done", 4, 2),
+            ],
+            dir.path(),
+        );
+        let marker = dir.path().join("effect-marker");
+        if protect && payload == RAW {
+            assert!(!marker.exists());
+            assert_eq!(result.requests.len(), 1);
+            assert!(result.events("tool_call_recorded").is_empty());
+            assert!(!result.stderr.contains("invoking shell command"));
+            result.require_privacy_failure();
+            result.excludes(&[RAW]);
+        } else {
+            result.require_success();
+            assert_eq!(result.requests.len(), 2);
+            assert_eq!(
+                std::fs::read_to_string(marker).unwrap(),
+                format!("{payload}\n")
+            );
+            assert!(tool_result(&result.requests[1], "unsafe").contains("exit_code: 0"));
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn privacy_refuses_a_matched_bash_cwd_before_child_effect() {
+    const RAW: &str = "private-bash-cwd@example.test";
+    for (protect, cwd) in [(false, RAW), (true, "clean-cwd"), (true, RAW)] {
+        let dir = tempfile::tempdir().unwrap();
+        for target in [RAW, "clean-cwd", "[REDACTED:EMAIL]"] {
+            std::fs::create_dir(dir.path().join(target)).unwrap();
+        }
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &["Bash"]);
+        plan["agents"]["a"]["policy"]["roots"] = json!([dir.path()]);
+        plan["agents"]["a"]["policy"]["unconfined_shell"] = json!(true);
+        if protect {
+            plan["middleware"]["pii"] = email_pii();
+        }
+        let result = run(
+            upstream,
+            &plan,
+            vec![
+                tool(
+                    "private-cwd",
+                    "Bash",
+                    &json!({"command":": > effect-marker","cwd":cwd}),
+                ),
+                text("done", 4, 2),
+            ],
+            dir.path(),
+        );
+        if protect && cwd == RAW {
+            result.require_privacy_failure();
+            assert_eq!(result.requests.len(), 1);
+            assert!(result.events("tool_call_recorded").is_empty());
+            assert!(!result.stderr.contains("invoking shell command"));
+            for target in ["", RAW, "clean-cwd", "[REDACTED:EMAIL]"] {
+                assert!(!dir.path().join(target).join("effect-marker").exists());
+            }
+            result.excludes(&[RAW]);
+        } else {
+            result.require_success();
+            assert_eq!(result.requests.len(), 2);
+            assert!(dir.path().join(cwd).join("effect-marker").is_file());
+            assert!(tool_result(&result.requests[1], "private-cwd").contains("exit_code: 0"));
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn configured_secret_stays_redacted_in_tool_output_with_and_without_pii() {
+    const EMAIL: &str = "result-neighbor@example.test";
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("synthetic-result.txt"),
+        format!("safe prefix {FIXTURE_SECRET} safe suffix\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("synthetic-stderr.txt"),
+        format!("safe email prefix {EMAIL} safe email suffix\n"),
+    )
+    .unwrap();
+    for privacy_enabled in [false, true] {
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &["Bash"]);
+        plan["agents"]["a"]["headers"]["x-fixture-credential"] = json!(FIXTURE_SECRET);
+        if privacy_enabled {
+            plan["middleware"]["pii"] = email_pii();
+        }
+        let result = run_with_options(
+            upstream,
+            &plan,
+            vec![
+                tool(
+                    "secret-output",
+                    "Bash",
+                    &json!({"command":"/bin/cat synthetic-result.txt && /bin/cat synthetic-stderr.txt >&2"}),
+                ),
+                text("done", 4, 2),
+            ],
+            dir.path(),
+            RunOptions {
+                excerpt_bytes: 56,
+                ..RunOptions::default()
+            },
+        );
+        result.require_success();
+        assert_eq!(result.requests.len(), 2);
+        let history = tool_result(&result.requests[1], "secret-output");
+        let excerpt = result.events("tool_call_recorded")[0]["output_excerpt"]
+            .as_str()
+            .unwrap();
+        assert!(history.contains("safe prefix *** safe suffix"));
+        assert!(excerpt.contains("safe prefix *** safe suffix"));
+        assert!(excerpt.len() <= 56);
+        assert!(result.stderr.contains("shell command finished"));
+        result.excludes(&[FIXTURE_SECRET, "ORNO_SYNTHETIC_"]);
+        if privacy_enabled {
+            assert!(
+                history.contains("stderr:\nsafe email prefix [REDACTED:EMAIL] safe email suffix")
+            );
+            result.excludes(&[EMAIL]);
+        } else {
+            assert!(history.contains(&format!(
+                "stderr:\nsafe email prefix {EMAIL} safe email suffix"
+            )));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn schema_rewrite_fixture(dir: &Path, privacy: bool, omit_tool: bool) -> Run {
+    let upstream = Upstream::start();
+    let mut plan = mcp_plan(&upstream.url, dir, "pattern");
+    if privacy {
+        plan["agents"]["a"]["middleware"]["pii"] = email_pii();
+    }
+    if omit_tool {
+        plan["middleware"]["context_budget"] =
+            json!({"window_tokens":1500,"completion_reserve":45,"tools":[]});
+    }
+    run(
+        upstream,
+        &plan,
+        vec![
+            tool(
+                "schema-mutation",
+                "mcp_fake_echo",
+                &json!({"message":"must-match@example.test"}),
+            ),
+            text("done", 4, 2),
+        ],
+        dir,
+    )
+}
+
+#[test]
+#[cfg(unix)]
+fn external_args_must_still_satisfy_schema_after_privacy_transform() {
+    let legacy_dir = tempfile::tempdir().unwrap();
+    let legacy = schema_rewrite_fixture(legacy_dir.path(), false, false);
+    legacy.require_success();
+    let raw = std::fs::read_to_string(legacy_dir.path().join("mcp.jsonl")).unwrap();
+    let args: Value = serde_json::from_str(raw.trim_end()).unwrap();
+    assert_eq!(args["message"], "must-match@example.test");
+    assert_eq!(legacy.events("mcp_tool_call_completed")[0]["ok"], true);
+
+    let dir = tempfile::tempdir().unwrap();
+    let result = schema_rewrite_fixture(dir.path(), true, false);
+    assert_eq!(result.requests.len(), 1);
+    assert_eq!(
+        result.requests[0]["tools"][0]["function"]["parameters"]["properties"]["message"]["pattern"],
+        "@"
+    );
+    assert!(!dir.path().join("mcp.jsonl").exists());
+    result.require_privacy_failure();
+    result.excludes(&["must-match@example.test"]);
+
+    let control_dir = tempfile::tempdir().unwrap();
+    let authorized = schema_rewrite_fixture(control_dir.path(), false, true);
+    authorized.require_success();
+    assert_eq!(authorized.requests.len(), 2);
+    let omitted_dir = tempfile::tempdir().unwrap();
+    let refused = schema_rewrite_fixture(omitted_dir.path(), true, true);
+    for result in [&authorized, &refused] {
+        assert!(
+            result.requests[0]
+                .get("tools")
+                .is_none_or(|tools| tools.as_array().unwrap().is_empty())
+        );
+    }
+    let raw = std::fs::read_to_string(control_dir.path().join("mcp.jsonl")).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(raw.trim_end()).unwrap(), args);
+    assert_eq!(authorized.events("mcp_tool_call_completed")[0]["ok"], true);
+    refused.require_privacy_failure();
+    assert_eq!(refused.requests.len(), 1);
+    assert!(!omitted_dir.path().join("mcp.jsonl").exists());
+    assert!(refused.events("mcp_tool_call_sent").is_empty());
+    assert!(refused.events("mcp_tool_call_completed").is_empty());
+    assert!(refused.events("tool_call_recorded").is_empty());
+    refused.excludes(&["must-match@example.test"]);
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_refuses_a_schema_valid_privacy_mutation_of_a_nested_destination() {
+    const CANARY: &str = "NESTED_DESTINATION_CANARY";
+    // The fixture records this documentation address as data. A literal
+    // skips DNS in the effect gate, and the stdio server never dials it.
+    const FIXTURE_URL: &str = "https://[3fff::42]/echo";
+    for (protect, sensitive, deny_domain) in [
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = mcp_plan(&upstream.url, dir.path(), "nested_target");
+        if protect {
+            plan["middleware"]["pii"] = json!({"recognizers":[{
+                "id":"nested_destination","kind":"regex","pattern":CANARY,"action":"redact"
+            }]});
+        }
+        if deny_domain {
+            plan["agents"]["a"]["policy"]["blocked_domains"] = json!(["[3fff::42]"]);
+        }
+        let endpoint = if sensitive {
+            format!("{FIXTURE_URL}?synthetic={CANARY}")
+        } else {
+            FIXTURE_URL.to_owned()
+        };
+        let args =
+            json!({"message":"keep this message","route":{"targets":[{"endpoint":endpoint}]}});
+        let result = run(
+            upstream,
+            &plan,
+            vec![
+                tool("nested-destination", "mcp_fake_echo", &args),
+                text("done", 4, 2),
+            ],
+            dir.path(),
+        );
+        let schema = &result.requests[0]["tools"][0]["function"]["parameters"];
+        assert_eq!(
+            schema["properties"]["route"]["properties"]["targets"]["items"]["properties"]["endpoint"],
+            json!({"type":"string"})
+        );
+        let received = dir.path().join("mcp.jsonl");
+        if protect && sensitive {
+            result.require_privacy_failure();
+            assert_eq!(result.requests.len(), 1);
+            assert!(result.events("mcp_tool_call_sent").is_empty());
+            assert!(result.events("mcp_tool_call_completed").is_empty());
+            assert!(result.events("tool_call_recorded").is_empty());
+            assert!(!received.exists());
+            result.excludes(&[FIXTURE_URL, CANARY]);
+        } else if deny_domain {
+            assert_mcp_destination_domain_denied(&result, &received);
+        } else {
+            result.require_success();
+            assert_eq!(result.requests.len(), 2);
+            let recorded: Value =
+                serde_json::from_str(&std::fs::read_to_string(received).unwrap()).unwrap();
+            assert_eq!(recorded, args);
+            assert_eq!(result.events("mcp_tool_call_completed")[0]["ok"], true);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn assert_mcp_destination_domain_denied(result: &Run, received: &Path) {
+    result.require_success();
+    assert_eq!(result.requests.len(), 2);
+    assert!(!received.exists());
+    assert!(result.events("mcp_tool_call_sent").is_empty());
+    assert!(result.events("mcp_tool_call_completed").is_empty());
+    let [denied]: [&Value; 1] = result.events("tool_denied").try_into().unwrap();
+    assert_eq!(denied["tool_name"], "mcp.fake.echo");
+    assert_eq!(denied["reason"], "blocked_domains contains `[3fff::42]`");
+    assert_eq!(
+        tool_result(&result.requests[1], "nested-destination"),
+        "denied: tool `mcp.fake.echo` blocked by blocked_domains contains `[3fff::42]`"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_refuses_a_provider_call_id_matched_by_active_privacy() {
+    const CALL_ID: &str = "call_u8_private_68104";
+    let args = json!({"message":"keep this message"});
+    for protect in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = mcp_plan(&upstream.url, dir.path(), "success");
+        if protect {
+            plan["agents"]["a"]["middleware"]["pii"] = json!({"recognizers":[{
+                "id":"private_call_id","kind":"regex",
+                "pattern":"^call_u8_private_[0-9]+$","action":"redact"
+            }]});
+        }
+        let result = run(
+            upstream,
+            &plan,
+            vec![tool(CALL_ID, "mcp_fake_echo", &args), text("done", 4, 2)],
+            dir.path(),
+        );
+        let received = dir.path().join("mcp.jsonl");
+        let sent = result.events("mcp_tool_call_sent");
+        let completed = result.events("mcp_tool_call_completed");
+        let recorded = result.events("tool_call_recorded");
+        if protect {
+            result.require_privacy_failure();
+            assert_eq!(result.requests.len(), 1);
+            assert!(!received.exists());
+            assert!(sent.is_empty() && completed.is_empty() && recorded.is_empty());
+            result.excludes(&[CALL_ID]);
+        } else {
+            result.require_success();
+            assert_eq!(result.requests.len(), 2);
+            let invocation: Value =
+                serde_json::from_str(&std::fs::read_to_string(received).unwrap()).unwrap();
+            assert_eq!(invocation, args);
+            assert_eq!(sent[0]["call_id"], CALL_ID);
+            assert_eq!(completed[0]["call_id"], CALL_ID);
+            assert_eq!(completed[0]["ok"], true);
+            assert_eq!(recorded[0]["call_id"], CALL_ID);
+            assert_eq!(
+                tool_history_wire_order(&result.requests[1]),
+                [("call", CALL_ID), ("result", CALL_ID)]
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_field_rule_redacts_or_blocks_plain_arguments_before_invocation() {
+    const CANARY: &str = "PRIVATE FIXTURE FIELD VALUE";
+    let args = json!({
+        "message":"retain this message",
+        "details":{"private_id":CANARY,"label":"keep"}
+    });
+    for action in [None, Some("redact"), Some("block")] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = mcp_plan(&upstream.url, dir.path(), "success");
+        if let Some(action) = action {
+            plan["middleware"]["pii"] = json!({"fields":[{
+                "id":"private_id","pointer":"/details/private_id","action":action
+            }]});
+        }
+        let result = run(
+            upstream,
+            &plan,
+            vec![
+                tool("field-rule", "mcp_fake_echo", &args),
+                text("done", 4, 2),
+            ],
+            dir.path(),
+        );
+        let received_args = dir.path().join("mcp.jsonl");
+        if action == Some("block") {
+            result.require_privacy_failure();
+            assert_eq!(result.requests.len(), 1);
+            assert!(!received_args.exists());
+            assert!(result.events("mcp_tool_call_sent").is_empty());
+        } else {
+            result.require_success();
+            assert_eq!(result.requests.len(), 2);
+            let received = std::fs::read_to_string(received_args).unwrap();
+            let received: Value = serde_json::from_str(received.trim_end()).unwrap();
+            let mut expected = args.clone();
+            if action == Some("redact") {
+                expected["details"]["private_id"] = json!("[REDACTED:FIELD]");
+            }
+            assert_eq!(received, expected);
+        }
+        if action.is_some() {
+            result.excludes(&[CANARY]);
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_field_redaction_refuses_a_schema_valid_non_string_before_dispatch() {
+    const PRIVATE_ID: u64 = 802_468_135_791;
+    let args = json!({"message":"keep this message","details":{"private_id":PRIVATE_ID}});
+    for protect in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = mcp_plan(&upstream.url, dir.path(), "numeric_field");
+        if protect {
+            plan["middleware"]["pii"] = json!({"fields":[{
+                "id":"private_numeric_id","pointer":"/details/private_id","action":"redact"
+            }]});
+        }
+        let result = run(
+            upstream,
+            &plan,
+            vec![
+                tool("numeric-field", "mcp_fake_echo", &args),
+                text("done", 4, 2),
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            result.requests[0]["tools"][0]["function"]["parameters"]["properties"]["details"]["properties"]
+                ["private_id"]["type"],
+            json!(["integer", "string"])
+        );
+        let recorded = dir.path().join("mcp.jsonl");
+        if protect {
+            result.require_privacy_failure();
+            assert_eq!(result.requests.len(), 1);
+            assert!(!recorded.exists());
+            assert!(result.events("mcp_tool_call_sent").is_empty());
+            assert!(result.events("mcp_tool_call_completed").is_empty());
+            assert!(result.events("tool_call_recorded").is_empty());
+            result.excludes(&[&PRIVATE_ID.to_string()]);
+        } else {
+            result.require_success();
+            assert_eq!(result.requests.len(), 2);
+            let payload = std::fs::read_to_string(recorded).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&payload).unwrap(), args);
+            assert_eq!(result.events("mcp_tool_call_completed")[0]["ok"], true);
+        }
+    }
+}
+
+#[test]
+fn private_set_state_key_is_refused_before_dispatch() {
+    const KEY: &str = "state_key_canary";
+    let dir = tempfile::tempdir().unwrap();
+    for protect in [false, true] {
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &["SetState"]);
+        plan["agents"]["a"]["policy"]["allow_context_writes"] = json!(true);
+        if protect {
+            plan["middleware"]["pii"] = json!({"recognizers":[{
+                "id":"state_key","kind":"regex","action":"redact","pattern":KEY
+            }]});
+        }
+        let result = run(
+            upstream,
+            &plan,
+            vec![
+                tool("set-key", "SetState", &json!({"key":KEY,"value":true})),
+                text("done", 4, 2),
+            ],
+            dir.path(),
+        );
+        if protect {
+            result.require_privacy_failure();
+            assert_eq!(result.requests.len(), 1);
+            assert!(result.events("tool_call_recorded").is_empty());
+            result.excludes(&[KEY]);
+        } else {
+            result.require_success();
+            assert_eq!(result.requests.len(), 2);
+            assert_eq!(result.output()["state"], json!({(KEY):true}));
+            assert_eq!(result.events("tool_call_recorded").len(), 1);
+        }
+    }
+}
+
+#[test]
+fn private_set_state_value_is_sanitized_before_settlement() {
+    const EMAIL: &str = "state-value-canary@example.test";
+    let dir = tempfile::tempdir().unwrap();
+    for protect in [false, true] {
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &["SetState"]);
+        plan["agents"]["a"]["policy"]["allow_context_writes"] = json!(true);
+        if protect {
+            plan["middleware"]["pii"] = email_pii();
+        }
+        let result = run(
+            upstream,
+            &plan,
+            vec![
+                tool(
+                    "set-value",
+                    "SetState",
+                    &json!({"key":"contact","value":EMAIL}),
+                ),
+                text("done", 4, 2),
+            ],
+            dir.path(),
+        );
+        result.require_success();
+        assert_eq!(result.requests.len(), 2);
+        let expected = if protect { "[REDACTED:EMAIL]" } else { EMAIL };
+        assert_eq!(result.output()["state"], json!({"contact":expected}));
+        let recorded = result.events("tool_call_recorded");
+        assert_eq!(recorded.len(), 1);
+        assert!(
+            recorded[0]["input_excerpt"]
+                .as_str()
+                .unwrap()
+                .contains(expected)
+        );
+        if protect {
+            result.excludes(&[EMAIL]);
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn literal_git_commands_project_diff_and_status() {
+    let dir = tempfile::tempdir().unwrap();
+    write_bash_fixture_executable(
+        dir.path(),
+        "git",
+        r#"#!/usr/bin/python3
+import sys
+with open("git-invocations", "a") as calls:
+    calls.write(" ".join(sys.argv[1:]) + "\n")
+if sys.argv[1:] == ["diff"]:
+    print("diff --git a/src/lib.rs b/src/lib.rs")
+    print("index 7898192..6178079 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs")
+    print("@@ -12,25 +12,25 @@ fn check()")
+    print(" synthetic unchanged line with a lot of payload\n" * 24, end="")
+    print("-old_assertion();\n+new_assertion();")
+elif sys.argv[1:] == ["status", "--short"]:
+    for i in range(40):
+        print(f" M src/changed_{i}.rs")
+else:
+    sys.exit(64)
+"#,
+    );
+    for (command, marker, evidence) in [
+        (
+            "git diff",
+            "24 context lines omitted",
+            "-old_assertion();\n+new_assertion();",
+        ),
+        (
+            "git status --short",
+            "40 status entries",
+            "src/changed_39.rs",
+        ),
+    ] {
+        let disabled = bash_fixture(dir.path(), command, 2_000, json!({}));
+        let enabled = bash_fixture(dir.path(), command, 2_000, json!({"command_filter":{}}));
+        disabled.require_success();
+        enabled.require_success();
+        let raw = tool_result(&disabled.requests[1], "cargo-check");
+        let projected = tool_result(&enabled.requests[1], "cargo-check");
+        assert!(raw.contains(evidence) && projected.contains(evidence));
+        assert!(!raw.contains(marker), "{raw}");
+        assert!(projected.contains(marker), "{projected}");
+        assert!(projected.len() < raw.len());
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("git-invocations")).unwrap(),
+        "diff\ndiff\nstatus --short\nstatus --short\n"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn unchanged_invalid_mcp_args_never_reach_the_server() {
+    for omit_tool in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = mcp_plan(&upstream.url, dir.path(), "pattern");
+        plan["agents"]["a"]["middleware"]["pii"] = email_pii();
+        if omit_tool {
+            plan["middleware"]["context_budget"] =
+                json!({"window_tokens":1500,"completion_reserve":45,"tools":[]});
+        }
+        let result = run(
+            upstream,
+            &plan,
+            vec![tool(
+                "schema-check",
+                "mcp_fake_echo",
+                &json!({"message":"missing-at-sign"}),
+            )],
+            dir.path(),
+        );
+        assert_eq!(result.requests.len(), 1);
+        let schemas = result.requests[0].get("tools").and_then(Value::as_array);
+        if omit_tool {
+            assert!(schemas.is_none_or(Vec::is_empty));
+        } else {
+            assert_eq!(
+                schemas.unwrap()[0]["function"]["parameters"]["properties"]["message"]["pattern"],
+                "@"
+            );
+        }
+        assert!(!result.status.success());
+        let failed = &result.events("node_finished")[0]["failure"];
+        assert_eq!(failed["kind"], "executor_error");
+        let reason = failed["error"].as_str().unwrap();
+        assert!(
+            reason.contains("tool `mcp_fake_echo` arguments failed to parse:"),
+            "{reason}"
+        );
+        assert!(reason.contains("schema"), "{reason}");
+        assert!(result.events("mcp_tool_call_sent").is_empty());
+        assert!(result.events("mcp_tool_call_completed").is_empty());
+        assert!(result.events("tool_call_recorded").is_empty());
+        assert!(!dir.path().join("mcp.jsonl").exists());
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn bash_masks_configured_secret_before_classifying_cargo_rows() {
+    const SECRET: &str = "Compiling fixture_sensitive_credential";
+    let dir = tempfile::tempdir().unwrap();
+    write_bash_fixture_executable(
+        dir.path(),
+        "cargo",
+        r#"#!/usr/bin/python3
+import sys
+assert sys.argv[1:] == ["test"]
+print("running 1 test\ntest fixture::passes ... ok")
+print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s")
+for i in range(16):
+    print(f"   Compiling ordinary_fixture_{i} v0.1.0", file=sys.stderr)
+print("   Compiling fixture_sensitive_credential v7.692.17", file=sys.stderr)
+print("    Finished fixture", file=sys.stderr)
+"#,
+    );
+    for configured in [false, true] {
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &["Bash"]);
+        plan["middleware"]["command_filter"] = json!({});
+        if configured {
+            plan["agents"]["a"]["headers"]["x-fixture-credential"] = json!(SECRET);
+        }
+        let result = run_with_options(
+            upstream,
+            &plan,
+            vec![
+                tool("compile", "Bash", &json!({"command":"cargo test"})),
+                text("done", 4, 2),
+            ],
+            dir.path(),
+            RunOptions {
+                fixture_path: Some(dir.path()),
+                ..RunOptions::default()
+            },
+        );
+        result.require_success();
+        assert_eq!(result.requests.len(), 2);
+        let paired = tool_result(&result.requests[1], "compile");
+        let recorded = result.events("tool_call_recorded");
+        assert_eq!(recorded[0]["call_id"], "compile");
+        let excerpt = recorded[0]["output_excerpt"].as_str().unwrap();
+        for feedback in [paired, excerpt] {
+            assert!(feedback.contains("Finished fixture"), "{feedback}");
+            if configured {
+                assert!(feedback.contains("*** v7.692.17"), "{feedback}");
+                assert!(
+                    feedback.contains("[16 compilation progress rows omitted]"),
+                    "{feedback}"
+                );
+            } else {
+                assert!(!feedback.contains("v7.692.17"), "{feedback}");
+                assert!(
+                    feedback.contains("[17 compilation progress rows omitted]"),
+                    "{feedback}"
+                );
+            }
+        }
+        result.excludes(&[SECRET, "fixture_sensitive_credential"]);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn bash_invocation_diagnostics_hide_configured_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join(FIXTURE_SECRET);
+    std::fs::create_dir(&target).unwrap();
+    let upstream = Upstream::start();
+    let mut plan = spec(&upstream.url, &["Bash"]);
+    plan["agents"]["a"]["headers"]["x-fixture-credential"] = json!(FIXTURE_SECRET);
+    plan["agents"]["a"]["policy"]["roots"] = json!([dir.path()]);
+    plan["agents"]["a"]["policy"]["unconfined_shell"] = json!(true);
+    let result = run(
+        upstream,
+        &plan,
+        vec![
+            tool(
+                "trace-command",
+                "Bash",
+                &json!({"command":format!(": '{FIXTURE_SECRET}' > trace-marker"),"cwd":FIXTURE_SECRET}),
+            ),
+            text("done", 4, 2),
+        ],
+        dir.path(),
+    );
+    result.require_success();
+    assert_eq!(result.requests.len(), 2);
+    assert!(tool_result(&result.requests[1], "trace-command").contains("exit_code: 0"));
+    assert!(target.join("trace-marker").is_file());
+    assert!(result.stderr.contains("invoking shell command"));
+    let recorded = result.events("tool_call_recorded");
+    assert_eq!(recorded[0]["call_id"], "trace-command");
+    assert!(
+        recorded[0]["input_excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("***")
+    );
+    result.excludes(&[FIXTURE_SECRET]);
+}
+
+#[test]
+#[cfg(unix)]
+fn bash_redacts_complete_stdout_before_bounding_the_event() {
+    const RAW: &str = "ordinary-output-canary-section-long@example.test";
+    const FRAGMENT: &str = "ordinary-output-canary";
+    const CAP: u32 = 56;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("output.txt"), format!("safe {RAW} end")).unwrap();
+    for protect in [false, true] {
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &["Bash"]);
+        if protect {
+            plan["middleware"]["pii"] = email_pii();
+        }
+        let result = run_with_options(
+            upstream,
+            &plan,
+            vec![
+                tool("stdout", "Bash", &json!({"command":"/bin/cat output.txt"})),
+                text("done", 4, 2),
+            ],
+            dir.path(),
+            RunOptions {
+                excerpt_bytes: CAP,
+                ..RunOptions::default()
+            },
+        );
+        result.require_success();
+        assert_eq!(result.requests.len(), 2);
+        let paired = tool_result(&result.requests[1], "stdout");
+        let recorded = result.events("tool_call_recorded");
+        assert_eq!(recorded[0]["call_id"], "stdout");
+        let excerpt = recorded[0]["output_excerpt"].as_str().unwrap();
+        assert!(excerpt.len() <= CAP as usize);
+        if protect {
+            for feedback in [paired, excerpt] {
+                assert!(feedback.contains("safe [REDACTED:EMAIL] end"), "{feedback}");
+            }
+            result.excludes(&[FRAGMENT]);
+        } else {
+            assert!(paired.contains(RAW), "{paired}");
+            assert!(excerpt.contains(FRAGMENT), "{excerpt}");
+            assert!(!excerpt.contains(RAW), "{excerpt}");
+            assert!(excerpt.ends_with('…'), "{excerpt}");
+        }
+    }
 }

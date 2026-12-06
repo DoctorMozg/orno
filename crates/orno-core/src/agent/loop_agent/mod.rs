@@ -153,7 +153,7 @@ impl LoopAgent {
     pub(super) fn safe_diagnostic(&self, middleware: &ResolvedMiddleware, text: &str) -> String {
         let mut safe = text.to_owned();
         if self.protect_text(middleware, &mut safe).is_ok() {
-            safe
+            self.config.redactor.redact(&safe).into_owned()
         } else {
             String::new()
         }

@@ -3,17 +3,16 @@
 //! Effect-based denials are non-terminal: the denial string goes back
 //! to the model as a `ToolResult` and the loop continues.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use serde_json::Value;
 
 use crate::error::{AgentError, ToolError};
 use crate::events::Event;
 use crate::llm::OrnoChatToolCall;
-use crate::pipeline::AgentPolicy;
+use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
+use crate::pipeline::{AgentPolicy, OnParseError};
 use crate::tool::net_guard::{DomainRules, DomainVerdict, is_blocked_ip, literal_ip};
-use crate::tool::{ToolEffect, ToolHandler, ToolInvocation, WebFetchHandler};
+use crate::tool::{JAILED_BUILTINS, ToolEffect, ToolHandler, ToolInvocation, WebFetchHandler};
 
 use super::{LoopAgent, SUBAGENT_PREFIX};
 
@@ -35,10 +34,7 @@ fn extract_network_urls(args: &Value) -> Vec<reqwest::Url> {
 fn collect_urls(value: &Value, key: Option<&str>, out: &mut Vec<reqwest::Url>) {
     match value {
         Value::String(s) => {
-            if let Ok(url) = reqwest::Url::parse(s)
-                && (matches!(url.scheme(), "http" | "https")
-                    || key.is_some_and(|k| URL_KEYS.contains(&k)))
-            {
+            if let Some(url) = network_url(s, key) {
                 out.push(url);
             }
         },
@@ -48,12 +44,105 @@ fn collect_urls(value: &Value, key: Option<&str>, out: &mut Vec<reqwest::Url>) {
     }
 }
 
+fn network_url(value: &str, key: Option<&str>) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(value).ok()?;
+    (matches!(url.scheme(), "http" | "https") || key.is_some_and(|k| URL_KEYS.contains(&k)))
+        .then_some(url)
+}
+
 /// One model-issued tool call with everything the policy gate needs.
 pub(super) struct ToolCall<'a> {
-    pub(super) handler: &'a Arc<dyn ToolHandler>,
+    pub(super) handler: &'a dyn ToolHandler,
     pub(super) tool_call: &'a OrnoChatToolCall,
     pub(super) policy: &'a AgentPolicy,
-    pub(super) wire_to_declared: &'a HashMap<String, String>,
+    pub(super) middleware: &'a ResolvedMiddleware,
+    pub(super) model_cap: usize,
+}
+
+pub(super) struct ToolFeedback {
+    pub(super) call: OrnoChatToolCall,
+    pub(super) content: String,
+}
+
+fn protected_arguments(handler: &dyn ToolHandler, args: &Value) -> Vec<String> {
+    let name = handler.name();
+    let fields: &[&str] = match name {
+        "Bash" => &["/command", "/cwd"],
+        "SetState" => &["/key"],
+        "Glob" => &["/path", "/pattern"],
+        "Grep" => &["/path", "/glob"],
+        name if JAILED_BUILTINS.contains(&name) => &["/path"],
+        _ => &[],
+    };
+    let mut pointers = fields.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let network = handler.effect().requires_network() && !name.starts_with(SUBAGENT_PREFIX);
+    let remote_paths = name.starts_with("mcp.");
+    if network || remote_paths {
+        collect_targets(args, "", None, (network, remote_paths), &mut pointers);
+    }
+    pointers
+}
+
+fn collect_targets(
+    value: &Value,
+    pointer: &str,
+    key: Option<&str>,
+    effects: (bool, bool),
+    pointers: &mut Vec<String>,
+) {
+    let (network, remote_paths) = effects;
+    let target_key = key.is_some_and(|key| {
+        (network && URL_KEYS.contains(&key))
+            || (remote_paths && matches!(key, "path" | "paths" | "cwd" | "directory"))
+    });
+    if target_key
+        || (network
+            && value
+                .as_str()
+                .is_some_and(|text| network_url(text, key).is_some()))
+    {
+        pointers.push(pointer.to_owned());
+        return;
+    }
+    match value {
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                collect_targets(item, &format!("{pointer}/{index}"), key, effects, pointers);
+            }
+        },
+        Value::Object(entries) => {
+            for (key, item) in entries {
+                let token = key.replace('~', "~0").replace('/', "~1");
+                collect_targets(
+                    item,
+                    &format!("{pointer}/{token}"),
+                    Some(key),
+                    effects,
+                    pointers,
+                );
+            }
+        },
+        _ => {},
+    }
+}
+
+fn args_schema_error(name: &str, message: &str) -> AgentError {
+    AgentError::Tool {
+        name: name.to_owned(),
+        source: ToolError::InvalidArgs {
+            name: name.to_owned(),
+            message: message.to_owned(),
+        },
+    }
+}
+
+fn privacy_refusal(reason: BlockReason) -> AgentError {
+    AgentError::PrivacyBlocked {
+        decision: Decision {
+            disposition: Disposition::Blocked(reason),
+            rules: Vec::new(),
+        },
+    }
 }
 
 /// Why the policy flags forbid `effect`, or `None` when it may run.
@@ -91,79 +180,35 @@ fn recoverable_feedback(tool: &str, err: &ToolError) -> String {
 }
 
 impl LoopAgent {
-    /// Emit a `ToolDenied` event and return the denial string fed back
-    /// to the model. `tool_name` is the wire-form name the LLM called
-    /// (dotted declared names are sanitized to underscores at the schema
-    /// boundary — see `wire_name` in `mod.rs`); `wire_to_declared`
-    /// reverse-translates so both the emitted `tool_name` and the
-    /// "denied: tool `<name>` blocked by …" text use the declared form
-    /// operators wrote in their pipeline. Builtins map to themselves
-    /// because their declared names are already wire-safe.
-    async fn deny(
-        &self,
-        inv: &ToolInvocation<'_>,
-        tool_name: &str,
-        reason: String,
-        wire_to_declared: &HashMap<String, String>,
-    ) -> String {
-        let declared = wire_to_declared
-            .get(tool_name)
-            .map_or(tool_name, String::as_str);
+    /// Emit the ordinary policy denial using the declared tool name.
+    async fn deny(&self, inv: &ToolInvocation<'_>, declared: &str, reason: &str) -> String {
         self.config
             .sink
             .record(Event::ToolDenied {
                 run_id: inv.run_id.to_string(),
                 node_id: inv.node_id.to_string(),
                 tool_name: declared.to_string(),
-                reason: reason.clone(),
+                reason: reason.to_owned(),
             })
             .await;
         format!("denied: tool `{declared}` blocked by {reason}")
     }
 
-    /// Apply the domain/SSRF gate for any network-reaching tool call.
-    /// Called from both [`ToolEffect::Network`] and
-    /// [`ToolEffect::MutationsAndNetwork`] arms so domain policy is
-    /// consistently enforced for all network tools, including MCP tools.
-    /// Returns `Some(denial)` when the request should be denied (the
-    /// caller feeds the string back to the model as a `ToolResult`),
-    /// or `None` to allow the call through.
-    async fn gate_network_url(
-        &self,
-        call: &ToolCall<'_>,
-        inv: &ToolInvocation<'_>,
-    ) -> Option<String> {
-        let ToolCall {
-            tool_call,
-            policy,
-            wire_to_declared,
-            ..
-        } = *call;
-        // A subagent's arguments are a prompt, not a destination; its own
-        // loop gates whatever it calls.
-        if wire_to_declared
-            .get(&tool_call.fn_name)
-            .is_some_and(|n| n.starts_with(SUBAGENT_PREFIX))
-        {
+    async fn gate_network_urls(&self, call: &ToolCall<'_>, args: &Value) -> Option<String> {
+        let name = call.handler.name();
+        // A subagent's arguments describe a task. Its own loop gates its effects.
+        if !call.handler.effect().requires_network() || name.starts_with(SUBAGENT_PREFIX) {
             return None;
         }
-        // Egress with no allowlist means every domain not in
-        // `blocked_domains` is reachable — surface this so an
-        // operator who forgot to populate the allowlist sees it.
-        if policy.allowed_domains.is_empty() {
+        if call.policy.allowed_domains.is_empty() {
             tracing::warn!(
-                tool.name = %tool_call.fn_name,
+                tool.name = %name,
                 "allow_network=true but allowed_domains is empty; every non-blocked domain is reachable",
             );
         }
-        // Missing/unparsable URLs fall through to the handler, which
-        // produces its own error; it cannot reach the network without one.
-        for url in extract_network_urls(&tool_call.fn_arguments) {
-            if let Some(reason) = self.url_denial(&url, policy).await {
-                return Some(
-                    self.deny(inv, &tool_call.fn_name, reason, wire_to_declared)
-                        .await,
-                );
+        for url in extract_network_urls(args) {
+            if let Some(reason) = self.url_denial(&url, call).await {
+                return Some(reason);
             }
         }
         None
@@ -171,7 +216,8 @@ impl LoopAgent {
 
     /// Why `url` must not be requested under `policy`, or `None` when it
     /// may proceed.
-    async fn url_denial(&self, url: &reqwest::Url, policy: &AgentPolicy) -> Option<String> {
+    async fn url_denial(&self, url: &reqwest::Url, call: &ToolCall<'_>) -> Option<String> {
+        let policy = call.policy;
         let scheme = url.scheme();
         if scheme != "http" && scheme != "https" {
             return Some(format!(
@@ -213,99 +259,197 @@ impl LoopAgent {
                 .map(|ip| format!("host `{host}` resolved to blocked IP `{ip}`")),
             Err(e) if verdict == DomainVerdict::Allowlisted => {
                 tracing::warn!(
-                    net.host = %host,
-                    error = %e,
+                    net.host = %self.safe_diagnostic(call.middleware, host),
+                    error = %self.safe_diagnostic(call.middleware, &e.to_string()),
                     "DNS resolution failed for allowlisted host; allowing request",
                 );
                 None
             },
             Err(e) => {
-                tracing::warn!(net.host = %host, error = %e, "DNS resolution failed; denying request");
+                tracing::warn!(
+                    net.host = %self.safe_diagnostic(call.middleware, host),
+                    error = %self.safe_diagnostic(call.middleware, &e.to_string()),
+                    "DNS resolution failed; denying request",
+                );
                 Some(format!("DNS resolution failed for host `{host}`: {e}"))
             },
         }
     }
 
-    /// Apply the effect-based policy gate and invoke the handler. Policy
-    /// denials and recoverable handler errors ([`ToolError::is_recoverable`])
-    /// are fed back to the model as the tool result; any other handler
-    /// error terminates the loop via [`AgentError::Tool`].
+    pub(super) fn protect_denied_arguments(
+        &self,
+        middleware: &ResolvedMiddleware,
+        args: &mut Value,
+    ) {
+        if self
+            .apply_privacy(middleware, Payload::Json(args), Boundary::Content)
+            .is_err()
+        {
+            *args = Value::Object(serde_json::Map::new());
+        }
+        self.config.redactor.redact_json(args);
+    }
+
+    fn prepare_arguments(&self, call: &ToolCall<'_>, args: &mut Value) -> Result<(), AgentError> {
+        let name = call.handler.name();
+        let mcp = name.starts_with("mcp.");
+        let pii = call.middleware.pii.is_some();
+        // Legacy Bash needs the original executable text and cwd. Its
+        // recorded arguments and diagnostics still use the credential redactor.
+        if !pii && name == "Bash" {
+            return Ok(());
+        }
+
+        let secret_candidate = (!pii && !self.config.redactor.is_noop())
+            .then(|| {
+                let mut candidate = args.clone();
+                self.config.redactor.redact_json(&mut candidate);
+                candidate
+            })
+            .filter(|candidate| candidate != args);
+        if !pii && !mcp && secret_candidate.is_none() {
+            return Ok(());
+        }
+
+        // The handler's full declaration is authoritative even if tool selection
+        // omitted it from the provider request.
+        let wire_name = &call.tool_call.fn_name;
+        let validator = jsonschema::validator_for(&call.handler.schema())
+            .map_err(|_| args_schema_error(wire_name, "tool has an invalid argument schema"))?;
+        let protected = protected_arguments(call.handler, args);
+        let is_valid = |value: &Value| validator.is_valid(value);
+        if pii {
+            let pointers = protected.iter().map(String::as_str).collect::<Vec<_>>();
+            self.apply_privacy(
+                call.middleware,
+                Payload::Json(args),
+                Boundary::Structured {
+                    protected: &pointers,
+                    is_valid: &is_valid,
+                },
+            )?;
+        } else if let Some(candidate) = secret_candidate {
+            if protected
+                .iter()
+                .any(|path| args.pointer(path) != candidate.pointer(path))
+            {
+                return Err(privacy_refusal(BlockReason::Identity));
+            }
+            if !is_valid(&candidate) {
+                return Err(privacy_refusal(BlockReason::Schema));
+            }
+            *args = candidate;
+        }
+        let original = &call.tool_call.fn_arguments;
+        if args != original
+            && protected_arguments(call.handler, args)
+                .iter()
+                .any(|path| args.pointer(path) != original.pointer(path))
+        {
+            return Err(privacy_refusal(BlockReason::Identity));
+        }
+
+        if mcp && !is_valid(args) {
+            return Err(args_schema_error(
+                wire_name,
+                "arguments do not match the tool schema",
+            ));
+        }
+        Ok(())
+    }
+
     async fn check_policy_and_invoke(
         &self,
         call: &ToolCall<'_>,
         inv: ToolInvocation<'_>,
+        args: &mut Value,
     ) -> Result<String, AgentError> {
-        let tool_call = call.tool_call;
-        if call.handler.name() == "WebFetch"
-            && let Some(url) = tool_call.fn_arguments.get("url").and_then(Value::as_str)
+        let name = call.handler.name();
+        if let Some(reason) = effect_denial(call.handler.effect(), call.policy) {
+            self.protect_denied_arguments(call.middleware, args);
+            return Ok(self.deny(&inv, name, reason).await);
+        }
+        if name == "WebFetch"
+            && let Some(url) = args.get("url").and_then(Value::as_str)
         {
             WebFetchHandler::check_target_privacy(url, &inv)
                 .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
         }
-        let effect = call.handler.effect();
-        if let Some(reason) = effect_denial(effect, call.policy) {
-            return Ok(self
-                .deny(
-                    &inv,
-                    &tool_call.fn_name,
-                    reason.into(),
-                    call.wire_to_declared,
-                )
-                .await);
-        }
-        if matches!(
-            effect,
-            ToolEffect::Network | ToolEffect::MutationsAndNetwork
-        ) && let Some(denial) = self.gate_network_url(call, &inv).await
-        {
-            return Ok(denial);
+        self.prepare_arguments(call, args)?;
+
+        if let Some(reason) = self.gate_network_urls(call, args).await {
+            let safe = self.safe_diagnostic(call.middleware, &reason);
+            let reason = if safe.is_empty() {
+                "network policy"
+            } else {
+                &safe
+            };
+            return Ok(self.deny(&inv, name, reason).await);
         }
 
         match call
             .handler
-            .invoke(inv, tool_call.fn_arguments.clone())
+            .invoke_bounded(inv, args.clone(), call.model_cap)
             .await
         {
             Ok(output) => Ok(output),
             Err(ToolError::PrivacyBlocked { decision }) => {
                 Err(AgentError::PrivacyBlocked { decision })
             },
-            Err(err) if err.is_recoverable() => Ok(recoverable_feedback(&tool_call.fn_name, &err)),
-            Err(source) => Err(AgentError::Tool {
-                name: tool_call.fn_name.clone(),
-                source,
-            }),
+            Err(err) if err.is_recoverable() => Ok(recoverable_feedback(name, &err)),
+            Err(source) => {
+                let source = if let ToolError::Denied { reason } = source {
+                    let reason = self.safe_diagnostic(call.middleware, &reason);
+                    ToolError::Denied { reason }
+                } else {
+                    source
+                };
+                Err(AgentError::Tool {
+                    name: call.tool_call.fn_name.clone(),
+                    source,
+                })
+            },
         }
     }
 
-    /// Run `check_policy_and_invoke` honoring `AgentPolicy.on_parse_error`.
-    /// `RetryOnce` allows one parse-error retry per agent run: the first
-    /// `InvalidArgs` is fed back as a tool result and sets `parse_retry_spent`;
-    /// the second parse error anywhere in the run terminates with
-    /// [`AgentError::ParseFailed`].
+    /// The first invalid argument set can be fed back as a paired result.
+    /// A later invalid call terminates once the configured allowance is spent.
     pub(super) async fn invoke_with_parse_retry(
         &self,
         call: &ToolCall<'_>,
         inv: ToolInvocation<'_>,
         parse_retry_spent: &mut bool,
-    ) -> Result<String, AgentError> {
-        match self.check_policy_and_invoke(call, inv).await {
-            Ok(s) => Ok(s),
+    ) -> Result<ToolFeedback, AgentError> {
+        let mut recorded = call.tool_call.clone();
+        let args = &mut recorded.fn_arguments;
+        let content = match self.check_policy_and_invoke(call, inv, args).await {
+            Ok(content) => content,
             Err(AgentError::Tool {
                 name,
                 source: ToolError::InvalidArgs { message, .. },
-            }) => match call.policy.on_parse_error {
-                crate::pipeline::OnParseError::RetryOnce if !*parse_retry_spent => {
-                    *parse_retry_spent = true;
-                    Ok(format!("tool args invalid: {message}"))
-                },
-                _ => Err(AgentError::ParseFailed {
-                    tool: name,
-                    error: message,
-                }),
+            }) => {
+                let safe = self.safe_diagnostic(call.middleware, &message);
+                let error = if safe.is_empty() {
+                    "invalid arguments".to_owned()
+                } else {
+                    safe
+                };
+                if !matches!(call.policy.on_parse_error, OnParseError::RetryOnce)
+                    || *parse_retry_spent
+                {
+                    return Err(AgentError::ParseFailed { tool: name, error });
+                }
+                *parse_retry_spent = true;
+                self.protect_denied_arguments(call.middleware, args);
+                format!("tool args invalid: {error}")
             },
-            Err(e) => Err(e),
-        }
+            Err(e) => return Err(e),
+        };
+        self.config.redactor.redact_json(args);
+        Ok(ToolFeedback {
+            call: recorded,
+            content,
+        })
     }
 }
 
