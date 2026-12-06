@@ -189,6 +189,11 @@ pub(crate) fn validate_agents(
 ) {
     validate_cost_coverage(agents, errors);
     for (name, config) in agents {
+        config.middleware.validate(
+            &format!("agents.{name}.middleware"),
+            &config.allowed_tools.iter().map(String::as_str),
+            errors,
+        );
         validate_budgets(name, config, errors);
         validate_roots_have_no_parent_dir(name, config, errors);
         validate_jailed_tools_have_roots(name, config, errors);

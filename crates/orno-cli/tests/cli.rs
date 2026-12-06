@@ -157,6 +157,86 @@ fn types_prints_the_orno_module_declarations() {
 }
 
 #[test]
+fn middleware_plan_shows_effective_policy_without_sensitive_rule_values() {
+    let mut parent = agent("openai", &strict_policy());
+    parent["middleware"] = json!({ "compression": false });
+    parent["headers"] = json!({ "Authorization": "private-header-value" });
+    let spec = json!({
+        "budget": budget(),
+        "middleware": {
+            "compression": {},
+            "context_budget": { "window_tokens": 4096, "completion_reserve": 128 },
+            "pii": {
+                "fields": [{ "id": "private-field-id", "pointer": "/private-field-pointer", "action": "block" }],
+                "recognizers": [{ "id": "private-regex-id", "kind": "regex", "pattern": "private-regex-pattern", "action": "redact" }]
+            }
+        },
+        "agents": { "parent": parent, "sibling": agent("openai", &strict_policy()) }
+    });
+    let (_dir, path) = write_script(&[], &spec, "");
+    let plan = || {
+        orno()
+            .args(["plan", &path])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone()
+    };
+    let printed = plan();
+    assert_eq!(printed, plan());
+    let stdout = String::from_utf8(printed).unwrap();
+    assert!(!stdout.contains("private-"));
+    let plan: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        plan["middleware"]["stage_order"],
+        json!([
+            "tool_privacy",
+            "command_filter",
+            "tool_selection",
+            "compression",
+            "request_privacy",
+            "context_budget",
+            "final_egress",
+            "cache_telemetry"
+        ])
+    );
+    let parent = &plan["agents"]["parent"]["middleware"];
+    assert!(parent.get("compression").is_none());
+    assert_eq!(parent["context_budget"]["window_tokens"], 4096);
+    assert_eq!(
+        parent["pii"],
+        json!({ "field_count": 1, "recognizer_count": 1 })
+    );
+    assert_eq!(
+        plan["agents"]["sibling"]["middleware"]["compression"],
+        json!({})
+    );
+}
+
+#[test]
+fn middleware_declarations_are_published_in_schema_and_types() {
+    let schema = orno().arg("schema").assert().success();
+    let schema: Value = serde_json::from_slice(&schema.get_output().stdout).unwrap();
+    assert_eq!(
+        schema["properties"]["middleware"]["$ref"],
+        schema["$defs"]["AgentConfig"]["properties"]["middleware"]["$ref"]
+    );
+    assert!(schema["properties"]["middleware"]["$ref"].is_string());
+    assert_eq!(schema["$defs"]["DisabledMiddleware"]["const"], false);
+    let types = orno().arg("types").assert().success();
+    let types = std::str::from_utf8(&types.get_output().stdout).unwrap();
+    assert_eq!(types, include_str!("../src/orno.d.ts"));
+    assert_eq!(types.matches("middleware?: MiddlewareConfig").count(), 2);
+    let plugins = schema["$defs"]["MiddlewareConfig"]["properties"]
+        .as_object()
+        .unwrap();
+    for plugin in plugins.keys() {
+        assert!(types.contains(&format!("{plugin}?:")));
+    }
+}
+
+#[test]
 fn run_emits_lifecycle_events() {
     let assert = orno_with_dummy_transport()
         .args(["run", "../../examples/hello/pipeline.js"])
