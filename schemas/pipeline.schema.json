@@ -422,6 +422,7 @@
           "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"
         },
         "pointer": {
+          "description": "RFC 6901 JSON Pointer. Runtime validation limits it to 1024 UTF-8 bytes.",
           "type": "string",
           "maxLength": 1024,
           "pattern": "^(?:/(?:[^~/]|~[01])*)*$"
@@ -786,6 +787,7 @@
               "const": "regex"
             },
             "pattern": {
+              "description": "Rust regex. Runtime validation limits it to 512 UTF-8 bytes.",
               "type": "string",
               "maxLength": 512,
               "minLength": 1

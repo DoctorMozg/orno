@@ -30,6 +30,7 @@ pub enum PrivacyAction {
 pub struct FieldRule {
     #[schemars(length(min = 1, max = "MAX_ID_BYTES"), regex(pattern = ID_PATTERN))]
     pub id: String,
+    /// RFC 6901 JSON Pointer. Runtime validation limits it to 1024 UTF-8 bytes.
     #[schemars(
         length(max = "MAX_POINTER_BYTES"),
         regex(pattern = r"^(?:/(?:[^~/]|~[01])*)*$")
@@ -57,6 +58,7 @@ pub enum Recognizer {
         #[schemars(length(min = 1, max = "MAX_ID_BYTES"), regex(pattern = ID_PATTERN))]
         id: String,
         action: PrivacyAction,
+        /// Rust regex. Runtime validation limits it to 512 UTF-8 bytes.
         #[schemars(length(min = 1, max = "MAX_PATTERN_BYTES"))]
         pattern: String,
     },
