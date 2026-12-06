@@ -292,7 +292,12 @@ fn load<'js>(
     let cfg = Object::new(ctx.clone()).map_err(classify)?;
     cfg.set("clock_ms", PLAN_CLOCK_MS).map_err(classify)?;
     cfg.set("rng_seed", PLAN_RNG_SEED).map_err(classify)?;
-    let prelude_out: Object = prelude.call((host.clone(), cfg)).map_err(classify)?;
+    // Keep the class check private to the prelude. JS_IsProxy never runs traps.
+    let is_proxy =
+        Function::new(ctx.clone(), |value: Value<'js>| value.is_proxy()).map_err(classify)?;
+    let prelude_out: Object = prelude
+        .call((host.clone(), cfg, is_proxy))
+        .map_err(classify)?;
     let prelude = Prelude {
         make_ctx: prelude_out.get("makeCtx").map_err(classify)?,
         make_run_ctx: prelude_out.get("makeRunCtx").map_err(classify)?,

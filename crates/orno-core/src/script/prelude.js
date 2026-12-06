@@ -2,40 +2,69 @@
 // timers, fs or process, so this pins the sources of nondeterminism, wires
 // console to the host log, and builds the ctx the pipeline's plan() and run()
 // receive.
-(host, cfg) => {
+(host, cfg, isProxy) => {
   const stringify = JSON.stringify;
-  const { create, getOwnPropertyDescriptor, getPrototypeOf, keys, setPrototypeOf } = Object;
+  const string = String;
+  const { create, getOwnPropertyDescriptor, getOwnPropertyNames, getPrototypeOf, hasOwn, keys, setPrototypeOf } = Object;
   const objectPrototype = Object.prototype;
   const arrayPrototype = Array.prototype;
   const isArray = Array.isArray;
+  const Ancestors = Set;
+  const hasAncestor = Function.call.bind(Set.prototype.has);
+  const addAncestor = Function.call.bind(Set.prototype.add);
+  const deleteAncestor = Function.call.bind(Set.prototype.delete);
+  const opaqueSnapshot = Symbol();
+
+  const isArrayIndex = (key) => `${key >>> 0}` === key && (key >>> 0) < 0xffffffff;
+  const hasArrayIndex = (prototype) => {
+    const names = getOwnPropertyNames(prototype);
+    for (let i = 0; i < names.length; i++) {
+      if (isArrayIndex(names[i])) return true;
+    }
+    return false;
+  };
+
   const plainSnapshot = (value, ancestors) => {
+    const type = typeof value;
+    // Stringify can call toJSON even on function and BigInt leaves.
+    if (type === "function" || type === "bigint") throw opaqueSnapshot;
     if (value === null || typeof value !== "object") return value;
+    if (isProxy(value)) throw opaqueSnapshot;
     const array = isArray(value);
     const prototype = getPrototypeOf(value);
     if ((array ? prototype !== arrayPrototype : prototype !== objectPrototype && prototype !== null) ||
         getOwnPropertyDescriptor(value, "toJSON") || getOwnPropertyDescriptor(objectPrototype, "toJSON") ||
-        (array && getOwnPropertyDescriptor(arrayPrototype, "toJSON")) || ancestors.has(value)) {
-      throw new TypeError("opaque JSON value");
+        (array && getOwnPropertyDescriptor(arrayPrototype, "toJSON")) || hasAncestor(ancestors, value)) {
+      throw opaqueSnapshot;
     }
-    ancestors.add(value);
+    addAncestor(ancestors, value);
     const copy = array ? setPrototypeOf([], null) : create(null);
     if (array) copy.length = getOwnPropertyDescriptor(value, "length").value;
-    for (const key of keys(value)) {
+    const names = keys(value);
+    for (let i = 0; i < names.length; i++) {
+      const key = names[i];
       const property = getOwnPropertyDescriptor(value, key);
-      if (!property || !Object.hasOwn(property, "value") ||
-          (array && !(String(key >>> 0) === key && (key >>> 0) < copy.length))) {
-        throw new TypeError("opaque JSON property");
+      if (!property || !hasOwn(property, "value") ||
+          (array && !(isArrayIndex(key) && (key >>> 0) < copy.length))) {
+        throw opaqueSnapshot;
       }
       copy[key] = plainSnapshot(property.value, ancestors);
     }
-    ancestors.delete(value);
+    deleteAncestor(ancestors, value);
     return copy;
   };
 
   const jsonSnapshot = (value) => {
     let plain;
     try {
-      plain = stringify(plainSnapshot(value, new Set()));
+      const copy = plainSnapshot(value, new Ancestors());
+      // QuickJS stringify uses an internal Array stack for compound values.
+      // Indexed properties on its prototype chain may run inherited setters.
+      if (copy === null || typeof copy !== "object" ||
+          (getPrototypeOf(arrayPrototype) === objectPrototype &&
+           !hasArrayIndex(arrayPrototype) && !hasArrayIndex(objectPrototype))) {
+        plain = stringify(copy);
+      }
     } catch {
       // Protected consumers must not inspect a replacement produced by user code.
     }
@@ -44,33 +73,43 @@
   };
 
   const snapshot = (v) => {
-    if (typeof v === "string") return { text: v };
+    if (typeof v === "string") return { kind: "text", value: v };
     try {
       const { json, inspectable } = jsonSnapshot(v);
       if (json !== undefined) {
-        return inspectable ? { json } : { opaque: json };
+        return { kind: inspectable ? "json" : "opaque", value: json };
       }
     } catch {
       // Preserve the legacy fallback for cyclic objects when privacy is off.
     }
     try {
-      return { opaque: String(v) };
+      return { kind: "opaque", value: string(v) };
     } catch {
-      return { opaque: "[unprintable value]" };
+      return { kind: "opaque", value: "[unprintable value]" };
     }
   };
 
   // Keep deferred snapshots in the VM heap so they count toward its memory limit.
-  let pendingConsole = [];
+  let pendingConsole = setPrototypeOf([], null);
   const logger = (level) => (...args) => {
-    const record = stringify(args.map(snapshot));
-    if (pendingConsole) pendingConsole.push([level, record]);
+    // Encode only strings so the host record adds no JSON hooks of its own.
+    let record = "[";
+    for (let i = 0; i < args.length; i++) {
+      const { kind, value } = snapshot(args[i]);
+      if (i > 0) record += ",";
+      record += `{"${kind}":${stringify(value)}}`;
+    }
+    record += "]";
+    if (pendingConsole) pendingConsole[pendingConsole.length] = [level, record];
     else host.log(level, record);
   };
   const flushConsole = () => {
     const records = pendingConsole;
     pendingConsole = undefined;
-    for (const [level, record] of records) host.log(level, record);
+    for (let i = 0; i < records.length; i++) {
+      const record = records[i];
+      host.log(record[0], record[1]);
+    }
   };
   globalThis.console = Object.freeze({
     log: logger("log"),
@@ -183,14 +222,14 @@
   const pending = new Map();
   const seqByName = new Map();
   let nextCall = 0;
-  const dispatch = (kind, name, payload, { phase, label }, agent_input) =>
+  const dispatch = (kind, name, payload, { phase, label }, inputJson) =>
     new Promise((resolve, reject) => {
       const seq = (seqByName.get(name) ?? 0) + 1;
       seqByName.set(name, seq);
       const id = ++nextCall;
       pending.set(id, { resolve, reject });
       try {
-        host.dispatch(id, kind, name, seq, stringify({ payload, phase, label, agent_input }));
+        host.dispatch(id, kind, name, seq, stringify({ payload, phase, label }), inputJson);
       } catch (e) {
         pending.delete(id);
         reject(e);
@@ -225,7 +264,9 @@
     if (o.input === undefined) return dispatch("agent", name, payload, o);
     const { json, inspectable } = jsonSnapshot(o.input);
     if (json === undefined) throw new TypeError(`${where}: input is not JSON-serializable`);
-    return dispatch("agent", name, payload, o, { json, inspectable, tag: fenceTag() });
+    // Keep snapshot metadata out of the legacy payload traversal.
+    const inputJson = `{"json":${stringify(json)},"inspectable":${inspectable},"tag":${stringify(fenceTag())}}`;
+    return dispatch("agent", name, payload, o, inputJson);
   };
 
   const cmdCall = (name) => async (args, opts) => {
@@ -306,19 +347,19 @@
         return {
           message: name === "Error" ? String(message) : `${name}: ${message}`,
           stack: String(stack ?? ""),
-          opaque_throw: typeof name !== "string" || typeof message !== "string" ||
+          opaque_throw: isProxy(error) || typeof name !== "string" || typeof message !== "string" ||
             (stack != null && typeof stack !== "string"),
         };
       }
     } catch {
       return { message: "unprintable exception", stack: "", opaque_throw: true };
     }
-    const { text, json, opaque } = snapshot(error);
+    const { kind, value } = snapshot(error);
     return {
-      message: `thrown non-error value: ${text ?? json ?? opaque}`,
+      message: `thrown non-error value: ${value}`,
       stack: "",
-      thrown_json: json,
-      opaque_throw: opaque !== undefined,
+      thrown_json: kind === "json" ? value : undefined,
+      opaque_throw: kind === "opaque",
     };
   };
 

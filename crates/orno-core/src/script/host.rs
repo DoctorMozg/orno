@@ -81,18 +81,23 @@ pub(crate) fn build_host<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<O
 #[derive(Deserialize)]
 struct CallData {
     payload: Value,
-    agent_input: Option<AgentInput>,
     #[serde(flatten)]
     metadata: CallMetadata,
 }
 
-/// `host.dispatch(id, kind, name, seq, callJson)`: hands one `ctx.agent`,
+/// `host.dispatch(id, kind, name, seq, callJson, inputJson)`: hands one `ctx.agent`,
 /// `ctx.cmd`, `ctx.worktree` or `ctx.merge` call to the run's owner.
 fn dispatch_function<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Function<'js>> {
     let calls = Rc::clone(state);
     Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, id: u32, kind: String, name: String, seq: u32, data: String| {
+        move |ctx: Ctx<'js>,
+              id: u32,
+              kind: String,
+              name: String,
+              seq: u32,
+              data: String,
+              input_json: Option<String>| {
             let link = calls.run.borrow();
             let Some(link) = link.as_ref() else {
                 return Err(Exception::throw_message(
@@ -114,10 +119,14 @@ fn dispatch_function<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Funct
             };
             let CallData {
                 mut payload,
-                mut agent_input,
                 metadata,
             } = serde_json::from_str(&data)
                 .map_err(|e| Exception::throw_message(&ctx, &format!("host call payload: {e}")))?;
+            let mut agent_input = input_json
+                .as_deref()
+                .map(serde_json::from_str::<AgentInput>)
+                .transpose()
+                .map_err(|e| Exception::throw_message(&ctx, &format!("host agent input: {e}")))?;
             if let Some(input) = agent_input.as_mut() {
                 let prompt = payload["prompt"].as_str().ok_or_else(|| {
                     Exception::throw_message(&ctx, "agent input requires a prompt")
