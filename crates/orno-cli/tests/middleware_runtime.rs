@@ -1755,9 +1755,15 @@ for line in sys.stdin:
                 blocks.append(json.dumps(text_json))
             if mode in ("field_split", "field_split_error", "field_mixed_split"):
                 blocks.extend(json.dumps(text_json, indent=2).splitlines())
+            if mode in ("field_compact_success", "field_compact_error", "field_compact_structured"):
+                blocks = [] if mode == "field_compact_structured" else [
+                    json.dumps(text_json, indent=2).replace('"label":', '"label" :')
+                ]
+            if mode == "field_compact_structured":
+                structured["label"] = "structured neighbor\nMCP_SYNTHETIC_RENDER_MARKER"
             result = {"content":[{"type":"text","text":block} for block in blocks],
-                      "isError":mode in ("field_json_error", "field_structured_error", "field_split_error")}
-            if mode not in ("field_json_error", "field_split", "field_split_error"):
+                      "isError":mode in ("field_json_error", "field_structured_error", "field_split_error", "field_compact_error")}
+            if mode not in ("field_json_error", "field_split", "field_split_error", "field_compact_success", "field_compact_error"):
                 result["structuredContent"] = (
                     {"label":"clean structured neighbor"} if mode == "field_block_later_text"
                     else structured
@@ -4747,6 +4753,55 @@ fn mcp_reply_keeps_safe_mixed_content_after_text_and_field_redaction() {
     assert!(excerpt.starts_with("[REDACTED:REGEX] neighbor\n"));
     assert!(tool_result(&result.requests[1], "mcp-call").starts_with(excerpt));
     result.excludes(&["plain neighbor"]);
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_refuses_shape_changing_redaction_after_json_rendering() {
+    let pii = json!({"recognizers":[{
+        "id":"fixture_compact_key","kind":"regex","action":"redact","pattern":r#""label":"#
+    }]});
+    for mode in [
+        "field_compact_success",
+        "field_compact_error",
+        "field_compact_structured",
+    ] {
+        let (result, _) = excerpted_mcp_run_with_cap(mode, None, Some(pii.clone()), false, 512);
+        result.require_privacy_failure();
+        assert_eq!(result.requests.len(), 1, "{mode}");
+        let [completed]: [&Value; 1] = result.events("mcp_tool_call_completed").try_into().unwrap();
+        assert_eq!(completed["call_id"], "mcp-call");
+        assert_eq!(completed["ok"], false);
+        assert_eq!(completed["output_excerpt"], "");
+        result.excludes(&[
+            "text neighbor",
+            "structured neighbor",
+            "MCP_SYNTHETIC_TEXT_ID",
+            "MCP_SYNTHETIC_STRUCTURED_ID",
+            "MCP_SYNTHETIC_RENDER_MARKER",
+        ]);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_keeps_valid_json_after_render_only_redaction() {
+    let pii = json!({
+        "fields":[{"id":"fixture_reply_id","pointer":"/private_id","action":"redact"}],
+        "recognizers":[{
+            "id":"fixture_rendered_escape","kind":"regex","action":"redact",
+            "pattern":r"\\nMCP_SYNTHETIC_RENDER_MARKER"
+        }]
+    });
+    let (result, _) =
+        excerpted_mcp_run_with_cap("field_compact_structured", None, Some(pii), false, 512);
+    assert_protected_mcp_reply_fields(
+        &result,
+        true,
+        &["structured neighbor[REDACTED:REGEX]"],
+        false,
+    );
+    result.excludes(&["MCP_SYNTHETIC_RENDER_MARKER"]);
 }
 
 #[test]
