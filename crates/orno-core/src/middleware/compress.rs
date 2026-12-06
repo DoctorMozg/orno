@@ -133,7 +133,7 @@ fn compress_logs(content: &str) -> Option<String> {
     // Arbitrary text can contain log-shaped excerpts or structured scalar values.
     if content
         .lines()
-        .any(|line| !line.trim_ascii().is_empty() && log_entry(line).is_none())
+        .any(|line| !line.trim_matches(' ').is_empty() && log_entry(line).is_none())
     {
         return None;
     }
@@ -169,17 +169,14 @@ fn is_routine_log(line: &str) -> bool {
         .iter()
         .any(|label| level.eq_ignore_ascii_case(label))
         && !has_diagnostic(message)
-        && !message.split_ascii_whitespace().any(|word| {
-            let token = word.trim_matches(|ch: char| ch.is_ascii_punctuation());
-            token.len() == 3
-                && token
-                    .parse::<u16>()
-                    .is_ok_and(|code| (400..600).contains(&code))
-        })
 }
 
 fn log_entry(line: &str) -> Option<(&str, &str)> {
-    let (level, message) = line.split_once([' ', '\t'])?;
+    let line = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line);
+    let (level, message) = line.split_once(' ')?;
     let message = message.trim_ascii();
     let known_level = [
         "trace", "debug", "info", "warn", "warning", "error", "fatal", "critical",
@@ -191,7 +188,8 @@ fn log_entry(line: &str) -> Option<(&str, &str)> {
         && !message.is_empty()
         && !message.ends_with(':')
         && !message.contains(": ")
-        && !line.contains([',', ';', '\t', '|']))
+        && !line.contains([',', ';', '|', '\u{2028}', '\u{2029}'])
+        && !line.chars().any(char::is_control))
     .then_some((level, message))
 }
 
@@ -254,6 +252,10 @@ fn has_diagnostic(text: &str) -> bool {
     ]
     .iter()
     .any(|diagnostic| lowercase.contains(diagnostic))
+        // A three-digit failure status can be bare or adjacent to punctuation.
+        || text.split(|ch: char| !ch.is_ascii_digit()).any(|digits| {
+            matches!(digits.as_bytes(), [b'4' | b'5', b'0'..=b'9', b'0'..=b'9'])
+        })
         || text.contains(['/', '\\'])
         || text.as_bytes().windows(3).any(|bytes| {
             bytes[0].is_ascii_alphanumeric() && bytes[1] == b':' && bytes[2].is_ascii_digit()
@@ -399,6 +401,8 @@ mod tests {
             json!({"message": message, "statusCode": 503}),
             json!({"message": message, "status": 503.0}),
             json!({"message": message, "response": {"http_status": "429"}}),
+            json!({"message": "HTTP 503 Service unavailable while contacting upstream"}),
+            json!({"message": "Upstream reported status=503 while allocating worker capacity"}),
             json!({"message": "worker stopped during the scheduler checkpoint", "exit_status": 17}),
             json!({"message": "worker stopped during the scheduler checkpoint", "returncode": 17}),
             json!({"message": "queue dropped", "severity": "critical"}),
@@ -407,13 +411,19 @@ mod tests {
             let original = serde_json::to_string(&data).unwrap();
             assert_eq!(compress(&original), original);
         }
-        let http_log = "INFO HTTP 503 Service unavailable while contacting upstream\n".repeat(4);
-        assert_eq!(compress(&http_log), http_log);
+        for label in ["HTTP 503", "HTTP status=503", "response status [503]"] {
+            let http_log =
+                format!("INFO {label} Service unavailable while contacting upstream\n").repeat(4);
+            assert_eq!(compress(&http_log), http_log);
+        }
     }
 
     #[test]
     fn keeps_delimited_tool_exports_verbatim() {
-        for separator in [',', ';', '\t', '|'] {
+        for separator in [
+            ',', ';', '\t', '|', '\u{001c}', '\u{001d}', '\u{001e}', '\u{001f}', '\u{0085}',
+            '\u{2028}', '\u{2029}',
+        ] {
             let rows =
                 format!("INFO worker availability{separator}waiting for allocated capacity\n")
                     .repeat(4);
