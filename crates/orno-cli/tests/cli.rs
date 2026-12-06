@@ -653,7 +653,8 @@ fn plan_schema_rewrites_references_into_embedded_resources() {
             "allOf": [{ "$ref": "/schema/child.json#/$defs/x-sample-credential" }],
             "$defs": {
                 "x-***": { "type": "boolean" },
-                "x-sample-credential": { "type": "string" }
+                "x-sample-credential": { "type": "string" },
+                "same-resource": { "$id": "", "$ref": "#/$defs/x-%73ample-credential" }
             }
         } }
     });
@@ -674,6 +675,61 @@ fn plan_schema_rewrites_references_into_embedded_resources() {
         );
         assert_eq!(child["$defs"]["x-***"]["type"], "boolean");
         assert_eq!(child["$defs"]["x-***#2"]["type"], "string");
+        assert_eq!(child["$defs"]["same-resource"]["$ref"], "#/$defs/x-***%232");
+    }
+}
+
+#[test]
+fn plan_schema_masks_data_behind_inactive_keywords() {
+    let schema = json!({
+        "$id": "https://example.invalid/schema/root.json",
+        "type": "object",
+        "then": { "$ref": "child.json#/x-literal" },
+        "$defs": { "child": { "$id": "child.json", "x-literal": { "type": "sample-credential" } } }
+    });
+    let draft7 = json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "$dynamicRef": "#/x-literal",
+        "x-literal": { "type": "sample-credential" }
+    });
+    for configured in [false, true] {
+        let plan = inspect_schema(&schema, "sample-credential", configured);
+        assert_eq!(plan["$defs"]["child"]["x-literal"]["type"], "***");
+        let plan = inspect_schema(&draft7, "sample-credential", configured);
+        assert_eq!(plan["x-literal"]["type"], "***");
+        let mut inactive = schema.clone();
+        inactive["$defs"]["child"]["x-literal"]["type"] = json!("string");
+        let plan = inspect_schema(&inactive, "string", configured);
+        assert_eq!(plan["$defs"]["child"]["x-literal"]["type"], "***");
+    }
+}
+
+#[test]
+fn plan_schema_rewrites_draft_four_resource_ids() {
+    let schema = json!({
+        "$schema": "http://json-schema.org/draft-04/schema#",
+        "id": "https://example.invalid/schema/root.json",
+        "type": "object",
+        "properties": { "field": { "$ref": "child.json#/definitions/x-%73ample-credential" } },
+        "definitions": { "child": {
+            "id": "child.json",
+            "definitions": {
+                "x-***": { "type": "boolean" },
+                "x-sample-credential": { "type": "string" }
+            }
+        } }
+    });
+    for configured in [false, true] {
+        let plan = inspect_schema(&schema, "sample-credential", configured);
+        assert_eq!(
+            plan["properties"]["field"]["$ref"],
+            "child.json#/definitions/x-***%232"
+        );
+        assert_eq!(
+            plan["definitions"]["child"]["definitions"]["x-***#2"]["type"],
+            "string"
+        );
     }
 }
 

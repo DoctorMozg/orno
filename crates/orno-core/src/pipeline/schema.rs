@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+pub use jsonschema::Draft as SchemaDraft;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 

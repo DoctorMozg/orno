@@ -1,10 +1,10 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use orno_core::events::Redactor;
-use orno_core::pipeline::schema::resolve_schema_resource;
+use orno_core::pipeline::schema::{SchemaDraft, resolve_schema_resource};
 use orno_core::pipeline::{McpServerConfig, PipelineSpec};
 use serde_json::{Map, Value};
 
@@ -404,9 +404,13 @@ struct SchemaMask<'a> {
     redactor: &'a Redactor,
     aliases: &'a BTreeMap<String, String>,
     original: &'a Value,
-    // A schema path maps to the root of its resource, in the authored document.
-    resources: BTreeMap<String, String>,
+    resources: BTreeMap<String, SchemaSite>,
     resource_uris: BTreeMap<String, String>,
+}
+
+struct SchemaSite {
+    resource_root: String,
+    draft: SchemaDraft,
 }
 
 impl SchemaMask<'_> {
@@ -420,19 +424,28 @@ impl SchemaMask<'_> {
                 if self.resources.contains_key(&path) {
                     continue;
                 }
-                let Some(node) = original.pointer(&path).and_then(Value::as_object) else {
+                let Some(schema @ Value::Object(node)) = original.pointer(&path) else {
                     continue;
                 };
-                self.register_resource(&path, node.get("$id").and_then(Value::as_str));
+                let draft = self.register_schema(&path, schema);
+                let subresources = draft
+                    .subresources_of(schema)
+                    .map(std::ptr::from_ref)
+                    .collect();
                 for (key, child) in node {
-                    if REFERENCE_KEYWORDS.contains(&key.as_str())
+                    if active_reference(draft, key)
                         && let Some((resource, fragment)) = child.as_str().and_then(split_reference)
                         && fragment.starts_with('/')
                         && valid_pointer(&fragment)
                     {
                         references.push((path.clone(), resource, fragment));
-                    } else {
-                        collect_schema_children(&path, key, child, &mut children);
+                    } else if active_schema_child(draft, node, key) {
+                        collect_schema_children(
+                            pointer_child(&path, key),
+                            child,
+                            &subresources,
+                            &mut children,
+                        );
                     }
                 }
             }
@@ -446,11 +459,18 @@ impl SchemaMask<'_> {
         }
     }
 
-    fn register_resource(&mut self, path: &str, id: Option<&str>) {
-        let parent = self.resource_at(path);
+    fn register_schema(&mut self, path: &str, schema: &Value) -> SchemaDraft {
+        let enclosing = self.schema_at(path);
+        let parent = enclosing.map_or("", |site| site.resource_root.as_str());
+        let draft = enclosing
+            .map_or_else(SchemaDraft::default, |site| site.draft)
+            .detect(schema);
+        let resource = draft.create_resource_ref(schema);
         let inherited_uri = self.resource_uris.get(parent).map(String::as_str);
-        let uri = id
+        let uri = resource
+            .id()
             .and_then(|id| resolve_schema_resource(inherited_uri, id))
+            .filter(|uri| Some(uri.as_str()) != inherited_uri)
             .or_else(|| {
                 if path.is_empty() {
                     resolve_schema_resource(None, "")
@@ -464,23 +484,28 @@ impl SchemaMask<'_> {
         } else {
             parent.to_owned()
         };
-        self.resources.insert(path.to_owned(), base);
+        self.resources.insert(
+            path.to_owned(),
+            SchemaSite {
+                resource_root: base,
+                draft,
+            },
+        );
+        draft
     }
 
-    fn resource_at(&self, mut path: &str) -> &str {
+    fn schema_at(&self, mut path: &str) -> Option<&SchemaSite> {
         loop {
-            if let Some(base) = self.resources.get(path) {
-                return base;
+            if let Some(site) = self.resources.get(path) {
+                return Some(site);
             }
-            let Some((parent, _)) = path.rsplit_once('/') else {
-                return "";
-            };
+            let (parent, _) = path.rsplit_once('/')?;
             path = parent;
         }
     }
 
     fn local_base(&self, path: &str, resource: &str) -> Option<&str> {
-        let base = self.resource_at(path);
+        let base = self.schema_at(path)?.resource_root.as_str();
         if resource.is_empty() {
             return Some(base);
         }
@@ -502,14 +527,14 @@ impl SchemaMask<'_> {
         match value {
             Value::Object(map) => {
                 for (key, child) in map.iter_mut() {
-                    if self.fixed_key(path, key) {
-                        if matches!(key.as_str(), "type" | "$schema") {
+                    if let Some(site) = self.resources.get(path) {
+                        if fixed_schema_value(key, child) {
                             continue;
                         }
                         if REFERENCE_KEYWORDS.contains(&key.as_str())
                             && let Value::String(reference) = child
                         {
-                            self.mask_reference(reference, path);
+                            self.mask_reference(reference, path, active_reference(site.draft, key));
                             continue;
                         }
                     }
@@ -528,8 +553,9 @@ impl SchemaMask<'_> {
         }
     }
 
-    fn mask_reference(&self, reference: &mut String, path: &str) {
-        if let Some((resource, fragment)) = split_reference(reference)
+    fn mask_reference(&self, reference: &mut String, path: &str, rewrite: bool) {
+        if rewrite
+            && let Some((resource, fragment)) = split_reference(reference)
             && let Some(base) = self.local_base(path, resource)
         {
             let masked = if fragment.starts_with('/') {
@@ -580,23 +606,70 @@ impl SchemaMask<'_> {
     }
 }
 
-fn collect_schema_children(path: &str, key: &str, child: &Value, children: &mut Vec<String>) {
-    if schema_name_map(key) && key != "dependentRequired" {
-        if let Some(map) = child.as_object() {
-            let child_path = pointer_child(path, key);
-            children.extend(map.keys().map(|name| pointer_child(&child_path, name)));
-        }
-    } else if schema_child(key) {
-        let child_path = pointer_child(path, key);
-        if let Some(items) = child.as_array() {
-            if matches!(key, "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items") {
-                children.extend(
-                    (0..items.len()).map(|index| pointer_child(&child_path, &index.to_string())),
-                );
-            }
-        } else {
-            children.push(child_path);
-        }
+fn active_reference(draft: SchemaDraft, key: &str) -> bool {
+    match key {
+        "$ref" => true,
+        "$recursiveRef" => draft == SchemaDraft::Draft201909,
+        "$dynamicRef" => matches!(draft, SchemaDraft::Draft202012 | SchemaDraft::Unknown),
+        _ => false,
+    }
+}
+
+fn active_schema_child(draft: SchemaDraft, schema: &Map<String, Value>, key: &str) -> bool {
+    match key {
+        "then" | "else" => draft >= SchemaDraft::Draft7 && schema.contains_key("if"),
+        "if" => {
+            draft >= SchemaDraft::Draft7
+                && (schema.contains_key("then") || schema.contains_key("else"))
+        },
+        _ => true,
+    }
+}
+
+fn fixed_schema_value(key: &str, value: &Value) -> bool {
+    fn type_name(value: &Value) -> bool {
+        matches!(
+            value.as_str(),
+            Some("array" | "boolean" | "integer" | "null" | "number" | "object" | "string")
+        )
+    }
+    match key {
+        "type" => {
+            type_name(value)
+                || value
+                    .as_array()
+                    .is_some_and(|types| types.iter().all(type_name))
+        },
+        "$schema" => value
+            .as_str()
+            .is_some_and(|uri| SchemaDraft::from_schema_uri(uri) != SchemaDraft::Unknown),
+        _ => false,
+    }
+}
+
+fn collect_schema_children(
+    path: String,
+    child: &Value,
+    subresources: &HashSet<*const Value>,
+    children: &mut Vec<String>,
+) {
+    let is_schema = |value: &Value| subresources.contains(&std::ptr::from_ref(value));
+    if is_schema(child) {
+        children.push(path);
+    } else if let Some(map) = child.as_object() {
+        children.extend(
+            map.iter()
+                .filter(|(_, value)| is_schema(value))
+                .map(|(key, _)| pointer_child(&path, key)),
+        );
+    } else if let Some(items) = child.as_array() {
+        children.extend(
+            items
+                .iter()
+                .enumerate()
+                .filter(|(_, value)| is_schema(value))
+                .map(|(index, _)| pointer_child(&path, &index.to_string())),
+        );
     }
 }
 
