@@ -3054,13 +3054,13 @@ fn assert_only_stream_omission(feedback: &str, stream: &str) {
     let suppressed = if stream == "stdout" { stdout } else { stderr };
     let mut lines = suppressed.lines().filter(|line| !line.trim().is_empty());
     if let Some(omission) = lines.next() {
-        assert!(omission.contains("omitt"), "{feedback}");
+        assert!(omission.contains("omitted"), "{feedback}");
         assert!(lines.next().is_none(), "{feedback}");
     } else {
         assert!(
             header
                 .lines()
-                .any(|line| line.contains(stream) && line.contains("omitt")),
+                .any(|line| line.contains(stream) && line.contains("omitted")),
             "{feedback}"
         );
     }
@@ -3103,7 +3103,7 @@ fn inspect_split_stream(cwd: &Path, stream: &str) {
             assert!(
                 feedback
                     .lines()
-                    .any(|line| line.contains(stream) && line.contains("omitt")),
+                    .any(|line| line.contains(stream) && line.contains("omitted")),
                 "missing {stream} omission metadata in {feedback}"
             );
             assert_only_stream_omission(feedback, stream);
@@ -3211,7 +3211,7 @@ fn assert_bash_timeout_feedback(result: &Run, protect: bool, row: &str, partial:
         assert!(feedback.contains("timed out"), "{feedback}");
         if protect {
             assert!(
-                feedback.contains("stdout") && feedback.contains("omitt"),
+                feedback.contains("stdout") && feedback.contains("omitted"),
                 "{feedback}"
             );
             assert!(
