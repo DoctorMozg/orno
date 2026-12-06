@@ -7,6 +7,8 @@
 //! cancellation), and aborts its reader/writer tasks. The leader is reaped
 //! only after that kill, so its pid cannot be reused by the time it lands.
 
+use std::collections::VecDeque;
+use std::ops::Range;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -32,12 +34,32 @@ pub(crate) struct Capture {
     pub total: usize,
 }
 
+/// Bounded raw streams and their byte offsets, before lossy decoding.
+#[derive(Debug)]
+pub(crate) struct StreamCapture {
+    pub prefix: Capture,
+    pub tail: Vec<u8>,
+    /// False when the reader stopped early or the time limit killed the child.
+    pub reached_eof: bool,
+}
+
+impl StreamCapture {
+    /// Byte range missing between the retained prefix and suffix.
+    pub(crate) fn gap(&self) -> Range<usize> {
+        self.prefix.bytes.len()..self.prefix.total - self.tail.len()
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        self.reached_eof && self.gap().is_empty()
+    }
+}
+
 /// Everything [`ChildGuard::run_capped_within`] observed about a finished child.
 #[derive(Debug)]
-pub(crate) struct Collected {
+pub(crate) struct Collected<C = Capture> {
     pub status: ExitStatus,
-    pub stdout: Capture,
-    pub stderr: Capture,
+    pub stdout: C,
+    pub stderr: C,
     /// Failure of the stdin writer, if a payload was supplied and could
     /// not be fully delivered (typically `BrokenPipe`).
     pub stdin_error: Option<std::io::Error>,
@@ -45,12 +67,12 @@ pub(crate) struct Collected {
 
 /// How [`ChildGuard::run_capped_within`] ended.
 #[derive(Debug)]
-pub(crate) enum Finished {
-    Exited(Collected),
+pub(crate) enum Finished<C = Capture> {
+    Exited(Collected<C>),
     /// The time limit hit first; the output is the prefix captured so far.
     TimedOut {
-        stdout: Capture,
-        stderr: Capture,
+        stdout: C,
+        stderr: C,
     },
 }
 
@@ -100,10 +122,31 @@ impl ChildGuard {
     /// elapses and the prefix captured so far comes back. Dropping the
     /// returned future kills the process group.
     pub(crate) async fn run_capped_within(
-        mut self,
+        self,
         cap: usize,
         limit: Option<Duration>,
     ) -> std::io::Result<Finished> {
+        Ok(match self.run_with_capture(cap, 0, limit).await? {
+            Finished::Exited(done) => Finished::Exited(Collected {
+                status: done.status,
+                stdout: done.stdout.prefix,
+                stderr: done.stderr.prefix,
+                stdin_error: done.stdin_error,
+            }),
+            Finished::TimedOut { stdout, stderr } => Finished::TimedOut {
+                stdout: stdout.prefix,
+                stderr: stderr.prefix,
+            },
+        })
+    }
+
+    /// Keep the legacy prefix plus at most `tail_cap` extra bytes per pipe.
+    pub(crate) async fn run_with_capture(
+        mut self,
+        cap: usize,
+        tail_cap: usize,
+        limit: Option<Duration>,
+    ) -> std::io::Result<Finished<StreamCapture>> {
         let (stop_tx, stop_rx) = watch::channel(false);
 
         // Written from its own task so a child that fills its stdout pipe
@@ -121,11 +164,48 @@ impl ChildGuard {
 
         let stdout = self.child.stdout.take().expect("stdout was piped");
         let stderr = self.child.stderr.take().expect("stderr was piped");
-        let mut stdout_task = tokio::spawn(read_capped(stdout, cap, stop_rx.clone()));
-        let mut stderr_task = tokio::spawn(read_capped(stderr, cap, stop_rx));
+        let mut stdout_task =
+            tokio::spawn(read_with_capture(stdout, cap, tail_cap, stop_rx.clone()));
+        let mut stderr_task = tokio::spawn(read_with_capture(stderr, cap, tail_cap, stop_rx));
         self.tasks.push(stdout_task.abort_handle());
         self.tasks.push(stderr_task.abort_handle());
 
+        let status = self.wait_within(limit).await?;
+
+        let joined = tokio::time::timeout(PIPE_DRAIN_GRACE, async {
+            tokio::join!(&mut stdout_task, &mut stderr_task)
+        })
+        .await;
+        let (stdout, stderr) = if let Ok(pair) = joined {
+            pair
+        } else {
+            warn!("child pipes still open after exit; returning captured prefix");
+            // Readers hand back what they hold instead of being aborted.
+            stop_tx.send_replace(true);
+            (stdout_task.await, stderr_task.await)
+        };
+        let mut stdout = join_reader(stdout, "stdout")?;
+        let mut stderr = join_reader(stderr, "stderr")?;
+
+        let stdin_error = writer_outcome(writer).await;
+
+        let Some(status) = status else {
+            stdout.reached_eof = false;
+            stderr.reached_eof = false;
+            return Ok(Finished::TimedOut { stdout, stderr });
+        };
+        Ok(Finished::Exited(Collected {
+            status,
+            stdout,
+            stderr,
+            stdin_error,
+        }))
+    }
+
+    async fn wait_within(
+        &mut self,
+        limit: Option<Duration>,
+    ) -> std::io::Result<Option<ExitStatus>> {
         let timed_out = if let Some(limit) = limit {
             tokio::time::timeout(limit, self.leader_exit())
                 .await
@@ -144,34 +224,7 @@ impl ChildGuard {
         {
             self.pgid = None;
         }
-        let status = if timed_out { None } else { Some(reaped?) };
-
-        let joined = tokio::time::timeout(PIPE_DRAIN_GRACE, async {
-            tokio::join!(&mut stdout_task, &mut stderr_task)
-        })
-        .await;
-        let (stdout, stderr) = if let Ok(pair) = joined {
-            pair
-        } else {
-            warn!("child pipes still open after exit; returning captured prefix");
-            // Readers hand back what they hold instead of being aborted.
-            stop_tx.send_replace(true);
-            (stdout_task.await, stderr_task.await)
-        };
-        let stdout = join_reader(stdout, "stdout")?;
-        let stderr = join_reader(stderr, "stderr")?;
-
-        let stdin_error = writer_outcome(writer).await;
-
-        let Some(status) = status else {
-            return Ok(Finished::TimedOut { stdout, stderr });
-        };
-        Ok(Finished::Exited(Collected {
-            status,
-            stdout,
-            stderr,
-            stdin_error,
-        }))
+        Ok(if timed_out { None } else { Some(reaped?) })
     }
 
     /// Wait for the leader to exit. On Unix it stays unreaped where the
@@ -232,45 +285,69 @@ async fn writer_outcome(
 }
 
 fn join_reader(
-    joined: Result<std::io::Result<Capture>, tokio::task::JoinError>,
+    joined: Result<std::io::Result<StreamCapture>, tokio::task::JoinError>,
     stream: &str,
-) -> std::io::Result<Capture> {
+) -> std::io::Result<StreamCapture> {
     joined.map_err(|e| std::io::Error::other(format!("{stream} reader task failed: {e}")))?
 }
 
 /// Stream `pipe` into a buffer capped at `cap` bytes, counting the rest.
 /// Overflow is drained so the child never blocks on a full pipe. Stops
 /// early, returning what it has, when `stop` fires.
-pub(crate) async fn read_capped<R>(
+async fn read_with_capture<R>(
     mut pipe: R,
     cap: usize,
+    tail_cap: usize,
     mut stop: watch::Receiver<bool>,
-) -> std::io::Result<Capture>
+) -> std::io::Result<StreamCapture>
 where
     R: AsyncReadExt + Unpin + Send,
 {
     let mut bytes: Vec<u8> = Vec::with_capacity(cap.min(READ_CHUNK_BYTES));
+    let mut tail = VecDeque::new();
     let mut total: usize = 0;
     let mut scratch = vec![0u8; READ_CHUNK_BYTES];
 
-    loop {
+    let reached_eof = loop {
         let n = tokio::select! {
             biased;
             read = pipe.read(&mut scratch) => read?,
-            _ = stop.changed() => break,
+            _ = stop.changed() => break false,
         };
         if n == 0 {
-            break;
+            break true;
         }
         total += n;
         let take = cap.saturating_sub(bytes.len()).min(n);
         bytes.extend_from_slice(&scratch[..take]);
-    }
+        if tail_cap > 0 {
+            let end = &scratch[n.saturating_sub(tail_cap)..n];
+            let discard = tail.len().saturating_sub(tail_cap - end.len());
+            tail.drain(..discard);
+            tail.extend(end);
+        }
+    };
 
     if bytes.len() == cap {
         bytes.truncate(utf8_safe_len(&bytes));
     }
-    Ok(Capture { bytes, total })
+    let tail_start = total - tail.len();
+    let overlap = bytes.len().saturating_sub(tail_start);
+    tail.drain(..overlap.min(tail.len()));
+    if tail_start > bytes.len() {
+        // A valid scalar can have at most three continuation bytes at the cut.
+        let continuation = tail
+            .iter()
+            .take(3)
+            .take_while(|&&b| b & 0xC0 == 0x80)
+            .count();
+        tail.drain(..continuation);
+    }
+    Ok(StreamCapture {
+        prefix: Capture { bytes, total },
+        tail: tail.into(),
+        reached_eof,
+    })
 }
 
 /// Length of `buf` with a trailing, cut-off multi-byte sequence removed.
@@ -337,7 +414,10 @@ mod tests {
 
     async fn capture(input: &[u8], cap: usize) -> Capture {
         let (_tx, rx) = watch::channel(false);
-        read_capped(input, cap, rx).await.expect("read succeeds")
+        read_with_capture(input, cap, 0, rx)
+            .await
+            .expect("read succeeds")
+            .prefix
     }
 
     // "a" + "é" (2 bytes) + "€" (3) + "😀" (4) + "b" = 11 bytes.
@@ -368,5 +448,82 @@ mod tests {
     async fn stray_continuation_bytes_are_not_eaten() {
         let got = capture(&[0x80; 16], 8).await;
         assert_eq!(got.bytes.len(), 8);
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    #[case(false, 16, 0)]
+    #[case(false, 17, 0)]
+    #[case(true, 16, 0)]
+    #[case(true, 17, 0)]
+    #[case(false, 16, 4)]
+    #[case(false, 17, 4)]
+    #[case(true, 16, 4)]
+    #[case(true, 17, 4)]
+    #[tokio::test]
+    async fn real_child_reports_exact_per_stream_boundaries(
+        #[case] on_stderr: bool,
+        #[case] size: usize,
+        #[case] tail_cap: usize,
+    ) {
+        let payload = "x".repeat(size);
+        let script = if on_stderr {
+            "printf %s \"$1\" >&2"
+        } else {
+            "printf %s \"$1\""
+        };
+        let mut child = Command::new("/bin/sh");
+        child.args(["-c", script, "fixture", &payload]);
+        let Finished::Exited(done) = ChildGuard::spawn(&mut child, None)
+            .unwrap()
+            .run_with_capture(16, tail_cap, Some(Duration::from_secs(5)))
+            .await
+            .unwrap()
+        else {
+            panic!("fixture timed out")
+        };
+        let (stream, other) = if on_stderr {
+            (done.stderr, done.stdout)
+        } else {
+            (done.stdout, done.stderr)
+        };
+        assert!(done.status.success());
+        assert!(other.is_complete());
+        assert_eq!(other.prefix.total, 0);
+        assert_eq!(other.gap(), 0..0);
+        assert_eq!(stream.prefix.total, size);
+        assert_eq!(stream.prefix.bytes, b"xxxxxxxxxxxxxxxx");
+        assert!(stream.reached_eof);
+        let tail_len = usize::from(size > 16 && tail_cap > 0);
+        assert_eq!(stream.tail, &b"x"[..tail_len]);
+        assert_eq!(stream.gap(), 16..size - tail_len);
+        assert_eq!(stream.is_complete(), size == 16 || tail_cap > 0);
+    }
+
+    #[tokio::test]
+    async fn retained_tail_starts_at_utf8_boundary_and_tracks_gap() {
+        let (_tx, rx) = watch::channel(false);
+        let stream = read_with_capture("aé😀€z".as_bytes(), 2, 3, rx)
+            .await
+            .unwrap();
+        assert_eq!(stream.prefix.bytes, b"a");
+        assert_eq!(stream.tail, b"z");
+        assert_eq!(stream.gap(), 1..10);
+        assert_eq!(stream.prefix.total, 11);
+        assert!(!stream.is_complete());
+    }
+
+    #[tokio::test]
+    async fn forced_drain_stop_is_incomplete_without_a_known_gap() {
+        let (mut producer, reader) = tokio::io::duplex(32);
+        producer.write_all(b"prefix").await.unwrap();
+        let (tx, rx) = watch::channel(false);
+        tx.send_replace(true);
+        let stream = read_with_capture(reader, 16, 0, rx).await.unwrap();
+        assert_eq!(stream.prefix.bytes, b"prefix");
+        assert_eq!(stream.prefix.total, 6);
+        assert_eq!(stream.gap(), 6..6);
+        assert!(!stream.reached_eof);
+        assert!(!stream.is_complete());
     }
 }
