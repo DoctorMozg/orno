@@ -998,6 +998,32 @@ fn plan_schema_uses_validator_scope_across_drafts() {
 }
 
 #[test]
+fn plan_schema_skips_empty_static_and_dynamic_references() {
+    for keyword in ["$ref", "$dynamicRef"] {
+        for (reference, expected_type) in [("", "***"), ("#", "string")] {
+            let schema = json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "https://example.invalid/root.json",
+                "type": "object",
+                "properties": { "field": { "$ref": "child.json#/$defs/use" } },
+                "$defs": { "child": {
+                    "$id": "child.json",
+                    "type": "string",
+                    "$defs": { "use": { (keyword): reference } }
+                } }
+            });
+            for configured in [false, true] {
+                let plan = inspect_schema(&schema, "string", configured);
+                assert_eq!(
+                    plan["$defs"]["child"]["type"], expected_type,
+                    "{keyword} {reference:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn plan_schema_rewrites_draft_four_resource_ids() {
     let schema = json!({
         "$schema": "http://json-schema.org/draft-04/schema#",
