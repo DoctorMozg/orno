@@ -3,11 +3,12 @@
 import io
 import json
 import runpy
+import socket
 import subprocess
 import unittest
 from collections.abc import Iterator
 from contextlib import contextmanager, redirect_stdout
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPResponse
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -28,12 +29,43 @@ def request_status(base_url: str, method: str, path: str, body: str | None = Non
         connection.close()
 
 
-def first_turn() -> str:
+def first_turn(dialect: str = "openai") -> str:
+    tool = {"function": {"name": "Read"}} if dialect == "openai" else {"name": "Read"}
     return json.dumps({
-        "model": DRIVER["MODELS"]["openai"],
-        "tools": [{"function": {"name": "Read"}}],
+        "model": DRIVER["MODELS"][dialect],
+        "tools": [tool],
         "messages": [{"role": "user", "content": "Read the fixture"}],
     })
+
+
+def tool_turn(dialect: str, call_id: str, content: object) -> str:
+    body = json.loads(first_turn(dialect))
+    if dialect == "openai":
+        body["messages"].extend([
+            {"role": "assistant", "tool_calls": [{"id": DRIVER["CALL_ID"], "function": {"name": "Read"}}]},
+            {"role": "tool", "tool_call_id": call_id, "content": content},
+        ])
+    else:
+        body["messages"].extend([
+            {"role": "assistant", "content": [{"type": "tool_use", "id": DRIVER["CALL_ID"], "name": "Read"}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": content}]},
+        ])
+    return json.dumps(body)
+
+
+def framed_post(base_url: str, framing: str, body: bytes) -> int:
+    port = int(base_url.rsplit(":", 1)[1])
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as connection:
+        connection.sendall(f"POST {OPENAI_ROUTE} HTTP/1.1\r\nHost: localhost\r\n{framing}\r\n\r\n".encode())
+        connection.sendall(body)
+        connection.shutdown(socket.SHUT_WR)
+        response = HTTPResponse(connection)
+        try:
+            response.begin()
+            response.read()
+            return response.status
+        finally:
+            response.close()
 
 
 class EvidenceTests(unittest.TestCase):
@@ -86,12 +118,7 @@ class EvidenceTests(unittest.TestCase):
     def test_absence_requires_an_accepted_matching_tool_result(self) -> None:
         def rejected_cli(orno: Path, dialect: str, base_url: str, root: Path) -> None:
             self.assertEqual(request_status(base_url, "POST", OPENAI_ROUTE, first_turn()), 200)
-            body = json.loads(first_turn())
-            body["messages"].extend([
-                {"role": "assistant", "tool_calls": [{"id": DRIVER["CALL_ID"], "function": {"name": "Read"}}]},
-                {"role": "tool", "tool_call_id": call_id, "content": content},
-            ])
-            self.assertEqual(request_status(base_url, "POST", OPENAI_ROUTE, json.dumps(body)), status)
+            self.assertEqual(request_status(base_url, "POST", OPENAI_ROUTE, tool_turn(dialect, call_id, content)), status)
             raise ValueError("orno_exit_1")
 
         for call_id, content, status, reason, observation in (
@@ -107,6 +134,65 @@ class EvidenceTests(unittest.TestCase):
                 row = DRIVER["assert_wire"](Path("orno"), "orno", "openai", None, Path(temporary))
                 self.assertEqual(row["reason"], reason)
                 self.assertEqual(row["pii"], {"synthetic_email": observation, "non_pii_control": observation})
+
+    def test_evidence_must_be_in_tool_text(self) -> None:
+        for dialect, path in DRIVER["ROUTES"].items():
+            with self.subTest(dialect=dialect), TemporaryDirectory() as temporary:
+                with DRIVER["upstream"](dialect, Path(temporary) / "fixture.txt") as server:
+                    self.assertEqual(request_status(server.url, "POST", path, first_turn(dialect)), 200)
+                    evidence = f'{DRIVER["EVIDENCE"]} fixture.rs:17'
+                    blocks = [{"type": "text", "text": "", "extra": evidence}]
+                    body = tool_turn(dialect, DRIVER["CALL_ID"], blocks)
+                    self.assertEqual(request_status(server.url, "POST", path, body), 400)
+                    self.assertEqual(server.errors, ["missing_evidence"])
+                    blocks[0]["text"] = evidence
+                    body = tool_turn(dialect, DRIVER["CALL_ID"], blocks)
+                    self.assertEqual(request_status(server.url, "POST", path, body), 200)
+                    self.assertEqual(len(server.requests), 2)
+
+    def test_incomplete_current_turn_keeps_positive_wire_observation(self) -> None:
+        def truncated_cli(orno: Path, dialect: str, base_url: str, root: Path) -> None:
+            self.assertEqual(request_status(base_url, "POST", OPENAI_ROUTE, first_turn()), 200)
+            text = f'{DRIVER["EVIDENCE"]} fixture.rs:17 {DRIVER["EMAIL"]}'
+            payload = tool_turn(dialect, DRIVER["CALL_ID"], text).replace("@", r"\u0040").encode()
+            status = framed_post(base_url, f"Content-Length: {len(payload) + 70}", payload)
+            self.assertEqual(status, 400)
+            raise ValueError("orno_exit_1")
+
+        with TemporaryDirectory() as temporary, patch.dict(DRIVER_GLOBALS, {"run_cli": truncated_cli}):
+            row = DRIVER["assert_wire"](Path("orno"), "orno", "openai", None, Path(temporary))
+        self.assertEqual((row["reason"], row["requests"]), ("incomplete_request_body", 1))
+        self.assertEqual(row["pii"], {"synthetic_email": "visible", "non_pii_control": "unobserved"})
+
+    def test_chunked_observation_handles_boundaries_and_checks_terminator(self) -> None:
+        with TemporaryDirectory() as temporary:
+            with DRIVER["upstream"]("openai", Path(temporary) / "fixture.txt") as server:
+                self.assertEqual(request_status(server.url, "POST", OPENAI_ROUTE, first_turn()), 200)
+                text = f'{DRIVER["EVIDENCE"]} fixture.rs:17 {DRIVER["EMAIL"]}'
+                payload = tool_turn("openai", DRIVER["CALL_ID"], text).encode()
+                cut = payload.index(b"@")
+                chunks = b"".join(
+                    f"{len(part):x}\r\n".encode() + part + b"\r\n"
+                    for part in (payload[:cut], payload[cut:])
+                )
+                framing = "Transfer-Encoding: chunked"
+                self.assertEqual(framed_post(server.url, framing, chunks), 400)
+                self.assertEqual(server.errors, ["incomplete_request_body"])
+                self.assertEqual(server.seen_canaries, {"synthetic_email"})
+                self.assertEqual(len(server.requests), 1)
+                self.assertEqual(framed_post(server.url, framing, chunks + b"0\r\nNote: fixture\r\n\r\n"), 200)
+                self.assertEqual(server.request_bytes[-1], len(payload))
+
+    def test_ambiguous_and_oversized_framing_are_rejected(self) -> None:
+        with TemporaryDirectory() as temporary:
+            with DRIVER["upstream"]("openai", Path(temporary) / "fixture.txt") as server:
+                self.assertEqual(framed_post(server.url, "Content-Length: 1\r\nContent-Length: 2", b"{}"), 400)
+                ambiguous = "Content-Length: 2\r\nTransfer-Encoding: chunked"
+                self.assertEqual(framed_post(server.url, ambiguous, b"0\r\n\r\n"), 400)
+                oversized = f'{DRIVER["MAX_REQUEST_BYTES"] + 1:x}\r\n'.encode()
+                self.assertEqual(framed_post(server.url, "Transfer-Encoding: chunked", oversized), 400)
+                self.assertEqual(server.errors, ["unexpected_request_framing"] * 2 + ["unexpected_request_size"])
+                self.assertEqual(server.requests, [])
 
     def test_json_null_is_rejected_without_consuming_a_turn(self) -> None:
         with TemporaryDirectory() as temporary:

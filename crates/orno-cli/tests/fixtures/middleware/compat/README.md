@@ -7,11 +7,12 @@ Orno CLI, and a synthetic upstream bound to `127.0.0.1`.
 
 The upstream accepts OpenAI Chat Completions and Anthropic Messages in
 non-streaming mode. It sends a `Read` call, then checks that the next request
-contains the matching tool-call ID, assertion, and source location before
-returning the final answer. It checks the exact tool surface, rejects known
-retrieval markers, and exercises negative controls for a wrong result ID,
-missing evidence, and a recall pointer. Per-turn and total usage are synthetic
-provider counters used to verify propagation.
+contains the matching tool-call ID and carries the assertion and source location
+in the result text before returning the final answer. It checks the exact tool
+surface, rejects known retrieval markers, and exercises negative controls for
+a wrong result ID, missing evidence, evidence present only in metadata, and a
+recall pointer. Per-turn and total usage are synthetic provider counters used to
+verify propagation.
 
 ## Opt-in execution
 
@@ -49,9 +50,11 @@ contract is `fail`, and an unavailable retrieval-disabled mode is
 `unsupported`. Exit status is nonzero if any row fails. Default comparator
 rows marked `opt_in_required` indicate that execution was not attempted.
 
-HTTP evidence includes accepted upstream request sizes, the fixture's usage and
-Orno's reported usage. A pass establishes route and tool-round-trip
-compatibility. Pass-through requests can pass, and the fixed token counters
+HTTP evidence includes accepted upstream body sizes, the fixture's usage and
+Orno's reported usage. The fixture supports complete bodies framed by
+`Content-Length` or chunked transfer, up to 256 KiB of payload with a separate
+64 KiB limit for chunk size lines and trailers. A pass establishes route and
+tool-round-trip compatibility. Pass-through requests can pass, and fixed token counters
 only verify usage propagation. Retrieval checks cover the advertised tool
 surface, request bodies, and traffic reaching the fixture listener.
 

@@ -27,6 +27,7 @@ CALL_ID = "call_fixture_read"
 EMAIL = "fixture-owner@example.invalid"
 WIRE_CANARIES = {"synthetic_email": EMAIL, "non_pii_control": "not-an-email"}
 MAX_REQUEST_BYTES = 262_144
+MAX_CHUNK_FRAMING_BYTES = 65_536
 PRESIDIO_EMAIL = "fixture-owner@example.com"
 EVIDENCE = "fixture-check-ID-17"
 ANSWER = "fixture-accepted"
@@ -105,6 +106,19 @@ def result_for_call(dialect: str, body: Json, call_id: str) -> Json:
     raise ValueError("wrong_call_id")
 
 
+def tool_result_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise ValueError("unexpected_tool_result_content")
+    text = []
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "text" or not isinstance(block.get("text"), str):
+            raise ValueError("unexpected_tool_result_content")
+        text.append(block["text"])
+    return "\n".join(text)
+
+
 def check_turn(dialect: str, body: Json, turn: int) -> None:
     require(body.get("model") == MODELS[dialect], "unexpected_model")
     require(not body.get("stream", False), "unexpected_stream_mode")
@@ -115,7 +129,7 @@ def check_turn(dialect: str, body: Json, turn: int) -> None:
         require("Read the fixture" in json.dumps(body["messages"]), "missing_prompt")
         return
     require(turn == 1, "unexpected_request_count")
-    result = json.dumps(result_for_call(dialect, body, CALL_ID)["content"])
+    result = tool_result_text(result_for_call(dialect, body, CALL_ID)["content"])
     require(EVIDENCE in result and "fixture.rs:17" in result, "missing_evidence")
 
 
@@ -127,19 +141,24 @@ def check_negative_controls(dialect: str, body: Json) -> list[str]:
     missing = json.loads(json.dumps(body).replace(EVIDENCE, "incorrect-fixture-value"))
     recall = copy.deepcopy(body)
     recall["messages"].append({"role": "user", "content": "[REF:fixture]"})
-    controls = {
-        "wrong_call_id": wrong_id,
-        "missing_evidence": missing,
-        "retrieval_marker_or_callback": recall,
-    }
-    for reason, changed in controls.items():
+    metadata = copy.deepcopy(body)
+    result_for_call(dialect, metadata, CALL_ID)["content"] = [
+        {"type": "text", "text": "", "extra": f"{EVIDENCE} fixture.rs:17"}
+    ]
+    controls = (
+        ("wrong_call_id", "wrong_call_id", wrong_id),
+        ("missing_evidence", "missing_evidence", missing),
+        ("retrieval_marker_or_callback", "retrieval_marker_or_callback", recall),
+        ("evidence_in_metadata", "missing_evidence", metadata),
+    )
+    for _, expected, changed in controls:
         try:
             check_turn(dialect, changed, 1)
         except ValueError as error:
-            require(str(error) == reason, "wrong_negative_control_failure")
+            require(str(error) == expected, "wrong_negative_control_failure")
         else:
             raise ValueError("negative_control_accepted")
-    return list(controls)
+    return [name for name, _, _ in controls]
 
 
 def reply(dialect: str, turn: int, file: Path) -> Json:
@@ -192,6 +211,12 @@ class Upstream(ThreadingHTTPServer):
         return f"http://{HOST}:{self.server_port}"
 
 
+class RequestBodyError(ValueError):
+    def __init__(self, reason: str, payload: bytes) -> None:
+        super().__init__(reason)
+        self.payload = payload
+
+
 class SyntheticHandler(BaseHTTPRequestHandler):
     server: Upstream
 
@@ -203,11 +228,57 @@ class SyntheticHandler(BaseHTTPRequestHandler):
         pass
 
     def read_body(self) -> bytes:
-        length = self.headers.get("Content-Length", "0")
-        require(length.isascii() and length.isdecimal() and len(length) <= 7, "unexpected_request_size")
-        size = int(length)
-        require(size <= MAX_REQUEST_BYTES, "unexpected_request_size")
-        return self.rfile.read(size)
+        payload = bytearray()
+        try:
+            lengths = self.headers.get_all("Content-Length", [])
+            transfer = self.headers.get_all("Transfer-Encoding", [])
+            if transfer:
+                require(not lengths and [value.strip().lower() for value in transfer] == ["chunked"],
+                        "unexpected_request_framing")
+                self.read_chunked_body(payload)
+            elif lengths:
+                require(len(lengths) == 1, "unexpected_request_framing")
+                length = lengths[0]
+                require(length.isascii() and length.isdecimal() and len(length) <= 7,
+                        "unexpected_request_size")
+                size = int(length)
+                require(size <= MAX_REQUEST_BYTES, "unexpected_request_size")
+                self.read_body_bytes(payload, size)
+        except ValueError as error:
+            raise RequestBodyError(str(error), bytes(payload)) from error
+        except OSError as error:
+            raise RequestBodyError("incomplete_request_body", bytes(payload)) from error
+        return bytes(payload)
+
+    def read_body_bytes(self, payload: bytearray, size: int) -> None:
+        while size:
+            block = self.rfile.read1(size)
+            require(bool(block), "incomplete_request_body")
+            payload.extend(block)
+            size -= len(block)
+
+    def read_chunked_body(self, payload: bytearray) -> None:
+        remaining_framing = MAX_CHUNK_FRAMING_BYTES
+
+        def framing_line() -> bytes:
+            nonlocal remaining_framing
+            line = self.rfile.readline(remaining_framing + 1)
+            require(bool(line) and line.endswith(b"\r\n"), "incomplete_request_body")
+            remaining_framing -= len(line)
+            require(remaining_framing >= 0, "unexpected_request_framing")
+            return line[:-2]
+
+        while True:
+            length = framing_line().partition(b";")[0]
+            require(re.fullmatch(rb"[0-9A-Fa-f]{1,8}", length) is not None, "unexpected_request_framing")
+            size = int(length, 16)
+            if size == 0:
+                while trailer := framing_line():
+                    require(b":" in trailer, "unexpected_request_framing")
+                return
+            require(len(payload) + size <= MAX_REQUEST_BYTES, "unexpected_request_size")
+            self.read_body_bytes(payload, size)
+            require(self.rfile.read(2) == b"\r\n", "incomplete_request_body")
 
     def observe_canaries(self, payload: bytes) -> None:
         self.server.seen_canaries.update(
@@ -228,6 +299,13 @@ class SyntheticHandler(BaseHTTPRequestHandler):
             decoded[key] = value
         return decoded
 
+    def observe_rejected_body(self, payload: bytes) -> None:
+        if payload:
+            try:
+                self.decode_observed_json(payload)
+            except (ValueError, RecursionError) as error:
+                self.server.errors.append(type(error).__name__)
+
     def send_error(
         self, code: int, message: str | None = None, explain: str | None = None,
     ) -> None:
@@ -236,12 +314,12 @@ class SyntheticHandler(BaseHTTPRequestHandler):
                 self.server.errors.append("unexpected_upstream_method")
             try:
                 payload = self.read_body()
-                if payload:
-                    with self.server.lock:
-                        self.decode_observed_json(payload)
-            except (ValueError, OSError, RecursionError) as error:
+            except RequestBodyError as error:
+                payload = error.payload
                 with self.server.lock:
-                    self.server.errors.append(type(error).__name__)
+                    self.server.errors.append(str(error))
+            with self.server.lock:
+                self.observe_rejected_body(payload)
         super().send_error(code, message, explain)
 
     def do_POST(self) -> None:
@@ -259,8 +337,10 @@ class SyntheticHandler(BaseHTTPRequestHandler):
                 self.server.request_bytes.append(len(payload))
                 status = 200
             except (ValueError, KeyError, TypeError, OSError, RecursionError) as error:
-                reason = str(error) if type(error) is ValueError else type(error).__name__
+                reason = str(error) if type(error) in (ValueError, RequestBodyError) else type(error).__name__
                 self.server.errors.append(reason)
+                if isinstance(error, RequestBodyError):
+                    self.observe_rejected_body(error.payload)
                 response = {"error": {"message": "synthetic upstream contract rejected request"}}
                 status = 400
         data = json.dumps(response).encode()
