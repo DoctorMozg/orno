@@ -151,12 +151,14 @@ fn secret_on_argv_is_refused() {
 }
 
 #[test]
-fn zero_budget_is_rejected_with_the_field_path() {
+fn zero_budget_is_rejected_with_a_schema_hint() {
     orno()
         .args(["validate", &fixture("invalid/bad_budget.js")])
         .assert()
         .failure()
-        .stderr(contains("budget.max_agent_calls"));
+        .stderr(contains("pipeline plan validation failed"))
+        .stderr(contains("orno schema"))
+        .stderr(contains("budget.max_agent_calls").not());
 }
 
 #[test]
@@ -171,12 +173,14 @@ fn import_outside_the_pipeline_directory_is_rejected() {
 }
 
 #[test]
-fn secret_handle_in_a_prompt_is_rejected_with_the_field_path() {
+fn secret_handle_in_a_prompt_is_rejected_without_a_dynamic_path() {
     orno()
         .args(["validate", &fixture("invalid/secret_in_prompt.js")])
         .assert()
         .failure()
-        .stderr(contains("agents.a.system").and(contains("secret handles go in agent headers")));
+        .stderr(contains("pipeline plan validation failed"))
+        .stderr(contains("orno schema"))
+        .stderr(contains("agents.a.system").not());
 }
 
 #[test]
@@ -199,16 +203,14 @@ fn a_pipeline_without_run_is_rejected() {
 }
 
 #[test]
-fn unknown_provider_is_rejected_with_the_known_list() {
+fn unknown_provider_is_rejected_without_naming_it() {
     orno()
         .args(["validate", &fixture("invalid/unknown_provider.js")])
         .assert()
         .failure()
-        .stderr(
-            contains("agent `a`")
-                .and(contains("opneai"))
-                .and(contains("openrouter")),
-        );
+        .stderr(contains("pipeline plan validation failed"))
+        .stderr(contains("orno schema"))
+        .stderr(contains("opneai").not());
 }
 
 #[test]
@@ -217,11 +219,9 @@ fn file_tool_without_roots_is_rejected() {
         .args(["validate", &fixture("invalid/read_without_roots.js")])
         .assert()
         .failure()
-        .stderr(
-            contains("agent `a`")
-                .and(contains("`Read`"))
-                .and(contains("roots")),
-        );
+        .stderr(contains("pipeline plan validation failed"))
+        .stderr(contains("orno schema"))
+        .stderr(contains("agent `a`").not());
 }
 
 #[test]
@@ -724,6 +724,59 @@ fn module_exception_reports_safe_startup_metadata_before_recording() {
 #[test]
 fn plan_exception_reports_safe_startup_metadata_before_recording() {
     assert_private_fatal_startup("", "fatal();", "plan()");
+}
+
+fn assert_private_invalid_plan(extra: &str) {
+    let source = format!(
+        r#"
+console.warn("opaque-invalid-plan-load-console");
+export function plan() {{
+    console.warn("opaque-invalid-plan-plan-console");
+    return {{
+        budget: {{ max_agent_calls: 1, max_cmd_calls: 1, timeout_secs: 30 }},
+        commands: {{ marker: {{ argv: ["touch", "marker"] }} }},
+        ...{extra}
+    }};
+}}
+export async function run(ctx) {{ await ctx.cmd.marker(); }}
+"#
+    );
+    let (dir, path) = write_script("opaque-invalid-plan-path.js", &source);
+    let tape = dir.path().join("invalid.ndjson");
+    traced_script("run", &path)
+        .current_dir(dir.path())
+        .arg("--record")
+        .arg(&tape)
+        .assert()
+        .code(1)
+        .stdout(predicates::str::is_empty())
+        .stderr(contains("pipeline plan validation failed"))
+        .stderr(contains("orno schema"))
+        .stderr(contains("opaque-invalid-plan-").not())
+        .stderr(contains("\"js.level\"").not());
+    assert!(!tape.exists(), "invalid plan created a recording");
+    assert!(
+        !dir.path().join("marker").exists(),
+        "invalid plan ran a command"
+    );
+}
+
+#[test]
+fn invalid_plan_schema_withholds_unresolved_values_before_recording() {
+    assert_private_invalid_plan(r#"{ "opaque-invalid-plan-field": "opaque-invalid-plan-value" }"#);
+}
+
+#[test]
+fn invalid_plan_semantics_withhold_unresolved_values_before_recording() {
+    assert_private_invalid_plan(
+        r#"{ agents: { "opaque-invalid-plan-agent": {
+            provider: "opaque-invalid-plan-value", model: "fixture",
+            policy: {
+                max_iterations: 1, max_total_tokens: 1, max_tool_calls: 0, max_subagent_depth: 0,
+                allow_mutations: false, allow_network: false, on_parse_error: "fail",
+            }
+        } } }"#,
+    );
 }
 
 #[test]

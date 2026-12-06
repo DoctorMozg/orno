@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use orno_core::error::ScriptError;
 use orno_core::events::Redactor;
 use orno_core::execution::masked_secrets;
@@ -93,7 +93,7 @@ pub fn load_script_deferred(path: &Path, flags: &RunFlags) -> Result<LoadedScrip
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
 
-    plan_loaded(vm, path, env, resolved.secrets)
+    plan_loaded(vm, env, resolved.secrets)
 }
 
 /// Validate a model-generated draft without binding any process inputs.
@@ -104,7 +104,7 @@ pub(super) fn load_draft_spec(path: &Path) -> Result<PipelineSpec> {
         declared.env.is_empty() && declared.secrets.is_empty(),
         "add environment and secret declarations after reviewing the draft"
     );
-    Ok(plan_loaded(vm, path, BTreeMap::new(), BTreeMap::new())?.spec)
+    Ok(plan_loaded(vm, BTreeMap::new(), BTreeMap::new())?.spec)
 }
 
 /// `load_script` for a replay: `env` comes from the recording and every
@@ -123,7 +123,7 @@ pub fn load_script_recorded(path: &Path, env: &BTreeMap<String, String>) -> Resu
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     let secrets = masked_secrets(&declared.secrets);
-    plan_loaded(vm, path, env, secrets)
+    plan_loaded(vm, env, secrets)
 }
 
 fn load_vm(path: &Path) -> Result<ScriptVm> {
@@ -153,7 +153,6 @@ fn startup_failure(phase: &str, error: &ScriptError) -> anyhow::Error {
 
 fn plan_loaded(
     vm: ScriptVm,
-    path: &Path,
     env: BTreeMap<String, String>,
     secrets: BTreeMap<String, String>,
 ) -> Result<LoadedScript> {
@@ -161,12 +160,15 @@ fn plan_loaded(
     let value = vm
         .plan(env.clone())
         .map_err(|error| startup_failure("plan()", &error))?;
-    let spec = PipelineSpec::from_plan_value(value, &declared.secrets)
-        .with_context(|| format!("validating the spec from `{}`", path.display()))?;
+    // An invalid plan cannot establish which details may be printed.
+    let spec = PipelineSpec::from_plan_value(value, &declared.secrets).map_err(|_| {
+        anyhow!(
+            "pipeline plan validation failed. Use `orno schema` to check supported fields and types"
+        )
+    })?;
     if !declared.exports_run {
         bail!(
-            "`{}` does not export a `run` function; add `export async function run(ctx) {{ ... }}`",
-            path.display()
+            "pipeline does not export a `run` function. Add `export async function run(ctx) {{ ... }}`"
         );
     }
     Ok(LoadedScript {
