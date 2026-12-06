@@ -171,7 +171,7 @@ struct StreamLines<'a> {
 }
 
 impl StreamLines<'_> {
-    fn iter(&self) -> impl Iterator<Item = &str> {
+    fn iter(&self) -> impl Iterator<Item = &str> + Clone {
         self.head.lines().chain(self.tail.lines())
     }
 }
@@ -213,6 +213,7 @@ pub fn project(
             &stderr_lines,
             code,
             !stderr.omitted.is_empty(),
+            model_cap.min(baseline - 1),
             &mut rendered,
         )?;
     } else {
@@ -241,12 +242,15 @@ struct CargoRun<'a> {
     locations: BTreeSet<&'a str>,
     in_failures: bool,
     saw_panic_location: bool,
-    in_backtrace: bool,
-    omitted_backtrace_lines: usize,
 }
 
 impl<'a> CargoRun<'a> {
-    fn line(&mut self, line: &'a str, out: &mut String) -> Option<()> {
+    fn line(
+        &mut self,
+        line: &'a str,
+        rows: &mut (impl Iterator<Item = (usize, &'a str)> + Clone),
+        out: &mut String,
+    ) -> Option<()> {
         if line == "failures:" {
             self.in_failures = true;
         }
@@ -257,12 +261,6 @@ impl<'a> CargoRun<'a> {
                 self.saw_panic_location = true;
                 self.locations.insert(name);
             }
-            if self.in_backtrace && is_backtrace_line(line) {
-                self.omitted_backtrace_lines += 1;
-                return Some(());
-            }
-            self.write_backtrace_omission(out);
-            self.in_backtrace = self.saw_panic_location && line == "stack backtrace:";
         } else {
             let (test, outcome) = line.strip_prefix("test ")?.rsplit_once(" ... ")?;
             if test.trim().is_empty() {
@@ -279,18 +277,14 @@ impl<'a> CargoRun<'a> {
             }
         }
         let _ = writeln!(out, "{line}");
-        Some(())
-    }
-
-    fn write_backtrace_omission(&mut self, out: &mut String) {
-        if self.omitted_backtrace_lines > 0 {
-            let _ = writeln!(
-                out,
-                "[{} backtrace lines omitted]",
-                self.omitted_backtrace_lines
-            );
-            self.omitted_backtrace_lines = 0;
+        if self.saw_panic_location
+            && line == "stack backtrace:"
+            && let Some(count) = short_backtrace_len(rows.clone().map(|(_, line)| line))
+        {
+            rows.nth(count - 1);
+            let _ = writeln!(out, "[{count} backtrace lines omitted]");
         }
+        Some(())
     }
 
     fn finish(&self, summary: &str, has_gap: bool) -> Option<usize> {
@@ -331,13 +325,34 @@ impl<'a> CargoRun<'a> {
     }
 }
 
-fn is_backtrace_line(line: &str) -> bool {
-    line.starts_with("             at ")
-        || (line.starts_with("  ")
-            && line
-                .trim_start()
-                .split_once(": ")
-                .is_some_and(|(frame, _)| number(frame).is_some()))
+fn short_backtrace_len<'a>(lines: impl Iterator<Item = &'a str>) -> Option<usize> {
+    // Assertion messages can contain a backtrace heading and frame-shaped
+    // lines. Require Rust's unwind frame and a footer at the end of a failure.
+    let mut next_frame = 0;
+    let mut lines = lines.enumerate();
+    while let Some((index, line)) = lines.next() {
+        if line
+            == "note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace."
+        {
+            let next_section = lines.find(|(_, line)| !line.is_empty())?.1;
+            let at_boundary = next_section == "failures:"
+                || (next_section.starts_with("---- ") && next_section.ends_with(" stdout ----"));
+            return (next_frame > 0 && at_boundary).then_some(index);
+        }
+        if next_frame > 0 && line.starts_with("             at ") {
+            continue;
+        }
+        let (frame, symbol) = line.strip_prefix("  ")?.trim_start().split_once(": ")?;
+        if number(frame)? != next_frame
+            || symbol.is_empty()
+            || (next_frame == 0
+                && !matches!(symbol, "__rustc::rust_begin_unwind" | "rust_begin_unwind"))
+        {
+            return None;
+        }
+        next_frame += 1;
+    }
+    None
 }
 
 fn panic_with_location(line: &str) -> Option<&str> {
@@ -377,7 +392,8 @@ fn project_cargo(
     if has_gap && lines.tail.is_empty() {
         return None;
     }
-    for (index, line) in lines.iter().enumerate() {
+    let mut rows = lines.iter().enumerate();
+    while let Some((index, line)) = rows.next() {
         if index == head_lines
             && !run.as_ref().is_some_and(|current: &CargoRun<'_>| {
                 current.passed > 0 && current.failed.is_empty() && !current.in_failures
@@ -393,14 +409,13 @@ fn project_cargo(
             return None;
         }
         if let Some(summary) = line.strip_prefix("test result: ") {
-            let mut current: CargoRun<'_> = run.take()?;
+            let current: CargoRun<'_> = run.take()?;
             failed = current.finish(summary, has_gap)?;
-            current.write_backtrace_omission(out);
             omitted_rows += current.passed;
             suites += 1;
             let _ = writeln!(out, "{line}");
         } else if let Some(current) = &mut run {
-            current.line(line, out)?;
+            current.line(line, &mut rows, out)?;
         } else {
             let expected = line
                 .strip_prefix("running ")?
@@ -430,6 +445,7 @@ fn project_cargo_stderr(
     lines: &StreamLines<'_>,
     code: i32,
     has_gap: bool,
+    budget: usize,
     out: &mut String,
 ) -> Option<()> {
     if has_gap
@@ -446,18 +462,58 @@ fn project_cargo_stderr(
     }
     let mut in_progress = has_gap || code == 0;
     let mut omitted = 0;
+    let mut progress = String::new();
+    let mut progress_rows = 0;
+    let mut progress_start = out.len();
+    let mut in_preamble = true;
     for line in lines.iter() {
         if in_progress && is_compile_progress(line) {
             omitted += 1;
         } else {
             in_progress = false;
+            if in_preamble && is_test_progress(line) {
+                if progress.is_empty() {
+                    progress_start = out.len();
+                }
+                let _ = writeln!(progress, "{line}");
+                progress_rows += 1;
+                continue;
+            }
+            // On failure, preserve compilation rows from a complete capture.
+            // A leading compiler row can still precede the status preamble.
+            in_preamble &= progress.is_empty() && is_compile_progress(line);
             let _ = writeln!(out, "{line}");
         }
     }
     if omitted > 0 {
         let _ = writeln!(out, "[{omitted} compilation progress rows omitted]");
     }
+    let remaining = budget.saturating_sub(out.len());
+    if progress.len() <= remaining {
+        out.insert_str(progress_start, &progress);
+    } else {
+        let marker = format!("[{progress_rows} Cargo progress rows omitted]\n");
+        if marker.len() <= remaining {
+            out.insert_str(progress_start, &marker);
+        }
+    }
     Some(())
+}
+
+fn is_test_progress(line: &str) -> bool {
+    if let Some(finished) = line.strip_prefix("    Finished ")
+        && let Some((profile, elapsed)) = finished.rsplit_once(" target(s) in ")
+    {
+        return profile.starts_with('`') && profile.contains("` profile") && elapsed.ends_with('s');
+    }
+    line.strip_prefix("     Running ")
+        .and_then(|target| target.rsplit_once(" ("))
+        .is_some_and(|(target, executable)| {
+            (target.starts_with("unittests ") || target.starts_with("tests/"))
+                && executable
+                    .strip_suffix(')')
+                    .is_some_and(|path| !path.is_empty())
+        })
 }
 
 fn is_compile_progress(line: &str) -> bool {
@@ -554,25 +610,7 @@ fn project_diff<'a>(lines: impl Iterator<Item = &'a str>, out: &mut String) -> O
     while let Some(file) = lines.next() {
         file.strip_prefix("diff --git ")?.split_once(' ')?;
         let _ = writeln!(out, "{file}");
-        // Keep file identity and mode or rename information verbatim.
-        let mut has_metadata = false;
-        while let Some(line) = lines.next_if(|line| {
-            [
-                "index ",
-                "old mode ",
-                "new mode ",
-                "new file mode ",
-                "deleted file mode ",
-                "similarity index ",
-                "rename from ",
-                "rename to ",
-            ]
-            .iter()
-            .any(|prefix| line.starts_with(prefix))
-        }) {
-            has_metadata = true;
-            let _ = writeln!(out, "{line}");
-        }
+        let complete_without_hunks = project_diff_metadata(&mut lines, out)?;
         if lines.peek().is_some_and(|line| line.starts_with("--- ")) {
             let old = lines.next()?;
             let new = lines.next()?.strip_prefix("+++ ")?;
@@ -584,7 +622,7 @@ fn project_diff<'a>(lines: impl Iterator<Item = &'a str>, out: &mut String) -> O
             }
             let _ = writeln!(out, "{old}\n+++ {new}");
         } else {
-            if !has_metadata {
+            if !complete_without_hunks {
                 return None;
             }
             continue;
@@ -595,6 +633,81 @@ fn project_diff<'a>(lines: impl Iterator<Item = &'a str>, out: &mut String) -> O
         }
     }
     Some(())
+}
+
+fn project_diff_metadata<'a>(
+    lines: &mut Peekable<impl Iterator<Item = &'a str>>,
+    out: &mut String,
+) -> Option<bool> {
+    let old_mode = diff_header(lines, out, "old mode ");
+    let new_mode = diff_header(lines, out, "new mode ");
+    let added = diff_header(lines, out, "new file mode ");
+    let deleted = diff_header(lines, out, "deleted file mode ");
+    if old_mode.is_some() != new_mode.is_some()
+        || [old_mode, added, deleted].iter().flatten().count() > 1
+        || [old_mode, new_mode, added, deleted]
+            .iter()
+            .flatten()
+            .any(|mode| mode.len() != 6 || !mode.bytes().all(|b| matches!(b, b'0'..=b'7')))
+    {
+        return None;
+    }
+    let similarity = if let Some(similarity) = diff_header(lines, out, "similarity index ") {
+        let similarity = count(similarity, "%")?;
+        let from = diff_header(lines, out, "rename from ")?;
+        let to = diff_header(lines, out, "rename to ")?;
+        if similarity > 100
+            || from.is_empty()
+            || to.is_empty()
+            || added.is_some()
+            || deleted.is_some()
+        {
+            return None;
+        }
+        Some(similarity)
+    } else {
+        None
+    };
+    let index = if let Some(index) = diff_header(lines, out, "index ") {
+        let (old, new) = index.split_ascii_whitespace().next()?.split_once("..")?;
+        if [old, new]
+            .iter()
+            .any(|hash| hash.len() < 4 || !hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return None;
+        }
+        Some((old, new))
+    } else {
+        None
+    };
+    // Without hunks, only mode changes, exact renames and empty
+    // additions/deletions describe complete file sections.
+    Some(match index {
+        None => similarity == Some(100) || (similarity.is_none() && old_mode.is_some()),
+        Some((old, new)) if added.is_some() => empty_file_change(old, new),
+        Some((old, new)) if deleted.is_some() => empty_file_change(new, old),
+        Some(_) => false,
+    })
+}
+
+fn diff_header<'a>(
+    lines: &mut Peekable<impl Iterator<Item = &'a str>>,
+    out: &mut String,
+    prefix: &str,
+) -> Option<&'a str> {
+    let line = lines.next_if(|line| line.starts_with(prefix))?;
+    let _ = writeln!(out, "{line}");
+    line.strip_prefix(prefix)
+}
+
+fn empty_file_change(missing: &str, blob: &str) -> bool {
+    missing.bytes().all(|b| b == b'0')
+        && [
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+            "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813",
+        ]
+        .iter()
+        .any(|empty_blob| empty_blob.starts_with(blob))
 }
 
 fn project_hunk<'a>(
@@ -811,12 +924,16 @@ mod tests {
         assert!(project(args.0, &args.1, &args.2, args.3, result.len() - 1).is_none());
     }
 
+    fn diff_fixture() -> String {
+        let context = " synthetic unchanged line with a lot of payload\n".repeat(24);
+        format!(
+            "diff --git a/src/lib.rs b/src/lib.rs\nindex 7898192..6178079 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -12,25 +12,25 @@ fn check()\n{context}-old_assertion();\n+new_assertion();\n"
+        )
+    }
+
     #[test]
     fn diff_keeps_paths_hunk_and_changes() {
-        let context = " synthetic unchanged line with a lot of payload\n".repeat(24);
-        let stdout = format!(
-            "diff --git a/src/lib.rs b/src/lib.rs\nindex 7898192..6178079 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -12,25 +12,25 @@ fn check()\n{context}-old_assertion();\n+new_assertion();\n"
-        );
+        let stdout = diff_fixture();
         let result = project(
             CommandIdentity::GitDiff,
             &complete(stdout.as_bytes()),
@@ -838,6 +955,15 @@ mod tests {
             stdout.replace("-12,25", "-12,26"),
             stdout.replace("+++ b/src/lib.rs\n", ""),
             stdout.replace("@@ fn check()", "@@@ fn check()"),
+            format!("{stdout}diff --git a/second.rs b/second.rs\nindex 7898192..6178079 100644\n"),
+            format!("{stdout}diff --git a/old.rs b/new.rs\nrename from old.rs\n"),
+            format!("{stdout}diff --git a/mode.rs b/mode.rs\nnew mode 100755\n"),
+            format!(
+                "{stdout}diff --git a/old.rs b/new.rs\nsimilarity index 100%\nrename from old.rs\n"
+            ),
+            format!(
+                "{stdout}diff --git a/empty b/empty\nnew file mode 100644\nindex 0000000..7898192\n"
+            ),
         ] {
             assert!(
                 project(
@@ -849,6 +975,28 @@ mod tests {
                 )
                 .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn diff_keeps_complete_metadata_only_sections() {
+        let stdout = diff_fixture();
+        for metadata in [
+            "diff --git a/mode.rs b/mode.rs\nold mode 100644\nnew mode 100755\n",
+            "diff --git a/old.rs b/new.rs\nsimilarity index 100%\nrename from old.rs\nrename to new.rs\n",
+            "diff --git a/empty b/empty\nnew file mode 100644\nindex 0000000..e69de29\n",
+            "diff --git a/empty b/empty\ndeleted file mode 100644\nindex 473a0f4..0000000\n",
+        ] {
+            let combined = format!("{metadata}{stdout}");
+            let result = project(
+                CommandIdentity::GitDiff,
+                &complete(combined.as_bytes()),
+                &complete(b""),
+                Termination::Exit(0),
+                450,
+            )
+            .unwrap();
+            assert!(result.contains(metadata), "{result}");
         }
     }
 
@@ -893,12 +1041,37 @@ mod tests {
         assert!(result.contains("   Compiling evidence v1.2.3"));
     }
 
+    #[rstest]
+    #[case("  01: expected fixture::frame\n             at fixture/expected.rs:29:5\n")]
+    #[case(
+        "   0: __rustc::rust_begin_unwind\n   1: expected fixture::frame\n             at fixture/expected.rs:29:5\nnote: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.\nactual trace did not match\n"
+    )]
+    fn cargo_preserves_backtrace_shaped_assertion_detail(#[case] details: &str) {
+        let passing = "test fixture::uninteresting_passing_test ... ok\n".repeat(40);
+        let stdout = format!(
+            "running 41 tests\n{passing}test fixture::failed ... FAILED\nfailures:\n---- fixture::failed stdout ----\nthread 'fixture::failed' panicked at src/lib.rs:7:8:\nassertion failed: stack mismatch\nstack backtrace:\n{details}failures:\n    fixture::failed\ntest result: FAILED. 40 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n"
+        );
+        let result = project(
+            CommandIdentity::CargoTest,
+            &complete(stdout.as_bytes()),
+            &complete(b""),
+            Termination::Exit(101),
+            700,
+        )
+        .unwrap();
+        assert!(result.contains("expected fixture::frame"), "{result}");
+        assert!(result.contains("fixture/expected.rs:29:5"), "{result}");
+    }
+
     #[test]
     fn cargo_prioritizes_assertion_over_backtrace_frames() {
-        let mut trace = String::new();
-        for frame in 0..40 {
+        let mut trace = String::from(
+            "   0: __rustc::rust_begin_unwind\n             at fixture/panicking.rs:1:1\n",
+        );
+        for frame in 1..40 {
             writeln!(trace, "  {frame:>2}: fixture::synthetic_backtrace_frame\n             at fixture/backtrace.rs:100:5").unwrap();
         }
+        trace.push_str("note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.\n");
         let stdout = format!(
             "running 1 test\ntest fixture::failed ... FAILED\nfailures:\n---- fixture::failed stdout ----\nthread 'fixture::failed' panicked at src/lib.rs:7:8:\nassertion failed: expected fixture state\nstack backtrace:\n{trace}failures:\n    fixture::failed\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n"
         );

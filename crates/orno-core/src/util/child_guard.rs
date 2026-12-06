@@ -39,7 +39,7 @@ pub(crate) struct Capture {
 pub(crate) struct StreamCapture {
     pub prefix: Capture,
     pub tail: Vec<u8>,
-    /// False when the reader stopped early or the time limit killed the child.
+    /// Whether the reader observed EOF before any timeout teardown.
     pub reached_eof: bool,
 }
 
@@ -74,6 +74,12 @@ pub(crate) enum Finished<C = Capture> {
         stdout: C,
         stderr: C,
     },
+}
+
+#[derive(Default)]
+struct PipeState {
+    timed_out: bool,
+    stop: bool,
 }
 
 /// Owns a spawned child and its I/O tasks; see the module docs.
@@ -147,7 +153,7 @@ impl ChildGuard {
         tail_cap: usize,
         limit: Option<Duration>,
     ) -> std::io::Result<Finished<StreamCapture>> {
-        let (stop_tx, stop_rx) = watch::channel(false);
+        let (state_tx, state_rx) = watch::channel(PipeState::default());
 
         // Written from its own task so a child that fills its stdout pipe
         // before consuming stdin cannot deadlock against us.
@@ -165,12 +171,12 @@ impl ChildGuard {
         let stdout = self.child.stdout.take().expect("stdout was piped");
         let stderr = self.child.stderr.take().expect("stderr was piped");
         let mut stdout_task =
-            tokio::spawn(read_with_capture(stdout, cap, tail_cap, stop_rx.clone()));
-        let mut stderr_task = tokio::spawn(read_with_capture(stderr, cap, tail_cap, stop_rx));
+            tokio::spawn(read_with_capture(stdout, cap, tail_cap, state_rx.clone()));
+        let mut stderr_task = tokio::spawn(read_with_capture(stderr, cap, tail_cap, state_rx));
         self.tasks.push(stdout_task.abort_handle());
         self.tasks.push(stderr_task.abort_handle());
 
-        let status = self.wait_within(limit).await?;
+        let status = self.wait_within(limit, &state_tx).await?;
 
         let joined = tokio::time::timeout(PIPE_DRAIN_GRACE, async {
             tokio::join!(&mut stdout_task, &mut stderr_task)
@@ -181,17 +187,15 @@ impl ChildGuard {
         } else {
             warn!("child pipes still open after exit; returning captured prefix");
             // Readers hand back what they hold instead of being aborted.
-            stop_tx.send_replace(true);
+            state_tx.send_modify(|state| state.stop = true);
             (stdout_task.await, stderr_task.await)
         };
-        let mut stdout = join_reader(stdout, "stdout")?;
-        let mut stderr = join_reader(stderr, "stderr")?;
+        let stdout = join_reader(stdout, "stdout")?;
+        let stderr = join_reader(stderr, "stderr")?;
 
         let stdin_error = writer_outcome(writer).await;
 
         let Some(status) = status else {
-            stdout.reached_eof = false;
-            stderr.reached_eof = false;
             return Ok(Finished::TimedOut { stdout, stderr });
         };
         Ok(Finished::Exited(Collected {
@@ -205,6 +209,7 @@ impl ChildGuard {
     async fn wait_within(
         &mut self,
         limit: Option<Duration>,
+        pipe_state: &watch::Sender<PipeState>,
     ) -> std::io::Result<Option<ExitStatus>> {
         let timed_out = if let Some(limit) = limit {
             tokio::time::timeout(limit, self.leader_exit())
@@ -215,6 +220,9 @@ impl ChildGuard {
             false
         };
         if timed_out {
+            // Killing the child can close its pipes. Readers keep draining bytes,
+            // but any EOF they observe after this point cannot establish completeness.
+            pipe_state.send_modify(|state| state.timed_out = true);
             self.child.start_kill()?;
         }
         // The leader is gone (or killed); stop stragglers so they release the pipes.
@@ -293,12 +301,12 @@ fn join_reader(
 
 /// Stream `pipe` into a buffer capped at `cap` bytes, counting the rest.
 /// Overflow is drained so the child never blocks on a full pipe. Stops
-/// early, returning what it has, when `stop` fires.
+/// early, returning what it has, if the drain grace period expires.
 async fn read_with_capture<R>(
     mut pipe: R,
     cap: usize,
     tail_cap: usize,
-    mut stop: watch::Receiver<bool>,
+    mut state: watch::Receiver<PipeState>,
 ) -> std::io::Result<StreamCapture>
 where
     R: AsyncReadExt + Unpin + Send,
@@ -312,10 +320,10 @@ where
         let n = tokio::select! {
             biased;
             read = pipe.read(&mut scratch) => read?,
-            _ = stop.changed() => break false,
+            _ = state.wait_for(|state| state.stop) => break false,
         };
         if n == 0 {
-            break true;
+            break !state.borrow().timed_out;
         }
         total += n;
         let take = cap.saturating_sub(bytes.len()).min(n);
@@ -413,7 +421,7 @@ mod tests {
     use rstest::rstest;
 
     async fn capture(input: &[u8], cap: usize) -> Capture {
-        let (_tx, rx) = watch::channel(false);
+        let (_tx, rx) = watch::channel(PipeState::default());
         read_with_capture(input, cap, 0, rx)
             .await
             .expect("read succeeds")
@@ -502,7 +510,7 @@ mod tests {
 
     #[tokio::test]
     async fn retained_tail_starts_at_utf8_boundary_and_tracks_gap() {
-        let (_tx, rx) = watch::channel(false);
+        let (_tx, rx) = watch::channel(PipeState::default());
         let stream = read_with_capture("aé😀€z".as_bytes(), 2, 3, rx)
             .await
             .unwrap();
@@ -513,12 +521,47 @@ mod tests {
         assert!(!stream.is_complete());
     }
 
+    #[cfg(unix)]
+    #[rstest]
+    #[case("printf complete; exec 1>&-; printf partial >&2; exec sleep 30", false)]
+    #[case("printf complete >&2; exec 2>&-; printf partial; exec sleep 30", true)]
+    #[tokio::test]
+    async fn timeout_preserves_eof_of_pipe_closed_before_teardown(
+        #[case] script: &str,
+        #[case] closed_stderr: bool,
+    ) {
+        let mut child = Command::new("/bin/sh");
+        child.args(["-c", script]);
+        let Finished::TimedOut { stdout, stderr } = ChildGuard::spawn(&mut child, None)
+            .unwrap()
+            .run_with_capture(16, 0, Some(Duration::from_secs(1)))
+            .await
+            .unwrap()
+        else {
+            panic!("fixture exited before the deadline")
+        };
+        let (closed, open) = if closed_stderr {
+            (stderr, stdout)
+        } else {
+            (stdout, stderr)
+        };
+        assert_eq!(closed.prefix.bytes, b"complete");
+        assert_eq!(closed.gap(), 8..8);
+        assert!(closed.is_complete());
+        assert_eq!(open.prefix.bytes, b"partial");
+        assert_eq!(open.gap(), 7..7);
+        assert!(!open.reached_eof);
+        assert!(!open.is_complete());
+    }
+
     #[tokio::test]
     async fn forced_drain_stop_is_incomplete_without_a_known_gap() {
         let (mut producer, reader) = tokio::io::duplex(32);
         producer.write_all(b"prefix").await.unwrap();
-        let (tx, rx) = watch::channel(false);
-        tx.send_replace(true);
+        let (_tx, rx) = watch::channel(PipeState {
+            stop: true,
+            ..PipeState::default()
+        });
         let stream = read_with_capture(reader, 16, 0, rx).await.unwrap();
         assert_eq!(stream.prefix.bytes, b"prefix");
         assert_eq!(stream.prefix.total, 6);
