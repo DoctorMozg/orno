@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{Deserializer, Value};
 use tracing::instrument;
 
 use super::{ToolEffect, ToolHandler, ToolInvocation};
@@ -92,17 +92,28 @@ impl McpToolHandler {
 
     fn protect_json_block(
         &self,
+        original: &Value,
         text: &mut String,
         middleware: &ResolvedMiddleware,
-    ) -> Result<Option<Value>, ToolError> {
-        let Ok(mut value) = serde_json::from_str(text) else {
-            return Ok(None);
+    ) -> Result<Value, ToolError> {
+        let mut value = match serde_json::from_str(text) {
+            Ok(candidate) if same_json_shape(original, &candidate) => candidate,
+            _ => return Err(self.malformed_payload(middleware)),
         };
+        if *original != value {
+            // A text edit must not hide a block decision on the original fields.
+            self.protect_payload(Payload::Json(&mut original.clone()), middleware)?;
+        }
         self.protect_payload(Payload::Json(&mut value), middleware)?;
         // The serialized value is the one the policy saw, even if the wire
         // text had multiple occurrences of the same object key.
         *text = value.to_string();
-        Ok(Some(value))
+        Ok(value)
+    }
+
+    fn malformed_payload(&self, middleware: &ResolvedMiddleware) -> ToolError {
+        self.protect_payload(Payload::Malformed, middleware)
+            .expect_err("MCP reply protection requires an active policy")
     }
 
     fn protect_reply(
@@ -110,24 +121,44 @@ impl McpToolHandler {
         mut reply: McpToolReply,
         middleware: &ResolvedMiddleware,
     ) -> Result<McpToolCallResult, ToolError> {
+        let original_structured = reply.structured_content.clone();
         if let Some(value) = &mut reply.structured_content {
             self.protect_payload(Payload::Json(value), middleware)?;
         }
 
+        // Evaluate wire layout before compact serialization erases boundaries
+        // that a text recognizer can depend on.
+        let original = reply.text_blocks.join("\n");
+        let mut content = original.clone();
+        self.protect_payload(Payload::Text(&mut content), middleware)?;
+        let parts = text_parts(&reply.text_blocks, &original);
         let mut has_structured_copy = false;
-        for block in &mut reply.text_blocks {
-            if let Some(value) = self.protect_json_block(block, middleware)?
-                && reply.structured_content.as_ref() == Some(&value)
-            {
-                has_structured_copy = true;
+        if parts.iter().any(|(_, value)| value.is_some()) {
+            let mut rendered_parts = if parts.len() == 1 {
+                vec![std::mem::take(&mut content)]
+            } else {
+                let mut texts: Vec<String> =
+                    parts.iter().map(|(raw, _)| (*raw).to_owned()).collect();
+                if content != original {
+                    for text in &mut texts {
+                        self.protect_payload(Payload::Text(text), middleware)?;
+                    }
+                    // A rewrite across JSON/prose boundaries cannot safely
+                    // be mapped back to the original fields.
+                    if texts.join("\n") != content {
+                        return Err(self.malformed_payload(middleware));
+                    }
+                }
+                texts
+            };
+            for ((_, original), text) in parts.into_iter().zip(&mut rendered_parts) {
+                if let Some(original) = original {
+                    let value = self.protect_json_block(&original, text, middleware)?;
+                    has_structured_copy |= original_structured.as_ref() == Some(&original)
+                        || reply.structured_content.as_ref() == Some(&value);
+                }
             }
-        }
-        let mut content = reply.text_blocks.join("\n");
-        if reply.text_blocks.len() > 1
-            && let Some(value) = self.protect_json_block(&mut content, middleware)?
-            && reply.structured_content.as_ref() == Some(&value)
-        {
-            has_structured_copy = true;
+            content = rendered_parts.join("\n");
         }
         if let Some(value) = reply.structured_content
             && !has_structured_copy
@@ -183,11 +214,14 @@ impl McpToolHandler {
             } => {
                 protect(server);
                 protect(tool);
-                if self.protect_json_block(message, middleware).is_ok() {
-                    protect(message);
-                } else {
-                    message.clear();
-                }
+                let reply = McpToolReply {
+                    ok: false,
+                    text_blocks: vec![std::mem::take(message)],
+                    structured_content: None,
+                };
+                *message = self
+                    .protect_reply(reply, middleware)
+                    .map_or_else(|_| String::new(), |result| result.content);
             },
         }
     }
@@ -219,6 +253,54 @@ impl McpToolHandler {
             sink,
         }
     }
+}
+
+fn same_json_shape(original: &Value, candidate: &Value) -> bool {
+    match (original, candidate) {
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, value)| {
+                    right
+                        .get(key)
+                        .is_some_and(|other| same_json_shape(value, other))
+                })
+        },
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(value, other)| same_json_shape(value, other))
+        },
+        _ => std::mem::discriminant(original) == std::mem::discriminant(candidate),
+    }
+}
+
+fn text_parts<'a>(blocks: &[String], mut joined: &'a str) -> Vec<(&'a str, Option<Value>)> {
+    let mut parts = Vec::new();
+    let mut blocks = blocks.iter();
+    while let Some(block) = blocks.next() {
+        let mut parsed = Deserializer::from_str(joined).into_iter::<Value>();
+        let mut end = block.len();
+        let mut document = None;
+        if let Some(Ok(value)) = parsed.next() {
+            let offset = parsed.byte_offset();
+            let mut extra = blocks.clone();
+            while offset > end {
+                let Some(block) = extra.next() else { break };
+                end += 1 + block.len();
+            }
+            if offset <= end && joined[offset..end].trim().is_empty() {
+                blocks = extra;
+                document = Some(value);
+            } else {
+                end = block.len();
+            }
+        }
+        parts.push((&joined[..end], document));
+        joined = joined.get(end + 1..).unwrap_or_default();
+    }
+    parts
 }
 
 #[async_trait]
