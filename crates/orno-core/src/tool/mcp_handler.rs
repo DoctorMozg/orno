@@ -6,10 +6,12 @@
 //! are arbitrary programs that may mutate files and issue network calls; orno
 //! cannot inspect their internals at load time.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::de::{Deserialize, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Deserializer, Value};
 use tracing::instrument;
 
@@ -128,8 +130,10 @@ impl McpToolHandler {
         let original = reply.text_blocks.join("\n");
         let mut content = original.clone();
         self.protect_payload(Payload::Text(&mut content), middleware)?;
-        let documents = json_documents(&original);
-        let protected_documents = json_documents(&content);
+        let documents =
+            json_documents(&original).map_err(|decision| ToolError::PrivacyBlocked { decision })?;
+        let protected_documents =
+            json_documents(&content).map_err(|decision| ToolError::PrivacyBlocked { decision })?;
         if documents.len() != protected_documents.len() {
             return Err(self.malformed_payload(middleware));
         }
@@ -138,8 +142,6 @@ impl McpToolHandler {
             let value = self.protect_document(&original.value, protected.value, middleware)?;
             has_structured_copy |= original_structured.as_ref() == Some(&original.value)
                 || reply.structured_content.as_ref() == Some(&value);
-            // Materialize what the policy saw, including when the original
-            // JSON carried duplicate object keys.
             content.replace_range(protected.range, &value.to_string());
         }
         if let Some(value) = reply.structured_content
@@ -254,12 +256,8 @@ pub(crate) fn check_rendered_json(
     if rendered == protected {
         return Ok(());
     }
-    let original = json_documents(rendered);
-    let rewritten = json_documents(protected);
-    let malformed = || Decision {
-        disposition: Disposition::Blocked(BlockReason::Malformed),
-        rules: Vec::new(),
-    };
+    let original = json_documents(rendered)?;
+    let rewritten = json_documents(protected)?;
     if original.len() != rewritten.len() {
         return Err(malformed());
     }
@@ -295,7 +293,14 @@ struct JsonDocument {
     value: Value,
 }
 
-fn json_documents(text: &str) -> Vec<JsonDocument> {
+fn malformed() -> Decision {
+    Decision {
+        disposition: Disposition::Blocked(BlockReason::Malformed),
+        rules: Vec::new(),
+    }
+}
+
+fn json_documents(text: &str) -> Result<Vec<JsonDocument>, Decision> {
     let mut documents = Vec::new();
     let mut offset = 0;
     while offset < text.len() {
@@ -304,15 +309,22 @@ fn json_documents(text: &str) -> Vec<JsonDocument> {
             let line = rest.split('\n').next().unwrap_or_default();
             let body = line.strip_prefix("error: ").unwrap_or(line);
             let candidate = body.trim();
-            if let Ok(value) = serde_json::from_str(candidate) {
-                let start =
-                    offset + (line.len() - body.len()) + (body.len() - body.trim_start().len());
-                documents.push(JsonDocument {
-                    range: start..start + candidate.len(),
-                    value,
-                });
-                offset += line.len() + 1;
-                continue;
+            match serde_json::from_str(candidate) {
+                Ok(value) => {
+                    let start =
+                        offset + (line.len() - body.len()) + (body.len() - body.trim_start().len());
+                    check_unique_keys(candidate, &value)?;
+                    documents.push(JsonDocument {
+                        range: start..start + candidate.len(),
+                        value,
+                    });
+                    offset += line.len() + 1;
+                    continue;
+                },
+                Err(_) if serde_json::from_str::<IgnoredAny>(candidate).is_ok() => {
+                    return Err(malformed());
+                },
+                Err(_) => {},
             }
         }
         let Some(next) = rest.find(['\n', '{', '[']) else {
@@ -328,16 +340,88 @@ fn json_documents(text: &str) -> Vec<JsonDocument> {
         let mut stream = Deserializer::from_str(&text[offset..]).into_iter::<Value>();
         if let Some(Ok(value)) = stream.next() {
             let end = offset + stream.byte_offset();
+            check_unique_keys(&text[offset..end], &value)?;
             documents.push(JsonDocument {
                 range: offset..end,
                 value,
             });
             offset = end;
         } else {
+            // Syntax can be valid even when Value cannot represent a number
+            // or nested shape. Such a document cannot safely use text rules alone.
+            let mut syntax = Deserializer::from_str(&text[offset..]).into_iter::<IgnoredAny>();
+            if matches!(syntax.next(), Some(Ok(_))) {
+                return Err(malformed());
+            }
             offset += 1;
         }
     }
-    documents
+    Ok(documents)
+}
+
+fn check_unique_keys(text: &str, value: &Value) -> Result<(), Decision> {
+    if value.is_object() || value.is_array() {
+        // Value keeps the last duplicate key; a pointer might have matched
+        // only an earlier member. Reject ambiguity before any policy decision.
+        serde_json::from_str::<UniqueKeys>(text).map_err(|_| malformed())?;
+    }
+    Ok(())
+}
+
+struct UniqueKeys;
+
+impl<'de> Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+}
+
+impl<'de> Visitor<'de> for UniqueKeys {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("JSON with unique object member names")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        let mut keys = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.insert(key) {
+                return Err(A::Error::custom("duplicate JSON member name"));
+            }
+            map.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+        while seq.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self, E> {
+        Ok(self)
+    }
 }
 
 fn same_json_shape(original: &Value, candidate: &Value) -> bool {

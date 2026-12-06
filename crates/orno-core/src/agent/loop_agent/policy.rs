@@ -195,7 +195,21 @@ impl LoopAgent {
             // when the MCP handler checked its structured reply.
             let original = feedback.clone();
             self.protect_text(call.middleware, &mut feedback)?;
-            if !feedback.ends_with(message) {
+            if let Some(prefix) = feedback.strip_suffix(message) {
+                if prefix != TOOL_ERROR_PREFIX && feedback.len() > call.model_cap {
+                    // The body is unchanged, but the rewritten prefix can
+                    // obscure a standalone scalar from the full-text scanner.
+                    let bounded =
+                        self.bound_mcp_feedback(call.middleware, &feedback, call.model_cap)?;
+                    check_rendered_json(
+                        message,
+                        bounded.strip_prefix(prefix).unwrap_or_default(),
+                        call.middleware,
+                        &self.config.redactor,
+                    )
+                    .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
+                }
+            } else {
                 check_rendered_json(&original, &feedback, call.middleware, &self.config.redactor)
                     .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
             }

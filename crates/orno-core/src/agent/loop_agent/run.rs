@@ -670,17 +670,37 @@ impl LoopAgent {
         feedback: &ToolFeedback,
     ) -> Result<OrnoChatMessage, AgentError> {
         let cap = st.model_output_cap();
-        let mut content = self
-            .config
-            .redactor
-            .redact_bounded(&feedback.content, cap, Keep::Head);
         let tool_name = st
             .wire_to_declared
             .get(&feedback.call.fn_name)
             .map_or(feedback.call.fn_name.as_str(), String::as_str);
         let middleware = &st.req.middleware;
-        if middleware.pii.is_some() && tool_name.starts_with("mcp.") && content != feedback.content
-        {
+        let content = if middleware.pii.is_some() && tool_name.starts_with("mcp.") {
+            self.bound_mcp_feedback(middleware, &feedback.content, cap)?
+        } else {
+            self.config
+                .redactor
+                .redact_bounded(&feedback.content, cap, Keep::Head)
+        };
+        self.record_tool_call(st, &feedback.call, &feedback.content)
+            .await;
+        Ok(OrnoChatMessage::ToolResult {
+            call_id: feedback.call.call_id.clone(),
+            content,
+        })
+    }
+
+    pub(super) fn bound_mcp_feedback(
+        &self,
+        middleware: &ResolvedMiddleware,
+        rendered: &str,
+        cap: usize,
+    ) -> Result<String, AgentError> {
+        let mut content = self
+            .config
+            .redactor
+            .redact_bounded(rendered, cap, Keep::Head);
+        if content != rendered {
             // Check the exact history entry before it or the generic tool
             // event can be published. A head cap can split a JSON document
             // or introduce a new text match via its omission marker.
@@ -693,20 +713,10 @@ impl LoopAgent {
                     },
                 });
             }
-            check_rendered_json(
-                &feedback.content,
-                &content,
-                middleware,
-                &self.config.redactor,
-            )
-            .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
+            check_rendered_json(rendered, &content, middleware, &self.config.redactor)
+                .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
         }
-        self.record_tool_call(st, &feedback.call, &feedback.content)
-            .await;
-        Ok(OrnoChatMessage::ToolResult {
-            call_id: feedback.call.call_id.clone(),
-            content,
-        })
+        Ok(content)
     }
 
     async fn record_tool_call(
