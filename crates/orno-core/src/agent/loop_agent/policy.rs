@@ -193,15 +193,11 @@ impl LoopAgent {
         {
             // The error prefix can introduce a match that was absent
             // when the MCP handler checked its structured reply.
+            let original = feedback.clone();
             self.protect_text(call.middleware, &mut feedback)?;
             if !feedback.ends_with(message) {
-                check_rendered_json(
-                    message,
-                    feedback.strip_prefix(TOOL_ERROR_PREFIX).unwrap_or_default(),
-                    call.middleware,
-                    &self.config.redactor,
-                )
-                .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
+                check_rendered_json(&original, &feedback, call.middleware, &self.config.redactor)
+                    .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
             }
         }
         Ok(feedback)

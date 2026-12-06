@@ -91,24 +91,20 @@ impl McpToolHandler {
         Ok(())
     }
 
-    fn protect_json_block(
+    fn protect_document(
         &self,
         original: &Value,
-        text: &mut String,
+        mut value: Value,
         middleware: &ResolvedMiddleware,
     ) -> Result<Value, ToolError> {
-        let mut value = match serde_json::from_str(text) {
-            Ok(candidate) if same_json_shape(original, &candidate) => candidate,
-            _ => return Err(self.malformed_payload(middleware)),
-        };
+        if !same_json_shape(original, &value) {
+            return Err(self.malformed_payload(middleware));
+        }
         if *original != value {
             // A text edit must not hide a block decision on the original fields.
             self.protect_payload(Payload::Json(&mut original.clone()), middleware)?;
         }
         self.protect_payload(Payload::Json(&mut value), middleware)?;
-        // The serialized value is the one the policy saw, even if the wire
-        // text had multiple occurrences of the same object key.
-        *text = value.to_string();
         Ok(value)
     }
 
@@ -132,22 +128,20 @@ impl McpToolHandler {
         let original = reply.text_blocks.join("\n");
         let mut content = original.clone();
         self.protect_payload(Payload::Text(&mut content), middleware)?;
-        let parts = text_parts(&reply.text_blocks, &original);
-        let json_values = parts.iter().filter_map(|(_, value)| value.as_ref());
-        let has_json = json_values.clone().next().is_some();
-        let mut has_structured_copy = false;
-        if has_json {
-            let ranges = json_ranges(&parts, &original, &content)
-                .ok_or_else(|| self.malformed_payload(middleware))?;
-            for (range, original) in ranges.into_iter().rev().zip(json_values.rev()) {
-                let mut text = content[range.clone()].to_owned();
-                let value = self.protect_json_block(original, &mut text, middleware)?;
-                has_structured_copy |= original_structured.as_ref() == Some(original)
-                    || reply.structured_content.as_ref() == Some(&value);
-                content.replace_range(range, &text);
-            }
+        let documents = json_documents(&original);
+        let protected_documents = json_documents(&content);
+        if documents.len() != protected_documents.len() {
+            return Err(self.malformed_payload(middleware));
         }
-        let has_structured_content = reply.structured_content.is_some();
+        let mut has_structured_copy = false;
+        for (original, protected) in documents.iter().zip(protected_documents).rev() {
+            let value = self.protect_document(&original.value, protected.value, middleware)?;
+            has_structured_copy |= original_structured.as_ref() == Some(&original.value)
+                || reply.structured_content.as_ref() == Some(&value);
+            // Materialize what the policy saw, including when the original
+            // JSON carried duplicate object keys.
+            content.replace_range(protected.range, &value.to_string());
+        }
         if let Some(value) = reply.structured_content
             && !has_structured_copy
         {
@@ -159,14 +153,10 @@ impl McpToolHandler {
 
         // A recognizer may first match after serialization or across
         // rendered parts. Verify any edit against the same JSON boundaries.
-        let rendered_json = (has_json || has_structured_content).then(|| content.clone());
+        let rendered = content.clone();
         self.protect_payload(Payload::Text(&mut content), middleware)?;
-        if let Some(rendered) = rendered_json
-            && rendered != content
-        {
-            check_rendered_json(&rendered, &content, middleware, &self.config.redactor)
-                .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
-        }
+        check_rendered_json(&rendered, &content, middleware, &self.config.redactor)
+            .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
         Ok(McpToolCallResult {
             ok: reply.ok,
             content,
@@ -254,36 +244,32 @@ impl McpToolHandler {
     }
 }
 
-/// Validate a text rewrite of an already-protected MCP rendering.
+/// Validate the JSON documents in rewritten or bounded MCP feedback.
 pub(crate) fn check_rendered_json(
     rendered: &str,
     protected: &str,
     middleware: &ResolvedMiddleware,
     redactor: &Redactor,
 ) -> Result<(), Decision> {
-    let original_lines = rendered.split('\n');
-    let protected_lines = protected.split('\n');
+    if rendered == protected {
+        return Ok(());
+    }
+    let original = json_documents(rendered);
+    let rewritten = json_documents(protected);
     let malformed = || Decision {
         disposition: Disposition::Blocked(BlockReason::Malformed),
         rules: Vec::new(),
     };
-    // Compact JSON occupies one line. Redaction markers never introduce
-    // line breaks, so equal line counts retain each document's boundary.
-    if original_lines.clone().count() != protected_lines.clone().count() {
-        let documents = original_lines.filter(|line| serde_json::from_str::<Value>(line).is_ok());
-        return unchanged_json_ranges(documents, protected)
-            .map(|_| ())
-            .ok_or_else(malformed);
+    if original.len() != rewritten.len() {
+        return Err(malformed());
     }
-    for (original, candidate) in original_lines.zip(protected_lines) {
-        if original == candidate {
+    for (before, after) in original.into_iter().zip(rewritten) {
+        let candidate = &protected[after.range];
+        if rendered[before.range] == *candidate {
             continue;
         }
-        let Ok(original) = serde_json::from_str(original) else {
-            continue;
-        };
-        let mut value = serde_json::from_str(candidate).map_err(|_| malformed())?;
-        if !same_json_shape(&original, &value) {
+        let mut value = after.value;
+        if !same_json_shape(&before.value, &value) {
             return Err(malformed());
         }
         let mut decision = privacy::apply(
@@ -304,60 +290,54 @@ pub(crate) fn check_rendered_json(
     Ok(())
 }
 
-fn json_ranges(
-    parts: &[(&str, Option<Value>)],
-    original: &str,
-    protected: &str,
-) -> Option<Vec<Range<usize>>> {
-    if parts.len() == 1 {
-        return Some(std::iter::once(0..protected.len()).collect());
-    }
-    if original.matches('\n').count() != protected.matches('\n').count() {
-        let documents = parts
-            .iter()
-            .filter_map(|(raw, value)| value.as_ref().map(|_| *raw));
-        return unchanged_json_ranges(documents, protected);
-    }
-
-    // Keep the whole-reply edits rather than re-evaluating anchored rules
-    // on slices. Equal line counts let us reuse the original part boundaries.
-    let mut start = 0;
-    let mut boundaries = protected.match_indices('\n').map(|(index, _)| index);
-    let mut ranges = Vec::new();
-    for (raw, value) in parts {
-        let end = boundaries
-            .nth(raw.matches('\n').count())
-            .unwrap_or(protected.len());
-        if value.is_some() {
-            ranges.push(start..end);
-        }
-        start = end + 1;
-    }
-    Some(ranges)
+struct JsonDocument {
+    range: Range<usize>,
+    value: Value,
 }
 
-fn unchanged_json_ranges<'a>(
-    documents: impl Iterator<Item = &'a str>,
-    protected: &str,
-) -> Option<Vec<Range<usize>>> {
-    // When prose loses a newline, keep JSON only if its original documents
-    // still appear byte for byte, in order, at complete line boundaries.
-    let mut cursor = 0;
+fn json_documents(text: &str) -> Vec<JsonDocument> {
+    let mut documents = Vec::new();
+    let mut offset = 0;
+    while offset < text.len() {
+        let rest = &text[offset..];
+        if offset == 0 || text.as_bytes()[offset - 1] == b'\n' {
+            let line = rest.split('\n').next().unwrap_or_default();
+            let body = line.strip_prefix("error: ").unwrap_or(line);
+            let candidate = body.trim();
+            if let Ok(value) = serde_json::from_str(candidate) {
+                let start =
+                    offset + (line.len() - body.len()) + (body.len() - body.trim_start().len());
+                documents.push(JsonDocument {
+                    range: start..start + candidate.len(),
+                    value,
+                });
+                offset += line.len() + 1;
+                continue;
+            }
+        }
+        let Some(next) = rest.find(['\n', '{', '[']) else {
+            break;
+        };
+        offset += next;
+        if text.as_bytes()[offset] == b'\n' {
+            offset += 1;
+            continue;
+        }
+        // Objects and arrays have self-delimiting boundaries, even when
+        // surrounded by prose or spread over multiple MCP content blocks.
+        let mut stream = Deserializer::from_str(&text[offset..]).into_iter::<Value>();
+        if let Some(Ok(value)) = stream.next() {
+            let end = offset + stream.byte_offset();
+            documents.push(JsonDocument {
+                range: offset..end,
+                value,
+            });
+            offset = end;
+        } else {
+            offset += 1;
+        }
+    }
     documents
-        .map(|document| {
-            let range = protected[cursor..]
-                .match_indices(document)
-                .map(|(index, _)| cursor + index)
-                .map(|start| start..start + document.len())
-                .find(|range| {
-                    (range.start == 0 || protected.as_bytes()[range.start - 1] == b'\n')
-                        && (range.end == protected.len()
-                            || protected.as_bytes()[range.end] == b'\n')
-                })?;
-            cursor = range.end;
-            Some(range)
-        })
-        .collect()
 }
 
 fn same_json_shape(original: &Value, candidate: &Value) -> bool {
@@ -380,34 +360,6 @@ fn same_json_shape(original: &Value, candidate: &Value) -> bool {
         _ => std::mem::discriminant(original) == std::mem::discriminant(candidate),
     }
 }
-
-fn text_parts<'a>(blocks: &[String], mut joined: &'a str) -> Vec<(&'a str, Option<Value>)> {
-    let mut parts = Vec::new();
-    let mut blocks = blocks.iter();
-    while let Some(block) = blocks.next() {
-        let mut parsed = Deserializer::from_str(joined).into_iter::<Value>();
-        let mut end = block.len();
-        let mut document = None;
-        if let Some(Ok(value)) = parsed.next() {
-            let offset = parsed.byte_offset();
-            let mut extra = blocks.clone();
-            while offset > end {
-                let Some(block) = extra.next() else { break };
-                end += 1 + block.len();
-            }
-            if offset <= end && joined[offset..end].trim().is_empty() {
-                blocks = extra;
-                document = Some(value);
-            } else {
-                end = block.len();
-            }
-        }
-        parts.push((&joined[..end], document));
-        joined = joined.get(end + 1..).unwrap_or_default();
-    }
-    parts
-}
-
 #[async_trait]
 impl ToolHandler for McpToolHandler {
     fn name(&self) -> &str {

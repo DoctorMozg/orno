@@ -18,8 +18,9 @@ use crate::events::redactor::Keep;
 use crate::events::{BudgetKind, Event, LlmFailure};
 use crate::llm::{LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall};
 use crate::middleware::budget::{self, ContextBudgetError};
-use crate::middleware::privacy::{BlockReason, Boundary, Disposition, Payload};
+use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::middleware::{ResolvedMiddleware, compress};
+use crate::tool::mcp_handler::check_rendered_json;
 use crate::tool::net_guard::DomainRules;
 use crate::tool::{StateHandle, ToolInvocation};
 
@@ -277,7 +278,7 @@ impl LoopAgent {
                     return Ok(Some(Self::finish(st, response, iteration, Some(value))));
                 },
                 Dispatched::Continue(feedback) => {
-                    results.push(self.record_tool_feedback(st, &feedback).await);
+                    results.push(self.record_tool_feedback(st, &feedback).await?);
                     calls.push(feedback.call);
                 },
             }
@@ -667,18 +668,45 @@ impl LoopAgent {
         &self,
         st: &RunState<'_>,
         feedback: &ToolFeedback,
-    ) -> OrnoChatMessage {
+    ) -> Result<OrnoChatMessage, AgentError> {
+        let cap = st.model_output_cap();
+        let mut content = self
+            .config
+            .redactor
+            .redact_bounded(&feedback.content, cap, Keep::Head);
+        let tool_name = st
+            .wire_to_declared
+            .get(&feedback.call.fn_name)
+            .map_or(feedback.call.fn_name.as_str(), String::as_str);
+        let middleware = &st.req.middleware;
+        if middleware.pii.is_some() && tool_name.starts_with("mcp.") && content != feedback.content
+        {
+            // Check the exact history entry before it or the generic tool
+            // event can be published. A head cap can split a JSON document
+            // or introduce a new text match via its omission marker.
+            self.protect_text(middleware, &mut content)?;
+            if content.len() > cap {
+                return Err(AgentError::PrivacyBlocked {
+                    decision: Decision {
+                        disposition: Disposition::Blocked(BlockReason::Limit),
+                        rules: Vec::new(),
+                    },
+                });
+            }
+            check_rendered_json(
+                &feedback.content,
+                &content,
+                middleware,
+                &self.config.redactor,
+            )
+            .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
+        }
         self.record_tool_call(st, &feedback.call, &feedback.content)
             .await;
-        let content = self.config.redactor.redact_bounded(
-            &feedback.content,
-            st.model_output_cap(),
-            Keep::Head,
-        );
-        OrnoChatMessage::ToolResult {
+        Ok(OrnoChatMessage::ToolResult {
             call_id: feedback.call.call_id.clone(),
             content,
-        }
+        })
     }
 
     async fn record_tool_call(
