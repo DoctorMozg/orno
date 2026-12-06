@@ -876,11 +876,12 @@ mod tests {
         let decision = redact_text(&mut text, &policy);
         assert_eq!(decision.disposition, Disposition::Redacted);
         assert_eq!(decision.rules, vec![report(rule_id, entity, 2)]);
-        assert_eq!(text, format!("🧪 ({marker}), ({marker}) ✓"));
-        assert_eq!(
-            redact_text(&mut text, &policy).disposition,
-            Disposition::Unchanged
-        );
+        let expected = format!("🧪 ({marker}), ({marker}) ✓");
+        assert_eq!(text, expected);
+        let second = redact_text(&mut text, &policy);
+        assert_eq!(second.disposition, Disposition::Unchanged);
+        assert!(second.rules.is_empty());
+        assert_eq!(text, expected);
     }
 
     #[rstest]
@@ -933,14 +934,12 @@ mod tests {
                 report("leaf", EntityType::Field, 1)
             ]
         );
-        assert_eq!(
-            value,
-            json!({"a/b": {"~x": ["control", FIELD_MARKER]}, "": "empty key"})
-        );
-        assert_eq!(
-            apply(Payload::Json(&mut value), Boundary::Content, &policy, None).disposition,
-            Disposition::Unchanged
-        );
+        let expected = json!({"a/b": {"~x": ["control", FIELD_MARKER]}, "": "empty key"});
+        assert_eq!(value, expected);
+        let second = apply(Payload::Json(&mut value), Boundary::Content, &policy, None);
+        assert_eq!(second.disposition, Disposition::Unchanged);
+        assert!(second.rules.is_empty());
+        assert_eq!(value, expected);
     }
 
     #[test]
@@ -1004,6 +1003,49 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::configured_block(json!("protected value"), PrivacyAction::Block, BlockReason::Rule, "rule")]
+    #[case::required_type(json!(42), PrivacyAction::Redact, BlockReason::RequiredType, "required_type")]
+    fn blocked_json_leaves_independent_edits_unapplied(
+        #[case] protected: Value,
+        #[case] action: PrivacyAction,
+        #[case] reason: BlockReason,
+        #[case] wire_reason: &str,
+    ) {
+        const SECRET: &str = "fixture-secret-token";
+        let policy = policy(
+            vec![email(PrivacyAction::Redact)],
+            vec![FieldRule {
+                action,
+                ..field("protected", "/protected")
+            }],
+        );
+        let redactor = Redactor::new(&BTreeMap::from([("fixture".to_owned(), SECRET.to_owned())]));
+        let original = json!({"a_contact": EMAIL, "b_secret": SECRET, "protected": protected});
+        let mut value = original.clone();
+        let decision = apply(
+            Payload::Json(&mut value),
+            Boundary::Content,
+            &policy,
+            Some(&redactor),
+        );
+        assert_eq!(value, original);
+        assert_eq!(decision.disposition, Disposition::Blocked(reason));
+        assert_eq!(
+            serde_json::to_value(&decision).unwrap(),
+            json!({
+                "disposition": {"blocked": wire_reason},
+                "rules": [
+                    {"rule_id": "email", "entity": "email", "count": 1},
+                    {"rule_id": "protected", "entity": "field", "count": 1},
+                ]
+            })
+        );
+        let debug = format!("{decision:?}");
+        assert!(!debug.contains(EMAIL));
+        assert!(!debug.contains(SECRET));
+    }
+
     #[test]
     fn protected_targets_and_invalid_schema_changes_are_blocked() {
         let policy = policy(vec![email(PrivacyAction::Redact)], vec![]);
@@ -1019,6 +1061,7 @@ mod tests {
             decision.disposition,
             Disposition::Blocked(BlockReason::Identity)
         );
+        assert_eq!(decision.rules, vec![report("email", EntityType::Email, 1)]);
         assert_eq!(target, original);
 
         let mut args = json!({"tool": {"id": EMAIL}, "body": EMAIL, "control": "safe"});
@@ -1046,6 +1089,7 @@ mod tests {
         for (boundary, expected) in boundaries {
             let decision = apply(Payload::Json(&mut args), boundary, &policy, None);
             assert_eq!(decision.disposition, Disposition::Blocked(expected));
+            assert_eq!(decision.rules, vec![report("email", EntityType::Email, 2)]);
             assert_eq!(args, original);
         }
         let decision = apply(
@@ -1088,14 +1132,14 @@ mod tests {
                 Disposition::Unchanged
             );
         }
-        assert_eq!(
-            apply(Payload::Incomplete, Boundary::Content, &active, None).disposition,
-            Disposition::Blocked(BlockReason::Incomplete)
-        );
-        assert_eq!(
-            apply(Payload::Malformed, Boundary::Content, &active, None).disposition,
-            Disposition::Blocked(BlockReason::Malformed)
-        );
+        for (payload, reason) in [
+            (Payload::Incomplete, BlockReason::Incomplete),
+            (Payload::Malformed, BlockReason::Malformed),
+        ] {
+            let decision = apply(payload, Boundary::Content, &active, None);
+            assert_eq!(decision.disposition, Disposition::Blocked(reason));
+            assert!(decision.rules.is_empty());
+        }
         assert_eq!(
             apply(Payload::Incomplete, Boundary::Content, &disabled, None).disposition,
             Disposition::Unchanged
@@ -1124,17 +1168,17 @@ mod tests {
         );
         assert_eq!(decision.disposition, Disposition::Redacted);
         assert_eq!(decision.rules, vec![report("email", EntityType::Email, 1)]);
-        assert_eq!(value, json!({"note": EMAIL_MARKER, "safe": "control"}));
-        assert_eq!(
-            apply(
-                Payload::Json(&mut value),
-                Boundary::Content,
-                &active,
-                Some(&secrets)
-            )
-            .disposition,
-            Disposition::Unchanged
+        let expected = json!({"note": EMAIL_MARKER, "safe": "control"});
+        assert_eq!(value, expected);
+        let second = apply(
+            Payload::Json(&mut value),
+            Boundary::Content,
+            &active,
+            Some(&secrets),
         );
+        assert_eq!(second.disposition, Disposition::Unchanged);
+        assert!(second.rules.is_empty());
+        assert_eq!(value, expected);
 
         let secrets = Redactor::new(&BTreeMap::from([(
             "secret".to_owned(),
@@ -1175,12 +1219,15 @@ mod tests {
         assert_eq!(text, "tokentoken");
 
         let broad = policy(vec![regex("many", "x", PrivacyAction::Redact)], vec![]);
-        let mut text = "x".repeat(MAX_MATCHES + 1);
+        let original = "x".repeat(MAX_MATCHES + 1);
+        let mut text = original.clone();
+        let decision = redact_text(&mut text, &broad);
         assert_eq!(
-            redact_text(&mut text, &broad).disposition,
+            decision.disposition,
             Disposition::Blocked(BlockReason::Limit)
         );
-        assert_eq!(text.len(), MAX_MATCHES + 1);
+        assert!(decision.rules.is_empty());
+        assert_eq!(text, original);
 
         let invalid = policy(vec![regex("fixture", "[", PrivacyAction::Redact)], vec![]);
         let mut text = EMAIL.to_owned();
