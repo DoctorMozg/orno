@@ -4,6 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use orno_core::events::Redactor;
+use orno_core::pipeline::schema::resolve_schema_resource;
 use orno_core::pipeline::{McpServerConfig, PipelineSpec};
 use serde_json::{Map, Value};
 
@@ -275,6 +276,7 @@ fn mask_output_schema(redactor: &Redactor, schema: &mut Value) {
         aliases: &aliases,
         original: &original,
         resources: BTreeMap::new(),
+        resource_uris: BTreeMap::new(),
     };
     inspection.classify();
     inspection.mask(schema, "");
@@ -404,57 +406,65 @@ struct SchemaMask<'a> {
     original: &'a Value,
     // A schema path maps to the root of its resource, in the authored document.
     resources: BTreeMap<String, String>,
+    resource_uris: BTreeMap<String, String>,
 }
 
 impl SchemaMask<'_> {
     fn classify(&mut self) {
         let mut children = vec![String::new()];
-        let mut targets = Vec::new();
-        // Visit standard positions before following references into extensions.
-        while let Some(path) = children.pop().or_else(|| targets.pop()) {
-            if self.resources.contains_key(&path) {
-                continue;
-            }
-            let Some(node) = self.original.pointer(&path).and_then(Value::as_object) else {
-                continue;
-            };
-            let base = if node.get("$id").is_some_and(Value::is_string) {
-                path.clone()
-            } else {
-                self.resource_at(&path).to_owned()
-            };
-            self.resources.insert(path.clone(), base);
-
-            for (key, child) in node {
-                let child_path = pointer_child(&path, key);
-                if schema_name_map(key) && key != "dependentRequired" {
-                    if let Some(map) = child.as_object() {
-                        children.extend(map.keys().map(|name| pointer_child(&child_path, name)));
-                    }
-                } else if schema_child(key) {
-                    if let Some(items) = child.as_array() {
-                        if matches!(
-                            key.as_str(),
-                            "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items"
-                        ) {
-                            children.extend(
-                                (0..items.len())
-                                    .map(|index| pointer_child(&child_path, &index.to_string())),
-                            );
-                        }
+        let mut references = Vec::new();
+        let original = self.original;
+        while !children.is_empty() {
+            // Register embedded resources before following references into them.
+            while let Some(path) = children.pop() {
+                if self.resources.contains_key(&path) {
+                    continue;
+                }
+                let Some(node) = original.pointer(&path).and_then(Value::as_object) else {
+                    continue;
+                };
+                self.register_resource(&path, node.get("$id").and_then(Value::as_str));
+                for (key, child) in node {
+                    if REFERENCE_KEYWORDS.contains(&key.as_str())
+                        && let Some((resource, fragment)) = child.as_str().and_then(split_reference)
+                        && fragment.starts_with('/')
+                        && valid_pointer(&fragment)
+                    {
+                        references.push((path.clone(), resource, fragment));
                     } else {
-                        children.push(child_path);
+                        collect_schema_children(&path, key, child, &mut children);
                     }
-                } else if REFERENCE_KEYWORDS.contains(&key.as_str())
-                    && let Some((resource, fragment)) = child.as_str().and_then(split_reference)
-                    && let Some(base) = self.local_base(&path, resource)
-                    && fragment.starts_with('/')
-                    && valid_pointer(&fragment)
-                {
-                    targets.push(format!("{base}{fragment}"));
                 }
             }
+            references.retain(|(path, resource, fragment)| {
+                let Some(base) = self.local_base(path, resource) else {
+                    return true;
+                };
+                children.push(format!("{base}{fragment}"));
+                false
+            });
         }
+    }
+
+    fn register_resource(&mut self, path: &str, id: Option<&str>) {
+        let parent = self.resource_at(path);
+        let inherited_uri = self.resource_uris.get(parent).map(String::as_str);
+        let uri = id
+            .and_then(|id| resolve_schema_resource(inherited_uri, id))
+            .or_else(|| {
+                if path.is_empty() {
+                    resolve_schema_resource(None, "")
+                } else {
+                    None
+                }
+            });
+        let base = if let Some(uri) = uri {
+            self.resource_uris.insert(path.to_owned(), uri);
+            path.to_owned()
+        } else {
+            parent.to_owned()
+        };
+        self.resources.insert(path.to_owned(), base);
     }
 
     fn resource_at(&self, mut path: &str) -> &str {
@@ -471,20 +481,17 @@ impl SchemaMask<'_> {
 
     fn local_base(&self, path: &str, resource: &str) -> Option<&str> {
         let base = self.resource_at(path);
-        let id = self
-            .original
-            .pointer(base)?
-            .get("$id")
-            .and_then(Value::as_str);
-        if resource.is_empty() || id.is_some_and(|id| same_resource(id, resource)) {
-            Some(base)
-        } else {
-            // An absolute self-reference can also leave an embedded resource.
-            self.original["$id"]
-                .as_str()
-                .filter(|id| *id == resource && resource.contains(':'))?;
-            Some("")
+        if resource.is_empty() {
+            return Some(base);
         }
+        let uri =
+            resolve_schema_resource(self.resource_uris.get(base).map(String::as_str), resource)?;
+        let mut matches = self
+            .resource_uris
+            .iter()
+            .filter(|(_, known)| **known == uri);
+        let (path, _) = matches.next()?;
+        matches.next().is_none().then_some(path.as_str())
     }
 
     fn fixed_key(&self, path: &str, key: &str) -> bool {
@@ -573,6 +580,26 @@ impl SchemaMask<'_> {
     }
 }
 
+fn collect_schema_children(path: &str, key: &str, child: &Value, children: &mut Vec<String>) {
+    if schema_name_map(key) && key != "dependentRequired" {
+        if let Some(map) = child.as_object() {
+            let child_path = pointer_child(path, key);
+            children.extend(map.keys().map(|name| pointer_child(&child_path, name)));
+        }
+    } else if schema_child(key) {
+        let child_path = pointer_child(path, key);
+        if let Some(items) = child.as_array() {
+            if matches!(key, "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items") {
+                children.extend(
+                    (0..items.len()).map(|index| pointer_child(&child_path, &index.to_string())),
+                );
+            }
+        } else {
+            children.push(child_path);
+        }
+    }
+}
+
 fn pointer_child(parent: &str, key: &str) -> String {
     let mut path = parent.to_owned();
     push_pointer_token(&mut path, key);
@@ -594,95 +621,6 @@ fn valid_pointer(pointer: &str) -> bool {
 fn split_reference(reference: &str) -> Option<(&str, String)> {
     let (resource, fragment) = reference.split_once('#')?;
     Some((resource, decode_fragment(fragment)?))
-}
-
-fn same_resource(id: &str, resource: &str) -> bool {
-    let id = id.split('#').next().unwrap_or_default();
-    if resource == id {
-        return true;
-    }
-
-    let (id_path, id_query) = split_uri_query(id);
-    let (path, query) = split_uri_query(resource);
-    if id_query != query {
-        return false;
-    }
-    if path.is_empty() {
-        return true;
-    }
-
-    let (origin, id_path) = split_uri_origin(id_path);
-    if let Some(network_path) = path.strip_prefix("//") {
-        let (_, authority) = origin.split_once("://").unwrap_or_default();
-        let end = network_path.find('/').unwrap_or(network_path.len());
-        let (host, path) = network_path.split_at(end);
-        return !authority.is_empty()
-            && host == authority
-            && normalized_uri_path(if path.is_empty() { "/" } else { path })
-                == normalized_uri_path(id_path);
-    }
-    let (reference_origin, path) = split_uri_origin(path);
-    if !reference_origin.is_empty() && reference_origin != origin {
-        return false;
-    }
-    if !reference_origin.is_empty() || path.starts_with('/') {
-        return normalized_uri_path(path) == normalized_uri_path(id_path);
-    }
-    if path
-        .split('/')
-        .next()
-        .is_some_and(|first| first.contains(':'))
-    {
-        return false;
-    }
-    let directory = id_path.rsplit_once('/').map_or("", |(dir, _)| dir);
-    let merged = if directory.is_empty() && !id_path.starts_with('/') && origin.is_empty() {
-        path.to_owned()
-    } else {
-        format!("{directory}/{path}")
-    };
-    normalized_uri_path(&merged) == normalized_uri_path(id_path)
-}
-
-fn split_uri_query(uri: &str) -> (&str, Option<&str>) {
-    uri.split_once('?')
-        .map_or((uri, None), |(path, query)| (path, Some(query)))
-}
-
-fn split_uri_origin(uri: &str) -> (&str, &str) {
-    let Some((scheme, remainder)) = uri.split_once("://") else {
-        return ("", uri);
-    };
-    if !scheme.starts_with(|ch: char| ch.is_ascii_alphabetic())
-        || !scheme
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
-    {
-        return ("", uri);
-    }
-    let end = remainder.find('/').unwrap_or(remainder.len());
-    let (origin, path) = uri.split_at(scheme.len() + 3 + end);
-    (origin, if path.is_empty() { "/" } else { path })
-}
-
-fn normalized_uri_path(path: &str) -> Vec<&str> {
-    let mut segments = Vec::new();
-    let absolute = path.starts_with('/');
-    let tail = path.rsplit('/').next();
-    for segment in path.split('/') {
-        match segment {
-            "." => {},
-            ".." if segments.len() > usize::from(absolute) && segments.last() != Some(&"..") => {
-                segments.pop();
-            },
-            ".." if absolute => {},
-            _ => segments.push(segment),
-        }
-    }
-    if matches!(tail, Some("." | "..")) {
-        segments.push("");
-    }
-    segments
 }
 
 fn decode_fragment(fragment: &str) -> Option<String> {

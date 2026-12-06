@@ -640,6 +640,44 @@ fn plan_schema_rewrites_reachable_self_uri_chains() {
 }
 
 #[test]
+fn plan_schema_rewrites_references_into_embedded_resources() {
+    let schema = json!({
+        "$id": "https://example.invalid/schema/root.json",
+        "type": "object",
+        "properties": {
+            "relative": { "$ref": "child.json#/$defs/x-%73ample-credential" },
+            "absolute": { "$ref": "https://example.invalid/schema/child.json#/$defs/x-sample-credential" }
+        },
+        "$defs": { "child": {
+            "$id": "child.json",
+            "allOf": [{ "$ref": "/schema/child.json#/$defs/x-sample-credential" }],
+            "$defs": {
+                "x-***": { "type": "boolean" },
+                "x-sample-credential": { "type": "string" }
+            }
+        } }
+    });
+    for configured in [false, true] {
+        let plan = inspect_schema(&schema, "sample-credential", configured);
+        assert_eq!(
+            plan["properties"]["relative"]["$ref"],
+            "child.json#/$defs/x-***%232"
+        );
+        assert_eq!(
+            plan["properties"]["absolute"]["$ref"],
+            "https://example.invalid/schema/child.json#/$defs/x-***%232"
+        );
+        let child = &plan["$defs"]["child"];
+        assert_eq!(
+            child["allOf"][0]["$ref"],
+            "/schema/child.json#/$defs/x-***%232"
+        );
+        assert_eq!(child["$defs"]["x-***"]["type"], "boolean");
+        assert_eq!(child["$defs"]["x-***#2"]["type"], "string");
+    }
+}
+
+#[test]
 fn plan_rejects_unrepresentable_budget_limits_and_invalid_rule_ids() {
     for (middleware, path) in [
         (

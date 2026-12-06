@@ -15,6 +15,20 @@ use crate::middleware::MiddlewareConfig;
 
 use super::secret::{RedactedValues, SecretString};
 
+/// Resolve the resource part of a schema URI reference without retrieving it.
+/// The fallback base is the same one used by the runtime schema validator.
+#[must_use]
+pub fn resolve_schema_resource(base: Option<&str>, reference: &str) -> Option<String> {
+    let resolved = match base {
+        Some(base) => {
+            jsonschema::uri::resolve_against(&jsonschema::Uri::parse(base).ok()?, reference)
+        },
+        None => jsonschema::uri::from_str(reference),
+    }
+    .ok()?;
+    Some(resolved.borrow().strip_fragment().as_str().to_owned())
+}
+
 /// Named agent configuration. Called from `run()` as `ctx.agent.<name>` and
 /// delegated to through `subagent.<name>` entries in another agent's
 /// `allowed_tools`.
