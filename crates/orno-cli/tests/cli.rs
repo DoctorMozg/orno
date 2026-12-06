@@ -1077,7 +1077,10 @@ fn plan_rejects_unrepresentable_budget_limits_and_invalid_rule_ids() {
             .args(["plan", &file])
             .assert()
             .failure()
-            .stderr(contains(path).and(contains("private invalid id").not()));
+            .stderr(contains("pipeline plan validation failed"))
+            .stderr(contains("orno schema"))
+            .stderr(contains(path).not())
+            .stderr(contains("private invalid id").not());
     }
 }
 
@@ -1298,7 +1301,7 @@ fn credentials_in_an_mcp_url_are_refused_without_echoing_them() {
     let stdout = String::from_utf8(output.stdout.clone()).expect("utf8");
     let stderr = String::from_utf8(output.stderr.clone()).expect("utf8");
     assert!(
-        stderr.contains("must not carry credentials"),
+        stderr.contains("pipeline plan validation failed"),
         "stderr: {stderr}"
     );
     assert!(!stdout.contains("s3cr3tv"), "stdout: {stdout}");
