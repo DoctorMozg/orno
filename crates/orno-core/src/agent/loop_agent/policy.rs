@@ -7,11 +7,12 @@ use serde_json::Value;
 
 use crate::error::{AgentError, RecoverableKind, ToolError};
 use crate::events::Event;
+use crate::events::redactor::Keep;
 use crate::llm::OrnoChatToolCall;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::pipeline::{AgentPolicy, OnParseError};
-use crate::tool::mcp_handler::check_rendered_json;
+use crate::tool::mcp_handler::{check_json_cap, check_rendered_json};
 use crate::tool::net_guard::{DomainRules, DomainVerdict, is_blocked_ip, literal_ip};
 use crate::tool::{JAILED_BUILTINS, ToolEffect, ToolHandler, ToolInvocation, WebFetchHandler};
 
@@ -199,6 +200,12 @@ impl LoopAgent {
                 if prefix != TOOL_ERROR_PREFIX && feedback.len() > call.model_cap {
                     // The body is unchanged, but the rewritten prefix can
                     // obscure a standalone scalar from the full-text scanner.
+                    let capped =
+                        self.config
+                            .redactor
+                            .redact_bounded(&feedback, call.model_cap, Keep::Head);
+                    check_json_cap(message, capped.strip_prefix(prefix).unwrap_or_default())
+                        .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
                     let bounded =
                         self.bound_mcp_feedback(call.middleware, &feedback, call.model_cap)?;
                     check_rendered_json(

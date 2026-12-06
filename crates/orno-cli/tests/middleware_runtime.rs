@@ -1779,13 +1779,15 @@ for line in sys.stdin:
                           '"par\\u0065nt":{"label":"safe replacement"}}']
             if mode == "field_scalar_error":
                 blocks = ['"fixture scalar payload for exact cap"']
+            if mode == "field_numeric_scalar":
+                blocks = ["123"]
             if mode in ("field_large_number", "field_large_number_error", "field_number_control"):
                 number = "1" if mode == "field_number_control" else "1e400"
                 blocks = ['safe intro {"private_id":"MCP_SYNTHETIC_LARGE_NUMBER_ID",'
                           '"value":' + number + '} safe outro']
             result = {"content":[{"type":"text","text":block} for block in blocks],
                       "isError":mode.endswith("_error")}
-            if mode not in ("field_json_error", "field_split", "field_split_error", "field_compact_success", "field_compact_error", "field_multiline", "field_multiline_error", "field_embedded", "field_embedded_error", "field_embedded_duplicate", "field_inline", "field_repeat_key", "field_scalar_error", "field_large_number", "field_large_number_error", "field_number_control"):
+            if mode not in ("field_json_error", "field_split", "field_split_error", "field_compact_success", "field_compact_error", "field_multiline", "field_multiline_error", "field_embedded", "field_embedded_error", "field_embedded_duplicate", "field_inline", "field_repeat_key", "field_scalar_error", "field_numeric_scalar", "field_large_number", "field_large_number_error", "field_number_control"):
                 result["structuredContent"] = (
                     {"label":"clean structured neighbor"} if mode == "field_block_later_text"
                     else structured
@@ -5166,6 +5168,39 @@ fn mcp_tool_feedback_cap_checks_scalar_after_prefix_redaction() {
                 result.events("tool_call_recorded")[0]["output_excerpt"],
                 expected
             );
+        } else {
+            result.require_privacy_failure();
+            assert_eq!(result.requests.len(), 1);
+            assert!(result.events("tool_call_recorded").is_empty());
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_tool_feedback_cap_cannot_change_a_numeric_reply() {
+    for (cap, fits) in [(3, true), (2, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = mcp_plan(&upstream.url, dir.path(), "field_numeric_scalar");
+        plan["agents"]["a"]["middleware"]["pii"] = json!({});
+        plan["agents"]["a"]["policy"]["max_tool_output_bytes"] = json!(cap);
+        let result = run(
+            upstream,
+            &plan,
+            vec![
+                tool("mcp-call", "mcp_fake_echo", &json!({"message":"fixture"})),
+                text("done", 4, 2),
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            result.events("mcp_tool_call_completed")[0]["output_excerpt"],
+            "123"
+        );
+        if fits {
+            result.require_success();
+            assert_eq!(tool_result(&result.requests[1], "mcp-call"), "123");
         } else {
             result.require_privacy_failure();
             assert_eq!(result.requests.len(), 1);
