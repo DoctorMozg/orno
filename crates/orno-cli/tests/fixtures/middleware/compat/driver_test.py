@@ -14,6 +14,26 @@ from unittest.mock import patch
 
 DRIVER = runpy.run_path(str(Path(__file__).with_name("driver.py")))
 DRIVER_GLOBALS = DRIVER["main"].__globals__
+OPENAI_ROUTE = "/v1/chat/completions"
+
+
+def request_status(base_url: str, method: str, path: str, body: str | None = None) -> int:
+    connection = HTTPConnection(base_url.removeprefix("http://"), timeout=5)
+    try:
+        connection.request(method, path, body=body)
+        response = connection.getresponse()
+        response.read()
+        return response.status
+    finally:
+        connection.close()
+
+
+def first_turn() -> str:
+    return json.dumps({
+        "model": DRIVER["MODELS"]["openai"],
+        "tools": [{"function": {"name": "Read"}}],
+        "messages": [{"role": "user", "content": "Read the fixture"}],
+    })
 
 
 class EvidenceTests(unittest.TestCase):
@@ -24,26 +44,67 @@ class EvidenceTests(unittest.TestCase):
             yield upstream_url
 
         def rejected_cli(orno: Path, dialect: str, base_url: str, root: Path) -> None:
-            connection = HTTPConnection(base_url.removeprefix("http://"), timeout=5)
-            try:
-                connection.request("POST", "/wrong-route", body=json.dumps({"owner": DRIVER["EMAIL"]}))
-                response = connection.getresponse()
-                self.assertEqual(response.status, 400)
-                response.read()
-            finally:
-                connection.close()
+            payload = json.dumps({"owner": DRIVER["EMAIL"]})
+            self.assertEqual(request_status(base_url, method, path, payload), status)
             raise ValueError("orno_exit_1")
 
-        with (
-            TemporaryDirectory() as temporary,
-            patch.dict(DRIVER_GLOBALS, {"proxy": local_proxy, "run_cli": rejected_cli}),
+        for method, path, status, reason in (
+            ("POST", "/wrong-route", 400, "unexpected_upstream_route"),
+            ("PUT", OPENAI_ROUTE, 501, "unexpected_upstream_method"),
         ):
-            row = DRIVER["assert_wire"](Path("orno"), "headroom", "openai", "proxy", Path(temporary))
-        self.assertEqual((row["status"], row["reason"]), ("fail", "unexpected_upstream_route"))
-        self.assertEqual(row["pii"]["synthetic_email"], "visible")
-        self.assertEqual(row["retention"], "plaintext_observed")
-        self.assertEqual(row["retention_probe"]["canary_hits"], 1)
-        self.assertNotIn(DRIVER["EMAIL"], json.dumps(row))
+            with (
+                self.subTest(method=method),
+                TemporaryDirectory() as temporary,
+                patch.dict(DRIVER_GLOBALS, {"proxy": local_proxy, "run_cli": rejected_cli}),
+            ):
+                row = DRIVER["assert_wire"](Path("orno"), "headroom", "openai", "proxy", Path(temporary))
+                self.assertEqual((row["status"], row["reason"]), ("fail", reason))
+                self.assertEqual(row["pii"]["synthetic_email"], "visible")
+                self.assertEqual(row["retention"], "plaintext_observed")
+                self.assertEqual(row["retention_probe"]["canary_hits"], 1)
+                self.assertNotIn(DRIVER["EMAIL"], json.dumps(row))
+
+    def test_unrelated_post_leaves_tool_result_canaries_unobserved(self) -> None:
+        def rejected_cli(orno: Path, dialect: str, base_url: str, root: Path) -> None:
+            self.assertEqual(request_status(base_url, "POST", OPENAI_ROUTE, first_turn()), 200)
+            self.assertEqual(request_status(base_url, "POST", "/health", "{}"), 400)
+            raise ValueError("orno_exit_1")
+
+        with TemporaryDirectory() as temporary, patch.dict(DRIVER_GLOBALS, {"run_cli": rejected_cli}):
+            row = DRIVER["assert_wire"](Path("orno"), "orno", "openai", None, Path(temporary))
+        self.assertEqual(row["reason"], "unexpected_upstream_route")
+        self.assertEqual(row["pii"], {"synthetic_email": "unobserved", "non_pii_control": "unobserved"})
+
+    def test_absence_requires_the_matching_tool_result(self) -> None:
+        def rejected_cli(orno: Path, dialect: str, base_url: str, root: Path) -> None:
+            self.assertEqual(request_status(base_url, "POST", OPENAI_ROUTE, first_turn()), 200)
+            body = json.loads(first_turn())
+            body["messages"].extend([
+                {"role": "assistant", "tool_calls": [{"id": DRIVER["CALL_ID"], "function": {"name": "Read"}}]},
+                {"role": "tool", "tool_call_id": call_id, "content": "redacted"},
+            ])
+            self.assertEqual(request_status(base_url, "POST", OPENAI_ROUTE, json.dumps(body)), 400)
+            raise ValueError("orno_exit_1")
+
+        for call_id, reason, observation in (
+            (DRIVER["CALL_ID"], "missing_evidence", "absent"),
+            ("unrelated_call", "wrong_call_id", "unobserved"),
+        ):
+            with (
+                self.subTest(reason=reason),
+                TemporaryDirectory() as temporary,
+                patch.dict(DRIVER_GLOBALS, {"run_cli": rejected_cli}),
+            ):
+                row = DRIVER["assert_wire"](Path("orno"), "orno", "openai", None, Path(temporary))
+                self.assertEqual(row["reason"], reason)
+                self.assertEqual(row["pii"], {"synthetic_email": observation, "non_pii_control": observation})
+
+    def test_json_null_is_rejected_without_consuming_a_turn(self) -> None:
+        with TemporaryDirectory() as temporary:
+            with DRIVER["upstream"]("openai", Path(temporary) / "fixture.txt") as server:
+                self.assertEqual(request_status(server.url, "POST", OPENAI_ROUTE, "null"), 400)
+                self.assertEqual(request_status(server.url, "POST", OPENAI_ROUTE, first_turn()), 200)
+                self.assertEqual(server.errors, ["unexpected_request_body"])
 
     def test_only_identified_startup_dependencies_are_skipped(self) -> None:
         with TemporaryDirectory() as temporary:
@@ -63,14 +124,7 @@ class EvidenceTests(unittest.TestCase):
             fixture = Path(temporary) / "fixture.txt"
             with DRIVER["upstream"]("openai", fixture) as server:
                 for method in ("GET", "HEAD", "PUT"):
-                    connection = HTTPConnection(*server.server_address, timeout=5)
-                    try:
-                        connection.request(method, "/fixture")
-                        response = connection.getresponse()
-                        self.assertGreaterEqual(response.status, 400)
-                        response.read()
-                    finally:
-                        connection.close()
+                    self.assertEqual(request_status(server.url, method, "/fixture"), 501)
                 self.assertEqual(server.errors, ["unexpected_upstream_method"] * 3)
 
     def test_empty_stdout_still_produces_all_evidence_rows(self) -> None:

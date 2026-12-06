@@ -25,6 +25,8 @@ from unittest.mock import patch
 HOST = "127.0.0.1"
 CALL_ID = "call_fixture_read"
 EMAIL = "fixture-owner@example.invalid"
+WIRE_CANARIES = {"synthetic_email": EMAIL, "non_pii_control": "not-an-email"}
+MAX_REQUEST_BYTES = 262_144
 PRESIDIO_EMAIL = "fixture-owner@example.com"
 EVIDENCE = "fixture-check-ID-17"
 ANSWER = "fixture-accepted"
@@ -113,9 +115,11 @@ def check_turn(dialect: str, body: Json, turn: int) -> str | None:
         require("Read the fixture" in json.dumps(body["messages"]), "missing_prompt")
         return None
     require(turn == 1, "unexpected_request_count")
-    result = json.dumps(result_for_call(dialect, body, CALL_ID)["content"])
+    return json.dumps(result_for_call(dialect, body, CALL_ID)["content"])
+
+
+def check_result_evidence(result: str) -> None:
     require(EVIDENCE in result and "fixture.rs:17" in result, "missing_evidence")
-    return result
 
 
 def check_negative_controls(dialect: str, body: Json) -> list[str]:
@@ -133,7 +137,7 @@ def check_negative_controls(dialect: str, body: Json) -> list[str]:
     }
     for reason, changed in controls.items():
         try:
-            check_turn(dialect, changed, 1)
+            check_result_evidence(check_turn(dialect, changed, 1) or "")
         except ValueError as error:
             require(str(error) == reason, "wrong_negative_control_failure")
         else:
@@ -183,6 +187,8 @@ class Upstream(ThreadingHTTPServer):
         self.requests: list[Json] = []
         self.request_bytes: list[int] = []
         self.errors: list[str] = []
+        self.seen_canaries: set[str] = set()
+        self.tool_result_seen = False
         self.lock = threading.Lock()
 
     @property
@@ -200,26 +206,51 @@ class SyntheticHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         pass
 
+    def read_body(self) -> bytes:
+        length = self.headers.get("Content-Length", "0")
+        require(length.isascii() and length.isdecimal() and len(length) <= 7, "unexpected_request_size")
+        size = int(length)
+        require(size <= MAX_REQUEST_BYTES, "unexpected_request_size")
+        return self.rfile.read(size)
+
+    def observe_canaries(self, payload: bytes) -> None:
+        self.server.seen_canaries.update(
+            label for label, value in WIRE_CANARIES.items() if value.encode() in payload
+        )
+
     def send_error(
         self, code: int, message: str | None = None, explain: str | None = None,
     ) -> None:
         if code == HTTPStatus.NOT_IMPLEMENTED:
             with self.server.lock:
                 self.server.errors.append("unexpected_upstream_method")
+            try:
+                payload = self.read_body()
+            except (ValueError, OSError):
+                # The method rejection already records why this request failed the contract.
+                payload = b""
+            with self.server.lock:
+                self.observe_canaries(payload)
         super().send_error(code, message, explain)
 
     def do_POST(self) -> None:
         with self.server.lock:
             try:
-                size = int(self.headers["Content-Length"])
-                require(0 < size <= 262_144, "unexpected_request_size")
-                body = json.loads(self.rfile.read(size))
-                turn = len(self.server.requests)
-                self.server.requests.append(body)
-                self.server.request_bytes.append(size)
+                payload = self.read_body()
+                self.observe_canaries(payload)
+                require(bool(payload), "unexpected_request_size")
+                body = json.loads(payload)
+                require(isinstance(body, dict), "unexpected_request_body")
+                self.observe_canaries(json.dumps(body).encode())
                 require(self.path == ROUTES[self.server.dialect], "unexpected_upstream_route")
-                check_turn(self.server.dialect, body, turn)
+                turn = len(self.server.requests)
+                result = check_turn(self.server.dialect, body, turn)
+                if result is not None:
+                    self.server.tool_result_seen = True
+                    check_result_evidence(result)
                 response = reply(self.server.dialect, turn, self.server.fixture)
+                self.server.requests.append(body)
+                self.server.request_bytes.append(len(payload))
                 status = 200
             except (ValueError, KeyError, TypeError, OSError) as error:
                 reason = str(error) if type(error) is ValueError else type(error).__name__
@@ -325,13 +356,11 @@ def assert_wire(orno: Path, tool: str, dialect: str, binary: str | None, root: P
         except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
             evidence.update(status="fail", reason=server.errors[0] if server.errors else str(error))
         with server.lock:
-            captured = json.dumps(server.requests)
-            undetected = "absent" if len(server.requests) >= 2 else "unobserved"
+            undetected = "absent" if server.tool_result_seen else "unobserved"
             evidence.update(requests=len(server.requests), request_bytes=server.request_bytes.copy())
-        evidence["pii"] = {
-            label: "visible" if canary in captured else undetected
-            for label, canary in (("synthetic_email", EMAIL), ("non_pii_control", "not-an-email"))
-        }
+            evidence["pii"] = {
+                label: "visible" if label in server.seen_canaries else undetected for label in WIRE_CANARIES
+            }
     if process_home.is_dir():
         probe = retention_probe(process_home)
         evidence["retention_probe"] = probe

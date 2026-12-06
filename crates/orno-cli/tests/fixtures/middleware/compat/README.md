@@ -49,16 +49,17 @@ contract is `fail`, and an unavailable retrieval-disabled mode is
 `unsupported`. Exit status is nonzero if any row fails. Default comparator
 rows marked `opt_in_required` indicate that execution was not attempted.
 
-HTTP evidence includes actual upstream request sizes, the fixture's usage and
+HTTP evidence includes accepted upstream request sizes, the fixture's usage and
 Orno's reported usage. A pass establishes route and tool-round-trip
 compatibility. Pass-through requests can pass, and the fixed token counters
 only verify usage propagation. Retrieval checks cover the advertised tool
 surface, request bodies, and traffic reaching the fixture listener.
 
-Failed round trips retain any observed email and non-PII control evidence,
-including from rejected JSON requests. A canary is `unobserved` if the tool
-turn never reached the listener and the canary was never seen. Absence on the
-wire can result from redaction or compression. The driver checks readable
+Failed round trips retain observed email and non-PII control evidence from
+bounded request bodies, including rejected requests. The driver reports a
+canary as `absent` only after observing the matching tool result on the expected
+route. An unseen canary is otherwise `unobserved`. Absence on the wire can
+result from redaction or compression. The driver checks readable
 files in the temporary proxy home after shutdown, up to 1 MiB per file, even
 when the round trip fails. A hit reports `plaintext_observed` for that run's
 local files. Zero hits leave retention unverified. The probe covers the
