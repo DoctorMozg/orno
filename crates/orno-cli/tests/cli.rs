@@ -954,6 +954,50 @@ fn plan_schema_masks_unused_recursive_resource_types() {
 }
 
 #[test]
+fn plan_schema_uses_validator_scope_across_drafts() {
+    let mut schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://example.invalid/root.json",
+        "type": "object",
+        "properties": { "field": { "$ref": "middle.json#/$defs/use" } },
+        "$defs": {
+            "middle": {
+                "$id": "middle.json",
+                "$schema": "https://json-schema.org/draft/2019-09/schema",
+                "$recursiveAnchor": true,
+                "type": "array",
+                "$defs": { "use": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$dynamicRef": "delegate.json#tag"
+                } }
+            },
+            "delegate": { "$id": "delegate.json", "$dynamicAnchor": "tag", "$ref": "inner.json#/$defs/use" },
+            "inner": {
+                "$id": "inner.json",
+                "$schema": "https://json-schema.org/draft/2019-09/schema",
+                "$recursiveAnchor": true,
+                "type": "string",
+                "$defs": { "use": { "$recursiveRef": "#" } }
+            }
+        }
+    });
+    for (keyword, inner_type, middle_type) in
+        [("$dynamicRef", "string", "***"), ("$ref", "***", "array")]
+    {
+        schema["$defs"]["middle"]["$defs"]["use"] = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            (keyword): "delegate.json#tag"
+        });
+        for configured in [false, true] {
+            let plan = inspect_schema(&schema, "string", configured);
+            assert_eq!(plan["$defs"]["inner"]["type"], inner_type, "{keyword}");
+            let plan = inspect_schema(&schema, "array", configured);
+            assert_eq!(plan["$defs"]["middle"]["type"], middle_type, "{keyword}");
+        }
+    }
+}
+
+#[test]
 fn plan_schema_rewrites_draft_four_resource_ids() {
     let schema = json!({
         "$schema": "http://json-schema.org/draft-04/schema#",

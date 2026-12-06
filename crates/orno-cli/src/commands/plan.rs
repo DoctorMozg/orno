@@ -4,7 +4,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use orno_core::events::Redactor;
-use orno_core::pipeline::schema::{SchemaDraft, SchemaReferenceRegistry, resolve_schema_resource};
+use orno_core::pipeline::schema::{
+    SchemaDraft, resolve_schema_resource, schema_reference_registry,
+};
 use orno_core::pipeline::{McpServerConfig, PipelineSpec};
 use serde_json::{Map, Value};
 
@@ -275,10 +277,8 @@ fn mask_output_schema(redactor: &Redactor, schema: &mut Value) {
         redactor,
         aliases: &aliases,
         original: &original,
-        registry: SchemaReferenceRegistry::new(&original),
         resources: BTreeMap::new(),
         resource_uris: BTreeMap::new(),
-        anchors: BTreeMap::new(),
         active: HashSet::new(),
     };
     inspection.classify();
@@ -407,10 +407,8 @@ struct SchemaMask<'a> {
     redactor: &'a Redactor,
     aliases: &'a BTreeMap<String, String>,
     original: &'a Value,
-    registry: Option<SchemaReferenceRegistry<'a>>,
     resources: BTreeMap<String, SchemaSite>,
     resource_uris: BTreeMap<String, String>,
-    anchors: BTreeMap<String, BTreeMap<String, SchemaAnchor>>,
     active: HashSet<String>,
 }
 
@@ -419,35 +417,10 @@ struct SchemaSite {
     draft: SchemaDraft,
 }
 
-struct SchemaAnchor {
-    path: String,
-    dynamic: bool,
-}
-
-#[derive(Clone, Default, Eq, Hash, PartialEq)]
-struct SchemaVisit {
-    path: String,
-    scope: SchemaScope,
-}
-
-#[derive(Clone, Default, Eq, Hash, PartialEq)]
-struct SchemaScope {
-    dynamic_anchors: BTreeMap<String, String>,
-    recursive_anchor: Option<String>,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
 enum SchemaReferenceKind {
     Static,
     Dynamic,
     Recursive,
-}
-
-struct SchemaReference<'a> {
-    source: SchemaVisit,
-    resource: &'a str,
-    fragment: String,
-    kind: SchemaReferenceKind,
 }
 
 impl SchemaMask<'_> {
@@ -478,86 +451,62 @@ impl SchemaMask<'_> {
     }
 
     fn classify(&mut self) {
-        let mut pending = vec![SchemaVisit::default()];
-        let mut visited = HashSet::new();
-        let mut references = Vec::new();
         let original = self.original;
-        while !pending.is_empty() {
-            while let Some(mut visit) = pending.pop() {
-                let Some(schema @ Value::Object(node)) = original.pointer(&visit.path) else {
-                    continue;
-                };
-                let draft = self.enter_schema(&mut visit);
-                if !visited.insert(visit.clone()) {
-                    continue;
-                }
-                self.active.insert(visit.path.clone());
-                let subresources = draft
-                    .subresources_of(schema)
-                    .map(std::ptr::from_ref)
-                    .collect();
-                let mut children = Vec::new();
-                for (key, child) in node {
-                    if !active_schema_keyword(draft, node, key) {
-                        continue;
-                    }
-                    if let Some(kind) = active_reference(draft, key)
-                        && let Some((resource, fragment)) = child.as_str().and_then(split_reference)
-                    {
-                        references.push(SchemaReference {
-                            source: visit.clone(),
-                            resource,
-                            fragment,
-                            kind,
-                        });
-                    } else if !matches!(key.as_str(), "$defs" | "definitions") {
-                        collect_schema_children(
-                            pointer_child(&visit.path, key),
-                            child,
-                            &subresources,
-                            &mut children,
-                        );
-                    }
-                }
-                pending.extend(children.into_iter().map(|path| SchemaVisit {
-                    path,
-                    scope: visit.scope.clone(),
-                }));
+        self.discover_resources(String::new());
+        self.active.insert(String::new());
+        let Some((registry, base, draft)) = schema_reference_registry(original) else {
+            return;
+        };
+        let resolver = registry.resolver(base);
+        let Ok(resolver) = resolver.in_subresource(draft.create_resource_ref(original)) else {
+            return;
+        };
+        let paths = schema_object_paths(original);
+        let mut pending = vec![(original, resolver, draft)];
+        let mut visited = HashSet::new();
+        while let Some((schema, resolver, draft)) = pending.pop() {
+            let address = std::ptr::from_ref(schema);
+            let Some(path) = paths.get(&address) else {
+                continue;
+            };
+            // A repeated resource cannot add a binding when its outermost occurrence is in scope.
+            let scope = resolver.dynamic_scope();
+            let mut scopes: Vec<_> = scope.iter().collect();
+            scopes.reverse();
+            let mut seen = HashSet::new();
+            scopes.retain(|uri| seen.insert(*uri));
+            let identity = (
+                address,
+                resolver.base_uri(),
+                scopes.into_iter().cloned().collect::<Vec<_>>(),
+                draft,
+            );
+            if !visited.insert(identity) {
+                continue;
             }
-            references.retain(|reference| {
-                let Some(path) = self.reference_target(reference) else {
-                    return true;
+            self.discover_resources(path.clone());
+            self.active.insert(path.clone());
+            let (children, references) = active_schema_edges(draft, schema, path);
+            for child in children
+                .into_iter()
+                .filter_map(|path| original.pointer(&path))
+            {
+                let draft = draft.detect(child);
+                if let Ok(next) = resolver.descend_into(draft.create_resource_ref(child)) {
+                    pending.push((child, next, draft));
+                }
+            }
+            for (kind, reference) in references {
+                let lookup = match kind {
+                    SchemaReferenceKind::Static => resolver.lookup(reference),
+                    SchemaReferenceKind::Dynamic => resolver.lookup_dynamic_ref(reference),
+                    SchemaReferenceKind::Recursive => resolver.lookup_recursive_ref(),
                 };
-                pending.push(SchemaVisit {
-                    path,
-                    scope: reference.source.scope.clone(),
-                });
-                false
-            });
-        }
-    }
-
-    fn enter_schema(&mut self, visit: &mut SchemaVisit) -> SchemaDraft {
-        // The validator can resolve an ID in an inactive branch.
-        self.discover_resources(visit.path.clone());
-        let site = &self.resources[&visit.path];
-        if visit.scope.recursive_anchor.is_none() && self.has_recursive_anchor(&site.resource_root)
-        {
-            visit.scope.recursive_anchor = Some(site.resource_root.clone());
-        }
-        if let Some(anchors) = self.anchors.get(&site.resource_root) {
-            for (name, anchor) in anchors {
-                if anchor.dynamic {
-                    // An inner resource cannot override an anchor already in scope.
-                    visit
-                        .scope
-                        .dynamic_anchors
-                        .entry(name.clone())
-                        .or_insert_with(|| anchor.path.clone());
+                if let Ok(target) = lookup {
+                    pending.push(target.into_inner());
                 }
             }
         }
-        site.draft
     }
 
     fn register_schema(&mut self, path: &str, schema: &Value) -> SchemaDraft {
@@ -585,7 +534,6 @@ impl SchemaMask<'_> {
         } else {
             parent.to_owned()
         };
-        self.register_anchors(path, schema, &base, draft);
         self.resources.insert(
             path.to_owned(),
             SchemaSite {
@@ -594,26 +542,6 @@ impl SchemaMask<'_> {
             },
         );
         draft
-    }
-
-    fn register_anchors(&mut self, path: &str, schema: &Value, base: &str, draft: SchemaDraft) {
-        let Some((registry, uri)) = self.registry.as_ref().zip(self.resource_uris.get(base)) else {
-            return;
-        };
-        for (name, dynamic) in schema_anchors(draft, schema) {
-            // A pointer can reach extension data without registering the anchors it contains.
-            if registry.contains_anchor(uri, name, schema) {
-                self.anchors
-                    .entry(base.to_owned())
-                    .or_default()
-                    .entry(name.to_owned())
-                    .and_modify(|anchor| anchor.dynamic |= dynamic)
-                    .or_insert_with(|| SchemaAnchor {
-                        path: path.to_owned(),
-                        dynamic,
-                    });
-            }
-        }
     }
 
     fn schema_at(&self, mut path: &str) -> Option<&SchemaSite> {
@@ -639,51 +567,6 @@ impl SchemaMask<'_> {
             .filter(|(_, known)| **known == uri);
         let (path, _) = matches.next()?;
         matches.next().is_none().then_some(path.as_str())
-    }
-
-    fn reference_target(&self, reference: &SchemaReference<'_>) -> Option<String> {
-        if reference.kind == SchemaReferenceKind::Recursive {
-            let current = self.local_base(&reference.source.path, "")?;
-            let target = if self.has_recursive_anchor(current) {
-                reference
-                    .source
-                    .scope
-                    .recursive_anchor
-                    .as_deref()
-                    .unwrap_or(current)
-            } else {
-                current
-            };
-            return Some(target.to_owned());
-        }
-        let base = self.local_base(&reference.source.path, reference.resource)?;
-        let fragment = &reference.fragment;
-        if fragment.is_empty() {
-            Some(base.to_owned())
-        } else if fragment.starts_with('/') {
-            valid_pointer(fragment).then(|| format!("{base}{fragment}"))
-        } else {
-            let anchor = self.anchors.get(base)?.get(fragment)?;
-            let target = if reference.kind == SchemaReferenceKind::Dynamic && anchor.dynamic {
-                reference
-                    .source
-                    .scope
-                    .dynamic_anchors
-                    .get(fragment)
-                    .unwrap_or(&anchor.path)
-            } else {
-                &anchor.path
-            };
-            Some(target.clone())
-        }
-    }
-
-    fn has_recursive_anchor(&self, resource: &str) -> bool {
-        self.original
-            .pointer(resource)
-            .and_then(|schema| schema.get("$recursiveAnchor"))
-            .and_then(Value::as_bool)
-            == Some(true)
     }
 
     fn fixed_key(&self, path: &str, key: &str) -> bool {
@@ -785,22 +668,62 @@ impl SchemaMask<'_> {
     }
 }
 
-fn schema_anchors(draft: SchemaDraft, schema: &Value) -> impl Iterator<Item = (&str, bool)> {
-    let name = |key: &str| schema.get(key).and_then(Value::as_str);
-    let anchor = |key: &str, dynamic| name(key).map(|name| (name, dynamic));
-    let names = match draft {
-        SchemaDraft::Draft201909 => [anchor("$anchor", false), None],
-        SchemaDraft::Draft202012 | SchemaDraft::Unknown => {
-            [anchor("$anchor", false), anchor("$dynamicAnchor", true)]
-        },
-        _ => [
-            name(draft.id_keyword())
-                .and_then(|id| id.strip_prefix('#'))
-                .map(|name| (name, false)),
-            None,
-        ],
-    };
-    names.into_iter().flatten()
+fn schema_object_paths(schema: &Value) -> BTreeMap<*const Value, String> {
+    let mut paths = BTreeMap::new();
+    let mut pending = vec![(schema, String::new())];
+    while let Some((value, path)) = pending.pop() {
+        match value {
+            Value::Object(object) => {
+                pending.extend(
+                    object
+                        .iter()
+                        .map(|(key, child)| (child, pointer_child(&path, key))),
+                );
+                paths.insert(std::ptr::from_ref(value), path);
+            },
+            Value::Array(items) => pending.extend(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, child)| (child, pointer_child(&path, &index.to_string()))),
+            ),
+            _ => {},
+        }
+    }
+    paths
+}
+
+fn active_schema_edges<'a>(
+    draft: SchemaDraft,
+    schema: &'a Value,
+    path: &str,
+) -> (Vec<String>, Vec<(SchemaReferenceKind, &'a str)>) {
+    let mut children = Vec::new();
+    let mut references = Vec::new();
+    if let Value::Object(node) = schema {
+        let subresources = draft
+            .subresources_of(schema)
+            .map(std::ptr::from_ref)
+            .collect();
+        for (key, child) in node {
+            if !active_schema_keyword(draft, node, key) {
+                continue;
+            }
+            if let Some(kind) = active_reference(draft, key)
+                && let Some(reference) = child.as_str()
+            {
+                references.push((kind, reference));
+            } else if !matches!(key.as_str(), "$defs" | "definitions") {
+                collect_schema_children(
+                    pointer_child(path, key),
+                    child,
+                    &subresources,
+                    &mut children,
+                );
+            }
+        }
+    }
+    (children, references)
 }
 
 fn active_reference(draft: SchemaDraft, key: &str) -> Option<SchemaReferenceKind> {
