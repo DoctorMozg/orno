@@ -44,16 +44,21 @@ class EvidenceTests(unittest.TestCase):
             yield upstream_url
 
         def rejected_cli(orno: Path, dialect: str, base_url: str, root: Path) -> None:
-            payload = json.dumps({"owner": DRIVER["EMAIL"]})
             self.assertEqual(request_status(base_url, method, path, payload), status)
             raise ValueError("orno_exit_1")
 
-        for method, path, status, reason in (
-            ("POST", "/wrong-route", 400, "unexpected_upstream_route"),
-            ("PUT", OPENAI_ROUTE, 501, "unexpected_upstream_method"),
+        email = DRIVER["EMAIL"]
+        literal_object = json.dumps({"owner": email})
+        escaped_object = literal_object.replace("@", r"\u0040")
+        escaped_array = json.dumps([email]).replace("@", r"\u0040")
+        for method, path, payload, status, reason in (
+            ("POST", "/wrong-route", literal_object, 400, "unexpected_upstream_route"),
+            ("PUT", OPENAI_ROUTE, literal_object, 501, "unexpected_upstream_method"),
+            ("PUT", OPENAI_ROUTE, escaped_object, 501, "unexpected_upstream_method"),
+            ("POST", OPENAI_ROUTE, escaped_array, 400, "unexpected_request_body"),
         ):
             with (
-                self.subTest(method=method),
+                self.subTest(method=method, path=path, escaped=email not in payload),
                 TemporaryDirectory() as temporary,
                 patch.dict(DRIVER_GLOBALS, {"proxy": local_proxy, "run_cli": rejected_cli}),
             ):

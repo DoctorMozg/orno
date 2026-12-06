@@ -218,6 +218,12 @@ class SyntheticHandler(BaseHTTPRequestHandler):
             label for label, value in WIRE_CANARIES.items() if value.encode() in payload
         )
 
+    def decode_observed_json(self, payload: bytes) -> object:
+        self.observe_canaries(payload)
+        body: object = json.loads(payload)
+        self.observe_canaries(json.dumps(body).encode())
+        return body
+
     def send_error(
         self, code: int, message: str | None = None, explain: str | None = None,
     ) -> None:
@@ -226,22 +232,21 @@ class SyntheticHandler(BaseHTTPRequestHandler):
                 self.server.errors.append("unexpected_upstream_method")
             try:
                 payload = self.read_body()
-            except (ValueError, OSError):
-                # The method rejection already records why this request failed the contract.
-                payload = b""
-            with self.server.lock:
-                self.observe_canaries(payload)
+                if payload:
+                    with self.server.lock:
+                        self.decode_observed_json(payload)
+            except (ValueError, OSError, RecursionError) as error:
+                with self.server.lock:
+                    self.server.errors.append(type(error).__name__)
         super().send_error(code, message, explain)
 
     def do_POST(self) -> None:
         with self.server.lock:
             try:
                 payload = self.read_body()
-                self.observe_canaries(payload)
                 require(bool(payload), "unexpected_request_size")
-                body = json.loads(payload)
+                body = self.decode_observed_json(payload)
                 require(isinstance(body, dict), "unexpected_request_body")
-                self.observe_canaries(json.dumps(body).encode())
                 require(self.path == ROUTES[self.server.dialect], "unexpected_upstream_route")
                 turn = len(self.server.requests)
                 result = check_turn(self.server.dialect, body, turn)
@@ -252,7 +257,7 @@ class SyntheticHandler(BaseHTTPRequestHandler):
                 self.server.requests.append(body)
                 self.server.request_bytes.append(len(payload))
                 status = 200
-            except (ValueError, KeyError, TypeError, OSError) as error:
+            except (ValueError, KeyError, TypeError, OSError, RecursionError) as error:
                 reason = str(error) if type(error) is ValueError else type(error).__name__
                 self.server.errors.append(reason)
                 response = {"error": {"message": "synthetic upstream contract rejected request"}}
