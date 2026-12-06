@@ -20,10 +20,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from unittest.mock import patch
 
 HOST = "127.0.0.1"
 CALL_ID = "call_fixture_read"
 EMAIL = "fixture-owner@example.invalid"
+PRESIDIO_EMAIL = "fixture-owner@example.com"
 EVIDENCE = "fixture-check-ID-17"
 ANSWER = "fixture-accepted"
 ROUTES = {"openai": "/v1/chat/completions", "anthropic": "/v1/messages"}
@@ -31,6 +33,7 @@ MODELS = {"openai": "gpt-4o-mini", "anthropic": "claude-sonnet-4-20250514"}
 USAGE = ((13, 4), (27, 7))
 EXPECTED_USAGE = {"input_tokens": 40, "output_tokens": 11}
 PRESIDIO_MODEL_VERSION = "3.8.0"
+TLDEXTRACT_VERSION = "5.4.0"
 RETRIEVAL_MARKERS = re.compile(
     r"headroom_retrieve|ccr[_:-]|\[ref:|read_original|expand_context|gateway_search_tools",
     re.IGNORECASE,
@@ -52,6 +55,10 @@ ENDPOINTS = {
 
 # The shape varies by wire dialect; each probe checks the fields it consumes.
 Json = dict[str, Any]
+
+
+class DependencyMissing(Exception):
+    pass
 
 
 def require(condition: bool, reason: str) -> None:
@@ -204,13 +211,13 @@ class SyntheticHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         with self.server.lock:
             try:
-                require(self.path == ROUTES[self.server.dialect], "unexpected_upstream_route")
                 size = int(self.headers["Content-Length"])
                 require(0 < size <= 262_144, "unexpected_request_size")
                 body = json.loads(self.rfile.read(size))
                 turn = len(self.server.requests)
                 self.server.requests.append(body)
                 self.server.request_bytes.append(size)
+                require(self.path == ROUTES[self.server.dialect], "unexpected_upstream_route")
                 check_turn(self.server.dialect, body, turn)
                 response = reply(self.server.dialect, turn, self.server.fixture)
                 status = 200
@@ -292,6 +299,7 @@ def assert_wire(orno: Path, tool: str, dialect: str, binary: str | None, root: P
         encoding="utf-8",
     )
     process_home = root / "proxy"
+    evidence: Json = {}
     with upstream(dialect, fixture) as server:
         try:
             if binary is None:
@@ -300,32 +308,34 @@ def assert_wire(orno: Path, tool: str, dialect: str, binary: str | None, root: P
                 process_home.mkdir()
                 with proxy(tool, binary, server.url, process_home) as url:
                     output, turn_usage = run_cli(orno, dialect, url, root)
-        except ValueError:
-            if server.errors:
-                raise ValueError(server.errors[0]) from None
-            raise
-        require(not server.errors and len(server.requests) == 2, "unexpected_request_count")
-        result = json.dumps(result_for_call(dialect, server.requests[1], CALL_ID)["content"])
-        requests = json.dumps(server.requests)
-        evidence = {
-            "requests": len(server.requests), "tool_round_trip": True,
-            "request_bytes": server.request_bytes,
-            "upstream_usage": [dict(input_tokens=i, output_tokens=o) for i, o in USAGE],
-            "orno_turn_usage": turn_usage,
-            "usage": output["usage"], "retrieval": "absent_on_wire",
-            "pii": {
-                "synthetic_email": "visible" if EMAIL in requests else "absent",
-                "non_pii_control": "visible" if "not-an-email" in result else "absent",
-            },
-            "negative_controls": check_negative_controls(dialect, server.requests[1]),
+            require(not server.errors and len(server.requests) == 2, "unexpected_request_count")
+            require(output["text"] == ANSWER, "unexpected_answer")
+            require(turn_usage == [
+                dict(prompt_tokens=i, completion_tokens=o, total_tokens=i + o) for i, o in USAGE
+            ], "upstream_turn_usage_changed")
+            require(output["usage"] == EXPECTED_USAGE, "upstream_usage_changed")
+            evidence.update(
+                tool_round_trip=True, retrieval="absent_on_wire",
+                upstream_usage=[dict(input_tokens=i, output_tokens=o) for i, o in USAGE],
+                orno_turn_usage=turn_usage, usage=output["usage"],
+                negative_controls=check_negative_controls(dialect, server.requests[1]),
+            )
+        except DependencyMissing as error:
+            evidence.update(status="skipped", reason="dependency_missing", dependency=str(error))
+        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+            evidence.update(status="fail", reason=server.errors[0] if server.errors else str(error))
+        with server.lock:
+            captured = json.dumps(server.requests)
+            undetected = "absent" if len(server.requests) >= 2 else "unobserved"
+            evidence.update(requests=len(server.requests), request_bytes=server.request_bytes.copy())
+        evidence["pii"] = {
+            label: "visible" if canary in captured else undetected
+            for label, canary in (("synthetic_email", EMAIL), ("non_pii_control", "not-an-email"))
         }
-    require(output["text"] == ANSWER, "unexpected_answer")
-    require(turn_usage == [
-        dict(prompt_tokens=i, completion_tokens=o, total_tokens=i + o) for i, o in USAGE
-    ], "upstream_turn_usage_changed")
-    require(output["usage"] == EXPECTED_USAGE, "upstream_usage_changed")
-    if binary is not None:
-        evidence["retention_probe"] = retention_probe(process_home)
+    if process_home.is_dir():
+        probe = retention_probe(process_home)
+        evidence["retention_probe"] = probe
+        evidence["retention"] = "plaintext_observed" if probe["canary_hits"] else "unverified"
     return evidence
 
 
@@ -342,7 +352,8 @@ def retention_probe(root: Path) -> Json:
             visible += int(EMAIL.encode() in contents[:1_048_576])
         except OSError:
             unread += 1
-    return {"files_inspected": inspected, "files_partial_or_unread": unread, "canary_hits": visible}
+    return {"files_inspected": inspected, "files_partial_or_unread": unread,
+            "canary_hits": visible, "max_bytes_per_file": 1_048_576}
 
 
 def proxy_invocation(tool: str, binary: str, upstream_url: str, port: int) -> tuple[list[str], dict[str, str]]:
@@ -364,18 +375,34 @@ def proxy_invocation(tool: str, binary: str, upstream_url: str, port: int) -> tu
     }
 
 
+def proxy_startup_dependency(tool: str, log_path: Path) -> str | None:
+    if tool != "headroom":
+        return None
+    with log_path.open("r", encoding="utf-8", errors="replace") as log:
+        diagnostic = log.read(65_536)
+    if "Error: Proxy dependencies not installed." not in diagnostic:
+        return None
+    match = re.search(r"Details: No module named '([\w.]+)'", diagnostic)
+    return match[1] if match else "headroom-ai[proxy]"
+
+
 @contextmanager
 def proxy(tool: str, binary: str, upstream_url: str, home: Path) -> Iterator[str]:
     with socket.socket() as reservation:
         reservation.bind((HOST, 0))
         port = reservation.getsockname()[1]
     argv, settings = proxy_invocation(tool, binary, upstream_url, port)
-    with (home / "process.log").open("wb") as log:
+    log_path = home / "process.log"
+    with log_path.open("wb") as log:
         process = subprocess.Popen(argv, cwd=home, env=local_env(home) | settings, stdout=log, stderr=log)
         try:
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
-                require(process.poll() is None, "proxy_exited_during_startup")
+                if process.poll() is not None:
+                    dependency = proxy_startup_dependency(tool, log_path)
+                    if dependency is not None:
+                        raise DependencyMissing(dependency)
+                    raise ValueError("proxy_exited_during_startup")
                 try:
                     with socket.create_connection((HOST, port), timeout=0.25):
                         break
@@ -441,36 +468,47 @@ def rtk_case(binary: str, root: Path) -> Json:
 
 
 def presidio_case() -> Json:
-    packages = ("presidio-analyzer", "presidio-anonymizer")
+    pins = {
+        "presidio-analyzer": PINS["presidio"], "presidio-anonymizer": PINS["presidio"],
+        "en-core-web-lg": PRESIDIO_MODEL_VERSION, "tldextract": TLDEXTRACT_VERSION,
+    }
     try:
-        versions = {package: importlib.metadata.version(package) for package in packages}
-        versions["en-core-web-lg"] = importlib.metadata.version("en-core-web-lg")
+        versions = {package: importlib.metadata.version(package) for package in pins}
     except importlib.metadata.PackageNotFoundError as error:
         return {"status": "skipped", "reason": "dependency_missing", "dependency": error.name}
-    if (any(versions[package] != PINS["presidio"] for package in packages)
-            or versions["en-core-web-lg"] != PRESIDIO_MODEL_VERSION):
+    if versions != pins:
         return {"status": "fail", "reason": "version_mismatch", "installed_versions": versions}
-    from presidio_analyzer import AnalyzerEngine
-    from presidio_anonymizer import AnonymizerEngine
+    try:
+        from presidio_analyzer import AnalyzerEngine
+        from presidio_anonymizer import AnonymizerEngine
+        from tldextract import TLDExtract
 
-    analyzer = AnalyzerEngine()
-    anonymizer = AnonymizerEngine()
-    record = {"contact": {"email": EMAIL}, "ticket": "ticket-1007"}
+        analyzer = AnalyzerEngine()
+        anonymizer = AnonymizerEngine()
+    except ModuleNotFoundError as error:
+        return {"status": "skipped", "reason": "dependency_missing", "dependency": error.name}
+
+    record = {"contact": {"email": PRESIDIO_EMAIL}, "ticket": "ticket-1007"}
     samples = [
         ("contact.email", record["contact"]["email"], True),
         ("ticket", record["ticket"], False),
-        ("free_text", f"Send the fixture to {EMAIL}.", True),
+        ("free_text", f"Send the fixture to {PRESIDIO_EMAIL}.", True),
         ("negative_control", "The fixture owner is owner_at_example.", False),
     ]
     results = []
-    for label, sample, positive in samples:
-        findings = analyzer.analyze(text=sample, language="en", entities=["EMAIL_ADDRESS"])
-        expected = [] if not positive else [(sample.index(EMAIL), sample.index(EMAIL) + len(EMAIL))]
-        spans = [(finding.start, finding.end) for finding in findings]
-        output = anonymizer.anonymize(text=sample, analyzer_results=findings).text
-        wanted = sample.replace(EMAIL, "<EMAIL_ADDRESS>") if positive else sample
-        results.append({"label": label, "expected_pii": positive, "detections": len(spans),
-                        "pass": spans == expected and output == wanted})
+    # Presidio validates email candidates with tldextract's module-level extractor.
+    with patch("tldextract.extract", TLDExtract(cache_dir=None, suffix_list_urls=())):
+        for label, sample, positive in samples:
+            findings = analyzer.analyze(text=sample, language="en", entities=["EMAIL_ADDRESS"])
+            expected = []
+            if positive:
+                start = sample.index(PRESIDIO_EMAIL)
+                expected.append((start, start + len(PRESIDIO_EMAIL)))
+            spans = [(finding.start, finding.end) for finding in findings]
+            output = anonymizer.anonymize(text=sample, analyzer_results=findings).text
+            wanted = sample.replace(PRESIDIO_EMAIL, "<EMAIL_ADDRESS>") if positive else sample
+            results.append({"label": label, "expected_pii": positive, "detections": len(spans),
+                            "pass": spans == expected and output == wanted})
     return {"status": "pass" if all(item["pass"] for item in results) else "fail",
             "installed_versions": versions, "pii": results}
 
@@ -487,6 +525,8 @@ def run_case(orno: Path, tool: str, dialect: str, selected: str | None, root: Pa
     binary = shutil.which(tool)
     if binary is None:
         return {"status": "skipped", "reason": "dependency_missing", "dependency": tool}
+    if tool == "tamp" and shutil.which("node") is None:
+        return {"status": "skipped", "reason": "dependency_missing", "dependency": "node"}
     binary = str(Path(binary).absolute())
     version = execute([binary, "--version"], root)
     versions = re.findall(r"(?<![\w.])v?(\d+\.\d+\.\d+)(?![\w.\-+])", version.stdout + version.stderr)
