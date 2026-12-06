@@ -315,6 +315,10 @@ fn message_bytes(message: &OrnoChatMessage, anthropic: bool) -> usize {
 
 fn tool_schema_bytes(tool: &OrnoChatTool, anthropic: bool) -> usize {
     if anthropic {
+        // genai treats this reserved wire name as its built-in tool and omits the custom schema.
+        if tool.name == "web_search" {
+            return json_bytes(&json!({"name": tool.name, "type": "web_search_20250305"}));
+        }
         json_bytes(
             &json!({"name": tool.name, "description": tool.description, "input_schema": tool.schema}),
         )
@@ -488,6 +492,29 @@ mod tests {
             estimate_input_tokens(&request),
             tokens(serialized.to_string().len())
         );
+    }
+
+    #[test]
+    fn anthropic_web_search_fits_without_the_omitted_custom_schema() {
+        let request =
+            LlmRequest::from_prompt("anthropic", "fake-model", "Task").with_tools(vec![tool(
+                "web_search",
+                json!({"type": "object", "description": "x".repeat(8192)}),
+            )]);
+        let provider_input = json!({
+            "messages": [{"role": "user", "content": "Task"}],
+            "tools": [{"name": "web_search", "type": "web_search_20250305"}],
+        });
+        let expected = tokens(provider_input.to_string().len());
+        let allowed = ["web_search".into()];
+        assert_eq!(estimate_input_tokens(&request), expected);
+        assert!(matches!(
+            fit(&request, &settings(expected + 15), &allowed, false),
+            Err(ContextBudgetError::ProtectedInputOverflow { .. })
+        ));
+        let fitted = fit(&request, &settings(expected + 16), &allowed, false).unwrap();
+        assert_eq!(fitted.max_tokens, Some(16));
+        assert_eq!(fitted.tools.len(), 1);
     }
 
     #[rstest]
