@@ -206,7 +206,7 @@ impl BashHandler {
         if let Some(cwd) = &cwd {
             check_bash_identity(&inv, cwd)?;
         }
-        let workdir = bash_workdir(inv.roots, cwd.as_deref()).await?;
+        let workdir = bash_workdir(&inv, cwd.as_deref()).await?;
         if let Some(path) = &workdir {
             check_bash_identity(&inv, &path.to_string_lossy())?;
         }
@@ -256,13 +256,23 @@ fn check_bash_identity(inv: &ToolInvocation<'_>, text: &str) -> Result<(), ToolE
     Ok(())
 }
 
-async fn bash_workdir(roots: &[PathBuf], cwd: Option<&str>) -> Result<Option<PathBuf>, ToolError> {
+async fn bash_workdir(
+    inv: &ToolInvocation<'_>,
+    cwd: Option<&str>,
+) -> Result<Option<PathBuf>, ToolError> {
     // A worktree-bound call starts in the first root by default. Explicit
     // overrides must stay within that root, which serves as the path jail.
+    let root = inv.roots.first();
     let Some(dir) = cwd else {
-        return Ok(roots.first().cloned());
+        if root.is_none() && inv.middleware.is_some_and(|policy| policy.pii.is_some()) {
+            // Check the same directory the child will use, even without an override.
+            return std::env::current_dir()
+                .map(Some)
+                .map_err(|e| ToolError::from_io("Bash", "cwd", e));
+        }
+        return Ok(root.cloned());
     };
-    let root = roots.first().ok_or_else(|| ToolError::Denied {
+    let root = root.ok_or_else(|| ToolError::Denied {
         reason: "Bash `cwd` requires a non-empty `roots` list; \
                  no jail boundary is configured for this agent"
             .to_string(),
@@ -355,7 +365,14 @@ impl BashCapture {
         let (exit_code, signal) = format_status(done.status);
         let summary =
             format!("exit_code: {exit_code}{signal}\n[evidence omitted: insufficient output cap]");
-        Ok(summary[..summary.floor_char_boundary(model_cap)].to_owned())
+        if summary.len() > model_cap {
+            // A separate failure keeps the diagnostic intact without exceeding the model cap.
+            return Err(ToolError::Invocation {
+                name: "Bash".to_owned(),
+                source: Box::new(std::io::Error::other(summary)),
+            });
+        }
+        Ok(summary)
     }
 
     #[cfg(test)]
@@ -1060,6 +1077,22 @@ mod tests {
             warning.render(Some(1_000)).unwrap(),
             progress.render_fallback().unwrap()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_regression_reports_insufficient_evidence_at_tiny_cap() {
+        let captured = capture_large_cargo_failure("progress", "16").await;
+        assert!(captured.projection(usize::MAX).is_some());
+        for cap in [0, 1, 16] {
+            let error = captured
+                .render_for_model(cap)
+                .expect_err("a cap too small for the omission marker must report failure");
+            assert!(matches!(error, ToolError::Invocation { .. }), "{error:?}");
+            let detail = std::error::Error::source(&error).unwrap().to_string();
+            assert!(detail.contains("insufficient output cap"), "{detail}");
+            assert!(detail.contains("exit_code: 101"), "{detail}");
+        }
     }
 
     #[cfg(unix)]

@@ -253,6 +253,7 @@ struct RunOptions<'a> {
     task: &'a str,
     excerpt_bytes: u32,
     fixture_path: Option<&'a Path>,
+    script_dir: Option<&'a Path>,
     trace_filter: &'a str,
 }
 
@@ -262,6 +263,7 @@ impl Default for RunOptions<'_> {
             task: DEFAULT_TASK,
             excerpt_bytes: SPLIT_PIPE_RENDER_CAP,
             fixture_path: None,
+            script_dir: None,
             trace_filter: "orno_core=trace,orno=trace",
         }
     }
@@ -274,7 +276,7 @@ fn run_with_options(
     cwd: &Path,
     options: RunOptions<'_>,
 ) -> Run {
-    let file = cwd.join("pipeline.js");
+    let file = options.script_dir.unwrap_or(cwd).join("pipeline.js");
     let task = json!(options.task);
     std::fs::write(
         &file,
@@ -3325,6 +3327,52 @@ fn privacy_refuses_a_matched_bash_cwd_before_child_effect() {
             assert_eq!(result.requests.len(), 2);
             assert!(dir.path().join(cwd).join("effect-marker").is_file());
             assert!(tool_result(&result.requests[1], "private-cwd").contains("exit_code: 0"));
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn privacy_refuses_a_matched_inherited_bash_cwd_before_launch() {
+    const PRIVATE_DIR: &str = "inherited-cwd@example.test";
+    let tmp = tempfile::tempdir().unwrap();
+    for protect in [false, true] {
+        let cwd = tmp
+            .path()
+            .join(if protect { "protected" } else { "disabled" })
+            .join(PRIVATE_DIR);
+        std::fs::create_dir_all(&cwd).unwrap();
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &["Bash"]);
+        if protect {
+            plan["middleware"]["pii"] = email_pii();
+        }
+        let result = run_with_options(
+            upstream,
+            &plan,
+            vec![
+                tool(
+                    "inherited-dir",
+                    "Bash",
+                    &json!({"command":": > effect-marker"}),
+                ),
+                text("done", 4, 2),
+            ],
+            &cwd,
+            RunOptions {
+                script_dir: Some(tmp.path()),
+                ..RunOptions::default()
+            },
+        );
+        if protect {
+            result.require_privacy_failure();
+            assert_eq!(result.requests.len(), 1);
+            assert!(!cwd.join("effect-marker").exists());
+            result.excludes(&[PRIVATE_DIR]);
+        } else {
+            result.require_success();
+            assert_eq!(result.requests.len(), 2);
+            assert!(cwd.join("effect-marker").is_file());
         }
     }
 }
