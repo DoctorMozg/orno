@@ -854,6 +854,7 @@ mod tests {
     #[rstest]
     #[case::email(EMAIL, EMAIL_MARKER, "email", EntityType::Email)]
     #[case::luhn("4111-1111-1111-1111", LUHN_MARKER, "luhn", EntityType::Luhn)]
+    #[case::luhn_at_digit_cap("9111111111111111115", LUHN_MARKER, "luhn", EntityType::Luhn)]
     #[case::unicode_regex("élan42", REGEX_MARKER, "fixture", EntityType::Regex)]
     fn recognizers_replace_only_complete_spans(
         #[case] fixture: &str,
@@ -892,7 +893,7 @@ mod tests {
     #[case::unicode_local("ésynthetic@example.test")]
     #[case::wrong_spaced_checksum("4111 1111 1111 1112")]
     #[case::wrong_hyphenated_checksum("4111-1111-1111-1112")]
-    #[case::valid_checksum_overlength("941111111111111111116")]
+    #[case::valid_checksum_overlength("91111111111111111114")]
     #[case::embedded_checksum("sku4111111111111111")]
     #[case::regex_near_miss("élanx")]
     #[case::zero_width_only("word")]
