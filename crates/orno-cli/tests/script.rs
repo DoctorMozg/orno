@@ -1110,3 +1110,369 @@ fn run_reports_only_safe_exception_metadata_when_a_thrown_field_is_blocked() {
     assert_eq!(end["error"]["message"], diagnostic);
     assert_eq!(end["error"]["stack_tail"], "");
 }
+
+const PROXY_SERIALIZATION_FIXTURE: &str = r#"
+function observedProxy(hooks, marker, includeHooks = false) {
+  let enumerations = 0;
+  return new Proxy({ z: null, a: "é" }, {
+    getPrototypeOf(target) {
+      hooks.push("prototype");
+      return Reflect.getPrototypeOf(target);
+    },
+    ownKeys(target) {
+      enumerations++;
+      hooks.push("keys");
+      return Reflect.ownKeys(target);
+    },
+    getOwnPropertyDescriptor(target, key) {
+      hooks.push(`descriptor:${key}`);
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    },
+    get(target, key, receiver) {
+      hooks.push(`get:${String(key)}`);
+      if (key === "z") return [enumerations + 1, marker];
+      if (key === "a" && includeHooks) return hooks.join(",");
+      return Reflect.get(target, key, receiver);
+    },
+  });
+}
+"#;
+
+// Native JSON.stringify checks toJSON, collects enumerable keys, then reads each value.
+const PROXY_JSON_HOOKS: &str = "get:toJSON,keys,descriptor:z,descriptor:a,get:z,get:a";
+
+const PROXY_CONSOLE_SCRIPT: &str = r#"
+function logStage(log, stage) {
+  const direct = [];
+  const nested = [];
+  log(stage, observedProxy(direct, `opaque-proxy-direct-${stage}`),
+    { items: [observedProxy(nested, `opaque-proxy-nested-${stage}`)] }, "safe-tail");
+  log(`${stage}-hooks`, direct.join(","), nested.join(","));
+}
+logStage(console.debug, "load");
+export function plan() {
+  logStage(console.warn, "plan");
+  return { budget: { max_agent_calls: 1, timeout_secs: 60 }, middleware: { pii: CONSOLE_PII } };
+}
+export async function run() { logStage(console.error, "run"); }
+"#;
+
+fn assert_proxy_console(pii: &str, privacy_active: bool) {
+    let script = PROXY_CONSOLE_SCRIPT.replace("CONSOLE_PII", pii);
+    let (_dir, path) = write_script(
+        "pipeline.js",
+        &format!("{PROXY_SERIALIZATION_FIXTURE}{script}"),
+    );
+    for (subcommand, stages) in [
+        ("plan", &["load", "plan"][..]),
+        ("run", &["load", "plan", "run"][..]),
+    ] {
+        let result = traced_script(subcommand, &path).assert().success();
+        let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+        let stdout = String::from_utf8_lossy(&result.get_output().stdout);
+        let rows = console_rows(&stderr);
+        assert_eq!(rows.len(), 2 * stages.len(), "{stderr}");
+        assert!(!stdout.contains("opaque-proxy-"), "{stdout}");
+        if privacy_active {
+            assert!(!stderr.contains("opaque-proxy-"), "{stderr}");
+        }
+        for (pair, stage) in rows.chunks_exact(2).zip(stages) {
+            let rendered = if privacy_active {
+                let omission = "[console argument omitted by privacy policy]";
+                format!("{stage} {omission} {omission} safe-tail")
+            } else {
+                format!(
+                    r#"{stage} {{"z":[2,"opaque-proxy-direct-{stage}"],"a":"é"}} {{"items":[{{"z":[2,"opaque-proxy-nested-{stage}"],"a":"é"}}]}} safe-tail"#
+                )
+            };
+            assert_eq!(pair[0]["fields"]["message"], rendered, "{stderr}");
+            assert_eq!(
+                pair[1]["fields"]["message"],
+                format!("{stage}-hooks {PROXY_JSON_HOOKS} {PROXY_JSON_HOOKS}"),
+                "{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn serialization_console_preserves_proxy_hooks_at_load_plan_and_run() {
+    assert_proxy_console("false", false);
+}
+
+#[test]
+fn serialization_console_omits_proxies_and_keeps_safe_siblings() {
+    assert_proxy_console(CONSOLE_FIELD_RULE, true);
+}
+
+const PROXY_AGENT_SCRIPT: &str = r#"
+export function plan() {
+  return {
+    budget: { max_agent_calls: 1, timeout_secs: 30 },
+    agents: { lens: {
+      model: "m", provider: "openai", system: "be brief", allowed_tools: [],
+      policy: { max_iterations: 1, max_total_tokens: 1000, max_tool_calls: 0,
+        max_subagent_depth: 0, allow_mutations: false, allow_network: false, on_parse_error: "fail" },
+      middleware: { pii: false },
+    } },
+  };
+}
+export async function run(ctx) {
+  const hooks = [];
+  await ctx.agent.lens("review", { input: observedProxy(hooks, "</x>"), timeout_secs: 5 });
+  return hooks.join(",") === "EXPECTED_HOOKS" ? "legacy branch" : hooks.join(",");
+}
+"#;
+
+#[test]
+fn serialization_agent_input_preserves_legacy_proxy_prompt_hash_and_branch() {
+    use orno_core::execution::{ScriptRef, TAPE_FORMAT_VERSION};
+
+    let script = PROXY_AGENT_SCRIPT.replace("EXPECTED_HOOKS", PROXY_JSON_HOOKS);
+    let (dir, path) = write_script(
+        "pipeline.js",
+        &format!("{PROXY_SERIALIZATION_FIXTURE}{script}"),
+    );
+    let seed = dir.path().join("header-only.ndjson");
+    let recording = dir.path().join("recording.ndjson");
+    // Match the legacy fixture's run id and agent config. A header-only resume
+    // pins the fence nonce and leaves the call for the live dummy transport.
+    let header = serde_json::json!({
+        "type": "header",
+        "format_version": TAPE_FORMAT_VERSION,
+        "script": ScriptRef::for_recording(&path, &seed).expect("script reference"),
+        "run_id": "run_test",
+        "clock_ms": 1_700_000_000_000.0,
+        "env": {},
+    });
+    std::fs::write(&seed, format!("{header}\n")).expect("write seed header");
+    let result = orno_with_dummy_transport()
+        .arg("run")
+        .arg(&path)
+        .arg("--resume")
+        .arg(&seed)
+        .arg("--record")
+        .arg(&recording)
+        .assert()
+        .success();
+    let events = envelopes(&result.get_output().stdout);
+    let request = events
+        .iter()
+        .map(|row| &row["event"])
+        .find(|event| event["type"] == "llm_request_started")
+        .expect("live model request");
+    let prompt = concat!(
+        "review\n\n<untrusted-9b3de1673039ec13>\n",
+        r#"{"z":[2,"</x>"],"a":"é"}"#,
+        "\n</untrusted-9b3de1673039ec13>"
+    );
+    let call = std::fs::read_to_string(&recording)
+        .expect("read recording")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("tape entry"))
+        .find(|line| line["type"] == "call")
+        .expect("recorded agent call");
+    assert_eq!(
+        (
+            request["prompt_excerpt"].as_str(),
+            call["request_hash"].as_str(),
+            last_event(&events)["output"].as_str(),
+        ),
+        (
+            Some(prompt),
+            Some("a4b57058ce5d421e675d4438b00df996691c615b25ec9edbc965ba41655a0310"),
+            Some("legacy branch"),
+        )
+    );
+}
+
+#[test]
+fn serialization_non_error_proxy_throw_preserves_legacy_diagnostic_and_hooks() {
+    let script = r#"
+export function plan() {
+  return { budget: { max_agent_calls: 1, timeout_secs: 60 }, middleware: { pii: false } };
+}
+export async function run() {
+  const hooks = [];
+  hooks.push = function (hook) {
+    Array.prototype.push.call(this, hook);
+    console.info("throw-hook", hook);
+  };
+  throw observedProxy(hooks, "throw-fixture", true);
+}
+"#;
+    let (_dir, path) = write_script(
+        "pipeline.js",
+        &format!("{PROXY_SERIALIZATION_FIXTURE}{script}"),
+    );
+    // The legacy Error check calls getPrototypeOf before running JSON.stringify.
+    let hooks = format!("prototype,{PROXY_JSON_HOOKS}");
+    let expected = format!(r#"thrown non-error value: {{"z":[2,"throw-fixture"],"a":"{hooks}"}}"#);
+    let result = traced_script("run", &path).assert().code(1);
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    let rows = console_rows(&stderr);
+    let actual_hooks: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            row["fields"]["message"]
+                .as_str()
+                .and_then(|message| message.strip_prefix("throw-hook "))
+                .expect("throw hook trace")
+        })
+        .collect();
+    assert_eq!(
+        actual_hooks,
+        hooks.split(',').collect::<Vec<_>>(),
+        "{stderr}"
+    );
+    let events = envelopes(&result.get_output().stdout);
+    let end = last_event(&events);
+    assert_eq!(end["ok"], false);
+    assert_eq!(end["error"]["kind"], "exception");
+    assert_eq!(end["error"]["message"], expected);
+    assert_eq!(end["error"]["stack_tail"], "");
+    result.stderr(contains(format!("run failed: run() threw: {expected}")));
+}
+
+#[test]
+fn serialization_console_protected_pass_avoids_mutable_javascript_hooks() {
+    let source = r#"
+export function plan() {
+  return { budget: { max_agent_calls: 1, timeout_secs: 60 }, middleware: { pii: CONSOLE_PII } };
+}
+export async function run() {
+  const hooks = [];
+  const hasOwn = Object.hasOwn;
+  const iterator = Array.prototype[Symbol.iterator];
+  const setHas = Set.prototype.has;
+  Object.hasOwn = function (...args) {
+    hooks.push("hasOwn");
+    return Reflect.apply(hasOwn, this, args);
+  };
+  Array.prototype[Symbol.iterator] = function () {
+    hooks.push("iterator");
+    return Reflect.apply(iterator, this, []);
+  };
+  Set.prototype.has = function (value) {
+    hooks.push("setHas");
+    return Reflect.apply(setHas, this, [value]);
+  };
+  try {
+    console.info({ items: ["safe-item"], private_value: "opaque-ordinary-field" });
+  } finally {
+    Object.hasOwn = hasOwn;
+    Array.prototype[Symbol.iterator] = iterator;
+    Set.prototype.has = setHas;
+  }
+  return hooks;
+}
+"#;
+    for (pii, private_value) in [
+        (CONSOLE_FIELD_RULE, "[REDACTED:FIELD]"),
+        ("false", "opaque-ordinary-field"),
+    ] {
+        let (_dir, path) = write_script("pipeline.js", &source.replace("CONSOLE_PII", pii));
+        let result = traced_script("run", &path).assert().success();
+        let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+        let events = envelopes(&result.get_output().stdout);
+        assert_eq!(last_event(&events)["output"], serde_json::json!([]));
+        let rows = console_rows(&stderr);
+        assert_eq!(rows.len(), 1, "{stderr}");
+        assert_eq!(
+            rows[0]["fields"]["message"],
+            format!(r#"{{"items":["safe-item"],"private_value":"{private_value}"}}"#),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn serialization_console_protects_nested_function_and_bigint_serializers() {
+    let source = r#"
+export function plan() {
+  return { budget: { max_agent_calls: 1, timeout_secs: 60 }, middleware: { pii: CONSOLE_PII } };
+}
+export async function run() {
+  const hooks = [];
+  function callback() {}
+  callback.toJSON = () => { hooks.push("function"); return "opaque-function-serializer"; };
+  BigInt.prototype.toJSON = () => { hooks.push("bigint"); return "opaque-bigint-serializer"; };
+  try {
+    console.info("safe-left", { value: 1n }, { value: callback }, "safe-right");
+  } finally {
+    delete BigInt.prototype.toJSON;
+  }
+  return hooks;
+}
+"#;
+    let omission = "[console argument omitted by privacy policy]";
+    for (pii, message) in [
+        (
+            CONSOLE_FIELD_RULE,
+            format!("safe-left {omission} {omission} safe-right"),
+        ),
+        (
+            "false",
+            r#"safe-left {"value":"opaque-bigint-serializer"} {"value":"opaque-function-serializer"} safe-right"#
+                .to_owned(),
+        ),
+    ] {
+        let (_dir, path) = write_script("pipeline.js", &source.replace("CONSOLE_PII", pii));
+        let result = traced_script("run", &path).assert().success();
+        let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+        let rows = console_rows(&stderr);
+        assert_eq!(rows.len(), 1, "{stderr}");
+        assert_eq!(rows[0]["fields"]["message"], message, "{stderr}");
+        let events = envelopes(&result.get_output().stdout);
+        assert_eq!(
+            last_event(&events)["output"],
+            serde_json::json!(["bigint", "function"])
+        );
+    }
+}
+
+#[test]
+fn serialization_console_preserves_native_indexed_setter_calls() {
+    let (_dir, path) = write_script(
+        "pipeline.js",
+        r#"
+export function plan() {
+  return { budget: { max_agent_calls: 1, timeout_secs: 60 }, middleware: { pii: false } };
+}
+export async function run() {
+  const value = { field: "descriptor-fixture" };
+  let calls = 0;
+  Object.defineProperty(Array.prototype, "0", {
+    configurable: true,
+    set(value) {
+      calls++;
+      Object.defineProperty(this, "0", { value, writable: true, configurable: true });
+    },
+  });
+  try {
+    const json = JSON.stringify(value);
+    const legacyCalls = calls;
+    calls = 0;
+    console.info("compare", value);
+    return { json, legacyCalls, consoleCalls: calls };
+  } finally {
+    delete Array.prototype["0"];
+  }
+}
+"#,
+    );
+    let result = traced_script("run", &path).assert().success();
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    let events = envelopes(&result.get_output().stdout);
+    let output = &last_event(&events)["output"];
+    let legacy_json = r#"{"field":"descriptor-fixture"}"#;
+    assert_eq!(output["json"], legacy_json);
+    assert_eq!(output["legacyCalls"], 1, "{output}");
+    assert_eq!(output["consoleCalls"], output["legacyCalls"], "{output}");
+    let rows = console_rows(&stderr);
+    assert_eq!(rows.len(), 1, "{stderr}");
+    assert_eq!(
+        rows[0]["fields"]["message"],
+        format!("compare {legacy_json}")
+    );
+}
