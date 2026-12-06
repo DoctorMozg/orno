@@ -55,15 +55,16 @@ impl CallOutput {
     }
 
     /// The answer a recording holds for a call.
-    pub(super) fn from_entry(entry: &CallEntry) -> Self {
-        Self {
+    pub(super) fn from_entry(entry: &CallEntry) -> Option<Self> {
+        Some(Self {
             failure: entry.failure.clone(),
             js: match &entry.result {
                 CallResult::Resolved(value) => Ok(value.clone()),
                 CallResult::Rejected(detail) => Err(detail.clone()),
+                CallResult::Unsettled => return None,
             },
             usage: entry.usage,
-        }
+        })
     }
 
     fn privacy_blocked(self) -> Self {
@@ -204,12 +205,11 @@ impl CallEnv {
     }
 
     /// Re-emit what a recorded call emitted and spend what it spent.
-    pub(super) async fn replay(&self, entry: &CallEntry) -> CallOutput {
+    pub(super) async fn replay(&self, entry: &CallEntry) {
         for event in &entry.events {
             self.sink.record(event.clone()).await;
         }
         self.replay_charge(entry.usage);
-        CallOutput::from_entry(entry)
     }
 
     pub(super) fn replay_charge(&self, usage: CallUsage) {
@@ -230,20 +230,39 @@ impl CallEnv {
 
     /// Append the call to the recording, if one is being written.
     pub(super) fn record(&self, running: &Running, output: &CallOutput) {
-        let Some(recorder) = &self.recorder else {
-            return;
-        };
         let result = match &output.js {
             Ok(value) => CallResult::Resolved(value.clone()),
             Err(detail) => CallResult::Rejected(detail.clone()),
+        };
+        self.record_result(running, output.failure.as_ref(), result, output.usage);
+    }
+
+    pub(super) fn record_unsettled(
+        &self,
+        running: &Running,
+        failure: Option<&NodeFailure>,
+        usage: CallUsage,
+    ) {
+        self.record_result(running, failure, CallResult::Unsettled, usage);
+    }
+
+    fn record_result(
+        &self,
+        running: &Running,
+        failure: Option<&NodeFailure>,
+        result: CallResult,
+        usage: CallUsage,
+    ) {
+        let Some(recorder) = &self.recorder else {
+            return;
         };
         recorder.complete(FinishedCall {
             node_id: running.node_id.clone(),
             metadata: running.metadata.clone(),
             request_hash: running.request_hash.clone(),
-            failure: output.failure.clone(),
+            failure: failure.cloned(),
             result,
-            usage: output.usage,
+            usage,
         });
     }
 
@@ -252,6 +271,7 @@ impl CallEnv {
         call: &HostCall,
         policy: &ResolvedMiddleware,
         prepared_prompt: Option<Result<String, NodeFailure>>,
+        call_budget: Option<Arc<BudgetScope>>,
     ) -> CallOutput {
         let node_id = call.node_id();
         let kind = call.kind.as_str();
@@ -272,7 +292,7 @@ impl CallEnv {
             match call.kind {
                 HostKind::Agent => {
                     match prepared_prompt.unwrap_or_else(|| self.admit_prompt(call, policy)) {
-                        Ok(prompt) => self.run_agent(call, &node_id, &exec, prompt).await,
+                        Ok(prompt) => self.run_agent(call, &exec, prompt, call_budget).await,
                         Err(failure) => CallOutput::rejected(failure),
                     }
                 },
@@ -486,17 +506,15 @@ impl CallEnv {
     async fn run_agent(
         &self,
         call: &HostCall,
-        node_id: &str,
         exec: &Arc<dyn NodeExecutor>,
         prompt: String,
+        call_budget: Option<Arc<BudgetScope>>,
     ) -> CallOutput {
         let Some(cfg) = self.spec.agents.get(&call.name) else {
             return CallOutput::rejected(unknown("agent", &call.name));
         };
-        // Its own scope under the run's, so the call's spend can be recorded.
-        let spent = BudgetScope::new(0, None, 0, Some(Arc::clone(&self.budget)));
         let mut request =
-            match AgentNodeRequest::for_call(&call.name, prompt, cfg, Some(Arc::clone(&spent))) {
+            match AgentNodeRequest::for_call(&call.name, prompt, cfg, call_budget.clone()) {
                 Ok(request) => request,
                 Err(err) => {
                     return CallOutput::rejected(NodeFailure::ExecutorError {
@@ -511,14 +529,18 @@ impl CallEnv {
         }
         let request = NodeRequest::Agent(Box::new(request));
 
-        let result = match self.execute_agent(call, node_id, exec, request).await {
+        let result = self
+            .execute_agent(call, &call.node_id(), exec, request)
+            .await;
+        let usage = usage_of(call_budget.as_deref());
+        let result = match result {
             Ok(result) => result,
             Err(limit) => {
                 let mut output = CallOutput::rejected(NodeFailure::TimedOut {
                     limit_secs: limit.as_secs(),
                     stderr_tail: None,
                 });
-                output.usage = usage_of(&spent);
+                output.usage = usage;
                 return output;
             },
         };
@@ -526,11 +548,11 @@ impl CallEnv {
             Ok(resp) => CallOutput {
                 failure: None,
                 js: Ok(Self::agent_result(resp)),
-                usage: usage_of(&spent),
+                usage,
             },
             Err(err) => {
                 let mut output = CallOutput::rejected(Self::executor_failure(&err));
-                output.usage = usage_of(&spent);
+                output.usage = usage;
                 output
             },
         }
@@ -835,7 +857,10 @@ impl CallEnv {
     }
 }
 
-fn usage_of(scope: &BudgetScope) -> CallUsage {
+pub(super) fn usage_of(scope: Option<&BudgetScope>) -> CallUsage {
+    let Some(scope) = scope else {
+        return CallUsage::default();
+    };
     let cost = scope.cost_used_usd();
     CallUsage {
         tokens: scope.tokens_used(),

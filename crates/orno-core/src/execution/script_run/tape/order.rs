@@ -6,7 +6,7 @@ use crate::events::{Event, NodeFailure};
 use crate::script::HostCall;
 
 use super::super::{CallOutput, Driver, End, Running};
-use super::Decision;
+use super::{CallEntry, CallResult, Decision};
 
 #[derive(Debug, Clone, Copy)]
 enum Action {
@@ -73,7 +73,7 @@ pub(crate) struct OrderedCall {
     call: HostCall,
     running: Running,
     events: VecDeque<Event>,
-    output: CallOutput,
+    entry: Box<CallEntry>,
 }
 
 impl Driver<'_> {
@@ -90,18 +90,17 @@ impl Driver<'_> {
                         Ok(start) => start,
                         Err(miss) => return Some(End::ReplayMiss(miss)),
                     };
-                    let Decision::Replay(entry) = start.decision else {
+                    let Decision::Replay(mut entry) = start.decision else {
                         return Some(End::Internal("ordered replay has no recorded call".into()));
                     };
                     self.start_node(&start.running).await;
-                    let output = CallOutput::from_entry(&entry);
                     self.ordered_calls.insert(
                         next.node_id,
                         OrderedCall {
                             call,
                             running: start.running,
-                            events: entry.events.into(),
-                            output,
+                            events: std::mem::take(&mut entry.events).into(),
+                            entry,
                         },
                     );
                 },
@@ -119,9 +118,13 @@ impl Driver<'_> {
                     let Some(call) = self.ordered_calls.remove(&next.node_id) else {
                         return Some(End::Internal("ordered replay has no pending call".into()));
                     };
-                    self.env.replay_charge(call.output.usage);
-                    if let Some(end) = self.settle(&call.running, call.call, call.output).await {
-                        return Some(end);
+                    if let Some(output) = CallOutput::from_entry(&call.entry) {
+                        self.env.replay_charge(output.usage);
+                        if let Some(end) = self.settle(&call.running, call.call, output).await {
+                            return Some(end);
+                        }
+                    } else {
+                        self.replay_unsettled(call).await;
                     }
                 },
             }
@@ -129,15 +132,36 @@ impl Driver<'_> {
         None
     }
 
+    async fn replay_unsettled(&mut self, call: OrderedCall) {
+        self.env.replay_charge(call.entry.usage);
+        self.finish_unsettled(&call.running, call.entry.failure.as_ref(), call.entry.usage)
+            .await;
+    }
+
     pub(in crate::execution::script_run) async fn cancel_ordered(&mut self, reason: &str) {
         let failure = NodeFailure::Cancelled {
             reason: reason.to_string(),
         };
         while let Some(publication) = self.publications.pop_front() {
-            if matches!(publication.action, Action::Finish)
-                && let Some(call) = self.ordered_calls.remove(&publication.node_id)
-            {
-                self.finish_node(&call.running, Some(&failure)).await;
+            match publication.action {
+                Action::Event => {
+                    if let Some(call) = self.ordered_calls.get_mut(&publication.node_id)
+                        && matches!(call.entry.result, CallResult::Unsettled)
+                        && let Some(event) = call.events.pop_front()
+                    {
+                        self.runner.sink.record(event).await;
+                    }
+                },
+                Action::Finish => {
+                    if let Some(call) = self.ordered_calls.remove(&publication.node_id) {
+                        if matches!(call.entry.result, CallResult::Unsettled) {
+                            self.replay_unsettled(call).await;
+                        } else {
+                            self.finish_node(&call.running, Some(&failure)).await;
+                        }
+                    }
+                },
+                Action::Start => {},
             }
         }
     }

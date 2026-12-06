@@ -369,6 +369,8 @@ struct Running {
     kind: HostKind,
     metadata: CallMetadata,
     request_hash: String,
+    /// Keep the agent's ledger alive even if joining its task returns no output.
+    call_budget: Option<Arc<BudgetScope>>,
 }
 
 struct CallStart {
@@ -548,8 +550,13 @@ impl<'a> Driver<'a> {
             };
             self.start_node(&running).await;
             if let Decision::Replay(entry) = decision {
-                let output = self.env.replay(&entry).await;
-                if !self.env.records_order() {
+                let Some(output) = CallOutput::from_entry(&entry) else {
+                    return Some(End::Internal(
+                        "call-block replay has no recorded reply".into(),
+                    ));
+                };
+                self.env.replay(&entry).await;
+                if self.env.recorder.is_some() && !self.env.records_order() {
                     self.env.record(&running, &output);
                 }
                 if let Some(end) = self.settle(&running, call, output).await {
@@ -560,8 +567,11 @@ impl<'a> Driver<'a> {
             let env = Arc::clone(&self.env);
             let legacy_recording =
                 (env.recorder.is_some() && !env.records_order()).then(|| running.clone());
+            let call_budget = running.call_budget.clone();
             let handle = self.tasks.spawn(async move {
-                let output = env.execute(&call, &policy, prepared_prompt).await;
+                let output = env
+                    .execute(&call, &policy, prepared_prompt, call_budget)
+                    .await;
                 if let Some(recording) = legacy_recording {
                     env.record(&recording, &output);
                 }
@@ -602,11 +612,14 @@ impl<'a> Driver<'a> {
             Decision::Replay(entry) if offline => entry.metadata.clone(),
             _ => self.env.scrub_metadata(&call.metadata, &policy),
         };
+        let call_budget = (call.kind == HostKind::Agent && matches!(decision, Decision::Live))
+            .then(|| BudgetScope::new(0, None, 0, Some(Arc::clone(&self.budget))));
         let running = Running {
             node_id,
             kind: call.kind,
             metadata,
             request_hash,
+            call_budget,
         };
         Ok(CallStart {
             running,
@@ -687,6 +700,18 @@ impl<'a> Driver<'a> {
             .await;
     }
 
+    async fn finish_unsettled(
+        &mut self,
+        running: &Running,
+        failure: Option<&NodeFailure>,
+        usage: CallUsage,
+    ) {
+        self.finish_node(running, failure).await;
+        if self.env.records_order() {
+            self.env.record_unsettled(running, failure, usage);
+        }
+    }
+
     /// Abort whatever is still running, so every `node_started` gets its
     /// `node_finished`. A call that finished at the same moment keeps its
     /// own outcome.
@@ -694,23 +719,19 @@ impl<'a> Driver<'a> {
         self.cancel_ordered(reason).await;
         self.tasks.abort_all();
         while let Some(joined) = self.tasks.join_next_with_id().await {
-            match joined {
-                Ok((id, (_, output))) => {
-                    if let Some(running) = self.running.remove(&id) {
-                        self.finish_node(&running, output.failure.as_ref()).await;
-                        if self.env.records_order() {
-                            self.env.record(&running, &output);
-                        }
-                    }
-                },
-                Err(error) => {
-                    if let Some(running) = self.running.remove(&error.id()) {
-                        let failure = NodeFailure::Cancelled {
-                            reason: reason.to_string(),
-                        };
-                        self.finish_node(&running, Some(&failure)).await;
-                    }
-                },
+            let (id, failure) = match joined {
+                Ok((id, (_, output))) => (id, output.failure),
+                Err(error) => (
+                    error.id(),
+                    Some(NodeFailure::Cancelled {
+                        reason: reason.to_string(),
+                    }),
+                ),
+            };
+            if let Some(running) = self.running.remove(&id) {
+                let usage = call::usage_of(running.call_budget.as_deref());
+                self.finish_unsettled(&running, failure.as_ref(), usage)
+                    .await;
             }
         }
     }
