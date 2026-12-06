@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::llm::OrnoChatMessage;
+use crate::middleware::budget::evictable_history_units;
 
 /// Approximate byte cost of one message. Content strings dominate; the
 /// fixed per-variant overhead is ignored to keep the estimate cheap.
@@ -54,21 +55,17 @@ impl History {
     /// a result whose call is gone. The newest unit always stays so the
     /// model sees the latest turn.
     pub(super) fn evict_to(&mut self, target: usize) -> Vec<OrnoChatMessage> {
-        let msgs = &self.messages;
         let mut evict = 0usize;
         let mut remaining = self.bytes;
-        while remaining > target {
-            let unit_len = unit_len(&msgs[evict..]);
-            if evict + unit_len >= msgs.len() {
-                break;
-            }
-            let unit_bytes: usize = msgs[evict..evict + unit_len]
-                .iter()
-                .map(estimated_message_bytes)
-                .sum();
-            evict += unit_len;
+        let mut units = evictable_history_units(&self.messages);
+        while remaining > target
+            && let Some(unit) = units.next()
+        {
+            let unit_bytes: usize = unit.iter().map(estimated_message_bytes).sum();
+            evict += unit.len();
             remaining = remaining.saturating_sub(unit_bytes);
         }
+        drop(units);
         if evict == 0 {
             return Vec::new();
         }
@@ -81,17 +78,6 @@ impl History {
         self.bytes = self.bytes.saturating_add(estimated_message_bytes(&msg));
         Arc::make_mut(&mut self.messages).insert(0, msg);
     }
-}
-
-/// Length of the unit starting at `msgs[0]`.
-fn unit_len(msgs: &[OrnoChatMessage]) -> usize {
-    if !matches!(msgs[0], OrnoChatMessage::ToolCalls { .. }) {
-        return 1;
-    }
-    1 + msgs[1..]
-        .iter()
-        .take_while(|m| matches!(m, OrnoChatMessage::ToolResult { .. }))
-        .count()
 }
 
 #[cfg(test)]
