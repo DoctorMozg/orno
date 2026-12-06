@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use orno_core::events::Redactor;
-use orno_core::pipeline::schema::{SchemaDraft, resolve_schema_resource};
+use orno_core::pipeline::schema::{SchemaDraft, SchemaReferenceRegistry, resolve_schema_resource};
 use orno_core::pipeline::{McpServerConfig, PipelineSpec};
 use serde_json::{Map, Value};
 
@@ -275,6 +275,7 @@ fn mask_output_schema(redactor: &Redactor, schema: &mut Value) {
         redactor,
         aliases: &aliases,
         original: &original,
+        registry: SchemaReferenceRegistry::new(&original),
         resources: BTreeMap::new(),
         resource_uris: BTreeMap::new(),
         anchors: BTreeMap::new(),
@@ -406,9 +407,10 @@ struct SchemaMask<'a> {
     redactor: &'a Redactor,
     aliases: &'a BTreeMap<String, String>,
     original: &'a Value,
+    registry: Option<SchemaReferenceRegistry<'a>>,
     resources: BTreeMap<String, SchemaSite>,
     resource_uris: BTreeMap<String, String>,
-    anchors: BTreeMap<String, BTreeMap<String, Option<SchemaAnchor>>>,
+    anchors: BTreeMap<String, BTreeMap<String, SchemaAnchor>>,
     active: HashSet<String>,
 }
 
@@ -545,7 +547,7 @@ impl SchemaMask<'_> {
         }
         if let Some(anchors) = self.anchors.get(&site.resource_root) {
             for (name, anchor) in anchors {
-                if let Some(anchor) = anchor.as_ref().filter(|anchor| anchor.dynamic) {
+                if anchor.dynamic {
                     // An inner resource cannot override an anchor already in scope.
                     visit
                         .scope
@@ -583,27 +585,7 @@ impl SchemaMask<'_> {
         } else {
             parent.to_owned()
         };
-        for (name, dynamic) in schema_anchors(draft, schema) {
-            self.anchors
-                .entry(base.clone())
-                .or_default()
-                .entry(name.to_owned())
-                .and_modify(|target| {
-                    if let Some(anchor) = target {
-                        if anchor.path == path {
-                            anchor.dynamic |= dynamic;
-                        } else {
-                            *target = None;
-                        }
-                    }
-                })
-                .or_insert_with(|| {
-                    Some(SchemaAnchor {
-                        path: path.to_owned(),
-                        dynamic,
-                    })
-                });
-        }
+        self.register_anchors(path, schema, &base, draft);
         self.resources.insert(
             path.to_owned(),
             SchemaSite {
@@ -612,6 +594,26 @@ impl SchemaMask<'_> {
             },
         );
         draft
+    }
+
+    fn register_anchors(&mut self, path: &str, schema: &Value, base: &str, draft: SchemaDraft) {
+        let Some((registry, uri)) = self.registry.as_ref().zip(self.resource_uris.get(base)) else {
+            return;
+        };
+        for (name, dynamic) in schema_anchors(draft, schema) {
+            // A pointer can reach extension data without registering the anchors it contains.
+            if registry.contains_anchor(uri, name, schema) {
+                self.anchors
+                    .entry(base.to_owned())
+                    .or_default()
+                    .entry(name.to_owned())
+                    .and_modify(|anchor| anchor.dynamic |= dynamic)
+                    .or_insert_with(|| SchemaAnchor {
+                        path: path.to_owned(),
+                        dynamic,
+                    });
+            }
+        }
     }
 
     fn schema_at(&self, mut path: &str) -> Option<&SchemaSite> {
@@ -661,7 +663,7 @@ impl SchemaMask<'_> {
         } else if fragment.starts_with('/') {
             valid_pointer(fragment).then(|| format!("{base}{fragment}"))
         } else {
-            let anchor = self.anchors.get(base)?.get(fragment)?.as_ref()?;
+            let anchor = self.anchors.get(base)?.get(fragment)?;
             let target = if reference.kind == SchemaReferenceKind::Dynamic && anchor.dynamic {
                 reference
                     .source

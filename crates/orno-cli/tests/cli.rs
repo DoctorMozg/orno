@@ -899,6 +899,30 @@ fn plan_schema_preserves_dynamically_scoped_anchor_types() {
 }
 
 #[test]
+fn plan_schema_ignores_unregistered_dynamic_anchors_in_extensions() {
+    let schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://example.invalid/root.json",
+        "type": "object",
+        "properties": { "field": { "$ref": "#/x-hidden" } },
+        "x-hidden": {
+            "$defs": { "outer": { "$dynamicAnchor": "tag", "type": "string" } },
+            "$dynamicRef": "child.json#tag"
+        },
+        "$defs": {
+            "child": { "$id": "child.json", "$dynamicAnchor": "tag", "type": "number" }
+        }
+    });
+    for configured in [false, true] {
+        let plan = inspect_schema(&schema, "string", configured);
+        assert_eq!(plan["x-hidden"]["$defs"]["outer"]["type"], "***");
+        let plan = inspect_schema(&schema, "number", configured);
+        assert_eq!(plan["$defs"]["child"]["type"], "number");
+        assert_eq!(plan["x-hidden"]["$dynamicRef"], "child.json#tag");
+    }
+}
+
+#[test]
 fn plan_schema_masks_unused_recursive_resource_types() {
     for (keyword, outer_anchor, inner_anchor, displayed_type) in [
         ("$recursiveRef", true, true, "***"),

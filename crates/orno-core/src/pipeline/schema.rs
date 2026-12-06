@@ -30,6 +30,40 @@ pub fn resolve_schema_resource(base: Option<&str>, reference: &str) -> Option<St
     Some(resolved.borrow().strip_fragment().as_str().to_owned())
 }
 
+/// Local reference index for the same authored document used by schema validation.
+pub struct SchemaReferenceRegistry<'a>(jsonschema::Registry<'a>);
+
+impl<'a> SchemaReferenceRegistry<'a> {
+    /// Prepare a registry using the validator's default draft and base URI.
+    /// Preparation uses the registry's offline retriever.
+    #[must_use]
+    pub fn new(schema: &'a serde_json::Value) -> Option<Self> {
+        let draft = SchemaDraft::default().detect(schema);
+        let resource = draft.create_resource_ref(schema);
+        let base = jsonschema::uri::from_str(resource.id().unwrap_or("")).ok()?;
+        jsonschema::Registry::new()
+            .draft(draft)
+            .skip_ignored_conditionals()
+            .add(base.as_str(), resource)
+            .ok()?
+            .prepare()
+            .ok()
+            .map(Self)
+    }
+
+    /// Check whether a resource's named anchor resolves to this exact schema node.
+    #[must_use]
+    pub fn contains_anchor(&self, uri: &str, name: &str, schema: &serde_json::Value) -> bool {
+        let Ok(base) = jsonschema::uri::from_str(uri) else {
+            return false;
+        };
+        self.0
+            .resolver(base)
+            .lookup(&format!("#{name}"))
+            .is_ok_and(|resolved| std::ptr::eq(resolved.contents(), schema))
+    }
+}
+
 /// Named agent configuration. Called from `run()` as `ctx.agent.<name>` and
 /// delegated to through `subagent.<name>` entries in another agent's
 /// `allowed_tools`.
