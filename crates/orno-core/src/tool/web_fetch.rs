@@ -15,7 +15,7 @@ use super::net_guard::{
 };
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::{RecoverableKind, ToolError};
-use crate::middleware::privacy::{self, Boundary, Decision, Disposition, Payload};
+use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
 
 /// Cap on the number of redirects this client will follow. Lower than
 /// reqwest's default of 10 so a redirect-amplification chain does not
@@ -138,9 +138,11 @@ impl WebFetchHandler {
         target: &str,
         inv: &ToolInvocation<'_>,
     ) -> Result<(), Decision> {
-        let Some(middleware) = inv.middleware.filter(|policy| policy.pii.is_some()) else {
+        let pii = inv.middleware.filter(|policy| policy.pii.is_some());
+        let redactor = inv.redactor.filter(|redactor| !redactor.is_noop());
+        if pii.is_none() && redactor.is_none() {
             return Ok(());
-        };
+        }
         let normalized = reqwest::Url::parse(target).ok();
         let candidates = std::iter::once(target).chain(
             normalized
@@ -150,12 +152,22 @@ impl WebFetchHandler {
         );
         for candidate in candidates {
             for mut value in std::iter::once(candidate.to_owned()).chain(decode_target(candidate)) {
-                let decision = privacy::apply(
-                    Payload::Text(&mut value),
-                    Boundary::Identity,
-                    middleware,
-                    inv.redactor,
-                );
+                let decision = if let Some(middleware) = pii {
+                    privacy::apply(
+                        Payload::Text(&mut value),
+                        Boundary::Identity,
+                        middleware,
+                        redactor,
+                    )
+                } else if redactor.is_some_and(|redactor| redactor.redact(&value).as_ref() != value)
+                {
+                    Decision {
+                        disposition: Disposition::Blocked(BlockReason::Identity),
+                        rules: Vec::new(),
+                    }
+                } else {
+                    continue;
+                };
                 if matches!(decision.disposition, Disposition::Blocked(_)) {
                     tracing::warn!(?decision, "WebFetch target blocked by privacy policy");
                     return Err(decision);
@@ -753,6 +765,40 @@ mod tests {
             .mount(&server)
             .await;
         server
+    }
+
+    #[rstest]
+    #[case(REDIRECT_CANARY)]
+    #[case(ENCODED_REDIRECT_CANARY)]
+    #[tokio::test]
+    async fn review_regression_redirect_protects_secrets_with_pii_off(#[case] query: &str) {
+        use std::collections::BTreeMap;
+
+        let server = privacy_redirect_server(query, false).await;
+        let redactor = crate::events::Redactor::new(&BTreeMap::from([(
+            "FIXTURE_SECRET".to_owned(),
+            REDIRECT_CANARY.to_owned(),
+        )]));
+        let allowed = vec!["good.test".to_owned()];
+        let mut invocation = ToolInvocation::for_test("credential-only");
+        invocation.redactor = Some(&redactor);
+        invocation.domains = DomainRules {
+            allowed: &allowed,
+            blocked: &[],
+        };
+        let port = server.address().port();
+        let result = loopback_handler()
+            .invoke(
+                invocation,
+                json!({"url":format!("http://good.test:{port}/nested/start")}),
+            )
+            .await;
+        let requests = server.received_requests().await.unwrap();
+        let paths: Vec<_> = requests.iter().map(|request| request.url.path()).collect();
+        assert_eq!(paths, ["/nested/start"]);
+        let error = result.expect_err("configured secret must block the next request");
+        assert!(matches!(error, ToolError::PrivacyBlocked { .. }));
+        assert!(!error.to_string().contains(REDIRECT_CANARY));
     }
 
     fn privacy_redirect_request(pattern: &str) -> crate::agent::AgentRequest {

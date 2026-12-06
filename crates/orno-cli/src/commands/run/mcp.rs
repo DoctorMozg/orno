@@ -11,7 +11,7 @@ use async_trait::async_trait;
 
 use orno_core::McpError;
 use orno_core::events::{Event, EventSink, Redactor, RunFailure};
-use orno_core::mcp::{McpClient, McpTool, McpToolCallResult, RmcpClient};
+use orno_core::mcp::{McpClient, McpTool, McpToolCallResult, McpToolReply, RmcpClient};
 use orno_core::pipeline::McpServerConfig;
 use orno_core::tool::{McpToolHandler, McpToolHandlerConfig, ToolHandler};
 use serde_json::Value;
@@ -59,6 +59,17 @@ impl McpClient for SharedMcpClient {
     }
     async fn call_tool(&self, tool: &str, args: Value) -> Result<McpToolCallResult, McpError> {
         self.inner.lock().await.call_tool(tool, args).await
+    }
+    async fn call_tool_with_content(
+        &self,
+        tool: &str,
+        args: Value,
+    ) -> Result<McpToolReply, McpError> {
+        self.inner
+            .lock()
+            .await
+            .call_tool_with_content(tool, args)
+            .await
     }
     async fn shutdown(&mut self) -> Result<(), McpError> {
         self.inner.lock().await.shutdown().await

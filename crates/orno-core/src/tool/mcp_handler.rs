@@ -17,7 +17,7 @@ use crate::error::{McpError, RecoverableKind, ToolError};
 use crate::events::redactor::Keep;
 use crate::events::{Event, EventSink, Redactor};
 use crate::execution::render_error_chain;
-use crate::mcp::McpClient;
+use crate::mcp::{McpClient, McpToolCallResult, McpToolReply};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 
@@ -72,13 +72,13 @@ impl McpToolHandler {
             .redact_bounded(text, self.config.body_excerpt_max_bytes, Keep::Head)
     }
 
-    fn protect_text(
+    fn protect_payload(
         &self,
-        text: &mut String,
+        payload: Payload<'_>,
         middleware: &ResolvedMiddleware,
     ) -> Result<(), ToolError> {
         let decision = privacy::apply(
-            Payload::Text(text),
+            payload,
             Boundary::Content,
             middleware,
             Some(&self.config.redactor),
@@ -90,9 +90,59 @@ impl McpToolHandler {
         Ok(())
     }
 
+    fn protect_json_block(
+        &self,
+        text: &mut String,
+        middleware: &ResolvedMiddleware,
+    ) -> Result<Option<Value>, ToolError> {
+        let Ok(mut value) = serde_json::from_str(text) else {
+            return Ok(None);
+        };
+        self.protect_payload(Payload::Json(&mut value), middleware)?;
+        // The serialized value is the one the policy saw, even if the wire
+        // text had multiple occurrences of the same object key.
+        *text = value.to_string();
+        Ok(Some(value))
+    }
+
+    fn protect_reply(
+        &self,
+        mut reply: McpToolReply,
+        middleware: &ResolvedMiddleware,
+    ) -> Result<McpToolCallResult, ToolError> {
+        if let Some(value) = &mut reply.structured_content {
+            self.protect_payload(Payload::Json(value), middleware)?;
+        }
+
+        let mut has_structured_copy = false;
+        for block in &mut reply.text_blocks {
+            if let Some(value) = self.protect_json_block(block, middleware)?
+                && reply.structured_content.as_ref() == Some(&value)
+            {
+                has_structured_copy = true;
+            }
+        }
+        if let Some(value) = reply.structured_content
+            && !has_structured_copy
+        {
+            reply.text_blocks.push(value.to_string());
+        }
+
+        let mut content = reply.text_blocks.join("\n");
+        // Text recognizers also cover patterns spanning block boundaries.
+        self.protect_payload(Payload::Text(&mut content), middleware)?;
+        Ok(McpToolCallResult {
+            ok: reply.ok,
+            content,
+        })
+    }
+
     fn protect_error(&self, error: &mut McpError, middleware: &ResolvedMiddleware) {
         let protect = |text: &mut String| {
-            if self.protect_text(text, middleware).is_err() {
+            if self
+                .protect_payload(Payload::Text(text), middleware)
+                .is_err()
+            {
                 text.clear();
             }
         };
@@ -124,7 +174,11 @@ impl McpToolHandler {
             } => {
                 protect(server);
                 protect(tool);
-                protect(message);
+                if self.protect_json_block(message, middleware).is_ok() {
+                    protect(message);
+                } else {
+                    message.clear();
+                }
             },
         }
     }
@@ -200,15 +254,21 @@ impl ToolHandler for McpToolHandler {
             .await;
 
         let pii = inv.middleware.filter(|middleware| middleware.pii.is_some());
+        let result = if let Some(middleware) = pii {
+            self.client
+                .call_tool_with_content(&self.config.tool, args)
+                .await
+                .map(|reply| self.protect_reply(reply, middleware))
+        } else {
+            self.client.call_tool(&self.config.tool, args).await.map(Ok)
+        };
 
-        match self.client.call_tool(&self.config.tool, args).await {
-            Ok(mut result) => {
-                if let Some(middleware) = pii
-                    && let Err(error) = self.protect_text(&mut result.content, middleware)
-                {
-                    self.record_completion(&inv, false, "").await;
-                    return Err(error);
-                }
+        match result {
+            Ok(Err(error)) => {
+                self.record_completion(&inv, false, "").await;
+                Err(error)
+            },
+            Ok(Ok(result)) => {
                 self.record_completion(&inv, result.ok, &result.content)
                     .await;
                 if result.ok {
