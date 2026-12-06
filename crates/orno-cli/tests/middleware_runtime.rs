@@ -1753,7 +1753,7 @@ for line in sys.stdin:
                 blocks.append(json.dumps({"label":"safe earlier JSON neighbor"}))
             if mode in ("field_copies", "field_exact_copy", "field_json_error", "field_block_later_text"):
                 blocks.append(json.dumps(text_json))
-            if mode in ("field_split", "field_split_error"):
+            if mode in ("field_split", "field_split_error", "field_mixed_split"):
                 blocks.extend(json.dumps(text_json, indent=2).splitlines())
             result = {"content":[{"type":"text","text":block} for block in blocks],
                       "isError":mode in ("field_json_error", "field_structured_error", "field_split_error")}
@@ -4695,6 +4695,58 @@ fn mcp_reply_fields_protect_json_split_across_text_blocks() {
         assert_protected_mcp_reply_fields(&result, ok, &["text neighbor"], false);
         assert_mcp_reply_fields_blocked(mode);
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_checks_original_json_layout_before_rendering() {
+    for mode in ["field_split", "field_split_error", "field_json_error"] {
+        let original = run_mcp_reply_fields(mode, None);
+        original.require_success();
+        let excerpt = original.events("mcp_tool_call_completed")[0]["output_excerpt"]
+            .as_str()
+            .unwrap();
+        assert!(excerpt.contains(r#""private_id": "MCP_SYNTHETIC_TEXT_ID""#));
+        for action in ["block", "redact"] {
+            let pii = json!({"recognizers":[{
+                "id":"fixture_original_layout","kind":"regex","action":action,
+                "pattern": r#"(?m)(^  |\{)"private_id": "MCP_SYNTHETIC_TEXT_ID""#
+            }]});
+            let (result, _) = excerpted_mcp_run_with_cap(mode, None, Some(pii), false, 512);
+            result.require_privacy_failure();
+            assert_eq!(result.requests.len(), 1, "{mode} {action}");
+            let [completed]: [&Value; 1] =
+                result.events("mcp_tool_call_completed").try_into().unwrap();
+            assert_eq!(completed["call_id"], "mcp-call");
+            assert_eq!(completed["ok"], false);
+            assert_eq!(completed["output_excerpt"], "");
+            result.excludes(&["MCP_SYNTHETIC_TEXT_ID", "text neighbor"]);
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_keeps_safe_mixed_content_after_text_and_field_redaction() {
+    let pii = json!({
+        "fields":[{"id":"fixture_reply_id","pointer":"/private_id","action":"redact"}],
+        "recognizers":[{
+            "id":"fixture_mixed_prose","kind":"regex","action":"redact","pattern":"plain"
+        }]
+    });
+    let (result, _) = excerpted_mcp_run_with_cap("field_mixed_split", None, Some(pii), false, 512);
+    assert_protected_mcp_reply_fields(
+        &result,
+        true,
+        &["text neighbor", "structured neighbor"],
+        false,
+    );
+    let excerpt = result.events("mcp_tool_call_completed")[0]["output_excerpt"]
+        .as_str()
+        .unwrap();
+    assert!(excerpt.starts_with("[REDACTED:REGEX] neighbor\n"));
+    assert!(tool_result(&result.requests[1], "mcp-call").starts_with(excerpt));
+    result.excludes(&["plain neighbor"]);
 }
 
 #[test]
