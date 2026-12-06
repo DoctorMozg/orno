@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use async_trait::async_trait;
 
 use crate::error::TapeError;
-use crate::events::{Event, EventSink};
+use crate::events::{CallMetadata, Event, EventSink};
 use crate::util::TapeFile;
 
 use super::{CallEntry, CallResult, CallUsage, RunEventLine, TapeHeader, TapeLine, TapePhase};
@@ -41,6 +41,7 @@ impl std::fmt::Debug for TapeRecorder {
 /// What a finished call hands the recorder.
 pub(crate) struct FinishedCall {
     pub(crate) node_id: String,
+    pub(crate) metadata: CallMetadata,
     pub(crate) request_hash: String,
     pub(crate) failure: Option<NodeFailure>,
     pub(crate) result: CallResult,
@@ -79,6 +80,7 @@ impl TapeRecorder {
         let events = state.pending.remove(&call.node_id).unwrap_or_default();
         let entry = CallEntry {
             node_id: call.node_id,
+            metadata: call.metadata,
             request_hash: call.request_hash,
             failure: call.failure,
             result: call.result,

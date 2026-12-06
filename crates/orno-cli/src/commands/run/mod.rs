@@ -14,7 +14,7 @@ pub(crate) mod js;
 mod js_tape;
 mod mcp;
 pub(crate) mod secrets;
-mod transport;
+pub(super) mod transport;
 
 use std::path::PathBuf;
 
@@ -53,6 +53,8 @@ pub struct RunFlags {
     pub record: Option<PathBuf>,
     /// The recording to answer calls from before going live.
     pub resume: Option<PathBuf>,
+    /// Render progress on stderr.
+    pub progress: bool,
 }
 
 fn runner_config(flags: &RunFlags) -> RunnerConfig {

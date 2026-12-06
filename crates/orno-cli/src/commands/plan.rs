@@ -9,7 +9,8 @@ use super::script;
 /// runs of one pipeline print the same bytes.
 pub fn run(path: &Path, flags: &RunFlags) -> Result<()> {
     let spec = script::load_spec(path, flags)?;
-    let value = spec.to_plan_value().context("serializing the spec")?;
+    let mut value = spec.to_plan_value().context("serializing the spec")?;
+    value.sort_all_objects();
     let pretty = serde_json::to_string_pretty(&value).context("serializing the spec")?;
     println!("{pretty}");
     Ok(())

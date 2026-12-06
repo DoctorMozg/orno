@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::TapeError;
-use crate::events::{Event, NodeFailure};
+use crate::events::{CallMetadata, Event, NodeFailure};
 
 pub(crate) use recorder::FinishedCall;
 pub use recorder::TapeRecorder;
@@ -165,6 +165,8 @@ pub struct CallUsage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallEntry {
     pub node_id: String,
+    #[serde(flatten)]
+    pub metadata: CallMetadata,
     /// Hash of the request and of the declared config it ran under.
     pub request_hash: String,
     /// Why the node failed; `None` when it succeeded.

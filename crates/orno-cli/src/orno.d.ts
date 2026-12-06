@@ -7,8 +7,10 @@
 //   import { file, secret } from "orno";
 //   export const env = ["TICKET"];
 //   export const secrets = ["API_TOKEN"];
-//   export function plan(ctx: PlanContext): PlanSpec { ... }
-//   export async function run(ctx: RunContext) { ... }
+//   /** @param {PlanContext} ctx @returns {PlanSpec} */
+//   export function plan(ctx) { ... }
+//   /** @param {RunContext} ctx */
+//   export async function run(ctx) { ... }
 
 declare module "orno" {
   /** A reference to a secret declared in `export const secrets`. */
@@ -18,8 +20,8 @@ declare module "orno" {
   }
 
   /**
-   * Reads a UTF-8 text file. The path is relative to the pipeline file's
-   * directory and may not leave it. Call it inside `plan()`.
+   * Reads up to 4 MiB of UTF-8 text. The path resolves inside the entry
+   * script's directory. Available at module load, in `plan()`, and in `run()`.
    */
   export const file: {
     (path: string): string;
@@ -37,9 +39,8 @@ declare module "orno" {
   export function secret(name: string, options?: { prefix?: string }): SecretRef;
 
   /**
-   * Wraps untrusted text in a per-run random delimiter so the model can tell
-   * it from your instructions. `ctx.agent.<name>(prompt, { input })` does
-   * this for you.
+   * Marks untrusted text with a delimiter from the seeded random sequence.
+   * `ctx.agent.<name>(prompt, { input })` serializes and fences `input`.
    */
   export function fence(text: string): string;
 }
@@ -53,7 +54,14 @@ interface PlanContext {
   readonly run: { readonly id: string };
 }
 
-interface AgentCallOptions {
+interface CallMetadata {
+  /** Groups this call with other calls in the progress summary. */
+  phase?: string;
+  /** Display name for this call in progress, events, and recordings. */
+  label?: string;
+}
+
+interface AgentCallOptions extends CallMetadata {
   /** JSON-serializable data, appended to the prompt inside a fence. */
   input?: unknown;
   /** Wall-clock limit for this call, in seconds. */
@@ -62,7 +70,7 @@ interface AgentCallOptions {
   workspace?: Worktree;
 }
 
-interface CmdCallOptions {
+interface CmdCallOptions extends CallMetadata {
   stdin?: string;
   /** Extra environment for the child, on top of the command's own `env`. */
   env?: Record<string, string>;
@@ -71,14 +79,14 @@ interface CmdCallOptions {
   workspace?: Worktree;
 }
 
-interface WorktreeCreateOptions {
+interface WorktreeCreateOptions extends CallMetadata {
   /** One plain path component: letters, digits, `.`, `_`, `-`; no leading `-` or `.`. Unique within the run. */
   name: string;
   /** Any revision git resolves to a commit. Defaults to `"HEAD"`. */
   base?: string;
 }
 
-interface MergeOptions {
+interface MergeOptions extends CallMetadata {
   /**
    * Branch to advance, without `refs/heads/`. Must match a `git.merge_into`
    * glob, where `*` does not cross `/`: `orno/*` covers `orno/integrate`, not
@@ -276,9 +284,13 @@ interface AgentPolicy {
   sandbox?: SandboxSpec | null;
 }
 
+type AgentEffort = "NONE" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH" | "MAX";
+
 interface AgentConfig {
   model: string;
   provider: string;
+  /** Requested reasoning effort. Use an unsuffixed model ID when setting this field. */
+  effort?: AgentEffort | null;
   policy: AgentPolicy;
   system?: string | null;
   /**

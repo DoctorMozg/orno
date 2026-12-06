@@ -3,7 +3,9 @@ use std::sync::Arc;
 use orno_core::events::{Event, EventSink};
 
 pub mod completions;
+pub mod draft;
 pub mod plan;
+mod progress;
 pub mod replay;
 pub mod run;
 pub mod schema;

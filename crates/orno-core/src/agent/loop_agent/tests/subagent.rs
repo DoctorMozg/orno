@@ -6,7 +6,9 @@ use crate::agent::Agent;
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::error::AgentError;
 use crate::events::{BudgetKind, Event, EventSink, InMemorySink, Redactor};
-use crate::llm::{LlmResponse, LlmTransport, OrnoChatToolCall, Usage, dummy::ScriptedTransport};
+use crate::llm::{
+    Effort, LlmResponse, LlmTransport, OrnoChatToolCall, Usage, dummy::ScriptedTransport,
+};
 use crate::pipeline::{AgentConfig, AgentPolicy, OnHistoryOverflow, OnParseError};
 use crate::tool::ToolHandler;
 use std::sync::{Arc, Weak};
@@ -83,6 +85,7 @@ async fn subagent_depth_gate_denies_when_child_depth_exceeds_max_and_emits_event
 pub(super) fn child_agent_config() -> AgentConfig {
     AgentConfig {
         model: "gpt-5".into(),
+        effort: None,
         provider: "openai".into(),
         system: None,
         allowed_tools: Vec::new(),
@@ -624,7 +627,7 @@ fn child_with_roots(roots: Vec<std::path::PathBuf>) -> AgentConfig {
 }
 
 #[tokio::test]
-async fn child_gets_its_own_system_prompt_and_roots() {
+async fn child_gets_its_own_system_prompt_roots_and_effort() {
     let tmp = tempfile::TempDir::new().unwrap();
     std::fs::create_dir(tmp.path().join("sub")).unwrap();
     std::fs::write(tmp.path().join("sub/hello.txt"), "hello contents").unwrap();
@@ -636,14 +639,17 @@ async fn child_gets_its_own_system_prompt_and_roots() {
         text_response("child done"),
         text_response("parent done"),
     ]));
+    let mut child = child_with_roots(vec![root.join("sub")]);
+    child.effort = Some(Effort::High);
     let agent = agent_with_subagents(
         transport.clone(),
         Arc::new(InMemorySink::new()),
-        vec![("child", child_with_roots(vec![root.join("sub")]))],
+        vec![("child", child)],
         vec![Arc::new(crate::tool::ReadHandler)],
     );
 
     let mut req = request();
+    req.effort = Some(Effort::Low);
     req.policy.max_iterations = 3;
     req.policy.max_subagent_depth = 1;
     req.policy.roots = vec![root.clone()];
@@ -652,6 +658,15 @@ async fn child_gets_its_own_system_prompt_and_roots() {
     let out = agent.run("run_test", "n", req).await.expect("run succeeds");
 
     assert_eq!(out.content, "parent done");
+    assert_eq!(
+        transport.effort_seen(),
+        [
+            Some(Effort::Low),
+            Some(Effort::High),
+            Some(Effort::High),
+            Some(Effort::Low),
+        ]
+    );
     assert_eq!(
         transport.systems_seen()[1].as_deref(),
         Some("You are alpha"),

@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::BudgetScope;
 use crate::error::{NodeError, PipelineError};
-use crate::llm::EndpointOverride;
+use crate::llm::{Effort, EndpointOverride};
 use crate::pipeline::schema::{AgentConfig, AgentPolicy, Price};
 use crate::sandbox::SandboxSpec;
 
@@ -56,6 +56,9 @@ pub struct AgentNodeRequest {
     pub provider: String,
     /// Provider-side model identifier.
     pub model: String,
+    /// Reasoning effort from the agent configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
     /// Strictness knobs. Enforced inside the executor.
     pub policy: AgentPolicy,
     /// Tool allowlist. Names must match handlers registered on the
@@ -96,6 +99,7 @@ impl AgentNodeRequest {
             system: cfg.system.clone(),
             provider: cfg.provider.clone(),
             model: cfg.model.clone(),
+            effort: cfg.effort,
             policy: cfg.policy.clone(),
             allowed_tools: cfg.allowed_tools.clone(),
             output_schema: cfg.output_schema.clone().map(Box::new),

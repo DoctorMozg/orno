@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
-use orno_core::events::{EventSink, Redactor, StreamingSink};
+use orno_core::events::{Redactor, StreamingSink};
 use orno_core::execution::{
     OnMiss, ReplayTape, RunnerConfig, ScriptRunInputs, ScriptRunner, ScriptTape, TapePhase,
     digest_of,
@@ -21,6 +21,7 @@ use orno_core::node::NodeRegistry;
 use orno_core::pipeline::PipelineSpec;
 use serde_json::Value;
 
+use super::progress::with_progress;
 use super::run::js::finish_script_run;
 use super::script::{LoadedScript, load_script_recorded};
 
@@ -64,7 +65,7 @@ fn prepare(recording: &Path, script: Option<&Path>) -> Result<Prepared> {
     })
 }
 
-pub async fn run(recording: &Path, script: Option<&Path>) -> Result<()> {
+pub async fn run(recording: &Path, script: Option<&Path>, progress: bool) -> Result<()> {
     let mut signals = super::ShutdownSignals::install();
     let Prepared {
         tape,
@@ -75,7 +76,7 @@ pub async fn run(recording: &Path, script: Option<&Path>) -> Result<()> {
     let header = tape.header().clone();
 
     let streaming_sink = Arc::new(StreamingSink::stdout());
-    let sink: Arc<dyn EventSink> = streaming_sink.clone();
+    let sink = with_progress(streaming_sink.clone(), progress);
     for event in tape.run_events(TapePhase::Before) {
         sink.record(event.clone()).await;
     }

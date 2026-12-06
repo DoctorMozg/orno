@@ -34,7 +34,15 @@ Once the run has started, `run_finished` is emitted for every outcome above, inc
 | `1`       | The file is unreadable, an import is rejected, `plan()` threw or timed out, a declared `env` name has no value, or validation failed. Nothing is printed to stdout. |
 | `2`       | Usage error.                                                                                               |
 
-`validate` is a pre-flight check. Warnings print to stderr and do not change the exit code. It cannot see failures that only happen when the run starts: an unknown `provider`, file tools without `roots`, a missing `run` export, a missing secret value, a missing `bwrap`.
+`validate` checks that `run` is exported and validates agent configuration, including providers and file-tool roots. Warnings print to stderr and do not change the exit code. Missing runtime secret values or executables, such as `bwrap`, can still fail when the pipeline starts.
+
+## orno draft
+
+| Exit code | Condition |
+| --------- | --------- |
+| `0` | The validated draft was written. Stdout contains its path, attempt count, and plan. |
+| `1` | Drafting, validation, or publishing failed. The error goes to stderr. |
+| `2` | Usage error. |
 
 ## orno schema, types and completions
 

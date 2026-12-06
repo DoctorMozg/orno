@@ -4,7 +4,7 @@ use crate::error::LlmError;
 use crate::error::ToolError;
 use crate::events::{EventSink, Redactor};
 use crate::llm::LlmTransport;
-use crate::llm::{LlmRequest, LlmResponse, OrnoChatMessage};
+use crate::llm::{Effort, LlmRequest, LlmResponse, OrnoChatMessage};
 use crate::pipeline::{AgentPolicy, OnHistoryOverflow, OnParseError};
 use crate::tool::ToolHandler;
 use crate::tool::net_guard::HostResolver;
@@ -84,6 +84,7 @@ pub(super) fn request() -> AgentRequest {
         system: None,
         provider: Arc::from("openai"),
         model: Arc::from("gpt-5"),
+        effort: None,
         policy: policy(),
         allowed_tools: Vec::new(),
         depth: 0,
@@ -234,6 +235,7 @@ pub(super) struct RecordingScriptedTransport {
     pub(super) systems_seen: Mutex<Vec<Option<String>>>,
     pub(super) prompts_seen: Mutex<Vec<String>>,
     pub(super) tools_seen: Mutex<Vec<Vec<String>>>,
+    effort_seen: Mutex<Vec<Option<Effort>>>,
 }
 
 impl RecordingScriptedTransport {
@@ -245,6 +247,7 @@ impl RecordingScriptedTransport {
             systems_seen: Mutex::new(Vec::new()),
             prompts_seen: Mutex::new(Vec::new()),
             tools_seen: Mutex::new(Vec::new()),
+            effort_seen: Mutex::new(Vec::new()),
         }
     }
 
@@ -283,6 +286,13 @@ impl RecordingScriptedTransport {
             .expect("RecordingScriptedTransport mutex poisoned")
             .clone()
     }
+
+    pub(super) fn effort_seen(&self) -> Vec<Option<Effort>> {
+        self.effort_seen
+            .lock()
+            .expect("RecordingScriptedTransport mutex poisoned")
+            .clone()
+    }
 }
 
 #[async_trait]
@@ -292,6 +302,10 @@ impl LlmTransport for RecordingScriptedTransport {
             .lock()
             .expect("RecordingScriptedTransport mutex poisoned")
             .push(req.max_tokens);
+        self.effort_seen
+            .lock()
+            .expect("RecordingScriptedTransport mutex poisoned")
+            .push(req.effort);
         self.systems_seen
             .lock()
             .expect("RecordingScriptedTransport mutex poisoned")

@@ -11,6 +11,7 @@ use crate::llm::{LlmRequest, LlmResponse, LlmTransport, Usage};
 use crate::node::agent::AgentExecutor;
 use crate::node::shell::ShellExecutor;
 use crate::script::ScriptLimits;
+use crate::tool::SubagentHandler;
 
 type Reply = Box<dyn Fn(&LlmRequest) -> Result<LlmResponse, LlmError> + Send + Sync>;
 
@@ -182,18 +183,26 @@ fn test_registry(
     } else {
         Vec::new()
     };
-    registry.register(
-        "agent",
-        Arc::new(AgentExecutor::from_agent(Arc::new(LoopAgent::new(
-            LoopAgentConfig {
-                transport,
-                sink: Arc::clone(sink),
-                redactor: Arc::new(Redactor::default()),
-                body_excerpt_max_bytes: 2048,
-                tools,
-            },
-        )))),
-    );
+    let agent = Arc::new_cyclic(|parent| {
+        let mut tools = tools;
+        for (name, config) in &spec.agents {
+            tools.push(Arc::new(SubagentHandler::new(
+                format!("subagent.{name}"),
+                name.clone(),
+                config.clone(),
+                parent.clone(),
+                sink.clone(),
+            )));
+        }
+        LoopAgent::new(LoopAgentConfig {
+            transport,
+            sink: Arc::clone(sink),
+            redactor: Arc::new(Redactor::default()),
+            body_excerpt_max_bytes: 2048,
+            tools,
+        })
+    });
+    registry.register("agent", Arc::new(AgentExecutor::from_agent(agent)));
     if let Some(repo) = setup.repo.clone() {
         let worktrees = Arc::new(crate::node::worktree::WorktreeExecutor::new(
             repo,
@@ -270,6 +279,7 @@ fn normalized(sink: &InMemorySink, script: &Script) -> Vec<Value> {
         .map(|envelope| {
             let mut value = serde_json::to_value(envelope).expect("envelope serializes");
             value["timestamp"] = json!("<timestamp>");
+            value.sort_all_objects();
             let text = value.to_string().replace(&dir, "<dir>");
             serde_json::from_str(&text).expect("still JSON")
         })
