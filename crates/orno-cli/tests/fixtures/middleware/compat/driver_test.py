@@ -150,6 +150,25 @@ class EvidenceTests(unittest.TestCase):
                     self.assertEqual(request_status(server.url, "POST", path, body), 200)
                     self.assertEqual(len(server.requests), 2)
 
+    def test_evidence_requires_exact_assertion_and_source_line(self) -> None:
+        for dialect, path in DRIVER["ROUTES"].items():
+            with self.subTest(dialect=dialect), TemporaryDirectory() as temporary:
+                with DRIVER["upstream"](dialect, Path(temporary) / "fixture.txt") as server:
+                    self.assertEqual(request_status(server.url, "POST", path, first_turn(dialect)), 200)
+                    assertion = DRIVER["EVIDENCE"]
+                    for text in (
+                        f"{assertion} fixture.rs:170",
+                        f"{assertion} wrong-fixture.rs:17",
+                        f"{assertion}0 fixture.rs:17",
+                        f"wrong-{assertion} fixture.rs:17",
+                    ):
+                        body = tool_turn(dialect, DRIVER["CALL_ID"], text)
+                        self.assertEqual(request_status(server.url, "POST", path, body), 400)
+                    self.assertEqual(server.errors, ["missing_evidence"] * 4)
+                    self.assertEqual(len(server.requests), 1)
+                    body = tool_turn(dialect, DRIVER["CALL_ID"], f"({assertion}) at fixture.rs:17:4.")
+                    self.assertEqual(request_status(server.url, "POST", path, body), 200)
+
     def test_incomplete_current_turn_keeps_positive_wire_observation(self) -> None:
         def truncated_cli(orno: Path, dialect: str, base_url: str, root: Path) -> None:
             self.assertEqual(request_status(base_url, "POST", OPENAI_ROUTE, first_turn()), 200)

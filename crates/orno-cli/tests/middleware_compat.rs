@@ -76,7 +76,8 @@ fn assert_direct_contract(rows: &[Value]) {
                 "wrong_call_id",
                 "missing_evidence",
                 "retrieval_marker_or_callback",
-                "evidence_in_metadata"
+                "evidence_in_metadata",
+                "wrong_source_line"
             ])
         );
     }

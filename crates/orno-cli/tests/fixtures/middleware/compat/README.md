@@ -10,9 +10,9 @@ non-streaming mode. It sends a `Read` call, then checks that the next request
 contains the matching tool-call ID and carries the assertion and source location
 in the result text before returning the final answer. It checks the exact tool
 surface, rejects known retrieval markers, and exercises negative controls for
-a wrong result ID, missing evidence, evidence present only in metadata, and a
-recall pointer. Per-turn and total usage are synthetic provider counters used to
-verify propagation.
+a wrong result ID, missing evidence, evidence present only in metadata, a wrong
+source line, and a recall pointer. Per-turn and total usage are synthetic
+provider counters used to verify propagation.
 
 ## Opt-in execution
 

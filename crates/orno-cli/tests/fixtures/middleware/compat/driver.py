@@ -30,6 +30,9 @@ MAX_REQUEST_BYTES = 262_144
 MAX_CHUNK_FRAMING_BYTES = 65_536
 PRESIDIO_EMAIL = "fixture-owner@example.com"
 EVIDENCE = "fixture-check-ID-17"
+SOURCE_LOCATION = "fixture.rs:17"
+EVIDENCE_TOKEN = re.compile(rf"(?<![\w-]){re.escape(EVIDENCE)}(?![\w-])")
+SOURCE_LOCATION_TOKEN = re.compile(rf"(?<![\w./\\-]){re.escape(SOURCE_LOCATION)}(?![\w/\\-]|\.\d)")
 ANSWER = "fixture-accepted"
 ROUTES = {"openai": "/v1/chat/completions", "anthropic": "/v1/messages"}
 MODELS = {"openai": "gpt-4o-mini", "anthropic": "claude-sonnet-4-20250514"}
@@ -130,7 +133,10 @@ def check_turn(dialect: str, body: Json, turn: int) -> None:
         return
     require(turn == 1, "unexpected_request_count")
     result = tool_result_text(result_for_call(dialect, body, CALL_ID)["content"])
-    require(EVIDENCE in result and "fixture.rs:17" in result, "missing_evidence")
+    require(
+        EVIDENCE_TOKEN.search(result) is not None and SOURCE_LOCATION_TOKEN.search(result) is not None,
+        "missing_evidence",
+    )
 
 
 def check_negative_controls(dialect: str, body: Json) -> list[str]:
@@ -143,13 +149,15 @@ def check_negative_controls(dialect: str, body: Json) -> list[str]:
     recall["messages"].append({"role": "user", "content": "[REF:fixture]"})
     metadata = copy.deepcopy(body)
     result_for_call(dialect, metadata, CALL_ID)["content"] = [
-        {"type": "text", "text": "", "extra": f"{EVIDENCE} fixture.rs:17"}
+        {"type": "text", "text": "", "extra": f"{EVIDENCE} {SOURCE_LOCATION}"}
     ]
+    wrong_location = json.loads(json.dumps(body).replace(SOURCE_LOCATION, f"{SOURCE_LOCATION}0"))
     controls = (
         ("wrong_call_id", "wrong_call_id", wrong_id),
         ("missing_evidence", "missing_evidence", missing),
         ("retrieval_marker_or_callback", "retrieval_marker_or_callback", recall),
         ("evidence_in_metadata", "missing_evidence", metadata),
+        ("wrong_source_line", "missing_evidence", wrong_location),
     )
     for _, expected, changed in controls:
         try:
@@ -411,7 +419,7 @@ def assert_wire(orno: Path, tool: str, dialect: str, binary: str | None, root: P
     fixture = root / "tool-output.txt"
     fixture.write_text(
         "unchanged repeated synthetic debug line\n" * 140
-        + f"assertion {EVIDENCE} failed at fixture.rs:17\nowner={EMAIL}\n"
+        + f"assertion {EVIDENCE} failed at {SOURCE_LOCATION}\nowner={EMAIL}\n"
         + "control=not-an-email\n",
         encoding="utf-8",
     )
