@@ -169,6 +169,13 @@ fn is_routine_log(line: &str) -> bool {
         .iter()
         .any(|label| level.eq_ignore_ascii_case(label))
         && !has_diagnostic(message)
+        && !message.split_ascii_whitespace().any(|word| {
+            let token = word.trim_matches(|ch: char| ch.is_ascii_punctuation());
+            token.len() == 3
+                && token
+                    .parse::<u16>()
+                    .is_ok_and(|code| (400..600).contains(&code))
+        })
 }
 
 fn log_entry(line: &str) -> Option<(&str, &str)> {
@@ -179,25 +186,30 @@ fn log_entry(line: &str) -> Option<(&str, &str)> {
     ]
     .iter()
     .any(|label| level.eq_ignore_ascii_case(label));
-    // A mapping key can itself begin with a log level.
+    // A mapping key or delimited row can itself begin with a log level.
     (known_level
         && !message.is_empty()
         && !message.ends_with(':')
         && !message.contains(": ")
-        && !message.contains(":\t"))
+        && !line.contains([',', ';', '\t', '|']))
     .then_some((level, message))
 }
 
 fn has_failure_field(value: &Value) -> bool {
     match value {
         Value::Object(fields) => fields.iter().any(|(key, value)| {
-            let code = || value.as_i64().or_else(|| value.as_str()?.parse().ok());
-            let failure = match key.to_ascii_lowercase().as_str() {
-                "status" | "status_code" | "http_status" | "http_status_code" => {
-                    code().is_some_and(|status| (400..600).contains(&status))
+            let code = || {
+                value
+                    .as_f64()
+                    .or_else(|| value.as_str()?.trim().parse().ok())
+            };
+            let normalized = key.replace(['_', '-'], "").to_ascii_lowercase();
+            let failure = match normalized.as_str() {
+                "status" | "statuscode" | "httpstatus" | "httpstatuscode" | "code" => {
+                    code().is_some_and(|status| (400.0..600.0).contains(&status))
                 },
-                "exit_status" | "exit_code" | "exitcode" | "signal" => {
-                    !value.is_null() && code() != Some(0)
+                "exitstatus" | "exitcode" | "returncode" | "signal" => {
+                    !value.is_null() && code() != Some(0.0)
                 },
                 _ => false,
             };
@@ -384,13 +396,40 @@ mod tests {
         let message = "Service unavailable while contacting upstream";
         for diagnostic in [
             json!({"message": message, "status": 503}),
+            json!({"message": message, "statusCode": 503}),
+            json!({"message": message, "status": 503.0}),
             json!({"message": message, "response": {"http_status": "429"}}),
             json!({"message": "worker stopped during the scheduler checkpoint", "exit_status": 17}),
+            json!({"message": "worker stopped during the scheduler checkpoint", "returncode": 17}),
             json!({"message": "queue dropped", "severity": "critical"}),
         ] {
             let data = vec![diagnostic; 4];
             let original = serde_json::to_string(&data).unwrap();
             assert_eq!(compress(&original), original);
+        }
+        let http_log = "INFO HTTP 503 Service unavailable while contacting upstream\n".repeat(4);
+        assert_eq!(compress(&http_log), http_log);
+    }
+
+    #[test]
+    fn keeps_delimited_tool_exports_verbatim() {
+        for separator in [',', ';', '\t', '|'] {
+            let rows =
+                format!("INFO worker availability{separator}waiting for allocated capacity\n")
+                    .repeat(4);
+            let mut request = request(vec![
+                OrnoChatMessage::ToolCalls {
+                    calls: vec![OrnoChatToolCall {
+                        call_id: "export".into(),
+                        fn_name: "mcp_fixture_export".into(),
+                        fn_arguments: json!({}),
+                    }],
+                },
+                result("export", rows),
+            ]);
+            let original = serde_json::to_vec(&request).unwrap();
+            assert_eq!(apply(&mut request, CompressionSettings {}, 0), 0);
+            assert_eq!(serde_json::to_vec(&request).unwrap(), original);
         }
     }
 
