@@ -6,6 +6,7 @@
 //! are arbitrary programs that may mutate files and issue network calls; orno
 //! cannot inspect their internals at load time.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -19,7 +20,7 @@ use crate::events::{Event, EventSink, Redactor};
 use crate::execution::render_error_chain;
 use crate::mcp::{McpClient, McpToolCallResult, McpToolReply};
 use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
+use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
 
 /// Static metadata for one MCP tool. Grouped so `McpToolHandler::new` stays
 /// under the project's four-parameter threshold (clippy.toml §too-many-arguments).
@@ -132,34 +133,19 @@ impl McpToolHandler {
         let mut content = original.clone();
         self.protect_payload(Payload::Text(&mut content), middleware)?;
         let parts = text_parts(&reply.text_blocks, &original);
-        let has_json = parts.iter().any(|(_, value)| value.is_some());
+        let json_values = parts.iter().filter_map(|(_, value)| value.as_ref());
+        let has_json = json_values.clone().next().is_some();
         let mut has_structured_copy = false;
         if has_json {
-            let mut rendered_parts = if parts.len() == 1 {
-                vec![std::mem::take(&mut content)]
-            } else {
-                // Keep the edits from the whole-text scan. Re-running rules
-                // on isolated parts would change the meaning of anchors.
-                if content.matches('\n').count() != original.matches('\n').count() {
-                    return Err(self.malformed_payload(middleware));
-                }
-                let mut lines = content.split('\n');
-                parts
-                    .iter()
-                    .map(|(raw, _)| {
-                        let count = raw.split('\n').count();
-                        lines.by_ref().take(count).collect::<Vec<_>>().join("\n")
-                    })
-                    .collect()
-            };
-            for ((_, original), text) in parts.into_iter().zip(&mut rendered_parts) {
-                if let Some(original) = original {
-                    let value = self.protect_json_block(&original, text, middleware)?;
-                    has_structured_copy |= original_structured.as_ref() == Some(&original)
-                        || reply.structured_content.as_ref() == Some(&value);
-                }
+            let ranges = json_ranges(&parts, &original, &content)
+                .ok_or_else(|| self.malformed_payload(middleware))?;
+            for (range, original) in ranges.into_iter().rev().zip(json_values.rev()) {
+                let mut text = content[range.clone()].to_owned();
+                let value = self.protect_json_block(original, &mut text, middleware)?;
+                has_structured_copy |= original_structured.as_ref() == Some(original)
+                    || reply.structured_content.as_ref() == Some(&value);
+                content.replace_range(range, &text);
             }
-            content = rendered_parts.join("\n");
         }
         let has_structured_content = reply.structured_content.is_some();
         if let Some(value) = reply.structured_content
@@ -178,39 +164,13 @@ impl McpToolHandler {
         if let Some(rendered) = rendered_json
             && rendered != content
         {
-            self.check_rendered_json(&rendered, &content, middleware)?;
+            check_rendered_json(&rendered, &content, middleware, &self.config.redactor)
+                .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
         }
         Ok(McpToolCallResult {
             ok: reply.ok,
             content,
         })
-    }
-
-    fn check_rendered_json(
-        &self,
-        rendered: &str,
-        protected: &str,
-        middleware: &ResolvedMiddleware,
-    ) -> Result<(), ToolError> {
-        let original_lines = rendered.split('\n');
-        let protected_lines = protected.split('\n');
-        // Compact JSON occupies one line. Redaction markers never introduce
-        // line breaks, so equal line counts retain each document's boundary.
-        if original_lines.clone().count() != protected_lines.clone().count() {
-            return Err(self.malformed_payload(middleware));
-        }
-        for (original, candidate) in original_lines.zip(protected_lines) {
-            if original != candidate
-                && let Ok(value) = serde_json::from_str(original)
-            {
-                let mut checked = candidate.to_owned();
-                self.protect_json_block(&value, &mut checked, middleware)?;
-                if checked != candidate {
-                    return Err(self.malformed_payload(middleware));
-                }
-            }
-        }
-        Ok(())
     }
 
     fn protect_error(
@@ -292,6 +252,112 @@ impl McpToolHandler {
             sink,
         }
     }
+}
+
+/// Validate a text rewrite of an already-protected MCP rendering.
+pub(crate) fn check_rendered_json(
+    rendered: &str,
+    protected: &str,
+    middleware: &ResolvedMiddleware,
+    redactor: &Redactor,
+) -> Result<(), Decision> {
+    let original_lines = rendered.split('\n');
+    let protected_lines = protected.split('\n');
+    let malformed = || Decision {
+        disposition: Disposition::Blocked(BlockReason::Malformed),
+        rules: Vec::new(),
+    };
+    // Compact JSON occupies one line. Redaction markers never introduce
+    // line breaks, so equal line counts retain each document's boundary.
+    if original_lines.clone().count() != protected_lines.clone().count() {
+        let documents = original_lines.filter(|line| serde_json::from_str::<Value>(line).is_ok());
+        return unchanged_json_ranges(documents, protected)
+            .map(|_| ())
+            .ok_or_else(malformed);
+    }
+    for (original, candidate) in original_lines.zip(protected_lines) {
+        if original == candidate {
+            continue;
+        }
+        let Ok(original) = serde_json::from_str(original) else {
+            continue;
+        };
+        let mut value = serde_json::from_str(candidate).map_err(|_| malformed())?;
+        if !same_json_shape(&original, &value) {
+            return Err(malformed());
+        }
+        let mut decision = privacy::apply(
+            Payload::Json(&mut value),
+            Boundary::Content,
+            middleware,
+            Some(redactor),
+        );
+        if matches!(decision.disposition, Disposition::Blocked(_)) {
+            return Err(decision);
+        }
+        let canonical = value.to_string();
+        if decision.disposition == Disposition::Redacted || canonical != candidate {
+            decision.disposition = Disposition::Blocked(BlockReason::Unstable);
+            return Err(decision);
+        }
+    }
+    Ok(())
+}
+
+fn json_ranges(
+    parts: &[(&str, Option<Value>)],
+    original: &str,
+    protected: &str,
+) -> Option<Vec<Range<usize>>> {
+    if parts.len() == 1 {
+        return Some(std::iter::once(0..protected.len()).collect());
+    }
+    if original.matches('\n').count() != protected.matches('\n').count() {
+        let documents = parts
+            .iter()
+            .filter_map(|(raw, value)| value.as_ref().map(|_| *raw));
+        return unchanged_json_ranges(documents, protected);
+    }
+
+    // Keep the whole-reply edits rather than re-evaluating anchored rules
+    // on slices. Equal line counts let us reuse the original part boundaries.
+    let mut start = 0;
+    let mut boundaries = protected.match_indices('\n').map(|(index, _)| index);
+    let mut ranges = Vec::new();
+    for (raw, value) in parts {
+        let end = boundaries
+            .nth(raw.matches('\n').count())
+            .unwrap_or(protected.len());
+        if value.is_some() {
+            ranges.push(start..end);
+        }
+        start = end + 1;
+    }
+    Some(ranges)
+}
+
+fn unchanged_json_ranges<'a>(
+    documents: impl Iterator<Item = &'a str>,
+    protected: &str,
+) -> Option<Vec<Range<usize>>> {
+    // When prose loses a newline, keep JSON only if its original documents
+    // still appear byte for byte, in order, at complete line boundaries.
+    let mut cursor = 0;
+    documents
+        .map(|document| {
+            let range = protected[cursor..]
+                .match_indices(document)
+                .map(|(index, _)| cursor + index)
+                .map(|start| start..start + document.len())
+                .find(|range| {
+                    (range.start == 0 || protected.as_bytes()[range.start - 1] == b'\n')
+                        && (range.end == protected.len()
+                            || protected.as_bytes()[range.end] == b'\n')
+                })?;
+            cursor = range.end;
+            Some(range)
+        })
+        .collect()
 }
 
 fn same_json_shape(original: &Value, candidate: &Value) -> bool {

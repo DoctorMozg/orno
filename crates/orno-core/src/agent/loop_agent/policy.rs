@@ -5,12 +5,13 @@
 
 use serde_json::Value;
 
-use crate::error::{AgentError, ToolError};
+use crate::error::{AgentError, RecoverableKind, ToolError};
 use crate::events::Event;
 use crate::llm::OrnoChatToolCall;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::pipeline::{AgentPolicy, OnParseError};
+use crate::tool::mcp_handler::check_rendered_json;
 use crate::tool::net_guard::{DomainRules, DomainVerdict, is_blocked_ip, literal_ip};
 use crate::tool::{JAILED_BUILTINS, ToolEffect, ToolHandler, ToolInvocation, WebFetchHandler};
 
@@ -20,6 +21,7 @@ use super::{LoopAgent, SUBAGENT_PREFIX};
 /// value under one of them is gated whatever its scheme, so `file://`
 /// is denied rather than ignored.
 const URL_KEYS: [&str; 5] = ["url", "endpoint", "uri", "target", "link"];
+const TOOL_ERROR_PREFIX: &str = "error: ";
 
 /// Every http(s) URL in a tool call's arguments, at any nesting depth,
 /// so a tool that hides its destination under an unexpected key or
@@ -161,25 +163,50 @@ fn effect_denial(effect: ToolEffect, policy: &AgentPolicy) -> Option<&'static st
     }
 }
 
-/// Tool-result text for a recoverable failure. The caller's redaction
-/// pass runs on it like on any other tool output.
-fn recoverable_feedback(tool: &str, err: &ToolError) -> String {
-    let kind = match err {
-        ToolError::Recoverable { kind, .. } => kind.to_string(),
-        _ => "not_implemented".to_string(),
-    };
-    // The message can echo user data, so only the kind is logged.
-    tracing::warn!(tool.name = %tool, error.kind = %kind, "tool failed; feeding the error back to the model");
-    match err {
-        ToolError::Recoverable { message, .. } => format!("error: {message}"),
-        ToolError::NotImplemented { name, feature } => {
-            format!("error: tool `{name}` not yet implemented: {feature}")
-        },
-        other => format!("error: {other}"),
-    }
-}
-
 impl LoopAgent {
+    fn recoverable_feedback(
+        &self,
+        call: &ToolCall<'_>,
+        err: &ToolError,
+    ) -> Result<String, AgentError> {
+        let tool = call.handler.name();
+        let kind = match err {
+            ToolError::Recoverable { kind, .. } => kind.to_string(),
+            _ => "not_implemented".to_string(),
+        };
+        // The message can echo user data, so only the kind is logged.
+        tracing::warn!(tool.name = %tool, error.kind = %kind, "tool failed; feeding the error back to the model");
+        let mut feedback = match err {
+            ToolError::Recoverable { message, .. } => format!("{TOOL_ERROR_PREFIX}{message}"),
+            ToolError::NotImplemented { name, feature } => {
+                format!("error: tool `{name}` not yet implemented: {feature}")
+            },
+            other => format!("error: {other}"),
+        };
+        if call.middleware.pii.is_some()
+            && tool.starts_with("mcp.")
+            && let ToolError::Recoverable {
+                kind: RecoverableKind::ToolReported,
+                message,
+                ..
+            } = err
+        {
+            // The error prefix can introduce a match that was absent
+            // when the MCP handler checked its structured reply.
+            self.protect_text(call.middleware, &mut feedback)?;
+            if !feedback.ends_with(message) {
+                check_rendered_json(
+                    message,
+                    feedback.strip_prefix(TOOL_ERROR_PREFIX).unwrap_or_default(),
+                    call.middleware,
+                    &self.config.redactor,
+                )
+                .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
+            }
+        }
+        Ok(feedback)
+    }
+
     /// Emit the ordinary policy denial using the declared tool name.
     async fn deny(&self, inv: &ToolInvocation<'_>, declared: &str, reason: &str) -> String {
         self.config
@@ -307,7 +334,7 @@ impl LoopAgent {
                 candidate
             })
             .filter(|candidate| candidate != args);
-        if !pii && !mcp && secret_candidate.is_none() {
+        if !pii && secret_candidate.is_none() {
             return Ok(());
         }
 
@@ -396,7 +423,7 @@ impl LoopAgent {
             Err(ToolError::PrivacyBlocked { decision }) => {
                 Err(AgentError::PrivacyBlocked { decision })
             },
-            Err(err) if err.is_recoverable() => Ok(recoverable_feedback(name, &err)),
+            Err(err) if err.is_recoverable() => self.recoverable_feedback(call, &err),
             Err(source) => {
                 let source = if let ToolError::Denied { reason } = source {
                     let reason = self.safe_diagnostic(call.middleware, &reason);
