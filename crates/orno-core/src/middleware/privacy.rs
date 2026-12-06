@@ -1,11 +1,19 @@
-//! Local privacy settings and bounded rule validation.
+//! Bounded local privacy evaluation and policy validation.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Range;
+use std::sync::LazyLock;
 
 use regex::{Regex, RegexBuilder};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::ResolvedMiddleware;
+use crate::events::Redactor;
 
 const MAX_RULES_PER_KIND: usize = 64;
 const MAX_ID_BYTES: usize = 64;
@@ -97,11 +105,15 @@ impl fmt::Debug for PiiSettings {
 
 impl PiiSettings {
     pub(super) fn validate(&self, path: &str, errors: &mut Vec<String>) {
+        self.compile_recognizers(path, errors);
+    }
+
+    fn compile_recognizers(&self, path: &str, errors: &mut Vec<String>) -> Vec<TextRule<'_>> {
         if self.fields.len() > MAX_RULES_PER_KIND || self.recognizers.len() > MAX_RULES_PER_KIND {
             errors.push(format!(
                 "{path} allows at most {MAX_RULES_PER_KIND} rules of each kind"
             ));
-            return;
+            return Vec::new();
         }
 
         let mut ids = BTreeSet::new();
@@ -114,15 +126,30 @@ impl PiiSettings {
                 ));
             }
         }
+        let mut compiled = Vec::with_capacity(self.recognizers.len());
         for (index, recognizer) in self.recognizers.iter().enumerate() {
             let site = format!("{path}.recognizers[{index}]");
             validate_id(recognizer.id(), &site, &mut ids, errors);
-            if let Recognizer::Regex { pattern, .. } = recognizer
-                && let Err(reason) = compile_regex(pattern)
-            {
-                errors.push(format!("{site}.pattern {reason}"));
-            }
+            let (action, pattern) = match recognizer {
+                Recognizer::Email { action, .. } => (*action, TextPattern::Email),
+                Recognizer::Luhn { action, .. } => (*action, TextPattern::Luhn),
+                Recognizer::Regex {
+                    action, pattern, ..
+                } => match compile_regex(pattern) {
+                    Ok(regex) => (*action, TextPattern::Custom(regex)),
+                    Err(reason) => {
+                        errors.push(format!("{site}.pattern {reason}"));
+                        continue;
+                    },
+                },
+            };
+            compiled.push(TextRule {
+                id: recognizer.id(),
+                action,
+                pattern,
+            });
         }
+        compiled
     }
 }
 
@@ -177,4 +204,1055 @@ pub fn compile_regex(pattern: &str) -> Result<Regex, &'static str> {
         return Err("must not match empty input");
     }
     Ok(regex)
+}
+
+/// Version of privacy evaluation for configured replay identity.
+pub const ALGORITHM_VERSION: u32 = 1;
+
+const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
+const MAX_JSON_NODES: usize = 64 * 1024;
+const MAX_JSON_DEPTH: usize = 64;
+const MAX_MATCHES: usize = 4096;
+// One find can scan the remaining input. Charge that upper bound for each call
+// so repeated searches with custom patterns cannot turn into unbounded rescans.
+const MAX_CUSTOM_SEARCH_BYTES: usize = 128 * 1024 * 1024;
+
+static EMAIL_CANDIDATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[A-Za-z0-9.!#$%&'*+^_`{|}~-]+@[A-Za-z0-9_.@-]+")
+        .expect("fixed email candidate pattern")
+});
+static LUHN_CANDIDATE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[0-9](?:[ -]?[0-9])*").expect("fixed Luhn candidate pattern"));
+static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\[REDACTED:(?:FIELD|EMAIL|LUHN|REGEX)\]").expect("fixed placeholder pattern")
+});
+
+/// A complete payload, or a source the caller could not safely inspect.
+/// Pass structured data as JSON and classify parse failures as `Malformed`.
+#[non_exhaustive]
+pub enum Payload<'a> {
+    Json(&'a mut Value),
+    Text(&'a mut String),
+    Incomplete,
+    Malformed,
+}
+
+/// Constraints at the sink. Use `Identity` for a standalone target, command,
+/// protocol identifier or schema. Structured callers can protect subtrees
+/// with RFC 6901 pointers and supply a boolean schema check without diagnostics.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub enum Boundary<'a> {
+    Content,
+    Identity,
+    Structured {
+        protected: &'a [&'a str],
+        is_valid: &'a dyn Fn(&Value) -> bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum EntityType {
+    Field,
+    Email,
+    Luhn,
+    Regex,
+}
+
+impl EntityType {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Field => "[REDACTED:FIELD]",
+            Self::Email => "[REDACTED:EMAIL]",
+            Self::Luhn => "[REDACTED:LUHN]",
+            Self::Regex => "[REDACTED:REGEX]",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RuleCount {
+    pub rule_id: String,
+    pub entity: EntityType,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum BlockReason {
+    Rule,
+    Identity,
+    RequiredType,
+    Schema,
+    Incomplete,
+    Malformed,
+    InvalidPolicy,
+    Limit,
+    Unstable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Disposition {
+    Unchanged,
+    Redacted,
+    Blocked(BlockReason),
+}
+
+/// Safe to log or serialize. Counts are per rule on the original payload,
+/// sorted by ID, including overlaps. Limit errors carry no partial counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Decision {
+    pub disposition: Disposition,
+    pub rules: Vec<RuleCount>,
+}
+
+/// Evaluate locally and commit a replacement only when every check passes.
+/// With PII disabled, leave the payload alone so callers can keep their
+/// existing secret handling. With PII enabled, pass the optional secret
+/// redactor here and use the resulting payload only on an allowed decision.
+/// Apply before excerpting or formatting values for a sink.
+#[must_use]
+pub fn apply(
+    payload: Payload<'_>,
+    boundary: Boundary<'_>,
+    policy: &ResolvedMiddleware,
+    secrets: Option<&Redactor>,
+) -> Decision {
+    let Some(settings) = &policy.pii else {
+        return Decision {
+            disposition: Disposition::Unchanged,
+            rules: Vec::new(),
+        };
+    };
+    let mut errors = Vec::new();
+    let rules = settings.compile_recognizers("pii", &mut errors);
+    if !errors.is_empty() {
+        return Decision {
+            disposition: Disposition::Blocked(BlockReason::InvalidPolicy),
+            rules: Vec::new(),
+        };
+    }
+
+    let mut eval = Evaluation::new(&rules, secrets);
+    let outcome = match payload {
+        Payload::Json(value) => apply_json(value, boundary, settings, &mut eval),
+        Payload::Text(text) => apply_text(text, boundary, &mut eval),
+        Payload::Malformed => Err(BlockReason::Malformed),
+        Payload::Incomplete => Err(BlockReason::Incomplete),
+    };
+
+    let counts = if outcome == Err(BlockReason::Limit) {
+        Vec::new()
+    } else {
+        eval.counts
+            .into_iter()
+            .map(|((id, entity), count)| RuleCount {
+                rule_id: id.to_owned(),
+                entity,
+                count,
+            })
+            .collect()
+    };
+    Decision {
+        disposition: outcome.unwrap_or_else(Disposition::Blocked),
+        rules: counts,
+    }
+}
+
+fn apply_json<'policy>(
+    original: &mut Value,
+    boundary: Boundary<'_>,
+    settings: &'policy PiiSettings,
+    eval: &mut Evaluation<'_, 'policy>,
+) -> Result<Disposition, BlockReason> {
+    check_json_size(original)?;
+    let mut candidate = original.clone();
+    eval.json(&mut candidate)?;
+    eval.fields(original, &mut candidate, &settings.fields)?;
+    eval.require_allowed()?;
+
+    if candidate == *original {
+        return Ok(Disposition::Unchanged);
+    }
+    match boundary {
+        Boundary::Identity => return Err(BlockReason::Identity),
+        Boundary::Structured {
+            protected,
+            is_valid,
+        } => {
+            if protected.iter().any(|path| !valid_pointer(path)) {
+                return Err(BlockReason::Malformed);
+            }
+            if protected
+                .iter()
+                .any(|path| original.pointer(path) != candidate.pointer(path))
+            {
+                return Err(BlockReason::Identity);
+            }
+            if !is_valid(&candidate) {
+                return Err(BlockReason::Schema);
+            }
+        },
+        Boundary::Content => {},
+    }
+
+    check_json_size(&candidate)?;
+    let mut rescan = Evaluation::new(eval.rules, eval.secrets);
+    let mut checked = candidate.clone();
+    rescan.json(&mut checked)?;
+    rescan.fields(&candidate, &mut checked, &settings.fields)?;
+    if rescan.blocked.is_some() || checked != candidate {
+        return Err(BlockReason::Unstable);
+    }
+    *original = candidate;
+    Ok(Disposition::Redacted)
+}
+
+fn apply_text(
+    original: &mut String,
+    boundary: Boundary<'_>,
+    eval: &mut Evaluation<'_, '_>,
+) -> Result<Disposition, BlockReason> {
+    if matches!(boundary, Boundary::Structured { .. }) {
+        return Err(BlockReason::Malformed);
+    }
+    if original.len() > MAX_PAYLOAD_BYTES {
+        return Err(BlockReason::Limit);
+    }
+    let candidate = eval.text(original)?;
+    eval.require_allowed()?;
+    let Some(candidate) = candidate else {
+        return Ok(Disposition::Unchanged);
+    };
+    if matches!(boundary, Boundary::Identity) {
+        return Err(BlockReason::Identity);
+    }
+    if candidate.len() > MAX_PAYLOAD_BYTES {
+        return Err(BlockReason::Limit);
+    }
+    let mut rescan = Evaluation::new(eval.rules, eval.secrets);
+    if rescan.text(&candidate)?.is_some() || rescan.blocked.is_some() {
+        return Err(BlockReason::Unstable);
+    }
+    *original = candidate;
+    Ok(Disposition::Redacted)
+}
+
+fn check_json_size(value: &Value) -> Result<(), BlockReason> {
+    fn visit(value: &Value, depth: usize, nodes: &mut usize, bytes: &mut usize) -> bool {
+        if depth > MAX_JSON_DEPTH || *nodes == 0 {
+            return false;
+        }
+        *nodes -= 1;
+        match value {
+            Value::String(text) => spend(bytes, text.len()).is_ok(),
+            Value::Array(items) => items
+                .iter()
+                .all(|item| visit(item, depth + 1, nodes, bytes)),
+            Value::Object(entries) => entries.iter().all(|(key, item)| {
+                spend(bytes, key.len()).is_ok() && visit(item, depth + 1, nodes, bytes)
+            }),
+            _ => true,
+        }
+    }
+
+    let mut nodes = MAX_JSON_NODES;
+    let mut bytes = MAX_PAYLOAD_BYTES;
+    visit(value, 0, &mut nodes, &mut bytes)
+        .then_some(())
+        .ok_or(BlockReason::Limit)
+}
+
+fn spend(remaining: &mut usize, amount: usize) -> Result<(), BlockReason> {
+    *remaining = remaining.checked_sub(amount).ok_or(BlockReason::Limit)?;
+    Ok(())
+}
+
+enum TextPattern {
+    Email,
+    Luhn,
+    Custom(Regex),
+}
+
+struct TextRule<'a> {
+    id: &'a str,
+    action: PrivacyAction,
+    pattern: TextPattern,
+}
+
+struct Span {
+    start: usize,
+    end: usize,
+    entity: EntityType,
+}
+
+struct TextSpans {
+    placeholders: Vec<Range<usize>>,
+    matches: Vec<Span>,
+}
+
+struct Evaluation<'rules, 'policy> {
+    rules: &'rules [TextRule<'policy>],
+    secrets: Option<&'rules Redactor>,
+    counts: BTreeMap<(&'policy str, EntityType), usize>,
+    blocked: Option<BlockReason>,
+    matches_left: usize,
+    search_bytes_left: usize,
+}
+
+impl<'rules, 'policy> Evaluation<'rules, 'policy> {
+    fn new(rules: &'rules [TextRule<'policy>], secrets: Option<&'rules Redactor>) -> Self {
+        Self {
+            rules,
+            secrets,
+            counts: BTreeMap::new(),
+            blocked: None,
+            matches_left: MAX_MATCHES,
+            search_bytes_left: MAX_CUSTOM_SEARCH_BYTES,
+        }
+    }
+
+    fn block(&mut self, reason: BlockReason) {
+        // Explicit block rules take precedence over restrictions on replacement.
+        if reason == BlockReason::Rule || self.blocked.is_none() {
+            self.blocked = Some(reason);
+        }
+    }
+
+    fn require_allowed(&self) -> Result<(), BlockReason> {
+        self.blocked.map_or(Ok(()), Err)
+    }
+
+    fn matched(
+        &mut self,
+        id: &'policy str,
+        entity: EntityType,
+        action: PrivacyAction,
+    ) -> Result<(), BlockReason> {
+        spend(&mut self.matches_left, 1)?;
+        *self.counts.entry((id, entity)).or_default() += 1;
+        if action == PrivacyAction::Block {
+            self.block(BlockReason::Rule);
+        }
+        Ok(())
+    }
+
+    fn fields(
+        &mut self,
+        original: &Value,
+        candidate: &mut Value,
+        fields: &'policy [FieldRule],
+    ) -> Result<(), BlockReason> {
+        for rule in fields {
+            let Some(value) = original.pointer(&rule.pointer) else {
+                continue;
+            };
+            let marker = EntityType::Field.marker();
+            if rule.action == PrivacyAction::Redact && value.as_str() == Some(marker) {
+                continue;
+            }
+
+            self.matched(&rule.id, EntityType::Field, rule.action)?;
+            if !value.is_string() {
+                self.block(BlockReason::RequiredType);
+            } else if let Some(target) = candidate.pointer_mut(&rule.pointer) {
+                *target = Value::String(marker.to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn json(&mut self, value: &mut Value) -> Result<(), BlockReason> {
+        match value {
+            Value::String(text) => {
+                if let Some(replacement) = self.text(text)? {
+                    *text = replacement;
+                }
+            },
+            Value::Array(items) => {
+                for item in items {
+                    self.json(item)?;
+                }
+            },
+            Value::Object(entries) => {
+                for (key, item) in entries {
+                    if self.text(key)?.is_some() {
+                        self.block(BlockReason::Identity);
+                    }
+                    self.json(item)?;
+                }
+            },
+            _ => {},
+        }
+        Ok(())
+    }
+
+    fn text(&mut self, text: &str) -> Result<Option<String>, BlockReason> {
+        let mut spans = TextSpans {
+            placeholders: PLACEHOLDER.find_iter(text).map(|m| m.range()).collect(),
+            matches: Vec::new(),
+        };
+        self.scan(text, &mut spans)?;
+
+        let secret = self
+            .secrets
+            .and_then(|redactor| match redactor.redact(text) {
+                Cow::Owned(redacted) if redacted != text => Some(redacted),
+                _ => None,
+            });
+        if spans.matches.is_empty() {
+            return Ok(secret);
+        }
+        let merged = merge_spans(spans.matches);
+        if secret.is_some() {
+            // Independent redaction passes can leave a partial match when the
+            // original secret and PII spans intersect. Discard the whole leaf.
+            return Ok(Some(merged[0].entity.marker().to_owned()));
+        }
+        Ok(Some(replace_spans(text, &merged)))
+    }
+
+    fn scan(&mut self, text: &str, spans: &mut TextSpans) -> Result<(), BlockReason> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        for rule in self.rules {
+            match &rule.pattern {
+                TextPattern::Email => {
+                    for found in EMAIL_CANDIDATE.find_iter(text) {
+                        let candidate = found.as_str().trim_end_matches('.');
+                        let end = found.start() + candidate.len();
+                        if valid_email(candidate) && bounded_token(text, found.start(), end) {
+                            self.span(rule, EntityType::Email, found.start()..end, spans)?;
+                        }
+                    }
+                },
+                TextPattern::Luhn => {
+                    for found in LUHN_CANDIDATE.find_iter(text) {
+                        if valid_luhn(found.as_str())
+                            && bounded_token(text, found.start(), found.end())
+                        {
+                            self.span(rule, EntityType::Luhn, found.range(), spans)?;
+                        }
+                    }
+                },
+                TextPattern::Custom(pattern) => {
+                    self.custom(rule, pattern, text, spans)?;
+                },
+            }
+        }
+        Ok(())
+    }
+
+    fn custom(
+        &mut self,
+        rule: &TextRule<'policy>,
+        pattern: &Regex,
+        text: &str,
+        spans: &mut TextSpans,
+    ) -> Result<(), BlockReason> {
+        let mut cursor = 0;
+        while cursor < text.len() {
+            spend(&mut self.search_bytes_left, text.len() - cursor)?;
+            let Some(found) = pattern.find_at(text, cursor) else {
+                break;
+            };
+            if found.is_empty() {
+                // Advance by one scalar so contextual zero-width matches never
+                // enter the decision or split a UTF-8 code point.
+                let Some(next) = text[found.end()..].chars().next() else {
+                    break;
+                };
+                cursor = found.end() + next.len_utf8();
+            } else {
+                self.span(rule, EntityType::Regex, found.range(), spans)?;
+                cursor = found.end();
+            }
+        }
+        Ok(())
+    }
+
+    fn span(
+        &mut self,
+        rule: &TextRule<'policy>,
+        entity: EntityType,
+        span: Range<usize>,
+        spans: &mut TextSpans,
+    ) -> Result<(), BlockReason> {
+        // A match wholly within a marker sees only synthetic content. A
+        // match crossing its edge must still remove the matched raw bytes.
+        let placeholders = &spans.placeholders;
+        let first = placeholders.partition_point(|marker| marker.end <= span.start);
+        let past_last = placeholders.partition_point(|marker| marker.start < span.end);
+        let mut start = span.start;
+        let mut end = span.end;
+        if first < past_last {
+            if first + 1 == past_last
+                && placeholders[first].start <= start
+                && end <= placeholders[first].end
+            {
+                return Ok(());
+            }
+            start = start.min(placeholders[first].start);
+            end = end.max(placeholders[past_last - 1].end);
+        }
+        self.matched(rule.id, entity, rule.action)?;
+        spans.matches.push(Span { start, end, entity });
+        Ok(())
+    }
+}
+
+fn merge_spans(mut spans: Vec<Span>) -> Vec<Span> {
+    // Earliest start, then longest span, then entity order determines the
+    // placeholder. The full union is masked, even for a shorter losing span.
+    spans.sort_unstable_by_key(|span| (span.start, Reverse(span.end), span.entity));
+    let mut merged: Vec<Span> = Vec::new();
+    for span in spans {
+        if let Some(last) = merged.last_mut()
+            && span.start < last.end
+        {
+            last.end = last.end.max(span.end);
+        } else {
+            merged.push(span);
+        }
+    }
+    merged
+}
+
+fn replace_spans(text: &str, spans: &[Span]) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut copied = 0;
+    for span in spans {
+        output.push_str(&text[copied..span.start]);
+        output.push_str(span.entity.marker());
+        copied = span.end;
+    }
+    output.push_str(&text[copied..]);
+    output
+}
+
+fn bounded_token(text: &str, start: usize, end: usize) -> bool {
+    let adjoining = |c: char| c.is_alphanumeric() || matches!(c, '_' | '@');
+    !text[..start].chars().next_back().is_some_and(adjoining)
+        && !text[end..].chars().next().is_some_and(adjoining)
+}
+
+fn valid_email(candidate: &str) -> bool {
+    let Some((local, domain)) = candidate.split_once('@') else {
+        return false;
+    };
+    let Some((_, tld)) = domain.rsplit_once('.') else {
+        return false;
+    };
+    candidate.len() <= 254
+        && local.len() <= 64
+        && local.split('.').all(|part| !part.is_empty())
+        && tld.len() >= 2
+        && tld.bytes().all(|byte| byte.is_ascii_alphabetic())
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.as_bytes()[0].is_ascii_alphanumeric()
+                && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+fn valid_luhn(candidate: &str) -> bool {
+    let mut digits = candidate.bytes().filter(u8::is_ascii_digit).rev();
+    let Some(check) = digits.next() else {
+        return false;
+    };
+    let mut count = 1;
+    let mut varied = false;
+    let mut sum = check - b'0';
+    for digit in digits {
+        if count == 19 {
+            return false;
+        }
+        varied |= check != digit;
+        let mut value = digit - b'0';
+        if count % 2 == 1 {
+            value *= 2;
+            value -= if value > 9 { 9 } else { 0 };
+        }
+        sum += value;
+        count += 1;
+    }
+    count >= 13 && varied && sum.is_multiple_of(10)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use rstest::rstest;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::events::Redactor;
+    use crate::middleware::ResolvedMiddleware;
+
+    const EMAIL: &str = "synthetic@example.test";
+    const EMAIL_MARKER: &str = "[REDACTED:EMAIL]";
+    const FIELD_MARKER: &str = "[REDACTED:FIELD]";
+    const LUHN_MARKER: &str = "[REDACTED:LUHN]";
+    const REGEX_MARKER: &str = "[REDACTED:REGEX]";
+
+    fn policy(recognizers: Vec<Recognizer>, fields: Vec<FieldRule>) -> ResolvedMiddleware {
+        ResolvedMiddleware {
+            pii: Some(PiiSettings {
+                fields,
+                recognizers,
+            }),
+            ..ResolvedMiddleware::default()
+        }
+    }
+
+    fn email(action: PrivacyAction) -> Recognizer {
+        Recognizer::Email {
+            id: "email".to_owned(),
+            action,
+        }
+    }
+
+    fn regex(id: &str, pattern: &str, action: PrivacyAction) -> Recognizer {
+        Recognizer::Regex {
+            id: id.to_owned(),
+            action,
+            pattern: pattern.to_owned(),
+        }
+    }
+
+    fn field(id: &str, pointer: &str) -> FieldRule {
+        FieldRule {
+            id: id.to_owned(),
+            pointer: pointer.to_owned(),
+            action: PrivacyAction::Redact,
+        }
+    }
+
+    fn report(id: &str, entity: EntityType, count: usize) -> RuleCount {
+        RuleCount {
+            rule_id: id.to_owned(),
+            entity,
+            count,
+        }
+    }
+
+    fn redact_text(input: &mut String, policy: &ResolvedMiddleware) -> Decision {
+        apply(Payload::Text(input), Boundary::Content, policy, None)
+    }
+
+    #[rstest]
+    #[case::email(EMAIL, EMAIL_MARKER, "email", EntityType::Email)]
+    #[case::luhn("4111-1111-1111-1111", LUHN_MARKER, "luhn", EntityType::Luhn)]
+    #[case::luhn_at_digit_cap("9111111111111111115", LUHN_MARKER, "luhn", EntityType::Luhn)]
+    #[case::unicode_regex("élan42", REGEX_MARKER, "fixture", EntityType::Regex)]
+    fn recognizers_replace_only_complete_spans(
+        #[case] fixture: &str,
+        #[case] marker: &str,
+        #[case] rule_id: &str,
+        #[case] entity: EntityType,
+    ) {
+        let policy = policy(
+            vec![
+                regex("fixture", r"élan[0-9]+", PrivacyAction::Redact),
+                Recognizer::Luhn {
+                    id: "luhn".to_owned(),
+                    action: PrivacyAction::Redact,
+                },
+                email(PrivacyAction::Redact),
+            ],
+            vec![],
+        );
+        let mut text = format!("🧪 ({fixture}), ({fixture}) ✓");
+        let decision = redact_text(&mut text, &policy);
+        assert_eq!(decision.disposition, Disposition::Redacted);
+        assert_eq!(decision.rules, vec![report(rule_id, entity, 2)]);
+        let expected = format!("🧪 ({marker}), ({marker}) ✓");
+        assert_eq!(text, expected);
+        let second = redact_text(&mut text, &policy);
+        assert_eq!(second.disposition, Disposition::Unchanged);
+        assert!(second.rules.is_empty());
+        assert_eq!(text, expected);
+    }
+
+    #[rstest]
+    #[case::invalid_local("double..dot@example.test")]
+    #[case::missing_tld("synthetic@example")]
+    #[case::invalid_label("synthetic@-example.test")]
+    #[case::underscore_domain("synthetic@example_test.invalid")]
+    #[case::unicode_local("ésynthetic@example.test")]
+    #[case::wrong_spaced_checksum("4111 1111 1111 1112")]
+    #[case::wrong_hyphenated_checksum("4111-1111-1111-1112")]
+    #[case::valid_checksum_overlength("91111111111111111114")]
+    #[case::embedded_checksum("sku4111111111111111")]
+    #[case::regex_near_miss("élanx")]
+    #[case::zero_width_only("word")]
+    fn recognizer_near_misses_are_unchanged(#[case] fixture: &str) {
+        let policy = policy(
+            vec![
+                regex("fixture", r"élan[0-9]+", PrivacyAction::Redact),
+                regex("word_boundary", r"\b", PrivacyAction::Block),
+                Recognizer::Luhn {
+                    id: "luhn".to_owned(),
+                    action: PrivacyAction::Redact,
+                },
+                email(PrivacyAction::Redact),
+            ],
+            vec![],
+        );
+        let mut text = fixture.to_owned();
+        let decision = redact_text(&mut text, &policy);
+        assert_eq!(decision.disposition, Disposition::Unchanged);
+        assert!(decision.rules.is_empty());
+        assert_eq!(text, fixture);
+    }
+
+    #[test]
+    fn structured_rules_use_rfc6901_and_count_original_overlaps() {
+        let policy = policy(
+            vec![email(PrivacyAction::Redact)],
+            vec![
+                field("leaf", "/a~1b/~0x/1"),
+                field("missing", "/a~1b/~0x/01"),
+            ],
+        );
+        let mut value = json!({"a/b": {"~x": ["control", EMAIL]}, "": "empty key"});
+        let decision = apply(Payload::Json(&mut value), Boundary::Content, &policy, None);
+        assert_eq!(decision.disposition, Disposition::Redacted);
+        assert_eq!(
+            decision.rules,
+            vec![
+                report("email", EntityType::Email, 1),
+                report("leaf", EntityType::Field, 1)
+            ]
+        );
+        let expected = json!({"a/b": {"~x": ["control", FIELD_MARKER]}, "": "empty key"});
+        assert_eq!(value, expected);
+        let second = apply(Payload::Json(&mut value), Boundary::Content, &policy, None);
+        assert_eq!(second.disposition, Disposition::Unchanged);
+        assert!(second.rules.is_empty());
+        assert_eq!(value, expected);
+    }
+
+    #[test]
+    fn empty_pointer_targets_the_root_and_preserves_required_types() {
+        let policy = policy(vec![], vec![field("root", "")]);
+        let mut value = json!("root fixture");
+        let decision = apply(Payload::Json(&mut value), Boundary::Content, &policy, None);
+        assert_eq!(decision.disposition, Disposition::Redacted);
+        assert_eq!(value, json!(FIELD_MARKER));
+
+        for mut value in [json!(4), json!({"message": "fixture"}), json!(null)] {
+            let original = value.clone();
+            let decision = apply(Payload::Json(&mut value), Boundary::Content, &policy, None);
+            assert_eq!(
+                decision.disposition,
+                Disposition::Blocked(BlockReason::RequiredType)
+            );
+            assert_eq!(decision.rules, vec![report("root", EntityType::Field, 1)]);
+            assert_eq!(value, original);
+        }
+    }
+
+    #[test]
+    fn overlapping_matches_remove_the_union_and_block_takes_precedence() {
+        let a = regex("a", "éabc", PrivacyAction::Redact);
+        let b = regex("b", "bc雪", PrivacyAction::Redact);
+        let blocker = regex("z", "abc", PrivacyAction::Block);
+        let original = "🧪 éabc雪 ✓";
+        for order in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
+            let mut text = original.to_owned();
+            let decision = redact_text(&mut text, &policy(order, vec![]));
+            assert_eq!(decision.disposition, Disposition::Redacted);
+            assert_eq!(
+                decision.rules,
+                vec![
+                    report("a", EntityType::Regex, 1),
+                    report("b", EntityType::Regex, 1)
+                ]
+            );
+            assert_eq!(text, format!("🧪 {REGEX_MARKER} ✓"));
+        }
+        for order in [
+            vec![a.clone(), blocker.clone(), b.clone()],
+            vec![blocker, b, a],
+        ] {
+            let mut text = original.to_owned();
+            let decision = redact_text(&mut text, &policy(order, vec![]));
+            assert_eq!(
+                decision.disposition,
+                Disposition::Blocked(BlockReason::Rule)
+            );
+            assert_eq!(
+                decision.rules,
+                vec![
+                    report("a", EntityType::Regex, 1),
+                    report("b", EntityType::Regex, 1),
+                    report("z", EntityType::Regex, 1)
+                ]
+            );
+            assert_eq!(text, original);
+        }
+    }
+
+    #[rstest]
+    #[case::configured_block(json!("protected value"), PrivacyAction::Block, BlockReason::Rule, "rule")]
+    #[case::required_type(json!(42), PrivacyAction::Redact, BlockReason::RequiredType, "required_type")]
+    fn blocked_json_leaves_independent_edits_unapplied(
+        #[case] protected: Value,
+        #[case] action: PrivacyAction,
+        #[case] reason: BlockReason,
+        #[case] wire_reason: &str,
+    ) {
+        const SECRET: &str = "fixture-secret-token";
+        let policy = policy(
+            vec![email(PrivacyAction::Redact)],
+            vec![FieldRule {
+                action,
+                ..field("protected", "/protected")
+            }],
+        );
+        let redactor = Redactor::new(&BTreeMap::from([("fixture".to_owned(), SECRET.to_owned())]));
+        let original = json!({"a_contact": EMAIL, "b_secret": SECRET, "protected": protected});
+        let mut value = original.clone();
+        let decision = apply(
+            Payload::Json(&mut value),
+            Boundary::Content,
+            &policy,
+            Some(&redactor),
+        );
+        assert_eq!(value, original);
+        assert_eq!(decision.disposition, Disposition::Blocked(reason));
+        assert_eq!(
+            serde_json::to_value(&decision).unwrap(),
+            json!({
+                "disposition": {"blocked": wire_reason},
+                "rules": [
+                    {"rule_id": "email", "entity": "email", "count": 1},
+                    {"rule_id": "protected", "entity": "field", "count": 1},
+                ]
+            })
+        );
+        let debug = format!("{decision:?}");
+        assert!(!debug.contains(EMAIL));
+        assert!(!debug.contains(SECRET));
+    }
+
+    #[test]
+    fn protected_targets_and_invalid_schema_changes_are_blocked() {
+        let policy = policy(vec![email(PrivacyAction::Redact)], vec![]);
+        let mut target = format!("https://example.test/request?email={EMAIL}");
+        let original = target.clone();
+        let decision = apply(
+            Payload::Text(&mut target),
+            Boundary::Identity,
+            &policy,
+            None,
+        );
+        assert_eq!(
+            decision.disposition,
+            Disposition::Blocked(BlockReason::Identity)
+        );
+        assert_eq!(decision.rules, vec![report("email", EntityType::Email, 1)]);
+        assert_eq!(target, original);
+
+        let mut args = json!({"tool": {"id": EMAIL}, "body": EMAIL, "control": "safe"});
+        let original = args.clone();
+        let schema =
+            jsonschema::validator_for(&json!({"properties": {"body": {"const": EMAIL}}})).unwrap();
+        let accepts = |_: &Value| true;
+        let validates = |value: &Value| schema.is_valid(value);
+        let boundaries = [
+            (
+                Boundary::Structured {
+                    protected: &["/tool"],
+                    is_valid: &accepts,
+                },
+                BlockReason::Identity,
+            ),
+            (
+                Boundary::Structured {
+                    protected: &[],
+                    is_valid: &validates,
+                },
+                BlockReason::Schema,
+            ),
+        ];
+        for (boundary, expected) in boundaries {
+            let decision = apply(Payload::Json(&mut args), boundary, &policy, None);
+            assert_eq!(decision.disposition, Disposition::Blocked(expected));
+            assert_eq!(decision.rules, vec![report("email", EntityType::Email, 2)]);
+            assert_eq!(args, original);
+        }
+        let decision = apply(
+            Payload::Json(&mut args),
+            Boundary::Structured {
+                protected: &["/control"],
+                is_valid: &|_: &Value| true,
+            },
+            &policy,
+            None,
+        );
+        assert_eq!(decision.disposition, Disposition::Redacted);
+        assert_eq!(
+            args,
+            json!({"tool": {"id": EMAIL_MARKER}, "body": EMAIL_MARKER, "control": "safe"})
+        );
+    }
+
+    #[test]
+    fn object_keys_cannot_be_rewritten() {
+        let policy = policy(vec![email(PrivacyAction::Redact)], vec![]);
+        let mut keyed = json!({(EMAIL): "control"});
+        let original = keyed.clone();
+        let decision = apply(Payload::Json(&mut keyed), Boundary::Content, &policy, None);
+        assert_eq!(
+            decision.disposition,
+            Disposition::Blocked(BlockReason::Identity)
+        );
+        assert_eq!(keyed, original);
+    }
+
+    #[test]
+    fn incomplete_and_malformed_sources_are_refused_under_active_policy() {
+        let active = policy(vec![email(PrivacyAction::Redact)], vec![]);
+        let disabled = ResolvedMiddleware::default();
+        for fragment in ["synthetic@exam", "ple.test"] {
+            let mut text = fragment.to_owned();
+            assert_eq!(
+                redact_text(&mut text, &active).disposition,
+                Disposition::Unchanged
+            );
+        }
+        for (payload, reason) in [
+            (Payload::Incomplete, BlockReason::Incomplete),
+            (Payload::Malformed, BlockReason::Malformed),
+        ] {
+            let decision = apply(payload, Boundary::Content, &active, None);
+            assert_eq!(decision.disposition, Disposition::Blocked(reason));
+            assert!(decision.rules.is_empty());
+        }
+        assert_eq!(
+            apply(Payload::Incomplete, Boundary::Content, &disabled, None).disposition,
+            Disposition::Unchanged
+        );
+        let mut text = EMAIL.to_owned();
+        assert_eq!(
+            redact_text(&mut text, &disabled).disposition,
+            Disposition::Unchanged
+        );
+        assert_eq!(text, EMAIL);
+    }
+
+    #[test]
+    fn secret_composition_checks_the_original_before_mutating_either_match() {
+        let active = policy(vec![email(PrivacyAction::Redact)], vec![]);
+        let secrets = Redactor::new(&BTreeMap::from([(
+            "secret".to_owned(),
+            "example.test extra".to_owned(),
+        )]));
+        let mut value = json!({"note": format!("before {EMAIL} extra after"), "safe": "control"});
+        let decision = apply(
+            Payload::Json(&mut value),
+            Boundary::Content,
+            &active,
+            Some(&secrets),
+        );
+        assert_eq!(decision.disposition, Disposition::Redacted);
+        assert_eq!(decision.rules, vec![report("email", EntityType::Email, 1)]);
+        let expected = json!({"note": EMAIL_MARKER, "safe": "control"});
+        assert_eq!(value, expected);
+        let second = apply(
+            Payload::Json(&mut value),
+            Boundary::Content,
+            &active,
+            Some(&secrets),
+        );
+        assert_eq!(second.disposition, Disposition::Unchanged);
+        assert!(second.rules.is_empty());
+        assert_eq!(value, expected);
+
+        let secrets = Redactor::new(&BTreeMap::from([(
+            "secret".to_owned(),
+            "fixture-secret-token".to_owned(),
+        )]));
+        let mut value = json!([EMAIL, "before fixture-secret-token after"]);
+        assert_eq!(
+            apply(
+                Payload::Json(&mut value),
+                Boundary::Content,
+                &active,
+                Some(&secrets)
+            )
+            .disposition,
+            Disposition::Redacted
+        );
+        assert_eq!(value, json!([EMAIL_MARKER, "before *** after"]));
+        assert_eq!(
+            serde_json::to_value(&decision).unwrap(),
+            json!({
+                "disposition": "redacted",
+                "rules": [{"rule_id": "email", "entity": "email", "count": 1}]
+            })
+        );
+        let formatted = format!("{decision:?}");
+        assert!(!formatted.contains(EMAIL));
+        assert!(!formatted.contains("example.test extra"));
+    }
+
+    #[test]
+    fn unsafe_rescan_and_evaluation_limits_block_without_mutation() {
+        let unstable = policy(
+            vec![regex(
+                "token",
+                r"^token|\[REDACTED:REGEX\]token",
+                PrivacyAction::Redact,
+            )],
+            vec![],
+        );
+        let mut text = "tokentoken".to_owned();
+        assert_eq!(
+            redact_text(&mut text, &unstable).disposition,
+            Disposition::Blocked(BlockReason::Unstable)
+        );
+        assert_eq!(text, "tokentoken");
+
+        let broad = policy(vec![regex("many", "x", PrivacyAction::Redact)], vec![]);
+        let mut at_limit = "x".repeat(MAX_MATCHES);
+        let decision = redact_text(&mut at_limit, &broad);
+        assert_eq!(decision.disposition, Disposition::Redacted);
+        assert_eq!(
+            decision.rules,
+            vec![report("many", EntityType::Regex, MAX_MATCHES)]
+        );
+        assert!(at_limit == REGEX_MARKER.repeat(MAX_MATCHES));
+
+        let original = "x".repeat(MAX_MATCHES + 1);
+        let mut text = original.clone();
+        let decision = redact_text(&mut text, &broad);
+        assert_eq!(
+            decision.disposition,
+            Disposition::Blocked(BlockReason::Limit)
+        );
+        assert!(decision.rules.is_empty());
+        assert_eq!(text, original);
+
+        let invalid = policy(vec![regex("fixture", "[", PrivacyAction::Redact)], vec![]);
+        let mut text = EMAIL.to_owned();
+        assert_eq!(
+            redact_text(&mut text, &invalid).disposition,
+            Disposition::Blocked(BlockReason::InvalidPolicy)
+        );
+        assert_eq!(text, EMAIL);
+    }
 }
