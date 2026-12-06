@@ -186,11 +186,24 @@ fn log_entry(line: &str) -> Option<(&str, &str)> {
     // A mapping key or delimited row can itself begin with a log level.
     (known_level
         && !message.is_empty()
-        && !message.ends_with(':')
-        && !message.contains(": ")
         && !line.contains([',', ';', '|', '\u{2028}', '\u{2029}'])
-        && !line.chars().any(char::is_control))
+        && !line.chars().any(char::is_control)
+        && message
+            .split_ascii_whitespace()
+            .filter(|word| word.contains(':'))
+            .all(is_source_location))
     .then_some((level, message))
+}
+
+fn is_source_location(word: &str) -> bool {
+    let Some((path, location)) = word.split_once(':') else {
+        return false;
+    };
+    path.rsplit_once('/')
+        .is_some_and(|(_, file)| file.contains('.'))
+        && location
+            .split(':')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn has_failure_field(value: &Value) -> bool {
@@ -239,7 +252,16 @@ fn has_diagnostic(text: &str) -> bool {
         "timed out",
         "exit code",
         "exit_code",
+        "exit-code",
         "exitcode",
+        "exit status",
+        "exit_status",
+        "exit-status",
+        "exitstatus",
+        "return code",
+        "return_code",
+        "return-code",
+        "returncode",
         "location",
         "line ",
         "column ",
@@ -405,6 +427,8 @@ mod tests {
             json!({"message": "Upstream reported status=503 while allocating worker capacity"}),
             json!({"message": "worker stopped during the scheduler checkpoint", "exit_status": 17}),
             json!({"message": "worker stopped during the scheduler checkpoint", "returncode": 17}),
+            json!({"message": "Worker completed with exit status 17 after the scheduler checkpoint"}),
+            json!({"message": "Worker completed with return code 17 after the scheduler checkpoint"}),
             json!({"message": "queue dropped", "severity": "critical"}),
         ] {
             let data = vec![diagnostic; 4];
@@ -416,12 +440,18 @@ mod tests {
                 format!("INFO {label} Service unavailable while contacting upstream\n").repeat(4);
             assert_eq!(compress(&http_log), http_log);
         }
+        for label in ["exit status 17", "return code 17", "exit_status=17"] {
+            let log =
+                format!("INFO Worker completed with {label} after the scheduler checkpoint\n")
+                    .repeat(4);
+            assert_eq!(compress(&log), log);
+        }
     }
 
     #[test]
     fn keeps_delimited_tool_exports_verbatim() {
         for separator in [
-            ',', ';', '\t', '|', '\u{001c}', '\u{001d}', '\u{001e}', '\u{001f}', '\u{0085}',
+            ',', ':', ';', '\t', '|', '\u{001c}', '\u{001d}', '\u{001e}', '\u{001f}', '\u{0085}',
             '\u{2028}', '\u{2029}',
         ] {
             let rows =
