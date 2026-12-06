@@ -1,7 +1,5 @@
 //! `Write` tool — write a file. Requires `allow_mutations`.
 
-use std::path::PathBuf;
-
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -9,8 +7,7 @@ use serde_json::Value;
 use tracing::{debug, instrument};
 
 use super::fs_util::{atomic_write, run_blocking};
-use super::path_guard::jail_file;
-use super::{ToolEffect, ToolHandler, ToolInvocation};
+use super::{ToolEffect, ToolHandler, ToolInvocation, jail_mutation_target};
 use crate::error::ToolError;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -52,22 +49,16 @@ impl ToolHandler for WriteHandler {
                 message: e.to_string(),
             })?;
 
-        // Jail FIRST, then create parent dirs of the resolved (jailed)
-        // path. Creating directories before the jail check would let an
-        // LLM with `allow_mutations` mkdir anywhere the process can,
-        // even if the subsequent write is rejected — a containment
-        // violation independent of the actual file content.
-        // Fail closed when roots is empty — no boundary, no write.
-        let resolved: PathBuf = jail_file(inv.roots, &path).await?;
-
-        let target = resolved.clone();
+        // Parent directory creation is also an effect of the checked target.
+        let target = jail_mutation_target(&inv, &path).await?;
+        let target_name = target.display().to_string();
         let bytes = content.len();
         run_blocking("Write", move || {
             atomic_write("Write", &target, content.as_bytes())
         })
         .await?;
-        debug!(file.path = %resolved.display(), file.bytes = bytes, call_id = %inv.call_id, "wrote file");
-        Ok(format!("Wrote {bytes} bytes to {}", resolved.display()))
+        debug!(file.path = %target_name, file.bytes = bytes, call_id = %inv.call_id, "wrote file");
+        Ok(format!("Wrote {bytes} bytes to {target_name}"))
     }
 }
 

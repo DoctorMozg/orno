@@ -1738,6 +1738,31 @@ for line in sys.stdin:
         else:
             contents = "x"*83 + " returned-mcp-canary@example.test"
         result = {"content":[{"type":"text","text":contents}],"isError":mode=="tool_error"}
+        if mode.startswith("field_"):
+            structured = {"private_id":"MCP_SYNTHETIC_STRUCTURED_ID","label":"structured neighbor"}
+            text_json = {"private_id":"MCP_SYNTHETIC_TEXT_ID","label":"text neighbor"}
+            blocks = []
+            if mode not in ("field_structured_only", "field_structured_error"):
+                blocks.append("plain neighbor")
+            if mode in ("field_copies", "field_exact_copy"):
+                blocks.append(json.dumps(structured))
+            if mode == "field_copies":
+                text_copy = {"private_id":"MCP_SYNTHETIC_COPY_ID","label":"distinct text copy neighbor"}
+                blocks.append(json.dumps(text_copy))
+            if mode == "field_block_later_text":
+                blocks.append(json.dumps({"label":"safe earlier JSON neighbor"}))
+            if mode in ("field_copies", "field_exact_copy", "field_json_error", "field_block_later_text"):
+                blocks.append(json.dumps(text_json))
+            result = {"content":[{"type":"text","text":block} for block in blocks],
+                      "isError":mode in ("field_json_error", "field_structured_error")}
+            if mode != "field_json_error":
+                result["structuredContent"] = (
+                    {"label":"clean structured neighbor"} if mode == "field_block_later_text"
+                    else structured
+                )
+            if mode == "field_copies":
+                result["structuredContent"] = {"private_id":"MCP_SYNTHETIC_DISTINCT_STRUCTURED_ID",
+                                               "label":"distinct structured neighbor"}
     else:
         continue
     print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}), flush=True)
@@ -4582,6 +4607,181 @@ fn blocked_mcp_result_never_reaches_attributable_excerpts() {
         }
         protected.excludes(&[fragment, &canary, &"x".repeat(83)]);
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_fields_protect_structured_content_without_a_text_copy() {
+    let result = run_mcp_reply_fields("field_structured_only", Some("redact"));
+    assert_protected_mcp_reply_fields(&result, true, &["structured neighbor"], false);
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_fields_protect_each_complete_json_block_and_text_copy() {
+    let result = run_mcp_reply_fields("field_copies", Some("redact"));
+    assert_protected_mcp_reply_fields(
+        &result,
+        true,
+        &[
+            "distinct structured neighbor",
+            "structured neighbor",
+            "distinct text copy neighbor",
+            "text neighbor",
+        ],
+        true,
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_fields_protect_an_exact_structured_content_text_copy() {
+    let result = run_mcp_reply_fields("field_exact_copy", Some("redact"));
+    assert_protected_mcp_reply_fields(
+        &result,
+        true,
+        &["structured neighbor", "text neighbor"],
+        true,
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_fields_protect_tool_reported_json_errors() {
+    let result = run_mcp_reply_fields("field_json_error", Some("redact"));
+    assert_protected_mcp_reply_fields(&result, false, &["text neighbor"], true);
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_fields_protect_tool_reported_structured_errors() {
+    let result = run_mcp_reply_fields("field_structured_error", Some("redact"));
+    assert_protected_mcp_reply_fields(&result, false, &["structured neighbor"], false);
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_fields_block_on_structured_content_with_safe_text() {
+    assert_mcp_reply_fields_blocked("field_block_structured");
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_fields_block_on_later_json_block_with_safe_structured_content() {
+    assert_mcp_reply_fields_blocked("field_block_later_text");
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_fields_block_json_tool_errors_before_any_excerpt_or_history() {
+    assert_mcp_reply_fields_blocked("field_json_error");
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_fields_block_structured_tool_errors_before_any_excerpt_or_history() {
+    assert_mcp_reply_fields_blocked("field_structured_error");
+}
+
+#[cfg(unix)]
+fn assert_mcp_reply_fields_blocked(mode: &str) {
+    let result = run_mcp_reply_fields(mode, Some("block"));
+    result.require_privacy_failure();
+    assert_eq!(result.requests.len(), 1, "{mode}");
+    let [completed]: [&Value; 1] = result.events("mcp_tool_call_completed").try_into().unwrap();
+    assert_eq!(completed["call_id"], "mcp-call", "{mode}");
+    assert_eq!(completed["ok"], false, "{mode}");
+    assert_eq!(completed["output_excerpt"], "", "{mode}");
+    result.excludes(&[
+        "MCP_SYNTHETIC_STRUCTURED_ID",
+        "MCP_SYNTHETIC_TEXT_ID",
+        "structured neighbor",
+        "clean structured neighbor",
+        "safe earlier JSON neighbor",
+        "text neighbor",
+        "plain neighbor",
+    ]);
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_fields_privacy_off_keeps_legacy_joined_text() {
+    let result = run_mcp_reply_fields("field_copies", None);
+    result.require_success();
+    assert_eq!(result.requests.len(), 2);
+    let expected = concat!(
+        "plain neighbor\n",
+        r#"{"private_id": "MCP_SYNTHETIC_STRUCTURED_ID", "label": "structured neighbor"}"#,
+        "\n",
+        r#"{"private_id": "MCP_SYNTHETIC_COPY_ID", "label": "distinct text copy neighbor"}"#,
+        "\n",
+        r#"{"private_id": "MCP_SYNTHETIC_TEXT_ID", "label": "text neighbor"}"#,
+    );
+    let [completed]: [&Value; 1] = result.events("mcp_tool_call_completed").try_into().unwrap();
+    assert_eq!(completed["ok"], true);
+    assert_eq!(completed["output_excerpt"], expected);
+    assert_eq!(tool_result(&result.requests[1], "mcp-call"), expected);
+    assert!(result.stderr.lines().any(|line| {
+        line.contains(r#""target":"rmcp::service""#) && line.contains("MCP_SYNTHETIC_TEXT_ID")
+    }));
+}
+
+#[cfg(unix)]
+fn run_mcp_reply_fields(mode: &str, action: Option<&str>) -> Run {
+    let policy = action.map(|action| {
+        json!({"fields":[{
+            "id":"fixture_reply_id","pointer":"/private_id","action":action
+        }]})
+    });
+    let (result, _) = excerpted_mcp_run_with_cap(mode, None, policy, false, 512);
+    result
+}
+
+#[cfg(unix)]
+fn assert_protected_mcp_reply_fields(
+    result: &Run,
+    ok: bool,
+    json_labels: &[&str],
+    expect_plain_neighbor: bool,
+) {
+    result.require_success();
+    assert_eq!(result.requests.len(), 2);
+    let [completed]: [&Value; 1] = result.events("mcp_tool_call_completed").try_into().unwrap();
+    assert_eq!(completed["call_id"], "mcp-call");
+    assert_eq!(completed["ok"], ok);
+    let excerpt = completed["output_excerpt"].as_str().unwrap();
+    let retained = tool_result(&result.requests[1], "mcp-call");
+    let history_payload = if ok {
+        assert!(!retained.starts_with("error: "), "{retained}");
+        retained
+    } else {
+        retained
+            .strip_prefix("error: ")
+            .expect("tool failure prefix")
+    };
+    for text in [excerpt, history_payload] {
+        let blocks: Vec<Value> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        for label in json_labels {
+            assert!(
+                blocks.iter().any(|block| {
+                    block["label"] == *label && block["private_id"] == "[REDACTED:FIELD]"
+                }),
+                "missing protected JSON with label {label}: {text}"
+            );
+        }
+        if expect_plain_neighbor {
+            assert!(text.lines().any(|line| line == "plain neighbor"), "{text}");
+        }
+    }
+    result.excludes(&[
+        "MCP_SYNTHETIC_STRUCTURED_ID",
+        "MCP_SYNTHETIC_DISTINCT_STRUCTURED_ID",
+        "MCP_SYNTHETIC_TEXT_ID",
+        "MCP_SYNTHETIC_COPY_ID",
+    ]);
 }
 
 #[cfg(unix)]

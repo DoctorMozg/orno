@@ -48,6 +48,16 @@ pub struct McpToolCallResult {
     pub content: String,
 }
 
+/// A tool reply before its content is combined for display or model history.
+pub struct McpToolReply {
+    /// `false` when the server returned `isError: true`.
+    pub ok: bool,
+    /// Text from each content block in order, including omission markers.
+    pub text_blocks: Vec<String>,
+    /// The server's optional `structuredContent` value.
+    pub structured_content: Option<Value>,
+}
+
 /// Protocol client seam. Dispatched as `Arc<dyn McpClient>` for tool
 /// invocations (`call_tool` takes `&self`) and as `Box<dyn McpClient>` for
 /// lifecycle management (`initialize`/`shutdown` take `&mut self`).
@@ -73,6 +83,21 @@ pub trait McpClient: Send + Sync + std::fmt::Debug {
     /// [`McpError`]; protocol-level tool errors (server returned
     /// `isError: true`) surface as [`McpToolCallResult`]`{ ok: false, .. }`.
     async fn call_tool(&self, tool: &str, args: Value) -> Result<McpToolCallResult, McpError>;
+
+    /// Invoke `tools/call` while retaining content boundaries for privacy checks.
+    /// Clients implementing only `call_tool` supply their flattened text as one block.
+    async fn call_tool_with_content(
+        &self,
+        tool: &str,
+        args: Value,
+    ) -> Result<McpToolReply, McpError> {
+        let result = self.call_tool(tool, args).await?;
+        Ok(McpToolReply {
+            ok: result.ok,
+            text_blocks: vec![result.content],
+            structured_content: None,
+        })
+    }
 
     /// Cancel the rmcp session (closing the transport) within a bounded
     /// timeout. For stdio, a child that outlives the timeout is left to

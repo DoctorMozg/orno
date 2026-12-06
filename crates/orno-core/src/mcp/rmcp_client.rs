@@ -38,7 +38,7 @@ use crate::events::Redactor;
 use crate::pipeline::schema::{McpAuthConfig, McpHttpConfig, McpStdioConfig};
 use crate::pipeline::secret::SecretString;
 
-use super::{McpClient, McpTool, McpToolCallResult};
+use super::{McpClient, McpTool, McpToolCallResult, McpToolReply};
 
 /// Maximum time a single MCP handshake step (transport `serve`,
 /// `list_all_tools`, shutdown `cancel`) may run before the client
@@ -269,8 +269,20 @@ impl McpClient for RmcpClient {
         Ok(mcp_tools)
     }
 
-    #[instrument(skip(self, args), fields(mcp.server = %self.server, mcp.tool = %tool))]
     async fn call_tool(&self, tool: &str, args: Value) -> Result<McpToolCallResult, McpError> {
+        let reply = self.call_tool_with_content(tool, args).await?;
+        Ok(McpToolCallResult {
+            ok: reply.ok,
+            content: reply.text_blocks.join("\n"),
+        })
+    }
+
+    #[instrument(name = "call_tool", skip(self, args), fields(mcp.server = %self.server, mcp.tool = %tool))]
+    async fn call_tool_with_content(
+        &self,
+        tool: &str,
+        args: Value,
+    ) -> Result<McpToolReply, McpError> {
         let State::Connected { peer, .. } = &self.state else {
             return Err(McpError::CallFailed {
                 server: self.server.clone(),
@@ -318,15 +330,11 @@ impl McpClient for RmcpClient {
                 source: Box::new(e),
             })?;
 
-        let ok = !result.is_error.unwrap_or(false);
-        let content = result
-            .content
-            .iter()
-            .map(content_text)
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        Ok(McpToolCallResult { ok, content })
+        Ok(McpToolReply {
+            ok: !result.is_error.unwrap_or(false),
+            text_blocks: result.content.into_iter().map(content_text).collect(),
+            structured_content: result.structured_content,
+        })
     }
 
     #[instrument(skip(self), fields(mcp.server = %self.server))]
@@ -623,12 +631,12 @@ fn json_kind(v: &Value) -> &'static str {
     }
 }
 
-fn content_text(block: &ContentBlock) -> &str {
+fn content_text(block: ContentBlock) -> String {
     match block {
-        ContentBlock::Text(t) => &t.text,
-        ContentBlock::Image(_) => "[image content omitted]",
-        ContentBlock::Audio(_) => "[audio content omitted]",
-        _ => "[non-text content omitted]",
+        ContentBlock::Text(content) => content.text,
+        ContentBlock::Image(_) => "[image content omitted]".into(),
+        ContentBlock::Audio(_) => "[audio content omitted]".into(),
+        _ => "[non-text content omitted]".into(),
     }
 }
 
