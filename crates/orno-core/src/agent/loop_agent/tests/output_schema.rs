@@ -246,6 +246,7 @@ fn child_config() -> AgentConfig {
         base_url: None,
         headers: std::collections::BTreeMap::new(),
         price: None,
+        middleware: crate::middleware::MiddlewareConfig::default(),
         policy: {
             let mut p = request().policy;
             p.max_iterations = 3;

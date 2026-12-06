@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::PipelineError;
 use crate::llm::{Effort, EndpointOverride, Usage};
+use crate::middleware::MiddlewareConfig;
 
 use super::secret::{RedactedValues, SecretString};
 
@@ -63,6 +64,9 @@ pub struct AgentConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price: Option<Price>,
     pub policy: AgentPolicy,
+    /// Whole-plugin overrides of the pipeline's middleware defaults.
+    #[serde(default, skip_serializing_if = "MiddlewareConfig::is_empty")]
+    pub middleware: MiddlewareConfig,
 }
 
 impl AgentConfig {
@@ -100,6 +104,7 @@ impl fmt::Debug for AgentConfig {
             .field("headers", &RedactedValues(&self.headers))
             .field("price", &self.price)
             .field("policy", &self.policy)
+            .field("middleware", &self.middleware)
             .finish()
     }
 }

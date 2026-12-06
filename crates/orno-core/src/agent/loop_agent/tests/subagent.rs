@@ -93,6 +93,7 @@ pub(super) fn child_agent_config() -> AgentConfig {
         base_url: None,
         headers: std::collections::BTreeMap::new(),
         price: None,
+        middleware: crate::middleware::MiddlewareConfig::default(),
         policy: AgentPolicy {
             max_iterations: 1,
             max_total_tokens: 1_000,

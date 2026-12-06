@@ -9,9 +9,10 @@ use std::sync::OnceLock;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::error::PipelineError;
+use crate::middleware::{MiddlewareConfig, ResolvedMiddleware, STAGE_ORDER};
 use crate::sandbox::{SandboxSite, SandboxSpec};
 
 use super::checks;
@@ -38,6 +39,9 @@ pub struct PipelineSpec {
     /// Opt-in git access: worktrees and merges. Absent means neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitSpec>,
+    /// Defaults for agents and run-level middleware.
+    #[serde(default, skip_serializing_if = "MiddlewareConfig::is_empty")]
+    pub middleware: MiddlewareConfig,
 }
 
 /// Run-level limits. The two required fields bound every run.
@@ -142,7 +146,24 @@ impl PipelineSpec {
         }
         checks::validate_mcp_servers(&self.mcp_servers, &mut errors);
         checks::validate_agents(&self.agents, &self.mcp_servers, &mut errors);
+        self.middleware.validate(
+            "middleware",
+            &self
+                .agents
+                .values()
+                .flat_map(|agent| agent.allowed_tools.iter().map(String::as_str)),
+            &mut errors,
+        );
         checks::collect_errors(errors)
+    }
+
+    /// Effective middleware for a declared agent, including a child agent.
+    /// Every agent starts from the same pipeline defaults.
+    #[must_use]
+    pub fn resolved_middleware(&self, agent_name: &str) -> Option<ResolvedMiddleware> {
+        self.agents
+            .get(agent_name)
+            .map(|agent| self.middleware.resolve(Some(&agent.middleware)))
     }
 
     /// A copy with every secret reference replaced by its value, for use at
@@ -178,9 +199,43 @@ impl PipelineSpec {
         Ok(resolved)
     }
 
-    /// The spec as JSON with secrets shown as handles, never as values.
+    /// Canonical declaration JSON for internal use. Unresolved handles remain
+    /// handles, and literal declarations are retained for identity checks.
     pub fn to_plan_value(&self) -> Result<Value, serde_json::Error> {
         serde_json::to_value(self)
+    }
+
+    /// The plan for CLI inspection, with credentials and raw privacy rules masked.
+    ///
+    /// Errors: a settings value cannot be serialized as JSON.
+    pub fn to_plan_display_value(&self) -> Result<Value, serde_json::Error> {
+        let mut visible = self.clone();
+        visible.middleware = MiddlewareConfig::default();
+        for agent in visible.agents.values_mut() {
+            agent.middleware = MiddlewareConfig::default();
+        }
+        for credential in visible.secret_strings_mut() {
+            if credential.literal().is_some() {
+                *credential = SecretString::from("***");
+            }
+        }
+        let mut value = visible.to_plan_value()?;
+        let defaults = self.middleware.resolve(None);
+        let mut configured = !defaults.is_empty();
+        for (name, agent) in &self.agents {
+            let effective = self.middleware.resolve(Some(&agent.middleware));
+            if !effective.is_empty() {
+                value["agents"][name]["middleware"] = effective.summary();
+                configured = true;
+            }
+        }
+        if configured {
+            value["middleware"] = json!({
+                "defaults": defaults.summary(),
+                "stage_order": STAGE_ORDER,
+            });
+        }
+        Ok(value)
     }
 
     /// Every field that accepts a secret handle, with its path: agent
@@ -405,6 +460,9 @@ fn schema_violations(value: &Value) -> Vec<String> {
         .map(|e| {
             let pointer = e.instance_path().to_string();
             let path = pointer.trim_start_matches('/').replace('/', ".");
+            if is_middleware_path(&pointer) {
+                return middleware_shape_error(&e, &path);
+            }
             let hint = if holds_handle(e.instance()) {
                 "; secret handles go in agent headers, MCP env, headers and auth, and command env"
             } else {
@@ -419,6 +477,42 @@ fn schema_violations(value: &Value) -> Vec<String> {
         .collect();
     found.sort();
     found
+}
+
+fn is_middleware_path(pointer: &str) -> bool {
+    let mut segments = pointer.split('/').skip(1);
+    match segments.next() {
+        Some("middleware") => true,
+        Some("agents") => segments.nth(1) == Some("middleware"),
+        _ => false,
+    }
+}
+
+fn middleware_shape_error(error: &jsonschema::ValidationError<'_>, path: &str) -> String {
+    use jsonschema::error::ValidationErrorKind;
+
+    // The first alternative is the plugin settings object. Its nested paths
+    // carry the location of shape failures without printing any rule values.
+    if let ValidationErrorKind::AnyOf { context } = error.kind()
+        && error.instance().is_object()
+        && let Some(branch) = context.first()
+    {
+        let mut paths: Vec<_> = branch
+            .iter()
+            .map(|e| {
+                e.instance_path()
+                    .to_string()
+                    .trim_start_matches('/')
+                    .replace('/', ".")
+            })
+            .collect();
+        paths.sort();
+        paths.dedup();
+        if !paths.is_empty() {
+            return format!("{}: invalid middleware declaration", paths.join(", "));
+        }
+    }
+    format!("{path}: invalid middleware declaration")
 }
 
 #[cfg(test)]
@@ -452,6 +546,116 @@ mod tests {
         let spec = parse(minimal()).expect("valid");
         assert_eq!(spec.budget.max_agent_calls, 2);
         assert!(spec.agents.is_empty() && spec.commands.is_empty());
+    }
+
+    #[test]
+    fn middleware_is_absent_from_legacy_and_empty_canonical_plans() {
+        for explicit in [false, true] {
+            let mut input = minimal();
+            input["agents"] = json!({ "worker": agent() });
+            if explicit {
+                input["middleware"] = json!({});
+                input["agents"]["worker"]["middleware"] = json!({});
+            }
+            let spec = parse(input).expect("valid");
+            assert!(spec.resolved_middleware("worker").unwrap().is_empty());
+            let plan = spec.to_plan_value().unwrap();
+            assert!(plan.get("middleware").is_none());
+            assert!(plan["agents"]["worker"].get("middleware").is_none());
+        }
+    }
+
+    #[test]
+    fn middleware_inherits_replaces_and_disables_each_plugin() {
+        let mut input = minimal();
+        input["middleware"] = json!({
+            "context_budget": { "window_tokens": 8192, "completion_reserve": 512, "tools": ["subagent.child"] },
+            "compression": {}, "cache_telemetry": {}, "command_filter": false
+        });
+        let mut parent = agent();
+        parent["allowed_tools"] = json!(["subagent.child"]);
+        parent["policy"]["max_tool_calls"] = json!(1);
+        parent["policy"]["max_subagent_depth"] = json!(1);
+        parent["middleware"] = json!({
+            "context_budget": { "window_tokens": 4096, "completion_reserve": 256 },
+            "compression": false, "command_filter": {}
+        });
+        input["agents"] = json!({ "parent": parent, "child": agent() });
+        let spec = parse(input).expect("valid");
+        let parent = spec.resolved_middleware("parent").unwrap();
+        let child = spec.resolved_middleware("child").unwrap();
+        assert!(parent.command_filter.is_some() && child.command_filter.is_none());
+        assert!(parent.compression.is_none() && child.compression.is_some());
+        assert!(parent.cache_telemetry.is_some() && child.cache_telemetry.is_some());
+        assert!(spec.resolved_middleware("missing").is_none());
+        let parent_budget = parent.context_budget.unwrap();
+        assert_eq!(parent_budget.window_tokens, 4096);
+        assert!(parent_budget.tools.is_none(), "replace the whole config");
+        assert_eq!(child.context_budget.unwrap().window_tokens, 8192);
+        assert_eq!(
+            spec.to_plan_value().unwrap(),
+            parse(spec.to_plan_value().unwrap())
+                .unwrap()
+                .to_plan_value()
+                .unwrap(),
+            "canonical plan retains all declarations needed for resolution"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case(json!({"unknown_plugin": {}}), "middleware")]
+    #[case(json!({"cache_telemetry": true}), "middleware.cache_telemetry")]
+    #[case(json!({"compression": null}), "middleware.compression")]
+    #[case(json!({"command_filter": {"unknown_option": true}}), "middleware.command_filter")]
+    #[case(json!({"context_budget": {"window_tokens": 1024, "completion_reserve": 0}}), "completion_reserve")]
+    #[case(json!({"context_budget": {"window_tokens": 1024, "completion_reserve": 1024}}), "completion_reserve")]
+    #[case(json!({"context_budget": {"window_tokens": 1024, "completion_reserve": 1, "tools": ["Read"]}}), "tools")]
+    #[case(json!({"pii": {"fields": [{"id": "field", "pointer": "bad/path", "action": "redact"}]}}), "pointer")]
+    #[case(json!({"pii": {"fields": [{"id": "field", "pointer": "/bad~2path", "action": "block"}]}}), "pointer")]
+    #[case(json!({"pii": {"recognizers": [{"id": "rule", "kind": "regex", "pattern": "(raw-secret-canary", "action": "redact"}]}}), "pattern")]
+    #[case(json!({"pii": {"recognizers": [{"id": "rule", "kind": "regex", "pattern": "raw-secret-canary|", "action": "block"}]}}), "pattern")]
+    #[case(json!({"pii": {"recognizers": [{"id": "rule", "kind": "regex", "pattern": "raw-secret-canary".repeat(40), "action": "redact"}]}}), "middleware.pii")]
+    #[case(json!({"pii": {"recognizers": [{"id": "rule", "kind": "email", "pattern": "raw-secret-canary", "action": "redact"}]}}), "recognizers")]
+    #[case(json!({"pii": {"recognizers": [{"id": "rule", "kind": "email", "action": "allow"}]}}), "recognizers")]
+    #[case(json!({"pii": {"fields": vec![json!({"id": "field", "pointer": "/field", "action": "redact"}); 65]}}), "fields")]
+    #[case(json!({"pii": {"fields": [{"id": "dup", "pointer": "/x", "action": "redact"}], "recognizers": [{"id": "dup", "kind": "email", "action": "block"}]}}), "id")]
+    fn middleware_rejects_invalid_declarations(#[case] middleware: Value, #[case] path: &str) {
+        for scope in ["pipeline", "agent"] {
+            let mut input = minimal();
+            input["agents"] = json!({ "worker": agent() });
+            if scope == "pipeline" {
+                input["middleware"] = middleware.clone();
+            } else {
+                input["agents"]["worker"]["middleware"] = middleware.clone();
+            }
+            let error = parse(input).unwrap_err();
+            assert!(error.contains(path), "{scope}: {error}");
+            assert!(!error.contains("raw-secret-canary"), "{scope}: {error}");
+        }
+    }
+
+    #[test]
+    fn middleware_tool_selection_accepts_concrete_tools_from_declared_mcp_wildcards() {
+        let mut worker = agent();
+        worker["allowed_tools"] = json!(["mcp.repo.*"]);
+        worker["policy"]["max_tool_calls"] = json!(1);
+        worker["policy"]["allow_network"] = json!(true);
+        worker["policy"]["allow_mutations"] = json!(true);
+        worker["middleware"] = json!({
+            "context_budget": { "window_tokens": 4096, "completion_reserve": 128, "tools": ["mcp.repo.lookup.item"] }
+        });
+        let mut input = minimal();
+        input["agents"] = json!({ "worker": worker });
+        input["mcp_servers"] = json!({ "repo": { "transport": "stdio", "command": ["repo"] } });
+        assert!(parse(input.clone()).is_ok());
+        for name in [
+            "mcp.repo_other.lookup",
+            "mcp.repo..lookup",
+            "mcp.repo.lookup.*",
+        ] {
+            input["agents"]["worker"]["middleware"]["context_budget"]["tools"] = json!([name]);
+            assert!(parse(input.clone()).unwrap_err().contains("tools[0]"));
+        }
     }
 
     #[test]

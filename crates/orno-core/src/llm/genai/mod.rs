@@ -400,6 +400,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 price: None,
                 policy: default_policy(),
+                middleware: crate::middleware::MiddlewareConfig::default(),
             },
         );
         let err = GenAiTransport::from_agents(&agents, &BTreeMap::new())
@@ -525,6 +526,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 price: None,
                 policy: default_policy(),
+                middleware: crate::middleware::MiddlewareConfig::default(),
             },
         )])
     }

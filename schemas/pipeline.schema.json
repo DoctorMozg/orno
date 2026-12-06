@@ -41,6 +41,10 @@
         "$ref": "#/$defs/McpServerConfig"
       },
       "default": {}
+    },
+    "middleware": {
+      "description": "Defaults for agents and run-level middleware.",
+      "$ref": "#/$defs/MiddlewareConfig"
     }
   },
   "additionalProperties": false,
@@ -84,6 +88,10 @@
           "additionalProperties": {
             "$ref": "#/$defs/SecretString"
           }
+        },
+        "middleware": {
+          "description": "Whole-plugin overrides of the pipeline's middleware defaults.",
+          "$ref": "#/$defs/MiddlewareConfig"
         },
         "model": {
           "description": "Provider-side model identifier. For `OpenRouter` this is the\nslash-prefixed route (`openai/gpt-5`); for direct-vendor\nproviders this is the vendor's own model name.",
@@ -249,6 +257,38 @@
         "on_parse_error"
       ]
     },
+    "CacheTelemetrySettings": {
+      "description": "Opt in to separate reporting of provider cache observations.",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "CacheTelemetrySettingsDeclaration": {
+      "description": "A plugin declaration. Absence is represented by the registry's optional fields.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CacheTelemetrySettings"
+        },
+        {
+          "$ref": "#/$defs/DisabledMiddleware"
+        }
+      ]
+    },
+    "CommandFilterSettings": {
+      "description": "Opt in to projection for supported commands.",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "CommandFilterSettingsDeclaration": {
+      "description": "A plugin declaration. Absence is represented by the registry's optional fields.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CommandFilterSettings"
+        },
+        {
+          "$ref": "#/$defs/DisabledMiddleware"
+        }
+      ]
+    },
     "CommandSpec": {
       "description": "An external program the script may run. `argv` is never passed through\na shell.",
       "type": "object",
@@ -296,6 +336,64 @@
         "argv"
       ]
     },
+    "CompressionSettings": {
+      "description": "Opt in to deterministic compression of eligible tool results.",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "CompressionSettingsDeclaration": {
+      "description": "A plugin declaration. Absence is represented by the registry's optional fields.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CompressionSettings"
+        },
+        {
+          "$ref": "#/$defs/DisabledMiddleware"
+        }
+      ]
+    },
+    "ContextBudgetSettings": {
+      "description": "A per-request context window and the capacity reserved for completion.",
+      "type": "object",
+      "properties": {
+        "completion_reserve": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "tools": {
+          "description": "Declaration-form names intersected with the authorized tool catalog.\nOmission keeps every authorized tool. An empty list selects none.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "window_tokens": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 2
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "window_tokens",
+        "completion_reserve"
+      ]
+    },
+    "ContextBudgetSettingsDeclaration": {
+      "description": "A plugin declaration. Absence is represented by the registry's optional fields.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ContextBudgetSettings"
+        },
+        {
+          "$ref": "#/$defs/DisabledMiddleware"
+        }
+      ]
+    },
+    "DisabledMiddleware": {
+      "const": false
+    },
     "Effort": {
       "description": "Requested reasoning effort, in increasing order. Each provider maps it\nonto the settings the configured model supports.",
       "type": "string",
@@ -306,6 +404,31 @@
         "HIGH",
         "XHIGH",
         "MAX"
+      ]
+    },
+    "FieldRule": {
+      "description": "A rule for the value at an RFC 6901 JSON Pointer in a structured payload.",
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/PrivacyAction"
+        },
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "minLength": 1
+        },
+        "pointer": {
+          "type": "string",
+          "maxLength": 1024,
+          "pattern": "^(?:/(?:[^~/]|~[01])*)*$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "pointer",
+        "action"
       ]
     },
     "GitSpec": {
@@ -481,6 +604,28 @@
         }
       ]
     },
+    "MiddlewareConfig": {
+      "description": "Registry of the built-in plugins accepted by pipeline and agent declarations.",
+      "type": "object",
+      "properties": {
+        "cache_telemetry": {
+          "$ref": "#/$defs/CacheTelemetrySettingsDeclaration"
+        },
+        "command_filter": {
+          "$ref": "#/$defs/CommandFilterSettingsDeclaration"
+        },
+        "compression": {
+          "$ref": "#/$defs/CompressionSettingsDeclaration"
+        },
+        "context_budget": {
+          "$ref": "#/$defs/ContextBudgetSettingsDeclaration"
+        },
+        "pii": {
+          "$ref": "#/$defs/PiiSettingsDeclaration"
+        }
+      },
+      "additionalProperties": false
+    },
     "OnHistoryOverflow": {
       "description": "What the loop does with the turns it removes to keep the history\nunder `max_message_history_bytes`.",
       "oneOf": [
@@ -511,6 +656,38 @@
         }
       ]
     },
+    "PiiSettings": {
+      "description": "Privacy rules for structured fields and text.",
+      "type": "object",
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FieldRule"
+          },
+          "maxItems": 64
+        },
+        "recognizers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Recognizer"
+          },
+          "maxItems": 64
+        }
+      },
+      "additionalProperties": false
+    },
+    "PiiSettingsDeclaration": {
+      "description": "A plugin declaration. Absence is represented by the registry's optional fields.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PiiSettings"
+        },
+        {
+          "$ref": "#/$defs/DisabledMiddleware"
+        }
+      ]
+    },
     "Price": {
       "description": "Model prices in USD per million tokens. Cache reads are reported inside\nthe prompt token count, so they are charged at the input price.",
       "type": "object",
@@ -528,6 +705,94 @@
       "required": [
         "input_usd_per_mtok",
         "output_usd_per_mtok"
+      ]
+    },
+    "PrivacyAction": {
+      "description": "How a matching privacy rule handles the protected value.",
+      "type": "string",
+      "enum": [
+        "redact",
+        "block"
+      ]
+    },
+    "Recognizer": {
+      "description": "Bounded, local text recognizers.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/PrivacyAction"
+            },
+            "id": {
+              "type": "string",
+              "maxLength": 64,
+              "minLength": 1
+            },
+            "kind": {
+              "type": "string",
+              "const": "email"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id",
+            "action"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/PrivacyAction"
+            },
+            "id": {
+              "type": "string",
+              "maxLength": 64,
+              "minLength": 1
+            },
+            "kind": {
+              "type": "string",
+              "const": "luhn"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id",
+            "action"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/PrivacyAction"
+            },
+            "id": {
+              "type": "string",
+              "maxLength": 64,
+              "minLength": 1
+            },
+            "kind": {
+              "type": "string",
+              "const": "regex"
+            },
+            "pattern": {
+              "type": "string",
+              "maxLength": 512,
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id",
+            "action",
+            "pattern"
+          ]
+        }
       ]
     },
     "SandboxSpec": {
