@@ -7,12 +7,12 @@ use std::sync::{Arc, Weak};
 
 use anyhow::{Context, Result};
 
-use orno_core::agent::{Agent, LoopAgent, LoopAgentConfig};
+use orno_core::agent::{LoopAgent, LoopAgentConfig};
 use orno_core::events::{EventSink, Redactor};
 use orno_core::llm::LlmTransport;
 use orno_core::node::agent::AgentExecutor;
 use orno_core::node::{NodeExecutor, NodeRegistry};
-use orno_core::pipeline::{AgentConfig, PipelineSpec};
+use orno_core::pipeline::PipelineSpec;
 use orno_core::sandbox::{self, Bwrap};
 use orno_core::tool::{SubagentHandler, ToolHandler, builtin_handlers};
 
@@ -52,7 +52,7 @@ pub(crate) struct GitExecutors {
 /// The executors a run dispatches through: `shell`, the agent loop and, with
 /// a `git` block, the worktree and merge executors.
 pub(crate) fn build_registry(
-    loop_agent: Arc<LoopAgent>,
+    agent: AgentExecutor,
     shell: Arc<dyn NodeExecutor>,
     git: Option<GitExecutors>,
 ) -> Arc<NodeRegistry> {
@@ -62,17 +62,16 @@ pub(crate) fn build_registry(
         registry.register("worktree", worktree);
         registry.register("merge", merge);
     }
-    let agent: Arc<dyn Agent> = loop_agent;
-    registry.register("agent", Arc::new(AgentExecutor::from_agent(agent)));
+    registry.register("agent", Arc::new(agent));
     Arc::new(registry)
 }
 
-/// Inputs for [`build_loop_agent`]. Grouped to keep the call site
+/// Inputs for [`build_agent_executor`]. Grouped to keep the call site
 /// under the four-parameter threshold (CLAUDE.md convention).
 pub(crate) struct BuildLoopAgentArgs<'a> {
     pub transport: Arc<dyn LlmTransport>,
     pub builtin_tools: Vec<Arc<dyn ToolHandler>>,
-    pub agents: &'a BTreeMap<String, AgentConfig>,
+    pub spec: &'a PipelineSpec,
     pub sink: Arc<dyn EventSink>,
     pub redactor: Arc<Redactor>,
     pub body_excerpt_max_bytes: usize,
@@ -88,25 +87,36 @@ pub(crate) struct BuildLoopAgentArgs<'a> {
 /// One handler per entry in `agents`: the declared form
 /// `subagent.<name>` is the same string the parent's `allowed_tools`
 /// references, so registration key = handler name = allowlist entry.
-pub(crate) fn build_loop_agent(args: BuildLoopAgentArgs<'_>) -> Arc<LoopAgent> {
+pub(crate) fn build_agent_executor(args: BuildLoopAgentArgs<'_>) -> AgentExecutor {
     let BuildLoopAgentArgs {
         transport,
         builtin_tools,
-        agents,
+        spec,
         sink,
         redactor,
         body_excerpt_max_bytes,
     } = args;
-    Arc::new_cyclic(|weak: &Weak<LoopAgent>| {
+    let middleware: BTreeMap<_, _> = spec
+        .agents
+        .iter()
+        .map(|(name, config)| {
+            let resolved = spec.middleware.resolve(Some(&config.middleware));
+            (name.clone(), Arc::new(resolved))
+        })
+        .collect();
+    let loop_agent = Arc::new_cyclic(|weak: &Weak<LoopAgent>| {
         let mut tools = builtin_tools;
-        for (name, cfg) in agents {
-            tools.push(Arc::new(SubagentHandler::new(
-                format!("subagent.{name}"),
-                name.clone(),
-                cfg.clone(),
-                weak.clone(),
-                sink.clone(),
-            )));
+        for (name, cfg) in &spec.agents {
+            tools.push(Arc::new(
+                SubagentHandler::new(
+                    format!("subagent.{name}"),
+                    name.clone(),
+                    cfg.clone(),
+                    weak.clone(),
+                    sink.clone(),
+                )
+                .with_middleware(Arc::clone(&middleware[name])),
+            ));
         }
         LoopAgent::new(LoopAgentConfig {
             transport,
@@ -115,5 +125,6 @@ pub(crate) fn build_loop_agent(args: BuildLoopAgentArgs<'_>) -> Arc<LoopAgent> {
             body_excerpt_max_bytes,
             tools,
         })
-    })
+    });
+    AgentExecutor::from_agent(loop_agent).with_middleware(middleware)
 }

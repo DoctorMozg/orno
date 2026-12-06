@@ -55,8 +55,15 @@ impl EventEnvelope {
     /// order.
     #[must_use]
     pub fn new(seq: u64, event: Event) -> Self {
+        let schema_version = match &event {
+            Event::NodeFinished {
+                failure: Some(NodeFailure::PrivacyBlocked),
+                ..
+            } => CURRENT_SCHEMA_VERSION,
+            _ => 7,
+        };
         Self {
-            schema_version: CURRENT_SCHEMA_VERSION,
+            schema_version,
             seq,
             timestamp: OffsetDateTime::now_utc(),
             event,
@@ -71,8 +78,9 @@ impl EventEnvelope {
 /// `NodeFailure::TemplateRenderFailed` along with the pipeline format that
 /// produced them. Version 7 added `Event::WorktreeCreated`,
 /// `RunFinished.kept_worktrees`, `BudgetKind::Worktrees`, `Event::MergeStep`
-/// and the node kinds `worktree` and `merge`.
-pub const CURRENT_SCHEMA_VERSION: u32 = 7;
+/// and the node kinds `worktree` and `merge`. Version 8 adds middleware
+/// failure variants. Existing event shapes continue to use version 7.
+pub const CURRENT_SCHEMA_VERSION: u32 = 8;
 
 /// Keep the head of a string on a UTF-8 boundary, suffixed with `"…"`
 /// when truncation occurred; the result, marker included, fits `max_bytes`.

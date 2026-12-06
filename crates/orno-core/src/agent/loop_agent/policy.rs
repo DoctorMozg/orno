@@ -13,7 +13,7 @@ use crate::events::Event;
 use crate::llm::OrnoChatToolCall;
 use crate::pipeline::AgentPolicy;
 use crate::tool::net_guard::{DomainRules, DomainVerdict, is_blocked_ip, literal_ip};
-use crate::tool::{ToolEffect, ToolHandler, ToolInvocation};
+use crate::tool::{ToolEffect, ToolHandler, ToolInvocation, WebFetchHandler};
 
 use super::{LoopAgent, SUBAGENT_PREFIX};
 
@@ -236,6 +236,12 @@ impl LoopAgent {
         inv: ToolInvocation<'_>,
     ) -> Result<String, AgentError> {
         let tool_call = call.tool_call;
+        if call.handler.name() == "WebFetch"
+            && let Some(url) = tool_call.fn_arguments.get("url").and_then(Value::as_str)
+        {
+            WebFetchHandler::check_target_privacy(url, &inv)
+                .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
+        }
         let effect = call.handler.effect();
         if let Some(reason) = effect_denial(effect, call.policy) {
             return Ok(self
@@ -261,6 +267,9 @@ impl LoopAgent {
             .await
         {
             Ok(output) => Ok(output),
+            Err(ToolError::PrivacyBlocked { decision }) => {
+                Err(AgentError::PrivacyBlocked { decision })
+            },
             Err(err) if err.is_recoverable() => Ok(recoverable_feedback(&tool_call.fn_name, &err)),
             Err(source) => Err(AgentError::Tool {
                 name: tool_call.fn_name.clone(),

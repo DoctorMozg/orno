@@ -21,7 +21,7 @@ use orno_core::pipeline::expand_agent_wildcards;
 use orno_core::sandbox::Bwrap;
 
 use super::agent::{
-    BuildLoopAgentArgs, GitExecutors, assemble_builtin_tools, build_loop_agent, build_registry,
+    BuildLoopAgentArgs, GitExecutors, assemble_builtin_tools, build_agent_executor, build_registry,
     prepare_sandboxes,
 };
 use super::js_tape::{HeaderInputs, open_resume, start_recording};
@@ -140,7 +140,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         BuildLoopAgentArgs {
             transport,
             builtin_tools,
-            agents: &spec.agents,
+            spec: &spec,
             sink: sink.clone(),
             redactor,
             body_excerpt_max_bytes,
@@ -246,10 +246,10 @@ fn assemble_runner(
             })
         })
         .transpose()?;
-    let loop_agent = build_loop_agent(loop_args);
+    let agent = build_agent_executor(loop_args);
     Ok(ScriptRunner::new(
         sink,
-        build_registry(loop_agent, shell, git),
+        build_registry(agent, shell, git),
         redactor,
         runner_config,
     ))

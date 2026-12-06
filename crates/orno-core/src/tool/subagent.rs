@@ -30,6 +30,7 @@ use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::agent::{Agent, AgentRequest, LoopAgent};
 use crate::error::ToolError;
 use crate::events::{Event, EventSink};
+use crate::middleware::ResolvedMiddleware;
 use crate::pipeline::{AgentConfig, AgentPolicy};
 
 #[derive(Clone)]
@@ -50,6 +51,7 @@ pub struct SubagentHandler {
     /// owns its copy so a mid-run pipeline mutation cannot change
     /// the child's policy.
     child_config: AgentConfig,
+    child_middleware: Arc<ResolvedMiddleware>,
     /// Effect class derived once from `child_config.policy` at
     /// construction. Pipeline-load compose-down already guarantees
     /// child.policy ≤ parent.policy on both axes, so returning the
@@ -99,14 +101,23 @@ impl SubagentHandler {
         sink: Arc<dyn EventSink>,
     ) -> Self {
         let declared_effect = effect_from_policy(&child_config.policy);
+        let child_middleware = Arc::new(child_config.middleware.resolve(None));
         Self {
             tool_name,
             child_agent_name,
             child_config,
+            child_middleware,
             declared_effect,
             parent,
             sink,
         }
+    }
+
+    /// Attach the child's policy resolved against pipeline defaults.
+    #[must_use]
+    pub fn with_middleware(mut self, middleware: Arc<ResolvedMiddleware>) -> Self {
+        self.child_middleware = middleware;
+        self
     }
 
     /// Refuse a child whose roots are not inside the calling parent's. Spec
@@ -222,6 +233,7 @@ impl ToolHandler for SubagentHandler {
             model: Arc::from(self.child_config.model.as_str()),
             effort: self.child_config.effort,
             policy: self.child_config.policy.clone(),
+            middleware: Arc::clone(&self.child_middleware),
             allowed_tools: self.child_config.allowed_tools.clone(),
             depth: child_depth,
             // Charging the parent's scope is what makes token and tool-call

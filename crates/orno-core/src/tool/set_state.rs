@@ -230,6 +230,8 @@ mod tests {
             roots: &[],
             domains: DomainRules::default(),
             sandbox: None,
+            middleware: None,
+            redactor: None,
         }
     }
 
@@ -465,17 +467,7 @@ mod tests {
     #[tokio::test]
     async fn missing_state_handle_is_invocation_error() {
         let h = handler(Redactor::default(), 1024);
-        let inv = ToolInvocation {
-            run_id: "run_test",
-            node_id: "n",
-            call_id: "c1",
-            depth: 0,
-            state_handle: None,
-            budget: None,
-            roots: &[],
-            domains: DomainRules::default(),
-            sandbox: None,
-        };
+        let inv = ToolInvocation::for_test("c1");
         let err = h
             .invoke(inv, json!({ "key": "plan", "value": 1 }))
             .await

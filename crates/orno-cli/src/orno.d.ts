@@ -194,6 +194,7 @@ interface OrnoError extends Error {
     | "budget_exceeded"
     | "tool_denied"
     | "output_schema_violation"
+    | "privacy_blocked"
     | "timed_out"
     | "cancelled";
   /** `executor_error`: the error chain. */

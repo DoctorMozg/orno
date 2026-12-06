@@ -641,6 +641,8 @@ impl LoopAgent {
                 blocked: &st.req.policy.blocked_domains,
             },
             sandbox: st.req.policy.sandbox.as_ref(),
+            middleware: Some(&st.req.middleware),
+            redactor: Some(&self.config.redactor),
         };
         let call = ToolCall {
             handler,

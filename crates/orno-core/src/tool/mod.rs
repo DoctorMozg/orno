@@ -28,6 +28,7 @@ use serde_json::Value;
 use crate::agent::BudgetScope;
 use crate::error::ToolError;
 use crate::events::Redactor;
+use crate::middleware::ResolvedMiddleware;
 use crate::sandbox::{Bwrap, SandboxSpec};
 use net_guard::DomainRules;
 
@@ -182,6 +183,10 @@ pub struct ToolInvocation<'a> {
     /// The calling agent's `sandbox`, which `Bash` runs inside. `None`
     /// outside a `LoopAgent` (unit tests) and for agents without one.
     pub sandbox: Option<&'a SandboxSpec>,
+    /// Effective middleware of the calling agent.
+    pub middleware: Option<&'a ResolvedMiddleware>,
+    /// Configured credential redaction, applied alongside local privacy.
+    pub redactor: Option<&'a Redactor>,
 }
 
 /// Borrow-scoped pointer to a single node's `state` buffer. Held for
@@ -223,6 +228,8 @@ impl<'a> ToolInvocation<'a> {
             roots: &[],
             domains: DomainRules::default(),
             sandbox: None,
+            middleware: None,
+            redactor: None,
         }
     }
 
@@ -240,6 +247,8 @@ impl<'a> ToolInvocation<'a> {
             roots,
             domains: DomainRules::default(),
             sandbox: None,
+            middleware: None,
+            redactor: None,
         }
     }
 }

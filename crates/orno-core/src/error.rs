@@ -316,6 +316,12 @@ pub enum AgentError {
     #[error("agent output did not match output_schema: {}", .errors.join("; "))]
     OutputSchemaViolation { errors: Vec<String> },
 
+    /// The agent cannot safely send or publish a payload under its privacy policy.
+    #[error("agent blocked by privacy policy")]
+    PrivacyBlocked {
+        decision: crate::middleware::privacy::Decision,
+    },
+
     /// A tool's arguments failed to parse and `on_parse_error: fail`
     /// was set.
     #[error("tool `{tool}` arguments failed to parse: {error}")]
@@ -463,6 +469,12 @@ impl std::fmt::Display for RecoverableKind {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ToolError {
+    /// An effect target or payload cannot leave the process under local privacy.
+    #[error("tool blocked by privacy policy")]
+    PrivacyBlocked {
+        decision: crate::middleware::privacy::Decision,
+    },
+
     /// The tool ran and failed in a way the model can react to (missing
     /// file, timeout, tool-reported error). The agent loop feeds
     /// `message` back as a tool result instead of terminating.
