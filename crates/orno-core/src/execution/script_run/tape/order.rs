@@ -118,13 +118,8 @@ impl Driver<'_> {
                     let Some(call) = self.ordered_calls.remove(&next.node_id) else {
                         return Some(End::Internal("ordered replay has no pending call".into()));
                     };
-                    if let Some(output) = CallOutput::from_entry(&call.entry) {
-                        self.env.replay_charge(output.usage);
-                        if let Some(end) = self.settle(&call.running, call.call, output).await {
-                            return Some(end);
-                        }
-                    } else {
-                        self.replay_unsettled(call).await;
+                    if let Some(end) = self.replay_finish(call).await {
+                        return Some(end);
                     }
                 },
             }
@@ -132,9 +127,28 @@ impl Driver<'_> {
         None
     }
 
+    async fn replay_finish(&mut self, call: OrderedCall) -> Option<End> {
+        if let Some(output) = CallOutput::from_entry(&call.entry) {
+            self.env.replay_charge(output.usage);
+            return self.settle(&call.running, call.call, output).await;
+        }
+        let end = match call.entry.result {
+            CallResult::BudgetExceeded { budget_kind } => Some(End::Breach(budget_kind)),
+            _ => None,
+        };
+        self.replay_unsettled(call).await;
+        end
+    }
+
     async fn replay_unsettled(&mut self, call: OrderedCall) {
-        self.env.replay_charge(call.entry.usage);
-        self.finish_unsettled(&call.running, call.entry.failure.as_ref(), call.entry.usage)
+        let CallEntry {
+            result,
+            failure,
+            usage,
+            ..
+        } = *call.entry;
+        self.env.replay_charge(usage);
+        self.finish_unsettled(&call.running, failure.as_ref(), result, usage)
             .await;
     }
 

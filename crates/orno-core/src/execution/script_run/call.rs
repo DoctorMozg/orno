@@ -61,7 +61,7 @@ impl CallOutput {
             js: match &entry.result {
                 CallResult::Resolved(value) => Ok(value.clone()),
                 CallResult::Rejected(detail) => Err(detail.clone()),
-                CallResult::Unsettled => return None,
+                CallResult::Unsettled | CallResult::BudgetExceeded { .. } => return None,
             },
             usage: entry.usage,
         })
@@ -237,16 +237,7 @@ impl CallEnv {
         self.record_result(running, output.failure.as_ref(), result, output.usage);
     }
 
-    pub(super) fn record_unsettled(
-        &self,
-        running: &Running,
-        failure: Option<&NodeFailure>,
-        usage: CallUsage,
-    ) {
-        self.record_result(running, failure, CallResult::Unsettled, usage);
-    }
-
-    fn record_result(
+    pub(super) fn record_result(
         &self,
         running: &Running,
         failure: Option<&NodeFailure>,

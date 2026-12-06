@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::TapeError;
-use crate::events::{CallMetadata, Event, NodeFailure};
+use crate::events::{BudgetKind, CallMetadata, Event, NodeFailure};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy;
 use crate::pipeline::PipelineSpec;
@@ -190,6 +190,14 @@ pub enum CallResult {
     Rejected(Value),
     /// Teardown published a terminal event without replying to the promise.
     Unsettled,
+    /// The run budget withheld the reply at this finish publication.
+    BudgetExceeded { budget_kind: BudgetKind },
+}
+
+impl CallResult {
+    fn has_reply(&self) -> bool {
+        matches!(self, Self::Resolved(_) | Self::Rejected(_))
+    }
 }
 
 /// What a call charged to the run budget, so a replay spends the same.
