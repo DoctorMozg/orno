@@ -1742,7 +1742,7 @@ for line in sys.stdin:
             structured = {"private_id":"MCP_SYNTHETIC_STRUCTURED_ID","label":"structured neighbor"}
             text_json = {"private_id":"MCP_SYNTHETIC_TEXT_ID","label":"text neighbor"}
             blocks = []
-            if mode not in ("field_structured_only", "field_structured_error"):
+            if mode not in ("field_structured_only", "field_structured_error", "field_split", "field_split_error"):
                 blocks.append("plain neighbor")
             if mode in ("field_copies", "field_exact_copy"):
                 blocks.append(json.dumps(structured))
@@ -1753,9 +1753,11 @@ for line in sys.stdin:
                 blocks.append(json.dumps({"label":"safe earlier JSON neighbor"}))
             if mode in ("field_copies", "field_exact_copy", "field_json_error", "field_block_later_text"):
                 blocks.append(json.dumps(text_json))
+            if mode in ("field_split", "field_split_error"):
+                blocks.extend(json.dumps(text_json, indent=2).splitlines())
             result = {"content":[{"type":"text","text":block} for block in blocks],
-                      "isError":mode in ("field_json_error", "field_structured_error")}
-            if mode != "field_json_error":
+                      "isError":mode in ("field_json_error", "field_structured_error", "field_split_error")}
+            if mode not in ("field_json_error", "field_split", "field_split_error"):
                 result["structuredContent"] = (
                     {"label":"clean structured neighbor"} if mode == "field_block_later_text"
                     else structured
@@ -3404,6 +3406,39 @@ fn privacy_refuses_a_matched_inherited_bash_cwd_before_launch() {
 
 #[test]
 #[cfg(unix)]
+fn privacy_checks_bash_default_root_after_resolving_it() {
+    const PRIVATE_DIR: &str = "root-target@example.test";
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join(PRIVATE_DIR);
+    std::fs::create_dir(&target).unwrap();
+    let alias = tmp.path().join("ordinary-root");
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    let upstream = Upstream::start();
+    let mut plan = spec(&upstream.url, &["Bash"]);
+    plan["agents"]["a"]["policy"]["roots"] = json!([alias]);
+    plan["agents"]["a"]["policy"]["unconfined_shell"] = json!(true);
+    plan["middleware"]["pii"] = email_pii();
+    let result = run(
+        upstream,
+        &plan,
+        vec![
+            tool(
+                "default-root",
+                "Bash",
+                &json!({"command":": > effect-marker"}),
+            ),
+            text("done", 4, 2),
+        ],
+        tmp.path(),
+    );
+    result.require_privacy_failure();
+    assert_eq!(result.requests.len(), 1);
+    assert!(!target.join("effect-marker").exists());
+    result.excludes(&[PRIVATE_DIR]);
+}
+
+#[test]
+#[cfg(unix)]
 fn configured_secret_stays_redacted_in_tool_output_with_and_without_pii() {
     const EMAIL: &str = "result-neighbor@example.test";
     let dir = tempfile::tempdir().unwrap();
@@ -4650,6 +4685,16 @@ fn mcp_reply_fields_protect_an_exact_structured_content_text_copy() {
 fn mcp_reply_fields_protect_tool_reported_json_errors() {
     let result = run_mcp_reply_fields("field_json_error", Some("redact"));
     assert_protected_mcp_reply_fields(&result, false, &["text neighbor"], true);
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_fields_protect_json_split_across_text_blocks() {
+    for (mode, ok) in [("field_split", true), ("field_split_error", false)] {
+        let result = run_mcp_reply_fields(mode, Some("redact"));
+        assert_protected_mcp_reply_fields(&result, ok, &["text neighbor"], false);
+        assert_mcp_reply_fields_blocked(mode);
+    }
 }
 
 #[test]
