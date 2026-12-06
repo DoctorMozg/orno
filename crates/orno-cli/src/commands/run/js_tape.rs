@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
-use orno_core::events::{EventSink, Redactor};
+use orno_core::events::EventSink;
 use orno_core::execution::{
     OnMiss, ReplayTape, ScriptRef, TAPE_FORMAT_VERSION, TapeHeader, TapeRecorder,
 };
@@ -33,7 +33,7 @@ pub(super) struct HeaderInputs<'a> {
     pub run_id: &'a str,
     pub clock_ms: f64,
     pub env: &'a BTreeMap<String, String>,
-    pub redactor: &'a Redactor,
+    pub policy_digest: Option<String>,
 }
 
 /// Create the `--record` file, if asked for, over `inner`.
@@ -50,11 +50,8 @@ pub(super) fn start_recording(
         script: ScriptRef::for_recording(inputs.script, path)?,
         run_id: inputs.run_id.to_string(),
         clock_ms: inputs.clock_ms,
-        env: inputs
-            .env
-            .iter()
-            .map(|(k, v)| (k.clone(), inputs.redactor.redact(v).into_owned()))
-            .collect(),
+        env: inputs.env.clone(),
+        policy_digest: inputs.policy_digest.clone(),
     };
     let recorder = TapeRecorder::create(path, header, inner)
         .with_context(|| format!("creating recording `{}`", path.display()))?;

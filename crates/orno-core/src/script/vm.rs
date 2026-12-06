@@ -4,9 +4,9 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 
 use rquickjs::{
     CaughtError, Context, Ctx, Exception, Function, JobError, Module, Object, Runtime, Value,
@@ -16,7 +16,7 @@ use serde_json::Value as Json;
 use crate::error::ScriptError;
 use crate::pipeline::spec::is_secret_name;
 
-use super::host::{HostState, build_host};
+use super::host::{Console, HostState, build_host};
 use super::jail::PipelineDir;
 use super::modules::{JailLoader, JailResolver, Rejection, RejectionSlot};
 use super::run::{RunParams, RunRequest};
@@ -38,6 +38,7 @@ const PRELUDE: &str = include_str!("prelude.js");
 pub(crate) struct Boot {
     pub(crate) jail: PipelineDir,
     pub(crate) main: PathBuf,
+    pub(crate) console: Arc<Mutex<Console>>,
     pub(crate) limits: ScriptLimits,
     pub(crate) cancel: Arc<AtomicBool>,
 }
@@ -201,6 +202,7 @@ fn serve(
 ) {
     let host_state = Rc::new(HostState {
         jail: boot.jail.clone(),
+        console: Arc::clone(&boot.console),
         declared_secrets: RefCell::new(None),
         run: RefCell::new(None),
     });

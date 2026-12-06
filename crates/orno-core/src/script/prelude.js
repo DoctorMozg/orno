@@ -3,16 +3,24 @@
 // console to the host log, and builds the ctx the pipeline's plan() and run()
 // receive.
 (host, cfg) => {
-  const show = (v) => {
-    if (typeof v === "string") return v;
+  const stringify = JSON.stringify;
+  const snapshot = (v) => {
+    if (typeof v === "string") return { text: v };
     try {
-      const json = JSON.stringify(v);
-      return json === undefined ? String(v) : json;
+      const json = stringify(v);
+      if (json !== undefined) {
+        // A custom toJSON can render an object as a scalar, losing its fields.
+        if (v !== null && typeof v === "object" && json[0] !== "{" && json[0] !== "[") {
+          return { opaque: json };
+        }
+        return { json };
+      }
     } catch {
-      return String(v);
+      // Preserve the legacy fallback for cyclic objects when privacy is off.
     }
+    return { opaque: String(v) };
   };
-  const logger = (level) => (...args) => host.log(level, args.map(show).join(" "));
+  const logger = (level) => (...args) => host.log(level, stringify(args.map(snapshot)));
   globalThis.console = Object.freeze({
     log: logger("log"),
     info: logger("info"),

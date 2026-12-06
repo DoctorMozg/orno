@@ -1,15 +1,19 @@
 //! Loading JS pipeline files for `validate` and `plan`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use orno_core::events::Redactor;
 use orno_core::execution::masked_secrets;
+use orno_core::middleware::privacy::{self, Boundary, Disposition, Payload};
 use orno_core::pipeline::PipelineSpec;
 use orno_core::script::{ScriptLimits, ScriptVm};
 
 use super::run::RunFlags;
-use super::run::secrets::resolve_declared;
+use super::run::secrets::{redaction_values, resolve_declared};
 
 /// A script loaded and planned: the VM that still holds `run()`, the spec
 /// its `plan()` returned, and the values of its declared names.
@@ -22,11 +26,54 @@ pub struct LoadedScript {
     pub secrets: BTreeMap<String, String>,
 }
 
+impl LoadedScript {
+    /// The tape must reproduce the exact inputs that selected the plan and
+    /// will select its run branch. Check the environment in its header shape.
+    pub fn check_tape_env(&self, redactor: &Redactor) -> Result<()> {
+        if self.env.is_empty() {
+            return Ok(());
+        }
+        let mut context = serde_json::json!({ "env": self.env });
+        let policy = self.spec.middleware.resolve(None);
+        let decision = privacy::apply(
+            Payload::Json(&mut context),
+            Boundary::Identity,
+            &policy,
+            Some(redactor),
+        );
+        ensure!(
+            matches!(decision.disposition, Disposition::Unchanged)
+                && self
+                    .env
+                    .values()
+                    .all(|value| matches!(redactor.redact(value), Cow::Borrowed(_))),
+            "declared environment ({}) is not safe to store in a recording",
+            self.env
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        Ok(())
+    }
+}
+
 /// Evaluate the script's `plan()` and validate what it returns.
 ///
 /// `flags` supplies the values of the names the script declares in
 /// `export const env`: the process environment, then `--env-file`, then `-e`.
 pub fn load_script(path: &Path, flags: &RunFlags) -> Result<LoadedScript> {
+    let loaded = load_script_deferred(path, flags)?;
+    let redactor = Arc::new(Redactor::new(&redaction_values(
+        &loaded.spec,
+        &loaded.secrets,
+    )));
+    loaded.vm.admit_console(&loaded.spec, &redactor);
+    Ok(loaded)
+}
+
+/// Keep load and plan diagnostics pending while run admission is in progress.
+pub fn load_script_deferred(path: &Path, flags: &RunFlags) -> Result<LoadedScript> {
     let vm = load_vm(path)?;
     let declared = vm.declared();
 

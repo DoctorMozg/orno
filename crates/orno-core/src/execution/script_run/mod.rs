@@ -16,17 +16,20 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::task::{Id, JoinError, JoinSet};
 use tracing::instrument;
+use tracing::instrument::WithSubscriber;
 
 use super::RunnerConfig;
 use crate::agent::BudgetScope;
 use crate::error::ScriptError;
-use crate::events::redactor::Keep;
 use crate::events::{
     BudgetKind, CallMetadata, Event, EventSink, NodeFailure, Redactor, RunFailure,
+    truncate_excerpt, truncate_tail,
 };
+use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy::Boundary;
 use crate::node::NodeRegistry;
 use crate::pipeline::PipelineSpec;
 use crate::script::{HostCall, HostKind, RunParams, ScriptEvent, ScriptVm};
@@ -105,6 +108,7 @@ impl ScriptRunner {
     /// aborts the script and every call in flight.
     #[instrument(skip(self, vm, inputs), fields(pipeline.run_id = %inputs.run_id))]
     pub async fn run(&self, vm: &ScriptVm, inputs: ScriptRunInputs) -> ScriptRunOutcome {
+        vm.admit_console(&inputs.spec, &self.redactor);
         self.sink
             .record(Event::RunStarted {
                 run_id: inputs.run_id.clone(),
@@ -120,10 +124,33 @@ impl ScriptRunner {
             tracing::info!(unused, "the recording holds calls this run did not make");
         }
 
-        let mut outcome = self.outcome_of(end, driver.failed);
+        let defaults = inputs.spec.middleware.resolve(None);
+        let metadata_only = defaults.pii.is_none()
+            && inputs.spec.agents.values().any(|agent| {
+                inputs
+                    .spec
+                    .middleware
+                    .resolve(Some(&agent.middleware))
+                    .pii
+                    .is_some()
+            });
+        let mut outcome = self.outcome_of(end, driver.failed, &defaults, metadata_only);
         // Replay has no worktree executor, so it neither creates nor cleans.
         if let Some(worktrees) = self.registry.get("worktree") {
-            outcome.kept_worktrees = worktrees.end_run(&inputs.run_id, outcome.ok).await;
+            let cleanup = worktrees.end_run(&inputs.run_id, outcome.ok);
+            let paths = if defaults.pii.is_some() || !self.redactor.is_noop() {
+                cleanup.with_subscriber(tracing::Dispatch::none()).await
+            } else {
+                cleanup.await
+            };
+            let mut details = json!({ "kept_worktrees": paths });
+            if self
+                .redactor
+                .protect_json(&mut details, &defaults, Boundary::Content)
+            {
+                outcome.kept_worktrees =
+                    serde_json::from_value(details["kept_worktrees"].take()).unwrap_or_default();
+            }
         }
         tracing::info!(
             ok = outcome.ok,
@@ -144,7 +171,13 @@ impl ScriptRunner {
         outcome
     }
 
-    fn outcome_of(&self, end: End, failed_nodes: Vec<String>) -> ScriptRunOutcome {
+    fn outcome_of(
+        &self,
+        end: End,
+        failed_nodes: Vec<String>,
+        defaults: &ResolvedMiddleware,
+        metadata_only: bool,
+    ) -> ScriptRunOutcome {
         let failure = |error| ScriptRunOutcome {
             ok: false,
             failed_nodes: failed_nodes.clone(),
@@ -154,8 +187,14 @@ impl ScriptRunner {
         };
         match end {
             End::Script(Ok(mut output)) => {
-                if let Some(value) = output.as_mut() {
-                    self.redactor.redact_json(value);
+                if let Some(value) = output.as_mut()
+                    && !self
+                        .redactor
+                        .protect_json(value, defaults, Boundary::Content)
+                {
+                    return failure(RunFailure::InvalidOutput {
+                        reason: "run output blocked by privacy policy".to_string(),
+                    });
                 }
                 ScriptRunOutcome {
                     ok: true,
@@ -165,23 +204,26 @@ impl ScriptRunner {
                     kept_worktrees: Vec::new(),
                 }
             },
-            End::Script(Err(error)) => failure(self.script_failure(error)),
+            End::Script(Err(error)) => failure(self.script_failure(error, defaults, metadata_only)),
             End::Breach(budget_kind) => failure(RunFailure::BudgetExceeded { budget_kind }),
-            End::Internal(message) => failure(RunFailure::Internal { message }),
+            End::Internal(message) => failure(RunFailure::Internal {
+                message: self.protect_diagnostic(message, defaults, metadata_only),
+            }),
             End::ReplayMiss { node_id, reason } => {
                 failure(RunFailure::ReplayMiss { node_id, reason })
             },
         }
     }
 
-    fn script_failure(&self, error: ScriptError) -> RunFailure {
-        let max = self.config.max_output_bytes;
+    fn script_failure(
+        &self,
+        error: ScriptError,
+        defaults: &ResolvedMiddleware,
+        metadata_only: bool,
+    ) -> RunFailure {
         match error {
-            ScriptError::Exception { message, stack } => RunFailure::Exception {
-                message: self.redactor.redact_bounded(&message, max, Keep::Head),
-                stack_tail: self
-                    .redactor
-                    .redact_bounded(&stack_tail(&stack), max, Keep::Tail),
+            ScriptError::Exception { message, stack } => {
+                self.exception(message, &stack, defaults, metadata_only)
             },
             ScriptError::Timeout { .. } => RunFailure::BudgetExceeded {
                 budget_kind: BudgetKind::WallClock,
@@ -189,11 +231,76 @@ impl ScriptRunner {
             ScriptError::MemoryLimit { limit_bytes } => RunFailure::MemoryLimit {
                 limit_bytes: limit_bytes as u64,
             },
-            ScriptError::RunResult { reason } => RunFailure::InvalidOutput { reason },
+            ScriptError::RunResult { reason } => RunFailure::InvalidOutput {
+                reason: self.protect_diagnostic(reason, defaults, metadata_only),
+            },
             other => RunFailure::Internal {
-                message: other.to_string(),
+                message: self.protect_diagnostic(other.to_string(), defaults, metadata_only),
             },
         }
+    }
+
+    fn exception(
+        &self,
+        message: String,
+        stack: &str,
+        defaults: &ResolvedMiddleware,
+        metadata_only: bool,
+    ) -> RunFailure {
+        let omitted = || RunFailure::Exception {
+            message: "script exception details omitted by privacy policy".into(),
+            stack_tail: String::new(),
+        };
+        if metadata_only {
+            return omitted();
+        }
+        let mut message = message;
+        if defaults.pii.is_some()
+            && let Ok(mut thrown @ (Value::Array(_) | Value::Object(_))) =
+                serde_json::from_str::<Value>(&message)
+        {
+            // QuickJS describes structured thrown values as JSON text.
+            if !self
+                .redactor
+                .protect_json(&mut thrown, defaults, Boundary::Content)
+            {
+                return omitted();
+            }
+            message = thrown.to_string();
+        }
+        let mut detail = json!({ "message": message, "stack": stack });
+        if !self
+            .redactor
+            .protect_json(&mut detail, defaults, Boundary::Content)
+        {
+            return omitted();
+        }
+        let cap = self.config.max_output_bytes;
+        RunFailure::Exception {
+            message: truncate_excerpt(detail["message"].as_str().unwrap_or_default(), cap),
+            stack_tail: truncate_tail(
+                &stack_tail(detail["stack"].as_str().unwrap_or_default()),
+                cap,
+            ),
+        }
+    }
+
+    fn protect_diagnostic(
+        &self,
+        message: String,
+        defaults: &ResolvedMiddleware,
+        metadata_only: bool,
+    ) -> String {
+        let mut value = Value::String(message);
+        if !metadata_only
+            && self
+                .redactor
+                .protect_json(&mut value, defaults, Boundary::Content)
+            && let Value::String(allowed) = value
+        {
+            return truncate_excerpt(&allowed, self.config.max_output_bytes);
+        }
+        "script diagnostic details omitted by privacy policy".into()
     }
 }
 
@@ -398,9 +505,10 @@ impl<'a> Driver<'a> {
                 replayed = matches!(decision, Decision::Replay(_)),
                 "host call starting"
             );
+            let policy = self.env.policy(&call);
             let metadata = match &decision {
                 Decision::Replay(entry) if offline => entry.metadata.clone(),
-                _ => self.env.scrub_metadata(&call.metadata),
+                _ => self.env.scrub_metadata(&call.metadata, &policy),
             };
             self.runner
                 .sink
@@ -426,7 +534,7 @@ impl<'a> Driver<'a> {
             }
             let env = Arc::clone(&self.env);
             let handle = self.tasks.spawn(async move {
-                let output = env.execute(&call).await;
+                let output = env.execute(&call, &policy).await;
                 env.record(node_id, hash, metadata, &output);
                 (call, output)
             });
