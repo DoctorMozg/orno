@@ -181,6 +181,8 @@ A server's own claim that a tool is read-only is not trusted. If you do not trus
 
 ## See also
 
+- [Use external tools](use-external-tools.md). Recipes for search, GitHub, Playwright, fixed
+  API requests, and approvals.
 - [Pipeline JS › mcp_servers](../reference/pipeline-js.md#mcp_servers): every field.
 - [Tools › `mcp.<server>.<tool>`](../reference/tools.md#mcpservertool), and [effect classes](../reference/tools.md#effect-classes).
 - [Pass secrets](pass-secrets.md).

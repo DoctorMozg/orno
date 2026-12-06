@@ -22,6 +22,8 @@ End-to-end walkthroughs. If you're new to orno, work through them in order.
 Task-shaped recipes. Pick the one that matches what you're trying to do.
 
 - [Add an MCP server](how-to/add-mcp-server.md): stdio + streamable-HTTP recipes.
+- [Use external tools](how-to/use-external-tools.md). Set up search, GitHub, and browser tools,
+  fixed API commands, and CI approvals.
 - [Pass secrets](how-to/pass-secrets.md): `export const secrets`, `secret()` handles, redaction, provider keys.
 - [Pass state between calls](how-to/pass-state-between-calls.md): `SetState`, `result.state` and plain JS variables.
 - [Tighten the budget](how-to/tighten-budget.md): sizing the run budget and per-agent ceilings.
