@@ -1764,9 +1764,16 @@ for line in sys.stdin:
                 ]
             if mode == "field_compact_structured":
                 structured["label"] = "structured neighbor\nMCP_SYNTHETIC_RENDER_MARKER"
+            if mode in ("field_embedded", "field_embedded_error", "field_embedded_duplicate"):
+                document = json.dumps(text_json)
+                if mode == "field_embedded_duplicate":
+                    blocks = ["fixture prose start\nfixture prose end",
+                              "safe intro\n" + document + "\nsafe outro", document]
+                else:
+                    blocks = ["safe intro\n" + document + "\nsafe outro"]
             result = {"content":[{"type":"text","text":block} for block in blocks],
-                      "isError":mode in ("field_json_error", "field_structured_error", "field_split_error", "field_compact_error", "field_multiline_error")}
-            if mode not in ("field_json_error", "field_split", "field_split_error", "field_compact_success", "field_compact_error", "field_multiline", "field_multiline_error"):
+                      "isError":mode in ("field_json_error", "field_structured_error", "field_split_error", "field_compact_error", "field_multiline_error", "field_embedded_error")}
+            if mode not in ("field_json_error", "field_split", "field_split_error", "field_compact_success", "field_compact_error", "field_multiline", "field_multiline_error", "field_embedded", "field_embedded_error", "field_embedded_duplicate"):
                 result["structuredContent"] = (
                     {"label":"clean structured neighbor"} if mode == "field_block_later_text"
                     else structured
@@ -4819,6 +4826,39 @@ fn mcp_reply_keeps_untouched_json_after_multiline_prose_redaction() {
 
 #[test]
 #[cfg(unix)]
+fn mcp_reply_fields_cover_embedded_json_and_its_copies() {
+    for (mode, ok, expected_count) in [
+        ("field_embedded", true, 1),
+        ("field_embedded_error", false, 1),
+        ("field_embedded_duplicate", true, 2),
+    ] {
+        let pii = json!({
+            "fields":[{"id":"fixture_embedded_id","pointer":"/private_id","action":"redact"}],
+            "recognizers":[{
+                "id":"fixture_multiline","kind":"regex","action":"redact",
+                "pattern":r"\Afixture prose start\nfixture prose end"
+            }]
+        });
+        let (result, _) = excerpted_mcp_run_with_cap(mode, None, Some(pii), false, 512);
+        assert_protected_mcp_reply_fields(&result, ok, &["text neighbor"], false);
+        let [completed]: [&Value; 1] = result.events("mcp_tool_call_completed").try_into().unwrap();
+        let [recorded]: [&Value; 1] = result.events("tool_call_recorded").try_into().unwrap();
+        for output in [
+            completed["output_excerpt"].as_str().unwrap(),
+            recorded["output_excerpt"].as_str().unwrap(),
+            tool_result(&result.requests[1], "mcp-call"),
+        ] {
+            assert!(output.contains("safe intro") && output.contains("safe outro"));
+            assert_eq!(output.matches("[REDACTED:FIELD]").count(), expected_count);
+        }
+    }
+    for mode in ["field_embedded", "field_embedded_error"] {
+        assert_mcp_reply_fields_blocked(mode);
+    }
+}
+
+#[test]
+#[cfg(unix)]
 fn mcp_reply_refuses_shape_changing_redaction_after_json_rendering() {
     let pii = json!({"recognizers":[{
         "id":"fixture_compact_key","kind":"regex","action":"redact","pattern":r#""label":"#
@@ -4914,6 +4954,78 @@ fn mcp_tool_feedback_keeps_json_when_only_the_prefix_is_redacted() {
     let json: Value = serde_json::from_str(safe).unwrap();
     assert_eq!(json["private_id"], "[REDACTED:FIELD]");
     result.excludes(&["MCP_SYNTHETIC_TEXT_ID"]);
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_tool_feedback_keeps_json_when_prefix_and_prose_are_redacted() {
+    let pii = json!({
+        "fields":[{"id":"fixture_reply_id","pointer":"/private_id","action":"redact"}],
+        "recognizers":[{
+            "id":"fixture_error_prose","kind":"regex","action":"redact","pattern":r"\Aerror: plain"
+        }]
+    });
+    let (result, _) = excerpted_mcp_run_with_cap("field_json_error", None, Some(pii), false, 512);
+    result.require_success();
+    let [recorded]: [&Value; 1] = result.events("tool_call_recorded").try_into().unwrap();
+    let feedback = tool_result(&result.requests[1], "mcp-call");
+    assert_eq!(recorded["output_excerpt"], feedback);
+    let body = feedback
+        .strip_prefix("[REDACTED:REGEX] neighbor\n")
+        .unwrap();
+    let document: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(document["label"], "text neighbor");
+    assert_eq!(document["private_id"], "[REDACTED:FIELD]");
+    result.excludes(&["MCP_SYNTHETIC_TEXT_ID"]);
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_tool_feedback_cap_preserves_complete_json_or_refuses() {
+    let expected = json!({"label":"text neighbor","private_id":"[REDACTED:FIELD]"});
+    let exact_cap = format!("error: {expected}").len();
+    for (cap, fits) in [(exact_cap, true), (exact_cap - 1, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = mcp_plan(&upstream.url, dir.path(), "field_compact_error");
+        plan["agents"]["a"]["middleware"]["pii"] =
+            json!({"fields":[{"id":"fixture_reply_id","pointer":"/private_id","action":"redact"}]});
+        plan["agents"]["a"]["policy"]["max_tool_output_bytes"] = json!(cap);
+        let result = run_with_options(
+            upstream,
+            &plan,
+            vec![
+                tool("mcp-call", "mcp_fake_echo", &json!({"message":"fixture"})),
+                text("done", 4, 2),
+            ],
+            dir.path(),
+            RunOptions {
+                excerpt_bytes: 512,
+                ..RunOptions::default()
+            },
+        );
+        let [completed]: [&Value; 1] = result.events("mcp_tool_call_completed").try_into().unwrap();
+        let output: Value =
+            serde_json::from_str(completed["output_excerpt"].as_str().unwrap()).unwrap();
+        assert_eq!(output, expected);
+        if fits {
+            result.require_success();
+            let feedback = tool_result(&result.requests[1], "mcp-call");
+            assert_eq!(feedback.len(), cap);
+            let doc: Value =
+                serde_json::from_str(feedback.strip_prefix("error: ").unwrap()).unwrap();
+            assert_eq!(doc, expected);
+            assert_eq!(
+                result.events("tool_call_recorded")[0]["output_excerpt"],
+                feedback
+            );
+        } else {
+            result.require_privacy_failure();
+            assert_eq!(result.requests.len(), 1);
+            assert!(result.events("tool_call_recorded").is_empty());
+        }
+        result.excludes(&["MCP_SYNTHETIC_TEXT_ID"]);
+    }
 }
 
 #[test]
