@@ -706,6 +706,30 @@ fn plan_schema_masks_data_behind_inactive_keywords() {
 }
 
 #[test]
+fn plan_schema_masks_content_annotations_until_referenced() {
+    for draft in ["2019-09", "2020-12"] {
+        let mut schema = json!({
+            "$schema": format!("https://json-schema.org/draft/{draft}/schema"),
+            "type": "object",
+            "contentMediaType": "application/json",
+            "contentSchema": { "type": "string", "allOf": [{ "$ref": "#/x-extra" }] },
+            "x-extra": { "type": "string" }
+        });
+        for configured in [false, true] {
+            let plan = inspect_schema(&schema, "string", configured);
+            assert_eq!(plan["contentSchema"]["type"], "***");
+            assert_eq!(plan["x-extra"]["type"], "***");
+        }
+        schema["properties"] = json!({ "active": { "$ref": "#/contentSchema" } });
+        for configured in [false, true] {
+            let plan = inspect_schema(&schema, "string", configured);
+            assert_eq!(plan["contentSchema"], schema["contentSchema"]);
+            assert_eq!(plan["x-extra"], schema["x-extra"]);
+        }
+    }
+}
+
+#[test]
 fn plan_schema_respects_legacy_ref_siblings_and_tuple_items() {
     let schema = json!({
         "$schema": "http://json-schema.org/draft-07/schema#",

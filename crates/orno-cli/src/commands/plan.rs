@@ -707,6 +707,8 @@ fn active_schema_keyword(draft: SchemaDraft, schema: &Map<String, Value>, key: &
         );
     }
     match key {
+        // The validator reports this subschema as an annotation.
+        "contentSchema" => false,
         "then" | "else" => draft >= SchemaDraft::Draft7 && schema.contains_key("if"),
         "if" => {
             draft >= SchemaDraft::Draft7
