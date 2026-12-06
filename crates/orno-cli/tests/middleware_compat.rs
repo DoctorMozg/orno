@@ -6,6 +6,25 @@ use serde_json::Value;
 use serde_json::json;
 
 #[test]
+fn comparator_rejects_incomplete_evidence() {
+    let output = Command::new("python3")
+        .args([
+            "-I",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/middleware/compat/driver_test.py"
+            ),
+        ])
+        .output()
+        .expect("start the Python 3 fixture tests");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn loopback_comparator_contract() {
     let output = Command::new("python3")
         .args([

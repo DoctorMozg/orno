@@ -15,6 +15,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -192,6 +193,14 @@ class SyntheticHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         pass
 
+    def send_error(
+        self, code: int, message: str | None = None, explain: str | None = None,
+    ) -> None:
+        if code == HTTPStatus.NOT_IMPLEMENTED:
+            with self.server.lock:
+                self.server.errors.append("unexpected_upstream_method")
+        super().send_error(code, message, explain)
+
     def do_POST(self) -> None:
         with self.server.lock:
             try:
@@ -267,6 +276,7 @@ def run_cli(orno: Path, dialect: str, base_url: str, root: Path) -> tuple[Json, 
         # This child sees only synthetic fixture data. Keep full event bodies out of evidence.
         raise ValueError(f"orno_exit_{process.returncode}: {process.stderr[-1000:].strip()}")
     events = [json.loads(line)["event"] for line in process.stdout.splitlines()]
+    require(bool(events), "orno_no_events")
     finished = events[-1]
     require(finished["type"] == "run_finished" and finished["ok"], "orno_run_not_finished")
     usage = [event["usage"] for event in events if event["type"] == "llm_response_received"]
