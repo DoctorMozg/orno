@@ -16,8 +16,9 @@ use tracing::{debug, instrument, warn};
 use super::path_guard::jail_path;
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::{RecoverableKind, SandboxError, ToolError};
+use crate::middleware::command::{self, CapturedOutput, CommandIdentity, Termination};
 use crate::sandbox::Bwrap;
-use crate::util::child_guard::{ChildGuard, Collected, Finished};
+use crate::util::child_guard::{ChildGuard, Collected, Finished, StreamCapture};
 
 /// Default `timeout_secs` when the caller omits the field.
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
@@ -39,6 +40,7 @@ const MAX_TIMEOUT_SECS: u64 = 600;
 /// pipeline configures `max_tool_output_bytes`; this constant only
 /// bounds the bytes the handler holds in memory.
 const MAX_OUTPUT_BYTES_PER_STREAM: usize = 256 * 1024;
+const PROJECTION_TAIL_BYTES_PER_STREAM: usize = 32 * 1024;
 
 /// Allowlist of environment variables the spawned shell inherits.
 /// Everything outside this list is dropped via `Command::env_clear`
@@ -130,11 +132,24 @@ impl ToolHandler for BashHandler {
         ToolEffect::MutationsAndNetwork
     }
 
-    #[instrument(skip(self, args), fields(tool.name = "Bash", tool.call_id = %inv.call_id))]
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
+        self.invoke_captured(inv, args, false).await?.render(None)
+    }
+}
+
+impl BashHandler {
+    /// Capture both streams before any model-facing formatting. Runtime
+    /// policy may inspect or suppress incomplete streams at this boundary.
+    #[instrument(skip(self, args), fields(tool.name = "Bash", tool.call_id = %inv.call_id))]
+    pub(crate) async fn invoke_captured(
+        &self,
+        inv: ToolInvocation<'_>,
+        args: Value,
+        enable_projection: bool,
+    ) -> Result<BashCapture, ToolError> {
         #[cfg(not(unix))]
         {
-            let _ = (inv, args);
+            let _ = (inv, args, enable_projection);
             return Err(ToolError::NotImplemented {
                 name: "Bash".to_string(),
                 feature: "requires Unix /bin/sh — not available on Windows".to_string(),
@@ -164,29 +179,7 @@ impl ToolHandler for BashHandler {
         }
         let timeout_secs = timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS);
 
-        // Jail the requested `cwd` against the agent's first declared
-        // root so the LLM cannot `cd` outside the policy-allowed tree
-        // and run commands from there. Mirrors the path-guard contract
-        // used by Read / Write / Edit. When `roots` is empty there is
-        // no jail boundary — accepting a raw `cwd` would let the LLM
-        // chdir anywhere on the host, so the request is denied instead.
-        // Without an explicit `cwd` the shell starts in the first root, so a
-        // call bound to a worktree works there and not in the main checkout.
-        let mut workdir: Option<PathBuf> = inv.roots.first().cloned();
-        if let Some(dir) = &cwd {
-            let cwd_path: PathBuf = if let Some(root) = inv.roots.first() {
-                jail_path(std::slice::from_ref(root), dir).await?
-            } else {
-                // cwd without a jail boundary is unsafe — deny rather than allow unrestricted chdir.
-                return Err(ToolError::Denied {
-                    reason: "Bash `cwd` requires a non-empty `roots` list; \
-                             no jail boundary is configured for this agent"
-                        .to_string(),
-                });
-            };
-            workdir = Some(cwd_path);
-        }
-
+        let workdir = bash_workdir(inv.roots, cwd.as_deref()).await?;
         let mut cmd = self.command(&inv, &command, workdir.as_deref())?;
         // Drop every host environment variable, then re-export only the
         // entries on the safe allowlist. Without this the spawned shell
@@ -209,52 +202,129 @@ impl ToolHandler for BashHandler {
             "invoking shell command",
         );
 
-        let guard = ChildGuard::spawn(&mut cmd, None).map_err(|e| ToolError::Invocation {
-            name: "Bash".to_string(),
-            source: Box::new(e),
-        })?;
-        let finished = guard
-            .run_capped_within(
+        let identity = enable_projection
+            .then(|| CommandIdentity::identify(&command))
+            .flatten();
+        capture_command(&mut cmd, timeout_secs, identity).await
+    }
+}
+
+async fn bash_workdir(roots: &[PathBuf], cwd: Option<&str>) -> Result<Option<PathBuf>, ToolError> {
+    // A worktree-bound call starts in the first root by default. Explicit
+    // overrides must stay within that root, which serves as the path jail.
+    let Some(dir) = cwd else {
+        return Ok(roots.first().cloned());
+    };
+    let root = roots.first().ok_or_else(|| ToolError::Denied {
+        reason: "Bash `cwd` requires a non-empty `roots` list; \
+                 no jail boundary is configured for this agent"
+            .to_string(),
+    })?;
+    jail_path(std::slice::from_ref(root), dir).await.map(Some)
+}
+
+pub(crate) struct BashCapture {
+    pub(crate) finished: Finished<StreamCapture>,
+    pub(crate) identity: Option<CommandIdentity>,
+    timeout_secs: u64,
+}
+
+async fn capture_command(
+    cmd: &mut Command,
+    timeout_secs: u64,
+    identity: Option<CommandIdentity>,
+) -> Result<BashCapture, ToolError> {
+    let run = async {
+        let tail_cap = if identity.is_some() {
+            PROJECTION_TAIL_BYTES_PER_STREAM
+        } else {
+            0
+        };
+        ChildGuard::spawn(cmd, None)?
+            .run_with_capture(
                 MAX_OUTPUT_BYTES_PER_STREAM,
+                tail_cap,
                 Some(Duration::from_secs(timeout_secs)),
             )
             .await
-            .map_err(|e| ToolError::Invocation {
-                name: "Bash".to_string(),
-                source: Box::new(e),
-            })?;
+    };
+    let finished = run.await.map_err(|e| ToolError::Invocation {
+        name: "Bash".to_string(),
+        source: Box::new(e),
+    })?;
+    Ok(BashCapture {
+        finished,
+        identity,
+        timeout_secs,
+    })
+}
+
+impl BashCapture {
+    pub(crate) fn render(&self, model_projection_cap: Option<usize>) -> Result<String, ToolError> {
+        match model_projection_cap.and_then(|cap| self.projection(cap)) {
+            Some(projected) => Ok(projected),
+            None => self.render_fallback(),
+        }
+    }
+
+    pub(crate) fn projection(&self, model_cap: usize) -> Option<String> {
+        let identity = self.identity?;
+        let Finished::Exited(done) = &self.finished else {
+            return None;
+        };
+        let termination = done
+            .status
+            .code()
+            .map(Termination::Exit)
+            .or_else(|| signal_from_status(done.status).map(Termination::Signal))
+            .unwrap_or(Termination::Unknown);
+        command::project(
+            identity,
+            &captured_output(&done.stdout),
+            &captured_output(&done.stderr),
+            termination,
+            model_cap,
+        )
+    }
+
+    pub(crate) fn render_fallback(&self) -> Result<String, ToolError> {
         let Collected {
             status,
             stdout,
             stderr,
             ..
-        } = match finished {
+        } = match &self.finished {
             Finished::Exited(collected) => collected,
             Finished::TimedOut { stdout, stderr } => {
+                let timeout_secs = self.timeout_secs;
                 warn!(timeout_secs, "shell command timed out");
                 return Err(ToolError::Recoverable {
                     name: "Bash".to_string(),
                     kind: RecoverableKind::Timeout,
                     message: format!(
                         "command timed out after {timeout_secs}s\nstdout:\n{}\nstderr:\n{}",
-                        String::from_utf8_lossy(&stdout.bytes),
-                        String::from_utf8_lossy(&stderr.bytes),
+                        String::from_utf8_lossy(&stdout.prefix.bytes),
+                        String::from_utf8_lossy(&stderr.prefix.bytes),
                     ),
                 });
             },
         };
-        let stdout_truncated = stdout.total > MAX_OUTPUT_BYTES_PER_STREAM;
-        let stderr_truncated = stderr.total > MAX_OUTPUT_BYTES_PER_STREAM;
-        let stdout = String::from_utf8_lossy(&stdout.bytes);
-        let stderr = String::from_utf8_lossy(&stderr.bytes);
+        let stdout_truncated = stdout.prefix.total > MAX_OUTPUT_BYTES_PER_STREAM;
+        let stderr_truncated = stderr.prefix.total > MAX_OUTPUT_BYTES_PER_STREAM;
+        let stdout_complete = stdout.is_complete();
+        let stderr_complete = stderr.is_complete();
+        let stdout = String::from_utf8_lossy(&stdout.prefix.bytes);
+        let stderr = String::from_utf8_lossy(&stderr.prefix.bytes);
 
-        let (exit_code_label, signal_suffix) = format_status(status);
+        let (exit_code_label, signal_suffix) = format_status(*status);
 
         debug!(
             exit_code = exit_code_label.as_str(),
             signal_suffix = signal_suffix.as_str(),
             stdout_truncated,
             stderr_truncated,
+            stdout_complete,
+            stderr_complete,
             "shell command finished",
         );
 
@@ -276,6 +346,16 @@ impl ToolHandler for BashHandler {
             "exit_code: {exit_code_label}{signal_suffix}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         );
         Ok(out)
+    }
+}
+
+fn captured_output(stream: &StreamCapture) -> CapturedOutput<'_> {
+    CapturedOutput {
+        head: &stream.prefix.bytes,
+        tail: &stream.tail,
+        omitted: stream.gap(),
+        observed_bytes: stream.prefix.total,
+        reached_eof: stream.reached_eof,
     }
 }
 
@@ -686,5 +766,104 @@ mod tests {
 
         let want = root.path().canonicalize().expect("canonical");
         assert!(out.contains(&want.to_string_lossy().to_string()), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn projects_failure_evidence_beyond_the_prefix_on_both_streams() {
+        let script = r#"
+            printf 'running 20001 tests\n'
+            i=0
+            while [ "$i" -lt 20000 ]; do
+                printf 'test fixture::passing_case_%s ... ok\n' "$i"
+                printf '   Compiling synthetic_fixture_%s v0.1.0\n' "$i" >&2
+                i=$((i + 1))
+            done
+            printf '%s\n' 'test fixture::stdout_assertion ... FAILED' 'failures:' '---- fixture::stdout_assertion stdout ----' \
+                "thread 'fixture::stdout_assertion' panicked at tests/stdout_fixture.rs:41:9:" 'assertion `left == right` failed: stdout marker' \
+                'failures:' '    fixture::stdout_assertion' \
+                'test result: FAILED. 20000 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'
+            printf '%s\n' "thread 'fixture::stderr_assertion' panicked at tests/stderr_fixture.rs:73:5:" \
+                'assertion failed: stderr marker' 'error: test failed, to rerun pass `--lib`' >&2
+            exit 101
+        "#;
+        let mut child = Command::new("/bin/sh");
+        child.args(["-c", script]);
+        let captured = capture_command(&mut child, 5, CommandIdentity::identify("cargo test"))
+            .await
+            .unwrap();
+        let Finished::Exited(done) = &captured.finished else {
+            panic!("fixture timed out")
+        };
+        assert!(!done.stdout.is_complete() && !done.stderr.is_complete());
+        assert_eq!(done.status.code(), Some(101));
+        let baseline = captured.render_fallback().unwrap();
+        assert!(!baseline.contains("stdout_assertion") && !baseline.contains("stderr_assertion"));
+        let projected = captured.projection(900).expect("bounded projection");
+        assert!(projected.len() <= 900);
+        for expected in [
+            "fixture::stdout_assertion",
+            "tests/stdout_fixture.rs:41:9",
+            "assertion `left == right` failed: stdout marker",
+            "fixture::stderr_assertion",
+            "tests/stderr_fixture.rs:73:5",
+            "assertion failed: stderr marker",
+            "exit_code: 101",
+            "20000 passed; 1 failed",
+            "stdout omitted",
+            "stderr omitted",
+        ] {
+            assert!(
+                projected.contains(expected),
+                "missing {expected:?} in {projected:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ambiguous_command_keeps_bounded_fallback_and_incomplete_metadata() {
+        let captured = BashHandler::default()
+            .invoke_captured(
+                ToolInvocation::for_test("call-1"),
+                json!({ "command": "head -c 262145 /dev/zero | tr '\\000' x", "timeout_secs": 5 }),
+                true,
+            )
+            .await
+            .unwrap();
+        let Finished::Exited(done) = &captured.finished else {
+            panic!("fixture timed out")
+        };
+        assert_eq!(
+            done.stdout.gap(),
+            MAX_OUTPUT_BYTES_PER_STREAM..MAX_OUTPUT_BYTES_PER_STREAM + 1
+        );
+        assert!(!done.stdout.is_complete());
+        assert!(done.stderr.is_complete());
+        assert!(done.stdout.tail.is_empty());
+        assert!(captured.projection(900).is_none());
+        assert!(
+            captured
+                .render_fallback()
+                .unwrap()
+                .starts_with("[stdout truncated at 262144 bytes]")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signaled_result_keeps_numeric_signal_in_fallback() {
+        let mut child = Command::new("/bin/sh");
+        child.args(["-c", "kill -TERM $$"]);
+        let captured = capture_command(&mut child, 5, CommandIdentity::identify("cargo test"))
+            .await
+            .unwrap();
+        assert!(captured.projection(900).is_none());
+        assert!(
+            captured
+                .render(Some(900))
+                .unwrap()
+                .starts_with("exit_code: signal (signal: 15)\n")
+        );
     }
 }
