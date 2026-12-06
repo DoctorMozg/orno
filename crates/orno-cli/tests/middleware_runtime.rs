@@ -4736,23 +4736,32 @@ fn mcp_reply_checks_original_json_layout_before_rendering() {
 fn mcp_reply_keeps_safe_mixed_content_after_text_and_field_redaction() {
     let pii = json!({
         "fields":[{"id":"fixture_reply_id","pointer":"/private_id","action":"redact"}],
-        "recognizers":[{
-            "id":"fixture_mixed_prose","kind":"regex","action":"redact","pattern":"plain"
-        }]
+        "recognizers":[
+            {"id":"fixture_mixed_prose","kind":"regex","action":"redact","pattern":r"\Aplain"},
+            {"id":"fixture_absolute_json","kind":"regex","action":"block","pattern":r"\A\{"}
+        ]
     });
-    let (result, _) = excerpted_mcp_run_with_cap("field_mixed_split", None, Some(pii), false, 512);
-    assert_protected_mcp_reply_fields(
-        &result,
-        true,
-        &["text neighbor", "structured neighbor"],
-        false,
-    );
-    let excerpt = result.events("mcp_tool_call_completed")[0]["output_excerpt"]
-        .as_str()
-        .unwrap();
-    assert!(excerpt.starts_with("[REDACTED:REGEX] neighbor\n"));
-    assert!(tool_result(&result.requests[1], "mcp-call").starts_with(excerpt));
-    result.excludes(&["plain neighbor"]);
+    for (mode, ok, labels) in [
+        (
+            "field_mixed_split",
+            true,
+            &["text neighbor", "structured neighbor"][..],
+        ),
+        ("field_json_error", false, &["text neighbor"][..]),
+    ] {
+        let (result, _) = excerpted_mcp_run_with_cap(mode, None, Some(pii.clone()), false, 512);
+        assert_protected_mcp_reply_fields(&result, ok, labels, false);
+        let excerpt = result.events("mcp_tool_call_completed")[0]["output_excerpt"]
+            .as_str()
+            .unwrap();
+        assert!(excerpt.starts_with("[REDACTED:REGEX] neighbor\n"));
+        let feedback = tool_result(&result.requests[1], "mcp-call");
+        assert_eq!(
+            feedback.strip_prefix("error: ").unwrap_or(feedback),
+            excerpt
+        );
+        result.excludes(&["plain neighbor"]);
+    }
 }
 
 #[test]

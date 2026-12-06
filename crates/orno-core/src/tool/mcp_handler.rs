@@ -138,19 +138,19 @@ impl McpToolHandler {
             let mut rendered_parts = if parts.len() == 1 {
                 vec![std::mem::take(&mut content)]
             } else {
-                let mut texts: Vec<String> =
-                    parts.iter().map(|(raw, _)| (*raw).to_owned()).collect();
-                if content != original {
-                    for text in &mut texts {
-                        self.protect_payload(Payload::Text(text), middleware)?;
-                    }
-                    // A rewrite across JSON/prose boundaries cannot safely
-                    // be mapped back to the original fields.
-                    if texts.join("\n") != content {
-                        return Err(self.malformed_payload(middleware));
-                    }
+                // Keep the edits from the whole-text scan. Re-running rules
+                // on isolated parts would change the meaning of anchors.
+                if content.matches('\n').count() != original.matches('\n').count() {
+                    return Err(self.malformed_payload(middleware));
                 }
-                texts
+                let mut lines = content.split('\n');
+                parts
+                    .iter()
+                    .map(|(raw, _)| {
+                        let count = raw.split('\n').count();
+                        lines.by_ref().take(count).collect::<Vec<_>>().join("\n")
+                    })
+                    .collect()
             };
             for ((_, original), text) in parts.into_iter().zip(&mut rendered_parts) {
                 if let Some(original) = original {
