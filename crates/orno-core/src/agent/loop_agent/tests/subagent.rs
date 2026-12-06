@@ -141,6 +141,7 @@ async fn parent_token_budget_covers_subagent_spend() {
     let parent_first = LlmResponse {
         content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
+        reported_usage: None,
         usage: None,
         tool_calls: vec![OrnoChatToolCall {
             call_id: "c1".into(),
@@ -151,6 +152,7 @@ async fn parent_token_budget_covers_subagent_spend() {
     let child_only = LlmResponse {
         content: "child done".into(),
         finish_reason: Some("stop".to_string()),
+        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 40,
             completion_tokens: 40,
@@ -161,6 +163,7 @@ async fn parent_token_budget_covers_subagent_spend() {
     let parent_second = LlmResponse {
         content: "all done".into(),
         finish_reason: Some("stop".to_string()),
+        reported_usage: None,
         usage: None,
         tool_calls: Vec::new(),
     };
@@ -247,6 +250,7 @@ async fn parent_token_budget_breach_on_subagent_overrun() {
     let parent_first = LlmResponse {
         content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
+        reported_usage: None,
         usage: None,
         tool_calls: vec![OrnoChatToolCall {
             call_id: "c1".into(),
@@ -257,6 +261,7 @@ async fn parent_token_budget_breach_on_subagent_overrun() {
     let child_only = LlmResponse {
         content: "child done".into(),
         finish_reason: Some("stop".to_string()),
+        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 40,
             completion_tokens: 40,
@@ -269,6 +274,7 @@ async fn parent_token_budget_breach_on_subagent_overrun() {
     let parent_second = LlmResponse {
         content: "after child".into(),
         finish_reason: Some("stop".to_string()),
+        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 15,
             completion_tokens: 15,
@@ -426,6 +432,7 @@ async fn grandchild_token_spend_trips_the_root_budget() {
     grandchild.policy.max_total_tokens = 10_000;
 
     let grandchild_reply = LlmResponse {
+        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 75,
             completion_tokens: 75,

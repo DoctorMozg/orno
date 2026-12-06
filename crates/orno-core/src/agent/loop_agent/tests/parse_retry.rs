@@ -96,6 +96,7 @@ async fn retry_once_second_parse_error_on_same_call_id_terminates_with_parse_fai
     let dual_call = LlmResponse {
         content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
+        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 10,
             completion_tokens: 5,

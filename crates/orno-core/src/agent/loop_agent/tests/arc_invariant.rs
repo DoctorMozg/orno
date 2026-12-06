@@ -84,6 +84,7 @@ async fn transport_that_retains_arc_does_not_cause_deep_clone() {
     let first = LlmResponse {
         content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
+        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 1,
             completion_tokens: 1,
@@ -98,6 +99,7 @@ async fn transport_that_retains_arc_does_not_cause_deep_clone() {
     let second = LlmResponse {
         content: "done".into(),
         finish_reason: Some("stop".to_string()),
+        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 1,
             completion_tokens: 1,

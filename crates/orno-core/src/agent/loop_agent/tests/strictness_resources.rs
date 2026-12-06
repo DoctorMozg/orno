@@ -134,6 +134,7 @@ async fn max_tokens_decrements_across_iterations() {
     let first = LlmResponse {
         content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
+        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 200,
             completion_tokens: 200,
@@ -148,6 +149,7 @@ async fn max_tokens_decrements_across_iterations() {
     let second = LlmResponse {
         content: "done".into(),
         finish_reason: Some("stop".to_string()),
+        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 0,
             completion_tokens: 0,
@@ -196,6 +198,7 @@ async fn tool_output_truncated_in_conversation_history() {
     let first = LlmResponse {
         content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
+        reported_usage: None,
         usage: None,
         tool_calls: vec![OrnoChatToolCall {
             call_id: "c1".into(),
@@ -206,6 +209,7 @@ async fn tool_output_truncated_in_conversation_history() {
     let second = LlmResponse {
         content: "done".into(),
         finish_reason: Some("stop".to_string()),
+        reported_usage: None,
         usage: None,
         tool_calls: Vec::new(),
     };
@@ -301,6 +305,7 @@ fn long_tool_call_response(call_id: &str) -> LlmResponse {
     LlmResponse {
         content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
+        reported_usage: None,
         usage: None,
         tool_calls: vec![OrnoChatToolCall {
             call_id: call_id.into(),
@@ -314,6 +319,7 @@ fn final_text_response() -> LlmResponse {
     LlmResponse {
         content: "done".into(),
         finish_reason: Some("stop".to_string()),
+        reported_usage: None,
         usage: None,
         tool_calls: Vec::new(),
     }
@@ -433,6 +439,7 @@ async fn tool_output_under_cap_passes_through_unchanged() {
     let first = LlmResponse {
         content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
+        reported_usage: None,
         usage: None,
         tool_calls: vec![OrnoChatToolCall {
             call_id: "c1".into(),
@@ -443,6 +450,7 @@ async fn tool_output_under_cap_passes_through_unchanged() {
     let second = LlmResponse {
         content: "done".into(),
         finish_reason: Some("stop".to_string()),
+        reported_usage: None,
         usage: None,
         tool_calls: Vec::new(),
     };
@@ -493,6 +501,7 @@ async fn history_cap_evicts_multiple_messages_in_single_pass() {
         .map(|i| LlmResponse {
             content: String::new(),
             finish_reason: Some("tool_calls".to_string()),
+            reported_usage: None,
             usage: None,
             tool_calls: vec![OrnoChatToolCall {
                 call_id: format!("c{i}"),
@@ -576,6 +585,7 @@ async fn token_budget_exhausted_before_iteration_does_not_call_transport() {
     let transport = Arc::new(RecordingScriptedTransport::new(vec![LlmResponse {
         content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
+        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 200,
             completion_tokens: 200,

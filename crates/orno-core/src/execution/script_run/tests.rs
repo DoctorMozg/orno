@@ -62,6 +62,7 @@ pub(super) fn text_reply(text: &str) -> LlmResponse {
     LlmResponse {
         content: text.to_string(),
         finish_reason: Some("stop".to_string()),
+        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 10,
             completion_tokens: 5,

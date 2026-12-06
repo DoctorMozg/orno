@@ -16,6 +16,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::LlmError;
+use crate::middleware::cache::ReportedUsage;
 
 pub use dummy::DummyTransport;
 pub use dummy::ScriptedTransport;
@@ -232,6 +233,9 @@ pub struct LlmResponse {
     /// Token accounting, when the provider reports it.
     #[serde(default)]
     pub usage: Option<Usage>,
+    /// Provider cache observations, separate from billing and budget accounting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_usage: Option<ReportedUsage>,
     /// Tool calls the model issued on this turn; empty for a plain-text reply.
     #[serde(default)]
     pub tool_calls: Vec<OrnoChatToolCall>,

@@ -390,6 +390,7 @@ pub(super) fn tool_calls_response(calls: &[(&str, &str, serde_json::Value)]) -> 
     LlmResponse {
         content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
+        reported_usage: None,
         usage: None,
         tool_calls: calls
             .iter()
@@ -406,6 +407,7 @@ pub(super) fn text_response(content: &str) -> LlmResponse {
     LlmResponse {
         content: content.into(),
         finish_reason: Some("stop".to_string()),
+        reported_usage: None,
         usage: None,
         tool_calls: Vec::new(),
     }

@@ -13,9 +13,11 @@ use genai::adapter::AdapterKind;
 use genai::chat::{ChatMessage, Tool, ToolCall as GenAiToolCall, ToolName, ToolResponse};
 use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use genai::{Client, ModelIden, ServiceTarget};
+use serde_json::Value;
 
 use crate::error::LlmError;
 use crate::llm::{KNOWN_PROVIDERS, OrnoChatMessage, OrnoChatTool, Usage};
+use crate::middleware::cache::ReportedUsage;
 
 /// Providers known in v0.1. Kept explicit so a typo in an agent config
 /// surfaces as `ConfigError` at run start, not a confusing genai
@@ -36,18 +38,6 @@ pub fn provider_api_key_env(provider: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-
-/// Hard cap on the body bytes preserved on `LlmError::ApiError.body`.
-/// A misbehaving provider can return a multi-megabyte HTML error page
-/// (think Cloudflare 502 walls) — the chained `Display` of the resulting
-/// error walks the entire body, blowing up tracing fields and tool
-/// outputs in the process. 512 bytes is enough to keep the head of a
-/// JSON `error.message` payload, where the actionable signal lives.
-/// Wire-format truncation in `LlmFailure::ApiError.body_excerpt` is a
-/// separate concern (driven by `body_excerpt_max_bytes`); this constant
-/// is the in-memory cap that follows the `LlmError` value through the
-/// error chain, not the on-the-wire excerpt.
-const MAX_API_ERR_BODY_BYTES: usize = 512;
 
 /// Pick the `AuthData` the resolver will hand genai for a given
 /// provider. CLI-resolved secrets (the resolved secret map) take
@@ -348,6 +338,7 @@ fn webc_status(err: &genai::webc::Error) -> Option<(u16, &str)> {
 /// `Transport` / `ParseError` (local problem).
 pub(super) fn map_genai_error(provider: &str, model: &str, err: genai::Error) -> LlmError {
     use genai::Error as G;
+    use genai::webc::Error as W;
     if let G::WebModelCall { webc_error, .. } | G::WebAdapterCall { webc_error, .. } = &err
         && let Some((status, body)) = webc_status(webc_error)
     {
@@ -364,7 +355,18 @@ pub(super) fn map_genai_error(provider: &str, model: &str, err: genai::Error) ->
             resolver_error: genai::resolver::Error::ApiKeyEnvNotFound { env_name },
             ..
         } => missing_api_key(provider, Some(&env_name)),
-        G::ChatResponseGeneration { cause, .. } => LlmError::ParseError(cause),
+        // Both the raw body and the adapter's cause can include response values.
+        G::ChatResponseGeneration { .. } | G::ChatResponse { .. } => {
+            LlmError::ParseError("provider returned an invalid chat response".into())
+        },
+        G::WebModelCall {
+            webc_error: W::ResponseFailedInvalidJson { .. } | W::ResponseFailedNotJson { .. },
+            ..
+        }
+        | G::WebAdapterCall {
+            webc_error: W::ResponseFailedInvalidJson { .. } | W::ResponseFailedNotJson { .. },
+            ..
+        } => LlmError::ParseError("provider response was not valid JSON".into()),
         G::NoChatResponse { .. } => {
             LlmError::ParseError("provider returned no chat response".to_string())
         },
@@ -406,28 +408,9 @@ fn status_to_error(provider: &str, model: &str, status: u16, body: &str) -> LlmE
         _ => LlmError::ApiError {
             provider: provider.to_string(),
             status,
-            body: truncate_api_err_body(body),
+            body: String::new(),
         },
     }
-}
-
-/// Bound the body string captured into `LlmError::ApiError`. Keeps the
-/// leading window — the JSON `error.message` field shows up first in
-/// every provider's payload and is what an operator actually reads —
-/// and walks the cut back to a UTF-8 boundary so a multi-byte character
-/// across the threshold does not leave an invalid string. Suffix names
-/// the dropped byte count so logs aren't ambiguous about whether the
-/// payload was short or merely cut.
-fn truncate_api_err_body(body: &str) -> String {
-    if body.len() <= MAX_API_ERR_BODY_BYTES {
-        return body.to_string();
-    }
-    let mut end = MAX_API_ERR_BODY_BYTES;
-    while end > 0 && !body.is_char_boundary(end) {
-        end -= 1;
-    }
-    let dropped = body.len() - end;
-    format!("{}…[{dropped} bytes truncated]", &body[..end])
 }
 
 /// Usage reported by a provider uses `Option<i32>` fields (genai
@@ -465,6 +448,57 @@ pub(super) fn convert_usage(u: &genai::chat::Usage) -> Option<Usage> {
         completion_tokens: completion,
         total_tokens: total,
     })
+}
+
+/// Read wire counts before adapter normalization can hide whether a field was reported.
+pub(super) fn convert_reported_usage(adapter: AdapterKind, body: &Value) -> Option<ReportedUsage> {
+    fn count(value: &Value) -> Option<u32> {
+        u32::try_from(value.as_u64()?).ok()
+    }
+
+    let wire = &body["usage"];
+    let usage = match adapter {
+        AdapterKind::OpenAI => {
+            let details = &wire["prompt_tokens_details"];
+            // The OpenAI dialect already includes any cached tokens in the prompt count.
+            ReportedUsage {
+                input_tokens: count(&wire["prompt_tokens"]),
+                output_tokens: count(&wire["completion_tokens"]),
+                cache_read_tokens: count(&details["cached_tokens"]),
+                cache_write_tokens: details
+                    .get("cache_creation_tokens")
+                    .or_else(|| details.get("cache_write_tokens"))
+                    .and_then(count),
+            }
+        },
+        AdapterKind::Anthropic => {
+            let read = wire.get("cache_read_input_tokens");
+            let write = wire.get("cache_creation_input_tokens");
+            let cache_read_tokens = read.and_then(count);
+            let cache_write_tokens = write.and_then(count);
+            // Missing cache components contribute zero to Anthropic's total. An
+            // invalid component leaves the total unknown to avoid undercounting.
+            let input_tokens = count(&wire["input_tokens"]).and_then(|uncached| {
+                let read = read.map_or(Some(0), |_| cache_read_tokens)?;
+                let write = write.map_or(Some(0), |_| cache_write_tokens)?;
+                uncached.checked_add(read)?.checked_add(write)
+            });
+            ReportedUsage {
+                input_tokens,
+                output_tokens: count(&wire["output_tokens"]),
+                cache_read_tokens,
+                cache_write_tokens,
+            }
+        },
+        AdapterKind::Ollama => ReportedUsage {
+            input_tokens: count(&body["prompt_eval_count"]),
+            output_tokens: count(&body["eval_count"]),
+            cache_read_tokens: count(&body["prompt_eval_cached_count"]),
+            cache_write_tokens: None,
+        },
+        _ => return None,
+    };
+    (usage != ReportedUsage::default()).then_some(usage)
 }
 
 /// Translate an orno-owned message variant into the genai counterpart.
@@ -640,7 +674,7 @@ mod tests {
                 LlmError::ApiError {
                     status: 500, body, ..
                 },
-            ) => assert_eq!(body, "boom"),
+            ) => assert!(!body.contains("boom")),
             _ => panic!("HTTP {status} mapped to {err:?}"),
         }
     }
@@ -737,7 +771,7 @@ mod tests {
         match status_to_error("ollama", "llama3", 404, "404 page not found") {
             LlmError::ApiError { status, body, .. } => {
                 assert_eq!(status, 404);
-                assert_eq!(body, "404 page not found");
+                assert!(!body.contains("404 page not found"));
             },
             other => panic!("expected ApiError, got {other:?}"),
         }
@@ -769,7 +803,7 @@ mod tests {
             } => {
                 assert_eq!(provider, "x");
                 assert_eq!(status, 503);
-                assert_eq!(body, "upstream boom");
+                assert!(!body.contains("upstream boom"));
             },
             other => panic!("expected ApiError, got {other:?}"),
         }
@@ -807,41 +841,6 @@ mod tests {
             completion_tokens_details: None,
         };
         assert!(convert_usage(&u).is_none());
-    }
-
-    #[test]
-    fn truncate_api_err_body_passes_short_input_through() {
-        // Bodies under the cap stay verbatim. The `status_500…` test
-        // above relies on this: "upstream boom" is well under 512 bytes.
-        assert_eq!(truncate_api_err_body("upstream boom"), "upstream boom");
-    }
-
-    #[test]
-    fn truncate_api_err_body_caps_long_input_with_dropped_count() {
-        let body = "a".repeat(MAX_API_ERR_BODY_BYTES + 100);
-        let cut = truncate_api_err_body(&body);
-        assert!(
-            cut.starts_with(&"a".repeat(MAX_API_ERR_BODY_BYTES)),
-            "must keep the leading window so error.message stays visible",
-        );
-        assert!(
-            cut.contains("100 bytes truncated"),
-            "must announce the dropped byte count",
-        );
-    }
-
-    #[test]
-    fn truncate_api_err_body_walks_back_to_utf8_boundary() {
-        // 'é' is two bytes; placed so it straddles the threshold the
-        // cut must walk back so the resulting String stays valid UTF-8.
-        let mut body = "a".repeat(MAX_API_ERR_BODY_BYTES - 1);
-        body.push('é');
-        body.push_str(&"b".repeat(50));
-        let cut = truncate_api_err_body(&body);
-        // String construction enforces UTF-8 validity, so the cut
-        // body itself can't be invalid; the suffix witnesses that the
-        // walk-back actually triggered rather than passing through.
-        assert!(cut.contains("bytes truncated"));
     }
 
     #[test]
