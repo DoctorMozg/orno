@@ -25,5 +25,5 @@ pub use script_run::{
 /// skip this helper and pass their own string to `ScriptRunner::run`.
 #[must_use]
 pub fn new_run_id() -> String {
-    format!("run_{}", ulid::Ulid::new())
+    format!("run_{}", ulid::Ulid::generate())
 }
