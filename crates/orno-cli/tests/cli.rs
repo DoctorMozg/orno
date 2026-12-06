@@ -387,7 +387,10 @@ fn configured_credential_spec() -> Value {
     });
     worker["output_schema"] = json!({
         "type": "object",
-        "x-selector-canary": { "type": "object", "x-nested": { "selector-canary": { "type": "boolean" } } },
+        "x-selector-canary": { "type": "object", "x-nested": {
+            "selector-canary": { "$ref": "#/$defs/%73elector-canary" },
+            "plain": { "$ref": "#/$defs/selector-canary" }
+        } },
         "x-***": "existing annotation",
         "properties": {
             "selector-canary": { "$ref": "#/$defs/selector-canary~1item" },
@@ -406,6 +409,8 @@ fn configured_credential_spec() -> Value {
         ] },
         "dependentRequired": { "selector-canary": ["***"], "***": ["selector-canary"] },
         "$defs": {
+            "selector-canary": { "type": "boolean" },
+            "***": { "type": "integer" },
             "selector-canary/item": { "type": "string" },
             "name-choices": { "enum": ["selector-canary", "***", "extension"] },
             "one-name": { "const": "selector-canary" }
@@ -495,7 +500,16 @@ fn middleware_plan_preserves_schema_name_relationships() {
         schema["properties"]["extension"]["$ref"],
         format!("#/x-***%232/x-nested/{}", renamed.replace('#', "%23"))
     );
-    assert_eq!(schema["x-***#2"]["x-nested"][renamed]["type"], "boolean");
+    let definitions = &schema["$defs"];
+    assert_eq!(definitions[renamed]["type"], "boolean");
+    assert_eq!(definitions["***"]["type"], "integer");
+    let nested = &schema["x-***#2"]["x-nested"];
+    for source in [renamed, "plain"] {
+        assert_eq!(
+            nested[source]["$ref"],
+            format!("#/$defs/{}", renamed.replace('#', "%23"))
+        );
+    }
     let reference = schema["properties"][renamed]["$ref"].as_str().unwrap();
     assert_eq!(
         schema

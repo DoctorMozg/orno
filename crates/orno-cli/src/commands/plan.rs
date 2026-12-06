@@ -327,17 +327,17 @@ fn schema_child(keyword: &str) -> bool {
     )
 }
 
+const REFERENCE_KEYWORDS: [&str; 3] = ["$ref", "$recursiveRef", "$dynamicRef"];
+
 fn standard_schema_keyword(keyword: &str) -> bool {
     schema_name_map(keyword)
         || schema_child(keyword)
+        || REFERENCE_KEYWORDS.contains(&keyword)
         || matches!(
             keyword,
             "$schema"
                 | "$id"
                 | "id"
-                | "$ref"
-                | "$dynamicRef"
-                | "$recursiveRef"
                 | "$anchor"
                 | "$dynamicAnchor"
                 | "$recursiveAnchor"
@@ -391,7 +391,7 @@ fn mask_schema_node(
             rename_keys(node, aliases, |keyword| !standard_schema_keyword(keyword));
             for (keyword, value) in node {
                 match keyword.as_str() {
-                    "$ref" | "$recursiveRef" | "$dynamicRef" => {
+                    keyword if REFERENCE_KEYWORDS.contains(&keyword) => {
                         if let Value::String(reference) = value {
                             mask_schema_reference(redactor, aliases, reference, original);
                         }
@@ -413,7 +413,7 @@ fn mask_schema_node(
                             }
                         }
                     },
-                    _ => mask_schema_data(redactor, aliases, value),
+                    _ => mask_schema_data(redactor, aliases, value, original),
                 }
             }
         },
@@ -421,17 +421,37 @@ fn mask_schema_node(
     }
 }
 
-fn mask_schema_data(redactor: &Redactor, aliases: &BTreeMap<String, String>, value: &mut Value) {
+fn is_local_reference(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| text.starts_with('#'))
+}
+
+fn mask_schema_data(
+    redactor: &Redactor,
+    aliases: &BTreeMap<String, String>,
+    value: &mut Value,
+    original: &Value,
+) {
     match value {
         Value::Object(map) => {
-            rename_keys(map, aliases, |_| true);
-            for child in map.values_mut() {
-                mask_schema_data(redactor, aliases, child);
+            // A local pointer can target an extension that contains another reference.
+            let references: Vec<_> = REFERENCE_KEYWORDS
+                .into_iter()
+                .filter(|key| map.get(*key).is_some_and(is_local_reference))
+                .collect();
+            rename_keys(map, aliases, |key| !references.contains(&key));
+            for (key, child) in map {
+                if references.contains(&key.as_str())
+                    && let Value::String(reference) = child
+                {
+                    mask_schema_reference(redactor, aliases, reference, original);
+                } else {
+                    mask_schema_data(redactor, aliases, child, original);
+                }
             }
         },
         Value::Array(values) => {
             for value in values {
-                mask_schema_data(redactor, aliases, value);
+                mask_schema_data(redactor, aliases, value, original);
             }
         },
         // Reuse the name alias in exact values, including enum/const definitions
@@ -516,7 +536,11 @@ fn mask_pointer(
             SchemaPath::Schema if schema_child(&key) => (true, SchemaPath::Schema),
             SchemaPath::Schema => (standard_schema_keyword(&key), SchemaPath::Data),
             SchemaPath::NameMap => (false, SchemaPath::Schema),
-            SchemaPath::Data => (false, SchemaPath::Data),
+            SchemaPath::Data => (
+                REFERENCE_KEYWORDS.contains(&key.as_str())
+                    && parent.is_some_and(is_local_reference),
+                SchemaPath::Data,
+            ),
         };
         role = next;
         if fixed {
