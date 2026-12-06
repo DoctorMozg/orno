@@ -227,6 +227,30 @@ output_schema: {
 },
 ```
 
+##### Schema helpers
+
+Import `schema` from `orno` to build JSON Schema in JavaScript. Use its result directly as an agent's `output_schema`.
+
+```js
+import { schema as s } from "orno";
+
+const output_schema = s.object({
+  verdict: s.enum(["ok", "block"]),
+  findings: s.array(s.string()),
+  summary: s.optional({ type: "string", maxLength: 500 }),
+});
+```
+
+| Helper | Description |
+| ------ | ----------- |
+| `s.object(fields)` | Builds an object schema. All fields are required by default, and extra properties are rejected. |
+| `s.optional(field)` | Lets a field be omitted from an object. When the field is present, its value must match its schema. |
+| `s.array(items)` | Applies the item schema to every element of an array. |
+| `s.enum(values)` | Accepts one of the listed strings. Supply at least one value, with no duplicates. |
+| `s.string()`, `s.number()`, `s.integer()`, `s.boolean()`, `s.null()` | Build schemas for the corresponding JSON types. |
+
+Object fields and array items can also use raw JSON Schema fragments. `orno plan` prints the resulting schema, and `Respond` uses it for the same runtime validation as any `output_schema`. In the editor declarations, the validated `result.json` has type `unknown`.
+
 #### base_url and headers
 
 `base_url` replaces the provider's endpoint (and `OLLAMA_HOST` for `ollama`). It follows the MCP http rule: `https`, or `http` to a loopback host, and a literal blocked IP (private, link-local, metadata) is rejected, as are credentials in the url (`user:pass@`). With it set, the vendor API key becomes optional, so auth can come from `headers`. A header named like the provider's auth header (`Authorization`, `x-api-key`) replaces the one built from the key. Header names must be valid HTTP names, values valid header text. Error messages never quote the url or a value.
@@ -573,6 +597,7 @@ import { file, secret, fence } from "orno";
 | `file.json(path)` | any      | The file parsed as JSON. A parse error is rethrown as `file.json("path"): ...`.                    |
 | `secret(name)`    | handle   | See [secrets](#secrets).                                                                           |
 | `fence(text)`     | string   | See below.                                                                                         |
+| `schema`          | object   | [Helpers for building JSON Schema](#schema-helpers).                                                |
 
 Both file helpers work at module load, in `plan()` and in `run()`. They resolve relative to the entry script's directory, even when called in an imported module. Absolute paths and paths that resolve outside that directory throw. For example, `./prompts/../settings.json` works if its canonical path stays inside the directory.
 
