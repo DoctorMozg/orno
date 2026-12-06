@@ -140,10 +140,20 @@ impl McpToolHandler {
             return Err(self.malformed_payload(middleware));
         }
         let mut has_structured_copy = false;
-        for (original, protected) in documents.iter().zip(protected_documents).rev() {
-            let value = self.protect_document(&original.value, protected.value, middleware)?;
-            has_structured_copy |= original_structured.as_ref() == Some(&original.value)
+        for (before, protected) in documents.iter().zip(protected_documents).rev() {
+            let value = self.protect_document(&before.value, protected.value, middleware)?;
+            has_structured_copy |= original_structured.as_ref() == Some(&before.value)
                 || reply.structured_content.as_ref() == Some(&value);
+            if before.value.is_number() {
+                // A finite number can round during Value decoding. Preserve
+                // the checked text token instead of serializing that Value.
+                if value != before.value
+                    || original[before.range.clone()] != content[protected.range]
+                {
+                    return Err(self.malformed_payload(middleware));
+                }
+                continue;
+            }
             content.replace_range(protected.range, &value.to_string());
         }
         if let Some(value) = reply.structured_content
@@ -269,7 +279,7 @@ pub(crate) fn check_rendered_json(
             continue;
         }
         let mut value = after.value;
-        if !same_json_shape(&before.value, &value) {
+        if before.value.is_number() || !same_json_shape(&before.value, &value) {
             return Err(malformed());
         }
         let mut decision = privacy::apply(
@@ -328,7 +338,8 @@ fn json_documents(text: &str) -> Result<Vec<JsonDocument>, Decision> {
         let rest = &text[offset..];
         if offset == 0 || text.as_bytes()[offset - 1] == b'\n' {
             let line = rest.split('\n').next().unwrap_or_default();
-            let body = line.strip_prefix("error: ").unwrap_or(line);
+            // Agent feedback can wrap an already-prefixed tool error.
+            let body = line.trim_start_matches("error: ");
             let candidate = body.trim();
             match serde_json::from_str(candidate) {
                 Ok(value) => {
