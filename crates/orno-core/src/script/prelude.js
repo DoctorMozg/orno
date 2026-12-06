@@ -360,11 +360,13 @@
         const label = name === "Error" ? name : error.name;
         const prefix = name === "Error" ? "" : `${label}: `;
         const message = error.message;
-        const detail = `${prefix}${message}`;
-        const stack = error.stack;
+        const detail = name === "Error" ? message : `${prefix}${message}`;
+        // Keep the original String lookup before the potentially observable stack read.
+        let stack;
+        const stackText = String((stack = error.stack) ?? "");
         return {
           message: detail,
-          stack: String(stack ?? ""),
+          stack: stackText,
           opaque_throw: isProxy(error) || typeof name !== "string" || typeof label !== "string" ||
             typeof message !== "string" || (stack != null && typeof stack !== "string"),
         };

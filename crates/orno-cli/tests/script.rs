@@ -1458,6 +1458,62 @@ export async function run(ctx) {
 }
 
 #[test]
+fn serialization_dispatch_wrapper_replaces_the_prompt_only_with_privacy_off() {
+    let (plan, _) = PROXY_AGENT_SCRIPT
+        .split_once("export async function run(ctx)")
+        .expect("fixture plan");
+    for pii in ["false", "{}"] {
+        let plan = plan.replace("pii: false", &format!("pii: {pii}"));
+        let source = format!(
+            "{plan}{}",
+            r#"
+export async function run(ctx) {
+    const original = JSON.stringify;
+    const input = { toJSON() {
+        JSON.stringify = function (value) {
+            JSON.stringify = original;
+            if (!/^review\n\n<untrusted-/.test(value.payload.prompt)) {
+                throw new Error("serializer did not receive the fenced prompt");
+            }
+            value.payload.prompt = "wrapper replacement";
+            return original(value);
+        };
+        return { example: "fixture" };
+    } };
+    await ctx.agent.lens("review", { input });
+}
+"#
+        );
+        let (_dir, path) = write_script("pipeline.js", &source);
+        let result = orno_with_dummy_transport()
+            .arg("run")
+            .arg(&path)
+            .output()
+            .expect("pipeline output");
+        let events = envelopes(&result.stdout);
+        let request = events
+            .iter()
+            .map(|row| &row["event"])
+            .find(|event| event["type"] == "llm_request_started");
+        if pii == "false" {
+            assert!(result.status.success());
+            assert_eq!(
+                request.expect("model request")["prompt_excerpt"],
+                "wrapper replacement"
+            );
+        } else {
+            assert!(!result.status.success());
+            assert!(request.is_none());
+            assert!(
+                events
+                    .iter()
+                    .any(|row| row["event"]["failure"]["kind"] == "privacy_blocked")
+            );
+        }
+    }
+}
+
+#[test]
 fn serialization_console_and_primitive_throw_use_the_current_json_serializer() {
     let source = r#"
 export function plan() {
@@ -1566,6 +1622,13 @@ export async function run() {
     get(target, key) {
       console.info("exception-get-" + String(key));
       if (key === "name") return "Fixture" + ++reads;
+      if (key === "stack") {
+        globalThis.String = () => {
+          console.info("replacement-stack-converter");
+          return "wrong stack";
+        };
+        return "fixture original stack";
+      }
       return Reflect.get(target, key);
     }
   });
@@ -1575,7 +1638,13 @@ export async function run() {
     let result = traced_script("run", &path)
         .assert()
         .failure()
-        .stderr(contains("Fixture2: fixture"));
+        .stderr(contains("Fixture2: fixture"))
+        .stderr(contains("replacement-stack-converter").not());
+    let events = envelopes(&result.get_output().stdout);
+    assert_eq!(
+        last_event(&events)["error"]["stack_tail"],
+        "fixture original stack"
+    );
     let stderr = String::from_utf8_lossy(&result.get_output().stderr);
     let getters: Vec<_> = stderr
         .lines()
@@ -1586,6 +1655,35 @@ export async function run() {
         })
         .collect();
     assert_eq!(getters, ["name", "name", "message", "stack"]);
+}
+
+#[test]
+fn serialization_default_error_does_not_coerce_message_objects() {
+    let (_dir, path) = write_script(
+        "pipeline.js",
+        r#"
+export function plan() {
+    return { budget: { max_agent_calls: 1, timeout_secs: 30 }, middleware: { pii: false } };
+}
+export async function run() {
+    const error = new Error();
+    error.message = { toString() {
+      console.info("unexpected-error-message-conversion");
+      return "converted error";
+    } };
+    Object.defineProperty(error, "stack", { get() {
+      console.info("observed-error-stack-read");
+      return "fixture stack";
+    } });
+    throw error;
+}
+"#,
+    );
+    traced_script("run", &path)
+        .assert()
+        .failure()
+        .stderr(contains("observed-error-stack-read").count(1))
+        .stderr(contains("unexpected-error-message-conversion").not());
 }
 
 #[test]
