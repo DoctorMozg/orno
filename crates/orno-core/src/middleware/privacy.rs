@@ -213,6 +213,8 @@ const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 const MAX_JSON_NODES: usize = 64 * 1024;
 const MAX_JSON_DEPTH: usize = 64;
 const MAX_MATCHES: usize = 4096;
+const MIN_LUHN_DIGITS: usize = 13;
+const MAX_LUHN_DIGITS: usize = 19;
 // One find can scan the remaining input. Charge that upper bound for each call
 // so repeated searches with custom patterns cannot turn into unbounded rescans.
 const MAX_CUSTOM_SEARCH_BYTES: usize = 128 * 1024 * 1024;
@@ -633,17 +635,43 @@ impl<'rules, 'policy> Evaluation<'rules, 'policy> {
                     }
                 },
                 TextPattern::Luhn => {
-                    for found in LUHN_CANDIDATE.find_iter(text) {
-                        if valid_luhn(found.as_str())
-                            && bounded_token(text, found.start(), found.end())
-                        {
-                            self.span(rule, EntityType::Luhn, found.range(), spans)?;
-                        }
-                    }
+                    self.luhn(rule, text, spans)?;
                 },
                 TextPattern::Custom(pattern) => {
                     self.custom(rule, pattern, text, spans)?;
                 },
+            }
+        }
+        Ok(())
+    }
+
+    fn luhn(
+        &mut self,
+        rule: &TextRule<'policy>,
+        text: &str,
+        spans: &mut TextSpans,
+    ) -> Result<(), BlockReason> {
+        for found in LUHN_CANDIDATE.find_iter(text) {
+            let mut group_start = found.start();
+            let mut start = group_start;
+            // A complete contiguous match can stand on its own at a space.
+            // Check each remaining grouped run whole, keeping hyphens intact.
+            for token in found.as_str().split(' ') {
+                let end = start + token.len();
+                if (MIN_LUHN_DIGITS..=MAX_LUHN_DIGITS).contains(&token.len())
+                    && token.bytes().all(|byte| byte.is_ascii_digit())
+                    && valid_luhn_span(text, start..end)
+                {
+                    if group_start < start && valid_luhn_span(text, group_start..start - 1) {
+                        self.span(rule, EntityType::Luhn, group_start..start - 1, spans)?;
+                    }
+                    self.span(rule, EntityType::Luhn, start..end, spans)?;
+                    group_start = end + 1;
+                }
+                start = end + 1;
+            }
+            if group_start < found.end() && valid_luhn_span(text, group_start..found.end()) {
+                self.span(rule, EntityType::Luhn, group_start..found.end(), spans)?;
             }
         }
         Ok(())
@@ -684,8 +712,13 @@ impl<'rules, 'policy> Evaluation<'rules, 'policy> {
         span: Range<usize>,
         spans: &mut TextSpans,
     ) -> Result<(), BlockReason> {
-        // A match wholly within a marker sees only synthetic content. A
-        // match crossing its edge must still remove the matched raw bytes.
+        // Marker syntax alone does not establish provenance for a block rule.
+        if rule.action == PrivacyAction::Block {
+            return self.matched(rule.id, entity, rule.action);
+        }
+
+        // Exempt redact matches confined to a marker to keep redaction stable.
+        // A match crossing its edge must remove the whole marker and raw span.
         let placeholders = &spans.placeholders;
         let first = placeholders.partition_point(|marker| marker.end <= span.start);
         let past_last = placeholders.partition_point(|marker| marker.start < span.end);
@@ -774,7 +807,7 @@ fn valid_luhn(candidate: &str) -> bool {
     let mut varied = false;
     let mut sum = check - b'0';
     for digit in digits {
-        if count == 19 {
+        if count == MAX_LUHN_DIGITS {
             return false;
         }
         varied |= check != digit;
@@ -786,7 +819,11 @@ fn valid_luhn(candidate: &str) -> bool {
         sum += value;
         count += 1;
     }
-    count >= 13 && varied && sum.is_multiple_of(10)
+    count >= MIN_LUHN_DIGITS && varied && sum.is_multiple_of(10)
+}
+
+fn valid_luhn_span(text: &str, span: Range<usize>) -> bool {
+    bounded_token(text, span.start, span.end) && valid_luhn(&text[span])
 }
 
 #[cfg(test)]
@@ -894,6 +931,8 @@ mod tests {
     #[case::wrong_spaced_checksum("4111 1111 1111 1112")]
     #[case::wrong_hyphenated_checksum("4111-1111-1111-1112")]
     #[case::valid_checksum_overlength("91111111111111111114")]
+    #[case::overlength_with_valid_suffix("09111111111111111115")]
+    #[case::overlength_hyphenated("1234-4111111111111111")]
     #[case::embedded_checksum("sku4111111111111111")]
     #[case::regex_near_miss("élanx")]
     #[case::zero_width_only("word")]
@@ -915,6 +954,46 @@ mod tests {
         assert_eq!(decision.disposition, Disposition::Unchanged);
         assert!(decision.rules.is_empty());
         assert_eq!(text, fixture);
+    }
+
+    #[rstest]
+    #[case::leading_field("202406 4111111111111111", "202406 [REDACTED:LUHN]", 1)]
+    #[case::trailing_field("4111111111111111 202406", "[REDACTED:LUHN] 202406", 1)]
+    #[case::joined_checksum("00 4111111111111111", "00 [REDACTED:LUHN]", 1)]
+    #[case::two_tokens(
+        "4111111111111111 4111111111111111",
+        "[REDACTED:LUHN] [REDACTED:LUHN]",
+        2
+    )]
+    #[case::grouped_and_contiguous(
+        "4111 1111 1111 1111 4111111111111111",
+        "[REDACTED:LUHN] [REDACTED:LUHN]",
+        2
+    )]
+    fn luhn_retains_independent_numeric_fields(
+        #[case] fixture: &str,
+        #[case] expected: &str,
+        #[case] count: usize,
+    ) {
+        let policy = policy(
+            vec![Recognizer::Luhn {
+                id: "luhn".to_owned(),
+                action: PrivacyAction::Redact,
+            }],
+            vec![],
+        );
+        let mut text = fixture.to_owned();
+        let decision = redact_text(&mut text, &policy);
+        assert_eq!(decision.disposition, Disposition::Redacted);
+        assert_eq!(
+            decision.rules,
+            vec![report("luhn", EntityType::Luhn, count)]
+        );
+        assert_eq!(text, expected);
+        let repeat = redact_text(&mut text, &policy);
+        assert_eq!(repeat.disposition, Disposition::Unchanged);
+        assert!(repeat.rules.is_empty());
+        assert_eq!(text, expected);
     }
 
     #[test]
@@ -1121,6 +1200,87 @@ mod tests {
             Disposition::Blocked(BlockReason::Identity)
         );
         assert_eq!(keyed, original);
+    }
+
+    #[test]
+    fn explicit_blocks_include_literal_marker_labels() {
+        let policy = policy(
+            vec![
+                regex("label", "EMAIL", PrivacyAction::Block),
+                email(PrivacyAction::Redact),
+            ],
+            vec![],
+        );
+        let mut text = EMAIL_MARKER.to_owned();
+        let decision = apply(Payload::Text(&mut text), Boundary::Identity, &policy, None);
+        assert_eq!(
+            decision.disposition,
+            Disposition::Blocked(BlockReason::Rule)
+        );
+        assert_eq!(decision.rules, vec![report("label", EntityType::Regex, 1)]);
+        assert_eq!(text, EMAIL_MARKER);
+
+        let original = json!({(EMAIL_MARKER): [EMAIL_MARKER, EMAIL]});
+        let mut value = original.clone();
+        let decision = apply(Payload::Json(&mut value), Boundary::Content, &policy, None);
+        assert_eq!(
+            decision.disposition,
+            Disposition::Blocked(BlockReason::Rule)
+        );
+        assert_eq!(
+            decision.rules,
+            vec![
+                report("email", EntityType::Email, 1),
+                report("label", EntityType::Regex, 2),
+            ]
+        );
+        assert_eq!(value, original);
+    }
+
+    #[test]
+    fn candidate_marker_labels_must_pass_block_rules() {
+        let policy = policy(
+            vec![
+                regex("label", "EMAIL", PrivacyAction::Block),
+                email(PrivacyAction::Redact),
+            ],
+            vec![],
+        );
+        let mut text = EMAIL.to_owned();
+        let decision = redact_text(&mut text, &policy);
+        assert_eq!(
+            decision.disposition,
+            Disposition::Blocked(BlockReason::Unstable)
+        );
+        assert_eq!(decision.rules, vec![report("email", EntityType::Email, 1)]);
+        assert_eq!(text, EMAIL);
+
+        let original = json!({"contact": EMAIL});
+        let mut value = original.clone();
+        let decision = apply(Payload::Json(&mut value), Boundary::Content, &policy, None);
+        assert_eq!(
+            decision.disposition,
+            Disposition::Blocked(BlockReason::Unstable)
+        );
+        assert_eq!(decision.rules, vec![report("email", EntityType::Email, 1)]);
+        assert_eq!(value, original);
+    }
+
+    #[test]
+    fn compatible_redact_rules_leave_generated_markers_stable() {
+        let policy = policy(
+            vec![regex("label", "fixture|REGEX", PrivacyAction::Redact)],
+            vec![],
+        );
+        let mut text = "fixture".to_owned();
+        let first = redact_text(&mut text, &policy);
+        assert_eq!(first.disposition, Disposition::Redacted);
+        assert_eq!(first.rules, vec![report("label", EntityType::Regex, 1)]);
+        assert_eq!(text, REGEX_MARKER);
+        let repeat = redact_text(&mut text, &policy);
+        assert_eq!(repeat.disposition, Disposition::Unchanged);
+        assert!(repeat.rules.is_empty());
+        assert_eq!(text, REGEX_MARKER);
     }
 
     #[test]
