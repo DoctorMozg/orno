@@ -706,6 +706,42 @@ fn plan_schema_masks_data_behind_inactive_keywords() {
 }
 
 #[test]
+fn plan_schema_respects_legacy_ref_siblings_and_tuple_items() {
+    let schema = json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+            "reference": {
+                "$ref": "#/definitions/actual",
+                "type": "string",
+                "allOf": [{ "$ref": "#/x-ignored" }],
+                "if": true,
+                "then": { "$ref": "#/x-conditional" }
+            },
+            "array": { "additionalItems": { "$ref": "#/x-no-tuple" } },
+            "tuple": { "items": [{ "type": "integer" }], "additionalItems": { "$ref": "#/x-active" } }
+        },
+        "definitions": { "actual": { "type": "number" } },
+        "x-ignored": { "type": "string" },
+        "x-conditional": { "type": "string" },
+        "x-no-tuple": { "type": "string" },
+        "x-active": { "type": "string" }
+    });
+    for configured in [false, true] {
+        let plan = inspect_schema(&schema, "string", configured);
+        assert_eq!(
+            plan["properties"]["reference"]["$ref"],
+            "#/definitions/actual"
+        );
+        assert_eq!(plan["properties"]["reference"]["type"], "***");
+        for key in ["x-ignored", "x-conditional", "x-no-tuple"] {
+            assert_eq!(plan[key]["type"], "***", "inactive extension {key}");
+        }
+        assert_eq!(plan["x-active"]["type"], "string");
+    }
+}
+
+#[test]
 fn plan_schema_rewrites_draft_four_resource_ids() {
     let schema = json!({
         "$schema": "http://json-schema.org/draft-04/schema#",

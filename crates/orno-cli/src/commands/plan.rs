@@ -433,13 +433,16 @@ impl SchemaMask<'_> {
                     .map(std::ptr::from_ref)
                     .collect();
                 for (key, child) in node {
+                    if !active_schema_keyword(draft, node, key) {
+                        continue;
+                    }
                     if active_reference(draft, key)
                         && let Some((resource, fragment)) = child.as_str().and_then(split_reference)
                         && fragment.starts_with('/')
                         && valid_pointer(&fragment)
                     {
                         references.push((path.clone(), resource, fragment));
-                    } else if active_schema_child(draft, node, key) {
+                    } else {
                         collect_schema_children(
                             pointer_child(&path, key),
                             child,
@@ -526,15 +529,24 @@ impl SchemaMask<'_> {
     fn mask(&self, value: &mut Value, path: &str) {
         match value {
             Value::Object(map) => {
+                let scope = self
+                    .resources
+                    .get(path)
+                    .zip(self.original.pointer(path).and_then(Value::as_object));
                 for (key, child) in map.iter_mut() {
-                    if let Some(site) = self.resources.get(path) {
-                        if fixed_schema_value(key, child) {
+                    if let Some((site, original)) = scope {
+                        let active = active_schema_keyword(site.draft, original, key);
+                        if active && fixed_schema_value(key, child) {
                             continue;
                         }
                         if REFERENCE_KEYWORDS.contains(&key.as_str())
                             && let Value::String(reference) = child
                         {
-                            self.mask_reference(reference, path, active_reference(site.draft, key));
+                            self.mask_reference(
+                                reference,
+                                path,
+                                active && active_reference(site.draft, key),
+                            );
                             continue;
                         }
                     }
@@ -615,12 +627,23 @@ fn active_reference(draft: SchemaDraft, key: &str) -> bool {
     }
 }
 
-fn active_schema_child(draft: SchemaDraft, schema: &Map<String, Value>, key: &str) -> bool {
+fn active_schema_keyword(draft: SchemaDraft, schema: &Map<String, Value>, key: &str) -> bool {
+    if draft <= SchemaDraft::Draft7 && schema.contains_key("$ref") {
+        // Siblings do not validate an instance, but resource declarations can
+        // still name targets of an active reference.
+        return matches!(
+            key,
+            "$ref" | "$defs" | "definitions" | "$schema" | "$id" | "id"
+        );
+    }
     match key {
         "then" | "else" => draft >= SchemaDraft::Draft7 && schema.contains_key("if"),
         "if" => {
             draft >= SchemaDraft::Draft7
                 && (schema.contains_key("then") || schema.contains_key("else"))
+        },
+        "additionalItems" => {
+            draft <= SchemaDraft::Draft201909 && schema.get("items").is_some_and(Value::is_array)
         },
         _ => true,
     }
