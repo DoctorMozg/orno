@@ -1279,13 +1279,30 @@ export async function run(ctx) {
 
 #[test]
 fn serialization_agent_input_preserves_legacy_proxy_prompt_hash_and_branch() {
+    let script = PROXY_AGENT_SCRIPT.replace("EXPECTED_HOOKS", PROXY_JSON_HOOKS);
+    assert_legacy_agent_input(&format!("{PROXY_SERIALIZATION_FIXTURE}{script}"));
+}
+
+#[test]
+fn serialization_agent_input_reads_timeout_after_to_json() {
+    let script = PROXY_AGENT_SCRIPT.replace(
+        r#"await ctx.agent.lens("review", { input: observedProxy(hooks, "</x>"), timeout_secs: 5 });"#,
+        r#"const options = { timeout_secs: 9, input: {
+    toJSON() {
+      hooks.push("toJSON");
+      options.timeout_secs = 5;
+      return { z: [2, "</x>"], a: "é" };
+    }
+  } };
+  await ctx.agent.lens("review", options);"#,
+    );
+    assert_legacy_agent_input(&script.replace("EXPECTED_HOOKS", "toJSON"));
+}
+
+fn assert_legacy_agent_input(script: &str) {
     use orno_core::execution::{ScriptRef, TAPE_FORMAT_VERSION};
 
-    let script = PROXY_AGENT_SCRIPT.replace("EXPECTED_HOOKS", PROXY_JSON_HOOKS);
-    let (dir, path) = write_script(
-        "pipeline.js",
-        &format!("{PROXY_SERIALIZATION_FIXTURE}{script}"),
-    );
+    let (dir, path) = write_script("pipeline.js", script);
     let seed = dir.path().join("header-only.ndjson");
     let recording = dir.path().join("recording.ndjson");
     // Match the legacy fixture's run id and agent config. A header-only resume
@@ -1337,6 +1354,9 @@ fn serialization_agent_input_preserves_legacy_proxy_prompt_hash_and_branch() {
             Some("legacy branch"),
         )
     );
+    let replay = orno().arg("replay").arg(&recording).assert().success();
+    let offline = envelopes(&replay.get_output().stdout);
+    assert_eq!(last_event(&offline)["output"], "legacy branch");
 }
 
 #[test]

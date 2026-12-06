@@ -260,12 +260,15 @@
     if (typeof prompt !== "string") throw new TypeError(`${where}: prompt must be a string`);
     const o = checkOpts(where, opts, ["input", "timeout_secs", "workspace"]);
     const workspace = checkWorkspace(where, o.workspace);
+    let inputJson;
+    if (o.input !== undefined) {
+      const { json, inspectable } = jsonSnapshot(o.input);
+      if (json === undefined) throw new TypeError(`${where}: input is not JSON-serializable`);
+      // Keep snapshot metadata out of the legacy payload traversal.
+      inputJson = `{"json":${stringify(json)},"inspectable":${inspectable},"tag":${stringify(fenceTag())}}`;
+    }
+    // Input serialization can change an option before dispatch.
     const payload = { prompt, timeout_secs: o.timeout_secs, workspace };
-    if (o.input === undefined) return dispatch("agent", name, payload, o);
-    const { json, inspectable } = jsonSnapshot(o.input);
-    if (json === undefined) throw new TypeError(`${where}: input is not JSON-serializable`);
-    // Keep snapshot metadata out of the legacy payload traversal.
-    const inputJson = `{"json":${stringify(json)},"inspectable":${inspectable},"tag":${stringify(fenceTag())}}`;
     return dispatch("agent", name, payload, o, inputJson);
   };
 
