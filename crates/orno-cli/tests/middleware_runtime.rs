@@ -1755,6 +1755,9 @@ for line in sys.stdin:
                 blocks.append(json.dumps(text_json))
             if mode in ("field_split", "field_split_error", "field_mixed_split"):
                 blocks.extend(json.dumps(text_json, indent=2).splitlines())
+            if mode in ("field_multiline", "field_multiline_error"):
+                blocks = ["fixture prose start\nfixture prose end\nsafe neighboring line",
+                          json.dumps(text_json, indent=2)]
             if mode in ("field_compact_success", "field_compact_error", "field_compact_structured"):
                 blocks = [] if mode == "field_compact_structured" else [
                     json.dumps(text_json, indent=2).replace('"label":', '"label" :')
@@ -1762,8 +1765,8 @@ for line in sys.stdin:
             if mode == "field_compact_structured":
                 structured["label"] = "structured neighbor\nMCP_SYNTHETIC_RENDER_MARKER"
             result = {"content":[{"type":"text","text":block} for block in blocks],
-                      "isError":mode in ("field_json_error", "field_structured_error", "field_split_error", "field_compact_error")}
-            if mode not in ("field_json_error", "field_split", "field_split_error", "field_compact_success", "field_compact_error"):
+                      "isError":mode in ("field_json_error", "field_structured_error", "field_split_error", "field_compact_error", "field_multiline_error")}
+            if mode not in ("field_json_error", "field_split", "field_split_error", "field_compact_success", "field_compact_error", "field_multiline", "field_multiline_error"):
                 result["structuredContent"] = (
                     {"label":"clean structured neighbor"} if mode == "field_block_later_text"
                     else structured
@@ -3988,6 +3991,30 @@ fn unchanged_invalid_mcp_args_never_reach_the_server() {
 
 #[test]
 #[cfg(unix)]
+fn unchanged_invalid_mcp_args_use_legacy_dispatch_when_privacy_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let plan = mcp_plan(&upstream.url, dir.path(), "pattern");
+    let args = json!({"message":"missing-at-sign"});
+    let result = run(
+        upstream,
+        &plan,
+        vec![
+            tool("schema-check", "mcp_fake_echo", &args),
+            text("done", 4, 2),
+        ],
+        dir.path(),
+    );
+    result.require_success();
+    assert_eq!(result.requests.len(), 2);
+    let received = std::fs::read_to_string(dir.path().join("mcp.jsonl")).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&received).unwrap(), args);
+    assert_eq!(result.events("mcp_tool_call_sent").len(), 1);
+    assert_eq!(result.events("mcp_tool_call_completed")[0]["ok"], true);
+}
+
+#[test]
+#[cfg(unix)]
 fn bash_masks_configured_secret_before_classifying_cargo_rows() {
     const SECRET: &str = "Compiling fixture_sensitive_credential";
     let dir = tempfile::tempdir().unwrap();
@@ -4766,6 +4793,32 @@ fn mcp_reply_keeps_safe_mixed_content_after_text_and_field_redaction() {
 
 #[test]
 #[cfg(unix)]
+fn mcp_reply_keeps_untouched_json_after_multiline_prose_redaction() {
+    let pii = json!({
+        "fields":[{"id":"fixture_reply_id","pointer":"/private_id","action":"redact"}],
+        "recognizers":[{
+            "id":"fixture_multiline","kind":"regex","action":"redact",
+            "pattern":r"\Afixture prose start\nfixture prose end"
+        }]
+    });
+    for (mode, ok) in [("field_multiline", true), ("field_multiline_error", false)] {
+        let (result, _) = excerpted_mcp_run_with_cap(mode, None, Some(pii.clone()), false, 512);
+        assert_protected_mcp_reply_fields(&result, ok, &["text neighbor"], false);
+        let excerpt = result.events("mcp_tool_call_completed")[0]["output_excerpt"]
+            .as_str()
+            .unwrap();
+        assert!(excerpt.starts_with("[REDACTED:REGEX]\nsafe neighboring line\n"));
+        let feedback = tool_result(&result.requests[1], "mcp-call");
+        assert_eq!(
+            feedback.strip_prefix("error: ").unwrap_or(feedback),
+            excerpt
+        );
+        result.excludes(&["fixture prose start", "fixture prose end"]);
+    }
+}
+
+#[test]
+#[cfg(unix)]
 fn mcp_reply_refuses_shape_changing_redaction_after_json_rendering() {
     let pii = json!({"recognizers":[{
         "id":"fixture_compact_key","kind":"regex","action":"redact","pattern":r#""label":"#
@@ -4811,6 +4864,56 @@ fn mcp_reply_keeps_valid_json_after_render_only_redaction() {
         false,
     );
     result.excludes(&["MCP_SYNTHETIC_RENDER_MARKER"]);
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_tool_feedback_refuses_shape_changing_prefix_redaction() {
+    let pii = json!({
+        "fields":[{"id":"fixture_reply_id","pointer":"/private_id","action":"redact"}],
+        "recognizers":[{
+            "id":"fixture_prefixed_json","kind":"regex","action":"redact",
+            "pattern":r"\Aerror: \{"
+        }]
+    });
+    let (result, _) =
+        excerpted_mcp_run_with_cap("field_compact_error", None, Some(pii), false, 512);
+    result.require_privacy_failure();
+    assert_eq!(result.requests.len(), 1);
+    assert!(result.events("tool_call_recorded").is_empty());
+
+    let [completed]: [&Value; 1] = result.events("mcp_tool_call_completed").try_into().unwrap();
+    assert_eq!(completed["call_id"], "mcp-call");
+    assert_eq!(completed["ok"], false);
+    let safe: Value = serde_json::from_str(completed["output_excerpt"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        safe,
+        json!({"label":"text neighbor","private_id":"[REDACTED:FIELD]"})
+    );
+    result.excludes(&["MCP_SYNTHETIC_TEXT_ID"]);
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_tool_feedback_keeps_json_when_only_the_prefix_is_redacted() {
+    let pii = json!({
+        "fields":[{"id":"fixture_reply_id","pointer":"/private_id","action":"redact"}],
+        "recognizers":[{
+            "id":"fixture_error_prefix","kind":"regex","action":"redact","pattern":r"\Aerror: "
+        }]
+    });
+    let (result, _) =
+        excerpted_mcp_run_with_cap("field_compact_error", None, Some(pii), false, 512);
+    result.require_success();
+    let [completed]: [&Value; 1] = result.events("mcp_tool_call_completed").try_into().unwrap();
+    let [recorded]: [&Value; 1] = result.events("tool_call_recorded").try_into().unwrap();
+    let safe = completed["output_excerpt"].as_str().unwrap();
+    let expected = format!("[REDACTED:REGEX]{safe}");
+    assert_eq!(recorded["output_excerpt"], expected);
+    assert_eq!(tool_result(&result.requests[1], "mcp-call"), expected);
+    let json: Value = serde_json::from_str(safe).unwrap();
+    assert_eq!(json["private_id"], "[REDACTED:FIELD]");
+    result.excludes(&["MCP_SYNTHETIC_TEXT_ID"]);
 }
 
 #[test]
