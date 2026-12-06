@@ -860,6 +860,45 @@ fn plan_schema_preserves_referenced_resource_and_anchor_types() {
 }
 
 #[test]
+fn plan_schema_preserves_dynamically_scoped_anchor_types() {
+    for chained in [false, true] {
+        for keyword in ["$dynamicRef", "$ref"] {
+            let reference = json!({ (keyword): "child.json#tag" });
+            let mut schema = json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "https://example.invalid/root.json",
+                "type": "object",
+                "properties": { "field": reference },
+                "$defs": {
+                    "outer": { "$dynamicAnchor": "tag", "type": "string" },
+                    "child": { "$id": "child.json", "$dynamicAnchor": "tag", "type": "number" },
+                    "unrelated": { "$id": "other.json", "$dynamicAnchor": "tag", "type": "string" }
+                }
+            });
+            if chained {
+                schema["properties"]["field"] = json!({ "$ref": "delegate.json" });
+                schema["$defs"]["delegate"] =
+                    json!({ "$id": "delegate.json", "allOf": [reference] });
+            }
+            let outer = if keyword == "$dynamicRef" {
+                "string"
+            } else {
+                "***"
+            };
+            for configured in [false, true] {
+                let plan = inspect_schema(&schema, "string", configured);
+                assert_eq!(
+                    plan["$defs"]["outer"]["type"], outer,
+                    "{keyword}, chained={chained}"
+                );
+                assert_eq!(plan["$defs"]["child"]["type"], "number");
+                assert_eq!(plan["$defs"]["unrelated"]["type"], "***");
+            }
+        }
+    }
+}
+
+#[test]
 fn plan_schema_rewrites_draft_four_resource_ids() {
     let schema = json!({
         "$schema": "http://json-schema.org/draft-04/schema#",

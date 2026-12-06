@@ -408,13 +408,31 @@ struct SchemaMask<'a> {
     original: &'a Value,
     resources: BTreeMap<String, SchemaSite>,
     resource_uris: BTreeMap<String, String>,
-    anchors: BTreeMap<String, BTreeMap<String, Option<String>>>,
+    anchors: BTreeMap<String, BTreeMap<String, Option<SchemaAnchor>>>,
     active: HashSet<String>,
 }
 
 struct SchemaSite {
     resource_root: String,
     draft: SchemaDraft,
+}
+
+struct SchemaAnchor {
+    path: String,
+    dynamic: bool,
+}
+
+#[derive(Clone, Default, Eq, Hash, PartialEq)]
+struct SchemaVisit {
+    path: String,
+    dynamic_anchors: BTreeMap<String, String>,
+}
+
+struct SchemaReference<'a> {
+    source: SchemaVisit,
+    resource: &'a str,
+    fragment: String,
+    dynamic: bool,
 }
 
 impl SchemaMask<'_> {
@@ -445,24 +463,25 @@ impl SchemaMask<'_> {
     }
 
     fn classify(&mut self) {
-        let mut children = vec![String::new()];
+        let mut pending = vec![SchemaVisit::default()];
+        let mut visited = HashSet::new();
         let mut references = Vec::new();
         let original = self.original;
-        while !children.is_empty() {
-            while let Some(path) = children.pop() {
-                if !self.active.insert(path.clone()) {
-                    continue;
-                }
-                let Some(schema @ Value::Object(node)) = original.pointer(&path) else {
+        while !pending.is_empty() {
+            while let Some(mut visit) = pending.pop() {
+                let Some(schema @ Value::Object(node)) = original.pointer(&visit.path) else {
                     continue;
                 };
-                // The validator can resolve an ID in an inactive branch.
-                self.discover_resources(path.clone());
-                let draft = self.resources[&path].draft;
+                let draft = self.enter_schema(&mut visit);
+                if !visited.insert(visit.clone()) {
+                    continue;
+                }
+                self.active.insert(visit.path.clone());
                 let subresources = draft
                     .subresources_of(schema)
                     .map(std::ptr::from_ref)
                     .collect();
+                let mut children = Vec::new();
                 for (key, child) in node {
                     if !active_schema_keyword(draft, node, key) {
                         continue;
@@ -470,25 +489,55 @@ impl SchemaMask<'_> {
                     if active_reference(draft, key)
                         && let Some((resource, fragment)) = child.as_str().and_then(split_reference)
                     {
-                        references.push((path.clone(), resource, fragment));
+                        references.push(SchemaReference {
+                            source: visit.clone(),
+                            resource,
+                            fragment,
+                            dynamic: key == "$dynamicRef",
+                        });
                     } else if !matches!(key.as_str(), "$defs" | "definitions") {
                         collect_schema_children(
-                            pointer_child(&path, key),
+                            pointer_child(&visit.path, key),
                             child,
                             &subresources,
                             &mut children,
                         );
                     }
                 }
+                pending.extend(children.into_iter().map(|path| SchemaVisit {
+                    path,
+                    dynamic_anchors: visit.dynamic_anchors.clone(),
+                }));
             }
-            references.retain(|(path, resource, fragment)| {
-                let Some(target) = self.reference_target(path, resource, fragment) else {
+            references.retain(|reference| {
+                let Some(path) = self.reference_target(reference) else {
                     return true;
                 };
-                children.push(target);
+                pending.push(SchemaVisit {
+                    path,
+                    dynamic_anchors: reference.source.dynamic_anchors.clone(),
+                });
                 false
             });
         }
+    }
+
+    fn enter_schema(&mut self, visit: &mut SchemaVisit) -> SchemaDraft {
+        // The validator can resolve an ID in an inactive branch.
+        self.discover_resources(visit.path.clone());
+        let site = &self.resources[&visit.path];
+        if let Some(anchors) = self.anchors.get(&site.resource_root) {
+            for (name, anchor) in anchors {
+                if let Some(anchor) = anchor.as_ref().filter(|anchor| anchor.dynamic) {
+                    // An inner resource cannot override an anchor already in scope.
+                    visit
+                        .dynamic_anchors
+                        .entry(name.clone())
+                        .or_insert_with(|| anchor.path.clone());
+                }
+            }
+        }
+        site.draft
     }
 
     fn register_schema(&mut self, path: &str, schema: &Value) -> SchemaDraft {
@@ -516,17 +565,26 @@ impl SchemaMask<'_> {
         } else {
             parent.to_owned()
         };
-        for name in schema_anchors(draft, schema) {
+        for (name, dynamic) in schema_anchors(draft, schema) {
             self.anchors
                 .entry(base.clone())
                 .or_default()
                 .entry(name.to_owned())
                 .and_modify(|target| {
-                    if target.as_deref() != Some(path) {
-                        *target = None;
+                    if let Some(anchor) = target {
+                        if anchor.path == path {
+                            anchor.dynamic |= dynamic;
+                        } else {
+                            *target = None;
+                        }
                     }
                 })
-                .or_insert_with(|| Some(path.to_owned()));
+                .or_insert_with(|| {
+                    Some(SchemaAnchor {
+                        path: path.to_owned(),
+                        dynamic,
+                    })
+                });
         }
         self.resources.insert(
             path.to_owned(),
@@ -563,14 +621,25 @@ impl SchemaMask<'_> {
         matches.next().is_none().then_some(path.as_str())
     }
 
-    fn reference_target(&self, path: &str, resource: &str, fragment: &str) -> Option<String> {
-        let base = self.local_base(path, resource)?;
+    fn reference_target(&self, reference: &SchemaReference<'_>) -> Option<String> {
+        let base = self.local_base(&reference.source.path, reference.resource)?;
+        let fragment = &reference.fragment;
         if fragment.is_empty() {
             Some(base.to_owned())
         } else if fragment.starts_with('/') {
             valid_pointer(fragment).then(|| format!("{base}{fragment}"))
         } else {
-            self.anchors.get(base)?.get(fragment)?.clone()
+            let anchor = self.anchors.get(base)?.get(fragment)?.as_ref()?;
+            let target = if reference.dynamic && anchor.dynamic {
+                reference
+                    .source
+                    .dynamic_anchors
+                    .get(fragment)
+                    .unwrap_or(&anchor.path)
+            } else {
+                &anchor.path
+            };
+            Some(target.clone())
         }
     }
 
@@ -673,15 +742,18 @@ impl SchemaMask<'_> {
     }
 }
 
-fn schema_anchors(draft: SchemaDraft, schema: &Value) -> impl Iterator<Item = &str> {
-    let anchor = |key: &str| schema.get(key).and_then(Value::as_str);
+fn schema_anchors(draft: SchemaDraft, schema: &Value) -> impl Iterator<Item = (&str, bool)> {
+    let name = |key: &str| schema.get(key).and_then(Value::as_str);
+    let anchor = |key: &str, dynamic| name(key).map(|name| (name, dynamic));
     let names = match draft {
-        SchemaDraft::Draft201909 => [anchor("$anchor"), None],
+        SchemaDraft::Draft201909 => [anchor("$anchor", false), None],
         SchemaDraft::Draft202012 | SchemaDraft::Unknown => {
-            [anchor("$anchor"), anchor("$dynamicAnchor")]
+            [anchor("$anchor", false), anchor("$dynamicAnchor", true)]
         },
         _ => [
-            anchor(draft.id_keyword()).and_then(|id| id.strip_prefix('#')),
+            name(draft.id_keyword())
+                .and_then(|id| id.strip_prefix('#'))
+                .map(|name| (name, false)),
             None,
         ],
     };
