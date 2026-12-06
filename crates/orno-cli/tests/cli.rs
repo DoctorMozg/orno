@@ -204,6 +204,7 @@ fn middleware_plan_shows_effective_policy_without_sensitive_rule_values() {
     let parent = &plan["agents"]["parent"]["middleware"];
     assert!(parent.get("compression").is_none());
     assert_eq!(parent["context_budget"]["window_tokens"], 4096);
+    assert_eq!(parent["context_budget"]["tools"], json!([]));
     assert_eq!(
         parent["pii"],
         json!({ "field_count": 1, "recognizer_count": 1 })
@@ -212,6 +213,151 @@ fn middleware_plan_shows_effective_policy_without_sensitive_rule_values() {
         plan["agents"]["sibling"]["middleware"]["compression"],
         json!({})
     );
+}
+
+#[test]
+fn middleware_plan_shows_tool_intersections_and_explicit_disables() {
+    let mut wildcard = agent("openai", &strict_policy());
+    wildcard["allowed_tools"] = json!(["Read", "mcp.repo.*"]);
+    wildcard["policy"]["max_tool_calls"] = json!(2);
+    wildcard["policy"]["allow_mutations"] = json!(true);
+    wildcard["policy"]["allow_network"] = json!(true);
+    wildcard["policy"]["roots"] = json!(["."]);
+    let mut concrete = wildcard.clone();
+    concrete["allowed_tools"] = json!(["mcp.repo.lookup.item"]);
+    let mut disabled = agent("openai", &strict_policy());
+    disabled["middleware"] = json!({
+        "command_filter": false, "compression": false, "context_budget": false,
+        "pii": false, "cache_telemetry": false
+    });
+    let spec = json!({
+        "budget": budget(),
+        "mcp_servers": { "repo": { "transport": "stdio", "command": ["unused"] } },
+        "middleware": {
+            "command_filter": {}, "compression": {}, "cache_telemetry": {}, "pii": {},
+            "context_budget": {
+                "window_tokens": 4096, "completion_reserve": 128, "tools": ["Read", "mcp.repo.*"]
+            }
+        },
+        "agents": { "wildcard": wildcard, "sibling": agent("openai", &strict_policy()), "concrete": concrete, "disabled": disabled }
+    });
+    let (_dir, path) = write_script(&[], &spec, "");
+    let output = orno().args(["plan", &path]).assert().success();
+    let plan: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    let wildcard = &plan["agents"]["wildcard"]["middleware"]["context_budget"];
+    assert_eq!(wildcard["tools"], json!(["Read", "mcp.repo.*"]));
+    assert_eq!(wildcard["mcp_expansion_pending"], true);
+    let sibling = &plan["agents"]["sibling"]["middleware"]["context_budget"];
+    assert_eq!(sibling["tools"], json!([]));
+    assert!(sibling.get("mcp_expansion_pending").is_none());
+    assert_eq!(
+        plan["middleware"]["defaults"]["context_budget"]["tools"],
+        json!(["Read", "mcp.repo.*"])
+    );
+    assert_eq!(
+        plan["agents"]["concrete"]["middleware"]["context_budget"]["tools"],
+        json!(["mcp.repo.lookup.item"])
+    );
+    assert_eq!(plan["agents"]["disabled"]["middleware"], json!({}));
+}
+
+#[test]
+fn middleware_plan_stage_metadata_survives_masking() {
+    let spec = json!({
+        "budget": budget(),
+        "middleware": { "compression": {} },
+        "agents": { "agent": agent("openai", &strict_policy()) }
+    });
+    let (_dir, path) = write_script(&[], &spec, "");
+    let baseline = orno().args(["plan", &path]).assert().success();
+    let baseline: Value = serde_json::from_slice(&baseline.get_output().stdout).unwrap();
+    for credential in ["stage_order", "compression", "agent", "openai", "fail"] {
+        let printed = orno()
+            .env("OPENAI_API_KEY", credential)
+            .args(["plan", &path])
+            .assert()
+            .success();
+        let plan: Value = serde_json::from_slice(&printed.get_output().stdout).unwrap();
+        assert_eq!(plan, baseline);
+    }
+}
+
+#[test]
+fn legacy_plan_keeps_configuration_visible_and_masks_credentials() {
+    let mut worker = agent("openai", &strict_policy());
+    worker["headers"] = json!({ "Authorization": "policy" });
+    worker["price"] = json!({ "input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0 });
+    let spec = json!({
+        "budget": budget(),
+        "agents": { "worker": worker },
+        "commands": { "inspect": {
+            "argv": ["unused", "credential=bound-secret-canary"],
+            "env": {
+                "MODE": "read-only", "API_TOKEN": "literal-token-canary", "DECLARED": "declared-key-canary",
+                "VALUE": "bound-secret-canary", "HANDLE": { "$secret": "BOUND", "prefix": "Bearer " }
+            }
+        } },
+        "mcp_servers": {
+            "repo": { "transport": "stdio", "command": ["unused"], "env": { "AUTH": "stdio-canary" } },
+            "remote": { "transport": "http", "url": "https://example.com", "headers": { "X-Key": "http-canary" },
+                "auth": { "kind": "basic", "user": "service", "password": "password-canary" }
+            }
+        }
+    });
+    let (_dir, path) = write_script(&["BOUND", "DECLARED"], &spec, "");
+    let output = orno()
+        .env_remove("DECLARED")
+        .env("OPENAI_API_KEY", "price")
+        .env("BOUND", "bound-secret-canary")
+        .args(["plan", &path])
+        .assert()
+        .success()
+        .stdout(contains("canary").not());
+    let plan: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert!(plan.get("middleware").is_none());
+    let worker = &plan["agents"]["worker"];
+    assert!(worker.get("middleware").is_none());
+    assert_eq!(worker["price"], spec["agents"]["worker"]["price"]);
+    assert_eq!(worker["policy"]["on_parse_error"], "fail");
+    assert_eq!(worker["headers"]["Authorization"], "***");
+    assert_eq!(
+        plan["commands"]["inspect"]["env"],
+        json!({
+            "MODE": "read-only", "API_TOKEN": "***", "DECLARED": "***", "VALUE": "***",
+            "HANDLE": { "$secret": "BOUND", "prefix": "Bearer " }
+        })
+    );
+    assert_eq!(plan["mcp_servers"]["remote"]["auth"]["kind"], "basic");
+}
+
+#[test]
+fn plan_rejects_unrepresentable_budget_limits_and_invalid_rule_ids() {
+    for (middleware, path) in [
+        (
+            json!({ "context_budget": { "window_tokens": 4_294_967_296_u64, "completion_reserve": 1 } }),
+            "middleware.context_budget.window_tokens",
+        ),
+        (
+            json!({ "context_budget": { "window_tokens": 4096, "completion_reserve": 4_294_967_296_u64 } }),
+            "middleware.context_budget.completion_reserve",
+        ),
+        (
+            json!({ "pii": { "fields": [{ "id": "private invalid id", "pointer": "/x", "action": "redact" }] } }),
+            "middleware.pii.fields.0.id",
+        ),
+        (
+            json!({ "pii": { "recognizers": [{ "id": "private invalid id", "kind": "email", "action": "block" }] } }),
+            "middleware.pii.recognizers.0.id",
+        ),
+    ] {
+        let spec = json!({ "budget": budget(), "middleware": middleware });
+        let (_dir, file) = write_script(&[], &spec, "");
+        orno()
+            .args(["plan", &file])
+            .assert()
+            .failure()
+            .stderr(contains(path).and(contains("private invalid id").not()));
+    }
 }
 
 #[test]
@@ -234,6 +380,39 @@ fn middleware_declarations_are_published_in_schema_and_types() {
     for plugin in plugins.keys() {
         assert!(types.contains(&format!("{plugin}?:")));
     }
+    let (_, middleware_types) = types.split_once("type PrivacyAction").unwrap();
+    let (middleware_types, _) = middleware_types
+        .split_once("interface AgentConfig")
+        .unwrap();
+    let declaration = middleware_types
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("/**"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let expected = r#"
+        = "redact" | "block";
+        type PiiRecognizer =
+          | { id: string; action: PrivacyAction; kind: "email" | "luhn" }
+          | { id: string; action: PrivacyAction; kind: "regex"; pattern: string };
+        interface MiddlewareConfig {
+          command_filter?: Record<string, never> | false;
+          compression?: Record<string, never> | false;
+          context_budget?: {
+            window_tokens: number;
+            completion_reserve: number;
+            tools?: string[];
+          } | false;
+          pii?: {
+            fields?: { id: string; action: PrivacyAction; pointer: string }[];
+            recognizers?: PiiRecognizer[];
+          } | false;
+          cache_telemetry?: Record<string, never> | false;
+        }
+    "#;
+    assert_eq!(
+        declaration.split_whitespace().collect::<Vec<_>>(),
+        expected.split_whitespace().collect::<Vec<_>>()
+    );
 }
 
 #[test]

@@ -359,6 +359,7 @@
         "completion_reserve": {
           "type": "integer",
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 1
         },
         "tools": {
@@ -371,6 +372,7 @@
         "window_tokens": {
           "type": "integer",
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 2
         }
       },
@@ -416,7 +418,8 @@
         "id": {
           "type": "string",
           "maxLength": 64,
-          "minLength": 1
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"
         },
         "pointer": {
           "type": "string",
@@ -727,7 +730,8 @@
             "id": {
               "type": "string",
               "maxLength": 64,
-              "minLength": 1
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"
             },
             "kind": {
               "type": "string",
@@ -750,7 +754,8 @@
             "id": {
               "type": "string",
               "maxLength": 64,
-              "minLength": 1
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"
             },
             "kind": {
               "type": "string",
@@ -773,7 +778,8 @@
             "id": {
               "type": "string",
               "maxLength": 64,
-              "minLength": 1
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"
             },
             "kind": {
               "type": "string",

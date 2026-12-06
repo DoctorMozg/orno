@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 const MAX_RULES_PER_KIND: usize = 64;
 const MAX_ID_BYTES: usize = 64;
+// Require the actual end of the string, including in validators where `$` can match before a newline.
+const ID_PATTERN: &str = r"^[A-Za-z0-9_-]+(?![\s\S])";
 const MAX_POINTER_BYTES: usize = 1024;
 const MAX_PATTERN_BYTES: usize = 512;
 const REGEX_MEMORY_LIMIT: usize = 256 * 1024;
@@ -26,7 +28,7 @@ pub enum PrivacyAction {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FieldRule {
-    #[schemars(length(min = 1, max = "MAX_ID_BYTES"))]
+    #[schemars(length(min = 1, max = "MAX_ID_BYTES"), regex(pattern = ID_PATTERN))]
     pub id: String,
     #[schemars(
         length(max = "MAX_POINTER_BYTES"),
@@ -42,17 +44,17 @@ pub struct FieldRule {
 #[non_exhaustive]
 pub enum Recognizer {
     Email {
-        #[schemars(length(min = 1, max = "MAX_ID_BYTES"))]
+        #[schemars(length(min = 1, max = "MAX_ID_BYTES"), regex(pattern = ID_PATTERN))]
         id: String,
         action: PrivacyAction,
     },
     Luhn {
-        #[schemars(length(min = 1, max = "MAX_ID_BYTES"))]
+        #[schemars(length(min = 1, max = "MAX_ID_BYTES"), regex(pattern = ID_PATTERN))]
         id: String,
         action: PrivacyAction,
     },
     Regex {
-        #[schemars(length(min = 1, max = "MAX_ID_BYTES"))]
+        #[schemars(length(min = 1, max = "MAX_ID_BYTES"), regex(pattern = ID_PATTERN))]
         id: String,
         action: PrivacyAction,
         #[schemars(length(min = 1, max = "MAX_PATTERN_BYTES"))]
