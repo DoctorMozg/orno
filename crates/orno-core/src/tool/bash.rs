@@ -343,14 +343,11 @@ impl BashCapture {
                 return Ok(projected);
             }
         } else {
-            let fallback = self.render_fallback()?;
-            if self.identity.is_none()
-                || fallback.len() <= model_cap
-                || self.stdout_omitted
-                || self.stderr_omitted
-            {
-                return Ok(fallback);
+            let mut fallback = self.render_fallback()?;
+            if self.identity.is_some() && !self.stdout_omitted && !self.stderr_omitted {
+                fallback.truncate(fallback.floor_char_boundary(model_cap));
             }
+            return Ok(fallback);
         }
         let Finished::Exited(done) = &self.finished else {
             return self.render_fallback();
@@ -1063,6 +1060,24 @@ mod tests {
             warning.render(Some(1_000)).unwrap(),
             progress.render_fallback().unwrap()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_regression_declined_projection_keeps_bounded_error_prefix() {
+        let mut child = Command::new("/bin/sh");
+        child.args([
+            "-c",
+            "printf 'fixture diagnostic: compilation stopped\\n'; printf '%0256d\\n' 0; exit 1",
+        ]);
+        let captured = capture_command(&mut child, 5, CommandIdentity::identify("cargo test"))
+            .await
+            .unwrap();
+        assert!(captured.projection(usize::MAX).is_none());
+        let rendered = captured.render_for_model(128).unwrap();
+        assert!(rendered.starts_with("exit_code: 1\nstdout:\n"));
+        assert!(rendered.contains("fixture diagnostic: compilation stopped"));
+        assert!(rendered.len() <= 128);
     }
 
     #[cfg(unix)]
