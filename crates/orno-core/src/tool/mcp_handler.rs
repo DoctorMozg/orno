@@ -122,13 +122,22 @@ impl McpToolHandler {
                 has_structured_copy = true;
             }
         }
+        let mut content = reply.text_blocks.join("\n");
+        if reply.text_blocks.len() > 1
+            && let Some(value) = self.protect_json_block(&mut content, middleware)?
+            && reply.structured_content.as_ref() == Some(&value)
+        {
+            has_structured_copy = true;
+        }
         if let Some(value) = reply.structured_content
             && !has_structured_copy
         {
-            reply.text_blocks.push(value.to_string());
+            if !reply.text_blocks.is_empty() {
+                content.push('\n');
+            }
+            content.push_str(&value.to_string());
         }
 
-        let mut content = reply.text_blocks.join("\n");
         // Text recognizers also cover patterns spanning block boundaries.
         self.protect_payload(Payload::Text(&mut content), middleware)?;
         Ok(McpToolCallResult {

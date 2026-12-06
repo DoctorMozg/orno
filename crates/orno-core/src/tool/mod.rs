@@ -29,8 +29,9 @@ use serde_json::Value;
 use crate::agent::BudgetScope;
 use crate::error::ToolError;
 use crate::events::Redactor;
+use crate::execution::render_error_chain;
 use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
+use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::sandbox::{Bwrap, SandboxSpec};
 use net_guard::DomainRules;
 
@@ -199,38 +200,86 @@ impl fmt::Debug for ToolInvocation<'_> {
     }
 }
 
+impl ToolInvocation<'_> {
+    fn pii_policy(&self) -> Option<&ResolvedMiddleware> {
+        self.middleware.filter(|policy| policy.pii.is_some())
+    }
+
+    fn has_identity_protection(&self) -> bool {
+        self.pii_policy().is_some() || self.redactor.is_some_and(|redactor| !redactor.is_noop())
+    }
+
+    fn check_effect_identity(&self, value: &str) -> Result<(), ToolError> {
+        let decision = if let Some(policy) = self.pii_policy() {
+            privacy::apply(
+                Payload::Text(&mut value.to_owned()),
+                Boundary::Identity,
+                policy,
+                self.redactor,
+            )
+        } else if self
+            .redactor
+            .is_some_and(|redactor| redactor.redact(value) != value)
+        {
+            Decision {
+                disposition: Disposition::Blocked(BlockReason::Identity),
+                rules: Vec::new(),
+            }
+        } else {
+            return Ok(());
+        };
+        if matches!(decision.disposition, Disposition::Blocked(_)) {
+            return Err(ToolError::PrivacyBlocked { decision });
+        }
+        Ok(())
+    }
+}
+
 async fn jail_mutation_target(
     inv: &ToolInvocation<'_>,
     requested: &str,
 ) -> Result<PathBuf, ToolError> {
     let resolution = path_guard::jail_file(inv.roots, requested).await;
-    let Some(middleware) = inv.middleware.filter(|policy| policy.pii.is_some()) else {
+    if !inv.has_identity_protection() {
         return resolution;
-    };
+    }
+    let target = resolution.map_err(|error| protect_jail_diagnostic(inv, error))?;
+    inv.check_effect_identity(&target.to_string_lossy())?;
+    Ok(target)
+}
 
-    // Failed resolutions may include both the requested path and an unchecked canonical path.
-    let target = resolution.map_err(|error| match error {
-        ToolError::Denied { .. } => ToolError::Denied {
-            reason: "file path failed jail validation".into(),
+fn protect_jail_diagnostic(inv: &ToolInvocation<'_>, error: ToolError) -> ToolError {
+    // Failed resolution can contain both the supplied alias and the unchecked canonical path.
+    let protect_all = inv.pii_policy().is_some();
+    match error {
+        ToolError::Denied { reason } => ToolError::Denied {
+            reason: if protect_all {
+                "file path failed jail validation".into()
+            } else {
+                match inv.redactor {
+                    Some(redactor) => redactor.redact(&reason).into_owned(),
+                    None => reason,
+                }
+            },
         },
-        ToolError::Invocation { name, .. } => ToolError::Invocation {
-            name,
-            source: Box::new(std::io::Error::other("file path resolution failed")),
+        ToolError::Invocation { name, source } => {
+            let source = if protect_all {
+                Box::new(std::io::Error::other("file path resolution failed"))
+            } else if let Some(redactor) = inv.redactor {
+                let diagnostic = render_error_chain(source.as_ref());
+                let safe = redactor.redact(&diagnostic);
+                if safe == diagnostic {
+                    source
+                } else {
+                    Box::new(std::io::Error::other(safe.into_owned()))
+                }
+            } else {
+                source
+            };
+            ToolError::Invocation { name, source }
         },
         other => other,
-    })?;
-    let mut path = target.display().to_string();
-    let decision = privacy::apply(
-        Payload::Text(&mut path),
-        Boundary::Identity,
-        middleware,
-        inv.redactor,
-    );
-    if matches!(decision.disposition, Disposition::Blocked(_)) {
-        tracing::warn!(?decision, "file mutation target blocked by privacy policy");
-        return Err(ToolError::PrivacyBlocked { decision });
     }
-    Ok(target)
 }
 
 /// Borrow-scoped pointer to a single node's `state` buffer. Held for
@@ -504,6 +553,17 @@ mod mutation_privacy_tests {
         assert!(!error.to_string().contains(PRIVATE_NAME));
         assert!(!logs.contains(PRIVATE_NAME));
 
+        let redactor = Redactor::new(&std::collections::BTreeMap::from([(
+            "SYNTHETIC_PATH".to_owned(),
+            PRIVATE_NAME.to_owned(),
+        )]));
+        let mut inv = ToolInvocation::for_test_with_roots("secret-only", &roots);
+        inv.redactor = Some(&redactor);
+        let (result, logs) = invoke_with_trace(handler, inv, "ordinary.txt").await;
+        assert!(matches!(result, Err(ToolError::PrivacyBlocked { .. })));
+        assert!(!logs.contains(PRIVATE_NAME));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+
         let inv = ToolInvocation::for_test_with_roots("mutation-off", &roots);
         let (result, logs) = invoke_with_trace(handler, inv, "ordinary.txt").await;
         assert!(result.unwrap().contains(PRIVATE_NAME));
@@ -584,6 +644,18 @@ mod mutation_privacy_tests {
         assert!(!error.to_string().contains(PRIVATE_NAME));
         assert!(!logs.contains(PRIVATE_NAME));
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+
+        let redactor = Redactor::new(&std::collections::BTreeMap::from([(
+            "SYNTHETIC_PATH".to_owned(),
+            PRIVATE_NAME.to_owned(),
+        )]));
+        let mut inv = ToolInvocation::for_test_with_roots("secret-only", &roots);
+        inv.redactor = Some(&redactor);
+        let (result, logs) = invoke_with_trace(handler, inv, "ordinary.txt").await;
+        let error = result.expect_err("the jail must reject a directory");
+        assert!(matches!(error, ToolError::Denied { .. }));
+        assert!(!error.to_string().contains(PRIVATE_NAME));
+        assert!(!logs.contains(PRIVATE_NAME));
 
         let inv = ToolInvocation::for_test_with_roots("mutation-off", &roots);
         let (result, _) = invoke_with_trace(handler, inv, "ordinary.txt").await;

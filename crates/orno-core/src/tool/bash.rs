@@ -18,7 +18,7 @@ use tracing::{debug, instrument, warn};
 use super::path_guard::jail_path;
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::{RecoverableKind, SandboxError, ToolError};
-use crate::events::Redactor;
+use crate::events::{Redactor, truncate_excerpt};
 use crate::middleware::command::{self, CapturedOutput, CommandIdentity, Termination};
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 use crate::sandbox::Bwrap;
@@ -240,18 +240,9 @@ impl BashHandler {
     }
 }
 
-fn check_bash_identity(inv: &ToolInvocation<'_>, text: &str) -> Result<(), ToolError> {
-    let Some(policy) = inv.middleware.filter(|policy| policy.pii.is_some()) else {
-        return Ok(());
-    };
-    let decision = privacy::apply(
-        Payload::Text(&mut text.to_owned()),
-        Boundary::Identity,
-        policy,
-        inv.redactor,
-    );
-    if matches!(decision.disposition, Disposition::Blocked(_)) {
-        return Err(ToolError::PrivacyBlocked { decision });
+fn check_bash_identity(inv: &ToolInvocation<'_>, value: &str) -> Result<(), ToolError> {
+    if inv.pii_policy().is_some() {
+        inv.check_effect_identity(value)?;
     }
     Ok(())
 }
@@ -264,9 +255,13 @@ async fn bash_workdir(
     // overrides must stay within that root, which serves as the path jail.
     let root = inv.roots.first();
     let Some(dir) = cwd else {
-        if root.is_none() && inv.middleware.is_some_and(|policy| policy.pii.is_some()) {
-            // Check the same directory the child will use, even without an override.
-            return std::env::current_dir()
+        if inv.pii_policy().is_some() {
+            // Check the same resolved directory the child will receive.
+            let resolved = match root {
+                Some(root) => tokio::fs::canonicalize(root).await,
+                None => std::env::current_dir(),
+            };
+            return resolved
                 .map(Some)
                 .map_err(|e| ToolError::from_io("Bash", "cwd", e));
         }
@@ -348,25 +343,35 @@ impl BashCapture {
     }
 
     fn render_for_model(&self, model_cap: usize) -> Result<String, ToolError> {
-        if let Some(projected) = self.projection(usize::MAX) {
-            if projected.len() <= model_cap {
-                return Ok(projected);
-            }
-        } else {
-            let mut fallback = self.render_fallback()?;
-            if self.identity.is_some() && !self.stdout_omitted && !self.stderr_omitted {
-                fallback.truncate(fallback.floor_char_boundary(model_cap));
-            }
-            return Ok(fallback);
-        }
+        let bounded_fallback = match self.projection(usize::MAX) {
+            Some(projected) if projected.len() <= model_cap => return Ok(projected),
+            Some(_) => None,
+            None => {
+                let fallback = self.render_fallback()?;
+                if self.identity.is_none()
+                    || self.stdout_omitted
+                    || self.stderr_omitted
+                    || fallback.len() <= model_cap
+                {
+                    return Ok(fallback);
+                }
+                Some(truncate_excerpt(&fallback, model_cap))
+            },
+        };
         let Finished::Exited(done) = &self.finished else {
             return self.render_fallback();
         };
         let (exit_code, signal) = format_status(done.status);
-        let summary =
-            format!("exit_code: {exit_code}{signal}\n[evidence omitted: insufficient output cap]");
+        let status = format!("exit_code: {exit_code}{signal}");
+        if let Some(prefix) = bounded_fallback
+            && prefix.ends_with('…')
+            && prefix.lines().any(|line| line == status)
+        {
+            return Ok(prefix);
+        }
+        let summary = format!("{status}\n[evidence omitted: insufficient output cap]");
         if summary.len() > model_cap {
-            // A separate failure keeps the diagnostic intact without exceeding the model cap.
+            // Keep the diagnostic intact without exceeding the model cap.
             return Err(ToolError::Invocation {
                 name: "Bash".to_owned(),
                 source: Box::new(std::io::Error::other(summary)),
@@ -1111,6 +1116,11 @@ mod tests {
         assert!(rendered.starts_with("exit_code: 1\nstdout:\n"));
         assert!(rendered.contains("fixture diagnostic: compilation stopped"));
         assert!(rendered.len() <= 128);
+        assert!(rendered.ends_with('…'), "{rendered}");
+        assert!(matches!(
+            captured.render_for_model(2),
+            Err(ToolError::Invocation { .. })
+        ));
     }
 
     #[cfg(unix)]
