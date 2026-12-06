@@ -67,7 +67,7 @@ time = { version = "0.3", default-features = false, features = [
 # ULID — sortable, opaque run identifiers. 128-bit, Crockford base32,
 # first 48 bits are ms since epoch so ids are lexicographically
 # time-ordered. Default features are already minimal.
-ulid = "1"
+ulid = "3"
 
 # The Ollama adapter needs native `think` support for per-agent effort.
 genai = { version = "0.7.7", default-features = false, features = ["rustls-tls", "system-proxy"] }
@@ -96,7 +96,7 @@ rmcp = { version = "3.10", default-features = false, features = [
 
 # Runs each stdio MCP server as a process-group leader so orno's shutdown
 # signals and group SIGKILL reach grandchildren (`npx` -> `node`).
-process-wrap = { version = "10", default-features = false, features = ["tokio1", "process-group", "kill-on-drop"] }
+process-wrap = { version = "11", default-features = false, features = ["tokio1", "process-group", "kill-on-drop"] }
 
 # Recording keys: the request hash that replay and resume match each call on,
 # and the script hash in the recording header.
@@ -113,9 +113,8 @@ aho-corasick = { version = "1", default-features = false, features = ["std", "pe
 # Encoding-aware secret redaction. The `Redactor` registers every secret
 # value plus its base64 (standard + URL-safe-no-pad) and hex encodings so
 # an LLM cannot bypass redaction by encoding a secret before exfiltrating
-# it. `base64 0.22` is already pulled transitively by `reqwest`,
-# and `hyper-util`, so adding a direct dep does not multiply versions.
-base64 = { version = "0.22", default-features = false, features = ["std"] }
+# it. Match the base64 version used by genai and rmcp.
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 
 # Atomic writes in the file tools and the recording temp file in the CLI;
 # also used by tests in both crates.
@@ -151,7 +150,7 @@ rquickjs = { version = "=0.15.0", default-features = false, features = ["loader"
 assert_cmd = "2"
 insta = { version = "1", features = ["yaml"] }
 predicates = "3"
-rstest = "0.26"
+rstest = "0.29"
 # wiremock stands up an in-process HTTP/1 server we can point an MCP
 # client at. Used to exercise the streamable-HTTP transport without a
 # live network dep.

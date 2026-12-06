@@ -14,7 +14,7 @@ use orno_core::mcp::{McpClient, RmcpClient};
 use orno_core::pipeline::schema::McpStdioConfig;
 
 /// Pinned so a new upstream release cannot change the server under test.
-const FILESYSTEM_SERVER_PACKAGE: &str = "@modelcontextprotocol/server-filesystem@2.3.0";
+const FILESYSTEM_SERVER_PACKAGE: &str = "@modelcontextprotocol/server-filesystem@2.4.2";
 
 /// Show debug tracing in the test output, so a failed handshake carries the
 /// server's stderr lines that `RmcpClient` forwards at debug level.

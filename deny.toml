@@ -16,11 +16,6 @@ feature-depth = 1
 [advisories]
 version = 2
 yanked  = "warn"
-ignore  = [
-    # chrono is flagged unmaintained, not vulnerable. It arrives only via
-    # rmcp 3.10.0; remove this entry when rmcp drops chrono.
-    "RUSTSEC-2026-0543",
-]
 
 # --- License policy (AGPL-3.0 project; only permissive deps allowed) ---
 [licenses]
