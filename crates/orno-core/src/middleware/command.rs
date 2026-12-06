@@ -178,6 +178,7 @@ impl StreamLines<'_> {
 
 /// Render compatible output when the recovered evidence fits `model_cap`
 /// (in UTF-8 bytes) and saves space over the bounded prefix rendering.
+/// A Cargo stderr gap requires evidence from the opt-in pipe reader.
 #[must_use]
 pub fn project(
     command: CommandIdentity,
@@ -186,6 +187,35 @@ pub fn project(
     termination: Termination,
     model_cap: usize,
 ) -> Option<String> {
+    project_with_stderr_progress(
+        command,
+        stdout,
+        ProjectionStderr {
+            capture: stderr,
+            progress_end: None,
+        },
+        termination,
+        model_cap,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ProjectionStderr<'a> {
+    pub capture: &'a CapturedOutput<'a>,
+    pub progress_end: Option<usize>,
+}
+
+pub(crate) fn project_with_stderr_progress(
+    command: CommandIdentity,
+    stdout: &CapturedOutput<'_>,
+    stderr: ProjectionStderr<'_>,
+    termination: Termination,
+    model_cap: usize,
+) -> Option<String> {
+    let ProjectionStderr {
+        capture: stderr,
+        progress_end,
+    } = stderr;
     let Termination::Exit(code) = termination else {
         return None;
     };
@@ -200,6 +230,16 @@ pub fn project(
 
     if command == CommandIdentity::CargoTest {
         if !matches!(code, 0 | 101) {
+            return None;
+        }
+        // The first complete tail row starts after the discarded boundary
+        // fragment. The proof must cover that fragment as well as the gap.
+        if !stderr.omitted.is_empty()
+            && !progress_end.is_some_and(|end| {
+                (stderr.observed_bytes - stderr_lines.tail.len()..=stderr.observed_bytes)
+                    .contains(&end)
+            })
+        {
             return None;
         }
         project_cargo(
@@ -241,24 +281,17 @@ struct CargoRun<'a> {
     failed: BTreeSet<&'a str>,
     locations: BTreeSet<&'a str>,
     in_failures: bool,
-    saw_panic_location: bool,
 }
 
 impl<'a> CargoRun<'a> {
-    fn line(
-        &mut self,
-        line: &'a str,
-        rows: &mut (impl Iterator<Item = (usize, &'a str)> + Clone),
-        out: &mut String,
-    ) -> Option<()> {
+    fn line(&mut self, line: &'a str, out: &mut String) -> Option<()> {
         if line == "failures:" {
             self.in_failures = true;
         }
         if self.in_failures {
-            if line == "failures:" || line.starts_with("---- ") {
-                self.saw_panic_location = false;
-            } else if let Some(name) = panic_with_location(line) {
-                self.saw_panic_location = true;
+            // libtest prints assertion text on the same pipe as panic traces.
+            // Even a complete short trace can be part of an assertion.
+            if let Some(name) = panic_with_location(line) {
                 self.locations.insert(name);
             }
         } else {
@@ -277,13 +310,6 @@ impl<'a> CargoRun<'a> {
             }
         }
         let _ = writeln!(out, "{line}");
-        if self.saw_panic_location
-            && line == "stack backtrace:"
-            && let Some(count) = short_backtrace_len(rows.clone().map(|(_, line)| line))
-        {
-            rows.nth(count - 1);
-            let _ = writeln!(out, "[{count} backtrace lines omitted]");
-        }
         Some(())
     }
 
@@ -325,36 +351,6 @@ impl<'a> CargoRun<'a> {
     }
 }
 
-fn short_backtrace_len<'a>(lines: impl Iterator<Item = &'a str>) -> Option<usize> {
-    // Assertion messages can contain a backtrace heading and frame-shaped
-    // lines. Require Rust's unwind frame and a footer at the end of a failure.
-    let mut next_frame = 0;
-    let mut lines = lines.enumerate();
-    while let Some((index, line)) = lines.next() {
-        if line
-            == "note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace."
-        {
-            let next_section = lines.find(|(_, line)| !line.is_empty())?.1;
-            let at_boundary = next_section == "failures:"
-                || (next_section.starts_with("---- ") && next_section.ends_with(" stdout ----"));
-            return (next_frame > 0 && at_boundary).then_some(index);
-        }
-        if next_frame > 0 && line.starts_with("             at ") {
-            continue;
-        }
-        let (frame, symbol) = line.strip_prefix("  ")?.trim_start().split_once(": ")?;
-        if number(frame)? != next_frame
-            || symbol.is_empty()
-            || (next_frame == 0
-                && !matches!(symbol, "__rustc::rust_begin_unwind" | "rust_begin_unwind"))
-        {
-            return None;
-        }
-        next_frame += 1;
-    }
-    None
-}
-
 fn panic_with_location(line: &str) -> Option<&str> {
     let (name, message) = line.strip_prefix("thread '")?.split_once('\'')?;
     let (_, location) = message.split_once(" panicked at ")?;
@@ -380,7 +376,7 @@ fn project_cargo(
     has_gap: bool,
     out: &mut String,
 ) -> Option<()> {
-    let mut run = None;
+    let mut run: Option<CargoRun<'_>> = None;
     let mut suites = 0;
     let mut omitted_rows = 0;
     let mut failed = 0;
@@ -392,16 +388,15 @@ fn project_cargo(
     if has_gap && lines.tail.is_empty() {
         return None;
     }
-    let mut rows = lines.iter().enumerate();
-    while let Some((index, line)) = rows.next() {
+    for (index, line) in lines.iter().enumerate() {
         if index == head_lines
-            && !run.as_ref().is_some_and(|current: &CargoRun<'_>| {
+            && !run.as_ref().is_some_and(|current| {
                 current.passed > 0 && current.failed.is_empty() && !current.in_failures
             })
         {
             return None;
         }
-        if line.is_empty() {
+        if line.is_empty() && !run.as_ref().is_some_and(|current| current.in_failures) {
             continue;
         }
         if failed > 0 {
@@ -409,13 +404,13 @@ fn project_cargo(
             return None;
         }
         if let Some(summary) = line.strip_prefix("test result: ") {
-            let current: CargoRun<'_> = run.take()?;
+            let current = run.take()?;
             failed = current.finish(summary, has_gap)?;
             omitted_rows += current.passed;
             suites += 1;
             let _ = writeln!(out, "{line}");
         } else if let Some(current) = &mut run {
-            current.line(line, &mut rows, out)?;
+            current.line(line, out)?;
         } else {
             let expected = line
                 .strip_prefix("running ")?
@@ -460,63 +455,95 @@ fn project_cargo_stderr(
     {
         return None;
     }
-    let mut in_progress = has_gap || code == 0;
+    let mut in_compile_progress = has_gap || code == 0;
     let mut omitted = 0;
-    let mut progress = String::new();
-    let mut progress_rows = 0;
-    let mut progress_start = out.len();
-    let mut in_preamble = true;
-    for line in lines.iter() {
-        if in_progress && is_compile_progress(line) {
+    let mut status = None;
+    let mut before_tests = true;
+    let mut in_warning = false;
+    let mut rows = lines.iter().peekable();
+    while let Some(line) = rows.next() {
+        let compilation = is_compile_progress(line);
+        if in_compile_progress && compilation {
             omitted += 1;
-        } else {
-            in_progress = false;
-            if in_preamble && is_test_progress(line) {
-                if progress.is_empty() {
-                    progress_start = out.len();
-                }
-                let _ = writeln!(progress, "{line}");
-                progress_rows += 1;
-                continue;
-            }
-            // On failure, preserve compilation rows from a complete capture.
-            // A leading compiler row can still precede the status preamble.
-            in_preamble &= progress.is_empty() && is_compile_progress(line);
-            let _ = writeln!(out, "{line}");
+            continue;
         }
+        in_compile_progress = false;
+        // Cargo announces its first test executable immediately after the
+        // build finishes. Later status-shaped rows may come from the tests.
+        if before_tests
+            && is_finished_status(line)
+            && let Some(running) = rows.next_if(|row| is_running_status(row))
+        {
+            status = Some((out.len(), line, running));
+            before_tests = false;
+            continue;
+        }
+        if compilation {
+            in_warning = false;
+        } else if before_tests && !line.is_empty() {
+            if line.starts_with("warning: ") || line.starts_with("warning[") && line.contains("]: ")
+            {
+                in_warning = true;
+            } else {
+                before_tests = in_warning && is_warning_continuation(line.trim_start());
+            }
+        }
+        let _ = writeln!(out, "{line}");
     }
     if omitted > 0 {
         let _ = writeln!(out, "[{omitted} compilation progress rows omitted]");
     }
-    let remaining = budget.saturating_sub(out.len());
-    if progress.len() <= remaining {
-        out.insert_str(progress_start, &progress);
-    } else {
-        let marker = format!("[{progress_rows} Cargo progress rows omitted]\n");
-        if marker.len() <= remaining {
-            out.insert_str(progress_start, &marker);
+    if let Some((position, finished, running)) = status {
+        let remaining = budget.saturating_sub(out.len());
+        let marker = "[2 Cargo progress rows omitted]\n";
+        if finished.len() + running.len() + 2 <= remaining {
+            out.insert_str(position, &format!("{finished}\n{running}\n"));
+        } else if marker.len() <= remaining {
+            out.insert_str(position, marker);
         }
     }
     Some(())
 }
 
-fn is_test_progress(line: &str) -> bool {
-    if let Some(finished) = line.strip_prefix("    Finished ")
-        && let Some((profile, elapsed)) = finished.rsplit_once(" target(s) in ")
-    {
-        return profile.starts_with('`') && profile.contains("` profile") && elapsed.ends_with('s');
-    }
+fn is_warning_continuation(line: &str) -> bool {
+    ["--> ", "::: ", "|", "= note: ", "= help: "]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+        || line
+            .split_once(" |")
+            .is_some_and(|(line_number, _)| number(line_number.trim_end()).is_some())
+}
+
+fn is_finished_status(line: &str) -> bool {
+    line.strip_prefix("    Finished `")
+        .and_then(|row| row.split_once("` profile ["))
+        .filter(|(profile, _)| !profile.is_empty() && profile.bytes().all(literal_byte))
+        .and_then(|(_, row)| row.rsplit_once("] target(s) in "))
+        .and_then(|(_, elapsed)| elapsed.strip_suffix('s'))
+        .and_then(|elapsed| elapsed.rsplit_once('.'))
+        .is_some_and(|(seconds, fraction)| number(seconds).is_some() && number(fraction).is_some())
+}
+
+fn is_running_status(line: &str) -> bool {
     line.strip_prefix("     Running ")
         .and_then(|target| target.rsplit_once(" ("))
         .is_some_and(|(target, executable)| {
-            (target.starts_with("unittests ") || target.starts_with("tests/"))
+            target
+                .strip_prefix("unittests ")
+                .or_else(|| target.starts_with("tests/").then_some(target))
+                .is_some_and(|path| {
+                    path.bytes().all(literal_byte)
+                        && std::path::Path::new(path)
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+                })
                 && executable
                     .strip_suffix(')')
-                    .is_some_and(|path| !path.is_empty())
+                    .is_some_and(|path| !path.is_empty() && path.bytes().all(literal_byte))
         })
 }
 
-fn is_compile_progress(line: &str) -> bool {
+pub(crate) fn is_compile_progress(line: &str) -> bool {
     line.strip_prefix("   Compiling ")
         .and_then(|row| row.split_once(" v"))
         .is_some_and(|(name, version)| {
@@ -1046,6 +1073,9 @@ mod tests {
     #[case(
         "   0: __rustc::rust_begin_unwind\n   1: expected fixture::frame\n             at fixture/expected.rs:29:5\nnote: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.\nactual trace did not match\n"
     )]
+    #[case(
+        "   0: __rustc::rust_begin_unwind\n   1: expected fixture::frame\n             at fixture/expected.rs:29:5\nnote: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.\n"
+    )]
     fn cargo_preserves_backtrace_shaped_assertion_detail(#[case] details: &str) {
         let passing = "test fixture::uninteresting_passing_test ... ok\n".repeat(40);
         let stdout = format!(
@@ -1059,12 +1089,75 @@ mod tests {
             700,
         )
         .unwrap();
-        assert!(result.contains("expected fixture::frame"), "{result}");
-        assert!(result.contains("fixture/expected.rs:29:5"), "{result}");
+        assert!(result.contains(details), "{result}");
     }
 
     #[test]
-    fn cargo_prioritizes_assertion_over_backtrace_frames() {
+    fn cargo_rejects_stdout_gap_inside_trace_shaped_failure_text() {
+        let passing = "test fixture::uninteresting_passing_test ... ok\n".repeat(40);
+        let head = format!(
+            "running 41 tests\n{passing}test fixture::failed ... FAILED\nfailures:\n---- fixture::failed stdout ----\nthread 'fixture::failed' panicked at src/lib.rs:7:8:\nassertion failed\nstack backtrace:\n   0: __rustc::rust_begin_unwind\npartial"
+        );
+        let tail = b"frame\n   1: fixture::frame\nnote: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.\nfailures:\n    fixture::failed\ntest result: FAILED. 40 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n";
+        let stdout = CapturedOutput {
+            head: head.as_bytes(),
+            tail,
+            omitted: head.len()..head.len() + 300,
+            observed_bytes: head.len() + 300 + tail.len(),
+            reached_eof: true,
+        };
+        assert!(
+            project(
+                CommandIdentity::CargoTest,
+                &stdout,
+                &complete(b""),
+                Termination::Exit(101),
+                800
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn cargo_budgets_status_rows_after_compiler_warnings() {
+        let passing = "test fixture::uninteresting_passing_test ... ok\n".repeat(40);
+        let stdout = format!(
+            "running 41 tests\n{passing}test fixture::failed ... FAILED\nfailures:\n---- fixture::failed stdout ----\nthread 'fixture::failed' panicked at tests/fail.rs:7:8:\nassertion failed: fixture marker\nfailures:\n    fixture::failed\ntest result: FAILED. 40 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n"
+        );
+        let status = format!(
+            "     Running unittests src/lib.rs (target/debug/deps/fixture-{})",
+            "a".repeat(300)
+        );
+        let stderr = format!(
+            "warning: unused variable\n --> tests/warning.rs:19:7\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s\n{status}\n     Running tests/fixture-output.rs (fixture-evidence)\nerror: test failed, to rerun pass `--lib`\n"
+        );
+        let result = project(
+            CommandIdentity::CargoTest,
+            &complete(stdout.as_bytes()),
+            &complete(stderr.as_bytes()),
+            Termination::Exit(101),
+            600,
+        )
+        .expect("compiler and test diagnostics fit without build status");
+        for expected in [
+            "warning: unused variable",
+            "tests/warning.rs:19:7",
+            "assertion failed: fixture marker",
+            "tests/fail.rs:7:8",
+            "2 Cargo progress rows omitted",
+            "Running tests/fixture-output.rs (fixture-evidence)",
+            "exit_code: 101",
+        ] {
+            assert!(
+                result.contains(expected),
+                "missing {expected:?} in {result}"
+            );
+        }
+        assert!(!result.contains(&status));
+    }
+
+    #[test]
+    fn cargo_declines_when_ambiguous_failure_text_exceeds_cap() {
         let mut trace = String::from(
             "   0: __rustc::rust_begin_unwind\n             at fixture/panicking.rs:1:1\n",
         );
@@ -1075,17 +1168,15 @@ mod tests {
         let stdout = format!(
             "running 1 test\ntest fixture::failed ... FAILED\nfailures:\n---- fixture::failed stdout ----\nthread 'fixture::failed' panicked at src/lib.rs:7:8:\nassertion failed: expected fixture state\nstack backtrace:\n{trace}failures:\n    fixture::failed\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n"
         );
-        let result = project(
-            CommandIdentity::CargoTest,
-            &complete(stdout.as_bytes()),
-            &complete(b""),
-            Termination::Exit(101),
-            500,
-        )
-        .expect("failure evidence fits when backtrace frames are omitted");
-        assert!(result.contains("src/lib.rs:7:8"));
-        assert!(result.contains("assertion failed: expected fixture state"));
-        assert!(result.contains("80 backtrace lines omitted"));
-        assert!(!result.contains("fixture::synthetic_backtrace_frame"));
+        assert!(
+            project(
+                CommandIdentity::CargoTest,
+                &complete(stdout.as_bytes()),
+                &complete(b""),
+                Termination::Exit(101),
+                500,
+            )
+            .is_none()
+        );
     }
 }

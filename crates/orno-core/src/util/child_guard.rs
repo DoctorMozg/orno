@@ -22,6 +22,9 @@ use tracing::warn;
 /// 16 KiB on macOS) so the child rarely blocks waiting for the reader.
 const READ_CHUNK_BYTES: usize = 16 * 1024;
 
+// An overlong candidate ends the proof instead of growing a line buffer.
+const MAX_VERIFIED_LINE_BYTES: usize = 1024;
+
 /// How long to wait for pipe EOF after the child exits. A process that
 /// escaped the group (e.g. via `setsid`) can still hold the pipes open;
 /// without a bound the caller would hang until it exits.
@@ -41,6 +44,8 @@ pub(crate) struct StreamCapture {
     pub tail: Vec<u8>,
     /// Whether the reader observed EOF before any timeout teardown.
     pub reached_eof: bool,
+    /// End of the initial run of complete lines accepted by the opt-in classifier.
+    pub verified_line_prefix_end: Option<usize>,
 }
 
 impl StreamCapture {
@@ -132,7 +137,7 @@ impl ChildGuard {
         cap: usize,
         limit: Option<Duration>,
     ) -> std::io::Result<Finished> {
-        Ok(match self.run_with_capture(cap, 0, limit).await? {
+        Ok(match self.run_with_capture(cap, 0, limit, None).await? {
             Finished::Exited(done) => Finished::Exited(Collected {
                 status: done.status,
                 stdout: done.stdout.prefix,
@@ -147,11 +152,13 @@ impl ChildGuard {
     }
 
     /// Keep the legacy prefix plus at most `tail_cap` extra bytes per pipe.
+    /// The optional stderr classifier observes full lines before they can be discarded.
     pub(crate) async fn run_with_capture(
         mut self,
         cap: usize,
         tail_cap: usize,
         limit: Option<Duration>,
+        stderr_line_classifier: Option<fn(&str) -> bool>,
     ) -> std::io::Result<Finished<StreamCapture>> {
         let (state_tx, state_rx) = watch::channel(PipeState::default());
 
@@ -170,9 +177,20 @@ impl ChildGuard {
 
         let stdout = self.child.stdout.take().expect("stdout was piped");
         let stderr = self.child.stderr.take().expect("stderr was piped");
-        let mut stdout_task =
-            tokio::spawn(read_with_capture(stdout, cap, tail_cap, state_rx.clone()));
-        let mut stderr_task = tokio::spawn(read_with_capture(stderr, cap, tail_cap, state_rx));
+        let mut stdout_task = tokio::spawn(read_with_capture(
+            stdout,
+            cap,
+            tail_cap,
+            state_rx.clone(),
+            None,
+        ));
+        let mut stderr_task = tokio::spawn(read_with_capture(
+            stderr,
+            cap,
+            tail_cap,
+            state_rx,
+            stderr_line_classifier,
+        ));
         self.tasks.push(stdout_task.abort_handle());
         self.tasks.push(stderr_task.abort_handle());
 
@@ -299,6 +317,44 @@ fn join_reader(
     joined.map_err(|e| std::io::Error::other(format!("{stream} reader task failed: {e}")))?
 }
 
+struct VerifiedLinePrefix {
+    accepts: fn(&str) -> bool,
+    pending: Option<Vec<u8>>,
+    end: usize,
+}
+
+impl VerifiedLinePrefix {
+    fn observe(&mut self, chunk: &[u8]) {
+        let Some(pending) = &mut self.pending else {
+            return;
+        };
+        for fragment in chunk.split_inclusive(|&byte| byte == b'\n') {
+            let complete = fragment.ends_with(b"\n");
+            let line = fragment.strip_suffix(b"\n").unwrap_or(fragment);
+            if pending.len() + line.len() > MAX_VERIFIED_LINE_BYTES {
+                self.pending = None;
+                return;
+            }
+            if !complete {
+                pending.extend_from_slice(line);
+                return;
+            }
+            let line = if pending.is_empty() {
+                line
+            } else {
+                pending.extend_from_slice(line);
+                pending.as_slice()
+            };
+            if !std::str::from_utf8(line).is_ok_and(self.accepts) {
+                self.pending = None;
+                return;
+            }
+            self.end += line.len() + 1;
+            pending.clear();
+        }
+    }
+}
+
 /// Stream `pipe` into a buffer capped at `cap` bytes, counting the rest.
 /// Overflow is drained so the child never blocks on a full pipe. Stops
 /// early, returning what it has, if the drain grace period expires.
@@ -307,6 +363,7 @@ async fn read_with_capture<R>(
     cap: usize,
     tail_cap: usize,
     mut state: watch::Receiver<PipeState>,
+    line_classifier: Option<fn(&str) -> bool>,
 ) -> std::io::Result<StreamCapture>
 where
     R: AsyncReadExt + Unpin + Send,
@@ -315,6 +372,11 @@ where
     let mut tail = VecDeque::new();
     let mut total: usize = 0;
     let mut scratch = vec![0u8; READ_CHUNK_BYTES];
+    let mut verified = line_classifier.map(|accepts| VerifiedLinePrefix {
+        accepts,
+        pending: Some(Vec::new()),
+        end: 0,
+    });
 
     let reached_eof = loop {
         let n = tokio::select! {
@@ -324,6 +386,9 @@ where
         };
         if n == 0 {
             break !state.borrow().timed_out;
+        }
+        if let Some(verified) = &mut verified {
+            verified.observe(&scratch[..n]);
         }
         total += n;
         let take = cap.saturating_sub(bytes.len()).min(n);
@@ -355,6 +420,7 @@ where
         prefix: Capture { bytes, total },
         tail: tail.into(),
         reached_eof,
+        verified_line_prefix_end: verified.map(|prefix| prefix.end),
     })
 }
 
@@ -422,7 +488,7 @@ mod tests {
 
     async fn capture(input: &[u8], cap: usize) -> Capture {
         let (_tx, rx) = watch::channel(PipeState::default());
-        read_with_capture(input, cap, 0, rx)
+        read_with_capture(input, cap, 0, rx, None)
             .await
             .expect("read succeeds")
             .prefix
@@ -484,7 +550,7 @@ mod tests {
         child.args(["-c", script, "fixture", &payload]);
         let Finished::Exited(done) = ChildGuard::spawn(&mut child, None)
             .unwrap()
-            .run_with_capture(16, tail_cap, Some(Duration::from_secs(5)))
+            .run_with_capture(16, tail_cap, Some(Duration::from_secs(5)), None)
             .await
             .unwrap()
         else {
@@ -511,7 +577,7 @@ mod tests {
     #[tokio::test]
     async fn retained_tail_starts_at_utf8_boundary_and_tracks_gap() {
         let (_tx, rx) = watch::channel(PipeState::default());
-        let stream = read_with_capture("aé😀€z".as_bytes(), 2, 3, rx)
+        let stream = read_with_capture("aé😀€z".as_bytes(), 2, 3, rx, None)
             .await
             .unwrap();
         assert_eq!(stream.prefix.bytes, b"a");
@@ -519,6 +585,26 @@ mod tests {
         assert_eq!(stream.gap(), 1..10);
         assert_eq!(stream.prefix.total, 11);
         assert!(!stream.is_complete());
+    }
+
+    #[rstest]
+    #[case(b"warning\n")]
+    #[case(b"progress \xff\n")]
+    #[case(&[b'x'; MAX_VERIFIED_LINE_BYTES + 1])]
+    fn line_prefix_proof_stops_at_first_unverified_line(#[case] unverified: &[u8]) {
+        let mut prefix = VerifiedLinePrefix {
+            accepts: |line| line.starts_with("progress ") || line.starts_with('x'),
+            pending: Some(Vec::new()),
+            end: 0,
+        };
+        prefix.observe(b"progress fir");
+        assert_eq!(prefix.end, 0);
+        prefix.observe(b"st\nprogress second\n");
+        let verified_end = b"progress first\nprogress second\n".len();
+        assert_eq!(prefix.end, verified_end);
+        prefix.observe(unverified);
+        prefix.observe(b"progress third\n");
+        assert_eq!(prefix.end, verified_end);
     }
 
     #[cfg(unix)]
@@ -534,7 +620,7 @@ mod tests {
         child.args(["-c", script]);
         let Finished::TimedOut { stdout, stderr } = ChildGuard::spawn(&mut child, None)
             .unwrap()
-            .run_with_capture(16, 0, Some(Duration::from_secs(1)))
+            .run_with_capture(16, 0, Some(Duration::from_secs(1)), None)
             .await
             .unwrap()
         else {
@@ -562,7 +648,7 @@ mod tests {
             stop: true,
             ..PipeState::default()
         });
-        let stream = read_with_capture(reader, 16, 0, rx).await.unwrap();
+        let stream = read_with_capture(reader, 16, 0, rx, None).await.unwrap();
         assert_eq!(stream.prefix.bytes, b"prefix");
         assert_eq!(stream.prefix.total, 6);
         assert_eq!(stream.gap(), 6..6);

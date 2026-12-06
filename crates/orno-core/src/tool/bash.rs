@@ -240,11 +240,14 @@ async fn capture_command(
         } else {
             0
         };
+        let stderr_line_classifier = (identity == Some(CommandIdentity::CargoTest))
+            .then_some(command::is_compile_progress as fn(&str) -> bool);
         ChildGuard::spawn(cmd, None)?
             .run_with_capture(
                 MAX_OUTPUT_BYTES_PER_STREAM,
                 tail_cap,
                 Some(Duration::from_secs(timeout_secs)),
+                stderr_line_classifier,
             )
             .await
     };
@@ -278,10 +281,13 @@ impl BashCapture {
             .map(Termination::Exit)
             .or_else(|| signal_from_status(done.status).map(Termination::Signal))
             .unwrap_or(Termination::Unknown);
-        command::project(
+        command::project_with_stderr_progress(
             identity,
             &captured_output(&done.stdout),
-            &captured_output(&done.stderr),
+            command::ProjectionStderr {
+                capture: &captured_output(&done.stderr),
+                progress_end: done.stderr.verified_line_prefix_end,
+            },
             termination,
             model_cap,
         )
@@ -769,13 +775,21 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn projects_failure_evidence_beyond_the_prefix_on_both_streams() {
+    async fn capture_large_cargo_failure(stderr_variant: &str) -> BashCapture {
         let script = r#"
             printf 'running 20001 tests\n'
             i=0
             while [ "$i" -lt 20000 ]; do
                 printf 'test fixture::passing_case_%s ... ok\n' "$i"
+                if [ "$i" -eq 10000 ]; then
+                    row='   Compiling synthetic_fixture_with_a_name_long_enough_to_pad_a_warning v0.1.0'
+                    if [ "$1" = warning ]; then
+                        diagnostic='warning: gap fixture'
+                        printf '%s\n%-*s\n' "$diagnostic" "$((${#row} - ${#diagnostic} - 1))" ' --> tests/gap.rs:19:7' >&2
+                    else
+                        printf '%s\n' "$row" >&2
+                    fi
+                fi
                 printf '   Compiling synthetic_fixture_%s v0.1.0\n' "$i" >&2
                 i=$((i + 1))
             done
@@ -790,10 +804,16 @@ mod tests {
             exit 101
         "#;
         let mut child = Command::new("/bin/sh");
-        child.args(["-c", script]);
-        let captured = capture_command(&mut child, 5, CommandIdentity::identify("cargo test"))
+        child.args(["-c", script, "fixture", stderr_variant]);
+        capture_command(&mut child, 5, CommandIdentity::identify("cargo test"))
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn projects_failure_evidence_beyond_the_prefix_on_both_streams() {
+        let captured = capture_large_cargo_failure("progress").await;
         let Finished::Exited(done) = &captured.finished else {
             panic!("fixture timed out")
         };
@@ -808,24 +828,60 @@ mod tests {
         assert!(expanded.len() > 900);
         let projected = captured.render(Some(900)).unwrap();
         assert!(projected.len() <= 900);
+        let (header, streams) = projected.split_once("\nstdout:\n").unwrap();
+        let (stdout, stderr) = streams.split_once("\nstderr:\n").unwrap();
+        assert!(header.starts_with("exit_code: 101\n"), "{header}");
+        assert!(header.contains("stdout omitted") && header.contains("stderr omitted"));
         for expected in [
             "fixture::stdout_assertion",
             "tests/stdout_fixture.rs:41:9",
             "assertion `left == right` failed: stdout marker",
+            "20000 passed; 1 failed",
+        ] {
+            assert!(
+                stdout.contains(expected),
+                "missing {expected:?} in {stdout:?}"
+            );
+        }
+        for expected in [
             "fixture::stderr_assertion",
             "tests/stderr_fixture.rs:73:5",
             "assertion failed: stderr marker",
-            "exit_code: 101",
-            "20000 passed; 1 failed",
-            "stdout omitted",
-            "stderr omitted",
             "2 Cargo progress rows omitted",
         ] {
             assert!(
-                projected.contains(expected),
-                "missing {expected:?} in {projected:?}"
+                stderr.contains(expected),
+                "missing {expected:?} in {stderr:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_stderr_gap_with_warning_inside_identical_windows() {
+        let progress = capture_large_cargo_failure("progress").await;
+        let warning = capture_large_cargo_failure("warning").await;
+        let Finished::Exited(done) = &progress.finished else {
+            panic!("fixture timed out")
+        };
+        let Finished::Exited(with_warning) = &warning.finished else {
+            panic!("fixture timed out")
+        };
+        assert_eq!(with_warning.status.code(), done.status.code());
+        assert_eq!(with_warning.stderr.prefix.bytes, done.stderr.prefix.bytes);
+        assert_eq!(with_warning.stderr.tail, done.stderr.tail);
+        assert_eq!(with_warning.stderr.prefix.total, done.stderr.prefix.total);
+        assert_eq!(with_warning.stderr.gap(), done.stderr.gap());
+        assert_eq!(with_warning.stderr.reached_eof, done.stderr.reached_eof);
+        assert!(progress.projection(900).is_some());
+        assert!(
+            warning.projection(900).is_none(),
+            "stderr gap hid a diagnostic"
+        );
+        assert_eq!(
+            warning.render(Some(900)).unwrap(),
+            progress.render_fallback().unwrap()
+        );
     }
 
     #[cfg(unix)]
