@@ -282,37 +282,56 @@ fn middleware_plan_stage_metadata_survives_masking() {
     }
 }
 
-#[test]
-fn legacy_plan_keeps_configuration_visible_and_masks_credentials() {
+fn legacy_credential_spec() -> Value {
     let mut worker = agent("openai", &strict_policy());
     worker["headers"] = json!({ "Authorization": "policy" });
     worker["price"] = json!({ "input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0 });
-    let spec = json!({
+    worker["system"] = json!("keep ordinary text, mask stdio-canary and bearer-canary");
+    worker["policy"]["roots"] = json!(["/tmp/declared-root"]);
+    json!({
         "budget": budget(),
         "agents": { "worker": worker },
         "commands": { "inspect": {
-            "argv": ["unused", "credential=bound-secret-canary"],
+            "argv": ["unused", "bound-secret-canary", "literal-token-canary", "declared-key-canary", "http-canary", "password-canary", "second-literal-canary"],
             "env": {
                 "MODE": "read-only", "API_TOKEN": "literal-token-canary", "DECLARED": "declared-key-canary",
-                "VALUE": "bound-secret-canary", "HANDLE": { "$secret": "BOUND", "prefix": "Bearer " }
+                "VALUE": "bound-secret-canary", "HANDLE": { "$secret": "BOUND", "prefix": "Bearer " },
+                "TOKEN_LIMIT": "4096", "PUBLIC_COPY": "literal-token-canary", "COOKIE": "second-literal-canary",
+                "MYAPI_KEY": "ordinary-key-label"
             }
         } },
         "mcp_servers": {
             "repo": { "transport": "stdio", "command": ["unused"], "env": { "AUTH": "stdio-canary" } },
             "remote": { "transport": "http", "url": "https://example.com", "headers": { "X-Key": "http-canary" },
                 "auth": { "kind": "basic", "user": "service", "password": "password-canary" }
+            },
+            "bearer": { "transport": "http", "url": "https://example.com",
+                "auth": { "kind": "bearer", "token": "bearer-canary" }
             }
         }
-    });
+    })
+}
+
+#[test]
+fn legacy_plan_keeps_configuration_visible_and_masks_credentials() {
+    let spec = legacy_credential_spec();
     let (_dir, path) = write_script(&["BOUND", "DECLARED"], &spec, "");
-    let output = orno()
-        .env_remove("DECLARED")
-        .env("OPENAI_API_KEY", "price")
-        .env("BOUND", "bound-secret-canary")
-        .args(["plan", &path])
-        .assert()
-        .success()
-        .stdout(contains("canary").not());
+    let print = |provider_key: &str| {
+        orno()
+            .env_remove("DECLARED")
+            .env("OPENAI_API_KEY", provider_key)
+            .env("BOUND", "bound-secret-canary")
+            .args(["plan", &path])
+            .assert()
+            .success()
+            .stdout(contains("canary").not())
+    };
+    let output = print("unused-provider-value");
+    let changed_provider = print("/tmp/declared-root");
+    assert_eq!(
+        output.get_output().stdout,
+        changed_provider.get_output().stdout
+    );
     let plan: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
     assert!(plan.get("middleware").is_none());
     let worker = &plan["agents"]["worker"];
@@ -320,14 +339,126 @@ fn legacy_plan_keeps_configuration_visible_and_masks_credentials() {
     assert_eq!(worker["price"], spec["agents"]["worker"]["price"]);
     assert_eq!(worker["policy"]["on_parse_error"], "fail");
     assert_eq!(worker["headers"]["Authorization"], "***");
+    assert_eq!(worker["system"], "keep ordinary text, mask *** and ***");
+    assert_eq!(worker["policy"]["roots"], json!(["/tmp/declared-root"]));
+    assert_eq!(
+        plan["commands"]["inspect"]["argv"],
+        json!(["unused", "***", "***", "***", "***", "***", "***"])
+    );
     assert_eq!(
         plan["commands"]["inspect"]["env"],
         json!({
             "MODE": "read-only", "API_TOKEN": "***", "DECLARED": "***", "VALUE": "***",
-            "HANDLE": { "$secret": "BOUND", "prefix": "Bearer " }
+            "HANDLE": { "$secret": "BOUND", "prefix": "Bearer " },
+            "TOKEN_LIMIT": "4096", "PUBLIC_COPY": "***", "COOKIE": "***",
+            "MYAPI_KEY": "ordinary-key-label"
         })
     );
     assert_eq!(plan["mcp_servers"]["remote"]["auth"]["kind"], "basic");
+}
+
+fn configured_credential_spec() -> Value {
+    let mut worker = agent("openai", &strict_policy());
+    worker["allowed_tools"] = json!(["mcp.repo.selector-canary"]);
+    worker["policy"]["max_tool_calls"] = json!(2);
+    worker["policy"]["allow_mutations"] = json!(true);
+    worker["policy"]["allow_network"] = json!(true);
+    worker["headers"] = json!({
+        "X-selector-canary": { "$secret": "BOUND", "prefix": "Bearer " },
+        "X-***": "some-header",
+        "X-***#2": "another-header"
+    });
+    worker["output_schema"] = json!({
+        "type": "object",
+        "properties": {
+            "selector-canary": { "$ref": "#/$defs/selector-canary~1item" },
+            "***": { "type": "boolean" },
+            "***#2": { "type": "integer" },
+            "properties": { "type": "string" },
+            "indirect": { "$ref": "#/properties/%70roperties" }
+        },
+        "required": ["selector-canary", "***", "properties"],
+        "dependentRequired": { "selector-canary": ["***"], "***": ["selector-canary"] },
+        "$defs": { "selector-canary/item": { "type": "string" } }
+    });
+    json!({
+        "budget": budget(),
+        "agents": { "worker": worker },
+        "commands": { "inspect": {
+            "argv": ["unused", "properties"],
+            "env": { "selector-canary": "visible", "API_TOKEN": "properties" }
+        } },
+        "mcp_servers": { "repo": { "transport": "stdio", "command": ["unused"] } },
+        "middleware": {
+            "context_budget": {
+                "window_tokens": 4096, "completion_reserve": 128, "tools": ["mcp.repo.selector-canary"]
+            }
+        }
+    })
+}
+
+#[test]
+fn middleware_plan_masks_dynamic_keys_references_and_tool_selectors() {
+    let spec = configured_credential_spec();
+    let (_dir, path) = write_script(&["BOUND"], &spec, "");
+    let output = orno()
+        .env("BOUND", "BOUND")
+        .env("OPENAI_API_KEY", "selector-canary")
+        .args(["plan", &path])
+        .assert()
+        .success()
+        .stdout(contains("selector-canary").not());
+    let plan: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    let worker = &plan["agents"]["worker"];
+    for tools in [
+        &worker["allowed_tools"],
+        &worker["middleware"]["context_budget"]["tools"],
+        &plan["middleware"]["defaults"]["context_budget"]["tools"],
+    ] {
+        assert_eq!(tools, &json!(["mcp.repo.***"]));
+    }
+    let command = &plan["commands"]["inspect"];
+    assert_eq!(command["env"]["***"], "visible");
+    assert_eq!(command["argv"], json!(["unused", "***"]));
+    let headers = worker["headers"].as_object().unwrap();
+    assert_eq!(headers.len(), 3);
+    assert_eq!(headers["X-***"], "***");
+    assert_eq!(headers["X-***#2"], "***");
+    assert_eq!(
+        headers["X-***#3"],
+        json!({ "$secret": "BOUND", "prefix": "Bearer " })
+    );
+    let schema = &worker["output_schema"];
+    let required = schema["required"].as_array().unwrap();
+    assert_eq!(&required[1], "***");
+    assert!(
+        required
+            .iter()
+            .all(|name| schema["properties"].get(name.as_str().unwrap()).is_some())
+    );
+    let renamed = required[0].as_str().unwrap();
+    let reference = schema["properties"][renamed]["$ref"].as_str().unwrap();
+    assert_eq!(
+        schema
+            .pointer(reference.strip_prefix('#').unwrap())
+            .unwrap()["type"],
+        "string"
+    );
+    assert_eq!(schema["properties"]["***"]["type"], "boolean");
+    assert_eq!(schema["properties"]["***#2"]["type"], "integer");
+    assert_eq!(
+        schema["properties"][required[2].as_str().unwrap()]["type"],
+        "string"
+    );
+    assert_eq!(
+        schema["properties"]["indirect"]["$ref"],
+        format!(
+            "#/properties/{}",
+            required[2].as_str().unwrap().replace('#', "%23")
+        )
+    );
+    assert_eq!(schema["dependentRequired"][renamed], json!(["***"]));
+    assert_eq!(schema["dependentRequired"]["***"], json!([renamed]));
 }
 
 #[test]

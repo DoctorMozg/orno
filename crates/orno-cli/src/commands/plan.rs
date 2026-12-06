@@ -1,93 +1,182 @@
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use orno_core::events::Redactor;
-use serde_json::Value;
+use orno_core::pipeline::PipelineSpec;
+use serde_json::{Map, Value};
 
 use super::run::RunFlags;
-use super::run::secrets::redaction_values;
+use super::run::secrets::provider_key_values;
 use super::script;
 
-/// Prints the validated spec as pretty JSON; the maps are ordered, so two
-/// runs of one pipeline print the same bytes.
+/// Prints the validated plan inspection as sorted, pretty JSON.
 pub fn run(path: &Path, flags: &RunFlags) -> Result<()> {
     let loaded = script::load_script(path, flags)?;
     let mut value = loaded
         .spec
         .to_plan_display_value()
         .context("serializing the spec")?;
-    let redactor = Redactor::new(&redaction_values(&loaded.spec, &loaded.secrets));
-    mask_plan_values(&redactor, &loaded.vm.declared().secrets, &mut value);
+    let configured = value.get("middleware").is_some();
+    let declared = &loaded.vm.declared().secrets;
+    let redactor = inspection_redactor(&loaded.spec, &loaded.secrets, declared, configured);
+    mask_plan_values(&redactor, declared, &mut value, configured);
     value.sort_all_objects();
     let pretty = serde_json::to_string_pretty(&value).context("serializing the spec")?;
     println!("{pretty}");
     Ok(())
 }
 
-fn mask_plan_values(redactor: &Redactor, declared_secrets: &[String], plan: &mut Value) {
-    // Scrub free-form data and credential slots without changing plan keys,
-    // declared identifiers, or protocol values such as policy enums and stages.
+fn inspection_redactor(
+    spec: &PipelineSpec,
+    secrets: &BTreeMap<String, String>,
+    declared: &[String],
+    configured: bool,
+) -> Redactor {
+    // Ambient provider values participate only in configured inspection.
+    let providers = if configured {
+        provider_key_values(
+            &BTreeMap::new(),
+            spec.agents.values().map(|agent| agent.provider.as_str()),
+            |name| std::env::var(name).ok(),
+        )
+    } else {
+        BTreeMap::new()
+    };
+    let command_literals = spec
+        .commands
+        .values()
+        .flat_map(|command| &command.env)
+        .filter(|(key, _)| credential_env_key(key, declared))
+        .filter_map(|(_, value)| value.literal());
+    // Number the entries so equally named slots in different scopes all contribute.
+    let patterns = secrets
+        .values()
+        .chain(providers.values())
+        .map(String::as_str)
+        .chain(spec.inspection_literal_credentials())
+        .chain(command_literals)
+        .enumerate()
+        .map(|(index, value)| (index.to_string(), value.to_owned()))
+        .collect();
+    Redactor::new(&patterns)
+}
+
+fn mask_plan_values(redactor: &Redactor, declared: &[String], plan: &mut Value, configured: bool) {
+    // Declaration IDs and protocol values have their own roles in the inspection.
     if let Some(agents) = plan["agents"].as_object_mut() {
         for agent in agents.values_mut() {
-            mask_fields(
-                redactor,
-                agent,
-                &["system", "base_url", "headers", "output_schema"],
-            );
+            mask_fields(redactor, agent, &["system", "base_url"]);
             mask_fields(
                 redactor,
                 &mut agent["policy"],
                 &["allowed_domains", "blocked_domains", "roots", "sandbox"],
             );
+            mask_credentials(redactor, agent, "headers", configured, |_| false);
+            if let Some(schema) = agent.get_mut("output_schema") {
+                if configured {
+                    mask_output_schema(redactor, schema);
+                } else {
+                    mask_text(redactor, schema);
+                }
+            }
+            if configured {
+                mask_fields(redactor, agent, &["allowed_tools", "model"]);
+                mask_budget_tools(redactor, agent.get_mut("middleware"));
+            }
         }
     }
     if let Some(servers) = plan["mcp_servers"].as_object_mut() {
         for server in servers.values_mut() {
-            mask_fields(redactor, server, &["command", "env", "url", "headers"]);
+            mask_fields(redactor, server, &["command", "url"]);
+            for field in ["env", "headers"] {
+                mask_credentials(redactor, server, field, configured, |_| false);
+            }
             if let Some(auth) = server.get_mut("auth") {
-                mask_fields(redactor, auth, &["user", "password", "token"]);
+                mask_fields(redactor, auth, &["user"]);
+                for field in ["password", "token"] {
+                    if let Some(value) = auth.get_mut(field) {
+                        mask_credential_value(redactor, value, false);
+                    }
+                }
             }
         }
     }
     if let Some(commands) = plan["commands"].as_object_mut() {
         for command in commands.values_mut() {
             mask_fields(redactor, command, &["argv", "sandbox"]);
-            if let Some(env) = command["env"].as_object_mut() {
-                for (key, value) in env {
-                    if value.is_string()
-                        && (declared_secrets.contains(key) || credential_env_key(key))
-                    {
-                        *value = Value::String("***".into());
-                    } else {
-                        mask_text(redactor, value);
-                    }
-                }
-            }
+            mask_credentials(redactor, command, "env", configured, |key| {
+                credential_env_key(key, declared)
+            });
         }
     }
     if let Some(git) = plan.get_mut("git") {
         mask_fields(redactor, git, &["repo", "merge_into"]);
     }
+    mask_budget_tools(redactor, plan.pointer_mut("/middleware/defaults"));
 }
 
-fn credential_env_key(key: &str) -> bool {
-    let key = key.to_ascii_uppercase();
-    key.split('_').any(|word| {
-        matches!(
-            word,
-            "TOKEN"
-                | "PASSWORD"
-                | "PASSWD"
-                | "SECRET"
-                | "CREDENTIAL"
-                | "CREDENTIALS"
-                | "AUTHORIZATION"
-                | "COOKIE"
-                | "APIKEY"
-        )
-    }) || ["API_KEY", "PRIVATE_KEY", "ACCESS_KEY"]
+fn mask_budget_tools(redactor: &Redactor, middleware: Option<&mut Value>) {
+    if let Some(tools) = middleware.and_then(|value| value.pointer_mut("/context_budget/tools")) {
+        mask_text(redactor, tools);
+    }
+}
+
+fn credential_env_key(key: &str, declared: &[String]) -> bool {
+    let upper = key.to_ascii_uppercase();
+    declared.iter().any(|name| name == key)
+        || [
+            "TOKEN",
+            "PASSWORD",
+            "PASSWD",
+            "SECRET",
+            "CREDENTIAL",
+            "CREDENTIALS",
+            "AUTHORIZATION",
+            "COOKIE",
+            "APIKEY",
+            "API_KEY",
+            "PRIVATE_KEY",
+            "ACCESS_KEY",
+        ]
         .iter()
-        .any(|suffix| key.ends_with(suffix))
+        .any(|&name| {
+            upper == name
+                || upper
+                    .strip_suffix(name)
+                    .is_some_and(|prefix| prefix.ends_with('_'))
+        })
+}
+
+fn mask_credentials(
+    redactor: &Redactor,
+    section: &mut Value,
+    field: &str,
+    mask_keys: bool,
+    is_credential: impl Fn(&str) -> bool,
+) {
+    let Some(map) = section.get_mut(field).and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (key, value) in map.iter_mut() {
+        mask_credential_value(redactor, value, is_credential(key));
+    }
+    if mask_keys {
+        let aliases = key_aliases(redactor, map.keys().map(String::as_str).collect());
+        rename_keys(map, &aliases);
+    }
+}
+
+fn mask_credential_value(redactor: &Redactor, value: &mut Value, explicit: bool) {
+    if value.is_object() {
+        // The name is part of the handle. Its prefix is free-form text.
+        mask_fields(redactor, value, &["prefix"]);
+    } else if explicit {
+        *value = Value::String("***".into());
+    } else if value.as_str() != Some("***") {
+        mask_text(redactor, value);
+    }
 }
 
 fn mask_fields(redactor: &Redactor, value: &mut Value, fields: &[&str]) {
@@ -101,18 +190,221 @@ fn mask_fields(redactor: &Redactor, value: &mut Value, fields: &[&str]) {
 fn mask_text(redactor: &Redactor, value: &mut Value) {
     match value {
         Value::String(text) => {
-            if let std::borrow::Cow::Owned(masked) = redactor.redact(text) {
+            if let Cow::Owned(masked) = redactor.redact(text) {
                 *text = masked;
             }
         },
         Value::Array(items) => items.iter_mut().for_each(|item| mask_text(redactor, item)),
+        Value::Object(map) => map
+            .values_mut()
+            .for_each(|value| mask_text(redactor, value)),
+        _ => {},
+    }
+}
+
+fn key_aliases(redactor: &Redactor, names: BTreeSet<&str>) -> BTreeMap<String, String> {
+    // Reserve original names before assigning aliases, including literal marker keys.
+    let mut reserved: BTreeSet<_> = names.iter().map(|name| (*name).to_owned()).collect();
+    let mut aliases = BTreeMap::new();
+    for name in names {
+        if let Cow::Owned(masked) = redactor.redact(name) {
+            let mut alias = masked.clone();
+            for suffix in 2.. {
+                if reserved.insert(alias.clone()) {
+                    break;
+                }
+                alias = format!("{masked}#{suffix}");
+            }
+            aliases.insert(name.to_owned(), alias);
+        }
+    }
+    aliases
+}
+
+fn rename_keys(map: &mut Map<String, Value>, aliases: &BTreeMap<String, String>) {
+    let renames: Vec<_> = map
+        .keys()
+        .filter_map(|name| aliases.get_key_value(name))
+        .collect();
+    for (name, alias) in renames {
+        if let Some(value) = map.remove(name) {
+            map.insert(alias.clone(), value);
+        }
+    }
+}
+
+fn mask_output_schema(redactor: &Redactor, schema: &mut Value) {
+    if redactor.is_noop() {
+        return;
+    }
+    // A name can be declared in one subschema and referenced in another.
+    let mut names = BTreeSet::new();
+    collect_schema_names(schema, &mut names);
+    let aliases = key_aliases(redactor, names);
+    mask_schema_node(redactor, &aliases, schema);
+}
+
+fn collect_schema_names<'a>(value: &'a Value, names: &mut BTreeSet<&'a str>) {
+    match value {
         Value::Object(map) => {
-            for (key, value) in map {
-                if key != "$secret" {
-                    mask_text(redactor, value);
+            names.extend(map.keys().map(String::as_str));
+            map.values()
+                .for_each(|value| collect_schema_names(value, names));
+        },
+        Value::Array(items) => {
+            for item in items {
+                if let Some(name) = item.as_str() {
+                    names.insert(name);
+                } else {
+                    collect_schema_names(item, names);
                 }
             }
         },
         _ => {},
     }
+}
+
+fn schema_name_map(keyword: &str) -> bool {
+    matches!(
+        keyword,
+        "properties"
+            | "patternProperties"
+            | "$defs"
+            | "definitions"
+            | "dependentSchemas"
+            | "dependentRequired"
+            | "dependencies"
+    )
+}
+
+fn mask_schema_node(redactor: &Redactor, aliases: &BTreeMap<String, String>, schema: &mut Value) {
+    match schema {
+        Value::Array(schemas) => {
+            for schema in schemas {
+                mask_schema_node(redactor, aliases, schema);
+            }
+        },
+        Value::Object(node) => {
+            for (keyword, value) in node {
+                match keyword.as_str() {
+                    "$ref" | "$recursiveRef" | "$dynamicRef" => {
+                        if let Value::String(reference) = value {
+                            mask_schema_reference(redactor, aliases, reference);
+                        }
+                    },
+                    "required" => mask_property_names(redactor, aliases, value),
+                    "type" | "$schema" => {},
+                    "allOf"
+                    | "anyOf"
+                    | "oneOf"
+                    | "not"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "items"
+                    | "additionalItems"
+                    | "prefixItems"
+                    | "contains"
+                    | "propertyNames"
+                    | "additionalProperties"
+                    | "unevaluatedProperties"
+                    | "unevaluatedItems"
+                    | "contentSchema" => {
+                        mask_schema_node(redactor, aliases, value);
+                    },
+                    keyword if schema_name_map(keyword) => {
+                        if let Some(map) = value.as_object_mut() {
+                            rename_keys(map, aliases);
+                            for child in map.values_mut() {
+                                if child.is_array() {
+                                    mask_property_names(redactor, aliases, child);
+                                } else {
+                                    mask_schema_node(redactor, aliases, child);
+                                }
+                            }
+                        }
+                    },
+                    _ => redactor.redact_json(value),
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn mask_property_names(redactor: &Redactor, aliases: &BTreeMap<String, String>, value: &mut Value) {
+    if let Some(names) = value.as_array_mut() {
+        for name in names {
+            if let Some(alias) = name.as_str().and_then(|name| aliases.get(name)) {
+                *name = Value::String(alias.clone());
+            } else {
+                mask_text(redactor, name);
+            }
+        }
+    }
+}
+
+fn mask_schema_reference(
+    redactor: &Redactor,
+    aliases: &BTreeMap<String, String>,
+    reference: &mut String,
+) {
+    let parsed = reference
+        .split_once('#')
+        .and_then(|(resource, fragment)| Some((resource, decode_fragment(fragment)?)))
+        .filter(|(_, pointer)| pointer.starts_with('/'));
+    let Some((resource, pointer)) = parsed else {
+        if let Cow::Owned(masked) = redactor.redact(reference) {
+            *reference = masked;
+        }
+        return;
+    };
+    let mut masked = String::new();
+    let mut name_slot = false;
+    for token in pointer[1..].split('/') {
+        masked.push('/');
+        if name_slot {
+            let name = token.replace("~1", "/").replace("~0", "~");
+            if let Some(alias) = aliases.get(&name) {
+                masked.push_str(&alias.replace('~', "~0").replace('/', "~1"));
+            } else {
+                masked.push_str(token);
+            }
+        } else {
+            masked.push_str(token);
+        }
+        name_slot = !name_slot && schema_name_map(token);
+    }
+    let masked_resource = redactor.redact(resource);
+    if masked != pointer || matches!(masked_resource, Cow::Owned(_)) {
+        *reference = format!("{masked_resource}{}", encode_pointer_fragment(&masked));
+    }
+}
+
+fn decode_fragment(fragment: &str) -> Option<String> {
+    let mut bytes = fragment.as_bytes().iter().copied();
+    let mut decoded = Vec::with_capacity(fragment.len());
+    while let Some(byte) = bytes.next() {
+        decoded.push(if byte == b'%' {
+            let hi = char::from(bytes.next()?).to_digit(16)?;
+            let lo = char::from(bytes.next()?).to_digit(16)?;
+            u8::try_from(hi * 16 + lo).ok()?
+        } else {
+            byte
+        });
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn encode_pointer_fragment(pointer: &str) -> String {
+    use std::fmt::Write as _;
+    let mut fragment = String::from("#");
+    for byte in pointer.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?".contains(&byte) {
+            fragment.push(char::from(byte));
+        } else {
+            write!(fragment, "%{byte:02X}").expect("writing to a String cannot fail");
+        }
+    }
+    fragment
 }

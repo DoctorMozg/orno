@@ -229,18 +229,19 @@ impl PipelineSpec {
             }
         }
         let mut value = visible.to_plan_value()?;
-        if !self.middleware.is_empty()
+        let defaults = self.middleware.resolve(None);
+        if !defaults.is_empty()
             || self
                 .agents
                 .values()
-                .any(|agent| !agent.middleware.is_empty())
+                .any(|agent| !agent.middleware.resolve(None).is_empty())
         {
             for (name, agent) in &self.agents {
                 let effective = self.middleware.resolve(Some(&agent.middleware));
                 value["agents"][name]["middleware"] = effective.summary(Some(&agent.allowed_tools));
             }
             value["middleware"] = json!({
-                "defaults": self.middleware.resolve(None).summary(None),
+                "defaults": defaults.summary(None),
                 "stage_order": STAGE_ORDER,
             });
         }
@@ -250,6 +251,17 @@ impl PipelineSpec {
     /// Every field that accepts a secret handle, with its path: agent
     /// headers, MCP env, headers and auth, and command env.
     fn secret_strings(&self) -> Vec<(String, &SecretString)> {
+        let mut out = self.credential_strings();
+        for (name, cmd) in &self.commands {
+            for (key, value) in &cmd.env {
+                out.push((format!("commands.{name}.env.{key}"), value));
+            }
+        }
+        out
+    }
+
+    /// Agent and MCP fields whose literals are always treated as credentials.
+    fn credential_strings(&self) -> Vec<(String, &SecretString)> {
         let mut out: Vec<(String, &SecretString)> = Vec::new();
         for (agent, cfg) in &self.agents {
             for (header, value) in &cfg.headers {
@@ -280,12 +292,15 @@ impl PipelineSpec {
                 },
             }
         }
-        for (name, cmd) in &self.commands {
-            for (key, value) in &cmd.env {
-                out.push((format!("commands.{name}.env.{key}"), value));
-            }
-        }
         out
+    }
+
+    /// Agent and MCP literals masked in the inspection display. The CLI
+    /// uses these as patterns to mask copies in display text.
+    pub fn inspection_literal_credentials(&self) -> impl Iterator<Item = &str> {
+        self.credential_strings()
+            .into_iter()
+            .filter_map(|(_, value)| value.literal())
     }
 
     /// Fields that carry credential literals as well as secret handles.
@@ -591,18 +606,18 @@ mod tests {
     }
 
     #[test]
-    fn an_explicit_disable_counts_as_configured_for_plan_display() {
+    fn false_only_declarations_are_canonical_but_have_no_effective_display() {
         let mut input = minimal();
+        input["middleware"] = json!({ "compression": false });
         input["agents"] = json!({ "worker": agent() });
         input["agents"]["worker"]["middleware"] = json!({ "pii": false });
         let spec = parse(input).unwrap();
         let display = spec.to_plan_display_value().unwrap();
-        assert_eq!(display["middleware"]["defaults"], json!({}));
-        assert_eq!(display["agents"]["worker"]["middleware"], json!({}));
-        assert_eq!(
-            spec.to_plan_value().unwrap()["agents"]["worker"]["middleware"]["pii"],
-            false
-        );
+        assert!(display.get("middleware").is_none());
+        assert!(display["agents"]["worker"].get("middleware").is_none());
+        let canonical = spec.to_plan_value().unwrap();
+        assert_eq!(canonical["middleware"]["compression"], false);
+        assert_eq!(canonical["agents"]["worker"]["middleware"]["pii"], false);
     }
 
     #[test]
@@ -738,6 +753,58 @@ mod tests {
         assert!(validator.is_valid(&input));
         input["middleware"] = middleware;
         assert!(!validator.is_valid(&input));
+    }
+
+    #[test]
+    fn published_privacy_limits_document_runtime_utf8_byte_bounds() {
+        let schema: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../schemas/pipeline.schema.json"
+        )))
+        .unwrap();
+        let pointer = &schema["$defs"]["FieldRule"]["properties"]["pointer"];
+        assert!(
+            pointer["description"]
+                .as_str()
+                .unwrap()
+                .contains("1024 UTF-8 bytes")
+        );
+        let regex = schema["$defs"]["Recognizer"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|variant| variant["properties"].get("pattern"))
+            .unwrap();
+        assert!(
+            regex["description"]
+                .as_str()
+                .unwrap()
+                .contains("512 UTF-8 bytes")
+        );
+
+        let mut input = minimal();
+        input["middleware"] = json!({ "pii": {
+            "fields": [{ "id": "field", "pointer": format!("/a{}", "é".repeat(511)), "action": "redact" }],
+            "recognizers": [{ "id": "regex", "kind": "regex", "pattern": "é".repeat(256), "action": "redact" }]
+        } });
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        assert!(validator.is_valid(&input));
+        assert!(parse(input.clone()).is_ok());
+
+        let mut oversized_pointer = input.clone();
+        oversized_pointer["middleware"]["pii"]["fields"][0]["pointer"] =
+            json!(format!("/{}", "é".repeat(512)));
+        assert!(validator.is_valid(&oversized_pointer));
+        assert!(parse(oversized_pointer).unwrap_err().contains("pointer"));
+
+        input["middleware"]["pii"]["recognizers"][0]["pattern"] =
+            json!(format!("{}a", "é".repeat(256)));
+        assert!(validator.is_valid(&input));
+        assert!(
+            parse(input)
+                .unwrap_err()
+                .contains("pattern has an invalid length")
+        );
     }
 
     #[test]
