@@ -1771,9 +1771,21 @@ for line in sys.stdin:
                               "safe intro\n" + document + "\nsafe outro", document]
                 else:
                     blocks = ["safe intro\n" + document + "\nsafe outro"]
+            if mode == "field_inline":
+                blocks = ["fixture prose start\nfixture prose end\nsafe intro " +
+                          json.dumps(text_json) + " safe outro"]
+            if mode == "field_repeat_key":
+                blocks = ['{"parent":{"private_id":"MCP_SYNTHETIC_REPEATED_KEY_ID"},'
+                          '"par\\u0065nt":{"label":"safe replacement"}}']
+            if mode == "field_scalar_error":
+                blocks = ['"fixture scalar payload for exact cap"']
+            if mode in ("field_large_number", "field_large_number_error", "field_number_control"):
+                number = "1" if mode == "field_number_control" else "1e400"
+                blocks = ['safe intro {"private_id":"MCP_SYNTHETIC_LARGE_NUMBER_ID",'
+                          '"value":' + number + '} safe outro']
             result = {"content":[{"type":"text","text":block} for block in blocks],
-                      "isError":mode in ("field_json_error", "field_structured_error", "field_split_error", "field_compact_error", "field_multiline_error", "field_embedded_error")}
-            if mode not in ("field_json_error", "field_split", "field_split_error", "field_compact_success", "field_compact_error", "field_multiline", "field_multiline_error", "field_embedded", "field_embedded_error", "field_embedded_duplicate"):
+                      "isError":mode.endswith("_error")}
+            if mode not in ("field_json_error", "field_split", "field_split_error", "field_compact_success", "field_compact_error", "field_multiline", "field_multiline_error", "field_embedded", "field_embedded_error", "field_embedded_duplicate", "field_inline", "field_repeat_key", "field_scalar_error", "field_large_number", "field_large_number_error", "field_number_control"):
                 result["structuredContent"] = (
                     {"label":"clean structured neighbor"} if mode == "field_block_later_text"
                     else structured
@@ -4850,11 +4862,100 @@ fn mcp_reply_fields_cover_embedded_json_and_its_copies() {
         ] {
             assert!(output.contains("safe intro") && output.contains("safe outro"));
             assert_eq!(output.matches("[REDACTED:FIELD]").count(), expected_count);
+            if mode == "field_embedded_duplicate" {
+                assert!(output.starts_with("[REDACTED:REGEX]\nsafe intro"));
+            }
+        }
+        if mode == "field_embedded_duplicate" {
+            result.excludes(&["fixture prose start", "fixture prose end"]);
         }
     }
     for mode in ["field_embedded", "field_embedded_error"] {
         assert_mcp_reply_fields_blocked(mode);
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_protects_inline_json_and_multiline_prose_together() {
+    let pii = json!({
+        "fields":[{"id":"fixture_embedded_id","pointer":"/private_id","action":"redact"}],
+        "recognizers":[{
+            "id":"fixture_inline_prose","kind":"regex","action":"redact",
+            "pattern":r"\Afixture prose start\nfixture prose end"
+        }]
+    });
+    let (result, _) = excerpted_mcp_run_with_cap("field_inline", None, Some(pii), false, 512);
+    result.require_success();
+    let [completed]: [&Value; 1] = result.events("mcp_tool_call_completed").try_into().unwrap();
+    let [recorded]: [&Value; 1] = result.events("tool_call_recorded").try_into().unwrap();
+    for output in [
+        completed["output_excerpt"].as_str().unwrap(),
+        recorded["output_excerpt"].as_str().unwrap(),
+        tool_result(&result.requests[1], "mcp-call"),
+    ] {
+        let document = output
+            .strip_prefix("[REDACTED:REGEX]\nsafe intro ")
+            .and_then(|text| text.strip_suffix(" safe outro"))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(document).unwrap(),
+            json!({"label":"text neighbor","private_id":"[REDACTED:FIELD]"})
+        );
+    }
+    result.excludes(&[
+        "MCP_SYNTHETIC_TEXT_ID",
+        "fixture prose start",
+        "fixture prose end",
+    ]);
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_refuses_repeated_object_members_before_resolving_pointers() {
+    let legacy = run_mcp_reply_fields("field_repeat_key", None);
+    legacy.require_success();
+    let preserved = tool_result(&legacy.requests[1], "mcp-call");
+    assert!(preserved.contains("MCP_SYNTHETIC_REPEATED_KEY_ID"));
+    assert!(preserved.contains(r#""par\u0065nt""#));
+
+    let pii = json!({"fields":[{
+        "id":"fixture_nested_id","pointer":"/parent/private_id","action":"block"
+    }]});
+    let (result, _) = excerpted_mcp_run_with_cap("field_repeat_key", None, Some(pii), false, 512);
+    result.require_privacy_failure();
+    assert_eq!(result.requests.len(), 1);
+    assert!(result.events("tool_call_recorded").is_empty());
+    let [completed]: [&Value; 1] = result.events("mcp_tool_call_completed").try_into().unwrap();
+    assert_eq!(completed["ok"], false);
+    assert_eq!(completed["output_excerpt"], "");
+    result.excludes(&["MCP_SYNTHETIC_REPEATED_KEY_ID", "safe replacement"]);
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_reply_refuses_json_outside_the_supported_numeric_range() {
+    let pii = json!({"fields":[{
+        "id":"fixture_large_number","pointer":"/private_id","action":"redact"
+    }]});
+    for mode in ["field_large_number", "field_large_number_error"] {
+        let (result, _) = excerpted_mcp_run_with_cap(mode, None, Some(pii.clone()), false, 512);
+        result.require_privacy_failure();
+        assert_eq!(result.requests.len(), 1);
+        assert!(result.events("tool_call_recorded").is_empty());
+        let [completed]: [&Value; 1] = result.events("mcp_tool_call_completed").try_into().unwrap();
+        assert_eq!(completed["ok"], false);
+        assert_eq!(completed["output_excerpt"], "");
+        result.excludes(&["MCP_SYNTHETIC_LARGE_NUMBER_ID"]);
+    }
+    let (control, _) =
+        excerpted_mcp_run_with_cap("field_number_control", None, Some(pii), false, 512);
+    control.require_success();
+    assert_eq!(
+        tool_result(&control.requests[1], "mcp-call"),
+        r#"safe intro {"private_id":"[REDACTED:FIELD]","value":1} safe outro"#
+    );
+    control.excludes(&["MCP_SYNTHETIC_LARGE_NUMBER_ID"]);
 }
 
 #[test]
@@ -5025,6 +5126,51 @@ fn mcp_tool_feedback_cap_preserves_complete_json_or_refuses() {
             assert!(result.events("tool_call_recorded").is_empty());
         }
         result.excludes(&["MCP_SYNTHETIC_TEXT_ID"]);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_tool_feedback_cap_checks_scalar_after_prefix_redaction() {
+    let scalar = r#""fixture scalar payload for exact cap""#;
+    let expected = format!("[REDACTED:REGEX]or: {scalar}");
+    for (cap, fits) in [(expected.len(), true), (expected.len() - 1, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = mcp_plan(&upstream.url, dir.path(), "field_scalar_error");
+        plan["agents"]["a"]["middleware"]["pii"] = json!({"recognizers":[{
+            "id":"fixture_scalar_prefix","kind":"regex","action":"redact","pattern":r"\Aerr"
+        }]});
+        plan["agents"]["a"]["policy"]["max_tool_output_bytes"] = json!(cap);
+        let result = run_with_options(
+            upstream,
+            &plan,
+            vec![
+                tool("mcp-call", "mcp_fake_echo", &json!({"message":"fixture"})),
+                text("done", 4, 2),
+            ],
+            dir.path(),
+            RunOptions {
+                excerpt_bytes: 512,
+                ..RunOptions::default()
+            },
+        );
+        assert_eq!(
+            result.events("mcp_tool_call_completed")[0]["output_excerpt"],
+            scalar
+        );
+        if fits {
+            result.require_success();
+            assert_eq!(tool_result(&result.requests[1], "mcp-call"), expected);
+            assert_eq!(
+                result.events("tool_call_recorded")[0]["output_excerpt"],
+                expected
+            );
+        } else {
+            result.require_privacy_failure();
+            assert_eq!(result.requests.len(), 1);
+            assert!(result.events("tool_call_recorded").is_empty());
+        }
     }
 }
 
