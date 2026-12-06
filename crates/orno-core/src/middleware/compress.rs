@@ -1,6 +1,7 @@
 //! Deterministic compression of repetitive model-facing tool results.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use schemars::JsonSchema;
@@ -22,19 +23,33 @@ const LOG_OMISSION_PREFIX: &str = "[orno: omitted ";
 /// `protected_prefix_len` is the number of leading history messages kept
 /// byte-for-byte for cache stability. The system prompt, task, message order,
 /// tool definitions and tool-call identities are always preserved.
-/// Only exact runs of routine level-prefixed log lines or entries in
-/// round-trippable top-level JSON arrays are eligible.
+/// File reads are preserved verbatim. Other outputs are eligible only for
+/// exact runs within a level-prefixed log stream or round-trippable JSON array.
 /// Returns the number of tool results changed.
 pub fn apply(
     request: &mut LlmRequest,
     _settings: CompressionSettings,
     protected_prefix_len: usize,
 ) -> usize {
+    let file_reads: HashSet<_> = request
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            OrnoChatMessage::ToolCalls { calls } => Some(calls),
+            _ => None,
+        })
+        .flatten()
+        .filter(|call| call.fn_name == "Read")
+        .map(|call| call.call_id.clone())
+        .collect();
     let mut changed = 0;
     for index in protected_prefix_len..request.messages.len() {
-        let OrnoChatMessage::ToolResult { content, .. } = &request.messages[index] else {
+        let OrnoChatMessage::ToolResult { call_id, content } = &request.messages[index] else {
             continue;
         };
+        if file_reads.contains(call_id) {
+            continue;
+        }
         let Some(replacement) = compress_payload(content) else {
             continue;
         };
@@ -94,7 +109,7 @@ fn compress_json(content: &str) -> Option<String> {
         let (first, item) = &run[0];
         let omitted = run.len() - 1;
         compressed.push(Cow::Borrowed(*item));
-        if omitted > 0 && !has_diagnostic(first) {
+        if omitted > 0 && !has_diagnostic(first) && !has_failure_field(item) {
             let marker = json!({JSON_OMISSION_KEY: omitted});
             if marker.to_string().len() + 1 < omitted * (first.len() + 1) {
                 compressed.push(Cow::Owned(marker));
@@ -115,11 +130,11 @@ fn compress_json(content: &str) -> Option<String> {
 }
 
 fn compress_logs(content: &str) -> Option<String> {
-    if content.lines().map(str::trim_ascii_start).any(|line| {
-        ["diff --", "--- ", "+++ ", "@@", "```", "~~~"]
-            .iter()
-            .any(|prefix| line.starts_with(prefix))
-    }) {
+    // Arbitrary text can contain log-shaped excerpts or structured scalar values.
+    if content
+        .lines()
+        .any(|line| !line.trim_ascii().is_empty() && log_entry(line).is_none())
+    {
         return None;
     }
 
@@ -147,14 +162,50 @@ fn compress_logs(content: &str) -> Option<String> {
 }
 
 fn is_routine_log(line: &str) -> bool {
-    let Some((level, message)) = line.trim_ascii_start().split_once([' ', '\t', ':']) else {
+    let Some((level, message)) = log_entry(line) else {
         return false;
     };
     ["trace", "debug", "info"]
         .iter()
         .any(|label| level.eq_ignore_ascii_case(label))
-        && !message.trim_ascii().is_empty()
         && !has_diagnostic(message)
+}
+
+fn log_entry(line: &str) -> Option<(&str, &str)> {
+    let (level, message) = line.split_once([' ', '\t'])?;
+    let message = message.trim_ascii();
+    let known_level = [
+        "trace", "debug", "info", "warn", "warning", "error", "fatal", "critical",
+    ]
+    .iter()
+    .any(|label| level.eq_ignore_ascii_case(label));
+    // A mapping key can itself begin with a log level.
+    (known_level
+        && !message.is_empty()
+        && !message.ends_with(':')
+        && !message.contains(": ")
+        && !message.contains(":\t"))
+    .then_some((level, message))
+}
+
+fn has_failure_field(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            let code = || value.as_i64().or_else(|| value.as_str()?.parse().ok());
+            let failure = match key.to_ascii_lowercase().as_str() {
+                "status" | "status_code" | "http_status" | "http_status_code" => {
+                    code().is_some_and(|status| (400..600).contains(&status))
+                },
+                "exit_status" | "exit_code" | "exitcode" | "signal" => {
+                    !value.is_null() && code() != Some(0)
+                },
+                _ => false,
+            };
+            failure || has_failure_field(value)
+        }),
+        Value::Array(items) => items.iter().any(has_failure_field),
+        _ => false,
+    }
 }
 
 fn has_diagnostic(text: &str) -> bool {
@@ -165,6 +216,10 @@ fn has_diagnostic(text: &str) -> bool {
         "warn",
         "panic",
         "fatal",
+        "critical",
+        "abort",
+        "cancelled",
+        "canceled",
         "assert",
         "exception",
         "traceback",
@@ -291,6 +346,50 @@ mod tests {
             "untagged evidence from an unknown format\n".repeat(8),
             format!("[orno: omitted synthetic marker]\n{}", info.repeat(8)),
         ] {
+            assert_eq!(compress(&original), original);
+        }
+    }
+
+    #[test]
+    fn keeps_structured_text_with_log_shaped_lines() {
+        let line = "  INFO production scheduler checked worker availability\n";
+        let yaml = format!("description: |\n{}", line.repeat(4));
+        assert_eq!(compress(&yaml), yaml);
+        let mapping = "INFO next checkpoint: waiting for available worker capacity\n".repeat(4);
+        assert_eq!(compress(&mapping), mapping);
+    }
+
+    #[test]
+    fn preserves_log_shaped_file_reads() {
+        let text = "INFO production scheduler checked worker availability\n".repeat(4);
+        let mut request = request(vec![
+            OrnoChatMessage::ToolCalls {
+                calls: vec![OrnoChatToolCall {
+                    call_id: "read".into(),
+                    fn_name: "Read".into(),
+                    fn_arguments: json!({"path": "fixture.txt"}),
+                }],
+            },
+            result("read", text.clone()),
+        ]);
+        assert_eq!(apply(&mut request, CompressionSettings {}, 1), 0);
+        let OrnoChatMessage::ToolResult { content, .. } = &request.messages[1] else {
+            panic!("expected paired file result");
+        };
+        assert_eq!(*content, text);
+    }
+
+    #[test]
+    fn keeps_repeated_numeric_and_structured_failure_signals() {
+        let message = "Service unavailable while contacting upstream";
+        for diagnostic in [
+            json!({"message": message, "status": 503}),
+            json!({"message": message, "response": {"http_status": "429"}}),
+            json!({"message": "worker stopped during the scheduler checkpoint", "exit_status": 17}),
+            json!({"message": "queue dropped", "severity": "critical"}),
+        ] {
+            let data = vec![diagnostic; 4];
+            let original = serde_json::to_string(&data).unwrap();
             assert_eq!(compress(&original), original);
         }
     }
