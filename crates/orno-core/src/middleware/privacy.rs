@@ -890,8 +890,9 @@ mod tests {
     #[case::invalid_label("synthetic@-example.test")]
     #[case::underscore_domain("synthetic@example_test.invalid")]
     #[case::unicode_local("ésynthetic@example.test")]
-    #[case::wrong_checksum("4111 1111 1111 1112")]
-    #[case::too_many_digits("941111111111111111111")]
+    #[case::wrong_spaced_checksum("4111 1111 1111 1112")]
+    #[case::wrong_hyphenated_checksum("4111-1111-1111-1112")]
+    #[case::valid_checksum_overlength("941111111111111111116")]
     #[case::embedded_checksum("sku4111111111111111")]
     #[case::regex_near_miss("élanx")]
     #[case::zero_width_only("word")]
@@ -1196,6 +1197,13 @@ mod tests {
             Disposition::Redacted
         );
         assert_eq!(value, json!([EMAIL_MARKER, "before *** after"]));
+        assert_eq!(
+            serde_json::to_value(&decision).unwrap(),
+            json!({
+                "disposition": "redacted",
+                "rules": [{"rule_id": "email", "entity": "email", "count": 1}]
+            })
+        );
         let formatted = format!("{decision:?}");
         assert!(!formatted.contains(EMAIL));
         assert!(!formatted.contains("example.test extra"));
@@ -1219,6 +1227,15 @@ mod tests {
         assert_eq!(text, "tokentoken");
 
         let broad = policy(vec![regex("many", "x", PrivacyAction::Redact)], vec![]);
+        let mut at_limit = "x".repeat(MAX_MATCHES);
+        let decision = redact_text(&mut at_limit, &broad);
+        assert_eq!(decision.disposition, Disposition::Redacted);
+        assert_eq!(
+            decision.rules,
+            vec![report("many", EntityType::Regex, MAX_MATCHES)]
+        );
+        assert!(at_limit == REGEX_MARKER.repeat(MAX_MATCHES));
+
         let original = "x".repeat(MAX_MATCHES + 1);
         let mut text = original.clone();
         let decision = redact_text(&mut text, &broad);
