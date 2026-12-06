@@ -9,7 +9,7 @@ use crate::events::Event;
 use crate::util::read_tape;
 
 use super::order::Publication;
-use super::{CallEntry, TAPE_FORMAT_VERSION, TapeHeader, TapeLine, TapePhase};
+use super::{CallEntry, CallResult, TAPE_FORMAT_VERSION, TapeHeader, TapeLine, TapePhase};
 
 /// What to do with a call the recording cannot answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +40,8 @@ pub(crate) enum Decision {
 /// completion can differ from the recording. Equal hashes mean equal requests,
 /// so either recorded answer is valid. Configured strict replay with complete
 /// ordering data matches requests against the recorded start positions.
+/// A matching unsettled entry can only publish in ordered replay. It is a
+/// miss on resume, where a hit must supply an answer.
 /// The driver asks in JS call order. The first call no entry answers is the
 /// miss. With `OnMiss::GoLive` the tape is
 /// then closed: that call and every call started after it run live, even
@@ -160,18 +162,28 @@ impl ReplayTape {
             return Decision::Live;
         }
         let recorded_id = ordered_node.unwrap_or(node_id);
-        let own_matches = self
-            .calls
-            .get(recorded_id)
-            .map(|(_, e)| e.request_hash == hash);
-        let key = if own_matches == Some(true) {
+        let own = self.calls.get(recorded_id).map(|(_, entry)| entry);
+        let own_matches = own.is_some_and(|entry| entry.request_hash == hash);
+        let lacks_reply = ordered_node.is_none()
+            && own_matches
+            && own.is_some_and(|entry| matches!(entry.result, CallResult::Unsettled));
+        let reason = if lacks_reply {
+            "the recorded call has no reply"
+        } else if own.is_some() {
+            "its request differs from the recorded one"
+        } else {
+            "the recording has no such call"
+        };
+        let key = if own_matches && !lacks_reply {
             Some(recorded_id.to_string())
-        } else if ordered_node.is_some() {
+        } else if ordered_node.is_some() || lacks_reply {
             None
         } else {
             self.calls
                 .iter()
-                .filter(|(_, (_, e))| e.request_hash == hash)
+                .filter(|(_, (_, entry))| {
+                    entry.request_hash == hash && !matches!(entry.result, CallResult::Unsettled)
+                })
                 .min_by_key(|(_, (order, _))| *order)
                 .map(|(id, _)| id.clone())
         };
@@ -186,13 +198,9 @@ impl ReplayTape {
             }
             return Decision::Replay(Box::new(entry));
         }
-        let reason = match own_matches {
-            Some(_) => "its request differs from the recorded one".to_string(),
-            None => "the recording has no such call".to_string(),
-        };
         self.calls.remove(recorded_id);
         match self.on_miss {
-            OnMiss::Fail => Decision::Miss(reason),
+            OnMiss::Fail => Decision::Miss(reason.to_string()),
             OnMiss::GoLive => {
                 tracing::info!(node.id = %node_id, %reason, "recording ends here; running live");
                 self.closed = true;

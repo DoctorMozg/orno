@@ -531,6 +531,299 @@ async fn configured_replay_preserves_interleaved_events_settlements_and_spend() 
     assert_orderless_replay(entries, &dir.path().join("without-order.ndjson")).await;
 }
 
+struct RaceAgent {
+    sink: Arc<dyn EventSink>,
+    charged: Notify,
+    release_loser: Notify,
+    loser_returning: Notify,
+    calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl NodeExecutor for RaceAgent {
+    async fn execute(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        req: NodeRequest,
+    ) -> Result<NodeResponse, NodeError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let NodeRequest::Agent(request) = req else {
+            panic!("expected agent request");
+        };
+        let loser = node_id == "lens#1";
+        if !loser {
+            assert_eq!(node_id, "lens#2");
+            self.charged.notified().await;
+        }
+        let (input, output, cost) = if loser { (7, 4, 0.011) } else { (13, 4, 0.017) };
+        let budget = request.parent_budget.expect("call budget");
+        budget.record_split(input, output);
+        budget.charge_tokens(input + output).expect("charge tokens");
+        budget.charge_cost(cost).expect("charge cost");
+        self.sink
+            .record(Event::AgentIterationStarted {
+                run_id: run_id.to_string(),
+                node_id: node_id.to_string(),
+                node_kind: "agent".to_string(),
+                iteration: 0,
+            })
+            .await;
+        if loser {
+            self.charged.notify_one();
+            self.release_loser.notified().await;
+            self.loser_returning.notify_one();
+        }
+        Ok(NodeResponse {
+            node_id: node_id.to_string(),
+            output: json!({
+                "output": request.initial_prompt,
+                "finish_reason": "stop",
+                "total_usage": { "input_tokens": 0, "output_tokens": 0 },
+            }),
+        })
+    }
+}
+
+fn tape_race_script() -> Script {
+    let mut spec = spec_json(&budget(2, 30));
+    spec["middleware"]["pii"] = email_pii("redact");
+    script(
+        &spec,
+        "let settled = false;
+         const loser = ctx.agent.lens('loser').then(
+             (value) => { settled = true; return value; },
+             () => { settled = true; return { text: 'rejected' }; }
+         );
+         const winner = await Promise.race([loser, ctx.agent.lens('winner')]);
+         return { winner: winner.text, settled };",
+    )
+}
+
+fn tape_race_recording(
+    path: &Path,
+    script: &Script,
+    published: &Arc<InMemorySink>,
+    replay_mode: Option<OnMiss>,
+) -> ScriptTape {
+    let recorder = replay_mode.is_none().then(|| {
+        let header = TapeHeader {
+            format_version: TAPE_FORMAT_VERSION,
+            script: ScriptRef::for_recording(&script.dir.path().join("pipeline.js"), path)
+                .expect("recorded script path"),
+            run_id: OVERLAP_RUN_ID.to_string(),
+            clock_ms: OVERLAP_CLOCK_MS,
+            env: BTreeMap::new(),
+            policy_digest: TapeHeader::policy_digest(&script.spec),
+        };
+        TapeRecorder::create(path, header, published.clone()).expect("recorder")
+    });
+    ScriptTape {
+        recorder,
+        replay: replay_mode.map(|mode| ReplayTape::load(path, mode).expect("recording loads")),
+    }
+}
+
+async fn run_tape_race(
+    path: &Path,
+    replay_mode: Option<OnMiss>,
+    release_after_return: bool,
+) -> (Finished, CallUsage, usize) {
+    let script = tape_race_script();
+    let published = Arc::new(InMemorySink::new());
+    let tape = tape_race_recording(path, &script, &published, replay_mode);
+    let sink: Arc<dyn EventSink> = match &tape.recorder {
+        Some(recorder) => recorder.clone(),
+        None => published.clone(),
+    };
+    let agent = Arc::new(RaceAgent {
+        sink: Arc::clone(&sink),
+        charged: Notify::new(),
+        release_loser: Notify::new(),
+        loser_returning: Notify::new(),
+        calls: AtomicUsize::new(0),
+    });
+    let mut registry = NodeRegistry::new();
+    registry.register("agent", agent.clone());
+    let runner = ScriptRunner::new(
+        sink,
+        Arc::new(registry),
+        Arc::new(Redactor::default()),
+        RunnerConfig {
+            max_parallel_calls: 2,
+            ..RunnerConfig::default()
+        },
+    );
+    let inputs = ScriptRunInputs {
+        run_id: OVERLAP_RUN_ID.to_string(),
+        spec: Arc::new(script.spec.clone()),
+        env: BTreeMap::new(),
+        clock_ms: OVERLAP_CLOCK_MS,
+        plan_value: script.spec.to_plan_value().expect("plan value"),
+        tape,
+    };
+    let (outcome, spent) = drive_tape_race(
+        &runner,
+        &script.vm,
+        &inputs,
+        release_after_return.then_some(agent.as_ref()),
+    )
+    .await;
+    if let Some(recorder) = &inputs.tape.recorder {
+        recorder.finish().expect("write tape");
+    }
+    let events = published
+        .snapshot()
+        .into_iter()
+        .map(|envelope| {
+            let mut event = serde_json::to_value(envelope).expect("event envelope");
+            event["timestamp"] = json!("<timestamp>");
+            event
+        })
+        .collect();
+    (
+        Finished { outcome, events },
+        spent,
+        agent.calls.load(Ordering::SeqCst),
+    )
+}
+
+async fn drive_tape_race(
+    runner: &ScriptRunner,
+    vm: &ScriptVm,
+    inputs: &ScriptRunInputs,
+    release_after_return: Option<&RaceAgent>,
+) -> (ScriptRunOutcome, CallUsage) {
+    let mut driver = Driver::new(runner, inputs);
+    let end = driver.drive(vm, inputs).await;
+    if let Some(agent) = release_after_return {
+        assert!(matches!(&end, End::Script(Ok(_), _)));
+        agent.release_loser.notify_one();
+        // On this current-thread runtime the task returns its result in the
+        // same poll that signals; the driver has already stopped taking replies.
+        tokio::time::timeout(Duration::from_secs(5), agent.loser_returning.notified())
+            .await
+            .expect("released loser must finish before teardown");
+    }
+    driver.cancel_in_flight(&end.reason()).await;
+    let spent = CallUsage {
+        tokens: driver.budget.tokens_used(),
+        input_tokens: driver.budget.input_tokens_used(),
+        output_tokens: driver.budget.output_tokens_used(),
+        cost_usd: Some(driver.budget.cost_used_usd()),
+    };
+    let outcome = runner.outcome_of(
+        end,
+        driver.failed,
+        &inputs.spec.middleware.resolve(None),
+        false,
+    );
+    (outcome, spent)
+}
+
+async fn assert_race_teardown(finishes: bool) {
+    let dir = tmp();
+    let tape = dir.path().join("race.ndjson");
+    let (recorded, spend, calls) = run_tape_race(&tape, None, finishes).await;
+    assert!(recorded.outcome.ok, "{:?}", recorded.outcome);
+    assert_eq!(
+        recorded.outcome.output,
+        Some(json!({ "winner": "winner", "settled": false }))
+    );
+    assert_eq!(calls, 2);
+    let finish = &recorded.events.last().expect("loser finish")["event"];
+    assert_eq!(finish["type"], "node_finished");
+    assert_eq!(finish["node_id"], "lens#1");
+    assert_eq!(finish["ok"], finishes);
+    if !finishes {
+        assert_eq!(finish["failure"]["kind"], "cancelled");
+    }
+    assert_eq!(spend.tokens, 28);
+    assert_eq!((spend.input_tokens, spend.output_tokens), (20, 8));
+    assert!((spend.cost_usd.expect("recorded cost") - 0.028).abs() < 1e-12);
+
+    let (offline, replay_spend, offline_calls) =
+        run_tape_race(&tape, Some(OnMiss::Fail), false).await;
+    assert!(offline.outcome.ok, "{:?}", offline.outcome);
+    same_stream(&recorded, &offline);
+    assert_eq!(replay_spend, spend);
+    assert_eq!(offline_calls, 0);
+
+    let tape_entries = entries(&tape);
+    let loser = tape_entries
+        .iter()
+        .find(|entry| entry["node_id"] == "lens#1")
+        .expect("loser recorded");
+    assert_eq!(loser["result"], "unsettled");
+    assert_eq!(
+        loser["usage"],
+        json!({
+            "tokens": 11, "input_tokens": 7, "output_tokens": 4, "cost_usd": 0.011,
+        })
+    );
+
+    let (resumed, _, resumed_calls) = run_tape_race(&tape, Some(OnMiss::GoLive), false).await;
+    assert!(resumed.outcome.ok, "{:?}", resumed.outcome);
+    assert_eq!(resumed.outcome.output, recorded.outcome.output);
+    assert_eq!(resumed_calls, 2, "an unanswered call is a resume miss");
+
+    if finishes {
+        assert_no_reply_from_terminal_publication(tape_entries, &dir.path().join("early.ndjson"))
+            .await;
+    }
+}
+
+async fn assert_no_reply_from_terminal_publication(mut tape: Vec<Value>, path: &Path) {
+    // Move only the two terminal publications. With the loser published first,
+    // a synthesized resolution or rejection is observable while JS still waits.
+    fn finish_position(entry: &mut Value) -> &mut Value {
+        entry["order"]
+            .as_array_mut()
+            .expect("ordered entry")
+            .last_mut()
+            .expect("finish position")
+    }
+    let [_, winner, loser] = tape.as_mut_slice() else {
+        panic!("expected header and two completed call entries");
+    };
+    assert_eq!(winner["node_id"], "lens#2");
+    assert_eq!(loser["node_id"], "lens#1");
+    std::mem::swap(finish_position(winner), finish_position(loser));
+    let mut contents = tape
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    contents.push('\n');
+    std::fs::write(path, contents).expect("write tape with the early terminal publication");
+
+    let (offline, _, effects) = run_tape_race(path, Some(OnMiss::Fail), false).await;
+    assert!(offline.outcome.ok, "{:?}", offline.outcome);
+    let finishes: Vec<_> = offline
+        .events
+        .iter()
+        .map(|envelope| &envelope["event"])
+        .filter(|event| event["type"] == "node_finished")
+        .map(|event| event["node_id"].as_str().expect("node id"))
+        .collect();
+    assert_eq!(finishes, ["lens#1", "lens#2"]);
+    assert_eq!(
+        offline.outcome.output,
+        Some(json!({ "winner": "winner", "settled": false })),
+    );
+    assert_eq!(effects, 0);
+}
+
+#[tokio::test]
+async fn configured_replay_keeps_cancelled_race_loser_pending_and_charges_its_spend() {
+    assert_race_teardown(false).await;
+}
+
+#[tokio::test]
+async fn configured_replay_keeps_a_race_loser_that_finishes_at_teardown_pending() {
+    assert_race_teardown(true).await;
+}
+
 #[tokio::test]
 async fn replay_spends_what_the_recorded_calls_spent() {
     let mut spec =

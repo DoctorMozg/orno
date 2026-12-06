@@ -179,7 +179,7 @@ pub enum TapePhase {
     After,
 }
 
-/// How a call settled in the script.
+/// Whether and how a call settled in the script.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -188,6 +188,8 @@ pub enum CallResult {
     Resolved(Value),
     /// The promise rejected with an `OrnoError` built from this detail.
     Rejected(Value),
+    /// Teardown published a terminal event without replying to the promise.
+    Unsettled,
 }
 
 /// What a call charged to the run budget, so a replay spends the same.
