@@ -13,16 +13,19 @@ mod vm;
 mod watchdog;
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::error::ScriptError;
+use crate::events::Redactor;
+use crate::pipeline::PipelineSpec;
 
+use host::{Console, ConsolePolicy};
 use jail::PipelineDir;
 pub use run::{HostCall, HostKind, RunParams, ScriptEvent, ScriptRun};
 use run::{Reply, RunLink, RunRequest};
@@ -81,6 +84,8 @@ pub struct ScriptVm {
     thread: Option<JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
     declared: Declared,
+    file: PathBuf,
+    console: Arc<Mutex<Console>>,
 }
 
 impl ScriptVm {
@@ -104,10 +109,12 @@ impl ScriptVm {
         let cancel = Arc::new(AtomicBool::new(false));
         let (requests, inbox) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let console = Arc::new(Mutex::new(Console::default()));
 
         let boot = vm::Boot {
             jail,
             main,
+            console: Arc::clone(&console),
             limits: limits.clone(),
             cancel: Arc::clone(&cancel),
         };
@@ -128,18 +135,48 @@ impl ScriptVm {
                 return Err(ScriptError::VmUnavailable);
             },
         };
-        tracing::debug!(
-            file = %file.display(),
-            env = declared.env.len(),
-            secrets = declared.secrets.len(),
-            "pipeline module loaded"
-        );
         Ok(Self {
             requests: Some(requests),
             thread: Some(thread),
             cancel,
             declared,
+            file: file.to_path_buf(),
+            console,
         })
+    }
+
+    /// Release console snapshots only after the caller has accepted the plan
+    /// and any recording preflight. The policy applies to subsequent logs too.
+    pub fn admit_console(&self, spec: &PipelineSpec, redactor: &Arc<Redactor>) {
+        let middleware = spec.middleware.resolve(None);
+        let metadata_only = middleware.pii.is_none()
+            && spec.agents.values().any(|agent| {
+                spec.middleware
+                    .resolve(Some(&agent.middleware))
+                    .pii
+                    .is_some()
+            });
+        let hide_path = metadata_only || middleware.pii.is_some();
+        let policy = ConsolePolicy {
+            middleware,
+            redactor: Arc::clone(redactor),
+            metadata_only,
+        };
+        let admitted = self
+            .console
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .admit(policy);
+        if admitted {
+            let env = self.declared.env.len();
+            let secrets = self.declared.secrets.len();
+            if hide_path {
+                tracing::debug!(env, secrets, "pipeline module loaded");
+            } else {
+                let file = self.file.to_string_lossy();
+                tracing::debug!(file = %redactor.redact(&file), env, secrets, "pipeline module loaded");
+            }
+        }
     }
 
     pub fn declared(&self) -> &Declared {

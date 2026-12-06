@@ -10,12 +10,12 @@ use std::cell::Cell;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use orno_core::events::{Redactor, StreamingSink};
 use orno_core::execution::{
-    OnMiss, ReplayTape, RunnerConfig, ScriptRunInputs, ScriptRunner, ScriptTape, TapePhase,
-    digest_of,
+    OnMiss, ReplayTape, RunnerConfig, ScriptRunInputs, ScriptRunner, ScriptTape, TapeHeader,
+    TapePhase, digest_of,
 };
 use orno_core::node::NodeRegistry;
 use orno_core::pipeline::PipelineSpec;
@@ -49,6 +49,10 @@ fn prepare(recording: &Path, script: Option<&Path>) -> Result<Prepared> {
         );
     }
     let loaded = tokio::task::block_in_place(|| load_script_recorded(&path, &header.env))?;
+    ensure!(
+        header.policy_digest == TapeHeader::policy_digest(&loaded.spec),
+        "recording middleware policy does not match the pipeline"
+    );
     let plan_value = loaded
         .spec
         .to_plan_value()
@@ -74,6 +78,8 @@ pub async fn run(recording: &Path, script: Option<&Path>, progress: bool) -> Res
         spec,
     } = prepare(recording, script)?;
     let header = tape.header().clone();
+    let redactor = Arc::new(Redactor::new(&loaded.spec.literal_credentials()));
+    loaded.vm.admit_console(&loaded.spec, &redactor);
 
     let streaming_sink = Arc::new(StreamingSink::stdout());
     let sink = with_progress(streaming_sink.clone(), progress);
@@ -85,7 +91,7 @@ pub async fn run(recording: &Path, script: Option<&Path>, progress: bool) -> Res
     let runner = ScriptRunner::new(
         sink.clone(),
         Arc::new(NodeRegistry::new()),
-        Arc::new(Redactor::default()),
+        redactor,
         RunnerConfig::default(),
     );
     let inputs = ScriptRunInputs {

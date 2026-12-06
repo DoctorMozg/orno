@@ -100,7 +100,7 @@ impl ReplayTape {
                 TapeLine::Header(_) => return Err(header_error("a second header follows")),
             }
         }
-        tracing::debug!(file.path = %shown, calls = calls.len(), "recording loaded");
+        tracing::debug!(calls = calls.len(), "recording loaded");
         Ok(Self {
             header,
             calls,

@@ -40,7 +40,6 @@ struct Fixture {
 
 impl Fixture {
     fn new(run_body: &str) -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
         let source = format!(
             r#"
 export const secrets = ["TOKEN"];
@@ -63,6 +62,11 @@ export function plan() {{
 export async function run(ctx) {{ {run_body} }}
 "#
         );
+        Self::from_source(&source)
+    }
+
+    fn from_source(source: &str) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("pipeline.js"), source).expect("write script");
         Self { dir }
     }
@@ -300,4 +304,605 @@ fn record_refuses_an_existing_file() {
         .failure()
         .stdout("")
         .stderr(contains("creating recording"));
+}
+
+#[cfg(unix)]
+mod privacy {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Output;
+
+    use assert_cmd::Command;
+    use predicates::prelude::PredicateBooleanExt;
+    use predicates::str::contains;
+    use serde_json::{Value, json};
+
+    use super::{
+        Fixture, orno, orno_with_dummy_transport, recorded, require_test_transport, stream,
+    };
+
+    const EMAIL: &str = "tape-admission@example.test";
+    const ADMISSIBLE: &str = "public-branch";
+    const FIELD_CANARY: &str = "tape-structured-field";
+    const STARTS: &str = "starts.txt";
+    const EFFECTS: &str = "effects.txt";
+
+    const MCP_SERVER: &str = r#"
+import json, sys
+
+with open(sys.argv[1], "a") as counter:
+    counter.write("started\n")
+
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2024-11-05", "capabilities": {},
+                  "serverInfo": {"name": "tape-probe", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": []}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+"#;
+
+    const ENV_PIPELINE: &str = r#"
+import { marker, server } from "./host.js";
+import { inherited } from "./policy.js";
+
+export const env = ["CONTACT"];
+export const secrets = ["TOKEN"];
+
+export function plan(ctx) {
+  const contact = ctx.env.CONTACT;
+  const email = contact === "tape-admission@example.test";
+  const configured = email || contact === "public-branch" || contact === "tape-structured-field";
+  return {
+    budget: { max_agent_calls: 1, max_cmd_calls: 1, timeout_secs: 30 },
+    middleware: configured ? inherited : {},
+    mcp_servers: { tape_probe: server },
+    commands: { mark: { argv: [...marker, email ? "email-plan" : "other-plan"] } },
+  };
+}
+
+export async function run(ctx) {
+  const branch = ctx.env.CONTACT === "tape-admission@example.test" ? "email-run" : "other-run";
+  const result = await ctx.cmd.mark([branch]);
+  return result.stdout.trim();
+}
+"#;
+
+    const POLICY_PIPELINE: &str = r#"
+import { secret } from "orno";
+import { marker, server } from "./host.js";
+import { inherited, child } from "./policy.js";
+import { tail } from "./payload.js";
+
+export const secrets = ["TOKEN"];
+
+function agent(depth, allowed_tools, middleware = {}) {
+  return {
+    model: "m", provider: "openai", allowed_tools, middleware,
+    price: { input_usd_per_mtok: 100000, output_usd_per_mtok: 200000 },
+    policy: { max_iterations: 1, max_total_tokens: 1000, max_tool_calls: depth,
+      max_subagent_depth: depth, allow_mutations: false, allow_network: false,
+      on_parse_error: "fail" },
+  };
+}
+
+export function plan() {
+  return {
+    budget: { max_agent_calls: 2, max_cmd_calls: 1, max_cost_usd: 3, timeout_secs: 30 },
+    agents: {
+      parent: agent(2, ["subagent.relay"]),
+      relay: agent(1, ["subagent.child"]),
+      child: agent(0, [], child),
+    },
+    middleware: inherited,
+    mcp_servers: { tape_probe: server },
+    commands: { mark: { argv: marker, env: { TOKEN: secret("TOKEN") } } },
+  };
+}
+
+export async function run(ctx) {
+  const first = await ctx.agent.parent("first greeting");
+  const second = await ctx.agent.parent("second greeting");
+  const result = await ctx.cmd.mark([tail]);
+  return { first: first.text, second: second.text, tail: result.stdout.trim() };
+}
+"#;
+
+    fn mcp_fixture(source: &str) -> Fixture {
+        let fixture = Fixture::from_source(source);
+        fs::write(fixture.file("server.py"), MCP_SERVER).expect("write MCP fixture");
+        let server = json!({
+            "transport": "stdio",
+            "command": ["python3", fixture.file("server.py"), fixture.file(STARTS)],
+        });
+        let marker = json!([
+            "sh",
+            "-c",
+            "printf '%s\\n' \"$@\" >> \"$0\"; printf '%s\\n' \"$@\"",
+            fixture.file(EFFECTS),
+        ]);
+        fs::write(
+            fixture.file("host.js"),
+            format!("export const server = {server};\nexport const marker = {marker};\n"),
+        )
+        .expect("write host fixture declarations");
+        fixture
+    }
+
+    fn email_policy(action: Option<&str>) -> Value {
+        action.map_or_else(
+            || json!({}),
+            |action| {
+                json!({"pii": {"recognizers": [{"kind": "email", "id": "email", "action": action}]}})
+            },
+        )
+    }
+
+    fn write_policy(fixture: &Fixture, inherited: &Value, child: &Value) {
+        fs::write(
+            fixture.file("policy.js"),
+            format!("export const inherited = {inherited};\nexport const child = {child};\n"),
+        )
+        .expect("write policy module");
+    }
+
+    fn policy_fixture(inherited: Option<&str>, child: Option<&str>) -> Fixture {
+        let fixture = mcp_fixture(POLICY_PIPELINE);
+        write_policy(&fixture, &email_policy(inherited), &email_policy(child));
+        fs::write(
+            fixture.file("payload.js"),
+            "export const tail = 'recorded-tail';",
+        )
+        .expect("write initial payload");
+        fixture
+    }
+
+    fn clear_counters(fixture: &Fixture) {
+        for counter in [STARTS, EFFECTS] {
+            fs::write(fixture.file(counter), "").expect("clear fixture counter");
+        }
+    }
+
+    fn assert_counters(fixture: &Fixture, starts: &str, effects: &str) {
+        assert_eq!(
+            fs::read_to_string(fixture.file(STARTS)).expect("startup counter"),
+            starts
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.file(EFFECTS)).expect("command effects"),
+            effects
+        );
+    }
+
+    fn run_finished(events: &[Value]) -> &Value {
+        events
+            .iter()
+            .map(|envelope| &envelope["event"])
+            .find(|event| event["type"] == "run_finished")
+            .expect("run finished event")
+    }
+
+    fn assert_env_refused(command: &mut Command, raw_value: &str) {
+        command.assert().code(1).stdout("").stderr(
+            contains("declared environment")
+                .and(contains("recording"))
+                .and(contains(raw_value).not()),
+        );
+    }
+
+    #[test]
+    fn ordinary_run_branches_on_original_declared_env_in_plan_and_run() {
+        let fixture = mcp_fixture(ENV_PIPELINE);
+        write_policy(&fixture, &email_policy(Some("block")), &json!({}));
+        let out = orno()
+            .env("CONTACT", EMAIL)
+            .args(["run", &fixture.script()])
+            .assert()
+            .success();
+        let events = stream(&out.get_output().stdout);
+        assert_eq!(run_finished(&events)["output"], "email-plan\nemail-run");
+        assert_counters(&fixture, "started\n", "email-plan\nemail-run\n");
+    }
+
+    #[test]
+    fn recording_refuses_blocked_or_masked_env_before_creating_a_tape_or_starting_effects() {
+        const SECRET: &str = "tape-fixture-secret-canary";
+        let field_policy = json!({
+            "pii": {"fields": [{"id": "contact", "pointer": "/env/CONTACT", "action": "redact"}]},
+        });
+        for (policy, value) in [
+            (email_policy(Some("block")), EMAIL),
+            (email_policy(Some("redact")), EMAIL),
+            (field_policy, FIELD_CANARY),
+            (json!({}), SECRET),
+        ] {
+            let fixture = mcp_fixture(ENV_PIPELINE);
+            write_policy(&fixture, &policy, &json!({}));
+            clear_counters(&fixture);
+            let tape = fixture.file("unsafe.ndjson");
+            assert_env_refused(
+                orno().env("CONTACT", value).env("TOKEN", SECRET).args([
+                    "run",
+                    &fixture.script(),
+                    "--record",
+                    &tape,
+                ]),
+                value,
+            );
+            assert_counters(&fixture, "", "");
+            assert!(!Path::new(&tape).exists(), "refusal created a tape");
+        }
+    }
+
+    #[test]
+    fn resume_refuses_unsafe_env_without_starting_effects_or_changing_tapes() {
+        let fixture = mcp_fixture(ENV_PIPELINE);
+        write_policy(&fixture, &email_policy(Some("redact")), &json!({}));
+        let seed = fixture.file("admissible.ndjson");
+        let destination = fixture.file("unsafe.ndjson");
+        orno()
+            .env("CONTACT", ADMISSIBLE)
+            .args(["run", &fixture.script(), "--record", &seed])
+            .assert()
+            .success();
+        assert_counters(&fixture, "started\n", "other-plan\nother-run\n");
+        let admitted = fs::read(&seed).expect("read original tape");
+        let lines = tape_lines(&admitted);
+        assert_eq!(lines[0]["env"]["CONTACT"], ADMISSIBLE);
+        clear_counters(&fixture);
+
+        assert_env_refused(
+            orno()
+                .env("CONTACT", EMAIL)
+                .args(["run", &fixture.script(), "--resume", &seed]),
+            EMAIL,
+        );
+        assert_env_refused(
+            orno().env("CONTACT", EMAIL).args([
+                "run",
+                &fixture.script(),
+                "--resume",
+                &seed,
+                "--record",
+                &destination,
+            ]),
+            EMAIL,
+        );
+        assert_counters(&fixture, "", "");
+        assert_eq!(fs::read(&seed).expect("read resume tape"), admitted);
+        assert!(!Path::new(&destination).exists(), "refusal created a tape");
+    }
+
+    fn tape_lines(bytes: &[u8]) -> Vec<Value> {
+        std::str::from_utf8(bytes)
+            .expect("UTF-8 tape")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one tape entry per line"))
+            .collect()
+    }
+
+    fn assert_mcp_tape_phases(entries: &[Value]) {
+        let phases: Vec<_> = entries
+            .iter()
+            .filter(|line| line["type"] == "run_event" && line["event"]["server"] == "tape_probe")
+            .map(|line| {
+                (
+                    line["phase"].as_str().expect("tape phase"),
+                    line["event"]["type"].as_str().expect("MCP event type"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            phases,
+            [
+                ("before", "mcp_server_starting"),
+                ("before", "mcp_server_handshaked"),
+                ("after", "mcp_server_shutting_down"),
+                ("after", "mcp_server_exited"),
+            ]
+        );
+    }
+
+    fn assert_mcp_lifecycle(events: &[Value]) {
+        let types: Vec<_> = events
+            .iter()
+            .map(|line| line["event"]["type"].as_str().expect("event type"))
+            .collect();
+        assert!(
+            types.starts_with(&[
+                "mcp_server_starting",
+                "mcp_server_handshaked",
+                "run_started"
+            ]),
+            "{types:?}"
+        );
+        assert!(
+            types.ends_with(&[
+                "run_finished",
+                "mcp_server_shutting_down",
+                "mcp_server_exited"
+            ]),
+            "{types:?}"
+        );
+    }
+
+    fn assert_identity_refused(output: &Output) {
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            output.stdout.is_empty(),
+            "preflight emitted an event: {output:?}"
+        );
+        let stderr = std::str::from_utf8(&output.stderr).expect("UTF-8 stderr");
+        assert!(
+            stderr.contains("recording") && stderr.contains("policy"),
+            "{stderr}"
+        );
+    }
+
+    fn assert_policy_change_refused(
+        fixture: &Fixture,
+        tape: &str,
+        inherited: Option<&str>,
+        child: Option<&str>,
+    ) {
+        let entry = fs::read(fixture.script()).expect("read entry script");
+        let original = fs::read(tape).expect("read recording");
+        assert_mcp_tape_phases(&tape_lines(&original));
+        assert_counters(fixture, "started\n", "recorded-tail\n");
+        write_policy(fixture, &email_policy(inherited), &email_policy(child));
+        assert_eq!(
+            fs::read(fixture.script()).expect("read entry script"),
+            entry
+        );
+        clear_counters(fixture);
+        let destination = fixture.file("refused.ndjson");
+
+        let replay = orno()
+            .args(["replay", tape])
+            .output()
+            .expect("strict replay");
+        let resume = orno_with_dummy_transport()
+            .args([
+                "run",
+                &fixture.script(),
+                "--resume",
+                tape,
+                "--record",
+                &destination,
+            ])
+            .output()
+            .expect("resume");
+        assert_identity_refused(&replay);
+        assert_identity_refused(&resume);
+        assert_counters(fixture, "", "");
+        assert_eq!(fs::read(tape).expect("read resume tape"), original);
+        assert!(!Path::new(&destination).exists(), "refusal created a tape");
+    }
+
+    #[test]
+    fn imported_inherited_policy_change_refuses_strict_replay_and_resume() {
+        let fixture = policy_fixture(Some("redact"), None);
+        let (_, tape) = recorded(&fixture, "run.ndjson");
+        assert_policy_change_refused(&fixture, &tape, Some("block"), None);
+    }
+
+    #[test]
+    fn imported_transitive_child_policy_change_refuses_strict_replay_and_resume() {
+        let fixture = policy_fixture(Some("redact"), Some("redact"));
+        let (_, tape) = recorded(&fixture, "run.ndjson");
+        assert_policy_change_refused(&fixture, &tape, Some("redact"), Some("block"));
+    }
+
+    fn legacy_tape(fixture: &Fixture, tape: &str) -> String {
+        let raw = fs::read_to_string(tape).expect("read recording");
+        let (header, entries) = raw.split_once('\n').expect("tape lines");
+        let header: Value = serde_json::from_str(header).expect("header");
+        let legacy_header = json!({
+            "type": header["type"], "format_version": header["format_version"],
+            "script": header["script"], "run_id": header["run_id"],
+            "clock_ms": header["clock_ms"], "env": header["env"],
+        });
+        let legacy = fixture.file("legacy.ndjson");
+        fs::write(&legacy, format!("{legacy_header}\n{entries}")).expect("write legacy tape");
+        legacy
+    }
+
+    fn scripted(fixture: &Fixture, replies: &Value) -> Command {
+        require_test_transport();
+        let path = fixture.file("responses.json");
+        fs::write(&path, replies.to_string()).expect("write scripted replies");
+        let mut command = orno();
+        command
+            .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+            .env("ORNO_TEST_SCRIPTED_TAPE", path);
+        command
+    }
+
+    #[test]
+    fn legacy_header_replays_and_resumes_with_all_policies_off() {
+        let fixture = policy_fixture(None, None);
+        let (original, tape) = recorded(&fixture, "run.ndjson");
+        let legacy = legacy_tape(&fixture, &tape);
+        let entries = tape_lines(&fs::read(&tape).expect("read recording"));
+        assert!(entries[0].get("policy_digest").is_none());
+        clear_counters(&fixture);
+
+        let replay = orno().args(["replay", &legacy]).assert().success();
+        assert_eq!(stream(&replay.get_output().stdout), original);
+        assert_counters(&fixture, "", "");
+
+        let resume = scripted(&fixture, &json!([]))
+            .args(["run", &fixture.script(), "--resume", &legacy])
+            .assert()
+            .success();
+        assert_eq!(stream(&resume.get_output().stdout), original);
+        assert_counters(&fixture, "started\n", "");
+    }
+
+    #[test]
+    fn legacy_header_refuses_a_configured_policy() {
+        let fixture = policy_fixture(None, None);
+        let (_, tape) = recorded(&fixture, "run.ndjson");
+        let legacy = legacy_tape(&fixture, &tape);
+        assert_policy_change_refused(&fixture, &legacy, Some("redact"), None);
+    }
+
+    #[test]
+    fn configured_header_refuses_an_all_off_policy() {
+        let fixture = policy_fixture(Some("redact"), None);
+        let (_, tape) = recorded(&fixture, "run.ndjson");
+        assert_policy_change_refused(&fixture, &tape, None, None);
+    }
+
+    #[test]
+    fn matching_policy_resume_reuses_hits_and_runs_an_ordinary_miss_live() {
+        let fixture = policy_fixture(Some("redact"), None);
+        let (original, tape) = recorded(&fixture, "run.ndjson");
+        let original_tape = fs::read(&tape).expect("read recording");
+        let original_entries = tape_lines(&original_tape);
+        let digest = original_entries[0]["policy_digest"]
+            .as_str()
+            .expect("configured policy digest");
+        assert!(!digest.is_empty());
+        let run_id = original_entries[0]["run_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .expect("recorded run ID");
+        assert_eq!(run_finished(&original)["run_id"].as_str(), Some(run_id));
+
+        fs::write(
+            fixture.file("policy.js"),
+            r#"
+export const child = {};
+export const inherited = {pii: {fields: [], recognizers: [{action: "redact", kind: "email", id: "email"}]}};
+"#,
+        )
+        .expect("rewrite equivalent policy declarations");
+        fs::write(
+            fixture.file("payload.js"),
+            "export const tail = 'live-tail';",
+        )
+        .expect("change only the tail request");
+        clear_counters(&fixture);
+
+        let strict = orno().args(["replay", &tape]).assert().code(1);
+        let strict_events = stream(&strict.get_output().stdout);
+        assert_eq!(run_finished(&strict_events)["error"]["kind"], "replay_miss");
+        assert_eq!(run_finished(&strict_events)["error"]["node_id"], "mark#1");
+        assert_counters(&fixture, "", "");
+
+        let destination = fixture.file("resumed.ndjson");
+        let resumed = scripted(&fixture, &json!([]))
+            .env("TOKEN", "changed-fixture-token")
+            .args([
+                "run",
+                &fixture.script(),
+                "--resume",
+                &tape,
+                "--record",
+                &destination,
+            ])
+            .assert()
+            .success();
+        let resumed_events = stream(&resumed.get_output().stdout);
+        let resumed_output = &run_finished(&resumed_events)["output"];
+        let recorded_output = &run_finished(&original)["output"];
+        assert_eq!(resumed_output["first"], recorded_output["first"]);
+        assert_eq!(resumed_output["second"], recorded_output["second"]);
+        assert_eq!(resumed_output["tail"], "live-tail");
+        assert_eq!(
+            run_finished(&resumed_events)["run_id"].as_str(),
+            Some(run_id)
+        );
+        assert_counters(&fixture, "started\n", "live-tail\n");
+        let resumed_tape = tape_lines(&fs::read(&destination).expect("read resumed recording"));
+        assert_eq!(resumed_tape[0]["policy_digest"], digest);
+        assert_eq!(resumed_tape[0]["run_id"].as_str(), Some(run_id));
+        assert_eq!(fs::read(&tape).expect("read resume tape"), original_tape);
+    }
+
+    fn read_validated_budget_tape(tape: &str) -> (String, usize, Value) {
+        let raw = fs::read_to_string(tape).expect("read budget recording");
+        let entries = tape_lines(raw.as_bytes());
+        assert_mcp_tape_phases(&entries);
+        let (index, call) = entries
+            .into_iter()
+            .enumerate()
+            .find(|(_, line)| line["type"] == "call" && line["node_id"] == "parent#1")
+            .expect("recorded first agent call");
+        assert_eq!(
+            call["usage"],
+            json!({"tokens": 7, "input_tokens": 4, "output_tokens": 3, "cost_usd": 1.0})
+        );
+        (raw, index, call)
+    }
+
+    fn write_first_call_over_budget(raw: &str, index: usize, mut call: Value, path: &str) {
+        // Event and JS result costs still say $1. Only CallUsage now exceeds the $3 run budget.
+        call["usage"]["cost_usd"] = json!(4.0);
+        let amended_line = call.to_string();
+        let mut lines: Vec<_> = raw.lines().collect();
+        lines[index] = &amended_line;
+        fs::write(path, lines.join("\n") + "\n").expect("write changed usage tape");
+    }
+
+    #[test]
+    fn configured_offline_replay_reemits_events_and_charges_recorded_spend() {
+        let fixture = policy_fixture(Some("redact"), None);
+        let tape = fixture.file("budget.ndjson");
+        let scripted_response = json!({
+            "content": "a fixture reply", "finish_reason": "stop",
+            "usage": {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7},
+        });
+        let live = scripted(&fixture, &json!([scripted_response, scripted_response]))
+            .args(["run", &fixture.script(), "--record", &tape])
+            .assert()
+            .success();
+        let original = stream(&live.get_output().stdout);
+        assert_mcp_lifecycle(&original);
+        assert_counters(&fixture, "started\n", "recorded-tail\n");
+        let (raw, first_agent, call) = read_validated_budget_tape(&tape);
+        clear_counters(&fixture);
+
+        let replay = orno()
+            .env_remove("TOKEN")
+            .args(["replay", &tape])
+            .assert()
+            .success();
+        let replayed = stream(&replay.get_output().stdout);
+        assert_mcp_lifecycle(&replayed);
+        assert_eq!(replayed, original);
+        assert_counters(&fixture, "", "");
+
+        let amended_tape = fixture.file("amended-budget.ndjson");
+        write_first_call_over_budget(&raw, first_agent, call, &amended_tape);
+        let amended = orno()
+            .env_remove("TOKEN")
+            .args(["replay", &amended_tape])
+            .assert()
+            .code(1);
+        let charged = stream(&amended.get_output().stdout);
+        assert_mcp_lifecycle(&charged);
+        let end = run_finished(&charged);
+        assert_eq!(end["error"]["kind"], "budget_exceeded");
+        assert_eq!(end["error"]["budget_kind"], "cost");
+        let node_starts: Vec<_> = charged
+            .iter()
+            .map(|envelope| &envelope["event"])
+            .filter(|event| event["type"] == "node_started")
+            .map(|event| event["node_id"].as_str().expect("node ID"))
+            .collect();
+        assert_eq!(node_starts, ["parent#1"]);
+        let first_finished = original
+            .iter()
+            .map(|envelope| &envelope["event"])
+            .position(|event| event["type"] == "node_finished" && event["node_id"] == "parent#1")
+            .expect("first agent finished");
+        assert_eq!(charged[..=first_finished], original[..=first_finished]);
+        assert_counters(&fixture, "", "");
+    }
 }

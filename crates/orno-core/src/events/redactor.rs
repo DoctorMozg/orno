@@ -20,6 +20,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use serde_json::Value;
 
+use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
+
 use super::{truncate_excerpt, truncate_tail};
 
 /// Derived patterns (embedded base64, per-line, escaped forms) shorter
@@ -67,6 +70,52 @@ fn lower_hex(bytes: &[u8]) -> String {
 }
 
 impl Redactor {
+    /// Protect a complete JSON value before any caller formats or caps it.
+    /// Return false for a blocked boundary; the value then remains intact.
+    pub fn protect_json(
+        &self,
+        value: &mut Value,
+        policy: &ResolvedMiddleware,
+        boundary: Boundary<'_>,
+    ) -> bool {
+        if policy.pii.is_some() {
+            let decision = privacy::apply(Payload::Json(value), boundary, policy, Some(self));
+            if let Disposition::Blocked(reason) = decision.disposition {
+                tracing::debug!(?reason, "privacy protected a host value");
+                return false;
+            }
+            return true;
+        }
+        if self.is_noop() {
+            return true;
+        }
+        if matches!(boundary, Boundary::Content) {
+            self.redact_json(value);
+            return true;
+        }
+        let mut clean = value.clone();
+        self.redact_json(&mut clean);
+        if clean == *value {
+            return true;
+        }
+        match boundary {
+            Boundary::Identity => return false,
+            Boundary::Structured {
+                protected,
+                is_valid,
+            } if !is_valid(&clean)
+                || protected
+                    .iter()
+                    .any(|path| value.pointer(path) != clean.pointer(path)) =>
+            {
+                return false;
+            },
+            _ => {},
+        }
+        *value = clean;
+        true
+    }
+
     /// Build a redactor from the run's secret values. Duplicate
     /// values collapse to one entry; empty values are dropped because a
     /// zero-width match would corrupt every position in the haystack.

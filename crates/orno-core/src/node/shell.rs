@@ -55,6 +55,7 @@ pub struct ShellExecutor {
     /// The run's secret redactor; captured output is redacted before it
     /// is bounded so a secret straddling the cap cannot leak a prefix.
     redactor: Arc<Redactor>,
+    private_capture: bool,
     /// Wraps requests that carry a `sandbox`. `None` makes such a request
     /// fail instead of running unconfined.
     bwrap: Option<Arc<Bwrap>>,
@@ -77,6 +78,7 @@ impl Default for ShellExecutor {
             cap: DEFAULT_MAX_NODE_OUTPUT_BYTES,
             sink: Arc::new(crate::events::InMemorySink::new()),
             redactor: Arc::new(Redactor::default()),
+            private_capture: false,
             bwrap: None,
         }
     }
@@ -92,6 +94,7 @@ impl ShellExecutor {
             cap,
             sink,
             redactor,
+            private_capture: false,
             bwrap: None,
         }
     }
@@ -103,10 +106,26 @@ impl ShellExecutor {
         self
     }
 
+    /// Keep the complete original streams for the host boundary and omit
+    /// incomplete or undecodable content as soon as capture ends.
+    #[must_use]
+    pub fn with_private_capture(mut self, enabled: bool) -> Self {
+        self.private_capture = enabled;
+        self
+    }
+
     /// Redact one captured stream. Only output that overflowed the cap is
     /// bounded, so a lossy-decoded but complete capture is never cut
     /// without a matching `NodeOutputTruncated`.
     fn finish_stream(&self, buf: &[u8], total: usize) -> String {
+        if self.private_capture {
+            if total > self.cap {
+                return "[output omitted: incomplete capture]".to_string();
+            }
+            return std::str::from_utf8(buf)
+                .unwrap_or("[output omitted: invalid UTF-8]")
+                .to_string();
+        }
         let text = String::from_utf8_lossy(buf);
         if total > self.cap {
             self.redactor.redact_capped(&text, self.cap)

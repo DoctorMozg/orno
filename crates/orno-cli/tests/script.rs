@@ -3,6 +3,7 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
 use predicates::str::contains;
+use serde_json::Value;
 
 const FIXTURES: &str = "tests/fixtures/js";
 
@@ -54,8 +55,7 @@ fn plan_never_prints_secret_values_and_keeps_stdout_pure_json() {
     for leaked in ["super-secret-gateway", "super-secret-repo"] {
         assert!(!stdout.contains(leaked) && !stderr.contains(leaked));
     }
-    serde_json::from_str::<serde_json::Value>(&stdout)
-        .expect("stdout is exactly one JSON document");
+    serde_json::from_str::<Value>(&stdout).expect("stdout is exactly one JSON document");
     // console.info in plan() goes to the stderr tracing stream.
     assert!(stderr.contains("planning ticket"), "{stderr}");
     assert!(stderr.contains("\"js.level\":\"info\""), "{stderr}");
@@ -276,7 +276,6 @@ fn orno_with_dummy_transport() -> Command {
 /// A script with a spec of one dummy agent, the given commands and `body` as
 /// `run()`; kept in a tempdir the caller holds on to.
 fn script_file(commands: &str, body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
-    let dir = tempfile::tempdir().expect("tempdir");
     let source = format!(
         r#"
 export const secrets = ["TOKEN"];
@@ -296,12 +295,17 @@ export function plan() {{
 export async function run(ctx) {{ {body} }}
 "#
     );
-    let path = dir.path().join("pipeline.js");
+    write_script("pipeline.js", &source)
+}
+
+fn write_script(name: &str, source: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(name);
     std::fs::write(&path, source).expect("write script");
     (dir, path)
 }
 
-fn envelopes(stdout: &[u8]) -> Vec<serde_json::Value> {
+fn envelopes(stdout: &[u8]) -> Vec<Value> {
     String::from_utf8(stdout.to_vec())
         .expect("utf8")
         .lines()
@@ -309,7 +313,7 @@ fn envelopes(stdout: &[u8]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn last_event(envelopes: &[serde_json::Value]) -> &serde_json::Value {
+fn last_event(envelopes: &[Value]) -> &Value {
     &envelopes.last().expect("some events")["event"]
 }
 
@@ -452,5 +456,401 @@ fn sigint_ends_a_script_run_with_130_and_a_closing_event() {
     assert!(
         seen.contains(r#""type":"run_finished""#) && seen.contains("<interrupted>"),
         "{seen}"
+    );
+}
+
+const CONSOLE_FIELD_RULE: &str =
+    r#"{ fields: [{ id: "private-field", pointer: "/private_value", action: "redact" }] }"#;
+
+const CONSOLE_SCRIPT: &str = r#"
+function logWithObject(log, stage, tail) {
+  const value = { sibling: `safe-${stage}`, private_value: `opaque-orchid-${stage}` };
+  log(stage, value, tail);
+  value.sibling = "changed-after-console";
+}
+logWithObject(console.debug, "load-first", false);
+logWithObject(console.log, "load-second", 17);
+export function plan() {
+  logWithObject(console.warn, "plan", null);
+  return { budget: { max_agent_calls: 1, timeout_secs: 60 }, middleware: { pii: CONSOLE_PII } };
+}
+export async function run() {
+  logWithObject(console.error, "run-first", "tail");
+  await Promise.resolve();
+  logWithObject(console.info, "run-second", [1, 2]);
+}
+"#;
+
+const CONSOLE_LINES: [(&str, &str, &str, &str); 5] = [
+    ("load-first", "debug", "DEBUG", "false"),
+    ("load-second", "log", "INFO", "17"),
+    ("plan", "warn", "WARN", "null"),
+    ("run-first", "error", "ERROR", "tail"),
+    ("run-second", "info", "INFO", "[1,2]"),
+];
+
+fn traced_script(subcommand: &str, path: &std::path::Path) -> Command {
+    let mut command = orno();
+    command
+        .env("RUST_LOG", "debug")
+        .env_remove("ORNO_TEST_LLM_TRANSPORT")
+        .arg(subcommand)
+        .arg(path);
+    command
+}
+
+fn console_rows(stderr: &str) -> Vec<Value> {
+    stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row["fields"]["js.level"].is_string())
+        .collect()
+}
+
+#[test]
+fn console_sanitizes_structured_arguments_at_load_plan_and_run() {
+    let source = CONSOLE_SCRIPT.replace("CONSOLE_PII", CONSOLE_FIELD_RULE);
+    let (_dir, path) = write_script("pipeline.js", &source);
+    for (subcommand, expected_count) in [("plan", 3), ("run", 5)] {
+        let result = traced_script(subcommand, &path).assert().success();
+        let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+        let stdout = String::from_utf8_lossy(&result.get_output().stdout);
+        assert!(!stderr.contains("opaque-orchid-"), "{subcommand}: {stderr}");
+        assert!(!stdout.contains("opaque-orchid-"), "{subcommand}: {stdout}");
+        let rows = console_rows(&stderr);
+        assert_eq!(rows.len(), expected_count, "{subcommand}: {stderr}");
+        for (row, (stage, js_level, level, tail)) in rows.iter().zip(CONSOLE_LINES) {
+            assert_eq!(row["level"], level, "{row}");
+            assert_eq!(row["fields"]["js.level"], js_level, "{row}");
+            let message = row["fields"]["message"].as_str().expect("console message");
+            let object = message
+                .strip_prefix(&format!("{stage} "))
+                .and_then(|args| args.strip_suffix(&format!(" {tail}")))
+                .expect("console arguments in order");
+            let object: Value = serde_json::from_str(object).expect("object argument is JSON");
+            let sibling = format!("safe-{stage}");
+            assert_eq!(object["sibling"], sibling);
+            assert_eq!(object["private_value"], "[REDACTED:FIELD]");
+            assert!(!stdout.contains(&sibling), "{subcommand}: {stdout}");
+        }
+    }
+}
+
+#[test]
+fn console_preserves_rendering_levels_and_order_with_privacy_disabled() {
+    let source = CONSOLE_SCRIPT.replace("CONSOLE_PII", "false");
+    let (_dir, path) = write_script("pipeline.js", &source);
+    for (subcommand, expected_count) in [("plan", 3), ("run", 5)] {
+        let result = traced_script(subcommand, &path).assert().success();
+        let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+        let stdout = String::from_utf8_lossy(&result.get_output().stdout);
+        assert!(!stdout.contains("opaque-orchid-"), "{subcommand}: {stdout}");
+        let rows = console_rows(&stderr);
+        assert_eq!(rows.len(), expected_count, "{subcommand}: {stderr}");
+        for (row, (stage, js_level, level, tail)) in rows.iter().zip(CONSOLE_LINES) {
+            assert_eq!(row["level"], level, "{row}");
+            assert_eq!(row["fields"]["js.level"], js_level, "{row}");
+            let canary = format!("opaque-orchid-{stage}");
+            let sibling = format!("safe-{stage}");
+            let expected =
+                format!(r#"{stage} {{"sibling":"{sibling}","private_value":"{canary}"}} {tail}"#);
+            assert_eq!(row["fields"]["message"], expected, "{row}");
+            assert_eq!(stderr.matches(canary.as_str()).count(), 1, "{stderr}");
+            assert!(!stdout.contains(&sibling), "{subcommand}: {stdout}");
+        }
+    }
+}
+
+#[test]
+fn console_masks_declared_secrets_with_privacy_disabled() {
+    let secret = "opaque-declared-console-secret";
+    let source = format!("export const secrets = ['ORNO_CONSOLE_SECRET'];\n{CONSOLE_SCRIPT}")
+        .replace("CONSOLE_PII", "false")
+        .replace("opaque-orchid-${stage}", secret);
+    let (_dir, path) = write_script("pipeline.js", &source);
+    for (subcommand, expected_count) in [("plan", 3), ("run", 5)] {
+        let result = traced_script(subcommand, &path)
+            .env("ORNO_CONSOLE_SECRET", secret)
+            .assert()
+            .success();
+        let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+        assert!(!stderr.contains(secret), "{subcommand}: {stderr}");
+        let rows = console_rows(&stderr);
+        assert_eq!(rows.len(), expected_count, "{subcommand}: {stderr}");
+        for (row, (stage, _, _, _)) in rows.iter().zip(CONSOLE_LINES) {
+            let message = row["fields"]["message"].as_str().expect("console message");
+            assert!(message.contains(&format!("safe-{stage}")), "{row}");
+            assert!(message.contains("***"), "{row}");
+        }
+    }
+}
+
+#[test]
+fn console_uses_metadata_for_uninspectable_values_under_privacy() {
+    let omission = "[console argument omitted by privacy policy]";
+    let source = r#"
+function logCyclic(log, stage) {
+  const cyclic = {
+    private_value: `opaque-cyclic-console-${stage}`,
+    toString() { return this.private_value; },
+  };
+  cyclic.self = cyclic;
+  log(`visible-cyclic-${stage}`, cyclic);
+}
+logCyclic(console.debug, "load");
+export function plan() {
+  logCyclic(console.warn, "plan");
+  return { budget: { max_agent_calls: 1, timeout_secs: 60 }, middleware: { pii: CONSOLE_PII } };
+}
+export async function run() { logCyclic(console.error, "run"); }
+"#;
+    let phases = [
+        ("load", "debug", "DEBUG"),
+        ("plan", "warn", "WARN"),
+        ("run", "error", "ERROR"),
+    ];
+    for (settings, raw_count) in [(CONSOLE_FIELD_RULE, 0), ("false", 1)] {
+        let (_dir, path) = write_script("pipeline.js", &source.replace("CONSOLE_PII", settings));
+        let result = traced_script("run", &path).assert().success();
+        let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+        let stdout = String::from_utf8_lossy(&result.get_output().stdout);
+        for marker in ["opaque-cyclic-console-", "visible-cyclic-", omission] {
+            assert!(!stdout.contains(marker), "{stdout}");
+        }
+        let rows = console_rows(&stderr);
+        assert_eq!(rows.len(), phases.len(), "{stderr}");
+        for (row, (stage, js_level, level)) in rows.iter().zip(phases) {
+            let canary = format!("opaque-cyclic-console-{stage}");
+            let argument = if raw_count == 0 { omission } else { &canary };
+            assert_eq!(row["level"], level, "{row}");
+            assert_eq!(row["fields"]["js.level"], js_level, "{row}");
+            assert_eq!(
+                row["fields"]["message"],
+                format!("visible-cyclic-{stage} {argument}"),
+                "{row}"
+            );
+            assert_eq!(
+                stderr.matches(canary.as_str()).count(),
+                raw_count,
+                "{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn console_unresolved_policy_keeps_startup_path_and_payload_private() {
+    let (_dir, path) = write_script(
+        "opaque-unresolved-entry.js",
+        r#"
+export const env = ["ORNO_CONSOLE_REQUIRED_INPUT"];
+console.debug("opaque-unresolved-payload");
+export function plan() { return { budget: { max_agent_calls: 1, timeout_secs: 60 } }; }
+export async function run() {}
+"#,
+    );
+    traced_script("plan", &path)
+        .env_remove("ORNO_CONSOLE_REQUIRED_INPUT")
+        .assert()
+        .code(1)
+        .stderr(contains("ORNO_CONSOLE_REQUIRED_INPUT").and(contains("no value")))
+        .stderr(contains("opaque-unresolved-entry").not())
+        .stderr(contains("opaque-unresolved-payload").not());
+    traced_script("plan", &path)
+        .env("ORNO_CONSOLE_REQUIRED_INPUT", "ready")
+        .assert()
+        .success()
+        .stderr(contains("pipeline module loaded").and(contains("opaque-unresolved-entry.js")))
+        .stderr(contains("opaque-unresolved-payload").count(1));
+}
+
+#[test]
+fn console_withholds_load_and_plan_messages_when_tape_admission_fails() {
+    let (dir, path) = write_script(
+        "staged-entry@example.test.js",
+        r#"
+export const env = ["ORNO_CONSOLE_TAPE_INPUT"];
+console.debug("waiting-load-console");
+export function plan(ctx) {
+  console.warn("waiting-plan-console", ctx.env.ORNO_CONSOLE_TAPE_INPUT);
+  return {
+    budget: { max_agent_calls: 1, timeout_secs: 60 },
+    middleware: { pii: { recognizers: [{ id: "email", kind: "email", action: "redact" }] } },
+  };
+}
+export async function run() { console.info("waiting-run-console"); }
+"#,
+    );
+    let tape = dir.path().join("blocked.ndjson");
+    let seed = dir.path().join("admissible.ndjson");
+    let email = "staged-console@example.test";
+    traced_script("run", &path)
+        .env("ORNO_CONSOLE_TAPE_INPUT", "admissible-console-input")
+        .arg("--record")
+        .arg(&seed)
+        .assert()
+        .success();
+    let original_tape = std::fs::read(&seed).expect("read admissible tape");
+    for (flag, tape_path) in [("--record", &tape), ("--resume", &seed)] {
+        traced_script("run", &path)
+            .env("ORNO_CONSOLE_TAPE_INPUT", email)
+            .arg(flag)
+            .arg(tape_path)
+            .assert()
+            .code(1)
+            .stdout(predicates::str::is_empty())
+            .stderr(contains("ORNO_CONSOLE_TAPE_INPUT"))
+            .stderr(contains("\"js.level\"").not())
+            .stderr(contains("waiting-load-console").not())
+            .stderr(contains("waiting-plan-console").not())
+            .stderr(contains("waiting-run-console").not())
+            .stderr(contains("staged-entry@example.test").not())
+            .stderr(contains(email).not());
+        assert!(!tape.exists());
+        assert_eq!(
+            std::fs::read(&seed).expect("read admissible tape"),
+            original_tape
+        );
+    }
+    traced_script("run", &path)
+        .env("ORNO_CONSOLE_TAPE_INPUT", email)
+        .assert()
+        .success()
+        .stderr(contains("waiting-load-console"))
+        .stderr(contains("waiting-plan-console"))
+        .stderr(contains("waiting-run-console"))
+        .stderr(contains("staged-entry@example.test").not())
+        .stderr(contains(email).not());
+}
+
+#[test]
+fn run_sanitizes_final_output_and_progress_before_display() {
+    let safe_label = "job [REDACTED:EMAIL]";
+    let (_dir, path) = write_script(
+        "pipeline.js",
+        r#"
+export function plan() {
+  return {
+    budget: { max_agent_calls: 1, max_cmd_calls: 1, timeout_secs: 60 },
+    middleware: { pii: {
+      fields: [{ id: "run-output", pointer: "/private_value", action: "redact" }],
+      recognizers: [{ id: "progress-email", kind: "email", action: "redact" }],
+    } },
+    commands: { show: { argv: ["echo", "usable-command"] } },
+  };
+}
+export async function run(ctx) {
+  await ctx.cmd.show([], { phase: "safe-stage", label: "job opaque-progress@example.test" });
+  return { private_value: "opaque-final-output", sibling: "visible-final-output" };
+}
+"#,
+    );
+    // The 24-byte cap cuts the raw label within the email, before its domain suffix.
+    let result = traced_script("run", &path)
+        .args(["--progress", "--stderr-tail-bytes", "24"])
+        .assert()
+        .success()
+        .stderr(contains(format!(
+            "progress [safe-stage] started {safe_label}\n"
+        )))
+        .stderr(contains(format!(
+            "progress [safe-stage] finished {safe_label}\n"
+        )))
+        .stderr(contains("opaque-progress").not())
+        .stderr(contains("opaque-final-output").not())
+        .stdout(contains("opaque-progress").not())
+        .stdout(contains("opaque-final-output").not());
+    let events = envelopes(&result.get_output().stdout);
+    for kind in ["node_started", "node_finished"] {
+        let event = events
+            .iter()
+            .map(|row| &row["event"])
+            .find(|event| event["type"] == kind && event["node_id"] == "show#1")
+            .expect("command lifecycle event");
+        assert_eq!(event["label"], safe_label);
+        assert_eq!(event["phase"], "safe-stage");
+    }
+    let output = &last_event(&events)["output"];
+    assert_eq!(output["private_value"], "[REDACTED:FIELD]");
+    assert_eq!(output["sibling"], "visible-final-output");
+}
+
+#[test]
+fn run_sanitizes_failed_command_stderr_before_taking_its_tail() {
+    let (_dir, path) = write_script(
+        "pipeline.js",
+        r#"
+export function plan() {
+  return {
+    budget: { max_agent_calls: 1, max_cmd_calls: 1, timeout_secs: 60 },
+    middleware: { pii: { recognizers: [{ id: "email", kind: "email", action: "redact" }] } },
+    commands: { fail: { argv: ["sh", "-c",
+      "printf 'long-safe-prefix %s@%s tail-ok' 'opaque-shell-local' 'tail-fragment.invalid' >&2; exit 23"
+    ] } },
+  };
+}
+export async function run(ctx) {
+  const result = await ctx.cmd.fail();
+  return result.exit_code === 23 && result.stderr === "long-safe-prefix [REDACTED:EMAIL] tail-ok";
+}
+"#,
+    );
+    // A tail taken from the raw stderr starts inside the email and has no `@`.
+    let result = traced_script("run", &path)
+        .args(["--stderr-tail-bytes", "28"])
+        .assert()
+        .success()
+        .stdout(contains("fragment.invalid").not())
+        .stderr(contains("fragment.invalid").not());
+    let events = envelopes(&result.get_output().stdout);
+    let node = events
+        .iter()
+        .map(|row| &row["event"])
+        .find(|event| event["type"] == "node_finished" && event["node_id"] == "fail#1")
+        .expect("failed command event");
+    assert_eq!(node["ok"], false);
+    assert_eq!(node["failure"]["kind"], "node_payload_failure");
+    assert_eq!(node["failure"]["exit_code"], 23);
+    assert_eq!(node["failure"]["stderr_tail"], "… [REDACTED:EMAIL] tail-ok");
+    assert_eq!(last_event(&events)["output"], true);
+}
+
+#[test]
+fn run_sanitizes_uncaught_exception_in_terminal_and_events() {
+    let (_dir, path) = write_script(
+        "pipeline.js",
+        r#"
+export function plan() {
+  return {
+    budget: { max_agent_calls: 1, timeout_secs: 60 },
+    middleware: { pii: { recognizers: [{ id: "email", kind: "email", action: "redact" }] } },
+  };
+}
+export async function run() {
+  const error = new Error("stage failed for opaque-exception@example.test");
+  error.stack = "pipeline frame for opaque-stack@example.test";
+  throw error;
+}
+"#,
+    );
+    let result = traced_script("run", &path)
+        .assert()
+        .code(1)
+        .stderr(contains(
+            "run failed: run() threw: stage failed for [REDACTED:EMAIL]",
+        ))
+        .stderr(contains("opaque-exception").not())
+        .stderr(contains("opaque-stack").not())
+        .stdout(contains("opaque-exception").not())
+        .stdout(contains("opaque-stack").not());
+    let events = envelopes(&result.get_output().stdout);
+    let end = last_event(&events);
+    assert_eq!(end["type"], "run_finished");
+    assert_eq!(end["ok"], false);
+    assert_eq!(end["error"]["kind"], "exception");
+    assert_eq!(end["error"]["message"], "stage failed for [REDACTED:EMAIL]");
+    assert_eq!(
+        end["error"]["stack_tail"],
+        "pipeline frame for [REDACTED:EMAIL]"
     );
 }
