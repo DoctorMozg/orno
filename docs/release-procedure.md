@@ -45,6 +45,14 @@ Before the first PyPI release, configure a pending Trusted Publisher for the pro
 
 The `publish-pypi` job collects the wheels after all three native smoke tests pass. If the upload stops midway, rerun the publish job. It checks the checksums of wheels already on PyPI before uploading the missing ones. A release with publishing disabled still produces the wheel artifacts.
 
+To rebuild wheels for a published release after a workflow fix, run the release
+workflow from `master` with the existing tag. It uses the source and native
+archives from that tag and publishes wheels once they pass the native tests.
+
+```bash
+gh workflow run release.yml --ref master -f tag=v<X.Y.Z>
+```
+
 ## Move the major tag (`@v0`, `@v1`, …)
 
 The `update-major-tag` job re-points `v<MAJOR>` at the new release, so consumers using `uses: DoctorMozg/orno@v0` follow forward. This runs only after `publish-release` and only on stable tags (the `if: !contains(github.ref, '-')` guard skips pre-releases). The job is serialized via a `concurrency:` group on `github.ref` — two overlapping releases cannot race on the force-push.
