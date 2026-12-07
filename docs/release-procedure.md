@@ -18,7 +18,7 @@ This page is the operator-facing checklist for cutting an orno release. The rele
    git push origin v<X.Y.Z>
    ```
    Pre-release? Use `v<X.Y.Z>-rc.1` (or similar `-` suffix). The release workflow auto-detects pre-releases via `contains(github.ref, '-')`.
-   Match the tag to `workspace.package.version` in the root `Cargo.toml`. Use that same version in `npm/orno/package.json`, its four optional dependencies, and the npm lockfile. Give the top `CHANGELOG.md` heading the release date (`## X.Y.Z - YYYY-MM-DD`); the release and PyPI jobs fail without it. Also bump the pinned version in the README install command and examples to the new tag.
+   Match the tag to `workspace.package.version` in the root `Cargo.toml`. Use that same version in `npm/orno/package.json`, its four optional dependencies, and the npm lockfile. Give the top `CHANGELOG.md` heading the release date (`## X.Y.Z - YYYY-MM-DD`); the release and PyPI jobs fail without it. Prerelease tags such as `vX.Y.Z-rc.1` skip this check. Also bump the pinned version in the README install command and examples to the new tag.
 3. **Wait for the draft release.** The `release` workflow creates the GitHub Release as a **draft** first, then runs the `upload-assets` matrix. If any platform build fails, `fail-fast: true` aborts the rest and the draft stays in place for you to triage. **Do not retry by re-tagging** — fix the source, delete the draft, retag.
 4. **Verify all assets attached.** On the draft release page, confirm:
    - `orno-v<X.Y.Z>-x86_64-unknown-linux-gnu.tar.gz` (+ `.sha256`)
