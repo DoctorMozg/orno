@@ -11,14 +11,15 @@
   <img src="https://img.shields.io/badge/rust-1.95%2B-orange?logo=rust" alt="Rust 1.95+" />
 </p>
 
-One bad prompt and an agent loop in CI will burn a weekend of tokens, hit endpoints it had no business reaching, and leave you nothing to audit afterwards. orno wraps the loop in a runtime contract you declare in a JavaScript pipeline (iterations, tool surface, effects, resources) and stops the agent the moment it tries to step outside.
+Agent runs that nobody watches need more than a good prompt. orno turns the workflow into a JavaScript program: `plan()` declares the contract (agents and their models, tools, effects, budgets), `run(ctx)` makes the calls, and orno enforces the contract at runtime and records every call. Run it in CI, from a cron job, as an offline test, or from a Node or Python app.
 
 ## Why orno
 
-- **The contract is data.** `plan()` returns the limits as a plain object, orno validates it before anything runs and enforces it at runtime. No policy library to keep in sync, and no place for the script to quietly disable the limits.
-- **One binary, one JS file.** There's no server, database or scheduler to babysit. Drop the binary on a runner and call it.
-- **Two streams, no parser.** NDJSON events go to stdout and tracing JSON to stderr. Pipe stdout into `jq`, Splunk, or Datadog as-is. The streams never cross.
-- **A GitHub Action you pin like any other.** Put `DoctorMozg/orno@v2.3.0` in the workflow, add a secrets file alongside, done.
+- **Replay as a test.** Record a run with `--record`, then `orno replay` it with no API key and no network. Change a prompt and the first call that no longer matches fails with `replay_miss`. Replay never falls back to a live call.
+- **Resume, don't rerun.** A crashed or killed run leaves a usable recording. `--resume` answers the finished calls from it and goes live at the first miss, so you pay only for the rest.
+- **Parallel coders, verified merges.** `ctx.worktree.create` gives each agent its own git worktree, and `ctx.merge` lands branches one at a time after a verify command passes.
+- **The contract is data.** `plan()` returns the limits as a plain object. orno validates it before anything runs and enforces it on every call, and the script has no way to switch it off.
+- **One binary, your choice of model.** OpenAI, Anthropic, Ollama or OpenRouter, picked per agent. No server, database or scheduler. NDJSON events on stdout, tracing JSON on stderr. Use the GitHub Action (`DoctorMozg/orno@v2.3.0`), any other CI, a systemd timer, or the [Python and Node.js SDKs](#call-orno-from-python-or-nodejs).
 
 ## The five strictness dimensions
 
@@ -160,6 +161,7 @@ A pipeline is one JavaScript file. `plan()` returns the spec: a run `budget`, na
 - **`orno replay <recording.ndjson>`**: re-execute a run recorded with `--record`. No live LLM calls, no network, no MCP servers, no commands.
 - **`orno validate <pipeline.js>`**: evaluate `plan()` and validate the full policy surface (tool names, agent and MCP references, budget fields).
 - **`orno plan <pipeline.js>`**: static preview. No LLM or network. Prints the validated spec as JSON, with secrets as handles.
+- **`orno draft <goal> --provider <provider> --model <model> --output <path.js>`**: ask a model for a pipeline. Only a draft whose `plan()` validates is written; `run()` is not checked, so review it before you run the draft.
 - **`orno types`**: print the TypeScript declarations (`orno.d.ts`) for pipeline scripts.
 - **`orno schema`**: print the JSON Schema of the spec `plan()` returns. Used to regenerate `schemas/pipeline.schema.json`.
 - **`orno completions <shell>`**: emit shell completions (bash, zsh, fish, elvish, powershell).
