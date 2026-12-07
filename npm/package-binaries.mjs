@@ -12,8 +12,10 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
+// Linux binaries are static musl builds, so they carry no libc selector.
 const releaseTargets = [
-  { target: "x86_64-unknown-linux-gnu", os: "linux", cpu: "x64", libc: ["glibc"] },
+  { target: "x86_64-unknown-linux-musl", os: "linux", cpu: "x64" },
+  { target: "aarch64-unknown-linux-musl", os: "linux", cpu: "arm64" },
   { target: "aarch64-apple-darwin", os: "darwin", cpu: "arm64" },
   { target: "x86_64-pc-windows-msvc", os: "win32", cpu: "x64" },
 ];
@@ -28,7 +30,7 @@ const output = resolve(outputDir);
 const temp = mkdtempSync(join(tmpdir(), "orno-platform-pack-"));
 try {
   mkdirSync(output, { recursive: true });
-  for (const { target, os, cpu, libc } of releaseTargets) {
+  for (const { target, os, cpu } of releaseTargets) {
     const name = `orno-${os}-${cpu}`;
     const stage = join(temp, name);
     mkdirSync(stage);
@@ -54,7 +56,6 @@ try {
       repository: { type: "git", url: "git+https://github.com/DoctorMozg/orno.git" },
       os: [os],
       cpu: [cpu],
-      libc,
       files: [binary],
       publishConfig: { access: "public" },
     };

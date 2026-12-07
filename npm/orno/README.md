@@ -137,6 +137,7 @@ The CLI continues to run standalone pipeline files. Recording and replay of
 those files are available through the CLI.
 
 The package uses ES modules and supports Node.js 18.19 and later. It includes
-binary dependencies for Linux x64 with glibc, macOS ARM64, and Windows x64.
+binary dependencies for Linux x64 and ARM64 (static, for glibc and musl),
+macOS ARM64, and Windows x64.
 The types require TypeScript 5.4 or later. Set `ORNO_BINARY` to use a matching
 local build.

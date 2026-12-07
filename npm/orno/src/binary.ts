@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 const require = createRequire(import.meta.url);
 const targets: Readonly<Record<string, string>> = {
   "darwin-arm64": "@doctormozg/orno-darwin-arm64",
+  "linux-arm64": "@doctormozg/orno-linux-arm64",
   "linux-x64": "@doctormozg/orno-linux-x64",
   "win32-x64": "@doctormozg/orno-win32-x64",
 };

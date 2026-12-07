@@ -1,4 +1,4 @@
-"""Build a PyPI wheel around a verified Orno release binary."""
+"""Build PyPI wheels around a verified Orno release binary, or the fallback wheel."""
 
 import argparse
 import hashlib
@@ -12,12 +12,28 @@ import tempfile
 import tomllib
 import zipfile
 from pathlib import Path
+from typing import NamedTuple
 
 PYTHON_PROJECT = Path(__file__).resolve().parent
+FALLBACK = "any"
+
+
+class Target(NamedTuple):
+    runner_platform: str | None
+    binary_name: str
+    extension: str
+
+
+# Static musl binaries run on glibc and musl alike, so each one ships under
+# a fixed manylinux tag and a musllinux tag and may be packed on any host.
+LINUX_TAGS = {
+    "x86_64-unknown-linux-musl": ("manylinux_2_17_x86_64", "musllinux_1_2_x86_64"),
+    "aarch64-unknown-linux-musl": ("manylinux_2_17_aarch64", "musllinux_1_2_aarch64"),
+}
 TARGETS = {
-    "x86_64-unknown-linux-gnu": ("linux", "orno", ".tar.gz"),
-    "aarch64-apple-darwin": ("darwin", "orno", ".tar.gz"),
-    "x86_64-pc-windows-msvc": ("win32", "orno.exe", ".zip"),
+    **{target: Target(None, "orno", ".tar.gz") for target in LINUX_TAGS},
+    "aarch64-apple-darwin": Target("darwin", "orno", ".tar.gz"),
+    "x86_64-pc-windows-msvc": Target("win32", "orno.exe", ".zip"),
 }
 
 
@@ -51,7 +67,13 @@ def extract_binary(archive: Path, executable: Path) -> None:
     executable.chmod(0o755)
 
 
-def build_wheel(executable: Path, platform_tag: str, destination: Path) -> Path:
+def build_wheel(executable: Path | None, platform_tag: str, destination: Path) -> Path:
+    # PEP 639 license files must sit inside the project, not under "..".
+    shutil.copyfile(PYTHON_PROJECT.parent / "LICENSE", PYTHON_PROJECT / "LICENSE")
+    env = {**os.environ, "ORNO_WHEEL_PLATFORM": platform_tag}
+    env.pop("ORNO_WHEEL_BINARY", None)
+    if executable is not None:
+        env["ORNO_WHEEL_BINARY"] = str(executable)
     subprocess.run(
         [
             sys.executable,
@@ -63,11 +85,7 @@ def build_wheel(executable: Path, platform_tag: str, destination: Path) -> Path:
             PYTHON_PROJECT,
         ],
         check=True,
-        env={
-            **os.environ,
-            "ORNO_WHEEL_BINARY": str(executable),
-            "ORNO_WHEEL_PLATFORM": platform_tag,
-        },
+        env=env,
     )
     wheels = list(destination.glob(f"orno-*-py3-none-{platform_tag}.whl"))
     if len(wheels) != 1:
@@ -75,20 +93,16 @@ def build_wheel(executable: Path, platform_tag: str, destination: Path) -> Path:
     return wheels[0]
 
 
-def linux_platform_tag(wheel: Path) -> str:
-    report = subprocess.run(
-        [sys.executable, "-m", "auditwheel", "show", wheel],
+def require_static_elf(executable: Path) -> None:
+    headers = subprocess.run(
+        ["readelf", "--program-headers", "--dynamic", "--wide", executable],
         stdout=subprocess.PIPE,
         text=True,
         check=True,
     ).stdout
-    print(report)
-    # Use the overall compatibility verdict. The symbol versions in the
-    # explanation alone do not account for external libraries or CPU ISA.
-    match = re.search(r'platform tag:\s*"(manylinux_\d+_\d+_x86_64)"', report)
-    if match is None:
-        raise ValueError("auditwheel did not verify a manylinux x86-64 platform tag")
-    return match.group(1)
+    if re.search(r"^\s*INTERP\s", headers, re.MULTILINE) or "(NEEDED)" in headers:
+        print(headers)
+        raise ValueError(f"{executable.name} is not statically linked")
 
 
 def macos_platform_tag(executable: Path) -> str:
@@ -108,40 +122,51 @@ def macos_platform_tag(executable: Path) -> str:
     return f"macosx_{minimum_major}_0_arm64"
 
 
-def package_wheel(tag: str, target: str, assets: Path, destination: Path) -> Path:
-    runner_platform, binary_name, extension = TARGETS[target]
-    if sys.platform != runner_platform:
-        raise ValueError(f"pack {target} on a {runner_platform} runner")
+def require_tag_matches_cargo(tag: str) -> None:
     with (PYTHON_PROJECT.parent / "Cargo.toml").open("rb") as manifest:
         cargo_version = tomllib.load(manifest)["workspace"]["package"]["version"]
     if tag != f"v{cargo_version}":
         raise ValueError(f"tag {tag} does not match the Cargo workspace version")
 
-    archive = assets / f"orno-{tag}-{target}{extension}"
+
+def package_wheels(
+    tag: str, target: str, assets: Path | None, destination: Path
+) -> list[Path]:
+    require_tag_matches_cargo(tag)
     destination.mkdir(parents=True, exist_ok=True)
+    if target == FALLBACK:
+        return [build_wheel(None, FALLBACK, destination)]
+
+    runner_platform, binary_name, extension = TARGETS[target]
+    if runner_platform is not None and sys.platform != runner_platform:
+        raise ValueError(f"pack {target} on a {runner_platform} runner")
+    if assets is None:
+        raise ValueError(f"--assets is required for {target}")
+    archive = assets / f"orno-{tag}-{target}{extension}"
     with tempfile.TemporaryDirectory(prefix="orno-wheel-") as staging:
-        directory = Path(staging)
-        executable = directory / binary_name
+        executable = Path(staging) / binary_name
         extract_binary(archive, executable)
-        if runner_platform == "linux":
-            candidate = build_wheel(executable, "linux_x86_64", directory / "audit")
-            platform_tag = linux_platform_tag(candidate)
+        if target in LINUX_TAGS:
+            require_static_elf(executable)
+            platform_tags = list(LINUX_TAGS[target])
         elif runner_platform == "darwin":
-            platform_tag = macos_platform_tag(executable)
+            platform_tags = [macos_platform_tag(executable)]
         else:
-            platform_tag = "win_amd64"
-        return build_wheel(executable, platform_tag, destination)
+            platform_tags = ["win_amd64"]
+        return [build_wheel(executable, p, destination) for p in platform_tags]
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag")
-    parser.add_argument("target", choices=TARGETS)
-    parser.add_argument("assets", type=Path)
+    parser.add_argument("target", choices=[*TARGETS, FALLBACK])
     parser.add_argument("destination", type=Path)
+    parser.add_argument(
+        "--assets", type=Path, help="directory with the release archive and sidecar"
+    )
     args = parser.parse_args()
-    wheel = package_wheel(args.tag, args.target, args.assets, args.destination)
-    print(wheel)
+    for wheel in package_wheels(args.tag, args.target, args.assets, args.destination):
+        print(wheel)
 
 
 if __name__ == "__main__":

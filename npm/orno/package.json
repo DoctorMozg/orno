@@ -35,6 +35,7 @@
   },
   "optionalDependencies": {
     "@doctormozg/orno-darwin-arm64": "2.2.0",
+    "@doctormozg/orno-linux-arm64": "2.2.0",
     "@doctormozg/orno-linux-x64": "2.2.0",
     "@doctormozg/orno-win32-x64": "2.2.0"
   },

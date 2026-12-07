@@ -10,6 +10,20 @@ once the first tagged release ships.
 ### Added
 
 - Python SDK exports `AgentEffort`, the type alias for `AgentConfig.effort`.
+- Static Linux builds for `x86_64-unknown-linux-musl` and
+  `aarch64-unknown-linux-musl`. They run on glibc and musl distributions,
+  including Alpine, and Linux ARM64 is now supported. `install.sh` picks
+  them for v2.3.0 and later. The `x86_64-unknown-linux-gnu` tarball is still
+  published.
+- PyPI wheels for Linux x64 and ARM64 tagged `manylinux_2_17` and
+  `musllinux_1_2`, plus an npm package `@doctormozg/orno-linux-arm64`.
+- A `py3-none-any` Python wheel for platforms without a native wheel. The SDK
+  and its `orno` command use an `orno` binary found on `PATH`, skipping the
+  SDK's own command shim.
+
+### Changed
+
+- npm Linux packages ship the static musl build and no longer require glibc.
 
 ### Fixed
 
@@ -24,6 +38,10 @@ once the first tagged release ships.
   longer leaks the worker process.
 - Pending npm callback calls reject with an `AbortError` when the run ends, and
   Python callbacks see a real task cancellation. Both READMEs now document this.
+- Python wheels include the license as `.dist-info/licenses/LICENSE` with a
+  `License-File` entry instead of a copy inside the `orno` package.
+- The release workflow fails when `CHANGELOG.md` has no dated heading for the
+  tag's version.
 
 ### Documentation
 
@@ -38,7 +56,7 @@ once the first tagged release ships.
 - New [FAQ entry](docs/faq.md) on cost without `price`: `cost_usd` is omitted,
   not zero, and `max_cost_usd` needs a price on every reachable agent.
 
-## 2.2.0 - unreleased
+## 2.2.0 - 2026-12-07
 
 ### Added
 

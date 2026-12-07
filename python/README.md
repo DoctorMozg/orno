@@ -127,8 +127,11 @@ def on_event(envelope: orno.EventEnvelope) -> None:
 ```
 
 Orno supports Python 3.11 and later. Wheels contain an Orno executable for
-Linux x64 (glibc), macOS ARM64, or Windows x64. Set `ORNO_BINARY` to the absolute
-path of a matching local build when developing against the SDK.
+Linux x64 and ARM64 (static, for glibc and musl distributions), macOS ARM64, or
+Windows x64. On other platforms pip installs a wheel without an executable,
+and the SDK uses an `orno` binary found on `PATH`, such as one installed with
+`cargo install orno`. Set `ORNO_BINARY` to the absolute path of a matching
+local build to override both.
 
 For release and CLI details, see the [Orno repository](https://github.com/DoctorMozg/orno).
 

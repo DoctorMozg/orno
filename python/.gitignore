@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 /.venv/
 /dist/
+# Copied from the repository root by package_wheel.py.
+/LICENSE
