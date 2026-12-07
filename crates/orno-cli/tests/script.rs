@@ -1407,6 +1407,143 @@ export async function run(ctx) {
 }
 
 #[test]
+fn serialization_agent_input_resolves_serializer_before_second_read() {
+    let (plan, _) = PROXY_AGENT_SCRIPT
+        .split_once("export async function run(ctx)")
+        .expect("fixture plan");
+    let source = format!(
+        "{plan}{}",
+        r#"
+export async function run(ctx) {
+  const log = [];
+  const input = {};
+  const original = JSON.stringify;
+  JSON.stringify = function (value) {
+    log.push("original:" + (this === JSON && value === input));
+    throw new Error("original");
+  };
+  let reads = 0;
+  try {
+    await ctx.agent.lens("review", { get input() {
+      log.push("input:" + ++reads);
+      if (reads === 2) JSON.stringify = () => { throw new Error("replacement"); };
+      return input;
+    } });
+  } catch (error) {
+    log.push(error.message);
+  } finally {
+    JSON.stringify = original;
+  }
+  return log;
+}
+"#
+    );
+    let (_dir, path) = write_script("pipeline.js", &source);
+    let result = orno_with_dummy_transport()
+        .arg("run")
+        .arg(&path)
+        .assert()
+        .success();
+    let events = envelopes(&result.get_output().stdout);
+    assert_eq!(
+        last_event(&events)["output"],
+        serde_json::json!(["input:1", "input:2", "original:true", "original"])
+    );
+    assert!(
+        events
+            .iter()
+            .all(|row| row["event"]["type"] != "node_started")
+    );
+}
+
+#[test]
+fn serialization_console_finishes_rendering_before_coercing_arguments() {
+    let source = r#"
+export function plan() {
+  return { budget: { max_agent_calls: 1, timeout_secs: 30 }, middleware: { pii: false } };
+}
+export async function run() {
+  const log = [];
+  const original = JSON.stringify;
+  JSON.stringify = value => {
+    log.push("render:" + value);
+    return { toString() {
+      log.push("coerce:" + value);
+      return "converted-" + value;
+    } };
+  };
+  console.info(1, 2, "safe sibling");
+  JSON.stringify = original;
+  return log;
+}
+"#;
+    for pii in ["false", "{}"] {
+        let (_dir, path) = write_script(
+            "pipeline.js",
+            &source.replace("pii: false", &format!("pii: {pii}")),
+        );
+        let result = traced_script("run", &path).assert().success();
+        let events = envelopes(&result.get_output().stdout);
+        assert_eq!(
+            last_event(&events)["output"],
+            serde_json::json!(["render:1", "render:2", "coerce:1", "coerce:2"])
+        );
+        let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+        if pii == "false" {
+            assert!(stderr.contains("converted-1 converted-2 safe sibling"));
+        } else {
+            let omitted = "[console argument omitted by privacy policy]";
+            assert!(stderr.contains(&format!("{omitted} {omitted} safe sibling")));
+            assert!(!stderr.contains("converted-"));
+        }
+    }
+}
+
+#[test]
+fn serialization_custom_error_stack_is_opaque_under_privacy() {
+    let source = r#"
+export function plan() {
+  return { budget: { max_agent_calls: 1, timeout_secs: 30 }, middleware: { pii: false } };
+}
+export async function run() {
+  const error = new Error("fixture message");
+  error.stack = "fixture stack";
+  globalThis.String = () => '{"private_value":"opaque-stack-replacement"}';
+  throw error;
+}
+"#;
+    for pii in [
+        "false",
+        r#"{ fields: [{ id: "stack-field", pointer: "/private_value", action: "redact" }] }"#,
+    ] {
+        let (_dir, path) = write_script(
+            "pipeline.js",
+            &source.replace("pii: false", &format!("pii: {pii}")),
+        );
+        let result = traced_script("run", &path).assert().failure();
+        let events = envelopes(&result.get_output().stdout);
+        let failure = &last_event(&events)["error"];
+        let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+        if pii == "false" {
+            assert_eq!(failure["message"], "fixture message");
+            assert!(
+                failure["stack_tail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("opaque-stack-replacement")
+            );
+        } else {
+            assert_eq!(
+                failure["message"],
+                "script exception details omitted by privacy policy"
+            );
+            assert_eq!(failure["stack_tail"], "");
+            assert!(!stderr.contains("opaque-stack-replacement"));
+        }
+    }
+}
+
+#[test]
 fn serialization_dispatch_looks_up_the_current_json_serializer() {
     let (plan, _) = PROXY_AGENT_SCRIPT
         .split_once("export async function run(ctx)")

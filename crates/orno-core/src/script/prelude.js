@@ -5,6 +5,7 @@
 (host, cfg, isProxy) => {
   const stringify = JSON.stringify;
   const apply = Reflect.apply;
+  const builtinString = String;
   const { create, getOwnPropertyDescriptor, getOwnPropertyNames, getPrototypeOf, hasOwn, keys, setPrototypeOf } = Object;
   const objectPrototype = Object.prototype;
   const arrayPrototype = Array.prototype;
@@ -54,10 +55,7 @@
     return copy;
   };
 
-  const jsonSnapshot = (value) => {
-    // The legacy serializer can change between input, display and dispatch.
-    const jsonObject = JSON;
-    const serializer = jsonObject.stringify;
+  const jsonSnapshot = (jsonObject, serializer, value) => {
     if (serializer !== stringify) {
       return { json: apply(serializer, jsonObject, [value]), inspectable: false };
     }
@@ -81,9 +79,10 @@
   const snapshot = (v) => {
     if (typeof v === "string") return { kind: "text", value: v };
     try {
-      const { json, inspectable } = jsonSnapshot(v);
+      const jsonObject = JSON;
+      const { json, inspectable } = jsonSnapshot(jsonObject, jsonObject.stringify, v);
       if (json !== undefined) {
-        return { kind: inspectable ? "json" : "opaque", value: typeof json === "string" ? json : String(json) };
+        return { kind: inspectable ? "json" : "opaque", value: json };
       }
     } catch {
       // Preserve the legacy fallback for cyclic objects when privacy is off.
@@ -98,12 +97,14 @@
   // Keep deferred snapshots in the VM heap so they count toward its memory limit.
   let pendingConsole = setPrototypeOf([], null);
   const logger = (level) => (...args) => {
-    // Encode only strings so the host record adds no JSON hooks of its own.
+    // The legacy map finishes rendering every argument before join coerces any result.
+    const snapshots = setPrototypeOf([], null);
+    for (let i = 0; i < args.length; i++) snapshots[i] = snapshot(args[i]);
     let record = "[";
-    for (let i = 0; i < args.length; i++) {
-      const { kind, value } = snapshot(args[i]);
+    for (let i = 0; i < snapshots.length; i++) {
+      const { kind, value } = snapshots[i];
       if (i > 0) record += ",";
-      record += `{"${kind}":${stringify(value)}}`;
+      record += `{"${kind}":${stringify(`${value ?? ""}`)}}`;
     }
     record += "]";
     if (pendingConsole) pendingConsole[pendingConsole.length] = [level, record];
@@ -269,7 +270,9 @@
     let inputJson;
     let text = prompt;
     if (o.input !== undefined) {
-      const { json, inspectable } = jsonSnapshot(o.input);
+      // Resolve the serializer before the second input read, like JSON.stringify(o.input).
+      const jsonObject = JSON;
+      const { json, inspectable } = jsonSnapshot(jsonObject, jsonObject.stringify, o.input);
       if (json === undefined) throw new TypeError(`${where}: input is not JSON-serializable`);
       if (typeof json !== "string") throw new TypeError("fence(text) needs a string");
       const tag = fenceTag();
@@ -362,12 +365,13 @@
         const message = error.message;
         const detail = name === "Error" ? message : `${prefix}${message}`;
         // Keep the original String lookup before the potentially observable stack read.
-        let stack;
-        const stackText = String((stack = error.stack) ?? "");
+        const asString = String;
+        const stack = error.stack;
+        const stackText = asString(stack ?? "");
         return {
           message: detail,
           stack: stackText,
-          opaque_throw: isProxy(error) || typeof name !== "string" || typeof label !== "string" ||
+          opaque_throw: asString !== builtinString || isProxy(error) || typeof name !== "string" || typeof label !== "string" ||
             typeof message !== "string" || (stack != null && typeof stack !== "string"),
         };
       }
