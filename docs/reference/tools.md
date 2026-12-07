@@ -9,6 +9,8 @@ Every tool an agent can call routes through a `ToolHandler` impl. Each handler d
 
 This page documents the eight builtin tools, the synthetic `subagent.<name>` tool, and the wire form for MCP-advertised tools. The policy fields that gate them are in [Pipeline JS › policy](pipeline-js.md#policy).
 
+An agent only gets the tools listed in its `allowed_tools`. Omitting the field is the same as `[]`: the model is offered no tools, and any tool call ends the call with `UnknownToolCalled`. The one exception is `Respond`, offered whenever the agent declares `output_schema`.
+
 ## Effect classes
 
 | Class                 | Meaning                                                                                                        | Required policy fields                          |

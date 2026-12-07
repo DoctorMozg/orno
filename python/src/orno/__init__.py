@@ -15,6 +15,7 @@ from ._context import (
 from ._run import EventCallback, Plan, RunCallback, run
 from ._types import (
     AgentConfig,
+    AgentEffort,
     AgentPolicy,
     AgentResult,
     BuiltinPiiRecognizer,
@@ -59,6 +60,7 @@ from ._types import (
 __all__ = [
     "AgentCall",
     "AgentConfig",
+    "AgentEffort",
     "AgentOptions",
     "AgentPolicy",
     "AgentResult",

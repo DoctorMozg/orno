@@ -106,12 +106,16 @@ class MiddlewareConfig(TypedDict, total=False):
     cache_telemetry: ToggleMiddlewareSettings | Literal[False]
 
 
+AgentEffort: TypeAlias = Literal["NONE", "LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"]
+
+
 class AgentConfig(TypedDict):
     model: str
     provider: str
     policy: AgentPolicy
-    effort: NotRequired[Literal["NONE", "LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"] | None]
+    effort: NotRequired[AgentEffort | None]
     system: NotRequired[str | None]
+    # Omitted equals []: the model gets no tools, and any tool call ends the call.
     allowed_tools: NotRequired[list[str]]
     output_schema: NotRequired[dict[str, JsonValue] | None]
     base_url: NotRequired[str | None]
