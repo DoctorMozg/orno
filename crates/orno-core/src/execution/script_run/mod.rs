@@ -12,7 +12,7 @@
 mod call;
 mod tape;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,6 +31,7 @@ use crate::events::{
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::Boundary;
 use crate::node::NodeRegistry;
+use crate::node::worktree::with_worktree_privacy;
 use crate::pipeline::PipelineSpec;
 use crate::script::{HostCall, HostKind, RunParams, ScriptEvent, ScriptVm, Thrown};
 use call::{CallEnv, CallOutput};
@@ -135,23 +136,14 @@ impl ScriptRunner {
                     .is_some()
             });
         let mut outcome = self.outcome_of(end, driver.failed, &defaults, metadata_only);
-        // Replay has no worktree executor, so it neither creates nor cleans.
-        if let Some(worktrees) = self.registry.get("worktree") {
-            let cleanup = worktrees.end_run(&inputs.run_id, outcome.ok);
-            let paths = if defaults.pii.is_some() || !self.redactor.is_noop() {
-                cleanup.with_subscriber(tracing::Dispatch::none()).await
-            } else {
-                cleanup.await
-            };
-            let mut details = json!({ "kept_worktrees": paths });
-            if self
-                .redactor
-                .protect_json(&mut details, &defaults, Boundary::Content)
-            {
-                outcome.kept_worktrees =
-                    serde_json::from_value(details["kept_worktrees"].take()).unwrap_or_default();
-            }
-        }
+        outcome.kept_worktrees = self
+            .finish_worktrees(
+                &inputs.run_id,
+                outcome.ok,
+                &defaults,
+                driver.refused_worktrees,
+            )
+            .await;
         tracing::info!(
             ok = outcome.ok,
             failed_nodes = outcome.failed_nodes.len(),
@@ -169,6 +161,38 @@ impl ScriptRunner {
             })
             .await;
         outcome
+    }
+
+    async fn finish_worktrees(
+        &self,
+        run_id: &str,
+        run_ok: bool,
+        policy: &ResolvedMiddleware,
+        refused: HashSet<String>,
+    ) -> Vec<String> {
+        // Offline replay has no worktree executor.
+        let Some(worktrees) = self.registry.get("worktree") else {
+            return Vec::new();
+        };
+        let cleanup = with_worktree_privacy(
+            &self.redactor,
+            policy,
+            refused,
+            worktrees.end_run(run_id, run_ok),
+        );
+        let paths = if policy.pii.is_some() || !self.redactor.is_noop() {
+            cleanup.with_subscriber(tracing::Dispatch::none()).await
+        } else {
+            cleanup.await
+        };
+        let mut details = json!({ "kept_worktrees": paths });
+        if !self
+            .redactor
+            .protect_json(&mut details, policy, Boundary::Content)
+        {
+            return Vec::new();
+        }
+        serde_json::from_value(details["kept_worktrees"].take()).unwrap_or_default()
     }
 
     fn outcome_of(
@@ -378,6 +402,7 @@ struct CallStart {
     decision: Decision,
     policy: ResolvedMiddleware,
     prepared_prompt: Option<Result<String, NodeFailure>>,
+    identity_blocked: bool,
 }
 
 /// The mutable state of one run: queue, running tasks, counters.
@@ -398,6 +423,7 @@ struct Driver<'a> {
     tasks: JoinSet<(HostCall, CallOutput)>,
     running: HashMap<Id, Running>,
     failed: Vec<String>,
+    refused_worktrees: HashSet<String>,
     replay: Option<ReplayTape>,
     publications: VecDeque<Publication>,
     ordered_calls: HashMap<String, OrderedCall>,
@@ -443,6 +469,7 @@ impl<'a> Driver<'a> {
             tasks: JoinSet::new(),
             running: HashMap::new(),
             failed: Vec::new(),
+            refused_worktrees: HashSet::new(),
             replay,
             publications,
             ordered_calls: HashMap::new(),
@@ -544,10 +571,15 @@ impl<'a> Driver<'a> {
                 decision,
                 policy,
                 prepared_prompt,
+                identity_blocked,
             } = match self.prepare_call(&call, None) {
                 Ok(start) => start,
                 Err(miss) => return Some(End::ReplayMiss(miss)),
             };
+            if identity_blocked {
+                // Cleanup must honor this refusal even if its task is cancelled before it runs.
+                self.retain_refused_worktree(&call, Some(&NodeFailure::PrivacyBlocked));
+            }
             self.start_node(&running).await;
             if let Decision::Replay(entry) = decision {
                 let Some(output) = CallOutput::from_entry(&entry) else {
@@ -569,9 +601,12 @@ impl<'a> Driver<'a> {
                 (env.recorder.is_some() && !env.records_order()).then(|| running.clone());
             let call_budget = running.call_budget.clone();
             let handle = self.tasks.spawn(async move {
-                let output = env
-                    .execute(&call, &policy, prepared_prompt, call_budget)
-                    .await;
+                let output = if identity_blocked {
+                    CallOutput::rejected(NodeFailure::PrivacyBlocked)
+                } else {
+                    env.execute(&call, &policy, prepared_prompt, call_budget)
+                        .await
+                };
                 if let Some(recording) = legacy_recording {
                     env.record(&recording, &output);
                 }
@@ -587,10 +622,24 @@ impl<'a> Driver<'a> {
         call: &HostCall,
         ordered_node: Option<&str>,
     ) -> Result<CallStart, ReplayMiss> {
-        let node_id = call.node_id();
         let policy = self.env.policy(call);
-        let prepared_prompt = self.env.prepare_agent_input(call, &policy);
-        let request_hash = self.env.request_hash(call, prepared_prompt.as_ref());
+        let mut node_id = call.node_id();
+        let identity_blocked = self.identity_blocked(call, &node_id, &policy, ordered_node);
+        let prepared_prompt = if identity_blocked {
+            node_id = call.identity_refusal_id();
+            None
+        } else {
+            self.env.prepare_agent_input(call, &policy)
+        };
+        let mut request_hash = self.env.request_hash(call, prepared_prompt.as_ref());
+        if identity_blocked {
+            // A refusal must never match an older recording of a live dispatch.
+            request_hash = blake3::Hasher::new_derive_key("orno host identity refusal v1")
+                .update(request_hash.as_bytes())
+                .finalize()
+                .to_hex()
+                .to_string();
+        }
         let (offline, decision) = match self.replay.as_mut() {
             Some(tape) => (
                 tape.is_offline(),
@@ -609,11 +658,14 @@ impl<'a> Driver<'a> {
             "host call starting"
         );
         let metadata = match &decision {
+            _ if identity_blocked => CallMetadata::default(),
             Decision::Replay(entry) if offline => entry.metadata.clone(),
             _ => self.env.scrub_metadata(&call.metadata, &policy),
         };
-        let call_budget = (call.kind == HostKind::Agent && matches!(decision, Decision::Live))
-            .then(|| BudgetScope::new(0, None, 0, Some(Arc::clone(&self.budget))));
+        let call_budget = (!identity_blocked
+            && call.kind == HostKind::Agent
+            && matches!(decision, Decision::Live))
+        .then(|| BudgetScope::new(0, None, 0, Some(Arc::clone(&self.budget))));
         let running = Running {
             node_id,
             kind: call.kind,
@@ -626,7 +678,27 @@ impl<'a> Driver<'a> {
             decision,
             policy,
             prepared_prompt,
+            identity_blocked,
         })
+    }
+
+    fn identity_blocked(
+        &self,
+        call: &HostCall,
+        node_id: &str,
+        policy: &ResolvedMiddleware,
+        ordered_node: Option<&str>,
+    ) -> bool {
+        ((policy.pii.is_some() || !self.env.redactor.is_noop())
+            && !self.env.redactor.protect_json(
+                &mut json!({ "name": call.name, "node_id": node_id }),
+                policy,
+                Boundary::Identity,
+            ))
+            || self.replay.as_ref().is_some_and(|tape| match ordered_node {
+                Some(recorded) => tape.has_identity_refusal(recorded),
+                None => tape.has_identity_refusal(&call.identity_refusal_id()),
+            })
     }
 
     async fn start_node(&self, running: &Running) {
@@ -668,6 +740,7 @@ impl<'a> Driver<'a> {
         call: HostCall,
         output: CallOutput,
     ) -> Option<End> {
+        self.retain_refused_worktree(&call, output.failure.as_ref());
         self.finish_node(running, output.failure.as_ref()).await;
         if let Some(budget_kind) = self.budget.over_limit() {
             if self.env.records_order() {
@@ -690,6 +763,15 @@ impl<'a> Driver<'a> {
             Err(detail) => call.reject(&detail),
         }
         None
+    }
+
+    fn retain_refused_worktree(&mut self, call: &HostCall, failure: Option<&NodeFailure>) {
+        if call.kind == HostKind::Worktree
+            && matches!(failure, Some(NodeFailure::PrivacyBlocked))
+            && let Some(name) = call.payload["name"].as_str()
+        {
+            self.refused_worktrees.insert(name.to_string());
+        }
     }
 
     async fn finish_node(&mut self, running: &Running, failure: Option<&NodeFailure>) {
@@ -730,7 +812,10 @@ impl<'a> Driver<'a> {
         self.tasks.abort_all();
         while let Some(joined) = self.tasks.join_next_with_id().await {
             let (id, failure) = match joined {
-                Ok((id, (_, output))) => (id, output.failure),
+                Ok((id, (call, output))) => {
+                    self.retain_refused_worktree(&call, output.failure.as_ref());
+                    (id, output.failure)
+                },
                 Err(error) => (
                     error.id(),
                     Some(NodeFailure::Cancelled {

@@ -6,6 +6,7 @@ use std::path::Path;
 
 use crate::error::TapeError;
 use crate::events::Event;
+use crate::script::HostCall;
 use crate::util::read_tape;
 
 use super::order::Publication;
@@ -145,6 +146,19 @@ impl ReplayTape {
 
     pub(crate) fn is_offline(&self) -> bool {
         matches!(self.on_miss, OnMiss::Fail)
+    }
+
+    /// Offline replay lacks resolved secrets. Recognize a recorded identity
+    /// refusal by its reserved ID so `decide` can verify the refusal hash.
+    pub(crate) fn has_identity_refusal(&self, node_id: &str) -> bool {
+        self.is_offline()
+            && node_id
+                .strip_prefix(HostCall::IDENTITY_REFUSAL_PREFIX)
+                .is_some_and(|ordinal| ordinal.parse::<u32>().is_ok())
+            && self
+                .calls
+                .get(node_id)
+                .is_some_and(|(_, entry)| entry.events.is_empty())
     }
 
     pub(crate) fn take_publications(&mut self) -> VecDeque<Publication> {

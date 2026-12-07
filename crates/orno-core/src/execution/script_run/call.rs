@@ -17,6 +17,7 @@ use crate::events::{
 use crate::llm::Effort;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::Boundary;
+use crate::node::worktree::{CreateError, with_worktree_privacy};
 use crate::node::{
     AgentNodeRequest, MergeBranch, MergeNodeRequest, NodeExecutor, NodeRegistry, NodeRequest,
     NodeResponse, ShellNodeRequest, WorktreeNodeRequest,
@@ -42,7 +43,7 @@ pub(super) struct CallOutput {
 }
 
 impl CallOutput {
-    fn rejected(failure: NodeFailure) -> Self {
+    pub(super) fn rejected(failure: NodeFailure) -> Self {
         let mut detail = serde_json::to_value(&failure).unwrap_or_else(|_| json!({}));
         if let Some(map) = detail.as_object_mut() {
             map.insert("message".to_string(), Value::String(failure.message()));
@@ -288,7 +289,15 @@ impl CallEnv {
                     }
                 },
                 HostKind::Cmd => self.run_cmd(call, &node_id, &exec).await,
-                HostKind::Worktree => self.run_worktree(call, &node_id, &exec).await,
+                HostKind::Worktree => {
+                    with_worktree_privacy(
+                        &self.redactor,
+                        policy,
+                        Default::default(),
+                        self.run_worktree(call, &node_id, &exec),
+                    )
+                    .await
+                },
                 HostKind::Merge => self.run_merge(call, &node_id, &exec).await,
             }
         };
@@ -489,6 +498,14 @@ impl CallEnv {
                 failure: None,
                 js: Ok(resp.output),
                 usage: CallUsage::default(),
+            },
+            Err(NodeError::Execution { source, .. })
+                if matches!(
+                    source.downcast_ref::<CreateError>(),
+                    Some(CreateError::PrivacyBlocked)
+                ) =>
+            {
+                CallOutput::rejected(NodeFailure::PrivacyBlocked)
             },
             Err(err) => CallOutput::rejected(Self::executor_failure(&err)),
         }

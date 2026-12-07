@@ -8,19 +8,115 @@
 //! finds the worktrees an earlier attempt left there.
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 
 use async_trait::async_trait;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tracing::{debug, info, instrument, warn};
 
 use crate::error::{MergeError, NodeError, WorktreeError};
-use crate::events::{Event, EventSink};
+use crate::events::{Event, EventSink, Redactor};
+use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy::Boundary;
 use crate::util::git::{self, Tree};
 
 use super::{NodeExecutor, NodeRequest, NodeResponse, WorktreeNodeRequest};
+
+tokio::task_local! {
+    static IDENTITY_POLICY: IdentityPolicy;
+}
+
+struct IdentityPolicy {
+    redactor: Arc<Redactor>,
+    middleware: ResolvedMiddleware,
+    refused_names: HashSet<String>,
+}
+
+/// Bind the host's policy to this executor invocation without serializing it
+/// into the request. Parallel calls each poll with their own policy.
+pub(crate) async fn with_worktree_privacy<T>(
+    redactor: &Arc<Redactor>,
+    policy: &ResolvedMiddleware,
+    refused_names: HashSet<String>,
+    operation: impl Future<Output = T>,
+) -> T {
+    if policy.pii.is_some() || !redactor.is_noop() || !refused_names.is_empty() {
+        IDENTITY_POLICY
+            .scope(
+                IdentityPolicy {
+                    redactor: Arc::clone(redactor),
+                    middleware: policy.clone(),
+                    refused_names,
+                },
+                operation,
+            )
+            .await
+    } else {
+        operation.await
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CreateError {
+    #[error(transparent)]
+    Git(#[from] WorktreeError),
+    #[error("worktree identity blocked by privacy policy")]
+    PrivacyBlocked,
+}
+
+fn admit_target(path: &Path, identity: impl FnOnce() -> Value) -> Result<PathBuf, CreateError> {
+    IDENTITY_POLICY
+        .try_with(|scope| {
+            let target = canonical_target(path).map_err(|_| CreateError::PrivacyBlocked)?;
+            let Some(canonical) = target.to_str() else {
+                return Err(CreateError::PrivacyBlocked);
+            };
+            if path.to_str().is_none() {
+                return Err(CreateError::PrivacyBlocked);
+            }
+            let mut value = identity();
+            if !scope
+                .redactor
+                .protect_json(&mut value, &scope.middleware, Boundary::Identity)
+            {
+                return Err(CreateError::PrivacyBlocked);
+            }
+            if target != path {
+                value["path"] = json!(canonical);
+                if !scope
+                    .redactor
+                    .protect_json(&mut value, &scope.middleware, Boundary::Identity)
+                {
+                    return Err(CreateError::PrivacyBlocked);
+                }
+            }
+            Ok(target)
+        })
+        .unwrap_or_else(|_| Ok(path.to_path_buf()))
+}
+
+fn canonical_target(path: &Path) -> std::io::Result<PathBuf> {
+    for ancestor in path.ancestors() {
+        match ancestor.symlink_metadata() {
+            Ok(_) => {
+                let rest = path.strip_prefix(ancestor).expect("ancestor is a prefix");
+                let resolved = ancestor.canonicalize()?;
+                return Ok(if rest.as_os_str().is_empty() {
+                    resolved
+                } else {
+                    resolved.join(rest)
+                });
+            },
+            Err(error) if error.kind() == ErrorKind::NotFound => {},
+            Err(error) => return Err(error),
+        }
+    }
+    Err(ErrorKind::NotFound.into())
+}
 
 /// [`NodeExecutor`] for `ctx.worktree.create`, and the run-end cleanup of
 /// what it created.
@@ -130,48 +226,53 @@ impl WorktreeExecutor {
         })
     }
 
-    async fn create(&self, run_id: &str, name: &str, base: &str) -> Result<Created, WorktreeError> {
+    async fn create(&self, run_id: &str, name: &str, base: &str) -> Result<Created, CreateError> {
         check_name(name)?;
         if base.starts_with('-') {
             return Err(WorktreeError::InvalidBase {
                 base: base.to_string(),
-            });
+            }
+            .into());
         }
         let base_sha = self
             .git(&["rev-parse", "--verify", &format!("{base}^{{commit}}")])
             .await?;
         let _held = self.add_lock.lock().await;
         let path = self.run_dir(run_id).await?.join(name);
-        let branch = branch_of(run_id, name);
-        let path_text = path.to_string_lossy().into_owned();
+        let made = Created {
+            path: path.to_string_lossy().into_owned(),
+            branch: branch_of(run_id, name),
+            base_sha,
+        };
+        let target = admit_target(&path, || made.output(name, base))?;
         let fresh = self
             .created
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(name.to_string());
-        if path.exists() {
-            if fresh && self.untouched(&path, &branch, &base_sha).await {
+        if target.exists() {
+            if fresh && self.untouched(&target, &made.branch, &made.base_sha).await {
                 // A resumed run repeats a create that was cut off after git
                 // made the worktree; nothing can hold a handle to it.
                 info!(worktree.name = %name, "adopting the worktree an interrupted attempt left");
-                return Ok(Created {
-                    path: path_text,
-                    branch,
-                    base_sha,
-                });
+                return Ok(made);
             }
             return Err(WorktreeError::AlreadyExists {
                 name: name.to_string(),
-                path: path_text,
-            });
+                path: made.path,
+            }
+            .into());
         }
-        self.git(&["worktree", "add", "-b", &branch, &path_text, &base_sha])
-            .await?;
-        Ok(Created {
-            path: path_text,
-            branch,
-            base_sha,
-        })
+        self.git(&[
+            "worktree",
+            "add",
+            "-b",
+            &made.branch,
+            &target.to_string_lossy(),
+            &made.base_sha,
+        ])
+        .await?;
+        Ok(made)
     }
 
     /// True when the worktree at `path` is on `branch`, at `base_sha`, clean.
@@ -341,6 +442,18 @@ struct Created {
     base_sha: String,
 }
 
+impl Created {
+    fn output(&self, name: &str, base: &str) -> Value {
+        json!({
+            "name": name,
+            "path": self.path,
+            "branch": self.branch,
+            "base": base,
+            "base_sha": self.base_sha,
+        })
+    }
+}
+
 pub(crate) fn branch_of(run_id: &str, name: &str) -> String {
     format!("orno/{run_id}/{name}")
 }
@@ -442,7 +555,7 @@ impl NodeExecutor for WorktreeExecutor {
             return Err(NodeError::Execution {
                 id: id.to_string(),
                 source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
+                    ErrorKind::InvalidInput,
                     "WorktreeExecutor received non-worktree NodeRequest",
                 )
                 .into(),
@@ -469,13 +582,7 @@ impl NodeExecutor for WorktreeExecutor {
             .await;
         Ok(NodeResponse {
             node_id: id.to_string(),
-            output: json!({
-                "name": name,
-                "path": made.path,
-                "branch": made.branch,
-                "base": base,
-                "base_sha": made.base_sha,
-            }),
+            output: made.output(&name, &base),
         })
     }
 
@@ -505,19 +612,38 @@ impl NodeExecutor for WorktreeExecutor {
         };
         let mut kept = Vec::new();
         for (name, path) in list_worktrees(&dir) {
-            if !is_staging(&name) && self.holds_unlanded_work(run_id, &name, &path).await {
+            // A caught refusal must leave a pre-existing target untouched.
+            if IDENTITY_POLICY
+                .try_with(|scope| scope.refused_names.contains(&name))
+                .unwrap_or(false)
+            {
+                kept.push(path.to_string_lossy().into_owned());
+                continue;
+            }
+            let target = admit_target(&path, || {
+                json!({
+                    "name": name,
+                    "path": path.to_string_lossy(),
+                    "branch": (!is_staging(&name)).then(|| branch_of(run_id, &name)),
+                })
+            });
+            let Ok(target) = target else {
+                kept.push(path.to_string_lossy().into_owned());
+                continue;
+            };
+            if !is_staging(&name) && self.holds_unlanded_work(run_id, &name, &target).await {
                 info!(worktree.name = %name, worktree.path = %path.display(), "worktree holds work no other ref has; keeping it");
                 kept.push(path.to_string_lossy().into_owned());
                 continue;
             }
-            if let Err(error) = self.remove(run_id, &name, &path).await {
+            if let Err(error) = self.remove(run_id, &name, &target).await {
                 warn!(worktree.name = %name, worktree.path = %path.display(), %error, "worktree cleanup failed; keeping it");
                 kept.push(path.to_string_lossy().into_owned());
             }
         }
         if kept.is_empty()
             && let Err(error) = std::fs::remove_dir(&dir)
-            && error.kind() != std::io::ErrorKind::NotFound
+            && error.kind() != ErrorKind::NotFound
         {
             debug!(dir = %dir.display(), %error, "run worktree directory not removed");
         }
@@ -660,7 +786,10 @@ mod tests {
             .create("run_x", "t", "--output=/tmp/x")
             .await
             .expect_err("refused");
-        assert!(matches!(err, WorktreeError::InvalidBase { .. }), "{err}");
+        assert!(
+            matches!(err, CreateError::Git(WorktreeError::InvalidBase { .. })),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -678,7 +807,10 @@ mod tests {
         assert_eq!(again.path, first.path);
         assert_eq!(again.base_sha, first.base_sha);
         assert!(
-            matches!(twice, Err(WorktreeError::AlreadyExists { .. })),
+            matches!(
+                twice,
+                Err(CreateError::Git(WorktreeError::AlreadyExists { .. }))
+            ),
             "{twice:?}"
         );
     }
@@ -697,7 +829,10 @@ mod tests {
             .await
             .expect_err("refused");
 
-        assert!(matches!(err, WorktreeError::AlreadyExists { .. }), "{err}");
+        assert!(
+            matches!(err, CreateError::Git(WorktreeError::AlreadyExists { .. })),
+            "{err}"
+        );
     }
 
     #[cfg(unix)]
