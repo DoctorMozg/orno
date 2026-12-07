@@ -452,6 +452,16 @@ pub struct McpStartupTimeout {
     pub limit: &'static str,
 }
 
+/// The `HandshakeFailed` source when `OAuth` setup for an http MCP server
+/// failed. `detail` never carries the client secret or private key.
+#[derive(Debug, Error)]
+#[error("OAuth {phase} failed: {detail}")]
+pub struct McpAuthFailure {
+    /// `discovery` or `token exchange`.
+    pub phase: &'static str,
+    pub detail: String,
+}
+
 /// Why a tool run failed in a way the model can act on. Matched on by
 /// the tape and by tests; the human-readable detail lives in the message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

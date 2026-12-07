@@ -90,6 +90,7 @@ A handle is accepted only in these fields. A handle elsewhere causes plan valida
 | `mcp_servers.<name>.env.<k>`   | stdio server environment                  |
 | `mcp_servers.<name>.headers.<h>` | http server header                      |
 | `mcp_servers.<name>.auth.token` / `auth.password` | bearer or basic auth   |
+| `mcp_servers.<name>.auth.client_secret` / `auth.private_key` | OAuth client credentials |
 | `commands.<name>.env.<k>`      | command environment                       |
 
 `secret(name, { prefix })` puts literal text before the value, so `secret("T", { prefix: "Bearer " })` builds a `Bearer <token>` header. Its handle is `{ "$secret": name, "prefix": "Bearer " }`. Passing any other option throws. Calling `secret()` while the module loads (outside `plan()`) throws, and so does a name that is not in `export const secrets`.
@@ -268,9 +269,23 @@ Object fields and array items can also use raw JSON Schema fragments. `orno plan
 | `env`               | optional |          | map of name to string or secret | Child environment. The child gets `PATH` plus this, nothing else. |
 | `url`               |          | required | string                      | `https`, or `http` to loopback. A literal blocked IP and `user:pass@` are rejected. |
 | `headers`           |          | optional | map of name to string or secret |                                                  |
-| `auth`              |          | optional | `{ kind: "bearer", token }`, `{ kind: "basic", user, password }` or `{ kind: "none" }` | Can't be combined with an `Authorization` entry in `headers`. |
+| `auth`              |          | optional | `{ kind: "bearer", token }`, `{ kind: "basic", user, password }`, an [OAuth kind](#oauth-auth-kinds) or `{ kind: "none" }` | Can't be combined with an `Authorization` entry in `headers`. |
 | `call_timeout_secs` | optional | optional | integer, at least 1         | Per `tools/call` timeout. Default 30. |
 | `startup_timeout_secs` | optional | optional | integer, at least 1      | Bound on the whole startup: spawn or connect, handshake and `tools/list`. Default 30. Never longer than what is left of `budget.timeout_secs`. |
+
+#### OAuth auth kinds
+
+Both kinds use the OAuth client-credentials grant. orno discovers the token endpoint from the server's metadata, fetches a token at startup and renews it before it expires. A server without OAuth metadata fails the startup.
+
+| Field         | `oauth_client_secret` | `oauth_private_key_jwt` | Type                  | Meaning                                                   |
+| ------------- | --------------------- | ----------------------- | --------------------- | --------------------------------------------------------- |
+| `client_id`   | required              | required                | non-empty string      |                                                           |
+| `client_secret` | required            |                         | string or secret      | Sent in the token request body.                           |
+| `private_key` |                       | required                | string or secret      | PEM text, RSA or EC. Must match `algorithm`.              |
+| `algorithm`   |                       | required                | `"RS256"`, `"RS384"`, `"RS512"`, `"ES256"` or `"ES384"` | Signs the assertion. |
+| `audience`    |                       | optional                | non-empty string      | JWT `aud`. Default: the issuer from the server's metadata. |
+| `scopes`      | optional              | optional                | string[]              | No entry may be empty or contain whitespace.              |
+| `resource`    | optional              | optional                | absolute url, no fragment | Token audience. Default: the server `url`.            |
 
 Server names may not be underscore-prefixes of each other (`a` and `a_b`): wire tool names would be ambiguous. A server that fails to start or handshake, or misses its startup limit, ends the run before `run()` with `run_finished.ok: false` and `error.kind: "mcp_server_failed"`; the `reason` of a timeout names the limit that ran out.
 

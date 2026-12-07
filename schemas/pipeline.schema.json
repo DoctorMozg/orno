@@ -472,8 +472,19 @@
         "max_worktrees"
       ]
     },
+    "JwtAlgorithm": {
+      "description": "Signing algorithms for `oauth_private_key_jwt`: the set the MCP client supports.",
+      "type": "string",
+      "enum": [
+        "RS256",
+        "RS384",
+        "RS512",
+        "ES256",
+        "ES384"
+      ]
+    },
     "McpAuthConfig": {
-      "description": "MCP HTTP authentication. `bearer` takes a single token; `basic`\ntakes `user`/`password`; `none` is the absence-of-auth sentinel and\nis equivalent to omitting the `auth` block.",
+      "description": "MCP HTTP authentication. `bearer` takes a single token; `basic`\ntakes `user`/`password`; the `oauth_*` kinds fetch their own token;\n`none` is the absence-of-auth sentinel and equals omitting `auth`.",
       "oneOf": [
         {
           "type": "object",
@@ -511,6 +522,92 @@
             "kind",
             "user",
             "password"
+          ]
+        },
+        {
+          "description": "`OAuth` 2.0 client credentials with a shared secret. Orno discovers the\ntoken endpoint, fetches a token at startup and renews it on expiry.",
+          "type": "object",
+          "properties": {
+            "client_id": {
+              "type": "string"
+            },
+            "client_secret": {
+              "$ref": "#/$defs/SecretString"
+            },
+            "kind": {
+              "type": "string",
+              "const": "oauth_client_secret"
+            },
+            "resource": {
+              "description": "Token audience; defaults to the server url.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "scopes": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "client_id",
+            "client_secret"
+          ]
+        },
+        {
+          "description": "`OAuth` 2.0 client credentials proven by a signed JWT (RFC 7523).",
+          "type": "object",
+          "properties": {
+            "algorithm": {
+              "$ref": "#/$defs/JwtAlgorithm"
+            },
+            "audience": {
+              "description": "JWT `aud`; defaults to the issuer from the server's metadata.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "client_id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "oauth_private_key_jwt"
+            },
+            "private_key": {
+              "description": "PEM, RSA or EC; the key type must match `algorithm`.",
+              "$ref": "#/$defs/SecretString"
+            },
+            "resource": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "scopes": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "client_id",
+            "private_key",
+            "algorithm"
           ]
         },
         {

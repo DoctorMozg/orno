@@ -28,12 +28,14 @@ use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::ServiceExt as _;
 use rmcp::model::{CallToolRequestParams, ContentBlock};
 use rmcp::service::{Peer, RoleClient, RunningService};
+use rmcp::transport::auth::ClientCredentialsConfig;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, Transport};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tracing::instrument;
 
+use super::oauth::{self, Authorized, RenewalTask};
 use crate::error::{McpError, McpStartupTimeout};
 use crate::events::Redactor;
 use crate::pipeline::schema::{McpAuthConfig, McpHttpConfig, McpStdioConfig};
@@ -82,11 +84,15 @@ struct StderrPolicy {
 struct HttpConfig {
     url: String,
     bearer: Option<String>,
+    /// Set for the `oauth_*` auth kinds; the token then comes from the exchange.
+    oauth: Option<ClientCredentialsConfig>,
+    /// Learns each token the exchange issues.
+    redactor: Option<Arc<Redactor>>,
     /// Basic auth lands here as an `authorization` entry.
     headers: BTreeMap<String, String>,
 }
 
-fn expose<'a>(server: &str, text: &'a SecretString) -> Result<&'a str, McpError> {
+pub(super) fn expose<'a>(server: &str, text: &'a SecretString) -> Result<&'a str, McpError> {
     text.expose().map_err(|e| McpError::HandshakeFailed {
         server: server.to_string(),
         source: Box::new(e),
@@ -114,6 +120,9 @@ enum State {
         service: Option<RunningService<RoleClient, ()>>,
         /// The stdio server's process; `None` for HTTP.
         process: Option<ServerProcess>,
+        /// Keeps an `OAuth` token fresh; `None` without `OAuth`.
+        #[expect(dead_code, reason = "held so dropping the state stops renewal")]
+        renewal: Option<RenewalTask>,
     },
     Disconnected,
 }
@@ -186,6 +195,15 @@ impl RmcpClient {
         self
     }
 
+    /// Have an http server's `OAuth` tokens registered with the run's redactor.
+    #[must_use]
+    pub fn with_redactor(mut self, redactor: Arc<Redactor>) -> Self {
+        if let State::Pending(Config::Http(config)) = &mut self.state {
+            config.redactor = Some(redactor);
+        }
+        self
+    }
+
     /// Construct for an HTTP-transport server. Connection is deferred to
     /// `initialize`. Uses rmcp's streamable-HTTP client (the current MCP
     /// transport — SSE-only is gone). Bearer auth, basic auth and custom
@@ -207,8 +225,18 @@ impl RmcpClient {
                     format!("Basic {}", BASE64_STANDARD.encode(credentials)),
                 );
             },
-            Some(McpAuthConfig::None) | None => {},
+            // The `oauth_*` kinds get their token from the exchange in `connect_http_client`.
+            Some(
+                McpAuthConfig::None
+                | McpAuthConfig::OauthClientSecret { .. }
+                | McpAuthConfig::OauthPrivateKeyJwt { .. },
+            )
+            | None => {},
         }
+        let oauth = match &cfg.auth {
+            Some(auth) => oauth::credentials(&server, &cfg.url, auth)?,
+            None => None,
+        };
         Ok(Self {
             server,
             call_timeout: call_timeout(cfg.call_timeout_secs),
@@ -219,6 +247,8 @@ impl RmcpClient {
             state: State::Pending(Config::Http(HttpConfig {
                 url: cfg.url.clone(),
                 bearer,
+                oauth,
+                redactor: None,
                 headers,
             })),
         })
@@ -251,7 +281,7 @@ impl McpClient for RmcpClient {
 
         // Dropping the startup on timeout drops the half-started process,
         // which kills its group.
-        let (service, process, tools) =
+        let started =
             tokio::time::timeout(self.startup_timeout, start_server(&self.server, config))
                 .await
                 .map_err(|_| McpError::HandshakeFailed {
@@ -262,9 +292,10 @@ impl McpClient for RmcpClient {
                         limit: "startup_timeout_secs",
                     }),
                 })??;
-        let peer = service.peer().clone();
+        let peer = started.service.peer().clone();
 
-        let mcp_tools: Vec<McpTool> = tools
+        let mcp_tools: Vec<McpTool> = started
+            .tools
             .into_iter()
             .map(|t| McpTool {
                 name: t.name.to_string(),
@@ -277,8 +308,9 @@ impl McpClient for RmcpClient {
         self.state = State::Connected {
             peer,
             tools: mcp_tools.clone(),
-            service: Some(service),
-            process,
+            service: Some(started.service),
+            process: started.process,
+            renewal: started.renewal,
         };
         Ok(mcp_tools)
     }
@@ -487,25 +519,26 @@ fn terminate(child: &dyn ChildWrapper, server: &str) {
 #[cfg(not(unix))]
 fn terminate(_child: &dyn ChildWrapper, _server: &str) {}
 
+/// A connected server: its service, and what keeps it alive.
+struct Started {
+    service: RunningService<RoleClient, ()>,
+    process: Option<ServerProcess>,
+    renewal: Option<RenewalTask>,
+    tools: Vec<rmcp::model::Tool>,
+}
+
 /// Spawn or connect, complete the handshake and list the tools. Unbounded:
 /// the caller times the whole startup.
-async fn start_server(
-    server_name: &str,
-    config: &Config,
-) -> Result<
-    (
-        RunningService<RoleClient, ()>,
-        Option<ServerProcess>,
-        Vec<rmcp::model::Tool>,
-    ),
-    McpError,
-> {
-    let (service, process) = match config {
+async fn start_server(server_name: &str, config: &Config) -> Result<Started, McpError> {
+    let (service, process, renewal) = match config {
         Config::Stdio(stdio) => {
             let (service, process) = spawn_stdio_client(server_name, stdio).await?;
-            (service, Some(process))
+            (service, Some(process), None)
         },
-        Config::Http(http) => (connect_http_client(server_name, http).await?, None),
+        Config::Http(http) => {
+            let (service, renewal) = connect_http_client(server_name, http).await?;
+            (service, None, renewal)
+        },
     };
     let tools = service
         .peer()
@@ -515,7 +548,12 @@ async fn start_server(
             server: server_name.to_string(),
             source: Box::new(e),
         })?;
-    Ok((service, process, tools))
+    Ok(Started {
+        service,
+        process,
+        renewal,
+        tools,
+    })
 }
 
 /// Spawn the server as a process-group leader and complete the handshake.
@@ -684,7 +722,7 @@ fn content_text(block: ContentBlock) -> String {
 async fn connect_http_client(
     server_name: &str,
     cfg: &HttpConfig,
-) -> Result<RunningService<RoleClient, ()>, McpError> {
+) -> Result<(RunningService<RoleClient, ()>, Option<RenewalTask>), McpError> {
     let mut transport_cfg = StreamableHttpClientTransportConfig::with_uri(cfg.url.as_str());
 
     if let Some(token) = &cfg.bearer {
@@ -696,8 +734,29 @@ async fn connect_http_client(
         transport_cfg = transport_cfg.custom_headers(custom);
     }
 
-    let transport = build_http_transport(transport_cfg);
+    let Some(credentials) = &cfg.oauth else {
+        let service = serve_transport(server_name, build_http_transport(transport_cfg)).await?;
+        return Ok((service, None));
+    };
+    // A failed handshake drops `renewal` with this frame, which stops the task.
+    let Authorized { client, renewal } = oauth::authorize(
+        server_name,
+        &cfg.url,
+        credentials.clone(),
+        cfg.redactor.clone(),
+    )
+    .await?;
+    let transport = StreamableHttpClientTransport::with_client(client, transport_cfg);
+    Ok((
+        serve_transport(server_name, transport).await?,
+        Some(renewal),
+    ))
+}
 
+async fn serve_transport(
+    server_name: &str,
+    transport: impl Transport<RoleClient> + 'static,
+) -> Result<RunningService<RoleClient, ()>, McpError> {
     ().serve(transport)
         .await
         .map_err(|e| McpError::HandshakeFailed {

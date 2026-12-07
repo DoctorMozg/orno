@@ -9,6 +9,12 @@ once the first tagged release ships.
 
 ### Added
 
+- OAuth client credentials for http MCP servers: `auth` kinds
+  `oauth_client_secret` and `oauth_private_key_jwt` (RS256/384/512, ES256/384).
+  orno discovers the token endpoint from the server's metadata, fetches a
+  token at startup and renews it before it expires. A server that publishes no
+  OAuth metadata fails the startup and is sent no credential. Issued tokens
+  join the run's redaction.
 - Python SDK exports `AgentEffort`, the type alias for `AgentConfig.effort`.
 - Static Linux builds for `x86_64-unknown-linux-musl` and
   `aarch64-unknown-linux-musl`. They run on glibc and musl distributions,

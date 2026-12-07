@@ -89,6 +89,8 @@ Sources, lowest to highest precedence:
 
 A `--env-file` entry whose name is declared in `secrets` is routed to secrets too. `-e NAME=value` refuses a secret name, because argv ends up in shell history and `ps`.
 
+A multi-line value such as a PEM key can only come from the process environment, because a dotenv line holds one line. Export it with `MCP_SIGNING_KEY="$(cat key.pem)"`.
+
 Both dotenv flags need file mode `0600` on Unix, or the run stops before it starts:
 
 ```

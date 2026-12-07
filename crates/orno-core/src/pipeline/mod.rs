@@ -9,8 +9,8 @@ pub mod wildcards;
 
 pub use git::GitSpec;
 pub use schema::{
-    AgentConfig, AgentPolicy, McpAuthConfig, McpHttpConfig, McpServerConfig, McpStdioConfig,
-    OnHistoryOverflow, OnParseError, Price,
+    AgentConfig, AgentPolicy, JwtAlgorithm, McpAuthConfig, McpHttpConfig, McpServerConfig,
+    McpStdioConfig, OnHistoryOverflow, OnParseError, Price,
 };
 pub use secret::{SecretRef, SecretString, credential_env_key};
 pub use spec::{CommandSpec, PipelineSpec, SpecBudget};

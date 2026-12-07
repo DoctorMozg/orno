@@ -18,6 +18,12 @@ feature-depth = 1
 [advisories]
 version = 2
 yanked  = "warn"
+ignore = [
+    # Unmaintained notice, not a vulnerability. oauth2 (rmcp's `auth` feature,
+    # used for MCP OAuth client credentials) depends on chrono unconditionally.
+    # Drop this ignore once oauth2 or rmcp moves off chrono.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; only reachable via oauth2 in rmcp auth" },
+]
 
 # --- License policy (AGPL-3.0 project; only permissive deps allowed) ---
 [licenses]

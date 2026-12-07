@@ -189,8 +189,11 @@ async fn init_one_mcp_server(
                 ) as Box<dyn McpClient>
             })
         },
-        McpServerConfig::Http(cfg) => RmcpClient::new_http(server_name.to_string(), cfg)
-            .map(|client| Box::new(client) as Box<dyn McpClient>),
+        McpServerConfig::Http(cfg) => {
+            RmcpClient::new_http(server_name.to_string(), cfg).map(|client| {
+                Box::new(client.with_redactor(Arc::clone(excerpts.redactor))) as Box<dyn McpClient>
+            })
+        },
         _ => {
             let reason = format!("unsupported MCP transport for server `{server_name}`");
             return Err((reason.clone(), anyhow::anyhow!(reason)));
