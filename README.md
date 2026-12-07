@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/rust-1.95%2B-orange?logo=rust" alt="Rust 1.95+" />
 </p>
 
-Agent runs that nobody watches need more than a good prompt. orno turns the workflow into a JavaScript program: `plan()` declares the contract (models, tools, effects, budgets), `run(ctx)` makes the calls, and orno enforces the contract at runtime and records every call. Run it in CI, from a cron job, as an offline test, or from a Node or Python app.
+Agent runs that nobody watches need more than a good prompt. orno turns the workflow into a JavaScript program: `plan()` declares the contract (agents and their models, tools, effects, budgets), `run(ctx)` makes the calls, and orno enforces the contract at runtime and records every call. Run it in CI, from a cron job, as an offline test, or from a Node or Python app.
 
 ## Why orno
 
@@ -19,7 +19,7 @@ Agent runs that nobody watches need more than a good prompt. orno turns the work
 - **Resume, don't rerun.** A crashed or killed run leaves a usable recording. `--resume` answers the finished calls from it and goes live at the first miss, so you pay only for the rest.
 - **Parallel coders, verified merges.** `ctx.worktree.create` gives each agent its own git worktree, and `ctx.merge` lands branches one at a time after a verify command passes.
 - **The contract is data.** `plan()` returns the limits as a plain object. orno validates it before anything runs and enforces it on every call, and the script has no way to switch it off.
-- **One binary, any model provider.** No server, database or scheduler. NDJSON events on stdout, tracing JSON on stderr. Use the GitHub Action (`DoctorMozg/orno@v2.3.0`), any other CI, a systemd timer, or the [Python and Node.js SDKs](#call-orno-from-python-or-nodejs).
+- **One binary, your choice of model.** OpenAI, Anthropic, Ollama or OpenRouter, picked per agent. No server, database or scheduler. NDJSON events on stdout, tracing JSON on stderr. Use the GitHub Action (`DoctorMozg/orno@v2.3.0`), any other CI, a systemd timer, or the [Python and Node.js SDKs](#call-orno-from-python-or-nodejs).
 
 ## The five strictness dimensions
 
