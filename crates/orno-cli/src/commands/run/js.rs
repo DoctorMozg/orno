@@ -33,7 +33,8 @@ use super::js_tape::{HeaderInputs, open_resume, start_recording};
 use super::sdk;
 use super::transport::build_transport;
 use super::{
-    ExcerptPolicy, RunFlags, drain_mcp_servers, runner_config, secrets, spawn_mcp_servers,
+    ExcerptPolicy, RunClock, RunFlags, drain_mcp_servers, referenced_servers, runner_config,
+    secrets, spawn_mcp_servers,
 };
 use crate::commands::{ShutdownSignals, progress::with_progress, script::load_script_deferred};
 
@@ -250,8 +251,15 @@ async fn run_prepared(
     if mcp_metadata_only {
         crate::suppress_mcp_dependency_tracing();
     }
+    // The run's wall clock starts before MCP startup, so a slow server
+    // spends the run's `timeout_secs` rather than adding to it.
+    let run_clock = RunClock {
+        started: tokio::time::Instant::now(),
+        timeout_secs: spec.budget.timeout_secs,
+    };
+    let servers = referenced_servers(&spec);
     let spawn = spawn_mcp_servers(
-        &spec.mcp_servers,
+        &servers,
         &sink,
         &run_id,
         ExcerptPolicy {
@@ -259,6 +267,7 @@ async fn run_prepared(
             redactor: &redactor,
             metadata_only: mcp_metadata_only,
         },
+        run_clock,
     );
     let disconnected = async {
         match &mut runtime {
@@ -307,6 +316,7 @@ async fn run_prepared(
             recorder: recorder.clone(),
             replay: resume,
         },
+        started_at: run_clock.started,
     };
     // A signal that wins before the first poll leaves the runner without a
     // `RunStarted`, which the interrupt path then owes.

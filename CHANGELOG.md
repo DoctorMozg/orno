@@ -20,10 +20,20 @@ once the first tagged release ships.
 - A `py3-none-any` Python wheel for platforms without a native wheel. The SDK
   and its `orno` command use an `orno` binary found on `PATH`, skipping the
   SDK's own command shim.
+- Optional `startup_timeout_secs` on `mcp_servers` entries (default 30). It
+  bounds a server's whole startup, spawn or connect plus `tools/list`, where
+  each step used to get its own 30 s. A timeout fails the run with
+  `mcp_server_failed` and a `reason` naming the limit.
 
 ### Changed
 
 - npm Linux packages ship the static musl build and no longer require glibc.
+- `orno run` starts only the MCP servers some agent lists in `allowed_tools`.
+  A declared server no agent references is skipped, and `orno validate` warns
+  about it.
+- MCP server startup counts against the run's `budget.timeout_secs`: the clock
+  starts before the servers do, and a server's startup never outlasts what is
+  left of it.
 
 ### Security
 

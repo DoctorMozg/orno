@@ -7,6 +7,8 @@ from orno import (
     AgentEffort,
     CommandResult,
     EventEnvelope,
+    McpHttpConfig,
+    McpStdioConfig,
     MiddlewareConfig,
     PlanContext,
     PlanSpec,
@@ -42,9 +44,21 @@ def plan(ctx: PlanContext) -> PlanSpec:
     middleware["pii"] = {  # type: ignore[typeddict-item]
         "recognizers": [{"id": "regex", "kind": "regex", "action": "redact"}]
     }
+    stdio: McpStdioConfig = {
+        "transport": "stdio",
+        "command": ["srv"],
+        "startup_timeout_secs": 5,
+    }
+    http: McpHttpConfig = {
+        "transport": "http",
+        "url": "https://mcp.example",
+        "startup_timeout_secs": None,
+    }
+    stdio["startup_timeout_secs"] = "5"  # type: ignore[typeddict-item]
     return {
         "budget": {"max_agent_calls": 1, "timeout_secs": 30},
         "middleware": middleware,
+        "mcp_servers": {"stdio": stdio, "http": http},
     }
 
 

@@ -152,6 +152,13 @@ fn closing_the_client_during_mcp_startup_stops_the_run() {
             "type": "start",
             "plan": {
                 "budget": {"max_agent_calls": 1, "timeout_secs": 20},
+                "agents": {"user": {
+                    "model": "m", "provider": "openai", "allowed_tools": ["mcp.slow.*"],
+                    "policy": {"max_iterations": 1, "max_total_tokens": 1000,
+                        "max_tool_calls": 1, "max_subagent_depth": 0,
+                        "allow_mutations": true, "allow_network": true,
+                        "on_parse_error": "fail"}
+                }},
                 "mcp_servers": {"slow": {
                     "transport": "stdio",
                     "command": ["sh", "-c", "touch \"$1\"; exec sleep 15", "mcp", started]

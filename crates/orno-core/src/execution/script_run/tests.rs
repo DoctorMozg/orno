@@ -200,6 +200,8 @@ pub(super) struct TapeSetup {
     pub(super) repo: Option<std::path::PathBuf>,
     /// Gives agents the builtin tools; without it they can only converse.
     pub(super) builtin_tools: bool,
+    /// Starts the run's wall clock earlier than the run itself.
+    pub(super) started_at: Option<Instant>,
 }
 
 fn test_recorder(path: &std::path::Path, inner: Arc<InMemorySink>) -> Arc<TapeRecorder> {
@@ -340,6 +342,7 @@ pub(super) async fn run_script_with(
                     recorder: recorder.clone(),
                     replay: setup.replay,
                 },
+                started_at: setup.started_at.unwrap_or_else(Instant::now),
             },
         )
         .await;
@@ -621,6 +624,28 @@ async fn an_endless_loop_hits_the_wall_clock_limit() {
         })
     ));
     insta::assert_yaml_snapshot!(done.events);
+}
+
+#[tokio::test]
+async fn time_spent_before_the_script_counts_against_the_wall_clock() {
+    let s = script(&spec_json(&budget(1, 5)), "return 1;");
+    let setup = TapeSetup {
+        started_at: Instant::now().checked_sub(Duration::from_secs(6)),
+        ..TapeSetup::default()
+    };
+
+    let done = run_script_with(&s, FakeTransport::echo(), 4, setup).await;
+
+    assert!(
+        matches!(
+            done.outcome.error,
+            Some(RunFailure::BudgetExceeded {
+                budget_kind: BudgetKind::WallClock
+            })
+        ),
+        "{:?}",
+        done.outcome.error
+    );
 }
 
 #[tokio::test]

@@ -4,7 +4,7 @@
 //! and stays one until `resolve_secrets` swaps in the value, so printing a
 //! spec shows handles and never values.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use schemars::JsonSchema;
@@ -30,7 +30,8 @@ pub struct PipelineSpec {
     /// Named agent configurations, called from `run()` as `ctx.agent.<name>`.
     #[serde(default)]
     pub agents: BTreeMap<String, AgentConfig>,
-    /// MCP servers spawned at run start, torn down at run end.
+    /// MCP servers; those an agent references are spawned at run start and
+    /// torn down at run end.
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
     /// Named external commands, called from `run()` as `ctx.cmd.<name>`.
@@ -369,9 +370,34 @@ impl PipelineSpec {
                      and use `secret(\"{key}\")`"
                 )
             });
+        let referenced = self.referenced_mcp_servers();
+        let unreferenced = self
+            .mcp_servers
+            .keys()
+            .filter(|name| !referenced.contains(name.as_str()))
+            .map(|name| {
+                format!(
+                    "MCP server `{name}` is not in any agent's allowed_tools; \
+                     `orno run` will not start it"
+                )
+            });
         checks::warnings(&self.agents)
             .into_iter()
             .chain(literal_env)
+            .chain(unreferenced)
+            .collect()
+    }
+
+    /// Declared MCP servers that some agent, subagents included, lists as
+    /// `mcp.<server>.<tool>` or `mcp.<server>.*`.
+    #[must_use]
+    pub fn referenced_mcp_servers(&self) -> BTreeSet<&str> {
+        self.agents
+            .values()
+            .flat_map(|agent| &agent.allowed_tools)
+            .filter_map(|tool| checks::mcp_tool_parts(tool))
+            .map(|(server, _)| server)
+            .filter(|server| self.mcp_servers.contains_key(*server))
             .collect()
     }
 

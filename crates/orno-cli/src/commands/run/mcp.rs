@@ -9,12 +9,13 @@ use std::time::Duration;
 use anyhow::Result;
 use async_trait::async_trait;
 
-use orno_core::McpError;
 use orno_core::events::{Event, EventSink, Redactor, RunFailure};
 use orno_core::mcp::{McpClient, McpTool, McpToolCallResult, McpToolReply, RmcpClient};
-use orno_core::pipeline::McpServerConfig;
+use orno_core::pipeline::{McpServerConfig, PipelineSpec};
 use orno_core::tool::{McpToolHandler, McpToolHandlerConfig, ToolHandler};
+use orno_core::{McpError, McpStartupTimeout};
 use serde_json::Value;
+use tokio::time::Instant;
 
 /// All state produced by [`spawn_mcp_servers`]: live clients (drained
 /// in declaration order at run end), per-tool handlers added to the
@@ -84,7 +85,37 @@ pub(super) struct ExcerptPolicy<'a> {
     pub metadata_only: bool,
 }
 
-/// Spawn every declared MCP server, run the initial handshake, and collect
+/// The run's wall clock, which MCP startup already counts against.
+#[derive(Clone, Copy)]
+pub(super) struct RunClock {
+    pub started: Instant,
+    pub timeout_secs: u64,
+}
+
+impl RunClock {
+    fn remaining(self) -> Duration {
+        (self.started + Duration::from_secs(self.timeout_secs))
+            .saturating_duration_since(Instant::now())
+    }
+}
+
+/// The declared servers some agent references; the rest are never started.
+pub(super) fn referenced_servers(spec: &PipelineSpec) -> Vec<(&str, &McpServerConfig)> {
+    let referenced = spec.referenced_mcp_servers();
+    spec.mcp_servers
+        .iter()
+        .filter(|(name, _)| {
+            let used = referenced.contains(name.as_str());
+            if !used {
+                tracing::info!(mcp.server = %name, "skipping MCP server no agent references");
+            }
+            used
+        })
+        .map(|(name, cfg)| (name.as_str(), cfg))
+        .collect()
+}
+
+/// Spawn the given MCP servers, run the initial handshake, and collect
 /// the resulting per-tool handlers plus the per-server tool-name map used to
 /// expand `mcp.<server>.*` wildcards. On a handshake failure: emits
 /// `McpServerCrashed`, drains already-initialized clients in declaration
@@ -92,10 +123,11 @@ pub(super) struct ExcerptPolicy<'a> {
 /// lifecycle pair (since the script never starts), and returns the original
 /// error with context.
 pub(super) async fn spawn_mcp_servers(
-    servers: &BTreeMap<String, McpServerConfig>,
+    servers: &[(&str, &McpServerConfig)],
     sink: &Arc<dyn EventSink>,
     run_id: &str,
     excerpts: ExcerptPolicy<'_>,
+    clock: RunClock,
 ) -> Result<McpSpawn> {
     let mut mcp_clients: Vec<Arc<SharedMcpClient>> = Vec::new();
     let mut mcp_tools: Vec<Arc<dyn ToolHandler>> = Vec::new();
@@ -104,11 +136,11 @@ pub(super) async fn spawn_mcp_servers(
     // known after `tools/list` returns.
     let mut server_tool_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
-    for (server_name, server_cfg) in servers {
-        match init_one_mcp_server(server_name, server_cfg, sink, run_id, excerpts).await {
+    for &(server_name, server_cfg) in servers {
+        match init_one_mcp_server((server_name, server_cfg), sink, run_id, excerpts, clock).await {
             Ok((shared, tools, tool_names)) => {
                 mcp_tools.extend(tools);
-                server_tool_names.insert(server_name.clone(), tool_names);
+                server_tool_names.insert(server_name.to_string(), tool_names);
                 mcp_clients.push(shared);
             },
             Err((reason, e)) => {
@@ -116,7 +148,7 @@ pub(super) async fn spawn_mcp_servers(
                 // so a mid-init crash never leaks live MCP subprocesses.
                 drain_mcp_servers(sink, run_id, &mcp_clients).await;
                 let failure = RunFailure::McpServerFailed {
-                    server: server_name.clone(),
+                    server: server_name.to_string(),
                     reason,
                 };
                 emit_run_lifecycle_failure(sink, run_id, failure).await;
@@ -129,11 +161,11 @@ pub(super) async fn spawn_mcp_servers(
 }
 
 async fn init_one_mcp_server(
-    server_name: &str,
-    server_cfg: &McpServerConfig,
+    (server_name, server_cfg): (&str, &McpServerConfig),
     sink: &Arc<dyn EventSink>,
     run_id: &str,
     excerpts: ExcerptPolicy<'_>,
+    clock: RunClock,
 ) -> Result<(Arc<SharedMcpClient>, Vec<Arc<dyn ToolHandler>>, Vec<String>), (String, anyhow::Error)>
 {
     let transport_label = match server_cfg {
@@ -174,10 +206,7 @@ async fn init_one_mcp_server(
         inner: tokio::sync::Mutex::new(raw),
     });
 
-    // Drop the MutexGuard before entering the match so `shared` can be
-    // moved into the success tuple.
-    let init_result = shared.inner.lock().await.initialize().await;
-    let tools = match init_result {
+    let tools = match initialize_within(&shared, clock).await {
         Ok(tools) => tools,
         Err(e) => return Err(crashed(sink, run_id, server_name, e, excerpts).await),
     };
@@ -192,6 +221,27 @@ async fn init_one_mcp_server(
 
     let (handlers, tool_names) = build_mcp_handlers(server_name, &tools, &shared, sink, excerpts);
     Ok((shared, handlers, tool_names))
+}
+
+/// The client bounds startup by its own `startup_timeout_secs`; this clamps
+/// it to what is left of the run's wall clock.
+async fn initialize_within(
+    shared: &SharedMcpClient,
+    clock: RunClock,
+) -> Result<Vec<McpTool>, McpError> {
+    let init = async { shared.inner.lock().await.initialize().await };
+    tokio::time::timeout(clock.remaining(), init)
+        .await
+        .unwrap_or_else(|_| {
+            Err(McpError::HandshakeFailed {
+                server: shared.server.clone(),
+                source: Box::new(McpStartupTimeout {
+                    server: shared.server.clone(),
+                    limit_secs: clock.timeout_secs,
+                    limit: "budget.timeout_secs",
+                }),
+            })
+        })
 }
 
 /// Emit `McpServerCrashed` for a server that failed to start or handshake.
@@ -219,10 +269,15 @@ async fn crashed(
     (reason, err)
 }
 
-/// `McpServerCrashed.reason` text. Redacted as defense in depth: a future
-/// error variant or server name could carry a rendered secret.
+/// `McpServerCrashed.reason` text, naming the limit when startup timed out.
+/// Redacted as defense in depth: a server name could carry a rendered secret.
 fn mcp_crash_reason(err: &McpError, redactor: &Redactor) -> String {
-    redactor.redact(&err.to_string()).into_owned()
+    let text =
+        match std::error::Error::source(err).and_then(|s| s.downcast_ref::<McpStartupTimeout>()) {
+            Some(timeout) => timeout.to_string(),
+            None => err.to_string(),
+        };
+    redactor.redact(&text).into_owned()
 }
 
 /// Wrap every advertised MCP tool in an `McpToolHandler` bound to the
