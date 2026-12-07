@@ -560,4 +560,28 @@ mod tests {
             assert!(EVENTS_MD.contains(&row), "events.md lacks a {row} row");
         }
     }
+
+    #[test]
+    fn tool_denial_code_all_lists_every_variant() {
+        let schema = serde_json::to_value(schemars::schema_for!(ToolDenialCode)).unwrap();
+        let mut declared: Vec<String> = schema["oneOf"]
+            .as_array()
+            .expect("a string enum renders as oneOf")
+            .iter()
+            .map(|variant| variant["const"].as_str().expect("a const").to_owned())
+            .collect();
+        let mut listed: Vec<String> = ToolDenialCode::ALL
+            .iter()
+            .map(|code| {
+                serde_json::to_value(code)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        declared.sort();
+        listed.sort();
+        assert_eq!(listed, declared, "ToolDenialCode::ALL is out of date");
+    }
 }
