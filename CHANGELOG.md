@@ -12,8 +12,10 @@ once the first tagged release ships.
 - Five [opt-in middleware controls](docs/reference/middleware.md). Set pipeline
   defaults or override individual controls per agent. Each control is off by
   default.
-  - `command_filter` projects recognized Bash output from `cargo test`,
-    `git diff`, and `git status`, preserving failure and status evidence.
+  - `command_filter` projects recognized Bash output through
+    [command packs](docs/reference/middleware.md#command-filter-packs) for
+    Cargo, Git, test runners, compiler and linter diagnostics, builds, and
+    infrastructure. The packs retain failure and status evidence.
   - `compression` shrinks eligible repeated lines and JSON array items in
     model-facing tool results.
   - `context_budget` reserves completion space, can narrow the model-visible
