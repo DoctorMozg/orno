@@ -36,6 +36,11 @@ if SERVER_PID_FILE:
 if os.environ.get("FAKE_MCP_EXIT_BEFORE_HANDSHAKE") == "1":
     sys.exit(1)
 
+if os.environ.get("FAKE_MCP_NEVER_ANSWER") == "1":
+    time.sleep(300)
+
+DELAY = float(os.environ.get("FAKE_MCP_RESPONSE_DELAY", "0"))
+
 def send(msg):
     line = json.dumps(msg)
     sys.stdout.write(line + "\n")
@@ -50,6 +55,7 @@ for raw in sys.stdin:
     mid = msg.get("id")
 
     if method == "initialize":
+        time.sleep(DELAY)
         send({"jsonrpc":"2.0","id":mid,"result":{
             "protocolVersion":"2024-11-05",
             "capabilities":{},
@@ -66,6 +72,7 @@ for raw in sys.stdin:
         if EXTRA:
             for name in ("image", "slow"):
                 tools.append({"name":name,"description":name,"inputSchema":{"type":"object"}})
+        time.sleep(DELAY)
         send({"jsonrpc":"2.0","id":mid,"result":{"tools":tools}})
     elif method == "tools/call" and os.environ.get("FAKE_MCP_EXIT_ON_CALL") == "1":
         sys.exit(0)
@@ -111,6 +118,7 @@ fn fake_server_config() -> McpStdioConfig {
         ],
         env: std::collections::BTreeMap::new(),
         call_timeout_secs: None,
+        startup_timeout_secs: None,
     }
 }
 
@@ -167,6 +175,44 @@ fn extra_tools_config(call_timeout_secs: Option<u64>) -> McpStdioConfig {
         .insert("FAKE_EXTRA_TOOLS".to_string(), "1".to_string().into());
     cfg.call_timeout_secs = call_timeout_secs;
     cfg
+}
+
+/// The limit a startup timeout reports, or `None` for any other failure.
+fn startup_limit(err: &orno_core::McpError) -> Option<(u64, &'static str)> {
+    std::error::Error::source(err)?
+        .downcast_ref::<orno_core::McpStartupTimeout>()
+        .map(|timeout| (timeout.limit_secs, timeout.limit))
+}
+
+#[tokio::test]
+async fn startup_timeout_bounds_handshake_and_tool_listing_together() {
+    if !tool_available("python3") {
+        eprintln!("skipping mcp_fake: python3 not available");
+        return;
+    }
+    // Each step answers within the limit; only their sum overruns it.
+    let slow_steps = |limit_secs| {
+        let mut cfg = fake_server_config();
+        cfg.env
+            .insert("FAKE_MCP_RESPONSE_DELAY".to_string(), "0.7".into());
+        cfg.startup_timeout_secs = Some(limit_secs);
+        cfg
+    };
+
+    let mut tight = RmcpClient::new_stdio("fake".to_string(), &slow_steps(1)).expect("builds");
+    let err = tight
+        .initialize()
+        .await
+        .expect_err("1.4s of steps overrun 1s");
+    assert_eq!(
+        startup_limit(&err),
+        Some((1, "startup_timeout_secs")),
+        "{err:?}"
+    );
+
+    let mut roomy = RmcpClient::new_stdio("fake".to_string(), &slow_steps(5)).expect("builds");
+    roomy.initialize().await.expect("1.4s of steps fit in 5s");
+    roomy.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
@@ -257,6 +303,7 @@ async fn rmcp_client_call_timeout_is_configurable() {
     let source = std::error::Error::source(&err).expect("source").to_string();
 
     assert!(source.contains("timed out after 1s"), "got: {source}");
+    assert!(source.contains("`call_timeout_secs`"), "got: {source}");
     assert!(
         started.elapsed() < std::time::Duration::from_secs(5),
         "timeout fired late: {:?}",
@@ -286,6 +333,7 @@ async fn rmcp_client_empty_command_returns_spawn_error() {
         command: vec![],
         env: std::collections::BTreeMap::new(),
         call_timeout_secs: None,
+        startup_timeout_secs: None,
     };
     let mut client = RmcpClient::new_stdio("empty".to_string(), &cfg).expect("client builds");
     let err = client.initialize().await.unwrap_err();
@@ -336,6 +384,7 @@ mod http_transport {
             auth: None,
             headers: BTreeMap::new(),
             call_timeout_secs: None,
+            startup_timeout_secs: None,
         };
 
         let mut client =
@@ -371,6 +420,7 @@ mod http_transport {
             }),
             headers: BTreeMap::new(),
             call_timeout_secs: None,
+            startup_timeout_secs: None,
         };
 
         let mut client =
@@ -404,6 +454,7 @@ mod http_transport {
             auth: None,
             headers,
             call_timeout_secs: None,
+            startup_timeout_secs: None,
         };
 
         let mut client =
@@ -434,6 +485,7 @@ mod http_transport {
             }),
             headers: BTreeMap::new(),
             call_timeout_secs: None,
+            startup_timeout_secs: None,
         };
 
         let mut client =
@@ -457,6 +509,7 @@ mod http_transport {
             auth: None,
             headers,
             call_timeout_secs: None,
+            startup_timeout_secs: None,
         };
 
         let mut client =
@@ -655,6 +708,49 @@ mod grandchild {
         assert!(
             pid_gone(helper.0).await,
             "grandchild {} still alive after shutdown of a crashed server",
+            helper.0
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_timeout_fails_a_silent_server_and_kills_its_group() {
+        if !tool_available("python3") {
+            eprintln!("skipping mcp_fake: python3 not available");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("grandchild.pid");
+        let mut cfg = grandchild_config(&pid_file, false);
+        cfg.env
+            .insert("FAKE_MCP_NEVER_ANSWER".to_string(), "1".into());
+        cfg.startup_timeout_secs = Some(1);
+        let mut client = RmcpClient::new_stdio("fake".to_string(), &cfg).expect("client builds");
+
+        let started = std::time::Instant::now();
+        let err = client
+            .initialize()
+            .await
+            .expect_err("a server that never answers cannot start");
+        let helper = read_pid(&pid_file).await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            super::startup_limit(&err),
+            Some((1, "startup_timeout_secs")),
+            "{err:?}"
+        );
+        assert!(
+            std::error::Error::source(&err).is_some_and(|s| s.to_string()
+                == "MCP server `fake` did not start within 1s (`startup_timeout_secs`)"),
+            "{err:?}"
+        );
+        assert!(
+            pid_gone(helper.0).await,
+            "grandchild {} still alive after a startup timeout",
             helper.0
         );
     }

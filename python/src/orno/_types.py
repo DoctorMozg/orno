@@ -12,6 +12,8 @@ from typing import (
     TypeVar,
 )
 
+from ._events import MergeStatus, ReportedUsage
+
 JsonValue: TypeAlias = (
     "str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]"
 )
@@ -112,12 +114,16 @@ class MiddlewareConfig(TypedDict, total=False):
     prompt_cache: PromptCacheSettings | Literal[False]
 
 
+AgentEffort: TypeAlias = Literal["NONE", "LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"]
+
+
 class AgentConfig(TypedDict):
     model: str
     provider: str
     policy: AgentPolicy
-    effort: NotRequired[Literal["NONE", "LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"] | None]
+    effort: NotRequired[AgentEffort | None]
     system: NotRequired[str | None]
+    # Omitted equals []: the model gets no tools, and any tool call ends the call.
     allowed_tools: NotRequired[list[str]]
     output_schema: NotRequired[dict[str, JsonValue] | None]
     base_url: NotRequired[str | None]
@@ -152,7 +158,8 @@ class McpStdioConfig(TypedDict):
     transport: Literal["stdio"]
     command: list[str]
     env: NotRequired[dict[str, SecretValue]]
-    call_timeout_secs: NotRequired[int | None]
+    call_timeout_secs: NotRequired[int | None]  # seconds per tools/call, default 30
+    startup_timeout_secs: NotRequired[int | None]
 
 
 class McpHttpConfig(TypedDict):
@@ -160,7 +167,8 @@ class McpHttpConfig(TypedDict):
     url: str
     headers: NotRequired[dict[str, SecretValue]]
     auth: NotRequired[McpBearerAuth | McpBasicAuth | McpNoAuth | None]
-    call_timeout_secs: NotRequired[int | None]
+    call_timeout_secs: NotRequired[int | None]  # seconds per tools/call, default 30
+    startup_timeout_secs: NotRequired[int | None]
 
 
 class SpecBudget(TypedDict):
@@ -231,15 +239,6 @@ class TokenUsage:
     cost_usd: float | None
 
 
-class ReportedUsage(TypedDict):
-    """Token counts observed by the provider, separate from billed usage."""
-
-    input_tokens: int | None
-    output_tokens: int | None
-    cache_read_tokens: int | None
-    cache_write_tokens: int | None
-
-
 def is_reported_usage(value: object) -> TypeGuard[ReportedUsage]:
     """Narrow the optional reported_usage value of an LLM response event."""
     if not isinstance(value, dict):
@@ -271,9 +270,6 @@ class Worktree:
     base_sha: str
 
 
-MergeStatus: TypeAlias = Literal["merged", "conflict", "verify_failed"]
-
-
 @dataclass(frozen=True, slots=True)
 class MergeBranchResult:
     name: str
@@ -290,7 +286,10 @@ class MergeResult:
 
 
 class OrnoError(RuntimeError):
-    """The native runner rejected a run or a call."""
+    """The native runner rejected a run or a call.
+
+    A call error's ``details`` hold its ``node_id`` and node failure fields.
+    """
 
     def __init__(
         self,

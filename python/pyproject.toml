@@ -9,6 +9,8 @@ description = "Run Orno pipelines from Python"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "AGPL-3.0-only"
+# package_wheel.py copies the repository LICENSE here; PEP 639 forbids "..".
+license-files = ["LICENSE"]
 
 [project.urls]
 Repository = "https://github.com/DoctorMozg/orno"

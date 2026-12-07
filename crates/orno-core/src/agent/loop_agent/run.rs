@@ -14,8 +14,9 @@ use crate::agent::output_schema::{
 };
 use crate::agent::{Agent, AgentOutput, AgentRequest, BudgetScope};
 use crate::error::{AgentError, LlmError};
+use crate::events::failure::NOT_LISTED_REASON;
 use crate::events::redactor::Keep;
-use crate::events::{BudgetKind, Event, LlmFailure};
+use crate::events::{BudgetKind, Event, LlmFailure, ToolDenialCode};
 use crate::llm::{LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall};
 use crate::middleware::budget::{self, ContextBudgetError, ContextFit};
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
@@ -25,12 +26,16 @@ use crate::tool::net_guard::DomainRules;
 use crate::tool::{StateHandle, ToolInvocation};
 
 use super::history::History;
-use super::policy::{ToolCall, ToolFeedback};
+use super::policy::{Denial, ToolCall, ToolFeedback};
 use super::{LoopAgent, SUBAGENT_PREFIX, wire_name};
 
 /// Per-call cap on tool output appended to the history when the policy
 /// sets none.
 const DEFAULT_MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
+
+/// Largest remaining token budget sent as `max_tokens`; providers reject caps
+/// above a model's output limit, which multi-million run budgets exceed.
+const MAX_BUDGET_DERIVED_CAP: u32 = 16_384;
 
 /// `None` for an empty buffer so pipelines that never call `SetState`
 /// keep the same result shape; a poisoned lock also reads as
@@ -200,7 +205,7 @@ impl LoopAgent {
         // Fail up-front so the model never sees a schema it cannot call.
         for name in &req.allowed_tools {
             if self.find_handler(name).is_none() {
-                return Err(AgentError::UnknownToolCalled { name: name.clone() });
+                return Err(AgentError::UnregisteredTool { name: name.clone() });
             }
         }
 
@@ -408,7 +413,10 @@ impl LoopAgent {
     }
 
     fn build_llm_request(st: &RunState<'_>) -> Result<LlmRequest, AgentError> {
-        let max_tokens = Self::completion_cap(st, None)?;
+        // A large budget is left to the provider's default output cap; it is
+        // still enforced after the response by `charge_usage`.
+        let max_tokens =
+            Self::completion_cap(st, None)?.filter(|cap| *cap <= MAX_BUDGET_DERIVED_CAP);
         Ok(LlmRequest {
             provider: Arc::clone(&st.req.provider),
             model: Arc::clone(&st.req.model),
@@ -600,6 +608,20 @@ impl LoopAgent {
                 failure,
             })
             .await;
+        // The body becomes the node failure message, and providers can echo
+        // request headers back in it.
+        let error = match error {
+            LlmError::ApiError {
+                provider,
+                status,
+                body,
+            } => LlmError::ApiError {
+                provider,
+                status,
+                body: self.config.redactor.redact(&body).into_owned(),
+            },
+            other => other,
+        };
         AgentError::from(error)
     }
 
@@ -685,6 +707,30 @@ impl LoopAgent {
         }
     }
 
+    /// Records the terminal `not_listed` denial for a tool outside `allowed_tools`.
+    async fn refuse_unlisted(&self, st: &RunState<'_>, tool_name: &str) -> AgentError {
+        // The model chose this name, so it can carry private data.
+        if let Err(blocked) = self.apply_privacy(
+            &st.req.middleware,
+            Payload::Text(&mut tool_name.to_owned()),
+            Boundary::Identity,
+        ) {
+            return blocked;
+        }
+        self.record_denial(Denial {
+            run_id: st.run_id,
+            node_id: st.node_id,
+            declared: &self.config.redactor.redact(tool_name),
+            reason: NOT_LISTED_REASON,
+            code: ToolDenialCode::NotListed,
+            terminal: true,
+        })
+        .await;
+        AgentError::UnknownToolCalled {
+            name: tool_name.to_owned(),
+        }
+    }
+
     /// Runs one authorized call and prepares its paired history messages.
     async fn dispatch_tool(
         &self,
@@ -732,10 +778,8 @@ impl LoopAgent {
         // The fallback above lets an unallowed wire name through, and
         // `find_handler` searches every registered handler, so the
         // allowlist is enforced here.
-        if !st.req.allowed_tools.iter().any(|n| n == tool_name) {
-            return Err(AgentError::UnknownToolCalled {
-                name: tool_call.fn_name.clone(),
-            });
+        if !allowed {
+            return Err(self.refuse_unlisted(st, tool_name).await);
         }
 
         let mut feedback = if let Some(content) = self.subagent_depth_denial(st, tool_name).await {
@@ -931,11 +975,11 @@ impl LoopAgent {
         tool_call: &OrnoChatToolCall,
         parse_retry_spent: &mut bool,
     ) -> Result<ToolFeedback, AgentError> {
-        let handler =
-            self.find_handler(tool_name)
-                .ok_or_else(|| AgentError::UnknownToolCalled {
-                    name: tool_call.fn_name.clone(),
-                })?;
+        let handler = self
+            .find_handler(tool_name)
+            .ok_or_else(|| AgentError::UnregisteredTool {
+                name: tool_name.to_owned(),
+            })?;
         let inv = ToolInvocation {
             run_id: st.run_id,
             node_id: st.node_id,

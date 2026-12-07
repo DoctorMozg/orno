@@ -1091,18 +1091,25 @@ fn unlisted_bash_failure(cwd: &Path, plan: &mut Value) -> Value {
     );
     assert_eq!(denied.requests.len(), 1);
     assert!(!marker.exists());
-    assert!(
-        denied
-            .envelopes
-            .iter()
-            .all(|envelope| envelope["schema_version"] == 7)
+    for envelope in &denied.envelopes {
+        let tool_denial = envelope["event"]["type"] == "tool_denied"
+            || envelope["event"]["failure"]["kind"] == "tool_denied";
+        assert_eq!(envelope["schema_version"], if tool_denial { 9 } else { 7 });
+    }
+    assert_eq!(
+        denied.events("tool_denied"),
+        vec![&json!({
+            "type":"tool_denied","run_id":denied.events("run_started")[0]["run_id"],
+            "node_id":"a#1","tool_name":"Bash","reason":"tool is not listed in allowed_tools",
+            "reason_code":"not_listed","terminal":true
+        })]
     );
     let failure = &denied.events("node_finished")[0]["failure"];
     assert_eq!(
         failure,
         &json!({
-            "kind":"executor_error",
-            "error":"node `a#1` failed: agent called unknown tool `Bash`"
+            "kind":"tool_denied","tool_name":"Bash",
+            "reason":"tool is not listed in allowed_tools","reason_code":"not_listed"
         })
     );
     failure.clone()
@@ -1803,11 +1810,15 @@ for line in sys.stdin:
             contents = "INFO periodic fixture heartbeat completed\n" * repeated + "ERROR preserved synthetic failure"
             if mode == "summary_repeat":
                 contents = "INFO summary canary U8SUMMARYTOKEN safely retained neighbor\n" + contents
+        elif mode == "env_error":
+            import os
+            contents = ("credentials rejected: " + os.environ["GITHUB_TOKEN"] +
+                        " and " + os.environ["UPSTREAM_ID"])
         elif mode == "tool_error":
             contents = "x"*83 + " rejected-mcp-canary@example.test"
         else:
             contents = "x"*83 + " returned-mcp-canary@example.test"
-        result = {"content":[{"type":"text","text":contents}],"isError":mode=="tool_error"}
+        result = {"content":[{"type":"text","text":contents}],"isError":mode in ("tool_error", "env_error")}
         if mode.startswith("field_"):
             structured = {"private_id":"MCP_SYNTHETIC_STRUCTURED_ID","label":"structured neighbor"}
             text_json = {"private_id":"MCP_SYNTHETIC_TEXT_ID","label":"text neighbor"}
@@ -1883,6 +1894,32 @@ fn mcp_plan(url: &str, dir: &Path, mode: &str) -> Value {
         "fake":{"transport":"stdio","command":["python3",script,dir.join("mcp.jsonl"),mode]}
     });
     plan
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_error_echoing_literal_env_credentials_is_masked() {
+    const TOKEN: &str = "ghp_literalFixtureToken42";
+    const OPAQUE: &str = "k9Fq2LzP0wXa7RtY";
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let mut plan = mcp_plan(&upstream.url, dir.path(), "env_error");
+    plan["mcp_servers"]["fake"]["env"] = json!({"GITHUB_TOKEN": TOKEN, "UPSTREAM_ID": OPAQUE});
+    let result = run(
+        upstream,
+        &plan,
+        vec![
+            tool("env-call", "mcp_fake_echo", &json!({"message":"hi"})),
+            text("done", 4, 2),
+        ],
+        dir.path(),
+    );
+    result.require_success();
+    let output = result.events("mcp_tool_call_completed")[0]["output_excerpt"]
+        .as_str()
+        .unwrap();
+    assert_eq!(output, "credentials rejected: *** and ***");
+    assert!(!result.stdout.contains(TOKEN) && !result.stdout.contains(OPAQUE));
 }
 
 #[test]
@@ -2298,7 +2335,10 @@ fn provider_rejection_pairs_with_sanitized_request_lifecycle() {
         assert_eq!(start["system_excerpt"], "Synthetic runtime fixture.");
         assert_eq!(
             failure["failure"],
-            json!({"kind":"api_error","status":400,"body_excerpt":""})
+            json!({
+                "kind":"api_error","status":400,
+                "body_excerpt":r#"{"error":{"message":"[REDACTED:EMAIL]"}}"#
+            })
         );
         result.excludes(&["safe@example.test", "provider-reply-canary@example.test"]);
     }
@@ -2839,7 +2879,7 @@ fn privacy_blocks_a_matched_unknown_tool_name_before_dispatch() {
         assert_eq!(result.requests[0]["tools"][0]["function"]["name"], "Bash");
         assert!(!marker.exists());
         assert!(result.events("tool_call_recorded").is_empty());
-        assert!(result.events("tool_denied").is_empty());
+        assert_eq!(result.events("tool_denied").len(), usize::from(!protect));
         assert_unknown_tool_failure(&result, UNKNOWN_NAME, protect);
         if !protect {
             let upstream = Upstream::start();
@@ -2876,9 +2916,10 @@ fn assert_unknown_tool_failure(result: &Run, name: &str, protect: bool) {
         result.excludes(&[name]);
     } else {
         let failure = &result.events("node_finished")[0]["failure"];
-        let reason = format!("agent called unknown tool `{name}`");
-        assert_eq!(failure["kind"], "executor_error");
-        assert!(failure["error"].as_str().unwrap().contains(&reason));
+        assert_eq!(failure["kind"], "tool_denied");
+        assert_eq!(failure["tool_name"], name);
+        assert_eq!(failure["reason_code"], "not_listed");
+        let reason = format!("tool `{name}` was denied");
         assert!(
             finished[0]["error"]["message"]
                 .as_str()

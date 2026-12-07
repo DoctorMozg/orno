@@ -14,11 +14,12 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::ToolError;
+use crate::events::ToolDenialCode;
 
 use super::fs_util::run_blocking;
 
-fn denied(reason: String) -> ToolError {
-    ToolError::Denied { reason }
+fn denied(code: ToolDenialCode, reason: String) -> ToolError {
+    ToolError::Denied { code, reason }
 }
 
 fn io_err(source: std::io::Error) -> ToolError {
@@ -41,12 +42,14 @@ fn reject_malformed(requested: &str) -> Result<(), ToolError> {
         .components()
         .any(|c| c == Component::ParentDir)
     {
-        return Err(denied(format!(
-            "path contains `..` components: {requested}"
-        )));
+        return Err(denied(
+            ToolDenialCode::OutsideRoots,
+            format!("path contains `..` components: {requested}"),
+        ));
     }
     if requested.is_empty() {
         return Err(denied(
+            ToolDenialCode::InvalidPath,
             "path has no file-name component: empty path".to_string(),
         ));
     }
@@ -69,15 +72,23 @@ pub(super) fn resolve_in_root(root: &Path, requested: &str) -> Result<PathBuf, T
     let existing = joined
         .ancestors()
         .find(|a| a.symlink_metadata().is_ok())
-        .ok_or_else(|| denied(format!("no existing ancestor for path: {requested}")))?;
+        .ok_or_else(|| {
+            denied(
+                ToolDenialCode::InvalidPath,
+                format!("no existing ancestor for path: {requested}"),
+            )
+        })?;
     let canon_existing = existing.canonicalize().map_err(io_err)?;
 
     if !canon_existing.starts_with(&canon_root) {
-        return Err(denied(format!(
-            "path `{}` is outside the allowed root `{}`",
-            canon_existing.display(),
-            canon_root.display(),
-        )));
+        return Err(denied(
+            ToolDenialCode::OutsideRoots,
+            format!(
+                "path `{}` is outside the allowed root `{}`",
+                canon_existing.display(),
+                canon_root.display(),
+            ),
+        ));
     }
 
     let tail = joined
@@ -87,9 +98,10 @@ pub(super) fn resolve_in_root(root: &Path, requested: &str) -> Result<PathBuf, T
         return Ok(canon_existing);
     }
     if joined.file_name().is_none() {
-        return Err(denied(format!(
-            "path has no file-name component: {requested}"
-        )));
+        return Err(denied(
+            ToolDenialCode::InvalidPath,
+            format!("path has no file-name component: {requested}"),
+        ));
     }
     Ok(canon_existing.join(tail))
 }
@@ -100,6 +112,7 @@ pub(super) fn resolve_in_root(root: &Path, requested: &str) -> Result<PathBuf, T
 pub(super) fn resolve_in_roots(roots: &[PathBuf], requested: &str) -> Result<PathBuf, ToolError> {
     let Some((first, rest)) = roots.split_first() else {
         return Err(denied(
+            ToolDenialCode::NoRoots,
             "no jail boundary is configured: `roots` is empty".to_string(),
         ));
     };
@@ -120,14 +133,17 @@ pub(super) fn resolve_in_roots(roots: &[PathBuf], requested: &str) -> Result<Pat
     // Every root refused the path. Name them all so the model sees the
     // full allowed set instead of only `roots[0]`.
     match first_failure {
-        ToolError::Denied { .. } => Err(denied(format!(
-            "path `{requested}` is outside the allowed roots [{}]",
-            roots
-                .iter()
-                .map(|r| r.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ))),
+        ToolError::Denied { .. } => Err(denied(
+            ToolDenialCode::OutsideRoots,
+            format!(
+                "path `{requested}` is outside the allowed roots [{}]",
+                roots
+                    .iter()
+                    .map(|r| r.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+        )),
         other => Err(other),
     }
 }
@@ -137,10 +153,10 @@ pub(super) fn resolve_in_roots(roots: &[PathBuf], requested: &str) -> Result<Pat
 /// open. A missing target is fine.
 fn ensure_regular_file(path: &Path) -> Result<(), ToolError> {
     match std::fs::metadata(path) {
-        Ok(meta) if !meta.is_file() => Err(denied(format!(
-            "path `{}` is not a regular file",
-            path.display()
-        ))),
+        Ok(meta) if !meta.is_file() => Err(denied(
+            ToolDenialCode::InvalidPath,
+            format!("path `{}` is not a regular file", path.display()),
+        )),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(io_err(e)),
@@ -196,7 +212,7 @@ mod tests {
 
         let err = resolve_in_root(tmp.path(), &escape).expect_err("must reject `..`");
         match err {
-            ToolError::Denied { reason } => assert!(reason.contains("..")),
+            ToolError::Denied { reason, .. } => assert!(reason.contains("..")),
             other => panic!("expected Denied, got {other:?}"),
         }
     }
@@ -211,7 +227,7 @@ mod tests {
         let err = resolve_in_root(root.path(), outside.to_str().unwrap())
             .expect_err("must reject outside");
         match err {
-            ToolError::Denied { reason } => {
+            ToolError::Denied { reason, .. } => {
                 assert!(reason.contains("outside"), "unexpected reason: {reason}");
             },
             other => panic!("expected Denied, got {other:?}"),
@@ -226,7 +242,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().expect("create tempdir");
         let err = resolve_in_root(tmp.path(), "").expect_err("empty path must be rejected");
         match err {
-            ToolError::Denied { reason } => {
+            ToolError::Denied { reason, .. } => {
                 assert!(
                     reason.contains("file-name"),
                     "reason must name the missing file-name component, got {reason:?}",
@@ -268,7 +284,7 @@ mod tests {
         let err = resolve_in_root(root.path(), link.to_str().unwrap())
             .expect_err("symlink escape must be rejected");
         match err {
-            ToolError::Denied { reason } => {
+            ToolError::Denied { reason, .. } => {
                 assert!(reason.contains("outside"), "unexpected reason: {reason}");
             },
             other => panic!("expected Denied, got {other:?}"),
@@ -374,7 +390,7 @@ mod tests {
                 .await
                 .expect_err("non-regular file must be rejected");
             match err {
-                ToolError::Denied { reason } => assert!(reason.contains("regular"), "{reason}"),
+                ToolError::Denied { reason, .. } => assert!(reason.contains("regular"), "{reason}"),
                 other => panic!("expected Denied, got {other:?}"),
             }
         }
@@ -428,7 +444,7 @@ mod tests {
             .expect_err("must reject");
 
         match err {
-            ToolError::Denied { reason } => {
+            ToolError::Denied { reason, .. } => {
                 for root in &roots {
                     assert!(
                         reason.contains(&root.path().display().to_string()),
@@ -447,7 +463,7 @@ mod tests {
 
         let err = resolve_in_roots(&paths(&roots), &sneaky).expect_err("must reject `..`");
 
-        assert!(matches!(err, ToolError::Denied { ref reason } if reason.contains("..")));
+        assert!(matches!(err, ToolError::Denied { ref reason, .. } if reason.contains("..")));
     }
 
     #[cfg(unix)]

@@ -1,5 +1,6 @@
 import {
-  isReportedUsage, OrnoError, run, type MiddlewareConfig,
+  EVENT_TYPES, isEvent, isReportedUsage, OrnoError, run, type BudgetKind, type EventEnvelope,
+  type EventType, type KnownEvent, type MiddlewareConfig, type ReportedUsage, type ToolDenialCode,
   type Plan, type PlanContext, type PlanSpec, type RunContext,
 } from "@doctormozg/orno";
 
@@ -114,3 +115,45 @@ const invalidRecognizer: MiddlewareConfig = { pii: { recognizers: [{ id: "broken
 const invalidSetting: MiddlewareConfig = { command_filter: true };
 void invalidRecognizer;
 void invalidSetting;
+
+type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+
+function narrowEvents({ event }: EventEnvelope): void {
+  if (isEvent(event, "run_finished")) {
+    const ok: boolean = event.ok;
+    const failed: readonly string[] = event.failed_nodes;
+    const error = event.error;
+    if (error?.kind === "budget_exceeded") {
+      const kind: BudgetKind = error.budget_kind;
+      void kind;
+    }
+    // @ts-expect-error run_finished declares no node_id, so it stays unknown.
+    const nodeId: string = event.node_id;
+    void ok, failed, nodeId;
+  }
+  if (isEvent(event, "node_finished")) {
+    const failure = event.failure;
+    if (failure?.kind === "tool_denied") {
+      const code: ToolDenialCode = failure.reason_code;
+      // @ts-expect-error reason_code is a closed set of codes.
+      const wrong: ToolDenialCode = "made_up";
+      void code, wrong;
+    }
+  }
+  if (isEvent(event, "llm_request_failed") && event.failure.kind === "api_error") {
+    const status: number = event.failure.status;
+    void status;
+  }
+  if (isEvent(event, "llm_response_received")) {
+    const usage: Equal<typeof event.reported_usage, ReportedUsage | null | undefined> = true;
+    void usage;
+  }
+  // @ts-expect-error Only generated event types can be narrowed to.
+  isEvent(event, "no_such_event");
+  // Events from a newer engine still type-check: the envelope stays open.
+  const future: EventEnvelope["event"] = { type: "from_a_newer_engine", detail: 1 };
+  const known: KnownEvent = { type: "run_started", run_id: "run_1" };
+  const types: readonly EventType[] = EVENT_TYPES;
+  void future, known, types;
+}
+void narrowEvents;

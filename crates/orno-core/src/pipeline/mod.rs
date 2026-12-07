@@ -12,7 +12,7 @@ pub use schema::{
     AgentConfig, AgentPolicy, McpAuthConfig, McpHttpConfig, McpServerConfig, McpStdioConfig,
     OnHistoryOverflow, OnParseError, Price,
 };
-pub use secret::{SecretRef, SecretString};
+pub use secret::{SecretRef, SecretString, credential_env_key};
 pub use spec::{CommandSpec, PipelineSpec, SpecBudget};
 pub use wildcards::expand_agent_wildcards;
 

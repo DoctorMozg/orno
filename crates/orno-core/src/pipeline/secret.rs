@@ -116,6 +116,57 @@ impl fmt::Debug for SecretString {
     }
 }
 
+/// Environment names that conventionally hold a credential, such as
+/// `GITHUB_TOKEN` or `AWS_SECRET_ACCESS_KEY`.
+#[must_use]
+pub fn credential_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper == "AUTH"
+        || [
+            "TOKEN",
+            "PASSWORD",
+            "PASSWD",
+            "SECRET",
+            "CREDENTIAL",
+            "CREDENTIALS",
+            "AUTHORIZATION",
+            "COOKIE",
+            "APIKEY",
+            "API_KEY",
+            "PRIVATE_KEY",
+            "ACCESS_KEY",
+        ]
+        .iter()
+        .any(|&name| {
+            upper == name
+                || upper
+                    .strip_suffix(name)
+                    .is_some_and(|prefix| prefix.ends_with('_'))
+        })
+}
+
+/// Shortest literal env value masked without a credential-shaped name.
+const MIN_OPAQUE_ENV_VALUE_LEN: usize = 16;
+
+/// A literal env value that looks like a token under an ordinary name: long,
+/// mixing letters and digits, or a URL with userinfo. Words, numbers and
+/// paths stay visible, since masking them rewrites ordinary command output.
+pub(super) fn opaque_env_value(value: &str) -> bool {
+    if value.contains(char::is_whitespace) {
+        return false;
+    }
+    if let Some((_, rest)) = value.split_once("://") {
+        return rest
+            .split('/')
+            .next()
+            .is_some_and(|authority| authority.contains('@'));
+    }
+    value.len() >= MIN_OPAQUE_ENV_VALUE_LEN
+        && !value.starts_with(['/', '.', '~'])
+        && value.bytes().any(|b| b.is_ascii_alphabetic())
+        && value.bytes().any(|b| b.is_ascii_digit())
+}
+
 /// Prints map keys but hides values, which carry credentials for MCP
 /// `env` and `headers`.
 pub(super) struct RedactedValues<'a, V>(pub(super) &'a BTreeMap<String, V>);

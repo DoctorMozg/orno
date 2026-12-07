@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::task::{Id, JoinError, JoinSet};
+use tokio::time::Instant;
 use tracing::instrument;
 use tracing::instrument::WithSubscriber;
 
@@ -59,6 +60,9 @@ pub struct ScriptRunInputs {
     pub plan_value: Value,
     /// Recording and replay of the run's calls.
     pub tape: ScriptTape,
+    /// When the run's `timeout_secs` clock started; work before the script,
+    /// such as MCP startup, counts against it.
+    pub started_at: Instant,
 }
 
 /// How a run ended; mirrors the `RunFinished` envelope.
@@ -490,7 +494,8 @@ impl<'a> Driver<'a> {
         start: impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
         inputs: &ScriptRunInputs,
     ) -> End {
-        let timeout = Duration::from_secs(inputs.spec.budget.timeout_secs);
+        let deadline_at = inputs.started_at + Duration::from_secs(inputs.spec.budget.timeout_secs);
+        let timeout = deadline_at.saturating_duration_since(Instant::now());
         let params = RunParams {
             env: inputs.env.clone(),
             run_id: inputs.run_id.clone(),
@@ -504,7 +509,7 @@ impl<'a> Driver<'a> {
             Ok(script) => script,
             Err(e) => return End::Internal(e.to_string()),
         };
-        let deadline = tokio::time::sleep(timeout);
+        let deadline = tokio::time::sleep_until(deadline_at);
         tokio::pin!(deadline);
 
         loop {
@@ -781,7 +786,13 @@ impl<'a> Driver<'a> {
         }
         match output.js {
             Ok(value) => call.resolve(&value),
-            Err(detail) => call.reject(&detail),
+            Err(mut detail) => {
+                // Added after recording, so replay attaches it the same way.
+                if let Some(map) = detail.as_object_mut() {
+                    map.insert("node_id".into(), Value::String(running.node_id.clone()));
+                }
+                call.reject(&detail);
+            },
         }
         None
     }

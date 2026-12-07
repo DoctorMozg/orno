@@ -51,6 +51,7 @@ fn filesystem_server_config(allowed_dir: &str) -> McpStdioConfig {
         ],
         env: std::collections::BTreeMap::new(),
         call_timeout_secs: None,
+        startup_timeout_secs: None,
     }
 }
 

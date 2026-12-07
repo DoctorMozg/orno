@@ -77,7 +77,7 @@ Fields per transport, from [Pipeline JS › mcp_servers](../reference/pipeline-j
 
 - `stdio`: `command` (argv array, never passed through a shell), `env`.
 - `http`: `url`, `headers`, `auth`.
-- Both: `call_timeout_secs` (per `tools/call`, default 30). The handshake allows 30 s.
+- Both: `call_timeout_secs` (per `tools/call`, default 30) and `startup_timeout_secs` (default 30), which bounds the whole startup: spawn or connect, the handshake and `tools/list` together.
 
 A server name is used inside tool names, and two names where one is an underscore-prefix of the other (`a` and `a_b`) are rejected because wire names would be ambiguous.
 
@@ -144,11 +144,21 @@ The child gets `PATH` and these entries and nothing else, so list every variable
 
 Use `auth` and let orno build the `Bearer` or `Basic` value. Setting `auth` and an `Authorization` header together is a validation error.
 
+### What gets redacted
+
+Handle values are always redacted. Literals are redacted too, but a handle is still the better place for a credential:
+
+- every literal http `headers` value and `auth` token or password, plus the `user:password` pair a `basic` login sends as base64;
+- a literal stdio `env` value (or a command `env` value) whose name looks like a credential, such as `GITHUB_TOKEN`, `DB_PASSWORD` or `AWS_SECRET_ACCESS_KEY`;
+- a literal `env` value shaped like a token under any name: at least 16 characters that mix letters and digits, or a URL with a `user:password@` part.
+
+So an error from the server that echoes `GITHUB_TOKEN` shows `***` in its `mcp_tool_call_completed` excerpt. Ordinary settings such as `DEBUG: "1"` or `REGION: "eu-west-1"` stay visible. `orno plan` masks the same values, and `orno validate` warns about a literal under a credential name so you can move it to `secret("NAME")`.
+
 ## Run behavior
 
 At run start, before `run()`:
 
-1. orno spawns the process, or connects, and sends `initialize` then `tools/list`.
+1. For each server some agent lists in `allowed_tools`, orno spawns the process, or connects, and sends `initialize` then `tools/list`, all within `startup_timeout_secs` and within what is left of the run's `budget.timeout_secs`. A declared server no agent lists is not started; `orno validate` warns about it. Startup time counts against `budget.timeout_secs`.
 2. It resolves each agent's wildcard against that list once. A tool the server adds mid-run is not exposed. The next run picks it up.
 3. At run end it shuts the server down, and reaps a stdio child's process group.
 
@@ -159,9 +169,10 @@ Events show it: `mcp_server_starting`, `mcp_server_handshaked`, then per call `m
 | Failure                                     | What you see                                                                                           |
 | ------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | A server fails to spawn or handshake        | The run ends before `run()` with `run_finished.ok: false` and `error.kind: "mcp_server_failed"` naming the server, exit code `1`. |
+| A server does not finish starting in time   | The same, with a `reason` naming the limit, such as ``MCP server `scanner` did not start within 30s (`startup_timeout_secs`)``, or `` (`budget.timeout_secs`)`` when the run's wall clock ran out first. |
 | A server crashes mid-run                    | An `mcp_server_crashed` event with the `reason`. The calling agent fails.                              |
 | A tool reports `isError: true`              | `mcp_tool_call_completed` with `ok: false`. The model gets `error: ...` and the loop continues.        |
-| A call gets no reply in `call_timeout_secs`, or the transport drops | `mcp_tool_call_completed` with `ok: false`. The call fails, and `run()` catches an `OrnoError` with `kind: "executor_error"`. |
+| A call gets no reply in `call_timeout_secs` (default 30), or the transport drops | `mcp_tool_call_completed` with `ok: false`. The agent call fails, and `run()` catches an `OrnoError` with `kind: "executor_error"`. A timeout's message says ``call_tool timed out after 30s; raise `call_timeout_secs` on this server``. |
 | A blocked `url` (non-loopback `http`, or a literal private, link-local or metadata IP) | Validation error. |
 
 To handle a flaky server in the script, catch the call's `OrnoError`:

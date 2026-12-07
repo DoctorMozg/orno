@@ -10,7 +10,7 @@ use super::helpers::{
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::agent::{Agent, AgentOutput, AgentRequest};
 use crate::error::{AgentError, LlmError};
-use crate::events::{BudgetKind, Event, EventSink, InMemorySink, Redactor};
+use crate::events::{BudgetKind, Event, EventSink, InMemorySink, Redactor, ToolDenialCode};
 use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage, Usage};
 use crate::pipeline::AgentConfig;
 use crate::tool::{SubagentHandler, ToolEffect, ToolHandler};
@@ -248,13 +248,30 @@ async fn respond_is_unknown_when_no_schema_is_set() {
     let mut req = request();
     req.policy.max_iterations = 2;
     req.policy.max_tool_calls = 2;
-    let (result, transport, _) = run_with(vec![respond("c1", good())], req).await;
+    let (result, transport, sink) = run_with(vec![respond("c1", good())], req).await;
 
     assert!(
         matches!(result, Err(AgentError::UnknownToolCalled { ref name }) if name == "Respond"),
         "{result:?}",
     );
     assert!(transport.tools_seen()[0].is_empty());
+    let denials: Vec<_> = sink
+        .snapshot()
+        .into_iter()
+        .filter_map(|e| match e.event {
+            Event::ToolDenied {
+                tool_name,
+                reason_code,
+                terminal,
+                ..
+            } => Some((tool_name, reason_code, terminal)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        denials,
+        [("Respond".to_owned(), ToolDenialCode::NotListed, true)]
+    );
 }
 
 #[tokio::test]

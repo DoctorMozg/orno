@@ -102,7 +102,7 @@ jq -c 'select(.event.node_id == "review#2") | .event' events.ndjson
 | `node_payload_failure`     | A command exited non-zero or was killed.                              | `exit_code`, `signal`, `stderr_tail`.                                                 |
 | `iteration_limit_exceeded` | The agent used every iteration without finishing.                     | [Agent never converges](#agent-never-converges).                                      |
 | `budget_exceeded`          | A token, tool-call or cost limit broke.                               | `budget_kind`. See [tighten the budget](tighten-budget.md).                           |
-| `tool_denied`              | A tool hit a terminal denial, such as a path outside `roots`.         | `tool_name` and `reason`.                                                             |
+| `tool_denied`              | A tool hit a terminal denial, such as a path outside `roots` or a tool missing from `allowed_tools`. | `tool_name`, `reason_code` and `reason`.                               |
 | `output_schema_violation`  | The agent never produced an answer matching `output_schema`.          | `errors` lists the last attempt's violations. Loosen the schema or sharpen the prompt. |
 | `timed_out`                | The call's `timeout_secs` elapsed.                                    | `limit_secs`. For a command, `stderr_tail` shows its last words.                      |
 | `cancelled`                | The call was in flight when the run ended and was aborted.            | Look at the other failure: this one is a victim.                                      |

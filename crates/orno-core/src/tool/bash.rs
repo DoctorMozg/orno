@@ -18,7 +18,7 @@ use tracing::{debug, instrument, warn};
 use super::path_guard::jail_path;
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::{RecoverableKind, SandboxError, ToolError};
-use crate::events::{Redactor, truncate_excerpt};
+use crate::events::{Redactor, ToolDenialCode, truncate_excerpt};
 use crate::middleware::command::{self, CapturedOutput, CommandIdentity, Termination};
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 use crate::sandbox::Bwrap;
@@ -98,6 +98,7 @@ impl BashHandler {
             return Ok(cmd);
         };
         let denied = |e: SandboxError| ToolError::Denied {
+            code: ToolDenialCode::SandboxUnavailable,
             reason: format!("sandboxed Bash cannot start: {e}"),
         };
         let bwrap = self
@@ -269,6 +270,7 @@ async fn bash_workdir(
         return Ok(root.cloned());
     };
     let root = root.ok_or_else(|| ToolError::Denied {
+        code: ToolDenialCode::NoRoots,
         reason: "Bash `cwd` requires a non-empty `roots` list; \
                  no jail boundary is configured for this agent"
             .to_string(),

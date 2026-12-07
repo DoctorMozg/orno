@@ -104,6 +104,7 @@ pub async fn run(recording: &Path, script: Option<&Path>, progress: bool) -> Res
             recorder: None,
             replay: Some(tape),
         },
+        started_at: tokio::time::Instant::now(),
     };
     let started = Cell::new(false);
     let run = async {

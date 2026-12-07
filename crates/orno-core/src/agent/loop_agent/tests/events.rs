@@ -321,6 +321,59 @@ async fn provider_api_error_preserves_safe_diagnostics(
     }
 }
 
+const ECHOED_SECRET: &str = "sk-echoed-in-error-body";
+
+struct SecretEchoTransport;
+
+#[async_trait::async_trait]
+impl LlmTransport for SecretEchoTransport {
+    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        Err(LlmError::ApiError {
+            provider: req.provider.to_string(),
+            status: 400,
+            body: format!("invalid header: Bearer {ECHOED_SECRET}"),
+        })
+    }
+}
+
+#[tokio::test]
+async fn provider_error_body_masks_configured_secrets_everywhere() {
+    // Providers can echo request headers back in an error body; the secret must
+    // not reach the failure event or the error that becomes the node failure.
+    let sink = Arc::new(InMemorySink::new());
+    let agent = LoopAgent::new(LoopAgentConfig {
+        transport: Arc::new(SecretEchoTransport),
+        sink: sink.clone(),
+        redactor: Arc::new(Redactor::new(&BTreeMap::from([(
+            "PROVIDER_KEY".to_string(),
+            ECHOED_SECRET.to_string(),
+        )]))),
+        body_excerpt_max_bytes: DEFAULT_BODY_EXCERPT_BYTES,
+        tools: Vec::new(),
+    });
+
+    let error = agent
+        .run("run_test", "n", request())
+        .await
+        .expect_err("provider failure must propagate");
+
+    let excerpt = sink
+        .snapshot()
+        .into_iter()
+        .find_map(|envelope| match envelope.event {
+            Event::LlmRequestFailed {
+                failure: LlmFailure::ApiError { body_excerpt, .. },
+                ..
+            } => Some(body_excerpt),
+            _ => None,
+        })
+        .expect("LlmRequestFailed must carry the ApiError");
+    assert_eq!(excerpt, "invalid header: Bearer ***");
+    let message = error.to_string();
+    assert!(message.contains("invalid header: Bearer ***"), "{message}");
+    assert!(!format!("{error:?}").contains(ECHOED_SECRET), "{error:?}");
+}
+
 fn response_privacy(action: PrivacyAction) -> Arc<ResolvedMiddleware> {
     Arc::new(ResolvedMiddleware {
         pii: Some(PiiSettings {

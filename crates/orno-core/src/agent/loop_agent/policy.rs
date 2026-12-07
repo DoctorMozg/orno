@@ -6,8 +6,8 @@
 use serde_json::Value;
 
 use crate::error::{AgentError, RecoverableKind, ToolError};
-use crate::events::Event;
 use crate::events::redactor::Keep;
+use crate::events::{Event, ToolDenialCode};
 use crate::llm::OrnoChatToolCall;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
@@ -60,6 +60,16 @@ pub(super) struct ToolCall<'a> {
     pub(super) policy: &'a AgentPolicy,
     pub(super) middleware: &'a ResolvedMiddleware,
     pub(super) model_cap: usize,
+}
+
+/// One refused call, as the `ToolDenied` event reports it.
+pub(super) struct Denial<'a> {
+    pub(super) run_id: &'a str,
+    pub(super) node_id: &'a str,
+    pub(super) declared: &'a str,
+    pub(super) reason: &'a str,
+    pub(super) code: ToolDenialCode,
+    pub(super) terminal: bool,
 }
 
 pub(super) struct ToolFeedback {
@@ -224,21 +234,46 @@ impl LoopAgent {
         Ok(feedback)
     }
 
-    /// Emit the ordinary policy denial using the declared tool name.
-    async fn deny(&self, inv: &ToolInvocation<'_>, declared: &str, reason: &str) -> String {
+    /// Record the one `ToolDenied` event a refused call gets.
+    pub(super) async fn record_denial(&self, denial: Denial<'_>) {
         self.config
             .sink
             .record(Event::ToolDenied {
-                run_id: inv.run_id.to_string(),
-                node_id: inv.node_id.to_string(),
-                tool_name: declared.to_string(),
-                reason: reason.to_owned(),
+                run_id: denial.run_id.to_string(),
+                node_id: denial.node_id.to_string(),
+                tool_name: denial.declared.to_string(),
+                reason: denial.reason.to_owned(),
+                reason_code: denial.code,
+                terminal: denial.terminal,
             })
             .await;
+    }
+
+    /// Emit a non-terminal policy denial using the declared tool name.
+    async fn deny(
+        &self,
+        inv: &ToolInvocation<'_>,
+        declared: &str,
+        code: ToolDenialCode,
+        reason: &str,
+    ) -> String {
+        self.record_denial(Denial {
+            run_id: inv.run_id,
+            node_id: inv.node_id,
+            declared,
+            reason,
+            code,
+            terminal: false,
+        })
+        .await;
         format!("denied: tool `{declared}` blocked by {reason}")
     }
 
-    async fn gate_network_urls(&self, call: &ToolCall<'_>, args: &Value) -> Option<String> {
+    async fn gate_network_urls(
+        &self,
+        call: &ToolCall<'_>,
+        args: &Value,
+    ) -> Option<(ToolDenialCode, String)> {
         let name = call.handler.name();
         // A subagent's arguments describe a task. Its own loop gates its effects.
         if !call.handler.effect().requires_network() || name.starts_with(SUBAGENT_PREFIX) {
@@ -251,8 +286,8 @@ impl LoopAgent {
             );
         }
         for url in extract_network_urls(args) {
-            if let Some(reason) = self.url_denial(&url, call).await {
-                return Some(reason);
+            if let Some(denial) = self.url_denial(&url, call).await {
+                return Some(denial);
             }
         }
         None
@@ -260,12 +295,17 @@ impl LoopAgent {
 
     /// Why `url` must not be requested under `policy`, or `None` when it
     /// may proceed.
-    async fn url_denial(&self, url: &reqwest::Url, call: &ToolCall<'_>) -> Option<String> {
+    async fn url_denial(
+        &self,
+        url: &reqwest::Url,
+        call: &ToolCall<'_>,
+    ) -> Option<(ToolDenialCode, String)> {
         let policy = call.policy;
         let scheme = url.scheme();
         if scheme != "http" && scheme != "https" {
-            return Some(format!(
-                "scheme `{scheme}` not permitted; only http and https are allowed"
+            return Some((
+                ToolDenialCode::SchemeNotPermitted,
+                format!("scheme `{scheme}` not permitted; only http and https are allowed"),
             ));
         }
         let host = url.host_str()?;
@@ -275,7 +315,10 @@ impl LoopAgent {
         if let Some(ip) = literal
             && is_blocked_ip(ip)
         {
-            return Some(format!("IP `{ip}` is not a routable public address"));
+            return Some((
+                ToolDenialCode::BlockedAddress,
+                format!("IP `{ip}` is not a routable public address"),
+            ));
         }
         let verdict = DomainRules {
             allowed: &policy.allowed_domains,
@@ -283,24 +326,43 @@ impl LoopAgent {
         }
         .check(host);
         match verdict {
-            DomainVerdict::Blocked => return Some(format!("blocked_domains contains `{host}`")),
+            DomainVerdict::Blocked => {
+                return Some((
+                    ToolDenialCode::DomainBlocked,
+                    format!("blocked_domains contains `{host}`"),
+                ));
+            },
             DomainVerdict::NotAllowed => {
-                return Some(format!("allowed_domains does not contain `{host}`"));
+                return Some((
+                    ToolDenialCode::DomainNotAllowed,
+                    format!("allowed_domains does not contain `{host}`"),
+                ));
             },
             _ => {},
         }
         if literal.is_some() {
             return None;
         }
-        // Pre-resolve so the denial names the offending address. Open
-        // egress fails closed on DNS errors; an allowlisted host is
-        // trusted by the operator and its lookup failure only warns (the
-        // connect-time guard still filters what is dialed).
+        self.resolved_denial(host, verdict, call).await
+    }
+
+    /// Pre-resolve so the denial names the offending address. Open
+    /// egress fails closed on DNS errors; an allowlisted host is
+    /// trusted by the operator and its lookup failure only warns (the
+    /// connect-time guard still filters what is dialed).
+    async fn resolved_denial(
+        &self,
+        host: &str,
+        verdict: DomainVerdict,
+        call: &ToolCall<'_>,
+    ) -> Option<(ToolDenialCode, String)> {
         match self.resolver.resolve(host).await {
-            Ok(addrs) => addrs
-                .iter()
-                .find(|ip| is_blocked_ip(**ip))
-                .map(|ip| format!("host `{host}` resolved to blocked IP `{ip}`")),
+            Ok(addrs) => addrs.iter().find(|ip| is_blocked_ip(**ip)).map(|ip| {
+                (
+                    ToolDenialCode::BlockedAddress,
+                    format!("host `{host}` resolved to blocked IP `{ip}`"),
+                )
+            }),
             Err(e) if verdict == DomainVerdict::Allowlisted => {
                 tracing::warn!(
                     net.host = %self.safe_diagnostic(call.middleware, host),
@@ -315,7 +377,10 @@ impl LoopAgent {
                     error = %self.safe_diagnostic(call.middleware, &e.to_string()),
                     "DNS resolution failed; denying request",
                 );
-                Some(format!("DNS resolution failed for host `{host}`: {e}"))
+                Some((
+                    ToolDenialCode::DnsFailed,
+                    format!("DNS resolution failed for host `{host}`: {e}"),
+                ))
             },
         }
     }
@@ -411,7 +476,9 @@ impl LoopAgent {
         let name = call.handler.name();
         if let Some(reason) = effect_denial(call.handler.effect(), call.policy) {
             self.protect_denied_arguments(call.middleware, args);
-            return Ok(self.deny(&inv, name, reason).await);
+            return Ok(self
+                .deny(&inv, name, ToolDenialCode::EffectDisallowed, reason)
+                .await);
         }
         if name == "WebFetch"
             && let Some(url) = args.get("url").and_then(Value::as_str)
@@ -421,16 +488,17 @@ impl LoopAgent {
         }
         self.prepare_arguments(call, args)?;
 
-        if let Some(reason) = self.gate_network_urls(call, args).await {
+        if let Some((code, reason)) = self.gate_network_urls(call, args).await {
             let safe = self.safe_diagnostic(call.middleware, &reason);
             let reason = if safe.is_empty() {
                 "network policy"
             } else {
                 &safe
             };
-            return Ok(self.deny(&inv, name, reason).await);
+            return Ok(self.deny(&inv, name, code, reason).await);
         }
 
+        let (run_id, node_id) = (inv.run_id, inv.node_id);
         match call
             .handler
             .invoke_bounded(inv, args.clone(), call.model_cap)
@@ -441,18 +509,26 @@ impl LoopAgent {
                 Err(AgentError::PrivacyBlocked { decision })
             },
             Err(err) if err.is_recoverable() => self.recoverable_feedback(call, &err),
-            Err(source) => {
-                let source = if let ToolError::Denied { reason } = source {
-                    let reason = self.safe_diagnostic(call.middleware, &reason);
-                    ToolError::Denied { reason }
-                } else {
-                    source
-                };
+            Err(ToolError::Denied { code, reason }) => {
+                let reason = self.safe_diagnostic(call.middleware, &reason);
+                self.record_denial(Denial {
+                    run_id,
+                    node_id,
+                    declared: name,
+                    reason: &reason,
+                    code,
+                    terminal: true,
+                })
+                .await;
                 Err(AgentError::Tool {
-                    name: call.tool_call.fn_name.clone(),
-                    source,
+                    name: name.to_owned(),
+                    source: ToolError::Denied { code, reason },
                 })
             },
+            Err(source) => Err(AgentError::Tool {
+                name: call.tool_call.fn_name.clone(),
+                source,
+            }),
         }
     }
 

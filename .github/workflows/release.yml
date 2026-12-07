@@ -43,6 +43,21 @@ jobs:
             echo "error: tag $TAG does not match workspace.package.version '$manifest'" >&2
             exit 1
           fi
+      - name: Require a dated CHANGELOG entry
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          if [[ "$version" == *-* ]]; then
+            echo "Prerelease $version: skipping the CHANGELOG date check"
+            exit 0
+          fi
+          heading="## ${version//./\\.} - [0-9]{4}-[0-9]{2}-[0-9]{2}"
+          if ! grep -Eqx -- "$heading" CHANGELOG.md; then
+            echo "error: CHANGELOG.md has no '## $version - YYYY-MM-DD' heading" >&2
+            exit 1
+          fi
       - name: Create GitHub Release (draft)
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
@@ -63,9 +78,16 @@ jobs:
       # asset matrix: any platform failure aborts the rest, leaving the draft
       # in place for manual triage rather than auto-publishing later.
       matrix:
-        include: &release-targets
+        include:
+          # Kept for existing install.sh pins; wheels and npm use musl.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
+            archive: tar.gz
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            archive: tar.gz
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
             archive: tar.gz
           - target: aarch64-apple-darwin
             os: macos-15
@@ -79,9 +101,17 @@ jobs:
         with:
           toolchain: '1.95'
           targets: ${{ matrix.target }}
+      - name: Install the musl toolchain
+        if: endsWith(matrix.target, '-linux-musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
       - uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1.30.2
         with:
           bin: orno
+          # The action would pick `cross` for musl; the host toolchain builds
+          # same-architecture musl natively with musl-tools.
+          build-tool: cargo
           target: ${{ matrix.target }}
           archive: $bin-$tag-$target
           tar: unix
@@ -145,6 +175,7 @@ jobs:
             .version == $version
             and .optionalDependencies == {
               "@doctormozg/orno-linux-x64": $version,
+              "@doctormozg/orno-linux-arm64": $version,
               "@doctormozg/orno-darwin-arm64": $version,
               "@doctormozg/orno-win32-x64": $version
             }
@@ -226,7 +257,7 @@ jobs:
           fi
           lookup=$(mktemp)
           cd "$RUNNER_TEMP/npm"
-          for suffix in -linux-x64 -darwin-arm64 -win32-x64 ''; do
+          for suffix in -linux-x64 -linux-arm64 -darwin-arm64 -win32-x64 ''; do
             package="@doctormozg/orno${suffix}@$version"
             tarball="doctormozg-orno${suffix}-$version.tgz"
             # A job retry can continue after a partial publish if the
@@ -251,7 +282,25 @@ jobs:
       contents: read
     strategy:
       matrix:
-        include: *release-targets
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            archive: tar.gz
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-15
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+            archive: zip
+          # The binary-less fallback wheel, smoke-tested against a native
+          # binary found on PATH.
+          - target: any
+            os: ubuntu-24.04
+            archive: tar.gz
+            path-target: x86_64-unknown-linux-musl
     defaults:
       run:
         shell: bash
@@ -267,20 +316,32 @@ jobs:
         with:
           ref: refs/tags/${{ inputs.tag || github.ref_name }}
           persist-credentials: false
+      - name: Require a dated CHANGELOG entry
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          if [[ "$version" == *-* ]]; then
+            echo "Prerelease $version: skipping the CHANGELOG date check"
+            exit 0
+          fi
+          heading="## ${version//./\\.} - [0-9]{4}-[0-9]{2}-[0-9]{2}"
+          if ! grep -Eqx -- "$heading" CHANGELOG.md; then
+            echo "error: CHANGELOG.md has no '## $version - YYYY-MM-DD' heading" >&2
+            exit 1
+          fi
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
       - name: Install wheel build tools
-        run: |
-          python -m pip install 'build==1.6.1' 'twine==7.0.0'
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            python -m pip install 'auditwheel==6.8.2'
-          fi
-      - name: Verify the release archive and build the wheel
+        run: python -m pip install 'build==1.6.1' 'twine==7.0.0'
+      - name: Verify the release archive and build the wheels
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
           TARGET: ${{ matrix.target }}
+          ARCHIVE_TARGET: ${{ matrix.path-target || matrix.target }}
           ARCHIVE_EXTENSION: ${{ matrix.archive }}
         run: |
           set -euo pipefail
@@ -289,15 +350,24 @@ jobs:
             work_dir=$(cygpath -u "$work_dir")
           fi
           assets="$work_dir/release-assets"
-          base="orno-$TAG-$TARGET"
+          base="orno-$TAG-$ARCHIVE_TARGET"
           archive="$base.$ARCHIVE_EXTENSION"
           gh release download "$TAG" --dir "$assets" --pattern "$archive" --pattern "$base.sha256"
           mv "$assets/$base.sha256" "$assets/$archive.sha256"
-          python python/package_wheel.py "$TAG" "$TARGET" "$assets" "$work_dir/pypi"
+          if [[ "$TARGET" == any ]]; then
+            python python/package_wheel.py "$TAG" any "$work_dir/pypi"
+            expected=$(awk '{print $1}' "$assets/$archive.sha256")
+            test "$(sha256sum "$assets/$archive" | awk '{print $1}')" = "$expected"
+            mkdir "$work_dir/native-bin"
+            tar -xzf "$assets/$archive" -C "$work_dir/native-bin" orno
+          else
+            python python/package_wheel.py "$TAG" "$TARGET" "$work_dir/pypi" --assets "$assets"
+          fi
           python -m twine check --strict "$work_dir"/pypi/*.whl
       - name: Install and exercise the wheel
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           work_dir="$RUNNER_TEMP"
@@ -308,8 +378,18 @@ jobs:
           fi
           python -m venv "$work_dir/pypi-smoke"
           smoke_bin="$work_dir/pypi-smoke/$bin_dir"
-          "$smoke_bin/python" -m pip install --no-index --no-deps "$work_dir"/pypi/*.whl
+          # pip picks the best tag, manylinux over musllinux on a glibc host.
+          "$smoke_bin/python" -m pip install --no-index --no-deps --find-links "$work_dir/pypi" orno
           unset ORNO_BINARY
+          if [[ "$TARGET" == any ]]; then
+            # With only its own shim on PATH the CLI must fail, not exec itself.
+            if output=$(PATH="$smoke_bin:/usr/bin:/bin" "$smoke_bin/orno" --version 2>&1); then
+              echo "error: fallback wheel ran without a native binary: $output" >&2
+              exit 1
+            fi
+            grep -F 'cargo install orno' <<< "$output"
+            export PATH="$smoke_bin:$work_dir/native-bin:$PATH"
+          fi
           test "$("$smoke_bin/orno" --version)" = "orno ${TAG#v}"
           "$smoke_bin/python" - <<'PYTHON'
           import asyncio
@@ -338,6 +418,16 @@ jobs:
           result = asyncio.run(orno.run(plan, callback))
           assert result.output == {"message": "Contact [REDACTED:EMAIL]"}
           PYTHON
+      - name: Exercise the musllinux wheel on Alpine
+        if: endsWith(matrix.target, '-linux-musl')
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$RUNNER_TEMP/pypi:/wheels:ro" python:3.11-alpine sh -euc '
+            pip install --quiet --no-index --no-deps --find-links /wheels orno
+            test "$(orno --version)" = "orno $1"
+          ' sh "${TAG#v}"
       - uses: actions/upload-artifact@v7
         with:
           name: pypi-wheel-${{ matrix.target }}
@@ -374,8 +464,9 @@ jobs:
 
           wheels = sorted(Path("dist").glob("orno-*.whl"))
           versions = {wheel.name.split("-")[1] for wheel in wheels}
-          if len(wheels) != 3 or len(versions) != 1:
-              raise SystemExit("expected three Orno wheels of the same version")
+          # Two tags for each of two Linux musl builds, macOS, Windows, and any.
+          if len(wheels) != 7 or len(versions) != 1:
+              raise SystemExit("expected seven Orno wheels of the same version")
           version = quote(versions.pop(), safe="")
           try:
               with urlopen(f"https://pypi.org/pypi/orno/{version}/json", timeout=30) as response:

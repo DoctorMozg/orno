@@ -40,6 +40,11 @@ fn mcp_server_error(name: &str, server: &McpServerConfig) -> Option<String> {
                     "{prefix}: `call_timeout_secs` must be greater than zero"
                 ));
             }
+            if stdio.startup_timeout_secs == Some(0) {
+                return Some(format!(
+                    "{prefix}: `startup_timeout_secs` must be greater than zero"
+                ));
+            }
             stdio
                 .command
                 .is_empty()
@@ -49,6 +54,11 @@ fn mcp_server_error(name: &str, server: &McpServerConfig) -> Option<String> {
             if http.call_timeout_secs == Some(0) {
                 return Some(format!(
                     "{prefix}: `call_timeout_secs` must be greater than zero"
+                ));
+            }
+            if http.startup_timeout_secs == Some(0) {
+                return Some(format!(
+                    "{prefix}: `startup_timeout_secs` must be greater than zero"
                 ));
             }
             let auth_set = matches!(

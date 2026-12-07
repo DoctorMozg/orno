@@ -192,6 +192,7 @@ impl SubagentHandler {
                     "subagent root is outside the parent's roots",
                 );
                 return Err(ToolError::Denied {
+                    code: crate::events::ToolDenialCode::SubagentRootEscape,
                     reason: format!(
                         "subagent `{}` root `{}` is not inside any parent root",
                         self.child_agent_name,

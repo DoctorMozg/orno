@@ -131,7 +131,7 @@ Run-level limits. A breach ends the run: see [Run budget](#run-budget).
 | Field              | Required | Type    | Constraint                  | Meaning                                              |
 | ------------------ | -------- | ------- | --------------------------- | ---------------------------------------------------- |
 | `max_agent_calls`  | yes      | integer | greater than 0              | Most `ctx.agent` calls the run may start.            |
-| `timeout_secs`     | yes      | integer | greater than 0              | Wall clock for the whole run, and the `run()` deadline. |
+| `timeout_secs`     | yes      | integer | greater than 0              | Wall clock for the whole run, MCP server startup included, and the `run()` deadline. |
 | `max_cmd_calls`    | no       | integer | greater than 0 when set     | Most `ctx.cmd` calls. Unbounded when omitted.        |
 | `max_total_tokens` | no       | integer | greater than 0 when set     | Tokens across every agent call.                      |
 | `max_cost_usd`     | no       | number  | finite, greater than 0      | USD across every agent call. Every agent needs a `price`. |
@@ -196,7 +196,7 @@ Required fields have no default. Defaults below are what `orno plan` prints.
 | Field                       | Required | Type / values               | Default      | Meaning                                                                 |
 | --------------------------- | -------- | --------------------------- | ------------ | ----------------------------------------------------------------------- |
 | `max_iterations`            | yes      | integer, at least 1         |              | Loop turns for this agent. Per loop, not shared with subagents.         |
-| `max_total_tokens`          | yes      | integer, at least 1         |              | Tokens for this agent and its subagent tree.                            |
+| `max_total_tokens`          | yes      | integer, at least 1         |              | Tokens for this agent and its subagent tree. Sent to the provider as the completion cap (`max_tokens`) only while 16,384 or fewer remain; above that the provider's default output limit applies and the budget is enforced on each response. |
 | `max_tool_calls`            | yes      | integer                     |              | Tool calls across the tree. Must be at least 1 with tools or `output_schema` (`Respond` counts). |
 | `max_subagent_depth`        | yes      | integer                     |              | Delegation levels left below this agent. A `subagent.*` call is allowed while it is at least 1. |
 | `allow_mutations`           | yes      | boolean                     |              | Permits tools with the mutation effect.                                 |
@@ -259,7 +259,7 @@ Object fields and array items can also use raw JSON Schema fragments. `orno plan
 
 ### mcp_servers
 
-`mcp_servers.<name>` is spawned (or connected) before `run()` starts and shut down after it. `transport` selects the shape.
+`mcp_servers.<name>` is spawned (or connected) before `run()` starts and shut down after it, when some agent lists it in `allowed_tools` as `mcp.<name>.<tool>` or `mcp.<name>.*`. A server no agent lists is never started, and `orno validate` warns about it. `transport` selects the shape.
 
 | Field               | `stdio`  | `http`   | Type                        | Meaning                                              |
 | ------------------- | -------- | -------- | --------------------------- | ---------------------------------------------------- |
@@ -269,9 +269,10 @@ Object fields and array items can also use raw JSON Schema fragments. `orno plan
 | `url`               |          | required | string                      | `https`, or `http` to loopback. A literal blocked IP and `user:pass@` are rejected. |
 | `headers`           |          | optional | map of name to string or secret |                                                  |
 | `auth`              |          | optional | `{ kind: "bearer", token }`, `{ kind: "basic", user, password }` or `{ kind: "none" }` | Can't be combined with an `Authorization` entry in `headers`. |
-| `call_timeout_secs` | optional | optional | integer, at least 1         | Per `tools/call` timeout. Default 30. The handshake allows 30 s. |
+| `call_timeout_secs` | optional | optional | integer, at least 1         | Per `tools/call` timeout. Default 30. |
+| `startup_timeout_secs` | optional | optional | integer, at least 1      | Bound on the whole startup: spawn or connect, handshake and `tools/list`. Default 30. Never longer than what is left of `budget.timeout_secs`. |
 
-Server names may not be underscore-prefixes of each other (`a` and `a_b`): wire tool names would be ambiguous. A server that fails to start or handshake ends the run before `run()` with `run_finished.ok: false` and `error.kind: "mcp_server_failed"`.
+Server names may not be underscore-prefixes of each other (`a` and `a_b`): wire tool names would be ambiguous. A server that fails to start or handshake, or misses its startup limit, ends the run before `run()` with `run_finished.ok: false` and `error.kind: "mcp_server_failed"`; the `reason` of a timeout names the limit that ran out.
 
 ### commands
 
@@ -540,14 +541,14 @@ Each of these is a failed node, so its id (`merge#1`) lands in `failed_nodes` ev
 
 ### OrnoError
 
-When an agent call fails, or a command call fails at the orno level, it rejects with an `OrnoError`: `name === "OrnoError"`, `message` says what happened, and `kind` plus the fields of the matching [node failure](events.md#nodefailure) are copied onto it. The class is not exported, so test `e.kind`.
+When an agent call fails, or a command call fails at the orno level, it rejects with an `OrnoError`: `name === "OrnoError"`, `message` says what happened, and `kind` plus the fields of the matching [node failure](events.md#nodefailure) are copied onto it. `node_id` names the call that rejected (`triage#2`), so the results of `Promise.allSettled` map back to their nodes in the event stream. The class is not exported, so test `e.kind`.
 
 | `kind`                     | Extra fields                                     |
 | -------------------------- | ------------------------------------------------ |
 | `executor_error`           | `error`: the error chain, including LLM and MCP failures |
 | `iteration_limit_exceeded` | `max_iterations`                                 |
 | `budget_exceeded`          | `budget_kind`: `tokens`, `tool_calls` or `cost`  |
-| `tool_denied`              | `tool_name`, `reason`                            |
+| `tool_denied`              | `tool_name`, `reason`, `reason_code` (see [codes](events.md#tool_denied)) |
 | `output_schema_violation`  | `errors`                                         |
 | `timed_out`                | `limit_secs`, `stderr_tail` (commands)           |
 | `no_executor_registered`   | `node_kind`                                      |
@@ -583,7 +584,7 @@ Each node gets an ID of the form `<name>#<n>` in submission order, starting at 1
 | `git.max_worktrees` | Same, `worktrees`, for `ctx.worktree.create`. A call that fails still counts. `ctx.merge` has no budget of its own: `merge_into` bounds what it may move and `timeout_secs` how long. |
 | `max_total_tokens` | Counted across every call, subagents included. The call that crosses it ends with `budget_exceeded` (`tokens`). The run then fails with the same kind and the script is not answered. |
 | `max_cost_usd`     | Same, `cost`.                                                                          |
-| `timeout_secs`     | `wall_clock`. A script stuck in `while (true) {}` is interrupted at the deadline.      |
+| `timeout_secs`     | `wall_clock`. The clock starts before MCP servers start. A script stuck in `while (true) {}` is interrupted at the deadline. |
 
 Calls in flight are aborted and finish `ok: false` with `cancelled`. The same happens when `run()` throws or returns while calls are running.
 

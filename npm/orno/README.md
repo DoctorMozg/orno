@@ -67,7 +67,23 @@ the plan and applies the configured policies and budgets to calls made through
 
 The optional third argument accepts `cwd` for the worker's directory,
 `env` for pipeline data available through `ctx.env`, `secrets` for declared
-secret names, `signal` to cancel the run, and `onEvent` for structured events.
+secret names, `signal` to cancel the run, `onEvent` for structured events,
+and `timeoutSecs`.
+
+When a run ends, by abort, failure, or the callback returning, any `ctx` call
+still pending in a callback rejects with an error named `AbortError`; its
+`cause` holds the reason when there is one, such as the `worker_timeout`
+error. Don't swallow it. See the `cancelled` row of
+[`NodeFailure`](https://github.com/DoctorMozg/orno/blob/master/docs/reference/events.md#nodefailure) for the worker's side.
+
+`timeoutSecs` is a backstop against a hung worker. It defaults to the plan's
+`budget.timeout_secs` plus 60 seconds, since the worker enforces the budget
+itself after MCP setup. When it expires the SDK throws an `OrnoError` with kind
+`worker_timeout`. The worker must also open the SDK session within 30 seconds.
+On shutdown the SDK closes the worker's stdin, waits 10 seconds, sends
+`SIGTERM` (POSIX only), waits 3 more seconds, then kills it. On POSIX the
+worker runs in its own process group, so terminal signals reach it only
+through the SDK.
 
 Use `workerEnv` to give the worker a specific process environment. Pass
 `{}` to start without inherited application variables. Include variables
@@ -79,6 +95,9 @@ environment. Your Node callbacks use the application's environment.
 When Orno reports a structured run failure, the SDK throws an `OrnoError`
 with `kind` and `details`. A run that exceeds its wall-clock budget has kind
 `budget_exceeded` and `details.budget_kind` of `wall_clock`.
+A failed `ctx.agent` or `ctx.cmd` call rejects with one too: it carries the
+call's `node_id` (`review#1`) and the node failure's fields, such as
+`tool_name` and `reason_code` for kind `tool_denied`.
 
 ## Middleware
 
@@ -109,6 +128,26 @@ await run(plan, () => ({ contact: "demo@example.test" }), {
 });
 ```
 
+### Typed events
+
+`onEvent` receives each envelope with an open `event`. `isEvent` narrows it to
+the generated type for one event, such as `RunFinishedEvent`; `KnownEvent` is
+the union of every type this SDK knows. Events from a newer engine still
+reach `onEvent` and fail every `isEvent` check except a plain `event.type`
+comparison.
+
+```ts
+import { isEvent } from "@doctormozg/orno";
+
+await run(plan, () => null, {
+  onEvent({ event }) {
+    if (isEvent(event, "node_finished") && event.failure?.kind === "tool_denied") {
+      console.log(event.node_id, event.failure.reason_code);
+    }
+  },
+});
+```
+
 Privacy policy applies to supported Orno model, tool, command, event, and
 settlement boundaries. The SDK keeps the local callback's original return
 value and type in `RunResult.output`. Use `run_finished.output` when logging
@@ -121,6 +160,7 @@ The CLI continues to run standalone pipeline files. Recording and replay of
 those files are available through the CLI.
 
 The package uses ES modules and supports Node.js 18.19 and later. It includes
-binary dependencies for Linux x64 with glibc, macOS ARM64, and Windows x64.
+binary dependencies for Linux x64 and ARM64 (static, for glibc and musl),
+macOS ARM64, and Windows x64.
 The types require TypeScript 5.4 or later. Set `ORNO_BINARY` to use a matching
 local build.

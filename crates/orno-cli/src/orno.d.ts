@@ -204,6 +204,22 @@ type BudgetKind =
   | "wall_clock"
   | "worktrees";
 
+/** Why a tool call was refused: `OrnoError.reason_code` on `tool_denied`. */
+type ToolDenialCode =
+  | "not_listed"
+  | "effect_disallowed"
+  | "domain_blocked"
+  | "domain_not_allowed"
+  | "scheme_not_permitted"
+  | "blocked_address"
+  | "dns_failed"
+  | "outside_roots"
+  | "invalid_path"
+  | "symlink"
+  | "no_roots"
+  | "sandbox_unavailable"
+  | "subagent_root_escape";
+
 /**
  * Why an agent or command call rejected, by `kind`. Its `name` is
  * `"OrnoError"`; the class itself is not exported, so test `e.kind`.
@@ -233,8 +249,12 @@ interface OrnoError extends Error {
   max_iterations?: number;
   /** `budget_exceeded`. */
   budget_kind?: BudgetKind;
-  /** `tool_denied`. */
+  /** The `<name>#<n>` id of the call that rejected. */
+  node_id: string;
+  /** `tool_denied`: the declared tool name. */
   tool_name?: string;
+  /** `tool_denied`: the stable cause; `reason` is the human detail. */
+  reason_code?: ToolDenialCode;
   /** `tool_denied` or `context_overflow`. */
   reason?: string;
   /** `output_schema_violation`: the last attempt's violations. */
@@ -327,7 +347,7 @@ interface MiddlewareConfig {
     window_tokens: number;
     /** Positive and smaller than window_tokens. */
     completion_reserve: number;
-    /** Names as written in allowed_tools. Omission keeps the authorized catalog. */
+    /** Subset of allowed_tools whose schemas the model sees. Omitted: all of allowed_tools; []: none. */
     tools?: string[];
   } | false;
   pii?: {
@@ -349,6 +369,7 @@ interface AgentConfig {
   /**
    * `Bash`, `Read`, `Edit`, `Write`, `Grep`, `Glob`, `WebFetch`, `SetState`,
    * `mcp.<server>.<tool>`, `mcp.<server>.*` and `subagent.<agent>`.
+   * Omitted equals `[]`: the model gets no tools, and any tool call ends the call.
    */
   allowed_tools?: string[];
   /** A JSON Schema object the final answer must satisfy. */
@@ -379,14 +400,20 @@ type McpServerConfig =
       transport: "stdio";
       command: string[];
       env?: Record<string, SecretString>;
+      /** Seconds one `tools/call` may take before the agent call fails. Default 30. */
       call_timeout_secs?: number | null;
+      /** Seconds the whole startup (spawn, then `tools/list`) may take. Default 30. */
+      startup_timeout_secs?: number | null;
     }
   | {
       transport: "http";
       url: string;
       headers?: Record<string, SecretString>;
       auth?: McpAuthConfig | null;
+      /** Seconds one `tools/call` may take before the agent call fails. Default 30. */
       call_timeout_secs?: number | null;
+      /** Seconds the whole startup (connect, then `tools/list`) may take. Default 30. */
+      startup_timeout_secs?: number | null;
     };
 
 interface SpecBudget {

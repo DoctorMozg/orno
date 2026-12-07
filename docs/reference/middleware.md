@@ -87,6 +87,21 @@ The model-visible selection intersects the allowlist. Dispatch still applies the
 agent's tool and effect authorization. Use a positive `completion_reserve`
 smaller than `window_tokens`.
 
+### How `context_budget` evicts
+
+Before each model request, `context_budget` estimates the input size. When the
+estimate exceeds `window_tokens - completion_reserve`, it drops the oldest
+complete turns (a tool-call batch stays together with its results) until the
+request fits. The system prompt, task, selected tool schemas and newest turn are
+protected. If protected input alone is over the limit, the call fails with the
+`context_overflow` failure kind before anything is sent.
+
+Eviction is silent: no event is emitted, only a `debug` log line with
+`evicted_messages`. The estimate is about 4 bytes per token over the
+provider-shaped request JSON. Code and non-English text tokenize denser than
+that, so the estimate undercounts for them. Set `window_tokens` about 25% below
+the model's real context window to leave headroom.
+
 For field rules, supply an ID, a JSON pointer, and `action: "redact"` or
 `"block"`. Recognizer rules take an ID and action plus `kind: "email"`,
 `"luhn"`, or `"regex"`. A regex rule also takes `pattern`. A policy can refuse

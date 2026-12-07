@@ -23,6 +23,7 @@ pub(super) fn open_nofollow(name: &str, path: &Path) -> Result<std::fs::File, To
                 if e.raw_os_error().is_some_and(is_symlink_refusal) {
                     tracing::warn!(tool.name = name, file.path = %path.display(), "refused symlink at open");
                     ToolError::Denied {
+                        code: crate::events::ToolDenialCode::Symlink,
                         reason: format!("refusing to follow a symlink at `{}`", path.display()),
                     }
                 } else {

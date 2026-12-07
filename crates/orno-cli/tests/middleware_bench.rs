@@ -179,8 +179,9 @@ fn seeded_matrix_preserves_evidence_and_boundaries() {
             match mode {
                 Mode::Baseline => {
                     baseline_bytes = bytes;
+                    // A 200k token budget is too large to become the completion cap.
                     for run in &runs {
-                        assert_eq!(run.turns[1].body["max_completion_tokens"], 199_962);
+                        assert!(run.turns[1].body.get("max_completion_tokens").is_none());
                     }
                 },
                 Mode::CommandFilter | Mode::Combined => {
@@ -210,11 +211,9 @@ fn assert_authorization(case: Case) {
     assert!(
         denied.events.iter().any(|event| {
             event["type"] == "node_finished"
-                && event["failure"]["kind"] == "executor_error"
-                && event["failure"]["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("unknown tool `Write`")
+                && event["failure"]["kind"] == "tool_denied"
+                && event["failure"]["tool_name"] == "Write"
+                && event["failure"]["reason_code"] == "not_listed"
         }),
         "{case:?}: missing authorization failure"
     );

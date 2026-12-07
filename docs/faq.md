@@ -83,3 +83,19 @@ Yes, with relative imports. A specifier such as `./prompts.js` loads when it res
 ## Can I declare an agent inline in `run()`?
 
 No. Every agent configuration lives under `agents` in the object `plan()` returns so the agent shape is reviewable in one place, before the script runs. `run()` calls an agent by name: `ctx.agent.<name>(prompt)`.
+
+## Why is there no cost without a `price`?
+
+Orno has no built-in price table, on purpose: provider prices change and a stale table would report wrong numbers. Cost is only known for an agent that declares `price` (`{ input_usd_per_mtok, output_usd_per_mtok }`).
+
+Without a price, cost is omitted, not reported as zero. `llm_response_received` events and the call's `usage` carry no `cost_usd` field, so a missing field means "not priced", while a present `cost_usd` is a real figure.
+
+A cost cap cannot be enforced on calls it cannot price, so `validate` rejects that combination instead of counting them as free:
+
+```text
+agent `review`: max_cost_usd is set but the agent has no `price`
+agent `lens`: has no `price`, but it is reachable from agent `review`, which sets max_cost_usd
+budget.max_cost_usd is set but agents.lens has no `price`
+```
+
+The first two come from `policy.max_cost_usd`, which covers the agent and every agent it reaches through `subagent.*`. The third comes from the run-level `budget.max_cost_usd`, which needs a price on every agent.

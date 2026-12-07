@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 function send(message) {
@@ -13,7 +14,7 @@ function sendFailure(error) {
       schema_version: 7,
       seq: 2,
       timestamp: "2026-12-06T00:00:01Z",
-      event: { type: "run_finished", run_id: "run_sdk_test", ok: false, error },
+      event: { type: "run_finished", run_id: "run_sdk_test", ok: false, failed_nodes: [], error },
     },
   });
 }
@@ -56,6 +57,14 @@ for await (const line of lines) {
         lines.close();
         break;
       }
+      if (timeout === 3) {
+        // Hang mode: a stuck worker that ignores stdin EOF and SIGTERM.
+        process.on("SIGTERM", () => {});
+        setInterval(() => {}, 1000);
+        writeFileSync(process.env.ORNO_TEST_PID_FILE, String(process.pid));
+        send({ type: "started" });
+        break;
+      }
       if (timeout === 2) {
         sendFailure({ kind: "mcp_server_failed", server: "fixture", reason: "handshake failed" });
         process.stderr.write("could not open test MCP server\n");
@@ -95,7 +104,10 @@ for await (const line of lines) {
       if (message.name === "denied") {
         send({
           type: "reply", id: message.id, ok: false,
-          value: { kind: "tool_denied", message: "denied", tool_name: "Read" },
+          value: {
+            kind: "tool_denied", message: "denied", tool_name: "Read",
+            reason: "path outside roots", reason_code: "outside_roots", node_id: "denied#1",
+          },
         });
         break;
       }
@@ -128,7 +140,7 @@ for await (const line of lines) {
           schema_version: 7,
           seq: 2,
           timestamp: "2026-12-06T00:00:01Z",
-          event: { type: "run_finished", run_id: "run_sdk_test", output },
+          event: { type: "run_finished", run_id: "run_sdk_test", ok: true, failed_nodes: [], output },
         },
       });
       send({

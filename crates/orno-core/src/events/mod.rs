@@ -19,11 +19,12 @@ pub mod redactor;
 pub mod sink;
 pub mod streaming_sink;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 pub use event::{CallMetadata, Event, MergeStatus};
-pub use failure::{BudgetKind, LlmFailure, NodeFailure, RunFailure};
+pub use failure::{BudgetKind, LlmFailure, NodeFailure, RunFailure, ToolDenialCode};
 pub use in_memory_sink::InMemorySink;
 pub use redactor::Redactor;
 pub use sink::EventSink;
@@ -34,7 +35,7 @@ pub use streaming_sink::StreamingSink;
 pub use crate::llm::Usage;
 
 /// Wire envelope for every event persisted or broadcast.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct EventEnvelope {
     pub schema_version: u32,
     pub seq: u64,
@@ -44,6 +45,7 @@ pub struct EventEnvelope {
     /// human-readable correlator that makes event streams legible in
     /// logs without a tool to decode them.
     #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "String")]
     pub timestamp: OffsetDateTime,
     pub event: Event,
 }
@@ -56,10 +58,15 @@ impl EventEnvelope {
     #[must_use]
     pub fn new(seq: u64, event: Event) -> Self {
         let schema_version = match &event {
+            Event::ToolDenied { .. }
+            | Event::NodeFinished {
+                failure: Some(NodeFailure::ToolDenied { .. }),
+                ..
+            } => CURRENT_SCHEMA_VERSION,
             Event::NodeFinished {
                 failure: Some(NodeFailure::PrivacyBlocked | NodeFailure::ContextOverflow { .. }),
                 ..
-            } => CURRENT_SCHEMA_VERSION,
+            } => 8,
             _ => 7,
         };
         Self {
@@ -71,6 +78,16 @@ impl EventEnvelope {
     }
 }
 
+/// JSON Schema of the serialized [`EventEnvelope`], as `orno schema --events`
+/// prints it.
+#[must_use]
+pub fn json_schema() -> schemars::Schema {
+    schemars::generate::SchemaSettings::draft2020_12()
+        .for_serialize()
+        .into_generator()
+        .into_root_schema_for::<EventEnvelope>()
+}
+
 /// Wire-format version, bumped on any change that breaks readers. Version 5
 /// added `RunFinished.output` / `error`, `NodeFailure::Cancelled`, and the
 /// call ids `<name>#<n>` with kinds `agent` and `cmd`. Version 6 removed
@@ -79,8 +96,10 @@ impl EventEnvelope {
 /// produced them. Version 7 added `Event::WorktreeCreated`,
 /// `RunFinished.kept_worktrees`, `BudgetKind::Worktrees`, `Event::MergeStep`
 /// and the node kinds `worktree` and `merge`. Version 8 adds middleware
-/// failure variants. Existing event shapes continue to use version 7.
-pub const CURRENT_SCHEMA_VERSION: u32 = 8;
+/// failure variants. Version 9 adds `reason_code` and `terminal` to
+/// `tool_denied` and `reason_code` to the `tool_denied` node failure.
+/// Existing event shapes continue to use version 7.
+pub const CURRENT_SCHEMA_VERSION: u32 = 9;
 
 /// Keep the head of a string on a UTF-8 boundary, suffixed with `"…"`
 /// when truncation occurred; the result, marker included, fits `max_bytes`.

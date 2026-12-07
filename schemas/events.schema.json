@@ -1,0 +1,1703 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EventEnvelope",
+  "description": "Wire envelope for every event persisted or broadcast.",
+  "type": "object",
+  "properties": {
+    "event": {
+      "$ref": "#/$defs/Event"
+    },
+    "schema_version": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "seq": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "timestamp": {
+      "description": "UTC wall-clock instant the event was emitted, serialized as RFC\n3339 (`\"2026-04-21T15:30:00.123456789Z\"`). Distinct from `seq`:\n`seq` is a strictly-monotonic emission order, `timestamp` is a\nhuman-readable correlator that makes event streams legible in\nlogs without a tool to decode them.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "seq",
+    "timestamp",
+    "event"
+  ],
+  "$defs": {
+    "BudgetKind": {
+      "description": "Which budget dimension the agent exhausted. Carried on\n`NodeFailure::BudgetExceeded` so downstream alerting can distinguish\na token-count breach from a tool-call-count breach.",
+      "oneOf": [
+        {
+          "description": "`max_total_tokens` was exceeded across the iteration history.",
+          "type": "string",
+          "const": "tokens"
+        },
+        {
+          "description": "`max_tool_calls` was exceeded within the run.",
+          "type": "string",
+          "const": "tool_calls"
+        },
+        {
+          "description": "`max_cost_usd` was exceeded across the subagent tree.",
+          "type": "string",
+          "const": "cost"
+        },
+        {
+          "description": "A JS run started more agent calls than `budget.max_agent_calls`.",
+          "type": "string",
+          "const": "agent_calls"
+        },
+        {
+          "description": "A JS run started more command calls than `budget.max_cmd_calls`.",
+          "type": "string",
+          "const": "cmd_calls"
+        },
+        {
+          "description": "A JS run outlived `budget.timeout_secs`.",
+          "type": "string",
+          "const": "wall_clock"
+        },
+        {
+          "description": "A JS run asked for more worktrees than `git.max_worktrees`.",
+          "type": "string",
+          "const": "worktrees"
+        }
+      ]
+    },
+    "Event": {
+      "description": "Lifecycle events emitted by the script runner. Stays append-only.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "run_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "run_started"
+            }
+          },
+          "required": [
+            "type",
+            "run_id"
+          ]
+        },
+        {
+          "description": "Emitted when a host call (`ctx.agent`, `ctx.cmd`, `ctx.worktree.create`,\n`ctx.merge`) starts.",
+          "type": "object",
+          "properties": {
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "node_kind": {
+              "description": "`\"agent\"`, `\"cmd\"`, `\"worktree\"` or `\"merge\"`. Lets downstream consumers filter on kind\nwithout re-reading the pipeline.",
+              "type": "string"
+            },
+            "phase": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "node_started"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "node_id",
+            "node_kind"
+          ]
+        },
+        {
+          "description": "Emitted when a host call settles, successfully or not.",
+          "type": "object",
+          "properties": {
+            "failure": {
+              "description": "Populated only when `ok: false`; encodes *why* the node\nfailed so downstream tools (UIs, CI annotations, log\npipelines) can surface a cause without parsing stderr.\nOn `ok: true` this is `None` and serialized as `null`.\n`#[non_exhaustive]` on `NodeFailure` lets new variants\nland non-breakingly.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/NodeFailure"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "node_kind": {
+              "description": "`\"agent\"`, `\"cmd\"`, `\"worktree\"` or `\"merge\"`.",
+              "type": "string"
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "phase": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "node_finished"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "node_id",
+            "node_kind",
+            "ok",
+            "failure"
+          ]
+        },
+        {
+          "description": "Emitted at the start of each agent iteration before the LLM\ntransport is called. `iteration` is 0-based so a single-shot\nagent emits `iteration: 0`.",
+          "type": "object",
+          "properties": {
+            "iteration": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "node_kind": {
+              "description": "Always `\"agent\"` today (only agent calls drive a\n`LoopAgent` iteration). Carried for symmetry with\n`NodeStarted` / `NodeFinished` and to keep filters\nuniform across the per-node and per-iteration envelopes.\nAdded in `schema_version: 2`.",
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "agent_iteration_started"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "node_id",
+            "node_kind",
+            "iteration"
+          ]
+        },
+        {
+          "description": "Emitted after each successful or denied tool call within an\nagent iteration. `input_excerpt` and `output_excerpt` are\nredacted and head-truncated at `body_excerpt_max_bytes` (same\ncap as `LlmRequestStarted` excerpts). On a denied\ncall the `output_excerpt` carries the denial reason string.",
+          "type": "object",
+          "properties": {
+            "call_id": {
+              "type": "string"
+            },
+            "input_excerpt": {
+              "type": "string"
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "output_excerpt": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "tool_name": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "tool_call_recorded"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "node_id",
+            "tool_name",
+            "call_id",
+            "input_excerpt",
+            "output_excerpt"
+          ]
+        },
+        {
+          "description": "Emitted immediately before the transport is called. Carries\nprovider + model identifiers plus redacted head excerpts of the\nrendered prompt and optional system prompt. The excerpts are\npassed through the per-run `Redactor` so rendered `secrets.*`\nvalues never reach the wire, and bounded by the runner's\n`max_output_bytes` so a megabyte-long prompt\ndoes not flood the event log — the same cap used for\n`LlmFailure::ApiError.body_excerpt` and shell stderr tails.\n`system_excerpt` is `None` when the agent config declared no\nsystem prompt, distinct from an empty string.",
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "prompt_excerpt": {
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "system_excerpt": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "llm_request_started"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "node_id",
+            "provider",
+            "model",
+            "prompt_excerpt",
+            "system_excerpt"
+          ]
+        },
+        {
+          "description": "Emitted immediately after a successful transport call. Carries\nthe normalized `finish_reason`, token usage, and a redacted\nhead excerpt of the model's response so downstream tools can\nsurface what the model actually produced without folding the\nunbounded `NodeResponse.output` payload. Excerpt redaction and\ntruncation follow the same rules as `LlmRequestStarted`.",
+          "type": "object",
+          "properties": {
+            "content_excerpt": {
+              "type": "string"
+            },
+            "cost_usd": {
+              "description": "Cost of this call in USD; absent when the agent has no `price`\nor the provider reported no usage.",
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "finish_reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "reported_usage": {
+              "description": "Separate provider observations, emitted only under opt-in policy.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ReportedUsage"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "llm_response_received"
+            },
+            "usage": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Usage"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "node_id",
+            "finish_reason",
+            "usage",
+            "content_excerpt"
+          ]
+        },
+        {
+          "description": "Emitted when the transport call returned `Err` — paired with the\npreceding `LlmRequestStarted` so log pipelines can detect a\ndangling request without reconstructing it from a downstream\n`NodeFinished.failure`. Carries a typed `LlmFailure` so\nalerting can fire on auth or rate-limit classes specifically,\nnot on the generic `ExecutorError` blob.",
+          "type": "object",
+          "properties": {
+            "failure": {
+              "$ref": "#/$defs/LlmFailure"
+            },
+            "model": {
+              "type": "string"
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "llm_request_failed"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "node_id",
+            "provider",
+            "model",
+            "failure"
+          ]
+        },
+        {
+          "description": "Emitted after the last call settles. `failed_nodes` echoes the\nfailed calls in the order they finished, so a single tail-line read\nof the stream summarizes the run's failure footprint. A run can be\n`ok: true` with a non-empty `failed_nodes`: the script caught those\nfailures. `output` is what `run()` returned and `error` says why a\nfailed run failed.",
+          "type": "object",
+          "properties": {
+            "error": {
+              "description": "Why the run failed; absent on success and on interrupt.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RunFailure"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "failed_nodes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "kept_worktrees": {
+              "description": "Paths of worktrees this run created and left in place: all of\nthem when the run failed, or those whose removal failed.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "output": {
+              "description": "JSON of the value `run()` resolved to; absent when it resolved to\n`undefined` or `null`, or the run failed."
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "run_finished"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "ok",
+            "failed_nodes"
+          ]
+        },
+        {
+          "description": "Emitted by a `ctx.worktree.create` call once git has made the\nworktree. `path` is absolute; `base_sha` is the commit `base`\nresolved to, so a later move of `base` changes nothing.",
+          "type": "object",
+          "properties": {
+            "base": {
+              "type": "string"
+            },
+            "base_sha": {
+              "type": "string"
+            },
+            "branch": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "worktree_created"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "node_id",
+            "name",
+            "path",
+            "branch",
+            "base",
+            "base_sha"
+          ]
+        },
+        {
+          "description": "Emitted by a `ctx.merge` call once per queued branch, as that branch\nsettles. `sha` is the head of `into` after a merged branch;\n`stderr_tail` is git's or the verify command's output for a branch\nthat did not merge.",
+          "type": "object",
+          "properties": {
+            "branch": {
+              "type": "string"
+            },
+            "into": {
+              "type": "string"
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "sha": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "$ref": "#/$defs/MergeStatus"
+            },
+            "stderr_tail": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "merge_step"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "node_id",
+            "into",
+            "branch",
+            "status"
+          ]
+        },
+        {
+          "description": "Emitted at the start of a subagent dispatch, before the child\n`LoopAgent::run` is entered. `parent_node_id` is the\ncall the caller is bound to; the child inherits it for its\nown event stream so a consumer filtering by `node_id` sees every\nturn the tree produced. `depth` is the child's depth\n(`caller_depth + 1`).",
+          "type": "object",
+          "properties": {
+            "child_agent": {
+              "type": "string"
+            },
+            "depth": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "parent_node_id": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "subagent_started"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "parent_node_id",
+            "child_agent",
+            "depth"
+          ]
+        },
+        {
+          "description": "Emitted when a subagent dispatch returned successfully. Carries\nthe child's final iteration count and cumulative token usage so\nthe parent's audit trail records what the child loop cost\nwithout folding the child's `AgentOutput` into the wire format.",
+          "type": "object",
+          "properties": {
+            "child_agent": {
+              "type": "string"
+            },
+            "depth": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "iterations": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "parent_node_id": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "total_tokens": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "subagent_completed"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "parent_node_id",
+            "child_agent",
+            "depth",
+            "iterations",
+            "total_tokens"
+          ]
+        },
+        {
+          "description": "Emitted when a subagent dispatch returned `AgentError`. The error\nis rendered with the full `Display` chain (`{:#}`) so downstream\nconsumers see the cause without a follow-up query. The parent\nloop still feeds the failure back to its LLM as a denial-style\n`ToolResult` string under the effects strictness dimension; this event records the\nstructured observability trail for the failure itself.",
+          "type": "object",
+          "properties": {
+            "child_agent": {
+              "type": "string"
+            },
+            "depth": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "error": {
+              "type": "string"
+            },
+            "parent_node_id": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "subagent_failed"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "parent_node_id",
+            "child_agent",
+            "depth",
+            "error"
+          ]
+        },
+        {
+          "description": "Emitted when the parent agent attempted a subagent dispatch while its\n`AgentPolicy.max_subagent_depth` (remaining levels) is 0. The child is never\nentered; the parent's loop receives a denial-style `ToolResult`\nstring and continues.",
+          "type": "object",
+          "properties": {
+            "attempted_child_agent": {
+              "type": "string"
+            },
+            "depth_attempted": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "max_depth": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "parent_node_id": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "subagent_depth_exceeded"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "parent_node_id",
+            "attempted_child_agent",
+            "depth_attempted",
+            "max_depth"
+          ]
+        },
+        {
+          "description": "Emitted once for every refused tool call. Policy-gate denials\n(effect flags, domain lists) are non-terminal: the denial string\ngoes back to the model and a `ToolCallRecorded` carries it too.\nTerminal refusals (unlisted tool, handler `ToolError::Denied`) end\nthe loop with `NodeFailure::ToolDenied`. `tool_name` is the\ndeclared name; `reason` is human detail, `reason_code` the stable one.",
+          "type": "object",
+          "properties": {
+            "node_id": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "reason_code": {
+              "$ref": "#/$defs/ToolDenialCode"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "terminal": {
+              "type": "boolean"
+            },
+            "tool_name": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "tool_denied"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "node_id",
+            "tool_name",
+            "reason",
+            "reason_code",
+            "terminal"
+          ]
+        },
+        {
+          "description": "Emitted when a node's wall-clock budget (its timeout)\nelapsed before the executor returned. Paired with the\nmatching `NodeFinished { failure: Some(NodeFailure::TimedOut)\n}` so downstream tools can surface the limit and the actual\nelapsed time. `limit_secs` echoes the declared budget;\n`elapsed_ms` is the measured wall-clock time to cancellation.",
+          "type": "object",
+          "properties": {
+            "elapsed_ms": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "limit_secs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "node_timed_out"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "node_id",
+            "limit_secs",
+            "elapsed_ms"
+          ]
+        },
+        {
+          "description": "Emitted before spawning an MCP server declared in\n`Pipeline.mcp_servers`. `transport` is `\"stdio\"` or `\"http\"`.",
+          "type": "object",
+          "properties": {
+            "run_id": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "transport": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "mcp_server_starting"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "server",
+            "transport"
+          ]
+        },
+        {
+          "description": "Emitted after MCP `initialize` + `tools/list` complete.\n`tool_count` is the number of tools the server advertised.",
+          "type": "object",
+          "properties": {
+            "run_id": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "tool_count": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "mcp_server_handshaked"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "server",
+            "tool_count"
+          ]
+        },
+        {
+          "description": "Emitted immediately before a `tools/call` is issued. `input_excerpt`\nis the JSON arguments, redacted and head-truncated to the runner's\n`max_output_bytes` cap.",
+          "type": "object",
+          "properties": {
+            "call_id": {
+              "type": "string"
+            },
+            "input_excerpt": {
+              "type": "string"
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "mcp_tool_call_sent"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "node_id",
+            "server",
+            "tool",
+            "call_id",
+            "input_excerpt"
+          ]
+        },
+        {
+          "description": "Emitted immediately after a `tools/call` returns. `ok` discriminates\nMCP-protocol-reported tool errors from successes. `output_excerpt`\nis the content, redacted and head-truncated.",
+          "type": "object",
+          "properties": {
+            "call_id": {
+              "type": "string"
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "output_excerpt": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "mcp_tool_call_completed"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "node_id",
+            "server",
+            "tool",
+            "call_id",
+            "ok",
+            "output_excerpt"
+          ]
+        },
+        {
+          "description": "Emitted before initiating a clean shutdown at run end.",
+          "type": "object",
+          "properties": {
+            "run_id": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "mcp_server_shutting_down"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "server"
+          ]
+        },
+        {
+          "description": "Emitted after a clean shutdown completed (exit status on stdio,\nconnection close on http).",
+          "type": "object",
+          "properties": {
+            "run_id": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "mcp_server_exited"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "server"
+          ]
+        },
+        {
+          "description": "Emitted when the server crashed mid-run. The owning agent\nterminates with a tool-call failure.",
+          "type": "object",
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "mcp_server_crashed"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "server",
+            "reason"
+          ]
+        },
+        {
+          "description": "Emitted when a shell calls produced more bytes on\n`stdout` or `stderr` than the runner's\n`max_node_output_bytes` cap allows. The captured payload is\nhead-truncated to the cap and the child continues running so it\ndoes not block on a full PIPE buffer; this envelope records\nthat the captured stream is incomplete. `stream` is `\"stdout\"`\nor `\"stderr\"`. `total_bytes` reports the number of bytes the\nchild wrote before exiting, the retained prefix included (so an\nobserver sees how badly the cap was exceeded). `cap_bytes`\nechoes the runner's cap so a single envelope tells the full\nstory without cross-referencing the run config. Added in\n`schema_version: 3`; `captured_bytes` was renamed to\n`total_bytes` in `schema_version: 4`.",
+          "type": "object",
+          "properties": {
+            "cap_bytes": {
+              "description": "The cap that fired. Echoes\n`RunnerConfig.max_node_output_bytes` at the time of the\nrun so a downstream tool can render the breach without\nre-reading the run config.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "node_kind": {
+              "description": "Always `\"cmd\"` today, since only commands capture subprocess\noutput; matches `node_kind` on the call's other envelopes.",
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "stream": {
+              "description": "`\"stdout\"` or `\"stderr\"`.",
+              "type": "string"
+            },
+            "total_bytes": {
+              "description": "Total bytes the child wrote on this stream before exiting.\nAlways `>= cap_bytes` when this event fires.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "node_output_truncated"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "node_id",
+            "node_kind",
+            "stream",
+            "total_bytes",
+            "cap_bytes"
+          ]
+        },
+        {
+          "description": "Emitted when an agent's conversation history went over\n`max_message_history_bytes` and the oldest turns were removed.\n`strategy` echoes the policy's `on_history_overflow`\n(`\"truncate\"` or `\"summarize\"`). With `\"summarize\"`, the\nsummary call's own `llm_request_started` / `llm_response_received`\npair comes just before this envelope, and `bytes_after` includes\nthe summary. Sizes are the loop's byte estimate of the history,\nnot provider tokens.",
+          "type": "object",
+          "properties": {
+            "bytes_after": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "bytes_before": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "cap_bytes": {
+              "description": "The `max_message_history_bytes` that fired.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "evicted_messages": {
+              "description": "Messages removed from the history, a summary they were\nfolded into not subtracted.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "strategy": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "history_compacted"
+            }
+          },
+          "required": [
+            "type",
+            "run_id",
+            "node_id",
+            "strategy",
+            "evicted_messages",
+            "bytes_before",
+            "bytes_after",
+            "cap_bytes"
+          ]
+        }
+      ]
+    },
+    "LlmFailure": {
+      "description": "Why an LLM transport call failed. Carried on\n`Event::LlmRequestFailed` so downstream alerting can branch on\nfailure class (auth, rate-limit, model-not-found, …) without\nregex-matching the human-readable error chain on\n`NodeFailure::ExecutorError`. Mirrors the typed variants of\n`crate::error::LlmError`; new error kinds get matching variants\nhere, with `Other` as the catch-all so non-matching inputs degrade\nto a string rather than disappearing.",
+      "oneOf": [
+        {
+          "description": "HTTP 401/403 or pre-flight `RequiresApiKey` / `NoAuthData`.\nProvider name is not duplicated here — the parent event\nalready carries it.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "auth_failed"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "HTTP 429. Callers may want to retry; v0.1 does not retry.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "rate_limited"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "HTTP 404 on the chat endpoint. Usually a model-name typo.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "model_not_found"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Any other HTTP failure. `body_excerpt` is bounded by the\nengine's `max_output_bytes` (the same cap that bounds shell\nstderr tails) so a verbose provider error does not flood the\nevent log.",
+          "type": "object",
+          "properties": {
+            "body_excerpt": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "api_error"
+            },
+            "status": {
+              "type": "integer",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "status",
+            "body_excerpt"
+          ]
+        },
+        {
+          "description": "Network/timeout/transport problem from the underlying client.",
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "transport"
+            }
+          },
+          "required": [
+            "kind",
+            "error"
+          ]
+        },
+        {
+          "description": "Pre-flight misconfiguration caught before any network call.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "config_error"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "message"
+          ]
+        },
+        {
+          "description": "Provider returned a payload the adapter could not parse.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "parse_error"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "message"
+          ]
+        },
+        {
+          "description": "Catch-all for legacy `LlmError` variants (`Rejected`,\n`NotImplemented`) and any future `#[non_exhaustive]` additions\nthat have not yet earned a typed wire variant. Carries the\nrendered error chain so the cause is not lost.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "other"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "message"
+          ]
+        }
+      ]
+    },
+    "MergeStatus": {
+      "description": "How one queued branch fared in a `ctx.merge` call.",
+      "oneOf": [
+        {
+          "description": "The branch is in `into`; it was already, when git had nothing to add.",
+          "type": "string",
+          "const": "merged"
+        },
+        {
+          "description": "Git could not combine the branch with `into`; `into` is unchanged.",
+          "type": "string",
+          "const": "conflict"
+        },
+        {
+          "description": "The verify command failed on the merge; `into` is back where it was.",
+          "type": "string",
+          "const": "verify_failed"
+        }
+      ]
+    },
+    "NodeFailure": {
+      "description": "Why a node finished with `ok: false`. Carried on\n`Event::NodeFinished` so downstream consumers see the cause without\nreconstructing it from stderr or `tracing` JSON. Agent strictness\nterminations (`IterationLimitExceeded`, `BudgetExceeded`, `ToolDenied`)\nget typed variants; every other agent error is an `ExecutorError`.",
+      "oneOf": [
+        {
+          "description": "No `NodeExecutor` was registered for the node's kind. A\nconfiguration mismatch in the embedder's registry — never a\nchild-process or transport problem.\nThe field is `node_kind` (not `kind`) because `kind` is the\nserde tag discriminator on this enum.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "no_executor_registered"
+            },
+            "node_kind": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "node_kind"
+          ]
+        },
+        {
+          "description": "The executor returned `Err`. Covers process-spawn failures,\ntransport errors, and any other pre-output failure path the\nexecutor surfaces. The error chain is rendered with `{:#}`.",
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "executor_error"
+            }
+          },
+          "required": [
+            "kind",
+            "error"
+          ]
+        },
+        {
+          "description": "The executor returned `Ok`, but its payload signaled failure\n(today, only shell with non-zero `exit_code`). `stderr_tail`\npreserves the trailing window of captured stderr bounded by\n`RunnerConfig.max_output_bytes`; a command call resolves in the\nscript with the unbounded `stderr`.\n\nOn Unix, a process killed by a signal reports\n`signal = Some(n)` (the signal number, e.g. `9` for SIGKILL,\n`15` for SIGTERM) and `exit_code = None`. A normal non-zero\nexit reports `exit_code = Some(n)` and `signal = None`. On\nnon-Unix targets `signal` is always `None`. The field was\nadded in `schema_version: 2`; older readers that don't know\nabout it can still match on `exit_code`.",
+          "type": "object",
+          "properties": {
+            "exit_code": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "kind": {
+              "type": "string",
+              "const": "node_payload_failure"
+            },
+            "signal": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32"
+            },
+            "stderr_tail": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "exit_code",
+            "signal",
+            "stderr_tail"
+          ]
+        },
+        {
+          "description": "The agent exhausted `max_iterations` without reaching a `stop`\nfinish reason. The final LLM call returned a tool-call turn and\nthe loop could not continue. Emitted for\n`AgentError::IterationLimitExceeded`.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "iteration_limit_exceeded"
+            },
+            "max_iterations": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "max_iterations"
+          ]
+        },
+        {
+          "description": "A running budget (`max_total_tokens` or `max_tool_calls`) was\nexceeded. `budget_kind` discriminates which dimension breached.\nThe field is `budget_kind` (not `kind`) because `kind` is the\nserde tag discriminator on this enum, mirroring the\n`NoExecutorRegistered { node_kind }` convention above. Emitted for\n`AgentError::BudgetExceeded`.",
+          "type": "object",
+          "properties": {
+            "budget_kind": {
+              "$ref": "#/$defs/BudgetKind"
+            },
+            "kind": {
+              "type": "string",
+              "const": "budget_exceeded"
+            }
+          },
+          "required": [
+            "kind",
+            "budget_kind"
+          ]
+        },
+        {
+          "description": "A tool refusal ended the agent loop: a tool missing from\n`allowed_tools`, or a handler's terminal `ToolError::Denied` (path\njail, Bash `cwd` without roots, sandbox start, `WebFetch` URL check).\nEffect and domain denials stay non-terminal and only appear as\n`Event::ToolDenied`. `tool_name` is the declared name; `reason` is\nredacted and head-truncated to the node output cap.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "tool_denied"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "reason_code": {
+              "$ref": "#/$defs/ToolDenialCode"
+            },
+            "tool_name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "tool_name",
+            "reason",
+            "reason_code"
+          ]
+        },
+        {
+          "description": "The agent's `output_schema` correction budget ran out without a\nvalid `Respond` call. `errors` are the last attempt's violations,\nredacted and bounded. Emitted for `AgentError::OutputSchemaViolation`.",
+          "type": "object",
+          "properties": {
+            "errors": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "output_schema_violation"
+            }
+          },
+          "required": [
+            "kind",
+            "errors"
+          ]
+        },
+        {
+          "description": "Local privacy rules refused the requested operation.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "privacy_blocked"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "The protected provider request could not fit its context window.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "context_overflow"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ]
+        },
+        {
+          "description": "The node did not return before its timeout elapsed.\n`limit_secs` echoes the declared budget; the preceding\n`Event::NodeTimedOut` envelope carries the measured `elapsed_ms`.\nA shell node also reports the tail of the stderr it wrote before\nit was killed, bounded and redacted like `NodePayloadFailure`.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "timed_out"
+            },
+            "limit_secs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "stderr_tail": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "limit_secs"
+          ]
+        },
+        {
+          "description": "The call was still in flight when its run ended (budget breach,\nuncaught throw, interrupt), so it was aborted. `reason` says why the\nrun ended.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "cancelled"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ]
+        }
+      ]
+    },
+    "ReportedUsage": {
+      "description": "Provider-reported token counts for cache telemetry. An absent count is unknown.",
+      "type": "object",
+      "properties": {
+        "cache_read_tokens": {
+          "description": "Input tokens served from the provider cache.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "cache_write_tokens": {
+          "description": "Input tokens written to the provider cache.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "input_tokens": {
+          "description": "Logical input tokens, including cache reads and writes when reported separately.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "output_tokens": {
+          "description": "Output tokens reported by the provider.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens"
+      ]
+    },
+    "RunFailure": {
+      "description": "Why a JS run finished with `ok: false`. Carried on `Event::RunFinished`\nso a reader of the last line sees the cause without the node events.\nFree-text fields are redacted and bounded.",
+      "oneOf": [
+        {
+          "description": "`run()` threw, or returned a rejected promise. `stack_tail` is the\nlast lines of the JS stack.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "exception"
+            },
+            "message": {
+              "type": "string"
+            },
+            "stack_tail": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "message",
+            "stack_tail"
+          ]
+        },
+        {
+          "description": "A run-level `budget` limit was crossed; in-flight calls were aborted.\n`budget_kind` follows the `NodeFailure::BudgetExceeded` convention.",
+          "type": "object",
+          "properties": {
+            "budget_kind": {
+              "$ref": "#/$defs/BudgetKind"
+            },
+            "kind": {
+              "type": "string",
+              "const": "budget_exceeded"
+            }
+          },
+          "required": [
+            "kind",
+            "budget_kind"
+          ]
+        },
+        {
+          "description": "`run()` resolved to a value that is not JSON-serializable.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "invalid_output"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ]
+        },
+        {
+          "description": "The script hit the VM's heap limit.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "memory_limit"
+            },
+            "limit_bytes": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "limit_bytes"
+          ]
+        },
+        {
+          "description": "The VM or the host failed for a reason that is not the script's fault.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "internal"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "message"
+          ]
+        },
+        {
+          "description": "A replayed run asked for a call its recording does not hold, or\nholds with a different request.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "replay_miss"
+            },
+            "node_id": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "node_id",
+            "reason"
+          ]
+        },
+        {
+          "description": "An MCP server failed to start or handshake, so `run()` never ran.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "mcp_server_failed"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "server": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "server",
+            "reason"
+          ]
+        }
+      ]
+    },
+    "ToolDenialCode": {
+      "description": "Why a tool call was refused, serialized as the `reason_code` string on\n`Event::ToolDenied` and `NodeFailure::ToolDenied`. Unlike the human\n`reason`, these names are a stable API. For `EffectDisallowed` the\n`reason` names the flag exactly: `allow_mutations=false`,\n`allow_network=false` or `allow_context_writes=false`.",
+      "oneOf": [
+        {
+          "description": "The model called a tool that is not in `allowed_tools`.",
+          "type": "string",
+          "const": "not_listed"
+        },
+        {
+          "description": "`allow_mutations`, `allow_network` or `allow_context_writes` is off.",
+          "type": "string",
+          "const": "effect_disallowed"
+        },
+        {
+          "description": "The host matches `blocked_domains`.",
+          "type": "string",
+          "const": "domain_blocked"
+        },
+        {
+          "description": "The host is missing from a non-empty `allowed_domains`.",
+          "type": "string",
+          "const": "domain_not_allowed"
+        },
+        {
+          "description": "The URL scheme is not http or https.",
+          "type": "string",
+          "const": "scheme_not_permitted"
+        },
+        {
+          "description": "A literal or resolved IP is not a routable public address.",
+          "type": "string",
+          "const": "blocked_address"
+        },
+        {
+          "description": "DNS resolution failed for a host that is not allowlisted.",
+          "type": "string",
+          "const": "dns_failed"
+        },
+        {
+          "description": "A path escapes the agent's `roots`, `..` included.",
+          "type": "string",
+          "const": "outside_roots"
+        },
+        {
+          "description": "A path is malformed or names something other than a regular file.",
+          "type": "string",
+          "const": "invalid_path"
+        },
+        {
+          "description": "The handler refused to follow a symlink.",
+          "type": "string",
+          "const": "symlink"
+        },
+        {
+          "description": "The tool needs `roots` and the agent has none.",
+          "type": "string",
+          "const": "no_roots"
+        },
+        {
+          "description": "The `Bash` sandbox could not start.",
+          "type": "string",
+          "const": "sandbox_unavailable"
+        },
+        {
+          "description": "A subagent's roots are not inside its parent's roots.",
+          "type": "string",
+          "const": "subagent_root_escape"
+        }
+      ]
+    },
+    "Usage": {
+      "description": "Token counts for one LLM call.",
+      "type": "object",
+      "properties": {
+        "completion_tokens": {
+          "description": "Tokens in the reply.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "prompt_tokens": {
+          "description": "Tokens in the request.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "total_tokens": {
+          "description": "Sum charged against the token budget.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens"
+      ]
+    }
+  }
+}

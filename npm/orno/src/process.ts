@@ -1,14 +1,17 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import { createInterface, type Interface } from "node:readline";
 import { binaryPath } from "./binary.js";
 import type { ClientFrame } from "./protocol.js";
 
-interface Exit {
+export interface Exit {
   code: number | null;
   signal: NodeJS.Signals | null;
 }
 
 const STDERR_LIMIT = 8192;
+const POSIX = process.platform !== "win32";
+export const TERMINATE_GRACE_MS = 3000;
 
 export class EngineProcess {
   readonly lines: Interface;
@@ -20,7 +23,8 @@ export class EngineProcess {
   constructor(cwd: string | undefined, workerEnv: Readonly<Record<string, string>> | undefined) {
     // Node forwards its coverage setting unless the child environment defines the key.
     const env = workerEnv === undefined ? undefined : { NODE_V8_COVERAGE: undefined, ...workerEnv };
-    this.#child = spawn(binaryPath(), ["sdk-run"], { cwd, env });
+    // A separate session keeps terminal signals away; the SDK alone stops the worker.
+    this.#child = spawn(binaryPath(), ["sdk-run"], { cwd, env, detached: POSIX });
     this.lines = createInterface({ input: this.#child.stdout, crlfDelay: Infinity });
     this.closed = new Promise((resolve) => {
       this.#child.once("close", (code, signal) => resolve({ code, signal }));
@@ -44,6 +48,28 @@ export class EngineProcess {
 
   closeInput(): void {
     this.#child.stdin.destroy();
+  }
+
+  /** Close stdin, then escalate to SIGTERM (POSIX) and SIGKILL until the worker exits. */
+  async terminate(graceMs: number): Promise<Exit> {
+    this.closeInput();
+    const steps: [NodeJS.Signals, number][] = POSIX ? [["SIGTERM", graceMs], ["SIGKILL", TERMINATE_GRACE_MS]]
+      : [["SIGKILL", graceMs]];
+    for (const [signal, waitMs] of steps) {
+      const exited = await this.#exitWithin(waitMs);
+      if (exited !== undefined) return exited;
+      this.#child.kill(signal);
+    }
+    return this.closed;
+  }
+
+  async #exitWithin(ms: number): Promise<Exit | undefined> {
+    const timer = new AbortController();
+    try {
+      return await Promise.race([this.closed, delay(ms, undefined, { signal: timer.signal })]);
+    } finally {
+      timer.abort();
+    }
   }
 
   failure(exit: Exit): Error {

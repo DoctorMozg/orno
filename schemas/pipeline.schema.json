@@ -35,7 +35,7 @@
       ]
     },
     "mcp_servers": {
-      "description": "MCP servers spawned at run start, torn down at run end.",
+      "description": "MCP servers; those an agent references are spawned at run start and\ntorn down at run end.",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/McpServerConfig"
@@ -558,6 +558,15 @@
               },
               "default": {}
             },
+            "startup_timeout_secs": {
+              "description": "Seconds the whole startup (spawn or connect, then `tools/list`) may\ntake. Defaults to 30 when omitted.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
             "transport": {
               "type": "string",
               "const": "stdio"
@@ -599,6 +608,15 @@
                 "$ref": "#/$defs/SecretString"
               },
               "default": {}
+            },
+            "startup_timeout_secs": {
+              "description": "Seconds the whole startup (spawn or connect, then `tools/list`) may\ntake. Defaults to 30 when omitted.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
             },
             "transport": {
               "type": "string",

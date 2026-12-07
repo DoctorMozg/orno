@@ -252,7 +252,8 @@ fn protect_jail_diagnostic(inv: &ToolInvocation<'_>, error: ToolError) -> ToolEr
     // Failed resolution can contain both the supplied alias and the unchecked canonical path.
     let protect_all = inv.pii_policy().is_some();
     match error {
-        ToolError::Denied { reason } => ToolError::Denied {
+        ToolError::Denied { code, reason } => ToolError::Denied {
+            code,
             reason: if protect_all {
                 "file path failed jail validation".into()
             } else {

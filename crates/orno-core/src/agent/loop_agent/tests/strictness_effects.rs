@@ -328,6 +328,7 @@ for line in sys.stdin:
         ],
         env: Default::default(),
         call_timeout_secs: Some(3),
+        startup_timeout_secs: None,
     };
     let mut client = RmcpClient::new_stdio("gate".into(), &config).unwrap();
     let tools = tokio::time::timeout(std::time::Duration::from_secs(5), client.initialize())
@@ -420,6 +421,15 @@ fn assert_cargo_effect_feedback(
     if let Some(reason) = expected_denial {
         assert_eq!(feedback, format!("denied: tool `Bash` blocked by {reason}"));
         assert_eq!(denial, Some(("Bash", reason)));
+        let recorded = events.iter().find_map(|envelope| match &envelope.event {
+            Event::ToolCallRecorded { output_excerpt, .. } => Some(output_excerpt.as_str()),
+            _ => None,
+        });
+        assert_eq!(
+            recorded,
+            Some(feedback),
+            "the recording keeps the model's text"
+        );
     } else {
         assert!(feedback.contains("exit_code: 0"), "{feedback}");
         assert_eq!(denial, None);

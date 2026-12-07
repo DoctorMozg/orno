@@ -18,36 +18,40 @@ This page is the operator-facing checklist for cutting an orno release. The rele
    git push origin v<X.Y.Z>
    ```
    Pre-release? Use `v<X.Y.Z>-rc.1` (or similar `-` suffix). The release workflow auto-detects pre-releases via `contains(github.ref, '-')`.
-   Match the tag to `workspace.package.version` in the root `Cargo.toml`. Use that same version in `npm/orno/package.json`, its three optional dependencies, and the npm lockfile. Also bump the pinned version in the README install command and examples to the new tag.
+   Match the tag to `workspace.package.version` in the root `Cargo.toml`. Use that same version in `npm/orno/package.json`, its four optional dependencies, and the npm lockfile. Give the top `CHANGELOG.md` heading the release date (`## X.Y.Z - YYYY-MM-DD`); the release and PyPI jobs fail without it. Prerelease tags such as `vX.Y.Z-rc.1` skip this check. Also bump the pinned version in the README install command and examples to the new tag.
 3. **Wait for the draft release.** The `release` workflow creates the GitHub Release as a **draft** first, then runs the `upload-assets` matrix. If any platform build fails, `fail-fast: true` aborts the rest and the draft stays in place for you to triage. **Do not retry by re-tagging** — fix the source, delete the draft, retag.
 4. **Verify all assets attached.** On the draft release page, confirm:
    - `orno-v<X.Y.Z>-x86_64-unknown-linux-gnu.tar.gz` (+ `.sha256`)
+   - `orno-v<X.Y.Z>-x86_64-unknown-linux-musl.tar.gz` (+ `.sha256`)
+   - `orno-v<X.Y.Z>-aarch64-unknown-linux-musl.tar.gz` (+ `.sha256`)
    - `orno-v<X.Y.Z>-aarch64-apple-darwin.tar.gz` (+ `.sha256`)
    - `orno-v<X.Y.Z>-x86_64-pc-windows-msvc.zip` (+ `.sha256`)
-   Six files total. Anything missing means the matrix didn't complete — investigate before continuing.
+   Ten files total. The glibc tarball stays for older `install.sh` pins; npm, PyPI, and the current `install.sh` use the static musl builds. Anything missing means the matrix didn't complete — investigate before continuing.
 5. **Approve publication.** The `publish-release` job flips `draft: false` automatically once `upload-assets` reports green. There's no manual checkbox today, but the draft window is your verification step. If you spot a problem, delete the draft before the un-draft step lands.
 
 ## Publish to npm
 
-After the GitHub Release goes live, `package-npm` verifies the checksums and packs those same binaries for npm. It installs the SDK and Linux binary package, checks the CLI version, and verifies email redaction in a command result through the SDK. The four tarballs are available in the `npm-tarballs` workflow artifact.
+After the GitHub Release goes live, `package-npm` verifies the checksums and packs those same binaries for npm. It installs the SDK and Linux binary package, checks the CLI version, and verifies email redaction in a command result through the SDK. The five tarballs are available in the `npm-tarballs` workflow artifact.
 
-For the first npm release, use an account with publishing rights in the `@doctormozg` scope. Download the verified tarballs and publish the three platform packages first, then `@doctormozg/orno`. Use `npm publish ./<tarball> --access public --tag latest` for a stable release and `--tag next` for a prerelease.
+For the first npm release, use an account with publishing rights in the `@doctormozg` scope. Download the verified tarballs and publish the four platform packages first, then `@doctormozg/orno`. Use `npm publish ./<tarball> --access public --tag latest` for a stable release and `--tag next` for a prerelease.
 
-For subsequent releases, configure GitHub Actions as a trusted publisher on all four packages. Use owner `DoctorMozg`, repository `orno`, workflow `release.yml`, and allow the `npm publish` action. Once configured, set the GitHub repository variable `NPM_PUBLISH_ENABLED` to `true`. [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/)
+For subsequent releases, configure GitHub Actions as a trusted publisher on all five packages. Use owner `DoctorMozg`, repository `orno`, workflow `release.yml`, and allow the `npm publish` action. Once configured, set the GitHub repository variable `NPM_PUBLISH_ENABLED` to `true`. [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/)
 
 The `publish-npm` job publishes the platform packages before the SDK. If a publish fails midway, rerun the failed job. It checks the tarball integrity of versions that are already on npm before continuing.
 
 ## Publish to PyPI
 
-The `package-pypi` jobs verify each GitHub Release archive and build a wheel containing that executable and the Python SDK. Each job installs its wheel on the matching platform, checks the CLI version, and verifies email redaction in a command result through a Python callback. Linux uses the wheel tag reported by auditwheel for that executable. The Mac wheel uses the executable's deployment target, rounded up if it requires a minor or patch release. The Python package version comes from Cargo, with prereleases normalized to PEP 440. For example, `v2.1.0-rc.1` becomes `2.1.0rc1` on PyPI. [Platform tags](https://packaging.python.org/en/latest/specifications/platform-compatibility-tags/), [Version specifiers](https://packaging.python.org/en/latest/specifications/version-specifiers/)
+The `package-pypi` jobs verify each GitHub Release archive and build a wheel containing that executable and the Python SDK. Each job installs its wheel on the matching platform, checks the CLI version, and verifies email redaction in a command result through a Python callback. Each static Linux musl executable ships as two wheels, tagged `manylinux_2_17_<arch>` and `musllinux_1_2_<arch>`, after `readelf` confirms it has no interpreter and no shared-library dependencies; Alpine also installs and runs the musllinux wheel. A `py3-none-any` wheel without an executable covers other platforms and uses an `orno` found on `PATH`. The Mac wheel uses the executable's deployment target, rounded up if it requires a minor or patch release. The Python package version comes from Cargo, with prereleases normalized to PEP 440. For example, `v2.1.0-rc.1` becomes `2.1.0rc1` on PyPI. [Platform tags](https://packaging.python.org/en/latest/specifications/platform-compatibility-tags/), [Version specifiers](https://packaging.python.org/en/latest/specifications/version-specifiers/)
 
 Before the first PyPI release, configure a pending Trusted Publisher for the project `orno`. Specify owner `DoctorMozg`, repository `orno`, workflow `release.yml`, and environment `pypi`. Set the GitHub repository variable `PYPI_PUBLISH_ENABLED` to `true` once you are ready to publish. The first successful upload creates the PyPI project. [PyPI pending publishers](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
 
-The `publish-pypi` job collects the wheels after all three native smoke tests pass. If the upload stops midway, rerun the publish job. It checks the checksums of wheels already on PyPI before uploading the missing ones. A release with publishing disabled still produces the wheel artifacts.
+The `publish-pypi` job collects the seven wheels after all five smoke tests pass. If the upload stops midway, rerun the publish job. It checks the checksums of wheels already on PyPI before uploading the missing ones. A release with publishing disabled still produces the wheel artifacts.
 
 To rebuild wheels for a published release after a workflow fix, run the release
 workflow from `master` with the existing tag. It uses the source and native
 archives from that tag and publishes wheels once they pass the native tests.
+The tag needs the musl archives and a dated CHANGELOG heading, so this works
+for v2.3.0 and later.
 
 ```bash
 gh workflow run release.yml --ref master -f tag=v<X.Y.Z>

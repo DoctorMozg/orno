@@ -4,7 +4,7 @@
 //! and stays one until `resolve_secrets` swaps in the value, so printing a
 //! spec shows handles and never values.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use schemars::JsonSchema;
@@ -18,7 +18,7 @@ use crate::sandbox::{SandboxSite, SandboxSpec};
 use super::checks;
 use super::git::GitSpec;
 use super::schema::{AgentConfig, McpAuthConfig, McpServerConfig};
-use super::secret::SecretString;
+use super::secret::{SecretString, credential_env_key, opaque_env_value};
 
 const HANDLE_KEY: &str = "$secret";
 
@@ -30,7 +30,8 @@ pub struct PipelineSpec {
     /// Named agent configurations, called from `run()` as `ctx.agent.<name>`.
     #[serde(default)]
     pub agents: BTreeMap<String, AgentConfig>,
-    /// MCP servers spawned at run start, torn down at run end.
+    /// MCP servers; those an agent references are spawned at run start and
+    /// torn down at run end.
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
     /// Named external commands, called from `run()` as `ctx.cmd.<name>`.
@@ -295,14 +296,6 @@ impl PipelineSpec {
         out
     }
 
-    /// Header and auth literals masked in the inspection display. The CLI
-    /// also classifies environment entries, which may be ordinary settings.
-    pub fn inspection_literal_credentials(&self) -> impl Iterator<Item = &str> {
-        self.credential_strings(false)
-            .into_iter()
-            .filter_map(|(_, value)| value.literal())
-    }
-
     /// Fields that carry credential literals as well as secret handles.
     /// Command and MCP environment entries can carry ordinary configuration.
     fn credential_strings_mut<'a>(
@@ -331,20 +324,103 @@ impl PipelineSpec {
         out
     }
 
-    /// Names of the literal credential text in the spec, keyed by where it
-    /// sits, for the run's `Redactor`. References are covered through the
-    /// secret values they name.
+    /// Literal credential text in the spec, keyed by where it sits, for the
+    /// run's `Redactor`: agent and MCP headers, MCP auth (with the Basic
+    /// `user:password` pair), and env values named or shaped like a credential.
+    /// References are covered through the secret values they name.
     #[must_use]
     pub fn literal_credentials(&self) -> BTreeMap<String, String> {
-        let mut out = BTreeMap::new();
-        for (agent, cfg) in &self.agents {
-            for (header, value) in &cfg.headers {
-                if let Some(text) = value.literal() {
-                    out.insert(format!("agents.{agent}.headers.{header}"), text.to_string());
-                }
+        let mut out: BTreeMap<String, String> = self
+            .credential_strings(false)
+            .into_iter()
+            .filter_map(|(at, value)| Some((at, value.literal()?.to_string())))
+            .collect();
+        for (name, server) in &self.mcp_servers {
+            if let McpServerConfig::Http(http) = server
+                && let Some(McpAuthConfig::Basic { user, password }) = &http.auth
+                && let Some(password) = password.literal()
+            {
+                out.insert(
+                    format!("mcp_servers.{name}.auth.basic"),
+                    format!("{user}:{password}"),
+                );
+            }
+        }
+        for (at, key, value) in self.env_strings() {
+            if let Some(text) = value.literal()
+                && (credential_env_key(key) || opaque_env_value(text))
+            {
+                out.insert(at, text.to_string());
             }
         }
         out
+    }
+
+    /// Validation warnings: the agent checks plus literals under
+    /// credential-shaped env names, which belong in a secret.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<String> {
+        let literal_env = self
+            .env_strings()
+            .into_iter()
+            .filter(|(_, key, value)| credential_env_key(key) && value.literal().is_some())
+            .map(|(at, key, _)| {
+                format!(
+                    "`{at}` holds a literal credential; declare it in `export const secrets` \
+                     and use `secret(\"{key}\")`"
+                )
+            });
+        let referenced = self.referenced_mcp_servers();
+        let unreferenced = self
+            .mcp_servers
+            .keys()
+            .filter(|name| !referenced.contains(name.as_str()))
+            .map(|name| {
+                format!(
+                    "MCP server `{name}` is not in any agent's allowed_tools; \
+                     `orno run` will not start it"
+                )
+            });
+        checks::warnings(&self.agents)
+            .into_iter()
+            .chain(literal_env)
+            .chain(unreferenced)
+            .collect()
+    }
+
+    /// Declared MCP servers that some agent, subagents included, lists as
+    /// `mcp.<server>.<tool>` or `mcp.<server>.*`.
+    #[must_use]
+    pub fn referenced_mcp_servers(&self) -> BTreeSet<&str> {
+        self.agents
+            .values()
+            .flat_map(|agent| &agent.allowed_tools)
+            .filter_map(|tool| checks::mcp_tool_parts(tool))
+            .map(|(server, _)| server)
+            .filter(|server| self.mcp_servers.contains_key(*server))
+            .collect()
+    }
+
+    /// MCP stdio and command env entries, with their path and name.
+    fn env_strings(&self) -> Vec<(String, &str, &SecretString)> {
+        let stdio = self
+            .mcp_servers
+            .iter()
+            .filter_map(|(name, server)| match server {
+                McpServerConfig::Stdio(stdio) => Some((format!("mcp_servers.{name}"), &stdio.env)),
+                McpServerConfig::Http(_) => None,
+            });
+        let commands = self
+            .commands
+            .iter()
+            .map(|(name, command)| (format!("commands.{name}"), &command.env));
+        stdio
+            .chain(commands)
+            .flat_map(|(at, env)| {
+                env.iter()
+                    .map(move |(key, value)| (format!("{at}.env.{key}"), key.as_str(), value))
+            })
+            .collect()
     }
 }
 

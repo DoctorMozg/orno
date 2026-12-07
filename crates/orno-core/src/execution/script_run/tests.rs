@@ -202,6 +202,8 @@ pub(super) struct TapeSetup {
     pub(super) repo: Option<std::path::PathBuf>,
     /// Gives agents the builtin tools; without it they can only converse.
     pub(super) builtin_tools: bool,
+    /// Starts the run's wall clock earlier than the run itself.
+    pub(super) started_at: Option<Instant>,
 }
 
 fn test_recorder(path: &std::path::Path, inner: Arc<InMemorySink>) -> Arc<TapeRecorder> {
@@ -342,6 +344,7 @@ pub(super) async fn run_script_with(
                     recorder: recorder.clone(),
                     replay: setup.replay,
                 },
+                started_at: setup.started_at.unwrap_or_else(Instant::now),
             },
         )
         .await;
@@ -501,6 +504,40 @@ async fn a_caught_agent_failure_leaves_the_run_ok() {
 }
 
 #[tokio::test]
+async fn settled_rejections_name_their_node_and_reason_code() {
+    let mut spec = spec_json(&budget(4, 30));
+    spec["agents"]["lens"]["policy"]["max_tool_calls"] = json!(1);
+    let s = script(
+        &spec,
+        "const all = await Promise.allSettled([ctx.agent.lens(\"a\"), ctx.agent.lens(\"b\")]);\n\
+         return all.map((r) => ({ node_id: r.reason.node_id, kind: r.reason.kind, \
+         reason_code: r.reason.reason_code, tool_name: r.reason.tool_name }));",
+    );
+    let transport = FakeTransport::new(|_| {
+        Ok(LlmResponse {
+            finish_reason: Some("tool_calls".to_string()),
+            tool_calls: vec![crate::llm::OrnoChatToolCall {
+                call_id: "c1".into(),
+                fn_name: "Nope".into(),
+                fn_arguments: json!({}),
+            }],
+            ..text_reply("")
+        })
+    });
+
+    let done = run_script(&s, transport, 4).await;
+
+    let rejection = |node_id: &str| {
+        json!({ "node_id": node_id, "kind": "tool_denied",
+                "reason_code": "not_listed", "tool_name": "Nope" })
+    };
+    assert_eq!(
+        done.outcome.output,
+        Some(json!([rejection("lens#1"), rejection("lens#2")]))
+    );
+}
+
+#[tokio::test]
 async fn orno_error_kind_names_the_node_failure() {
     let s = script(
         &spec_json(&budget(4, 30)),
@@ -623,6 +660,28 @@ async fn an_endless_loop_hits_the_wall_clock_limit() {
         })
     ));
     insta::assert_yaml_snapshot!(done.events);
+}
+
+#[tokio::test]
+async fn time_spent_before_the_script_counts_against_the_wall_clock() {
+    let s = script(&spec_json(&budget(1, 5)), "return 1;");
+    let setup = TapeSetup {
+        started_at: Instant::now().checked_sub(Duration::from_secs(6)),
+        ..TapeSetup::default()
+    };
+
+    let done = run_script_with(&s, FakeTransport::echo(), 4, setup).await;
+
+    assert!(
+        matches!(
+            done.outcome.error,
+            Some(RunFailure::BudgetExceeded {
+                budget_kind: BudgetKind::WallClock
+            })
+        ),
+        "{:?}",
+        done.outcome.error
+    );
 }
 
 #[tokio::test]

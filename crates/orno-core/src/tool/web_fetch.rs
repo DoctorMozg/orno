@@ -15,6 +15,7 @@ use super::net_guard::{
 };
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::{RecoverableKind, ToolError};
+use crate::events::ToolDenialCode;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
 
 /// Cap on the number of redirects this client will follow. Lower than
@@ -111,23 +112,32 @@ impl WebFetchHandler {
     /// Reject a URL the handler must not request, whether it is the
     /// initial one or a redirect target.
     fn check_url(url: &reqwest::Url, domains: DomainRules<'_>) -> Result<(), ToolError> {
-        let deny = |reason: String| ToolError::Invocation {
-            name: "WebFetch".to_string(),
-            source: Box::new(std::io::Error::other(reason)),
-        };
+        let deny = |code, reason| ToolError::Denied { code, reason };
         let scheme = url.scheme();
         if scheme != "http" && scheme != "https" {
-            return Err(deny(format!("scheme `{scheme}` not permitted")));
+            return Err(deny(
+                ToolDenialCode::SchemeNotPermitted,
+                format!("scheme `{scheme}` not permitted"),
+            ));
         }
         if let Some(ip) = literal_ip(url)
             && is_blocked_ip(ip)
         {
-            return Err(deny(format!("`{ip}` is a blocked address")));
+            return Err(deny(
+                ToolDenialCode::BlockedAddress,
+                format!("`{ip}` is a blocked address"),
+            ));
         }
         let host = url.host_str().unwrap_or_default();
         match domains.check(host) {
-            DomainVerdict::Blocked => Err(deny(format!("`{host}` matches blocked_domains"))),
-            DomainVerdict::NotAllowed => Err(deny(format!("`{host}` is outside allowed_domains"))),
+            DomainVerdict::Blocked => Err(deny(
+                ToolDenialCode::DomainBlocked,
+                format!("`{host}` matches blocked_domains"),
+            )),
+            DomainVerdict::NotAllowed => Err(deny(
+                ToolDenialCode::DomainNotAllowed,
+                format!("`{host}` is outside allowed_domains"),
+            )),
             _ => Ok(()),
         }
     }
@@ -622,7 +632,8 @@ mod tests {
                 assert_eq!(name, "WebFetch");
                 source.to_string()
             },
-            other => panic!("expected Invocation, got {other:?}"),
+            ToolError::Denied { reason, .. } => reason,
+            other => panic!("expected Invocation or Denied, got {other:?}"),
         }
     }
 
@@ -1119,10 +1130,10 @@ mod tests {
         match &error {
             AgentError::Tool {
                 name,
-                source: ToolError::Invocation { source, .. },
+                source: ToolError::Denied { code, reason },
             } => {
                 assert_eq!(name, "WebFetch");
-                let reason = source.to_string();
+                assert_eq!(*code, ToolDenialCode::DomainNotAllowed);
                 assert!(reason.contains("outside allowed_domains"), "{reason}");
             },
             AgentError::PrivacyBlocked { .. } if matches_pii => {},

@@ -7,6 +7,7 @@
 //! lives next to `LlmFailure` so the variant set and its mapping from
 //! `LlmError` stay wired together.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::Redactor;
@@ -15,7 +16,7 @@ use super::redactor::Keep;
 /// Which budget dimension the agent exhausted. Carried on
 /// `NodeFailure::BudgetExceeded` so downstream alerting can distinguish
 /// a token-count breach from a tool-call-count breach.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum BudgetKind {
@@ -50,12 +51,71 @@ impl std::fmt::Display for BudgetKind {
     }
 }
 
+/// Why a tool call was refused, serialized as the `reason_code` string on
+/// `Event::ToolDenied` and `NodeFailure::ToolDenied`. Unlike the human
+/// `reason`, these names are a stable API. For `EffectDisallowed` the
+/// `reason` names the flag exactly: `allow_mutations=false`,
+/// `allow_network=false` or `allow_context_writes=false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ToolDenialCode {
+    /// The model called a tool that is not in `allowed_tools`.
+    NotListed,
+    /// `allow_mutations`, `allow_network` or `allow_context_writes` is off.
+    EffectDisallowed,
+    /// The host matches `blocked_domains`.
+    DomainBlocked,
+    /// The host is missing from a non-empty `allowed_domains`.
+    DomainNotAllowed,
+    /// The URL scheme is not http or https.
+    SchemeNotPermitted,
+    /// A literal or resolved IP is not a routable public address.
+    BlockedAddress,
+    /// DNS resolution failed for a host that is not allowlisted.
+    DnsFailed,
+    /// A path escapes the agent's `roots`, `..` included.
+    OutsideRoots,
+    /// A path is malformed or names something other than a regular file.
+    InvalidPath,
+    /// The handler refused to follow a symlink.
+    Symlink,
+    /// The tool needs `roots` and the agent has none.
+    NoRoots,
+    /// The `Bash` sandbox could not start.
+    SandboxUnavailable,
+    /// A subagent's roots are not inside its parent's roots.
+    SubagentRootEscape,
+}
+
+/// The human `reason` for a call to a tool missing from `allowed_tools`.
+pub(crate) const NOT_LISTED_REASON: &str = "tool is not listed in allowed_tools";
+
+impl ToolDenialCode {
+    /// Every variant, so docs and tests can enumerate the wire names.
+    pub const ALL: [Self; 13] = [
+        Self::NotListed,
+        Self::EffectDisallowed,
+        Self::DomainBlocked,
+        Self::DomainNotAllowed,
+        Self::SchemeNotPermitted,
+        Self::BlockedAddress,
+        Self::DnsFailed,
+        Self::OutsideRoots,
+        Self::InvalidPath,
+        Self::Symlink,
+        Self::NoRoots,
+        Self::SandboxUnavailable,
+        Self::SubagentRootEscape,
+    ];
+}
+
 /// Why a node finished with `ok: false`. Carried on
 /// `Event::NodeFinished` so downstream consumers see the cause without
 /// reconstructing it from stderr or `tracing` JSON. Agent strictness
 /// terminations (`IterationLimitExceeded`, `BudgetExceeded`, `ToolDenied`)
 /// get typed variants; every other agent error is an `ExecutorError`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum NodeFailure {
@@ -99,12 +159,17 @@ pub enum NodeFailure {
     /// `NoExecutorRegistered { node_kind }` convention above. Emitted for
     /// `AgentError::BudgetExceeded`.
     BudgetExceeded { budget_kind: BudgetKind },
-    /// A tool returned the terminal `ToolError::Denied` (file-handler path
-    /// jail, Bash `cwd` outside the roots), ending the agent loop. Effect and
-    /// domain denials stay non-terminal: the model sees them as a tool result
-    /// and the stream carries `Event::ToolDenied`. `reason` is redacted and
-    /// head-truncated to the node output cap.
-    ToolDenied { tool_name: String, reason: String },
+    /// A tool refusal ended the agent loop: a tool missing from
+    /// `allowed_tools`, or a handler's terminal `ToolError::Denied` (path
+    /// jail, Bash `cwd` without roots, sandbox start, `WebFetch` URL check).
+    /// Effect and domain denials stay non-terminal and only appear as
+    /// `Event::ToolDenied`. `tool_name` is the declared name; `reason` is
+    /// redacted and head-truncated to the node output cap.
+    ToolDenied {
+        tool_name: String,
+        reason: String,
+        reason_code: ToolDenialCode,
+    },
     /// The agent's `output_schema` correction budget ran out without a
     /// valid `Respond` call. `errors` are the last attempt's violations,
     /// redacted and bounded. Emitted for `AgentError::OutputSchemaViolation`.
@@ -132,7 +197,7 @@ pub enum NodeFailure {
 /// Why a JS run finished with `ok: false`. Carried on `Event::RunFinished`
 /// so a reader of the last line sees the cause without the node events.
 /// Free-text fields are redacted and bounded.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RunFailure {
@@ -185,7 +250,9 @@ impl NodeFailure {
             Self::BudgetExceeded { budget_kind } => {
                 format!("the {budget_kind} budget was exceeded")
             },
-            Self::ToolDenied { tool_name, reason } => {
+            Self::ToolDenied {
+                tool_name, reason, ..
+            } => {
                 format!("tool `{tool_name}` was denied: {reason}")
             },
             Self::OutputSchemaViolation { errors } => {
@@ -234,7 +301,7 @@ impl std::fmt::Display for RunFailure {
 /// `crate::error::LlmError`; new error kinds get matching variants
 /// here, with `Other` as the catch-all so non-matching inputs degrade
 /// to a string rather than disappearing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum LlmFailure {
@@ -481,5 +548,40 @@ mod tests {
             },
             other => panic!("expected Other, got {other:?}"),
         }
+    }
+
+    const EVENTS_MD: &str = include_str!("../../../../docs/reference/events.md");
+
+    #[test]
+    fn every_tool_denial_code_is_documented() {
+        for code in ToolDenialCode::ALL {
+            let name = serde_json::to_value(code).expect("code serializes");
+            let row = format!("| `{}` |", name.as_str().expect("a string"));
+            assert!(EVENTS_MD.contains(&row), "events.md lacks a {row} row");
+        }
+    }
+
+    #[test]
+    fn tool_denial_code_all_lists_every_variant() {
+        let schema = serde_json::to_value(schemars::schema_for!(ToolDenialCode)).unwrap();
+        let mut declared: Vec<String> = schema["oneOf"]
+            .as_array()
+            .expect("a string enum renders as oneOf")
+            .iter()
+            .map(|variant| variant["const"].as_str().expect("a const").to_owned())
+            .collect();
+        let mut listed: Vec<String> = ToolDenialCode::ALL
+            .iter()
+            .map(|code| {
+                serde_json::to_value(code)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        declared.sort();
+        listed.sort();
+        assert_eq!(listed, declared, "ToolDenialCode::ALL is out of date");
     }
 }

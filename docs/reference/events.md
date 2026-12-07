@@ -17,16 +17,20 @@ This page documents the envelope, every `Event` variant, and the typed failure p
 
 | Field            | Type    | Description                                                                                      |
 | ---------------- | ------- | ------------------------------------------------------------------------------------------------ |
-| `schema_version` | integer | Version `7` for existing envelopes and `8` for the middleware node failures below.               |
+| `schema_version` | integer | Version `7` for most envelopes, `8` for the middleware node failures and `9` for tool denials.   |
 | `seq`            | integer | Strictly increasing emission order, starting at `1`. The ordering key.                           |
 | `timestamp`      | string  | RFC 3339 UTC instant. Joinable with stderr `tracing` lines on wall clock.                        |
 | `event`          | object  | Internally tagged: `event.type` discriminates.                                                   |
 
 `Event` is `#[non_exhaustive]`: consumers must tolerate unknown `type` values. New variants land without a version bump.
 
-Middleware failures `privacy_blocked` and `context_overflow` use version `8` on their individual `node_finished` envelopes. Other envelopes in the same run can still use version `7`.
+Middleware failures `privacy_blocked` and `context_overflow` use version `8` on their individual `node_finished` envelopes. Every `tool_denied` event and every `node_finished` whose failure is `tool_denied` uses version `9`. Other envelopes in the same run can still use version `7`.
 
-Version history: 5 added `run_finished.output` / `error`, the `cancelled` failure and the `<name>#<n>` node ids with kinds `agent` and `cmd`. 6 removed `node_skipped`, `run_finished.skipped_nodes` and the `template_render_failed` failure with the YAML pipeline format. 7 added `worktree_created`, `merge_step`, `run_finished.kept_worktrees`, the `worktrees` budget kind and the node kinds `worktree` and `merge`.
+Version history: 5 added `run_finished.output` / `error`, the `cancelled` failure and the `<name>#<n>` node ids with kinds `agent` and `cmd`. 6 removed `node_skipped`, `run_finished.skipped_nodes` and the `template_render_failed` failure with the YAML pipeline format. 7 added `worktree_created`, `merge_step`, `run_finished.kept_worktrees`, the `worktrees` budget kind and the node kinds `worktree` and `merge`. 8 added the `privacy_blocked` and `context_overflow` failures. 9 added `reason_code` and `terminal` to `tool_denied`, `reason_code` to the `tool_denied` failure, and moved calls to a tool missing from `allowed_tools` from `executor_error` to `tool_denied`.
+
+### Schema and SDK types
+
+[`schemas/events.schema.json`](../../schemas/events.schema.json) is the JSON Schema of an envelope, generated from the Rust types; `orno schema --events` prints the same document. Fields that are always written are `required`, and a nullable field is written as `null`. A field the event may leave out is not required. The SDK event types are generated from this file, one per variant: `RunFinishedEvent` and the others in the Python and npm packages, plus a `KnownEvent` union. An envelope's `event` stays open, so events from a newer engine still type-check. Narrow one with `is_event(event, "run_finished")` in Python or `isEvent(event, "run_finished")` in TypeScript.
 
 ## Nodes
 
@@ -249,11 +253,11 @@ Emitted after each successful or denied tool call within an agent iteration.
 }
 ```
 
-On a denied call, `output_excerpt` carries the denial reason string. Excerpts are redacted and head-truncated.
+On a non-terminal denial, `output_excerpt` is the text the model got: ``denied: tool `<tool_name>` blocked by <reason>``, with `tool_name` and `reason` as in the paired [`tool_denied`](#tool_denied) event. Excerpts are redacted and head-truncated.
 
 ### `tool_denied`
 
-Emitted when a tool call is denied by the policy gate (mutation/network/context-write disallowed, or domain blocked).
+Emitted exactly once for every refused tool call: by the policy gate (effect flags, domain rules), by a handler's own check (path jail, sandbox, `WebFetch` URL check), or because the tool isn't in `allowed_tools`.
 
 ```json
 {
@@ -261,11 +265,41 @@ Emitted when a tool call is denied by the policy gate (mutation/network/context-
   "run_id": "run_...",
   "node_id": "review#1",
   "tool_name": "Bash",
-  "reason": "allow_mutations is false"
+  "reason": "allow_mutations=false",
+  "reason_code": "effect_disallowed",
+  "terminal": false
 }
 ```
 
-Non-terminal. The loop continues with the denial fed back to the model. Always paired with a `tool_call_recorded` carrying the same denial string.
+| Field         | Type    | Description                                                                                                 |
+| ------------- | ------- | ----------------------------------------------------------------------------------------------------------- |
+| `node_id`     | string  | The agent call that made the tool call.                                                                     |
+| `tool_name`   | string  | The declared name (`subagent.child`, not the wire form `subagent_child`). For an unlisted tool, the name the model sent. |
+| `reason`      | string  | Human detail. Redacted; not a stable API.                                                                   |
+| `reason_code` | string  | The stable cause, one of the codes below.                                                                    |
+| `terminal`    | boolean | `true` when the refusal ended the agent loop with a [`tool_denied` failure](#nodefailure).                  |
+
+`reason_code` values, with example `reason` strings (`<scheme>`, `<host>`, `<ip>` and `<path>` are filled in from the request):
+
+| `reason_code` | Terminal | Cause | Example `reason` |
+| --- | --- | --- | --- |
+| `not_listed` | yes | The model called a tool missing from `allowed_tools` | `tool is not listed in allowed_tools` |
+| `effect_disallowed` | no | The tool's effect needs a flag that is off | `allow_mutations=false`, `allow_network=false`, `allow_context_writes=false` |
+| `scheme_not_permitted` | no, yes from `WebFetch` | URL scheme other than http/https | `` scheme `<scheme>` not permitted; only http and https are allowed `` |
+| `blocked_address` | no, yes from `WebFetch` | Literal IP, or a host resolving to one, that is not public | `` IP `<ip>` is not a routable public address ``, `` host `<host>` resolved to blocked IP `<ip>` `` |
+| `domain_blocked` | no, yes from `WebFetch` | Host matches `blocked_domains` | `` blocked_domains contains `<host>` `` |
+| `domain_not_allowed` | no, yes from `WebFetch` | Host missing from a non-empty `allowed_domains` | `` allowed_domains does not contain `<host>` `` |
+| `dns_failed` | no | DNS lookup failed for a host that is not allowlisted | `` DNS resolution failed for host `<host>`: <error> `` |
+| `outside_roots` | yes | A path escapes `roots`, or contains `..` | `` path `<path>` is outside the allowed root `<root>` `` |
+| `invalid_path` | yes | Empty path, no file name, or not a regular file | `` path `<path>` is not a regular file `` |
+| `symlink` | yes | A file handler refused to follow a symlink | `` refusing to follow a symlink at `<path>` `` |
+| `no_roots` | yes | The tool needs `roots` and the agent has none | `` Bash `cwd` requires a non-empty `roots` list; … `` |
+| `sandbox_unavailable` | yes | Sandboxed `Bash` couldn't start | `sandboxed Bash cannot start: …` |
+| `subagent_root_escape` | yes | A subagent's roots aren't inside its parent's | `` subagent `<name>` root `<path>` is not inside any parent root `` |
+
+`effect_disallowed` is the one code whose `reason` is stable: it is exactly the flag, as in the table. For `WebFetch`, the policy gate checks the URL first (non-terminal); the handler checks redirect targets and ends the loop. Network reasons pass through the redactor and PII middleware first, and become `network policy` when redaction leaves nothing. A tool name that the PII middleware matches is refused as `privacy_blocked` with no `tool_denied` event.
+
+A non-terminal denial is fed back to the model and paired with a `tool_call_recorded` whose `output_excerpt` wraps `reason` as ``denied: tool `<tool_name>` blocked by <reason>``. Match on `reason_code`, not on either string. A terminal one is followed by `node_finished` with the `tool_denied` failure.
 
 ### `history_compacted`
 
@@ -522,16 +556,18 @@ Carried on `node_finished.failure` exactly when `ok: false`, and copied onto the
 | `kind`                     | Fields                                                     | Cause                                                                                                                                      |
 | -------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
 | `no_executor_registered`   | `node_kind`                                                | No executor is registered for the call's kind. An embedder misconfiguration.                                                                |
-| `executor_error`           | `error`                                                    | The executor returned `Err`: spawn failure, LLM transport error, MCP failure, invalid policy, a refused `ctx.worktree.create` or `ctx.merge`, any agent error without a typed kind. Redacted, bounded. |
+| `executor_error`           | `error`                                                    | The executor returned `Err`: spawn failure, LLM transport error, MCP failure, invalid policy, an `allowed_tools` entry with no handler, a refused `ctx.worktree.create` or `ctx.merge`, any agent error without a typed kind. Redacted, bounded. |
 | `node_payload_failure`     | `exit_code?`, `signal?`, `stderr_tail?`                    | A command exited non-zero or was killed. A normal exit sets `exit_code` and `signal` is null. A Unix signal sets `signal` and leaves `exit_code` null. |
 | `iteration_limit_exceeded` | `max_iterations`                                           | The agent used every iteration without a `stop` finish.                                                                                     |
 | `budget_exceeded`          | `budget_kind`                                              | A limit broke. From an agent: `tokens`, `tool_calls`, `cost`. Run-level kinds also appear here when a call crosses the run cap.            |
-| `tool_denied`              | `tool_name`, `reason`                                      | A tool hit a terminal denial (path outside `roots`, `Bash` `cwd` outside the roots) and the loop ended. Effect and domain denials are non-terminal: see the [`tool_denied`](#tool_denied) event. |
+| `tool_denied`              | `tool_name`, `reason`, `reason_code`                       | A terminal refusal ended the loop: a tool missing from `allowed_tools` (`not_listed`), a path outside `roots`, a symlink, missing roots, a sandbox that couldn't start, a `WebFetch` redirect target. `tool_name` is the declared name. Preceded by a `tool_denied` event with `terminal: true`. See the [codes](#tool_denied). |
 | `output_schema_violation`  | `errors`                                                   | The agent never delivered a `Respond` call matching `output_schema` within the correction budget. Last attempt's violations.               |
 | `timed_out`                | `limit_secs`, `stderr_tail?` (commands)                    | The call's `timeout_secs` elapsed. Preceded by a `node_timed_out` event.                                                                    |
 | `privacy_blocked`          |                                                            | Local privacy policy refused the payload or an effectful transformation.                                                                    |
 | `context_overflow`         | `reason`                                                   | Protected model input could not fit its configured window.                                                                                   |
 | `cancelled`                | `reason`                                                   | The call was in flight when the run ended (budget breach, uncaught throw, `run()` returning, interrupt) and was aborted.                    |
+
+In the SDKs, a callback's pending call raises `asyncio.CancelledError` in [Python](../../python/README.md) and rejects with an `AbortError` in [Node.js](../../npm/orno/README.md) when the run ends.
 
 The field is `node_kind` on `no_executor_registered` and `budget_kind` on `budget_exceeded` because `kind` is the serde tag.
 

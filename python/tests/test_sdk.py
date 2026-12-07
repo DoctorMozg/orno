@@ -1,7 +1,11 @@
 import asyncio
+import json
 import os
 import sys
-from collections.abc import Sequence
+import threading
+import time
+from collections.abc import Iterator, Sequence
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import assert_type
 
@@ -25,16 +29,6 @@ def command_plan(*args: str) -> PlanSpec:
         "budget": {"max_agent_calls": 1, "timeout_secs": 5},
         "commands": {"python": {"argv": [sys.executable, *args]}},
     }
-
-
-@pytest.fixture(autouse=True)
-def native_worker(monkeypatch: pytest.MonkeyPatch) -> None:
-    if os.environ.get("ORNO_BINARY"):
-        return
-    name = "orno.exe" if os.name == "nt" else "orno"
-    binary = Path(__file__).resolve().parents[2] / "target" / "debug" / name
-    if binary.is_file():
-        monkeypatch.setenv("ORNO_BINARY", str(binary))
 
 
 def test_callbacks_share_context_and_preserve_closures() -> None:
@@ -248,6 +242,98 @@ def test_agent_middleware_blocks_structured_input_before_transport(
     assert contact not in str(events)
 
 
+class _UnlistedToolProvider(BaseHTTPRequestHandler):
+    """An OpenAI-style endpoint whose every reply calls an unlisted tool."""
+
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers["Content-Length"]))
+        call = {
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "Nope", "arguments": "{}"},
+        }
+        body = json.dumps(
+            {
+                "id": "fixture",
+                "object": "chat.completion",
+                "model": "gpt-4o-mini",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [call],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 4,
+                    "completion_tokens": 2,
+                    "total_tokens": 6,
+                },
+            }
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def unlisted_tool_provider() -> Iterator[str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _UnlistedToolProvider)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}/v1"
+    server.shutdown()
+    server.server_close()
+
+
+def test_call_error_carries_node_id_and_reason_code(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, unlisted_tool_provider: str
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sdk-test-provider-key")
+    plan: PlanSpec = {
+        "budget": {"max_agent_calls": 1, "timeout_secs": 10},
+        "agents": {
+            "review": {
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+                "base_url": unlisted_tool_provider,
+                "policy": {
+                    "max_iterations": 2,
+                    "max_total_tokens": 1000,
+                    "max_tool_calls": 1,
+                    "max_subagent_depth": 0,
+                    "allow_network": False,
+                    "allow_mutations": False,
+                    "on_parse_error": "fail",
+                },
+            }
+        },
+    }
+
+    async def callback(ctx: RunContext) -> list[str | None]:
+        with pytest.raises(OrnoError) as failure:
+            await ctx.agent["review"]("Review.")
+        details = failure.value.details or {}
+        return [
+            failure.value.kind,
+            str(details.get("node_id")),
+            str(details.get("reason_code")),
+            str(details.get("tool_name")),
+        ]
+
+    result = asyncio.run(run(lambda _: plan, callback, cwd=tmp_path))
+    assert result.output == ["tool_denied", "review#1", "not_listed", "Nope"]
+
+
 def test_reported_usage_distinguishes_zero_from_unknown() -> None:
     usage = {
         "input_tokens": 20,
@@ -266,28 +352,145 @@ def test_reported_usage_distinguishes_zero_from_unknown() -> None:
 def test_cancelling_run_cancels_callback() -> None:
     async def scenario() -> None:
         started = asyncio.Event()
-        stopped = asyncio.Event()
+        cancellations: list[int] = []
 
-        async def callback(_ctx: RunContext) -> None:
+        async def callback(ctx: RunContext) -> None:
             started.set()
             try:
-                await asyncio.Event().wait()
-            finally:
-                stopped.set()
+                await ctx.cmd["python"]()
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                assert task is not None
+                cancellations.append(task.cancelling())
+                raise
 
         task = asyncio.create_task(
-            run(
-                lambda _: {"budget": {"max_agent_calls": 1, "timeout_secs": 10}},
-                callback,
-            )
+            run(lambda _: command_plan("-c", "import time; time.sleep(30)"), callback)
         )
         await asyncio.wait_for(started.wait(), 5)
+        # Let the host call reach the worker so the callback awaits its reply.
+        await asyncio.sleep(0.2)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, 5)
-        assert stopped.is_set()
+            await asyncio.wait_for(task, 15)
+        assert len(cancellations) == 1
+        assert cancellations[0] > 0
 
     asyncio.run(scenario())
+
+
+HUNG_WORKER = """\
+import json, os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(os.environ["ORNO_TEST_PID_FILE"], "w") as pid_file:
+    pid_file.write(str(os.getpid()))
+if os.environ.get("ORNO_TEST_SILENT") != "1":
+    sys.stdout.write(json.dumps({"type": "ready", "run_id": "run_hung"}) + "\\n")
+    sys.stdout.flush()
+while True:
+    time.sleep(1)
+"""
+
+
+@pytest.fixture
+def hung_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Point ORNO_BINARY at a worker that ignores stdin EOF and SIGTERM."""
+    script = tmp_path / "hung-worker"
+    script.write_text(f"#!{sys.executable}\n{HUNG_WORKER}")
+    script.chmod(0o700)
+    pid_file = tmp_path / "worker.pid"
+    monkeypatch.setenv("ORNO_BINARY", str(script))
+    monkeypatch.setenv("ORNO_TEST_PID_FILE", str(pid_file))
+    monkeypatch.setattr("orno._run._SHUTDOWN_TIMEOUT", 0.3)
+    monkeypatch.setattr("orno._run._TERMINATE_TIMEOUT", 0.3)
+    return pid_file
+
+
+async def assert_process_gone(pid_file: Path) -> None:
+    pid = int(pid_file.read_text())
+    # The event loop's child watcher reaps the killed worker shortly after.
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        await asyncio.sleep(0.1)
+    pytest.fail(f"Orno worker PID {pid} is still running")
+
+
+def never_called(_ctx: RunContext) -> None:
+    pytest.fail("the hung worker never starts the callback")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
+class TestHungWorker:
+    def test_run_timeout_raises_worker_timeout_and_kills_worker(
+        self, hung_worker: Path
+    ) -> None:
+        async def scenario() -> None:
+            began = time.monotonic()
+            with pytest.raises(OrnoError, match=r"0\.5") as failure:
+                await run(
+                    lambda _: {"budget": {"max_agent_calls": 1, "timeout_secs": 5}},
+                    never_called,
+                    timeout_secs=0.5,
+                )
+            assert time.monotonic() - began < 4
+            assert failure.value.kind == "worker_timeout"
+            assert failure.value.details == {
+                "kind": "worker_timeout",
+                "timeout_secs": 0.5,
+            }
+            await assert_process_gone(hung_worker)
+
+        asyncio.run(scenario())
+
+    def test_handshake_has_its_own_timeout(
+        self, hung_worker: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("ORNO_TEST_SILENT", "1")
+        monkeypatch.setattr("orno._run._HANDSHAKE_TIMEOUT", 0.5)
+
+        async def scenario() -> None:
+            with pytest.raises(OrnoError, match="SDK session") as failure:
+                await run(
+                    lambda _: {"budget": {"max_agent_calls": 1, "timeout_secs": 5}},
+                    never_called,
+                )
+            assert failure.value.kind == "worker_timeout"
+            await assert_process_gone(hung_worker)
+
+        asyncio.run(scenario())
+
+    def test_cancelling_twice_during_close_kills_worker(
+        self, hung_worker: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("orno._run._SHUTDOWN_TIMEOUT", 30)
+
+        async def scenario() -> None:
+            task = asyncio.create_task(
+                run(
+                    lambda _: {"budget": {"max_agent_calls": 1, "timeout_secs": 5}},
+                    never_called,
+                )
+            )
+            while not hung_worker.exists():
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(0.2)
+            task.cancel()
+            # The first cancellation leaves run() waiting for a graceful exit.
+            await asyncio.sleep(0.3)
+            assert not task.done()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+            await assert_process_gone(hung_worker)
+
+        asyncio.run(scenario())
+
+    def test_rejects_an_invalid_timeout(self) -> None:
+        with pytest.raises(ValueError, match="timeout_secs"):
+            asyncio.run(run(lambda _: command_plan(), never_called, timeout_secs=0))
 
 
 def test_invalid_plan_leaves_callback_unstarted() -> None:
@@ -344,6 +547,22 @@ def test_mcp_startup_error_preserves_failure_before_callback(tmp_path: Path) -> 
     def plan(_ctx: PlanContext) -> PlanSpec:
         return {
             "budget": {"max_agent_calls": 1, "timeout_secs": 5},
+            "agents": {
+                "user": {
+                    "model": "m",
+                    "provider": "openai",
+                    "allowed_tools": ["mcp.missing.*"],
+                    "policy": {
+                        "max_iterations": 1,
+                        "max_total_tokens": 1000,
+                        "max_tool_calls": 1,
+                        "max_subagent_depth": 0,
+                        "allow_network": True,
+                        "allow_mutations": True,
+                        "on_parse_error": "fail",
+                    },
+                }
+            },
             "mcp_servers": {
                 "missing": {
                     "transport": "stdio",

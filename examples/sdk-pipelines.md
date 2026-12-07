@@ -53,7 +53,7 @@ environment. Use `env` for pipeline inputs you want to expose through `ctx.env`.
 ## Run with installed packages
 
 Use a package version that includes the SDK features shown here. Leave
-`ORNO_BINARY` unset to use the bundled worker on Linux x64 with glibc, macOS
+`ORNO_BINARY` unset to use the bundled worker on Linux x64 or ARM64, macOS
 ARM64, or Windows x64. Copy the Python example into a project with `orno`
 installed and run it from that environment.
 

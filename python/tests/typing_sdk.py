@@ -1,16 +1,28 @@
 """Compile-time checks for the public SDK without invoking the worker."""
 
-from typing import assert_type
+from collections.abc import Mapping
+from typing import Literal, assert_type
 
 from orno import (
+    AgentConfig,
+    AgentEffort,
+    BudgetKind,
     CommandResult,
     EventEnvelope,
+    JsonValue,
+    KnownEvent,
+    LlmRequestFailedEvent,
+    McpHttpConfig,
+    McpStdioConfig,
     MiddlewareConfig,
     PlanContext,
     PlanSpec,
     ReportedUsage,
     RunContext,
+    RunFinishedEvent,
     RunResult,
+    ToolDenialCode,
+    is_event,
     is_reported_usage,
     run,
 )
@@ -40,9 +52,21 @@ def plan(ctx: PlanContext) -> PlanSpec:
     middleware["pii"] = {  # type: ignore[typeddict-item]
         "recognizers": [{"id": "regex", "kind": "regex", "action": "redact"}]
     }
+    stdio: McpStdioConfig = {
+        "transport": "stdio",
+        "command": ["srv"],
+        "startup_timeout_secs": 5,
+    }
+    http: McpHttpConfig = {
+        "transport": "http",
+        "url": "https://mcp.example",
+        "startup_timeout_secs": None,
+    }
+    stdio["startup_timeout_secs"] = "5"  # type: ignore[typeddict-item]
     return {
         "budget": {"max_agent_calls": 1, "timeout_secs": 30},
         "middleware": middleware,
+        "mcp_servers": {"stdio": stdio, "http": http},
     }
 
 
@@ -51,6 +75,39 @@ def on_event(envelope: EventEnvelope) -> None:
     if is_reported_usage(usage):
         assert_type(usage, ReportedUsage)
         assert_type(usage["cache_read_tokens"], int | None)
+
+
+def narrow_events(envelope: EventEnvelope) -> None:
+    event = envelope["event"]
+    if is_event(event, "run_finished"):
+        assert_type(event, RunFinishedEvent)
+        assert_type(event["ok"], bool)
+        assert_type(event["failed_nodes"], list[str])
+        error = event.get("error")
+        if error is not None and error["kind"] == "budget_exceeded":
+            assert_type(error["budget_kind"], BudgetKind)
+    if is_event(event, "llm_request_failed"):
+        assert_type(event, LlmRequestFailedEvent)
+        failure = event["failure"]
+        if failure["kind"] == "api_error":
+            assert_type(failure["status"], int)
+    if is_event(event, "node_finished"):
+        node_failure = event["failure"]
+        if node_failure is not None and node_failure["kind"] == "tool_denied":
+            assert_type(node_failure["reason_code"], ToolDenialCode)
+    if is_event(event, "llm_response_received"):
+        assert_type(event.get("reported_usage"), ReportedUsage | None)
+        assert_type(event.get("cost_usd"), float | None)
+    is_event(event, "no_such_event")  # type: ignore[call-overload]
+    known: KnownEvent = {"type": "run_started", "run_id": "run_1"}
+    unknown: EventEnvelope = {
+        "schema_version": 99,
+        "seq": 0,
+        "timestamp": "2026-12-07T00:00:00Z",
+        "event": {"type": "from_a_newer_engine", "detail": 1},
+    }
+    assert_type(known, KnownEvent)
+    assert_type(unknown["event"], Mapping[str, JsonValue])
 
 
 async def pipeline(ctx: RunContext) -> dict[str, str]:
@@ -63,3 +120,8 @@ async def pipeline(ctx: RunContext) -> dict[str, str]:
 
 async def check_output() -> None:
     assert_type(await run(plan, pipeline), RunResult[dict[str, str]])
+
+
+def check_effort(agent: AgentConfig, effort: AgentEffort) -> None:
+    assert_type(effort, Literal["NONE", "LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"])
+    assert_type(agent.get("effort"), AgentEffort | None)

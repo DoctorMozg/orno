@@ -9,6 +9,8 @@ Every tool an agent can call routes through a `ToolHandler` impl. Each handler d
 
 This page documents the eight builtin tools, the synthetic `subagent.<name>` tool, and the wire form for MCP-advertised tools. The policy fields that gate them are in [Pipeline JS › policy](pipeline-js.md#policy).
 
+An agent only gets the tools listed in its `allowed_tools`. Omitting the field is the same as `[]`: the model is offered no tools, and any tool call ends the call with a `tool_denied` failure whose `reason_code` is `not_listed`. The one exception is `Respond`, offered whenever the agent declares `output_schema`.
+
 ## Effect classes
 
 | Class                 | Meaning                                                                                                        | Required policy fields                          |
@@ -19,7 +21,7 @@ This page documents the eight builtin tools, the synthetic `subagent.<name>` too
 | `MutationsAndNetwork` | Both mutations and network. Used by `Bash` (a shell command can do anything) and by every MCP tool.             | both `allow_mutations` and `allow_network`      |
 | `ContextSelf`         | Writes the call's own `state`, returned to the script as `AgentResult.state`. Does not imply external mutation.  | `allow_context_writes: true`                    |
 
-A tool whose effect class is not satisfied by the active `AgentPolicy` is denied **before** dispatch, so the handler's `invoke` is never called. The denial fires `Event::ToolDenied` and feeds a `denied: ...` string back to the model as the tool's result, and the loop continues. This is non-terminal by design. Strict-mode termination is reserved for `AgentError::UnknownToolCalled`, where the model called a name that was not in `allowed_tools` at all.
+A tool whose effect class is not satisfied by the active `AgentPolicy` is denied **before** dispatch, so the handler's `invoke` is never called. The denial fires `Event::ToolDenied` and feeds a `denied: ...` string back to the model as the tool's result, and the loop continues. This is non-terminal by design. Strict-mode termination is reserved for a name that was not in `allowed_tools` at all: the call fails with `tool_denied` and `reason_code: not_listed`.
 
 ## Limits at a glance
 
@@ -40,12 +42,12 @@ A tool failure the model can act on is **recoverable**: the loop feeds it back a
 
 | Recoverable (returned to the model)                                              | Terminal (node fails)                                                              |
 | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| A missing file (`not_found`) or non-UTF-8 content a tool cannot use (`invalid_data`) | Path-jail and policy denials from inside a handler (`ToolError::Denied`)       |
-| `Bash` or `WebFetch` timeout (`timeout`), where the `Bash` message includes partial output | Internal failures (`ToolError::Invocation`): spawn errors, WebFetch URL, redirect and address denials |
+| A missing file (`not_found`) or non-UTF-8 content a tool cannot use (`invalid_data`) | Path-jail and policy denials from inside a handler, `WebFetch` URL and redirect checks included (`ToolError::Denied`) |
+| `Bash` or `WebFetch` timeout (`timeout`), where the `Bash` message includes partial output | Internal failures (`ToolError::Invocation`): spawn errors, connect-time address refusals |
 | `Edit` with zero or several matches (`no_match`)                                  | Oversize `SetState` (`ToolError::StateTooLarge`)                                    |
 | MCP result with `isError: true` (`tool_reported`)                                 | Malformed arguments (`ToolError::InvalidArgs`), unless `on_parse_error: retry_once` feeds the first one back (one parse-error retry per agent run, and the second parse error anywhere in the run terminates with `ParseFailed`) |
 
-Effect-class and domain denials by the loop itself are a third path: a `denied: ...` result plus `tool_denied`, never terminal. See [errors.md](errors.md#toolerror) for the types.
+Effect-class and domain denials by the loop itself are a third path: a `denied: ...` result plus `tool_denied`, never terminal. Every refusal, terminal or not, emits one `tool_denied` event with a [`reason_code`](events.md#tool_denied). See [errors.md](errors.md#toolerror) for the types.
 
 ## Builtin tools
 
@@ -255,7 +257,7 @@ agents: {
 For every model-emitted tool call, the loop runs this sequence:
 
 1. **Budget.** Charge one call against `max_tool_calls` (tree-wide). Going over budget raises `AgentError::BudgetExceeded` and terminates the node.
-2. **Name lookup.** Is the tool name in `allowed_tools`? An unknown name raises `AgentError::UnknownToolCalled` and terminates the node.
+2. **Name lookup.** Is the tool name in `allowed_tools`? An unknown name raises `AgentError::UnknownToolCalled`, emits `tool_denied` with `reason_code: not_listed`, and terminates the node.
 3. **Subagent depth.** A `subagent.<name>` call past `max_subagent_depth` emits `Event::SubagentDepthExceeded` and returns a denial result. The loop continues.
 4. **Effect-class gate.** Does the tool's effect class match the active `AgentPolicy`? If not, the loop emits `Event::ToolDenied` with a reason, the denial is fed back to the model, and the loop continues.
 5. **Domain check** (network-capable tools only, including MCP tools). Do the URLs in the arguments pass the scheme, `allowed_domains`, `blocked_domains` and blocked-address checks? Failing any of them emits `Event::ToolDenied` with the reason, and the loop continues.

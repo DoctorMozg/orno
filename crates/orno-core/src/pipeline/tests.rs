@@ -61,6 +61,14 @@ fn rejection(value: Value) -> String {
     json!({ "transport": "http", "url": "https://mcp.example", "call_timeout_secs": 0 }),
     "`call_timeout_secs` must be greater than zero"
 )]
+#[case::stdio_zero_startup_timeout(
+    json!({ "transport": "stdio", "command": ["srv"], "startup_timeout_secs": 0 }),
+    "`startup_timeout_secs` must be greater than zero"
+)]
+#[case::http_zero_startup_timeout(
+    json!({ "transport": "http", "url": "https://mcp.example", "startup_timeout_secs": 0 }),
+    "`startup_timeout_secs` must be greater than zero"
+)]
 #[case::plain_http_remote(
     json!({ "transport": "http", "url": "http://mcp.example" }),
     "only allowed for loopback"
@@ -500,6 +508,170 @@ mod warnings {
         let warnings = checks::warnings(&agents_of(&agents));
         assert!(
             warnings.iter().any(|w| w.contains("lists MCP tools")),
+            "{warnings:?}"
+        );
+    }
+}
+
+mod mcp_references {
+    use super::*;
+
+    fn gated(tools: &[&str]) -> Value {
+        agent_with(
+            tools,
+            json!({ "allow_mutations": true, "allow_network": true }),
+        )
+    }
+
+    #[test]
+    fn a_startup_timeout_is_accepted_on_both_transports() {
+        let servers = json!({
+            "s": { "transport": "stdio", "command": ["srv"], "startup_timeout_secs": 5 },
+            "h": { "transport": "http", "url": "https://mcp.example", "startup_timeout_secs": 90 },
+        });
+        check(spec(
+            json!({ "a": gated(&["mcp.s.*", "mcp.h.x"]) }),
+            servers,
+        ))
+        .expect("a positive startup timeout is valid");
+    }
+
+    #[test]
+    fn concrete_and_wildcard_references_count_from_any_agent() {
+        let agents = json!({
+            "parent": agent_with(
+                &["subagent.child", "mcp.wild.*"],
+                json!({ "allow_mutations": true, "allow_network": true, "max_subagent_depth": 1 }),
+            ),
+            "child": gated(&["mcp.named.tool.with.dots"]),
+        });
+        let servers = json!({ "wild": stdio(), "named": stdio(), "idle": stdio() });
+        let parsed = check(spec(agents, servers)).expect("valid spec");
+
+        let referenced: Vec<_> = parsed.referenced_mcp_servers().into_iter().collect();
+
+        assert_eq!(referenced, ["named", "wild"]);
+    }
+
+    #[test]
+    fn an_unreferenced_server_warns_without_failing() {
+        let value = spec(
+            json!({ "a": gated(&["mcp.used.*"]) }),
+            json!({ "used": stdio(), "idle": stdio() }),
+        );
+
+        let warnings = check(value).expect("only a warning").warnings();
+
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("MCP server `idle`") && warnings[0].contains("will not start"),
+            "{warnings:?}"
+        );
+    }
+}
+
+mod literal_credentials {
+    use super::*;
+
+    fn credentials_of(mcp_servers: Value, commands: Value) -> Vec<String> {
+        let mut value = spec(json!({ "a": agent(&[]) }), mcp_servers);
+        value["commands"] = commands;
+        PipelineSpec::from_plan_value(value, &["GH".to_string()])
+            .expect("spec is valid")
+            .literal_credentials()
+            .into_values()
+            .collect()
+    }
+
+    fn stdio_env(env: Value) -> Value {
+        json!({ "s": { "transport": "stdio", "command": ["srv"], "env": env } })
+    }
+
+    #[rstest]
+    #[case::credential_key(json!({ "GITHUB_TOKEN": "ghp_x" }), Some("ghp_x"))]
+    #[case::opaque_value(json!({ "UPSTREAM": "k9Fq2LzP0wXa7RtY" }), Some("k9Fq2LzP0wXa7RtY"))]
+    #[case::boolean(json!({ "VERBOSE_OUTPUT": "true" }), None)]
+    #[case::short_flag(json!({ "DEBUG": "1" }), None)]
+    #[case::short_mixed(json!({ "REGION": "eu-west-1" }), None)]
+    #[case::long_word(json!({ "MODE": "read-only-ordinary-label" }), None)]
+    #[case::number(json!({ "MAX_BYTES": "12345678901234567" }), None)]
+    #[case::path(json!({ "DATA_DIR": "/var/lib/fixture-2026-12" }), None)]
+    #[case::plain_url(json!({ "API_BASE": "https://api2.example.test/v1" }), None)]
+    #[case::url_with_userinfo(
+        json!({ "DB_URL": "postgres://u:pw@db.test/x" }),
+        Some("postgres://u:pw@db.test/x")
+    )]
+    fn stdio_env_literals_are_classified(#[case] env: Value, #[case] expected: Option<&str>) {
+        let found = credentials_of(stdio_env(env), json!({}));
+        assert_eq!(
+            found,
+            expected.into_iter().map(String::from).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn command_env_literal_with_credential_key_is_included() {
+        let commands = json!({ "c": { "argv": ["true"], "env": { "NPM_TOKEN": "npm_x" } } });
+        assert_eq!(credentials_of(json!({}), commands), ["npm_x"]);
+    }
+
+    #[test]
+    fn secret_handles_contribute_no_literal() {
+        let env = json!({ "GITHUB_TOKEN": { "$secret": "GH" } });
+        assert!(credentials_of(stdio_env(env), json!({})).is_empty());
+    }
+
+    #[test]
+    fn http_header_and_bearer_literals_are_included() {
+        let servers = json!({ "h": {
+            "transport": "http", "url": "https://mcp.example.test",
+            "headers": { "X-Api-Key": "header-literal" },
+            "auth": { "kind": "bearer", "token": "bearer-literal" }
+        }});
+        let mut found = credentials_of(servers, json!({}));
+        found.sort();
+        assert_eq!(found, ["bearer-literal", "header-literal"]);
+    }
+
+    #[test]
+    fn basic_auth_includes_the_encoded_pair() {
+        let servers = json!({ "h": {
+            "transport": "http", "url": "https://mcp.example.test",
+            "auth": { "kind": "basic", "user": "bot", "password": "pw-literal" }
+        }});
+        let mut found = credentials_of(servers, json!({}));
+        found.sort();
+        // The redactor derives the base64 form sent on the wire from the pair.
+        assert_eq!(found, ["bot:pw-literal", "pw-literal"]);
+    }
+}
+
+mod credential_env_warnings {
+    use super::*;
+
+    #[test]
+    fn a_literal_under_a_credential_key_suggests_a_secret() {
+        let reaches_s = agent_with(
+            &["mcp.s.*"],
+            json!({ "allow_mutations": true, "allow_network": true }),
+        );
+        let mut value = spec(
+            json!({ "a": reaches_s }),
+            json!({ "s": { "transport": "stdio", "command": ["srv"],
+                           "env": { "GITHUB_TOKEN": "ghp_x", "DEBUG": "1" } } }),
+        );
+        value["commands"] =
+            json!({ "c": { "argv": ["true"], "env": { "API_KEY": { "$secret": "K" } } } });
+        let warnings = PipelineSpec::from_plan_value(value, &["K".to_string()])
+            .expect("only a warning")
+            .warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("mcp_servers.s.env.GITHUB_TOKEN"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[0].contains(r#"secret("GITHUB_TOKEN")"#),
             "{warnings:?}"
         );
     }
