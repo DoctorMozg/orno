@@ -421,6 +421,15 @@ fn assert_cargo_effect_feedback(
     if let Some(reason) = expected_denial {
         assert_eq!(feedback, format!("denied: tool `Bash` blocked by {reason}"));
         assert_eq!(denial, Some(("Bash", reason)));
+        let recorded = events.iter().find_map(|envelope| match &envelope.event {
+            Event::ToolCallRecorded { output_excerpt, .. } => Some(output_excerpt.as_str()),
+            _ => None,
+        });
+        assert_eq!(
+            recorded,
+            Some(feedback),
+            "the recording keeps the model's text"
+        );
     } else {
         assert!(feedback.contains("exit_code: 0"), "{feedback}");
         assert_eq!(denial, None);

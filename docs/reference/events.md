@@ -253,7 +253,7 @@ Emitted after each successful or denied tool call within an agent iteration.
 }
 ```
 
-On a denied call, `output_excerpt` carries the denial reason string. Excerpts are redacted and head-truncated.
+On a non-terminal denial, `output_excerpt` is the text the model got: ``denied: tool `<tool_name>` blocked by <reason>``, with `tool_name` and `reason` as in the paired [`tool_denied`](#tool_denied) event. Excerpts are redacted and head-truncated.
 
 ### `tool_denied`
 
@@ -299,7 +299,7 @@ Emitted exactly once for every refused tool call: by the policy gate (effect fla
 
 `effect_disallowed` is the one code whose `reason` is stable: it is exactly the flag, as in the table. For `WebFetch`, the policy gate checks the URL first (non-terminal); the handler checks redirect targets and ends the loop. Network reasons pass through the redactor and PII middleware first, and become `network policy` when redaction leaves nothing. A tool name that the PII middleware matches is refused as `privacy_blocked` with no `tool_denied` event.
 
-A non-terminal denial is fed back to the model and paired with a `tool_call_recorded` carrying the same denial string. A terminal one is followed by `node_finished` with the `tool_denied` failure.
+A non-terminal denial is fed back to the model and paired with a `tool_call_recorded` whose `output_excerpt` wraps `reason` as ``denied: tool `<tool_name>` blocked by <reason>``. Match on `reason_code`, not on either string. A terminal one is followed by `node_finished` with the `tool_denied` failure.
 
 ### `history_compacted`
 

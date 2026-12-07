@@ -91,6 +91,8 @@ once the first tagged release ships.
   `License-File` entry instead of a copy inside the `orno` package.
 - The release workflow fails when `CHANGELOG.md` has no dated heading for the
   tag's version.
+- An MCP `tools/call` timeout now names `call_timeout_secs` and its default of
+  30 seconds in the error.
 
 ### Documentation
 
@@ -104,6 +106,10 @@ once the first tagged release ships.
   headroom below the real model window.
 - New [FAQ entry](docs/faq.md) on cost without `price`: `cost_usd` is omitted,
   not zero, and `max_cost_usd` needs a price on every reachable agent.
+- The [events reference](docs/reference/events.md#tool_call_recorded) gives the
+  exact text a non-terminal denial records, ``denied: tool `<tool_name>` blocked
+  by <reason>``, instead of claiming it equals `tool_denied.reason`.
+- `orno.d.ts` and the Python types document the `call_timeout_secs` default.
 
 ## 2.2.0 - 2026-12-07
 
