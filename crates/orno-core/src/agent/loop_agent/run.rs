@@ -13,15 +13,19 @@ use crate::agent::output_schema::{
     missing_respond_feedback,
 };
 use crate::agent::{Agent, AgentOutput, AgentRequest, BudgetScope};
-use crate::error::AgentError;
+use crate::error::{AgentError, LlmError};
 use crate::events::redactor::Keep;
 use crate::events::{BudgetKind, Event, LlmFailure};
 use crate::llm::{LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall};
+use crate::middleware::budget::{self, ContextBudgetError};
+use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
+use crate::middleware::{ResolvedMiddleware, compress};
+use crate::tool::mcp_handler::{check_json_cap, check_rendered_json};
 use crate::tool::net_guard::DomainRules;
 use crate::tool::{StateHandle, ToolInvocation};
 
 use super::history::History;
-use super::policy::ToolCall;
+use super::policy::{ToolCall, ToolFeedback};
 use super::{LoopAgent, SUBAGENT_PREFIX, wire_name};
 
 /// Per-call cap on tool output appended to the history when the policy
@@ -41,7 +45,7 @@ fn final_state(buf: &Mutex<Value>) -> Option<Value> {
 
 /// What dispatching one tool call decided.
 enum Dispatched {
-    Continue,
+    Continue(ToolFeedback),
     /// A valid `Respond` call; the carried value is the final answer.
     Responded(Value),
 }
@@ -54,14 +58,21 @@ pub(super) struct RunState<'a> {
     state_buffer: &'a Mutex<Value>,
     declared_tools: Arc<Vec<OrnoChatTool>>,
     wire_to_declared: HashMap<String, String>,
-    prompt_excerpt: String,
-    system_excerpt: Option<String>,
     pub(super) history: History,
     budget: Arc<BudgetScope>,
     /// The `on_parse_error: retry_once` allowance is one per run, not per turn.
     parse_retry_spent: bool,
     /// `Some` when the request carries an `output_schema`.
     output: Option<OutputContract>,
+}
+
+impl RunState<'_> {
+    fn model_output_cap(&self) -> usize {
+        self.req
+            .policy
+            .max_tool_output_bytes
+            .unwrap_or(DEFAULT_MAX_TOOL_OUTPUT_BYTES)
+    }
 }
 
 #[async_trait]
@@ -71,8 +82,8 @@ impl Agent for LoopAgent {
         fields(
             node.id = %node_id,
             pipeline.run_id = %run_id,
-            llm.provider = %req.provider,
-            llm.model = %req.model,
+            llm.provider = %self.safe_diagnostic(&req.middleware, &req.provider),
+            llm.model = %self.safe_diagnostic(&req.middleware, &req.model),
             agent.depth = req.depth,
         ),
     )]
@@ -202,8 +213,6 @@ impl LoopAgent {
             state_buffer,
             declared_tools: Arc::new(declared_tools),
             wire_to_declared,
-            prompt_excerpt: self.excerpt_for_wire(&req.initial_prompt),
-            system_excerpt: req.system.as_deref().map(|s| self.excerpt_for_wire(s)),
             history: History::new(),
             // Linked to the parent scope so child spend counts against
             // every ancestor's limits.
@@ -235,7 +244,6 @@ impl LoopAgent {
             .await;
 
         let response = self.request_llm(st).await?;
-        Self::charge_usage(st, &response)?;
 
         if response.tool_calls.is_empty() {
             let Some(contract) = st.output.as_mut() else {
@@ -249,27 +257,37 @@ impl LoopAgent {
                             content: response.content,
                         });
                     }
-                    st.history.push(OrnoChatMessage::User {
-                        content: missing_respond_feedback(),
-                    });
+                    let mut content = missing_respond_feedback();
+                    self.protect_text(&st.req.middleware, &mut content)?;
+                    st.history.push(OrnoChatMessage::User { content });
                     self.compact_history(st).await?;
                     return Ok(None);
                 },
-                Verdict::Exhausted(errors) => return Err(Self::schema_violation(errors)),
+                Verdict::Exhausted(errors) => {
+                    return Err(self.schema_violation(&st.req.middleware, errors));
+                },
                 Verdict::Accepted => unreachable!("a missing Respond is never accepted"),
             }
         }
 
-        st.history.push(OrnoChatMessage::ToolCalls {
-            calls: response.tool_calls.clone(),
-        });
+        let mut calls = Vec::with_capacity(response.tool_calls.len());
+        let mut results = Vec::with_capacity(response.tool_calls.len());
         for tool_call in &response.tool_calls {
-            if let Dispatched::Responded(value) = self.dispatch_tool(st, tool_call).await? {
-                return Ok(Some(Self::finish(st, response, iteration, Some(value))));
+            match self.dispatch_tool(st, tool_call).await? {
+                Dispatched::Responded(value) => {
+                    return Ok(Some(Self::finish(st, response, iteration, Some(value))));
+                },
+                Dispatched::Continue(feedback) => {
+                    results.push(self.record_tool_feedback(st, &feedback).await?);
+                    calls.push(feedback.call);
+                },
             }
         }
-        // After every result is in, so a multi-call turn is never cut
-        // between a call and its result.
+        // Add the full paired turn before history compaction can inspect it.
+        st.history.push(OrnoChatMessage::ToolCalls { calls });
+        for result in results {
+            st.history.push(result);
+        }
         self.compact_history(st).await?;
         Ok(None)
     }
@@ -319,24 +337,95 @@ impl LoopAgent {
 
     async fn request_llm(&self, st: &RunState<'_>) -> Result<LlmResponse, AgentError> {
         let llm_req = Self::build_llm_request(st)?;
-        self.send_llm(
-            st,
-            llm_req,
-            st.prompt_excerpt.clone(),
-            st.system_excerpt.clone(),
-        )
-        .await
+        self.send_llm(st, llm_req, st.output.is_some()).await
     }
 
-    /// Emits the started/received (or failed) event pair around the call.
+    fn prepare_llm_request(
+        &self,
+        req: &AgentRequest,
+        mut llm_req: LlmRequest,
+        require_respond: bool,
+    ) -> Result<LlmRequest, AgentError> {
+        let middleware = &req.middleware;
+        if let Some(settings) = &middleware.context_budget {
+            llm_req.tools =
+                budget::select_tools(&llm_req, settings, &req.allowed_tools, require_respond)
+                    .map_err(AgentError::ContextOverflow)?;
+        }
+        if let Some(settings) = middleware.compression {
+            compress::apply(&mut llm_req, settings, 0);
+        }
+        self.protect_provider_request(middleware, &mut llm_req)?;
+
+        if let Some(settings) = &middleware.context_budget {
+            llm_req = budget::fit(&llm_req, settings, &req.allowed_tools, require_respond)
+                .map_err(AgentError::ContextOverflow)?;
+            self.protect_provider_request(middleware, &mut llm_req)?;
+
+            let estimated_input_tokens = budget::estimate_input_tokens(&llm_req);
+            let available_input_tokens = settings.window_tokens - settings.completion_reserve;
+            if estimated_input_tokens > available_input_tokens {
+                return Err(AgentError::ContextOverflow(
+                    ContextBudgetError::ProtectedInputOverflow {
+                        estimated_input_tokens,
+                        available_input_tokens,
+                    },
+                ));
+            }
+            llm_req.max_tokens = llm_req
+                .max_tokens
+                .map(|cap| cap.min(settings.window_tokens - estimated_input_tokens));
+        }
+        Ok(llm_req)
+    }
+
+    fn protect_llm_response(
+        &self,
+        middleware: &ResolvedMiddleware,
+        response: &mut LlmResponse,
+    ) -> Result<(), AgentError> {
+        if middleware.pii.is_none() {
+            return Ok(());
+        }
+        self.protect_text(middleware, &mut response.content)?;
+        if let Some(reason) = &mut response.finish_reason {
+            self.protect_text(middleware, reason)?;
+        }
+        for call in &mut response.tool_calls {
+            self.apply_privacy(
+                middleware,
+                Payload::Text(&mut call.fn_name),
+                Boundary::Identity,
+            )?;
+            self.apply_privacy(
+                middleware,
+                Payload::Text(&mut call.call_id),
+                Boundary::Identity,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Prepares the provider copy, pairs started requests with a terminal event,
+    /// and accounts for every paid response.
     pub(super) async fn send_llm(
         &self,
         st: &RunState<'_>,
         llm_req: LlmRequest,
-        prompt_excerpt: String,
-        system_excerpt: Option<String>,
+        require_respond: bool,
     ) -> Result<LlmResponse, AgentError> {
         let req = st.req;
+        let llm_req = self.prepare_llm_request(req, llm_req, require_respond)?;
+        let prompt_excerpt = self.excerpt_for_wire(&llm_req.prompt);
+        let system_excerpt = llm_req.system.as_deref().map(|s| self.excerpt_for_wire(s));
+        let transport = &self.config.transport;
+        let completion = if req.middleware.pii.is_some() {
+            transport
+                .prepare_protected(llm_req, &req.middleware)
+                .await?
+        } else {
+            transport.complete(llm_req)
+        };
         self.config
             .sink
             .record(Event::LlmRequestStarted {
@@ -349,42 +438,58 @@ impl LoopAgent {
             })
             .await;
 
-        let response = match self.config.transport.complete(llm_req).await {
+        let mut response = match completion.await {
             Ok(resp) => resp,
-            Err(err) => {
-                let failure = LlmFailure::from_llm_error(
-                    &err,
-                    &self.config.redactor,
-                    self.config.body_excerpt_max_bytes,
-                );
-                self.config
-                    .sink
-                    .record(Event::LlmRequestFailed {
-                        run_id: st.run_id.to_string(),
-                        node_id: st.node_id.to_string(),
-                        provider: req.provider.to_string(),
-                        model: req.model.to_string(),
-                        failure,
-                    })
-                    .await;
-                return Err(AgentError::from(err));
-            },
+            Err(err) => return Err(self.report_llm_error(st, err).await),
         };
 
-        // Emitted before the budget check so a token breach never leaves
-        // `LlmRequestStarted` unpaired on the wire.
+        // A received reply can be billable even when privacy blocks its payload.
+        let charged = Self::charge_usage(st, &response);
+        let protection = self.protect_llm_response(&req.middleware, &mut response);
+        let (finish_reason, content_excerpt) = if protection.is_ok() {
+            (
+                response.finish_reason.clone(),
+                self.excerpt_for_wire(&response.content),
+            )
+        } else {
+            (None, String::new())
+        };
         self.config
             .sink
             .record(Event::LlmResponseReceived {
                 run_id: st.run_id.to_string(),
                 node_id: st.node_id.to_string(),
-                finish_reason: response.finish_reason.clone(),
+                finish_reason,
                 usage: response.usage.clone(),
+                reported_usage: req.middleware.cache_telemetry.and(response.reported_usage),
                 cost_usd: Self::response_cost(st, &response),
-                content_excerpt: self.excerpt_for_wire(&response.content),
+                content_excerpt,
             })
             .await;
+        protection?;
+        charged?;
         Ok(response)
+    }
+
+    async fn report_llm_error(&self, st: &RunState<'_>, error: LlmError) -> AgentError {
+        let req = st.req;
+        let error = self.protect_llm_error(&req.middleware, error);
+        let failure = LlmFailure::from_llm_error(
+            &error,
+            &self.config.redactor,
+            self.config.body_excerpt_max_bytes,
+        );
+        self.config
+            .sink
+            .record(Event::LlmRequestFailed {
+                run_id: st.run_id.to_string(),
+                node_id: st.node_id.to_string(),
+                provider: req.provider.to_string(),
+                model: req.model.to_string(),
+                failure,
+            })
+            .await;
+        AgentError::from(error)
     }
 
     /// `None` without a price or without reported usage.
@@ -393,24 +498,18 @@ impl LoopAgent {
         Some(price.cost_usd(usage))
     }
 
-    pub(super) fn charge_usage(
-        st: &RunState<'_>,
-        response: &LlmResponse,
-    ) -> Result<(), AgentError> {
+    fn charge_usage(st: &RunState<'_>, response: &LlmResponse) -> Result<(), AgentError> {
         if let Some(usage) = &response.usage {
             st.budget.record_split(
                 u64::from(usage.prompt_tokens),
                 u64::from(usage.completion_tokens),
             );
-            st.budget
-                .charge_tokens(u64::from(usage.total_tokens))
-                .map_err(|kind| AgentError::BudgetExceeded { kind })?;
-            if let Some(cost) = Self::response_cost(st, response) {
-                st.budget
-                    .charge_cost(cost)
-                    .map_err(|kind| AgentError::BudgetExceeded { kind })?;
-            } else if let Some(remaining) = st.budget.cost_remaining_usd() {
-                // A limit up the chain that this response has no price for.
+            let token_charge = st.budget.charge_tokens(u64::from(usage.total_tokens));
+            let cost_charge =
+                Self::response_cost(st, response).map(|cost| st.budget.charge_cost(cost));
+            if cost_charge.is_none()
+                && let Some(remaining) = st.budget.cost_remaining_usd()
+            {
                 warn!(
                     budget.cost_remaining_usd = remaining,
                     llm.provider = %st.req.provider,
@@ -418,6 +517,9 @@ impl LoopAgent {
                     "agent has no price; cost budget enforcement is degraded for this response",
                 );
             }
+            token_charge
+                .and(cost_charge.unwrap_or(Ok(())))
+                .map_err(|kind| AgentError::BudgetExceeded { kind })?;
         } else if st.budget.tokens_remaining().is_some() || st.budget.cost_remaining_usd().is_some()
         {
             // Checks the whole chain: an uncapped child still spends its
@@ -433,12 +535,17 @@ impl LoopAgent {
         Ok(())
     }
 
-    fn schema_violation(errors: Vec<String>) -> AgentError {
+    fn schema_violation(&self, middleware: &ResolvedMiddleware, errors: Vec<String>) -> AgentError {
         warn!(
             output.errors = errors.len(),
             "output_schema correction budget spent; failing the run"
         );
-        AgentError::OutputSchemaViolation { errors }
+        AgentError::OutputSchemaViolation {
+            errors: errors
+                .into_iter()
+                .map(|error| self.safe_diagnostic(middleware, &error))
+                .collect(),
+        }
     }
 
     /// `json` is the validated `Respond` value; the call's text output is
@@ -464,7 +571,7 @@ impl LoopAgent {
         }
     }
 
-    /// Runs one tool call and appends its redacted result to the history.
+    /// Runs one authorized call and prepares its paired history messages.
     async fn dispatch_tool(
         &self,
         st: &mut RunState<'_>,
@@ -493,8 +600,10 @@ impl LoopAgent {
             });
         }
 
-        let result_content = if let Some(denial) = self.subagent_depth_denial(st, tool_name).await {
-            denial
+        let mut feedback = if let Some(content) = self.subagent_depth_denial(st, tool_name).await {
+            let mut call = tool_call.clone();
+            self.protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
+            ToolFeedback { call, content }
         } else {
             // Copied out because `invoke_tool` already borrows `st`.
             let mut parse_retry_spent = st.parse_retry_spent;
@@ -505,8 +614,8 @@ impl LoopAgent {
             content?
         };
 
-        self.push_tool_result(st, tool_call, &result_content).await;
-        Ok(Dispatched::Continue)
+        self.protect_text(&st.req.middleware, &mut feedback.content)?;
+        Ok(Dispatched::Continue(feedback))
     }
 
     /// Validates a `Respond` call against the output schema. A valid call
@@ -522,24 +631,111 @@ impl LoopAgent {
                 name: tool_call.fn_name.clone(),
             });
         };
-        match contract.judge(&tool_call.fn_arguments) {
+        let middleware = &st.req.middleware;
+        let mut call = tool_call.clone();
+        let verdict = if let Some(settings) = &middleware.pii {
+            let mut decision = self.apply_privacy(
+                middleware,
+                Payload::Json(&mut call.fn_arguments),
+                Boundary::Content,
+            )?;
+            let original_valid = contract.is_valid(&tool_call.fn_arguments);
+            if original_valid {
+                if decision.disposition == Disposition::Redacted
+                    && !contract.is_valid(&call.fn_arguments)
+                {
+                    decision.disposition = Disposition::Blocked(BlockReason::Schema);
+                    return Err(AgentError::PrivacyBlocked { decision });
+                }
+                Verdict::Accepted
+            } else if !settings.fields.is_empty() || decision.disposition == Disposition::Redacted {
+                // A rewrite can change which constraints fail. Diagnose the original
+                // submission using the schema's paths without formatting its values.
+                contract.reject_protected(&tool_call.fn_arguments)
+            } else {
+                contract.judge(&call.fn_arguments)
+            }
+        } else {
+            contract.judge(&call.fn_arguments)
+        };
+        match verdict {
             Verdict::Accepted => {
-                let value = tool_call.fn_arguments.clone();
-                self.record_tool_call(st, tool_call, &value.to_string())
+                self.record_tool_call(st, &call, &call.fn_arguments.to_string())
                     .await;
-                Ok(Dispatched::Responded(value))
+                Ok(Dispatched::Responded(call.fn_arguments))
             },
             Verdict::Retry(errors) => {
                 warn!(
                     output.errors = errors.len(),
                     "Respond arguments rejected by output_schema; feeding the errors back"
                 );
-                self.push_tool_result(st, tool_call, &invalid_args_feedback(&errors))
-                    .await;
-                Ok(Dispatched::Continue)
+                let mut feedback = invalid_args_feedback(&errors);
+                self.protect_text(middleware, &mut feedback)?;
+                self.config.redactor.redact_json(&mut call.fn_arguments);
+                Ok(Dispatched::Continue(ToolFeedback {
+                    call,
+                    content: feedback,
+                }))
             },
-            Verdict::Exhausted(errors) => Err(Self::schema_violation(errors)),
+            Verdict::Exhausted(errors) => Err(self.schema_violation(middleware, errors)),
         }
+    }
+
+    async fn record_tool_feedback(
+        &self,
+        st: &RunState<'_>,
+        feedback: &ToolFeedback,
+    ) -> Result<OrnoChatMessage, AgentError> {
+        let cap = st.model_output_cap();
+        let tool_name = st
+            .wire_to_declared
+            .get(&feedback.call.fn_name)
+            .map_or(feedback.call.fn_name.as_str(), String::as_str);
+        let middleware = &st.req.middleware;
+        let content = if middleware.pii.is_some() && tool_name.starts_with("mcp.") {
+            self.bound_mcp_feedback(middleware, &feedback.content, cap)?
+        } else {
+            self.config
+                .redactor
+                .redact_bounded(&feedback.content, cap, Keep::Head)
+        };
+        self.record_tool_call(st, &feedback.call, &feedback.content)
+            .await;
+        Ok(OrnoChatMessage::ToolResult {
+            call_id: feedback.call.call_id.clone(),
+            content,
+        })
+    }
+
+    pub(super) fn bound_mcp_feedback(
+        &self,
+        middleware: &ResolvedMiddleware,
+        rendered: &str,
+        cap: usize,
+    ) -> Result<String, AgentError> {
+        let mut content = self
+            .config
+            .redactor
+            .redact_bounded(rendered, cap, Keep::Head);
+        if content != rendered {
+            // Check the exact history entry before it or the generic tool
+            // event can be published. A head cap can split a JSON document
+            // or introduce a new text match via its omission marker.
+            check_json_cap(rendered, &content)
+                .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
+            self.protect_text(middleware, &mut content)?;
+            if content.len() > cap {
+                return Err(AgentError::PrivacyBlocked {
+                    decision: Decision {
+                        disposition: Disposition::Blocked(BlockReason::Limit),
+                        rules: Vec::new(),
+                    },
+                });
+            }
+            check_rendered_json(rendered, &content, middleware, &self.config.redactor)
+                .map_err(|decision| AgentError::PrivacyBlocked { decision })?;
+        }
+        Ok(content)
     }
 
     async fn record_tool_call(
@@ -561,32 +757,6 @@ impl LoopAgent {
                 output_excerpt: self.excerpt_for_wire(result_content),
             })
             .await;
-    }
-
-    /// Records the call and appends its bounded, redacted result to the history.
-    async fn push_tool_result(
-        &self,
-        st: &mut RunState<'_>,
-        tool_call: &OrnoChatToolCall,
-        result_content: &str,
-    ) {
-        self.record_tool_call(st, tool_call, result_content).await;
-
-        let cap = st
-            .req
-            .policy
-            .max_tool_output_bytes
-            .unwrap_or(DEFAULT_MAX_TOOL_OUTPUT_BYTES);
-        // Redact before bounding so a secret straddling the cap is still
-        // matched; the history is replayed on the next request.
-        let content = self
-            .config
-            .redactor
-            .redact_bounded(result_content, cap, Keep::Head);
-        st.history.push(OrnoChatMessage::ToolResult {
-            call_id: tool_call.call_id.clone(),
-            content,
-        });
     }
 
     /// The denial string fed back to the model when a subagent call would
@@ -622,7 +792,7 @@ impl LoopAgent {
         tool_name: &str,
         tool_call: &OrnoChatToolCall,
         parse_retry_spent: &mut bool,
-    ) -> Result<String, AgentError> {
+    ) -> Result<ToolFeedback, AgentError> {
         let handler =
             self.find_handler(tool_name)
                 .ok_or_else(|| AgentError::UnknownToolCalled {
@@ -641,12 +811,15 @@ impl LoopAgent {
                 blocked: &st.req.policy.blocked_domains,
             },
             sandbox: st.req.policy.sandbox.as_ref(),
+            middleware: Some(&st.req.middleware),
+            redactor: Some(&self.config.redactor),
         };
         let call = ToolCall {
-            handler,
+            handler: handler.as_ref(),
             tool_call,
             policy: &st.req.policy,
-            wire_to_declared: &st.wire_to_declared,
+            middleware: &st.req.middleware,
+            model_cap: st.model_output_cap(),
         };
         self.invoke_with_parse_retry(&call, inv, parse_retry_spent)
             .await

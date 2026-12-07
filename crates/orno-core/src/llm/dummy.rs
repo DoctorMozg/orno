@@ -26,6 +26,7 @@ impl LlmTransport for DummyTransport {
                 req.prompt.chars().take(40).collect::<String>()
             ),
             finish_reason: Some("stop".to_string()),
+            reported_usage: None,
             usage: Some(Usage {
                 prompt_tokens: 0,
                 completion_tokens: 0,
@@ -60,6 +61,7 @@ impl ScriptedTransport {
         LlmResponse {
             content: content.into(),
             finish_reason: Some("stop".to_string()),
+            reported_usage: None,
             usage: Some(Usage {
                 prompt_tokens: 10,
                 completion_tokens: 5,
@@ -79,6 +81,7 @@ impl ScriptedTransport {
         LlmResponse {
             content: String::new(),
             finish_reason: Some("tool_calls".to_string()),
+            reported_usage: None,
             usage: Some(Usage {
                 prompt_tokens: 10,
                 completion_tokens: 5,

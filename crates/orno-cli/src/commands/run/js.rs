@@ -6,11 +6,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
+use orno_core::events::sink::GitEventSink;
 use orno_core::events::{EventSink, Redactor, StreamingSink};
 use orno_core::execution::{
-    RunnerConfig, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape, new_run_id,
+    RunnerConfig, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape, TapeHeader,
+    new_run_id,
 };
 use orno_core::node::merge::{MergeDeps, MergeExecutor};
 use orno_core::node::shell::ShellExecutor;
@@ -19,9 +21,10 @@ use orno_core::pipeline::GitSpec;
 use orno_core::pipeline::checks::check_endpoint;
 use orno_core::pipeline::expand_agent_wildcards;
 use orno_core::sandbox::Bwrap;
+use tracing::instrument::WithSubscriber;
 
 use super::agent::{
-    BuildLoopAgentArgs, GitExecutors, assemble_builtin_tools, build_loop_agent, build_registry,
+    BuildLoopAgentArgs, GitExecutors, assemble_builtin_tools, build_agent_executor, build_registry,
     prepare_sandboxes,
 };
 use super::js_tape::{HeaderInputs, open_resume, start_recording};
@@ -29,7 +32,7 @@ use super::transport::build_transport;
 use super::{
     ExcerptPolicy, RunFlags, drain_mcp_servers, runner_config, secrets, spawn_mcp_servers,
 };
-use crate::commands::{progress::with_progress, script::load_script};
+use crate::commands::{progress::with_progress, script::load_script_deferred};
 
 fn clock_now_ms() -> f64 {
     let since_epoch = SystemTime::now()
@@ -51,11 +54,30 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
     let body_excerpt_max_bytes = runner_config.max_output_bytes;
 
     // Loading and `plan()` block on the VM thread; signals queue meanwhile.
-    let loaded = tokio::task::block_in_place(|| load_script(path, &flags))?;
+    let loaded = tokio::task::block_in_place(|| load_script_deferred(path, &flags))?;
     let mut spec = loaded
         .spec
         .resolve_secrets(&loaded.secrets)
         .with_context(|| format!("resolving secrets of `{}`", path.display()))?;
+    let redactor = Arc::new(Redactor::new(&secrets::redaction_values(
+        &spec,
+        &loaded.secrets,
+    )));
+    if flags.record.is_some() || flags.resume.is_some() {
+        loaded.check_tape_env(&redactor)?;
+    }
+    let resume = open_resume(&flags)?;
+    let policy_digest = if flags.record.is_some() || resume.is_some() {
+        TapeHeader::policy_digest(&loaded.spec)
+    } else {
+        None
+    };
+    if let Some(tape) = &resume {
+        ensure!(
+            tape.header().policy_digest == policy_digest,
+            "recording middleware policy does not match the pipeline"
+        );
+    }
     for (name, cfg) in &spec.agents {
         check_endpoint(name, cfg.base_url.as_deref(), &cfg.headers)?;
     }
@@ -77,17 +99,12 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         .spec
         .to_plan_value()
         .context("serializing the spec for request hashes")?;
-    let resume = open_resume(&flags)?;
     // A resumed run keeps the recorded id and clock: they seed `Math.random`,
     // `Date` and the fence nonce, which the replayed prompts were hashed with.
     let (run_id, clock_ms) = match &resume {
         Some(tape) => (tape.header().run_id.clone(), tape.header().clock_ms),
         None => (new_run_id(), clock_now_ms()),
     };
-    let redactor = Arc::new(Redactor::new(&secrets::redaction_values(
-        &spec,
-        &loaded.secrets,
-    )));
     let streaming_sink = Arc::new(StreamingSink::stdout());
     let event_sink = with_progress(streaming_sink.clone(), flags.progress);
     let recorder = start_recording(
@@ -97,22 +114,43 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
             run_id: &run_id,
             clock_ms,
             env: &loaded.env,
-            redactor: &redactor,
+            policy_digest,
         },
         event_sink.clone(),
     )?;
+    loaded.vm.admit_console(&loaded.spec, &redactor);
     let sink: Arc<dyn EventSink> = match &recorder {
         Some(recorder) => recorder.clone(),
         None => event_sink,
+    };
+    let defaults = loaded.spec.middleware.resolve(None);
+    let private_git = defaults.pii.is_some() || !redactor.is_noop();
+    let sink: Arc<dyn EventSink> = if git_setup.is_some() && private_git {
+        Arc::new(GitEventSink::new(sink, defaults, Arc::clone(&redactor)))
+    } else {
+        sink
     };
 
     let git = git_setup.map(|(repo, spec)| GitRun {
         worktrees: Arc::new(WorktreeExecutor::new(repo, sink.clone())),
         spec,
+        private: private_git,
     });
     let providers = spec.agents.values().map(|agent| agent.provider.as_str());
     let transport = build_transport(providers, &loaded.secrets)?;
 
+    // MCP connections are shared across agents, and their background diagnostics
+    // do not have a calling policy to attribute them to.
+    let mcp_metadata_only = spec.middleware.resolve(None).pii.is_some()
+        || spec.agents.values().any(|agent| {
+            spec.middleware
+                .resolve(Some(&agent.middleware))
+                .pii
+                .is_some()
+        });
+    if mcp_metadata_only {
+        crate::suppress_mcp_dependency_tracing();
+    }
     let spawn = spawn_mcp_servers(
         &spec.mcp_servers,
         &sink,
@@ -120,6 +158,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         ExcerptPolicy {
             max_bytes: body_excerpt_max_bytes,
             redactor: &redactor,
+            metadata_only: mcp_metadata_only,
         },
     );
     let (mcp_clients, mcp_tools, server_tool_names) = tokio::select! {
@@ -140,7 +179,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         BuildLoopAgentArgs {
             transport,
             builtin_tools,
-            agents: &spec.agents,
+            spec: &spec,
             sink: sink.clone(),
             redactor,
             body_excerpt_max_bytes,
@@ -199,9 +238,14 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
 
 /// What an interrupted run left on disk, for its closing `run_finished`.
 async fn kept_worktrees(git: Option<&GitRun>, run_id: &str) -> Vec<String> {
-    match git {
-        Some(git) => git.worktrees.kept(run_id).await,
-        None => Vec::new(),
+    let Some(git) = git else {
+        return Vec::new();
+    };
+    let kept = git.worktrees.kept(run_id);
+    if git.private {
+        kept.with_subscriber(tracing::Dispatch::none()).await
+    } else {
+        kept.await
     }
 }
 
@@ -210,6 +254,7 @@ async fn kept_worktrees(git: Option<&GitRun>, run_id: &str) -> Vec<String> {
 struct GitRun {
     worktrees: Arc<WorktreeExecutor>,
     spec: GitSpec,
+    private: bool,
 }
 
 /// The executors a script run dispatches through, over one loop agent and
@@ -228,28 +273,33 @@ fn assemble_runner(
             runner_config.max_node_output_bytes,
             Arc::clone(&redactor),
         )
+        .with_private_capture(loop_args.spec.middleware.resolve(None).pii.is_some())
         .with_sandbox(bwrap),
     );
     let git = git
-        .map(|GitRun { worktrees, spec }| {
-            let merge = MergeExecutor::new(MergeDeps {
-                worktrees: Arc::clone(&worktrees),
-                shell: shell.clone(),
-                sink: sink.clone(),
-                redactor: Arc::clone(&redactor),
-                git: spec,
-                max_output_bytes: runner_config.max_output_bytes,
-            })?;
-            Ok::<_, orno_core::PipelineError>(GitExecutors {
-                worktree: worktrees,
-                merge: Arc::new(merge),
-            })
-        })
+        .map(
+            |GitRun {
+                 worktrees, spec, ..
+             }| {
+                let merge = MergeExecutor::new(MergeDeps {
+                    worktrees: Arc::clone(&worktrees),
+                    shell: shell.clone(),
+                    sink: sink.clone(),
+                    redactor: Arc::clone(&redactor),
+                    git: spec,
+                    max_output_bytes: runner_config.max_output_bytes,
+                })?;
+                Ok::<_, orno_core::PipelineError>(GitExecutors {
+                    worktree: worktrees,
+                    merge: Arc::new(merge),
+                })
+            },
+        )
         .transpose()?;
-    let loop_agent = build_loop_agent(loop_args);
+    let agent = build_agent_executor(loop_args);
     Ok(ScriptRunner::new(
         sink,
-        build_registry(loop_agent, shell, git),
+        build_registry(agent, shell, git),
         redactor,
         runner_config,
     ))

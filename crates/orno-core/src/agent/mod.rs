@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AgentError;
 use crate::llm::{Effort, EndpointOverride, Usage};
+use crate::middleware::ResolvedMiddleware;
 use crate::pipeline::schema::{AgentPolicy, Price};
 
 pub use budget::BudgetScope;
@@ -53,6 +54,9 @@ pub struct AgentRequest {
     pub effort: Option<Effort>,
     /// Strictness knobs. Enforced inside the agent impl.
     pub policy: AgentPolicy,
+    /// Effective middleware for this agent, resolved by the caller before the run.
+    #[serde(skip)]
+    pub middleware: Arc<ResolvedMiddleware>,
     /// Tool allowlist. Each name must match a `ToolHandler` registered
     /// on the driving [`LoopAgent`]; an unknown name terminates with
     /// [`AgentError::UnknownToolCalled`].

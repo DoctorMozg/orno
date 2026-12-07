@@ -109,6 +109,10 @@ pub enum NodeFailure {
     /// valid `Respond` call. `errors` are the last attempt's violations,
     /// redacted and bounded. Emitted for `AgentError::OutputSchemaViolation`.
     OutputSchemaViolation { errors: Vec<String> },
+    /// Local privacy rules refused the requested operation.
+    PrivacyBlocked,
+    /// The protected provider request could not fit its context window.
+    ContextOverflow { reason: String },
     /// The node did not return before its timeout elapsed.
     /// `limit_secs` echoes the declared budget; the preceding
     /// `Event::NodeTimedOut` envelope carries the measured `elapsed_ms`.
@@ -190,6 +194,8 @@ impl NodeFailure {
                     errors.join("; ")
                 )
             },
+            Self::PrivacyBlocked => "agent blocked by privacy policy".to_string(),
+            Self::ContextOverflow { reason } => reason.clone(),
             Self::TimedOut { limit_secs, .. } => format!("timed out after {limit_secs}s"),
             Self::Cancelled { reason } => format!("cancelled: {reason}"),
         }

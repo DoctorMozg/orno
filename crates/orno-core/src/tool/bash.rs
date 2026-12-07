@@ -1,6 +1,7 @@
 //! `Bash` tool — run a shell command. Requires both
 //! `allow_mutations` and `allow_network`.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,13 +12,17 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::process::Command;
+use tracing::subscriber::{NoSubscriber, with_default};
 use tracing::{debug, instrument, warn};
 
 use super::path_guard::jail_path;
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::{RecoverableKind, SandboxError, ToolError};
+use crate::events::{Redactor, truncate_excerpt};
+use crate::middleware::command::{self, CapturedOutput, CommandIdentity, Termination};
+use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 use crate::sandbox::Bwrap;
-use crate::util::child_guard::{ChildGuard, Collected, Finished};
+use crate::util::child_guard::{CaptureOptions, ChildGuard, Collected, Finished, StreamCapture};
 
 /// Default `timeout_secs` when the caller omits the field.
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
@@ -39,6 +44,7 @@ const MAX_TIMEOUT_SECS: u64 = 600;
 /// pipeline configures `max_tool_output_bytes`; this constant only
 /// bounds the bytes the handler holds in memory.
 const MAX_OUTPUT_BYTES_PER_STREAM: usize = 256 * 1024;
+const PROJECTION_TAIL_BYTES_PER_STREAM: usize = 32 * 1024;
 
 /// Allowlist of environment variables the spawned shell inherits.
 /// Everything outside this list is dropped via `Command::env_clear`
@@ -104,14 +110,17 @@ impl BashHandler {
             Some(dir) => dir.to_path_buf(),
             None => std::env::current_dir().map_err(|e| ToolError::from_io("Bash", "cwd", e))?,
         };
-        bwrap
-            .wrap(
+        // The wrapper logs its resolved cwd. Keep that trace out of Bash
+        // diagnostics, including legacy calls that can use a credential as cwd.
+        with_default(NoSubscriber::default(), || {
+            bwrap.wrap(
                 spec,
                 &start,
                 "/bin/sh",
                 &["-c".to_string(), script.to_string()],
             )
-            .map_err(denied)
+        })
+        .map_err(denied)
     }
 }
 
@@ -130,11 +139,40 @@ impl ToolHandler for BashHandler {
         ToolEffect::MutationsAndNetwork
     }
 
-    #[instrument(skip(self, args), fields(tool.name = "Bash", tool.call_id = %inv.call_id))]
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
+        self.invoke_captured(inv, args, false)
+            .await?
+            .render_fallback()
+    }
+
+    async fn invoke_bounded(
+        &self,
+        inv: ToolInvocation<'_>,
+        args: Value,
+        model_cap: usize,
+    ) -> Result<String, ToolError> {
+        let enable_projection = inv
+            .middleware
+            .is_some_and(|policy| policy.command_filter.is_some());
+        self.invoke_captured(inv, args, enable_projection)
+            .await?
+            .render_for_model(model_cap)
+    }
+}
+
+impl BashHandler {
+    /// Capture both streams before any model-facing formatting. Runtime
+    /// policy may inspect or suppress incomplete streams at this boundary.
+    #[instrument(skip(self, inv, args), fields(tool.name = "Bash", tool.call_id = %inv.call_id))]
+    pub(crate) async fn invoke_captured(
+        &self,
+        inv: ToolInvocation<'_>,
+        args: Value,
+        enable_projection: bool,
+    ) -> Result<BashCapture, ToolError> {
         #[cfg(not(unix))]
         {
-            let _ = (inv, args);
+            let _ = (inv, args, enable_projection);
             return Err(ToolError::NotImplemented {
                 name: "Bash".to_string(),
                 feature: "requires Unix /bin/sh — not available on Windows".to_string(),
@@ -164,29 +202,14 @@ impl ToolHandler for BashHandler {
         }
         let timeout_secs = timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS);
 
-        // Jail the requested `cwd` against the agent's first declared
-        // root so the LLM cannot `cd` outside the policy-allowed tree
-        // and run commands from there. Mirrors the path-guard contract
-        // used by Read / Write / Edit. When `roots` is empty there is
-        // no jail boundary — accepting a raw `cwd` would let the LLM
-        // chdir anywhere on the host, so the request is denied instead.
-        // Without an explicit `cwd` the shell starts in the first root, so a
-        // call bound to a worktree works there and not in the main checkout.
-        let mut workdir: Option<PathBuf> = inv.roots.first().cloned();
-        if let Some(dir) = &cwd {
-            let cwd_path: PathBuf = if let Some(root) = inv.roots.first() {
-                jail_path(std::slice::from_ref(root), dir).await?
-            } else {
-                // cwd without a jail boundary is unsafe — deny rather than allow unrestricted chdir.
-                return Err(ToolError::Denied {
-                    reason: "Bash `cwd` requires a non-empty `roots` list; \
-                             no jail boundary is configured for this agent"
-                        .to_string(),
-                });
-            };
-            workdir = Some(cwd_path);
+        check_bash_identity(&inv, &command)?;
+        if let Some(cwd) = &cwd {
+            check_bash_identity(&inv, cwd)?;
         }
-
+        let workdir = bash_workdir(&inv, cwd.as_deref()).await?;
+        if let Some(path) = &workdir {
+            check_bash_identity(&inv, &path.to_string_lossy())?;
+        }
         let mut cmd = self.command(&inv, &command, workdir.as_deref())?;
         // Drop every host environment variable, then re-export only the
         // entries on the safe allowlist. Without this the spawned shell
@@ -202,70 +225,237 @@ impl ToolHandler for BashHandler {
         }
 
         debug!(
-            command = %command,
             timeout_secs,
-            cwd = cwd.as_deref().unwrap_or(""),
-            tool.call_id = %inv.call_id,
+            sandboxed = inv.sandbox.is_some(),
             "invoking shell command",
         );
 
-        let guard = ChildGuard::spawn(&mut cmd, None).map_err(|e| ToolError::Invocation {
-            name: "Bash".to_string(),
-            source: Box::new(e),
-        })?;
-        let finished = guard
-            .run_capped_within(
+        let identity = enable_projection
+            .then(|| CommandIdentity::identify(&command))
+            .flatten();
+        let mut captured =
+            capture_command(&mut cmd, timeout_secs, identity, inv.pii_policy().is_some()).await?;
+        captured.protect_streams(&inv)?;
+        captured.trace_completion();
+        Ok(captured)
+    }
+}
+
+fn check_bash_identity(inv: &ToolInvocation<'_>, value: &str) -> Result<(), ToolError> {
+    if inv.pii_policy().is_some() {
+        inv.check_effect_identity(value)?;
+    }
+    Ok(())
+}
+
+async fn bash_workdir(
+    inv: &ToolInvocation<'_>,
+    cwd: Option<&str>,
+) -> Result<Option<PathBuf>, ToolError> {
+    // A worktree-bound call starts in the first root by default. Explicit
+    // overrides must stay within that root, which serves as the path jail.
+    let root = inv.roots.first();
+    let Some(dir) = cwd else {
+        if inv.pii_policy().is_some() {
+            // Check the same resolved directory the child will receive.
+            let resolved = match root {
+                Some(root) => tokio::fs::canonicalize(root).await,
+                None => std::env::current_dir(),
+            };
+            return resolved
+                .map(Some)
+                .map_err(|e| ToolError::from_io("Bash", "cwd", e));
+        }
+        return Ok(root.cloned());
+    };
+    let root = root.ok_or_else(|| ToolError::Denied {
+        reason: "Bash `cwd` requires a non-empty `roots` list; \
+                 no jail boundary is configured for this agent"
+            .to_string(),
+    })?;
+    jail_path(std::slice::from_ref(root), dir).await.map(Some)
+}
+
+pub(crate) struct BashCapture {
+    pub(crate) finished: Finished<StreamCapture>,
+    pub(crate) identity: Option<CommandIdentity>,
+    timeout_secs: u64,
+    stdout_omitted: bool,
+    stderr_omitted: bool,
+}
+
+async fn capture_command(
+    cmd: &mut Command,
+    timeout_secs: u64,
+    identity: Option<CommandIdentity>,
+    require_natural_eof: bool,
+) -> Result<BashCapture, ToolError> {
+    let run = async {
+        let tail_cap = if identity.is_some() {
+            PROJECTION_TAIL_BYTES_PER_STREAM
+        } else {
+            0
+        };
+        let stderr_line_classifier = (identity == Some(CommandIdentity::CargoTest))
+            .then_some(command::is_compile_progress as fn(&str) -> bool);
+        ChildGuard::spawn(cmd, None)?
+            .run_with_capture(
                 MAX_OUTPUT_BYTES_PER_STREAM,
                 Some(Duration::from_secs(timeout_secs)),
+                CaptureOptions {
+                    tail_cap,
+                    stderr_line_classifier,
+                    require_natural_eof,
+                },
             )
             .await
-            .map_err(|e| ToolError::Invocation {
-                name: "Bash".to_string(),
-                source: Box::new(e),
-            })?;
+    };
+    let finished = run.await.map_err(|e| ToolError::Invocation {
+        name: "Bash".to_string(),
+        source: Box::new(e),
+    })?;
+    Ok(BashCapture {
+        finished,
+        identity,
+        timeout_secs,
+        stdout_omitted: false,
+        stderr_omitted: false,
+    })
+}
+
+impl BashCapture {
+    fn protect_streams(&mut self, inv: &ToolInvocation<'_>) -> Result<(), ToolError> {
+        let (stdout, stderr) = match &mut self.finished {
+            Finished::Exited(done) => (&mut done.stdout, &mut done.stderr),
+            Finished::TimedOut { stdout, stderr } => (stdout, stderr),
+        };
+        self.stdout_omitted = protect_stream(stdout, inv)?;
+        self.stderr_omitted = protect_stream(stderr, inv)?;
+        Ok(())
+    }
+
+    fn trace_completion(&self) {
+        if let Finished::Exited(done) = &self.finished {
+            let (exit_code, signal) = format_status(done.status);
+            debug!(
+                exit_code = exit_code.as_str(),
+                signal_suffix = signal.as_str(),
+                stdout_complete = done.stdout.is_complete(),
+                stderr_complete = done.stderr.is_complete(),
+                "shell command finished",
+            );
+        }
+    }
+
+    fn render_for_model(&self, model_cap: usize) -> Result<String, ToolError> {
+        let bounded_fallback = match self.projection(usize::MAX) {
+            Some(projected) if projected.len() <= model_cap => return Ok(projected),
+            Some(_) => None,
+            None => {
+                let fallback = self.render_fallback()?;
+                if self.identity.is_none()
+                    || self.stdout_omitted
+                    || self.stderr_omitted
+                    || fallback.len() <= model_cap
+                {
+                    return Ok(fallback);
+                }
+                Some(truncate_excerpt(&fallback, model_cap))
+            },
+        };
+        let Finished::Exited(done) = &self.finished else {
+            return self.render_fallback();
+        };
+        let (exit_code, signal) = format_status(done.status);
+        let status = format!("exit_code: {exit_code}{signal}");
+        if let Some(prefix) = bounded_fallback
+            && prefix.ends_with('…')
+            && prefix.lines().any(|line| line == status)
+        {
+            return Ok(prefix);
+        }
+        let summary = format!("{status}\n[evidence omitted: insufficient output cap]");
+        if summary.len() > model_cap {
+            // Keep the diagnostic intact without exceeding the model cap.
+            return Err(ToolError::Invocation {
+                name: "Bash".to_owned(),
+                source: Box::new(std::io::Error::other(summary)),
+            });
+        }
+        Ok(summary)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn render(&self, model_projection_cap: Option<usize>) -> Result<String, ToolError> {
+        match model_projection_cap.and_then(|cap| self.projection(cap)) {
+            Some(projected) => Ok(projected),
+            None => self.render_fallback(),
+        }
+    }
+
+    pub(crate) fn projection(&self, model_cap: usize) -> Option<String> {
+        if self.stdout_omitted || self.stderr_omitted {
+            return None;
+        }
+        let identity = self.identity?;
+        let Finished::Exited(done) = &self.finished else {
+            return None;
+        };
+        let termination = done
+            .status
+            .code()
+            .map(Termination::Exit)
+            .or_else(|| signal_from_status(done.status).map(Termination::Signal))
+            .unwrap_or(Termination::Unknown);
+        command::project_with_stderr_progress(
+            identity,
+            &captured_output(&done.stdout),
+            command::ProjectionStderr {
+                capture: &captured_output(&done.stderr),
+                progress_end: done.stderr.verified_line_prefix_end,
+            },
+            termination,
+            model_cap,
+        )
+    }
+
+    pub(crate) fn render_fallback(&self) -> Result<String, ToolError> {
         let Collected {
             status,
             stdout,
             stderr,
             ..
-        } = match finished {
+        } = match &self.finished {
             Finished::Exited(collected) => collected,
             Finished::TimedOut { stdout, stderr } => {
+                let timeout_secs = self.timeout_secs;
                 warn!(timeout_secs, "shell command timed out");
                 return Err(ToolError::Recoverable {
                     name: "Bash".to_string(),
                     kind: RecoverableKind::Timeout,
                     message: format!(
                         "command timed out after {timeout_secs}s\nstdout:\n{}\nstderr:\n{}",
-                        String::from_utf8_lossy(&stdout.bytes),
-                        String::from_utf8_lossy(&stderr.bytes),
+                        render_stream(stdout, self.stdout_omitted, "stdout"),
+                        render_stream(stderr, self.stderr_omitted, "stderr"),
                     ),
                 });
             },
         };
-        let stdout_truncated = stdout.total > MAX_OUTPUT_BYTES_PER_STREAM;
-        let stderr_truncated = stderr.total > MAX_OUTPUT_BYTES_PER_STREAM;
-        let stdout = String::from_utf8_lossy(&stdout.bytes);
-        let stderr = String::from_utf8_lossy(&stderr.bytes);
+        let stdout_truncated = stdout.prefix.total > MAX_OUTPUT_BYTES_PER_STREAM;
+        let stderr_truncated = stderr.prefix.total > MAX_OUTPUT_BYTES_PER_STREAM;
+        let stdout = render_stream(stdout, self.stdout_omitted, "stdout");
+        let stderr = render_stream(stderr, self.stderr_omitted, "stderr");
 
-        let (exit_code_label, signal_suffix) = format_status(status);
-
-        debug!(
-            exit_code = exit_code_label.as_str(),
-            signal_suffix = signal_suffix.as_str(),
-            stdout_truncated,
-            stderr_truncated,
-            "shell command finished",
-        );
+        let (exit_code_label, signal_suffix) = format_status(*status);
 
         let mut out = String::new();
-        if stdout_truncated {
+        if stdout_truncated && !self.stdout_omitted {
             let _ = writeln!(
                 out,
                 "[stdout truncated at {MAX_OUTPUT_BYTES_PER_STREAM} bytes]",
             );
         }
-        if stderr_truncated {
+        if stderr_truncated && !self.stderr_omitted {
             let _ = writeln!(
                 out,
                 "[stderr truncated at {MAX_OUTPUT_BYTES_PER_STREAM} bytes]",
@@ -276,6 +466,91 @@ impl ToolHandler for BashHandler {
             "exit_code: {exit_code_label}{signal_suffix}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         );
         Ok(out)
+    }
+}
+
+fn render_stream<'a>(stream: &'a StreamCapture, omitted: bool, name: &str) -> Cow<'a, str> {
+    if omitted {
+        Cow::Owned(format!(
+            "[{name} omitted: incomplete stream ({} bytes observed)]",
+            stream.prefix.total
+        ))
+    } else {
+        String::from_utf8_lossy(&stream.prefix.bytes)
+    }
+}
+
+fn protect_stream(stream: &mut StreamCapture, inv: &ToolInvocation<'_>) -> Result<bool, ToolError> {
+    let pii = inv.middleware.filter(|policy| policy.pii.is_some());
+    if !stream.is_complete() {
+        if pii.is_some() {
+            stream.prefix.bytes.clear();
+            stream.tail.clear();
+            stream.verified_line_prefix_end = None;
+            return Ok(true);
+        }
+        if let Some(redactor) = inv.redactor.filter(|redactor| !redactor.is_noop()) {
+            redact_partial_stream(stream, redactor);
+        }
+        return Ok(false);
+    }
+
+    let redactor = inv.redactor.filter(|redactor| !redactor.is_noop());
+    if pii.is_none() && redactor.is_none() {
+        return Ok(false);
+    }
+    let bytes = if stream.tail.is_empty() {
+        Cow::Borrowed(stream.prefix.bytes.as_slice())
+    } else {
+        Cow::Owned([stream.prefix.bytes.as_slice(), &stream.tail].concat())
+    };
+    let decoded = String::from_utf8_lossy(&bytes);
+    let mut text = decoded.to_string();
+    if let Some(policy) = pii {
+        let decision = privacy::apply(
+            Payload::Text(&mut text),
+            Boundary::Content,
+            policy,
+            redactor,
+        );
+        if matches!(decision.disposition, Disposition::Blocked(_)) {
+            return Err(ToolError::PrivacyBlocked { decision });
+        }
+    } else if let Some(redactor) = redactor {
+        text = redactor.redact(&text).into_owned();
+    }
+    if text != decoded {
+        stream.prefix.bytes = text.into_bytes();
+        stream.prefix.total = stream.prefix.bytes.len();
+        stream.tail.clear();
+        stream.verified_line_prefix_end = None;
+    }
+    Ok(false)
+}
+
+fn redact_partial_stream(stream: &mut StreamCapture, redactor: &Redactor) {
+    let gap = stream.gap().len();
+    let mut rewritten = false;
+    for bytes in [&mut stream.prefix.bytes, &mut stream.tail] {
+        if let Cow::Owned(text) = redactor.redact(&String::from_utf8_lossy(bytes)) {
+            *bytes = text.into_bytes();
+            rewritten = true;
+        }
+    }
+    if rewritten {
+        stream.prefix.total = stream.prefix.bytes.len() + gap + stream.tail.len();
+        // The reader's proof refers to byte offsets in the original stream.
+        stream.verified_line_prefix_end = None;
+    }
+}
+
+fn captured_output(stream: &StreamCapture) -> CapturedOutput<'_> {
+    CapturedOutput {
+        head: &stream.prefix.bytes,
+        tail: &stream.tail,
+        omitted: stream.gap(),
+        observed_bytes: stream.prefix.total,
+        reached_eof: stream.reached_eof,
     }
 }
 
@@ -628,6 +903,42 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn private_bash_omits_a_pipe_closed_by_group_cleanup() {
+        let middleware = crate::middleware::ResolvedMiddleware {
+            pii: Some(Default::default()),
+            ..Default::default()
+        };
+        let handler = BashHandler::default();
+        let command = "printf complete; exec 1>&-; printf partial >&2; sleep 30 &";
+        for policy in [None, Some(&middleware)] {
+            let mut invocation = ToolInvocation::for_test("call-1");
+            invocation.middleware = policy;
+            let out = handler
+                .invoke(invocation, json!({ "command": command }))
+                .await
+                .unwrap();
+            assert!(out.contains("complete"), "{out}");
+            assert_eq!(out.contains("partial"), policy.is_none(), "{out}");
+            assert_eq!(out.contains("stderr omitted"), policy.is_some(), "{out}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_with_controls_off_does_not_wait_for_late_background_output() {
+        let out = BashHandler::default()
+            .invoke(
+                ToolInvocation::for_test("call-1"),
+                json!({ "command": "printf leader; (sleep 0.35; printf late) &" }),
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("leader"), "{out}");
+        assert!(!out.contains("late"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn timeout_is_recoverable_and_keeps_partial_output() {
         let err = BashHandler::default()
             .invoke(
@@ -686,5 +997,232 @@ mod tests {
 
         let want = root.path().canonicalize().expect("canonical");
         assert!(out.contains(&want.to_string_lossy().to_string()), "{out}");
+    }
+
+    #[cfg(unix)]
+    async fn capture_large_cargo_failure(stderr_variant: &str, status_width: &str) -> BashCapture {
+        let script = r#"
+            printf 'running 20001 tests\n'
+            i=0
+            while [ "$i" -lt 20000 ]; do
+                printf 'test fixture::passing_case_%s ... ok\n' "$i"
+                if [ "$i" -eq 10000 ]; then
+                    row='   Compiling synthetic_fixture_with_a_name_long_enough_to_pad_a_warning v0.1.0'
+                    if [ "$1" = warning ]; then
+                        diagnostic='warning: gap fixture'
+                        printf '%s\n%-*s\n' "$diagnostic" "$((${#row} - ${#diagnostic} - 1))" ' --> tests/gap.rs:19:7' >&2
+                    else
+                        printf '%s\n' "$row" >&2
+                    fi
+                fi
+                printf '   Compiling synthetic_fixture_%s v0.1.0\n' "$i" >&2
+                i=$((i + 1))
+            done
+            printf '%s\n' 'test fixture::stdout_assertion ... FAILED' 'failures:' '---- fixture::stdout_assertion stdout ----' \
+                "thread 'fixture::stdout_assertion' panicked at tests/stdout_fixture.rs:41:9:" 'assertion `left == right` failed: stdout marker' \
+                'failures:' '    fixture::stdout_assertion' \
+                'test result: FAILED. 20000 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'
+            printf '    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s\n' >&2
+            printf '     Running unittests src/lib.rs (target/debug/deps/%0*d)\n' "$2" 0 >&2
+            printf '%s\n' "thread 'fixture::stderr_assertion' panicked at tests/stderr_fixture.rs:73:5:" \
+                'assertion failed: stderr marker' 'error: test failed, to rerun pass `--lib`' >&2
+            exit 101
+        "#;
+        let mut child = Command::new("/bin/sh");
+        child.args(["-c", script, "fixture", stderr_variant, status_width]);
+        capture_command(
+            &mut child,
+            5,
+            CommandIdentity::identify("cargo test"),
+            false,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn projects_failure_evidence_beyond_the_prefix_on_both_streams() {
+        let captured = capture_large_cargo_failure("progress", "16").await;
+        let Finished::Exited(done) = &captured.finished else {
+            panic!("fixture timed out")
+        };
+        assert!(!done.stdout.is_complete() && !done.stderr.is_complete());
+        assert_eq!(done.status.code(), Some(101));
+        let baseline = captured.render_fallback().unwrap();
+        assert!(!baseline.contains("stdout_assertion") && !baseline.contains("stderr_assertion"));
+        let expanded = captured.projection(2_000).expect("full diagnostics fit");
+        assert!(
+            expanded.len() <= 1_000,
+            "{} bytes: {expanded}",
+            expanded.len()
+        );
+        let projected = captured.render(Some(1_000)).unwrap();
+        assert_eq!(projected, expanded);
+        let (header, streams) = projected.split_once("\nstdout:\n").unwrap();
+        let (stdout, stderr) = streams.split_once("\nstderr:\n").unwrap();
+        assert!(header.starts_with("exit_code: 101\n"), "{header}");
+        assert!(header.contains("stdout omitted") && header.contains("stderr omitted"));
+        for expected in [
+            "fixture::stdout_assertion",
+            "tests/stdout_fixture.rs:41:9",
+            "assertion `left == right` failed: stdout marker",
+            "20000 passed; 1 failed",
+        ] {
+            assert!(
+                stdout.contains(expected),
+                "missing {expected:?} in {stdout:?}"
+            );
+        }
+        for expected in [
+            "fixture::stderr_assertion",
+            "tests/stderr_fixture.rs:73:5",
+            "assertion failed: stderr marker",
+            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s",
+            "     Running unittests src/lib.rs (target/debug/deps/0000000000000000)",
+        ] {
+            assert!(
+                stderr.contains(expected),
+                "missing {expected:?} in {stderr:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn falls_back_when_ambiguous_cargo_status_rows_exceed_cap() {
+        let captured = capture_large_cargo_failure("progress", "460").await;
+        let expanded = captured.projection(2_000).expect("full diagnostics fit");
+        assert!(expanded.len() > 1_000);
+        assert!(expanded.contains("Running unittests"), "{expanded}");
+        assert!(captured.projection(1_000).is_none());
+        assert_eq!(
+            captured.render(Some(1_000)).unwrap(),
+            captured.render_fallback().unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_stderr_gap_with_warning_inside_identical_windows() {
+        let progress = capture_large_cargo_failure("progress", "16").await;
+        let warning = capture_large_cargo_failure("warning", "16").await;
+        let Finished::Exited(done) = &progress.finished else {
+            panic!("fixture timed out")
+        };
+        let Finished::Exited(with_warning) = &warning.finished else {
+            panic!("fixture timed out")
+        };
+        assert_eq!(with_warning.status.code(), done.status.code());
+        assert_eq!(with_warning.stderr.prefix.bytes, done.stderr.prefix.bytes);
+        assert_eq!(with_warning.stderr.tail, done.stderr.tail);
+        assert_eq!(with_warning.stderr.prefix.total, done.stderr.prefix.total);
+        assert_eq!(with_warning.stderr.gap(), done.stderr.gap());
+        assert_eq!(with_warning.stderr.reached_eof, done.stderr.reached_eof);
+        assert!(progress.projection(1_000).is_some());
+        assert!(
+            warning.projection(1_000).is_none(),
+            "stderr gap hid a diagnostic"
+        );
+        assert_eq!(
+            warning.render(Some(1_000)).unwrap(),
+            progress.render_fallback().unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_regression_reports_insufficient_evidence_at_tiny_cap() {
+        let captured = capture_large_cargo_failure("progress", "16").await;
+        assert!(captured.projection(usize::MAX).is_some());
+        for cap in [0, 1, 16] {
+            let error = captured
+                .render_for_model(cap)
+                .expect_err("a cap too small for the omission marker must report failure");
+            assert!(matches!(error, ToolError::Invocation { .. }), "{error:?}");
+            let detail = std::error::Error::source(&error).unwrap().to_string();
+            assert!(detail.contains("insufficient output cap"), "{detail}");
+            assert!(detail.contains("exit_code: 101"), "{detail}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_regression_declined_projection_keeps_bounded_error_prefix() {
+        let mut child = Command::new("/bin/sh");
+        child.args([
+            "-c",
+            "printf 'fixture diagnostic: compilation stopped\\n'; printf '%0256d\\n' 0; exit 1",
+        ]);
+        let captured = capture_command(
+            &mut child,
+            5,
+            CommandIdentity::identify("cargo test"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(captured.projection(usize::MAX).is_none());
+        let rendered = captured.render_for_model(128).unwrap();
+        assert!(rendered.starts_with("exit_code: 1\nstdout:\n"));
+        assert!(rendered.contains("fixture diagnostic: compilation stopped"));
+        assert!(rendered.len() <= 128);
+        assert!(rendered.ends_with('…'), "{rendered}");
+        assert!(matches!(
+            captured.render_for_model(2),
+            Err(ToolError::Invocation { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ambiguous_command_keeps_bounded_fallback_and_incomplete_metadata() {
+        let captured = BashHandler::default()
+            .invoke_captured(
+                ToolInvocation::for_test("call-1"),
+                json!({ "command": "head -c 262145 /dev/zero | tr '\\000' x", "timeout_secs": 5 }),
+                true,
+            )
+            .await
+            .unwrap();
+        let Finished::Exited(done) = &captured.finished else {
+            panic!("fixture timed out")
+        };
+        assert_eq!(
+            done.stdout.gap(),
+            MAX_OUTPUT_BYTES_PER_STREAM..MAX_OUTPUT_BYTES_PER_STREAM + 1
+        );
+        assert!(!done.stdout.is_complete());
+        assert!(done.stderr.is_complete());
+        assert!(done.stdout.tail.is_empty());
+        assert!(captured.projection(900).is_none());
+        assert!(
+            captured
+                .render_fallback()
+                .unwrap()
+                .starts_with("[stdout truncated at 262144 bytes]")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signaled_result_keeps_numeric_signal_in_fallback() {
+        let mut child = Command::new("/bin/sh");
+        child.args(["-c", "kill -TERM $$"]);
+        let captured = capture_command(
+            &mut child,
+            5,
+            CommandIdentity::identify("cargo test"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(captured.projection(900).is_none());
+        assert!(
+            captured
+                .render(Some(900))
+                .unwrap()
+                .starts_with("exit_code: signal (signal: 15)\n")
+        );
     }
 }

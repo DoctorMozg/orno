@@ -1,15 +1,20 @@
 //! Loading JS pipeline files for `validate` and `plan`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
+use orno_core::error::ScriptError;
+use orno_core::events::Redactor;
 use orno_core::execution::masked_secrets;
+use orno_core::middleware::privacy::{self, Boundary, Disposition, Payload};
 use orno_core::pipeline::PipelineSpec;
 use orno_core::script::{ScriptLimits, ScriptVm};
 
 use super::run::RunFlags;
-use super::run::secrets::resolve_declared;
+use super::run::secrets::{redaction_values, resolve_declared};
 
 /// A script loaded and planned: the VM that still holds `run()`, the spec
 /// its `plan()` returned, and the values of its declared names.
@@ -22,11 +27,54 @@ pub struct LoadedScript {
     pub secrets: BTreeMap<String, String>,
 }
 
+impl LoadedScript {
+    /// The tape must reproduce the exact inputs that selected the plan and
+    /// will select its run branch. Check the environment in its header shape.
+    pub fn check_tape_env(&self, redactor: &Redactor) -> Result<()> {
+        if self.env.is_empty() {
+            return Ok(());
+        }
+        let mut context = serde_json::json!({ "env": self.env });
+        let policy = self.spec.middleware.resolve(None);
+        let decision = privacy::apply(
+            Payload::Json(&mut context),
+            Boundary::Identity,
+            &policy,
+            Some(redactor),
+        );
+        ensure!(
+            matches!(decision.disposition, Disposition::Unchanged)
+                && self
+                    .env
+                    .values()
+                    .all(|value| matches!(redactor.redact(value), Cow::Borrowed(_))),
+            "declared environment ({}) is not safe to store in a recording",
+            self.env
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        Ok(())
+    }
+}
+
 /// Evaluate the script's `plan()` and validate what it returns.
 ///
 /// `flags` supplies the values of the names the script declares in
 /// `export const env`: the process environment, then `--env-file`, then `-e`.
 pub fn load_script(path: &Path, flags: &RunFlags) -> Result<LoadedScript> {
+    let loaded = load_script_deferred(path, flags)?;
+    let redactor = Arc::new(Redactor::new(&redaction_values(
+        &loaded.spec,
+        &loaded.secrets,
+    )));
+    loaded.vm.admit_console(&loaded.spec, &redactor);
+    Ok(loaded)
+}
+
+/// Keep load and plan diagnostics pending while run admission is in progress.
+pub fn load_script_deferred(path: &Path, flags: &RunFlags) -> Result<LoadedScript> {
     let vm = load_vm(path)?;
     let declared = vm.declared();
 
@@ -45,7 +93,7 @@ pub fn load_script(path: &Path, flags: &RunFlags) -> Result<LoadedScript> {
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
 
-    plan_loaded(vm, path, env, resolved.secrets)
+    plan_loaded(vm, env, resolved.secrets)
 }
 
 /// Validate a model-generated draft without binding any process inputs.
@@ -56,7 +104,7 @@ pub(super) fn load_draft_spec(path: &Path) -> Result<PipelineSpec> {
         declared.env.is_empty() && declared.secrets.is_empty(),
         "add environment and secret declarations after reviewing the draft"
     );
-    Ok(plan_loaded(vm, path, BTreeMap::new(), BTreeMap::new())?.spec)
+    Ok(plan_loaded(vm, BTreeMap::new(), BTreeMap::new())?.spec)
 }
 
 /// `load_script` for a replay: `env` comes from the recording and every
@@ -75,30 +123,52 @@ pub fn load_script_recorded(path: &Path, env: &BTreeMap<String, String>) -> Resu
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     let secrets = masked_secrets(&declared.secrets);
-    plan_loaded(vm, path, env, secrets)
+    plan_loaded(vm, env, secrets)
 }
 
 fn load_vm(path: &Path) -> Result<ScriptVm> {
     ScriptVm::load(path, &ScriptLimits::default())
-        .with_context(|| format!("loading pipeline `{}`", path.display()))
+        .map_err(|error| startup_failure("module load", &error))
+}
+
+fn startup_failure(phase: &str, error: &ScriptError) -> anyhow::Error {
+    let category = match error {
+        ScriptError::Io { .. } => "could not read the pipeline",
+        ScriptError::NotAScript { .. } => "expected a .js or .mjs pipeline",
+        ScriptError::ModuleRejected { .. } => {
+            "module import rejected; check allowed imports and the pipeline directory"
+        },
+        ScriptError::Exception { .. } => "JavaScript exception",
+        ScriptError::Timeout { .. } => "execution deadline exceeded",
+        ScriptError::MemoryLimit { .. } => "JavaScript memory limit exceeded",
+        ScriptError::MissingExport { .. } => "required export is missing",
+        ScriptError::InvalidExport { .. } => "an export has an invalid value",
+        ScriptError::PlanResult { .. } => "plan result is not usable JSON",
+        ScriptError::Cancelled => "execution cancelled",
+        _ => "JavaScript engine failure",
+    };
+    // The CLI prints the full chain, so the unresolved error must stay here.
+    anyhow!("pipeline {phase} failed ({category})")
 }
 
 fn plan_loaded(
     vm: ScriptVm,
-    path: &Path,
     env: BTreeMap<String, String>,
     secrets: BTreeMap<String, String>,
 ) -> Result<LoadedScript> {
     let declared = vm.declared().clone();
     let value = vm
         .plan(env.clone())
-        .with_context(|| format!("running plan() of `{}`", path.display()))?;
-    let spec = PipelineSpec::from_plan_value(value, &declared.secrets)
-        .with_context(|| format!("validating the spec from `{}`", path.display()))?;
+        .map_err(|error| startup_failure("plan()", &error))?;
+    // An invalid plan cannot establish which details may be printed.
+    let spec = PipelineSpec::from_plan_value(value, &declared.secrets).map_err(|_| {
+        anyhow!(
+            "pipeline plan validation failed. Use `orno schema` to check supported fields and types"
+        )
+    })?;
     if !declared.exports_run {
         bail!(
-            "`{}` does not export a `run` function; add `export async function run(ctx) {{ ... }}`",
-            path.display()
+            "pipeline does not export a `run` function. Add `export async function run(ctx) {{ ... }}`"
         );
     }
     Ok(LoadedScript {

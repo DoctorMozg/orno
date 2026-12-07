@@ -2,7 +2,7 @@
 //! Requires `allow_mutations`.
 
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -11,8 +11,7 @@ use serde_json::Value;
 use tracing::{debug, instrument};
 
 use super::fs_util::{MAX_FILE_BYTES, atomic_write, open_nofollow, run_blocking};
-use super::path_guard::jail_file;
-use super::{ToolEffect, ToolHandler, ToolInvocation};
+use super::{ToolEffect, ToolHandler, ToolInvocation, jail_mutation_target};
 use crate::error::{RecoverableKind, ToolError};
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -59,9 +58,8 @@ impl ToolHandler for EditHandler {
             message: e.to_string(),
         })?;
 
-        let resolved: PathBuf = jail_file(inv.roots, &path).await?;
-
-        let target = resolved.clone();
+        let target = jail_mutation_target(&inv, &path).await?;
+        let target_name = target.display().to_string();
         run_blocking("Edit", move || {
             let original = read_for_edit(&target)?;
 
@@ -89,11 +87,8 @@ impl ToolHandler for EditHandler {
         })
         .await?;
 
-        debug!(file.path = %resolved.display(), tool.call_id = %inv.call_id, "edited file");
-        Ok(format!(
-            "Edited {} (replaced 1 occurrence)",
-            resolved.display(),
-        ))
+        debug!(file.path = %target_name, tool.call_id = %inv.call_id, "edited file");
+        Ok(format!("Edited {target_name} (replaced 1 occurrence)"))
     }
 }
 

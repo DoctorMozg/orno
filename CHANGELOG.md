@@ -5,7 +5,48 @@ All notable changes to orno are recorded here. The format follows
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 once the first tagged release ships.
 
-## 2.1.0 - unreleased
+## 2.2.0 - unreleased
+
+### Added
+
+- Five [opt-in middleware controls](docs/reference/middleware.md). Set pipeline
+  defaults or override individual controls per agent. Each control is off by
+  default.
+  - `command_filter` projects recognized Bash output through
+    [command packs](docs/reference/middleware.md#command-filter-packs) for
+    Cargo, Git, test runners, compiler and linter diagnostics, builds, and
+    infrastructure. The packs retain failure and status evidence.
+  - `compression` shrinks eligible repeated lines and JSON array items in
+    model-facing tool results.
+  - `context_budget` reserves completion space, can narrow the model-visible
+    tool catalog, and evicts eligible turns to fit a configured window.
+  - `pii` applies local rules to redact or block matched values at supported
+    boundaries.
+  - `cache_telemetry` exposes supported provider cache observations on response
+    events. Billing and budget accounting still use normalized provider usage.
+- JSON Schema helpers in the JavaScript `orno` module for building structured
+  agent output schemas.
+- Per-agent [reasoning effort](docs/reference/pipeline-js.md#effort) on
+  supported provider and model combinations.
+- [`orno draft`](docs/reference/cli.md#orno-draft) generates and validates a
+  JavaScript pipeline before writing it.
+- `--progress` displays call lifecycle progress on stderr for run and replay.
+  JavaScript call phase and label metadata appears in progress, events, and
+  recordings.
+- [External tools guide](docs/how-to/use-external-tools.md) for tools exposed
+  through commands and MCP.
+
+### Changed
+
+- Refreshed Rust dependencies and GitHub Actions, including the HTTP client,
+  MCP SDK, and process management library.
+
+See the [provider usage limits](docs/reference/middleware.md#provider-usage-limits)
+for how GenAI 0.7.7 usage overflow can undercharge token and cost budgets. The
+[benchmark guide](docs/how-to/benchmark-middleware.md) records historical
+synthetic results, skipped comparators, and unmeasured real-provider usage.
+
+## 2.1.0 - 2026-12-05
 
 Parallel coding agents that each work in their own git worktree, and a merge
 queue that lands their branches one at a time behind a test command. Every

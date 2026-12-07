@@ -9,11 +9,12 @@
 //! its node id and request hash. Replaying a call re-emits those events and
 //! hands the script the recorded answer, so neither the LLM transport nor
 //! the tool handlers are involved and the stream comes out the same.
-//! Secrets never enter a file: events are redacted when emitted, and
-//! results and the header's `env` pass the run's redactor before writing.
+//! Events and results are protected at their originating boundaries.
+//! Header environment values must be admissible without changing them.
 //!
 //! Resume semantics are on [`ReplayTape`].
 
+mod order;
 mod recorder;
 mod replay;
 
@@ -22,11 +23,16 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::error::TapeError;
-use crate::events::{CallMetadata, Event, NodeFailure};
+use crate::events::{BudgetKind, CallMetadata, Event, NodeFailure};
+use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy;
+use crate::pipeline::PipelineSpec;
+use crate::util::canonical_json;
 
+pub(super) use order::{OrderedCall, Publication};
 pub(crate) use recorder::FinishedCall;
 pub use recorder::TapeRecorder;
 pub(crate) use replay::Decision;
@@ -125,8 +131,43 @@ pub struct TapeHeader {
     pub script: ScriptRef,
     pub run_id: String,
     pub clock_ms: f64,
-    /// The declared `env` values with secret values masked.
+    /// The original declared `env` values, checked before recording.
     pub env: BTreeMap<String, String>,
+    /// Effective middleware identity. An absent identity is the all-off format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_digest: Option<String>,
+}
+
+impl TapeHeader {
+    /// Identify policy from validated declarations, before discovery expands
+    /// provider or MCP catalogs. Every declared agent is callable from JS,
+    /// including agents reachable as children of other agents.
+    #[must_use]
+    pub fn policy_digest(spec: &PipelineSpec) -> Option<String> {
+        let defaults = spec.middleware.resolve(None);
+        let agents: BTreeMap<_, _> = spec
+            .agents
+            .iter()
+            .map(|(name, agent)| (name, spec.middleware.resolve(Some(&agent.middleware))))
+            .collect();
+        if defaults.is_empty() && agents.values().all(ResolvedMiddleware::is_empty) {
+            return None;
+        }
+
+        let declarations = json!({
+            // Old tapes may contain results from before host identity and
+            // process stream completeness were enforced.
+            "boundary_version": 2,
+            "privacy_algorithm": privacy::ALGORITHM_VERSION,
+            "defaults": defaults,
+            "agents": agents,
+        });
+        Some(
+            blake3::hash(canonical_json(&declarations).as_bytes())
+                .to_hex()
+                .to_string(),
+        )
+    }
 }
 
 /// When a run-level event happened relative to `run()`.
@@ -140,7 +181,7 @@ pub enum TapePhase {
     After,
 }
 
-/// How a call settled in the script.
+/// Whether and how a call settled in the script.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -149,6 +190,16 @@ pub enum CallResult {
     Resolved(Value),
     /// The promise rejected with an `OrnoError` built from this detail.
     Rejected(Value),
+    /// Teardown published a terminal event without replying to the promise.
+    Unsettled,
+    /// The run budget withheld the reply at this finish publication.
+    BudgetExceeded { budget_kind: BudgetKind },
+}
+
+impl CallResult {
+    fn has_reply(&self) -> bool {
+        matches!(self, Self::Resolved(_) | Self::Rejected(_))
+    }
 }
 
 /// What a call charged to the run budget, so a replay spends the same.
@@ -196,13 +247,22 @@ pub(crate) struct RunEventLine {
     pub(crate) event: Event,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CallLine {
+    #[serde(flatten)]
+    entry: CallEntry,
+    /// Positions of the start, each call event, and the finish publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    order: Option<Vec<u64>>,
+}
+
 /// One line of a recording.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum TapeLine {
     Header(TapeHeader),
     RunEvent(RunEventLine),
-    Call(CallEntry),
+    Call(CallLine),
 }
 
 /// Replacement for every secret value, for callers that build a script's

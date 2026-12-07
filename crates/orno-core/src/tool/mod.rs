@@ -18,6 +18,7 @@ pub mod subagent;
 pub mod web_fetch;
 pub mod write;
 
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -28,6 +29,9 @@ use serde_json::Value;
 use crate::agent::BudgetScope;
 use crate::error::ToolError;
 use crate::events::Redactor;
+use crate::execution::render_error_chain;
+use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::sandbox::{Bwrap, SandboxSpec};
 use net_guard::DomainRules;
 
@@ -144,7 +148,7 @@ pub fn builtin_handlers(
 /// the shared sink. `SetStateHandler` uses `state_handle` to persist
 /// its writes without relying on global state. Builtin handlers that
 /// care about none of these typically ignore every field but `call_id`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ToolInvocation<'a> {
     /// Run identifier the parent agent is executing under (`run_<ULID>`).
     pub run_id: &'a str,
@@ -182,6 +186,100 @@ pub struct ToolInvocation<'a> {
     /// The calling agent's `sandbox`, which `Bash` runs inside. `None`
     /// outside a `LoopAgent` (unit tests) and for agents without one.
     pub sandbox: Option<&'a SandboxSpec>,
+    /// Effective middleware of the calling agent.
+    pub middleware: Option<&'a ResolvedMiddleware>,
+    /// Configured credential redaction, applied alongside local privacy.
+    pub redactor: Option<&'a Redactor>,
+}
+
+impl fmt::Debug for ToolInvocation<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolInvocation")
+            .field("depth", &self.depth)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ToolInvocation<'_> {
+    fn pii_policy(&self) -> Option<&ResolvedMiddleware> {
+        self.middleware.filter(|policy| policy.pii.is_some())
+    }
+
+    fn has_identity_protection(&self) -> bool {
+        self.pii_policy().is_some() || self.redactor.is_some_and(|redactor| !redactor.is_noop())
+    }
+
+    fn check_effect_identity(&self, value: &str) -> Result<(), ToolError> {
+        let decision = if let Some(policy) = self.pii_policy() {
+            privacy::apply(
+                Payload::Text(&mut value.to_owned()),
+                Boundary::Identity,
+                policy,
+                self.redactor,
+            )
+        } else if self
+            .redactor
+            .is_some_and(|redactor| redactor.redact(value) != value)
+        {
+            Decision {
+                disposition: Disposition::Blocked(BlockReason::Identity),
+                rules: Vec::new(),
+            }
+        } else {
+            return Ok(());
+        };
+        if matches!(decision.disposition, Disposition::Blocked(_)) {
+            return Err(ToolError::PrivacyBlocked { decision });
+        }
+        Ok(())
+    }
+}
+
+async fn jail_mutation_target(
+    inv: &ToolInvocation<'_>,
+    requested: &str,
+) -> Result<PathBuf, ToolError> {
+    let resolution = path_guard::jail_file(inv.roots, requested).await;
+    if !inv.has_identity_protection() {
+        return resolution;
+    }
+    let target = resolution.map_err(|error| protect_jail_diagnostic(inv, error))?;
+    inv.check_effect_identity(&target.to_string_lossy())?;
+    Ok(target)
+}
+
+fn protect_jail_diagnostic(inv: &ToolInvocation<'_>, error: ToolError) -> ToolError {
+    // Failed resolution can contain both the supplied alias and the unchecked canonical path.
+    let protect_all = inv.pii_policy().is_some();
+    match error {
+        ToolError::Denied { reason } => ToolError::Denied {
+            reason: if protect_all {
+                "file path failed jail validation".into()
+            } else {
+                match inv.redactor {
+                    Some(redactor) => redactor.redact(&reason).into_owned(),
+                    None => reason,
+                }
+            },
+        },
+        ToolError::Invocation { name, source } => {
+            let source = if protect_all {
+                Box::new(std::io::Error::other("file path resolution failed"))
+            } else if let Some(redactor) = inv.redactor {
+                let diagnostic = render_error_chain(source.as_ref());
+                let safe = redactor.redact(&diagnostic);
+                if safe == diagnostic {
+                    source
+                } else {
+                    Box::new(std::io::Error::other(safe.into_owned()))
+                }
+            } else {
+                source
+            };
+            ToolError::Invocation { name, source }
+        },
+        other => other,
+    }
 }
 
 /// Borrow-scoped pointer to a single node's `state` buffer. Held for
@@ -223,6 +321,8 @@ impl<'a> ToolInvocation<'a> {
             roots: &[],
             domains: DomainRules::default(),
             sandbox: None,
+            middleware: None,
+            redactor: None,
         }
     }
 
@@ -240,6 +340,8 @@ impl<'a> ToolInvocation<'a> {
             roots,
             domains: DomainRules::default(),
             sandbox: None,
+            middleware: None,
+            redactor: None,
         }
     }
 }
@@ -289,6 +391,18 @@ pub trait ToolHandler: Send + Sync {
     ///
     /// Must not check policy — callers are already cleared to call this.
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError>;
+
+    /// Invoke with the model's output budget available to handlers that
+    /// can preserve evidence when rendering bounded output.
+    #[doc(hidden)]
+    async fn invoke_bounded(
+        &self,
+        inv: ToolInvocation<'_>,
+        args: Value,
+        _model_cap: usize,
+    ) -> Result<String, ToolError> {
+        self.invoke(inv, args).await
+    }
 }
 
 #[cfg(test)]
@@ -310,5 +424,263 @@ mod builtin_table_tests {
             .map(|h| h.name())
             .collect();
         assert_eq!(jailed, JAILED_BUILTINS);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod mutation_privacy_tests {
+    use std::fs;
+    use std::io::{Read as _, Seek as _};
+    #[cfg(target_os = "linux")]
+    use std::mem::MaybeUninit;
+    use std::os::unix::fs::symlink;
+
+    use rstest::rstest;
+    #[cfg(target_os = "linux")]
+    use rustix::{fd::OwnedFd, fs::inotify, io::Errno};
+    use serde_json::json;
+    use tempfile::TempDir;
+    use tracing::instrument::WithSubscriber as _;
+
+    use super::*;
+    use crate::middleware::MiddlewareConfig;
+
+    const PRIVATE_NAME: &str = "synthetic-private-filename";
+
+    #[cfg(target_os = "linux")]
+    fn watch_file_io<'a>(
+        target: &std::path::Path,
+        buffer: &'a mut [MaybeUninit<u8>],
+    ) -> inotify::Reader<'a, OwnedFd> {
+        let watch =
+            inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC).unwrap();
+        inotify::add_watch(
+            &watch,
+            target,
+            inotify::WatchFlags::OPEN | inotify::WatchFlags::ACCESS,
+        )
+        .unwrap();
+        inotify::Reader::new(watch, buffer)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_file_read(activity: &mut inotify::Reader<'_, OwnedFd>) {
+        assert!(
+            activity
+                .next()
+                .unwrap()
+                .events()
+                .contains(inotify::ReadFlags::OPEN)
+        );
+        assert!(
+            activity
+                .next()
+                .unwrap()
+                .events()
+                .contains(inotify::ReadFlags::ACCESS)
+        );
+    }
+
+    fn privacy_for_path(pattern: &str) -> ResolvedMiddleware {
+        let config: MiddlewareConfig = serde_json::from_value(json!({
+            "pii": {"recognizers": [{
+                "id": "mutation_path",
+                "kind": "regex",
+                "pattern": pattern,
+                "action": "redact"
+            }]}
+        }))
+        .unwrap();
+        config.resolve(None)
+    }
+
+    async fn invoke_with_trace(
+        handler: &dyn ToolHandler,
+        inv: ToolInvocation<'_>,
+        path: &str,
+    ) -> (Result<String, ToolError>, String) {
+        let args = if handler.name() == "Write" {
+            json!({"path": path, "content": "updated"})
+        } else {
+            json!({"path": path, "old_string": "original", "new_string": "updated"})
+        };
+        let mut trace = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NEW)
+            .with_writer(trace.try_clone().unwrap())
+            .finish();
+        let result = async {
+            tracing::trace!("mutation fixture active");
+            handler.invoke(inv, args).await
+        }
+        .with_subscriber(subscriber)
+        .await;
+        trace.rewind().unwrap();
+        let mut logs = String::new();
+        trace.read_to_string(&mut logs).unwrap();
+        assert!(logs.contains("mutation fixture active"));
+        (result, logs)
+    }
+
+    #[rstest]
+    #[case::write(&WriteHandler)]
+    #[case::edit(&EditHandler)]
+    #[tokio::test]
+    async fn checks_jailed_symlink_target_before_mutation(#[case] handler: &dyn ToolHandler) {
+        let root = TempDir::new().unwrap();
+        let target = root.path().join(PRIVATE_NAME);
+        fs::write(&target, "original").unwrap();
+        symlink(&target, root.path().join("ordinary.txt")).unwrap();
+        #[cfg(target_os = "linux")]
+        let mut buffer = [MaybeUninit::uninit(); 64];
+        #[cfg(target_os = "linux")]
+        let mut activity = watch_file_io(&target, &mut buffer);
+        let roots = [root.path().to_path_buf()];
+        let middleware = privacy_for_path(&format!("{PRIVATE_NAME}$"));
+        let mut inv = ToolInvocation::for_test_with_roots("mutation-on", &roots);
+        inv.middleware = Some(&middleware);
+
+        let (result, logs) = invoke_with_trace(handler, inv, "ordinary.txt").await;
+        #[cfg(target_os = "linux")]
+        assert!(matches!(activity.next(), Err(Errno::AGAIN)));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+        // The verification read is also a positive control for the inode watch.
+        #[cfg(target_os = "linux")]
+        assert_file_read(&mut activity);
+        let error = result.expect_err("the resolved target must be refused");
+        assert!(matches!(error, ToolError::PrivacyBlocked { .. }));
+        assert!(!error.to_string().contains(PRIVATE_NAME));
+        assert!(!logs.contains(PRIVATE_NAME));
+
+        let redactor = Redactor::new(&std::collections::BTreeMap::from([(
+            "SYNTHETIC_PATH".to_owned(),
+            PRIVATE_NAME.to_owned(),
+        )]));
+        let mut inv = ToolInvocation::for_test_with_roots("secret-only", &roots);
+        inv.redactor = Some(&redactor);
+        let (result, logs) = invoke_with_trace(handler, inv, "ordinary.txt").await;
+        assert!(matches!(result, Err(ToolError::PrivacyBlocked { .. })));
+        assert!(!logs.contains(PRIVATE_NAME));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+
+        let inv = ToolInvocation::for_test_with_roots("mutation-off", &roots);
+        let (result, logs) = invoke_with_trace(handler, inv, "ordinary.txt").await;
+        assert!(result.unwrap().contains(PRIVATE_NAME));
+        assert!(logs.contains(PRIVATE_NAME));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "updated");
+    }
+
+    #[tokio::test]
+    async fn write_checks_canonical_root_before_creating_parents() {
+        let fixture = TempDir::new().unwrap();
+        let target_root = fixture.path().join(PRIVATE_NAME);
+        fs::create_dir(&target_root).unwrap();
+        let root_alias = fixture.path().join("root-alias");
+        symlink(&target_root, &root_alias).unwrap();
+        let roots = [root_alias];
+        let middleware = privacy_for_path(&format!("{PRIVATE_NAME}/"));
+        let mut inv = ToolInvocation::for_test_with_roots("mutation-on", &roots);
+        inv.middleware = Some(&middleware);
+
+        let (result, logs) = invoke_with_trace(&WriteHandler, inv, "new-parent/ordinary.txt").await;
+        assert!(!target_root.join("new-parent").exists());
+        assert!(matches!(result, Err(ToolError::PrivacyBlocked { .. })));
+        assert!(!logs.contains(PRIVATE_NAME));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn edit_checks_canonical_root_before_reading_original() {
+        let fixture = TempDir::new().unwrap();
+        let target_root = fixture.path().join(PRIVATE_NAME);
+        fs::create_dir(&target_root).unwrap();
+        let root_alias = fixture.path().join("root-alias");
+        symlink(&target_root, &root_alias).unwrap();
+        let target = target_root.join("ordinary.txt");
+        fs::write(&target, [0xff]).unwrap();
+        let mut buffer = [MaybeUninit::uninit(); 64];
+        let mut activity = watch_file_io(&target, &mut buffer);
+        let roots = [root_alias];
+        let middleware = privacy_for_path(&format!("{PRIVATE_NAME}/"));
+        let mut inv = ToolInvocation::for_test_with_roots("mutation-on", &roots);
+        inv.middleware = Some(&middleware);
+
+        let (result, logs) = invoke_with_trace(&EditHandler, inv, "ordinary.txt").await;
+        assert!(matches!(activity.next(), Err(Errno::AGAIN)));
+        assert!(matches!(result, Err(ToolError::PrivacyBlocked { .. })));
+        assert!(!logs.contains(PRIVATE_NAME));
+
+        let inv = ToolInvocation::for_test_with_roots("mutation-off", &roots);
+        let (result, _) = invoke_with_trace(&EditHandler, inv, "ordinary.txt").await;
+        assert_file_read(&mut activity);
+        assert!(matches!(
+            result,
+            Err(ToolError::Recoverable {
+                kind: crate::error::RecoverableKind::InvalidData,
+                ..
+            })
+        ));
+        assert_eq!(fs::read(&target).unwrap(), [0xff]);
+    }
+
+    #[rstest]
+    #[case::write(&WriteHandler)]
+    #[case::edit(&EditHandler)]
+    #[tokio::test]
+    async fn protects_jail_failure_diagnostics(#[case] handler: &dyn ToolHandler) {
+        let root = TempDir::new().unwrap();
+        let directory = root.path().join(PRIVATE_NAME);
+        fs::create_dir(&directory).unwrap();
+        symlink(&directory, root.path().join("ordinary.txt")).unwrap();
+        let roots = [root.path().to_path_buf()];
+        let middleware = privacy_for_path(&format!("{PRIVATE_NAME}$"));
+        let mut inv = ToolInvocation::for_test_with_roots("mutation-on", &roots);
+        inv.middleware = Some(&middleware);
+
+        let (result, logs) = invoke_with_trace(handler, inv, "ordinary.txt").await;
+        let error = result.expect_err("the jail must reject a directory");
+        assert!(matches!(error, ToolError::Denied { .. }));
+        assert!(!error.to_string().contains(PRIVATE_NAME));
+        assert!(!logs.contains(PRIVATE_NAME));
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+
+        let redactor = Redactor::new(&std::collections::BTreeMap::from([(
+            "SYNTHETIC_PATH".to_owned(),
+            PRIVATE_NAME.to_owned(),
+        )]));
+        let mut inv = ToolInvocation::for_test_with_roots("secret-only", &roots);
+        inv.redactor = Some(&redactor);
+        let (result, logs) = invoke_with_trace(handler, inv, "ordinary.txt").await;
+        let error = result.expect_err("the jail must reject a directory");
+        assert!(matches!(error, ToolError::Denied { .. }));
+        assert!(!error.to_string().contains(PRIVATE_NAME));
+        assert!(!logs.contains(PRIVATE_NAME));
+
+        let inv = ToolInvocation::for_test_with_roots("mutation-off", &roots);
+        let (result, _) = invoke_with_trace(handler, inv, "ordinary.txt").await;
+        let error = result.expect_err("the jail must reject a directory");
+        assert!(matches!(error, ToolError::Denied { .. }));
+        assert!(error.to_string().contains(PRIVATE_NAME));
+        assert!(error.to_string().contains("not a regular file"));
+    }
+
+    #[rstest]
+    #[case::write(&WriteHandler)]
+    #[case::edit(&EditHandler)]
+    #[tokio::test]
+    async fn allows_unmatched_canonical_path(#[case] handler: &dyn ToolHandler) {
+        let root = TempDir::new().unwrap();
+        let target = root.path().join("ordinary.txt");
+        fs::write(&target, "original").unwrap();
+        let roots = [root.path().to_path_buf()];
+        let middleware = privacy_for_path(&format!("{PRIVATE_NAME}$"));
+        let mut inv = ToolInvocation::for_test_with_roots("mutation-on", &roots);
+        inv.middleware = Some(&middleware);
+
+        let (result, logs) = invoke_with_trace(handler, inv, "ordinary.txt").await;
+        assert!(result.unwrap().contains("ordinary.txt"));
+        assert!(logs.contains("ordinary.txt"));
+        assert_eq!(fs::read_to_string(target).unwrap(), "updated");
     }
 }

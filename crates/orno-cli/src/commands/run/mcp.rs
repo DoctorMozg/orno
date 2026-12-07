@@ -11,7 +11,7 @@ use async_trait::async_trait;
 
 use orno_core::McpError;
 use orno_core::events::{Event, EventSink, Redactor, RunFailure};
-use orno_core::mcp::{McpClient, McpTool, McpToolCallResult, RmcpClient};
+use orno_core::mcp::{McpClient, McpTool, McpToolCallResult, McpToolReply, RmcpClient};
 use orno_core::pipeline::McpServerConfig;
 use orno_core::tool::{McpToolHandler, McpToolHandlerConfig, ToolHandler};
 use serde_json::Value;
@@ -37,6 +37,7 @@ const MCP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// still calling `initialize()` / `shutdown()` via the mutex.
 pub(super) struct SharedMcpClient {
     server: String,
+    metadata_only: bool,
     inner: tokio::sync::Mutex<Box<dyn McpClient>>,
 }
 
@@ -59,6 +60,17 @@ impl McpClient for SharedMcpClient {
     async fn call_tool(&self, tool: &str, args: Value) -> Result<McpToolCallResult, McpError> {
         self.inner.lock().await.call_tool(tool, args).await
     }
+    async fn call_tool_with_content(
+        &self,
+        tool: &str,
+        args: Value,
+    ) -> Result<McpToolReply, McpError> {
+        self.inner
+            .lock()
+            .await
+            .call_tool_with_content(tool, args)
+            .await
+    }
     async fn shutdown(&mut self) -> Result<(), McpError> {
         self.inner.lock().await.shutdown().await
     }
@@ -69,6 +81,7 @@ impl McpClient for SharedMcpClient {
 pub(super) struct ExcerptPolicy<'a> {
     pub max_bytes: usize,
     pub redactor: &'a Arc<Redactor>,
+    pub metadata_only: bool,
 }
 
 /// Spawn every declared MCP server, run the initial handshake, and collect
@@ -136,8 +149,14 @@ async fn init_one_mcp_server(
     .await;
 
     let built: Result<Box<dyn McpClient>, McpError> = match server_cfg {
-        McpServerConfig::Stdio(cfg) => RmcpClient::new_stdio(server_name.to_string(), cfg)
-            .map(|client| Box::new(client) as Box<dyn McpClient>),
+        McpServerConfig::Stdio(cfg) => {
+            RmcpClient::new_stdio(server_name.to_string(), cfg).map(|client| {
+                Box::new(
+                    client
+                        .with_stderr_policy(Arc::clone(excerpts.redactor), excerpts.metadata_only),
+                ) as Box<dyn McpClient>
+            })
+        },
         McpServerConfig::Http(cfg) => RmcpClient::new_http(server_name.to_string(), cfg)
             .map(|client| Box::new(client) as Box<dyn McpClient>),
         _ => {
@@ -151,6 +170,7 @@ async fn init_one_mcp_server(
     };
     let shared = Arc::new(SharedMcpClient {
         server: server_name.to_string(),
+        metadata_only: excerpts.metadata_only,
         inner: tokio::sync::Mutex::new(raw),
     });
 
@@ -190,8 +210,12 @@ async fn crashed(
         reason: reason.clone(),
     })
     .await;
-    let err = anyhow::Error::from(cause)
-        .context(format!("MCP server `{server_name}` failed to initialize"));
+    let cause = if excerpts.metadata_only {
+        anyhow::Error::msg(reason.clone())
+    } else {
+        anyhow::Error::from(cause)
+    };
+    let err = cause.context(format!("MCP server `{server_name}` failed to initialize"));
     (reason, err)
 }
 
@@ -292,11 +316,11 @@ async fn shutdown_mcp_servers(
         })
         .await;
         if let Err(e) = client.inner.lock().await.shutdown().await {
-            tracing::warn!(
-                mcp.server = %client.server,
-                error = %e,
-                "MCP server shutdown failed",
-            );
+            if client.metadata_only {
+                tracing::warn!(mcp.server = %client.server, "MCP server shutdown failed");
+            } else {
+                tracing::warn!(mcp.server = %client.server, error = %e, "MCP server shutdown failed");
+            }
         }
         sink.record(Event::McpServerExited {
             run_id: run_id.to_string(),

@@ -136,6 +136,102 @@ async fn a_worktree_call_is_a_node_with_its_own_event() {
     assert_eq!(created["base"], json!("HEAD"));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_private_worktree_call_checks_the_canonical_target_and_allows_a_safe_sibling() {
+    let fx = Fixture::new();
+    let actual = fx.path().join("canonical-fixture");
+    std::fs::create_dir(&actual).unwrap();
+    std::os::unix::fs::symlink(&actual, fx.path().join(".git/orno-worktrees")).unwrap();
+    let mut spec = spec_json(&json!({ "max_agent_calls": 1, "timeout_secs": 30 }));
+    spec["git"] = json!({ "repo": ".", "max_worktrees": 2 });
+    spec["middleware"]["pii"] = json!({ "recognizers": [{
+        "id": "canonical-path", "kind": "regex", "action": "block",
+        "pattern": "/canonical-fixture/run_test/hidden$"
+    }] });
+    let script = script(
+        &spec,
+        r#"
+        const [hidden, visible] = await Promise.allSettled([
+            ctx.worktree.create({ name: "hidden" }), ctx.worktree.create({ name: "visible" }),
+        ]);
+        return [hidden.reason?.kind, visible.value?.branch];
+    "#,
+    );
+    let before = fx.git(&["show-ref"]);
+    let done = fx.run(&script).await;
+    assert_eq!(
+        done.outcome.output,
+        Some(json!(["privacy_blocked", "orno/run_test/visible"]))
+    );
+    let created: Vec<_> = done
+        .events
+        .iter()
+        .map(|row| &row["event"])
+        .filter(|event| event["type"] == "worktree_created")
+        .map(|event| &event["name"])
+        .collect();
+    assert_eq!(created, ["visible"]);
+    assert_eq!(fx.git(&["show-ref"]), before);
+    assert!(!actual.join(RUN_ID).exists());
+}
+
+#[tokio::test]
+async fn a_private_refusal_leaves_a_preexisting_worktree_unadopted_and_intact() {
+    let fx = Fixture::new();
+    fx.git(&["branch", "fixture-base"]);
+    let target = fx.run_dir().join("existing");
+    fx.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "orno/run_test/existing",
+        target.to_str().unwrap(),
+    ]);
+    let git_state = || {
+        (
+            fx.git(&["worktree", "list", "--porcelain"]),
+            fx.git(&["show-ref"]),
+        )
+    };
+    let mut spec = spec_json(&json!({ "max_agent_calls": 1, "timeout_secs": 30 }));
+    spec["git"] = json!({ "repo": ".", "max_worktrees": 1 });
+    spec["middleware"]["pii"] = json!({ "fields": [{
+        "id": "derived-base", "pointer": "/base_sha", "action": "block"
+    }] });
+    let script = script(
+        &spec,
+        r#"
+        try { await ctx.worktree.create({ name: "existing", base: "fixture-base" }); return "adopted"; }
+        catch (err) { return err.kind; }
+    "#,
+    );
+    let tape_file = script.dir.path().join("worktree.ndjson");
+    for resume in [false, true] {
+        let mut setup = TapeSetup {
+            repo: Some(fx.path()),
+            ..TapeSetup::default()
+        };
+        if resume {
+            // A live retry would fail to resolve this base. Resume must use the recorded refusal.
+            fx.git(&["branch", "-D", "fixture-base"]);
+            setup.replay = Some(ReplayTape::load(&tape_file, OnMiss::GoLive).unwrap());
+        } else {
+            setup.record_to = Some(tape_file.clone());
+        }
+        let before = git_state();
+        let done = run_script_with(&script, FakeTransport::echo(), 4, setup).await;
+        assert_eq!(done.outcome.output, Some(json!("privacy_blocked")));
+        assert!(
+            done.events
+                .iter()
+                .all(|row| row["event"]["type"] != "worktree_created")
+        );
+        assert_eq!(done.outcome.kept_worktrees, [target.to_str().unwrap()]);
+        assert_eq!(git_state(), before);
+    }
+}
+
 #[tokio::test]
 async fn there_is_no_ctx_worktree_without_a_git_block() {
     let s = script(

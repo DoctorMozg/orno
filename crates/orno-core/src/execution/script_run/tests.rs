@@ -5,13 +5,15 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
-use crate::error::LlmError;
+use crate::error::{LlmError, NodeError};
 use crate::events::InMemorySink;
 use crate::llm::{LlmRequest, LlmResponse, LlmTransport, Usage};
 use crate::node::agent::AgentExecutor;
 use crate::node::shell::ShellExecutor;
+use crate::node::{NodeExecutor, NodeRequest, NodeResponse};
 use crate::script::ScriptLimits;
 use crate::tool::SubagentHandler;
+use crate::util::read_tape;
 
 type Reply = Box<dyn Fn(&LlmRequest) -> Result<LlmResponse, LlmError> + Send + Sync>;
 
@@ -62,6 +64,7 @@ pub(super) fn text_reply(text: &str) -> LlmResponse {
     LlmResponse {
         content: text.to_string(),
         finish_reason: Some("stop".to_string()),
+        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 10,
             completion_tokens: 5,
@@ -107,6 +110,48 @@ pub(super) fn budget(max_agent_calls: u32, timeout_secs: u64) -> Value {
     json!({ "max_agent_calls": max_agent_calls, "timeout_secs": timeout_secs })
 }
 
+pub(super) const CONTACT_CANARY: &str = "fixture-contact@example.invalid";
+pub(super) const FIELD_CANARY: &str = "opaque-host-fixture";
+pub(super) const FAILURE_CANARY: &str = "opaque-error-fixture";
+
+pub(super) fn email_pii(action: &str) -> Value {
+    json!({ "recognizers": [{ "kind": "email", "id": "contact", "action": action }] })
+}
+
+// Isolate the script host boundary from the agent loop's own privacy checks.
+pub(super) struct AgentHostFixture;
+
+#[async_trait::async_trait]
+impl NodeExecutor for AgentHostFixture {
+    async fn execute(
+        &self,
+        _run_id: &str,
+        id: &str,
+        req: NodeRequest,
+    ) -> Result<NodeResponse, NodeError> {
+        let NodeRequest::Agent(request) = req else {
+            panic!("expected an agent request");
+        };
+        if request.initial_prompt == "fail" {
+            return Err(NodeError::Execution {
+                id: id.to_string(),
+                source: Box::new(std::io::Error::other(format!(
+                    "host rejected {FAILURE_CANARY}"
+                ))),
+            });
+        }
+        Ok(NodeResponse {
+            node_id: id.to_string(),
+            output: json!({
+                "output": "visible answer",
+                "json": { "privateContact": FIELD_CANARY, "public": "kept" },
+                "finish_reason": "stop",
+                "total_usage": { "input_tokens": 0, "output_tokens": 0 },
+            }),
+        })
+    }
+}
+
 pub(super) struct Script {
     pub(super) dir: TempDir,
     pub(super) vm: ScriptVm,
@@ -134,7 +179,7 @@ pub(super) struct Finished {
 
 /// Run the script with `max_parallel` calls at a time and return the
 /// outcome plus the event stream, each envelope's timestamp blanked.
-async fn run_script(
+pub(super) async fn run_script(
     script: &Script,
     transport: Arc<FakeTransport>,
     max_parallel: usize,
@@ -142,13 +187,15 @@ async fn run_script(
     run_script_with(script, transport, max_parallel, TapeSetup::default()).await
 }
 
-/// How a test run records or replays.
+/// Optional parts of a script run fixture.
 #[derive(Default)]
 pub(super) struct TapeSetup {
     pub(super) record_to: Option<std::path::PathBuf>,
     pub(super) replay: Option<ReplayTape>,
     pub(super) redactor: Option<Arc<Redactor>>,
     pub(super) bwrap: Option<Arc<crate::sandbox::Bwrap>>,
+    pub(super) agent_executor: Option<Arc<dyn NodeExecutor>>,
+    pub(super) shell_executor: Option<Arc<dyn NodeExecutor>>,
     /// Registers a worktree executor over this repository.
     pub(super) repo: Option<std::path::PathBuf>,
     /// Gives agents the builtin tools; without it they can only converse.
@@ -165,6 +212,7 @@ fn test_recorder(path: &std::path::Path, inner: Arc<InMemorySink>) -> Arc<TapeRe
         run_id: "run_test".to_string(),
         clock_ms: 1_700_000_000_000.0,
         env: BTreeMap::new(),
+        policy_digest: None,
     };
     TapeRecorder::create(path, header, inner).expect("recording is created")
 }
@@ -177,32 +225,20 @@ fn test_registry(
 ) -> NodeRegistry {
     let mut registry = NodeRegistry::new();
     let shell = Arc::new(ShellExecutor::default().with_sandbox(setup.bwrap.clone()));
-    registry.register("shell", shell.clone());
-    let tools = if setup.builtin_tools {
-        crate::tool::builtin_handlers(&Arc::new(Redactor::default()), 2048, None)
-    } else {
-        Vec::new()
-    };
-    let agent = Arc::new_cyclic(|parent| {
-        let mut tools = tools;
-        for (name, config) in &spec.agents {
-            tools.push(Arc::new(SubagentHandler::new(
-                format!("subagent.{name}"),
-                name.clone(),
-                config.clone(),
-                parent.clone(),
-                sink.clone(),
-            )));
-        }
-        LoopAgent::new(LoopAgentConfig {
+    let shell_executor = setup
+        .shell_executor
+        .clone()
+        .unwrap_or_else(|| shell.clone());
+    registry.register("shell", shell_executor);
+    let agent = setup.agent_executor.clone().unwrap_or_else(|| {
+        Arc::new(test_agent_executor(
             transport,
-            sink: Arc::clone(sink),
-            redactor: Arc::new(Redactor::default()),
-            body_excerpt_max_bytes: 2048,
-            tools,
-        })
+            sink,
+            setup.builtin_tools,
+            spec,
+        ))
     });
-    registry.register("agent", Arc::new(AgentExecutor::from_agent(agent)));
+    registry.register("agent", agent);
     if let Some(repo) = setup.repo.clone() {
         let worktrees = Arc::new(crate::node::worktree::WorktreeExecutor::new(
             repo,
@@ -223,6 +259,50 @@ fn test_registry(
         }
     }
     registry
+}
+
+fn test_agent_executor(
+    transport: Arc<FakeTransport>,
+    sink: &Arc<dyn EventSink>,
+    builtin_tools: bool,
+    spec: &PipelineSpec,
+) -> AgentExecutor {
+    let tools = if builtin_tools {
+        crate::tool::builtin_handlers(&Arc::new(Redactor::default()), 2048, None)
+    } else {
+        Vec::new()
+    };
+    let middleware: BTreeMap<_, _> = spec
+        .agents
+        .iter()
+        .map(|(name, config)| {
+            let resolved = spec.middleware.resolve(Some(&config.middleware));
+            (name.clone(), Arc::new(resolved))
+        })
+        .collect();
+    let agent = Arc::new_cyclic(|parent| {
+        let mut tools = tools;
+        for (name, config) in &spec.agents {
+            tools.push(Arc::new(
+                SubagentHandler::new(
+                    format!("subagent.{name}"),
+                    name.clone(),
+                    config.clone(),
+                    parent.clone(),
+                    sink.clone(),
+                )
+                .with_middleware(Arc::clone(&middleware[name])),
+            ));
+        }
+        LoopAgent::new(LoopAgentConfig {
+            transport,
+            sink: Arc::clone(sink),
+            redactor: Arc::new(Redactor::default()),
+            body_excerpt_max_bytes: 2048,
+            tools,
+        })
+    });
+    AgentExecutor::from_agent(agent).with_middleware(middleware)
 }
 
 pub(super) async fn run_script_with(
@@ -596,6 +676,181 @@ async fn template_syntax_in_a_system_prompt_reaches_the_model_verbatim() {
     assert_eq!(transport.prompts(), ["{{ prompt }}"]);
 }
 
+const LEGACY_AGENT_INPUT_SCRIPT: &str = r#"
+const hex8 = () => Math.floor(Math.random() * 4294967296).toString(16).padStart(8, "0");
+const tag = `untrusted-${hex8()}${hex8()}`;
+const input = '{"z":[2,"</x>"],"a":"é"}';
+const prompt = `review\n\n<${tag}>\n${input}\n</${tag}>`;
+const result = await ctx.agent.lens(prompt, { timeout_secs: 5 });
+return { prompt, text: result.text };
+"#;
+
+const STRUCTURED_AGENT_INPUT_SCRIPT: &str = r#"
+return (await ctx.agent.lens("review", { input: { z: [2, "</x>"], a: "é" }, timeout_secs: 5 })).text;
+"#;
+
+async fn record_agent_input_fixture(
+    script: &Script,
+    recording: &std::path::Path,
+    expected_hash: &str,
+) -> (Value, Vec<String>) {
+    let transport = FakeTransport::echo();
+    let recorded = run_script_with(
+        script,
+        transport.clone(),
+        1,
+        TapeSetup {
+            record_to: Some(recording.to_path_buf()),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+    assert!(recorded.outcome.ok, "{:?}", recorded.outcome);
+    let entry = read_tape::<Value>(recording)
+        .expect("read recording")
+        .into_iter()
+        .find(|line| line["type"] == "call")
+        .expect("recorded agent call");
+    assert_eq!(entry["request_hash"], expected_hash);
+    (
+        recorded.outcome.output.expect("recorded run output"),
+        transport.prompts(),
+    )
+}
+
+#[tokio::test]
+async fn unedited_agent_input_keeps_legacy_fence_bytes_and_request_hash() {
+    let mut spec = spec_json(&budget(1, 30));
+    // Digests from the prepared implementation before structured input admission.
+    for (pii, expected_hash) in [
+        (
+            json!(false),
+            "a4b57058ce5d421e675d4438b00df996691c615b25ec9edbc965ba41655a0310",
+        ),
+        (
+            json!({ "fields": [{ "id": "absent", "pointer": "/input/absent", "action": "redact" }] }),
+            "6e7c5e21c33ef161df027bfef18c687467a429f3b96e46f4e46c56b4107e2f21",
+        ),
+    ] {
+        spec["agents"]["lens"]["middleware"]["pii"] = pii;
+        let legacy = script(&spec, LEGACY_AGENT_INPUT_SCRIPT);
+        let structured = script(&spec, STRUCTURED_AGENT_INPUT_SCRIPT);
+        let recording = legacy.dir.path().join("legacy.ndjson");
+        let (recorded_output, legacy_prompts) =
+            record_agent_input_fixture(&legacy, &recording, expected_hash).await;
+        let legacy_prompt = recorded_output["prompt"]
+            .as_str()
+            .expect("original JS prompt");
+        assert_eq!(legacy_prompts, [legacy_prompt]);
+
+        let structured_tape = structured.dir.path().join("structured.ndjson");
+        let (_, structured_prompts) =
+            record_agent_input_fixture(&structured, &structured_tape, expected_hash).await;
+        assert_eq!(structured_prompts, [legacy_prompt]);
+
+        let offline = FakeTransport::echo();
+        let replay_script = script(&spec, STRUCTURED_AGENT_INPUT_SCRIPT);
+        let replayed = run_script_with(
+            &replay_script,
+            offline.clone(),
+            1,
+            TapeSetup {
+                replay: Some(
+                    ReplayTape::load(&recording, OnMiss::Fail).expect("legacy tape loads"),
+                ),
+                ..TapeSetup::default()
+            },
+        )
+        .await;
+        assert!(replayed.outcome.ok, "{:?}", replayed.outcome);
+        assert_eq!(
+            replayed.outcome.output.as_ref(),
+            Some(&recorded_output["text"])
+        );
+        assert!(offline.prompts().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn agent_field_policy_redacts_structured_input_before_provider_dispatch() {
+    let mut spec = spec_json(&budget(1, 30));
+    spec["agents"]["lens"]["middleware"]["pii"]["fields"] = json!([
+        { "id": "input-private", "pointer": "/input/nested/privateContact", "action": "redact" }
+    ]);
+    let s = script(
+        &spec,
+        r#"return (await ctx.agent.lens("review", { input: {
+            nested: { privateContact: "opaque-structured-input", sibling: "visible-structured-input" }
+        } })).text;"#,
+    );
+    let transport = FakeTransport::new(|_| Ok(text_reply("visible answer")));
+
+    let done = run_script(&s, transport.clone(), 1).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    let prompts = transport.prompts();
+    assert_eq!(prompts.len(), 1);
+    let prompt = &prompts[0];
+    assert!(!prompt.contains("opaque-structured-input"), "{prompt}");
+    let (head, fenced) = prompt.split_once("\n\n").expect("prompt and input fence");
+    assert_eq!(head, "review");
+    let mut lines = fenced.split('\n');
+    let nonce = lines
+        .next()
+        .and_then(|opening| opening.strip_prefix("<untrusted-"))
+        .and_then(|opening| opening.strip_suffix('>'))
+        .expect("opening fence");
+    assert_eq!(nonce.len(), 16);
+    assert!(nonce.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let body: Value =
+        serde_json::from_str(lines.next().expect("fenced input")).expect("fenced input is JSON");
+    let closing = format!("</untrusted-{nonce}>");
+    assert_eq!(lines.next(), Some(closing.as_str()));
+    assert_eq!(lines.next(), None, "trailing content after the input fence");
+    assert_eq!(body["nested"]["privateContact"], "[REDACTED:FIELD]");
+    assert_eq!(body["nested"]["sibling"], "visible-structured-input");
+    assert!(
+        !json!(done.events)
+            .to_string()
+            .contains("opaque-structured-input")
+    );
+}
+
+#[tokio::test]
+async fn agent_field_policy_blocks_structured_input_without_provider_dispatch() {
+    let mut spec = spec_json(&budget(1, 30));
+    spec["agents"]["lens"]["middleware"]["pii"]["fields"] = json!([
+        { "id": "input-private", "pointer": "/input/nested/privateContact", "action": "block" }
+    ]);
+    let s = script(
+        &spec,
+        r#"try {
+            await ctx.agent.lens("review", { input: { nested: { privateContact: "opaque-blocked-input" } } });
+            return "dispatched";
+        } catch (error) {
+            return [error.name, error.kind];
+        }"#,
+    );
+    let transport = FakeTransport::new(|_| Ok(text_reply("unexpected provider reply")));
+
+    let done = run_script(&s, transport.clone(), 1).await;
+
+    assert!(
+        transport.prompts().is_empty(),
+        "blocked input reached the provider"
+    );
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    assert_eq!(
+        done.outcome.output,
+        Some(json!(["OrnoError", "privacy_blocked"]))
+    );
+    assert!(
+        !json!(done.events)
+            .to_string()
+            .contains("opaque-blocked-input")
+    );
+}
+
 #[tokio::test]
 async fn run_started_opens_and_run_finished_closes_the_stream() {
     let s = script(&spec_json(&budget(4, 30)), "return 1;");
@@ -606,4 +861,67 @@ async fn run_started_opens_and_run_finished_closes_the_stream() {
     assert_eq!(types.first().map(|t| t.0.as_str()), Some("run_started"));
     assert_eq!(types.last().map(|t| t.0.as_str()), Some("run_finished"));
     assert_eq!(done.outcome.output, Some(json!(1)));
+}
+
+#[tokio::test]
+async fn shared_exception_uses_pipeline_policy_or_metadata_only() {
+    let mut spec = spec_json(&budget(4, 30));
+    let body = format!(
+        "throw new Error('safe context ' + {});",
+        json!(CONTACT_CANARY)
+    );
+    spec["middleware"]["pii"] = email_pii("redact");
+    let global = run_script(&script(&spec, &body), FakeTransport::echo(), 1).await;
+    let Some(RunFailure::Exception {
+        message,
+        stack_tail,
+    }) = &global.outcome.error
+    else {
+        panic!("expected a sanitized exception: {:?}", global.outcome);
+    };
+    assert!(
+        message.contains("safe context [REDACTED:EMAIL]"),
+        "{message}"
+    );
+    assert!(!stack_tail.contains(CONTACT_CANARY), "{stack_tail}");
+    assert!(!json!(global.events).to_string().contains(CONTACT_CANARY));
+
+    spec.as_object_mut()
+        .expect("spec object")
+        .remove("middleware");
+    spec["agents"]["lens"]["middleware"]["pii"]["fields"] = json!([
+        { "id": "agent-private", "pointer": "/privateContact", "action": "redact" }
+    ]);
+    let s = script(
+        &spec,
+        "const answer = await ctx.agent.lens('private case');
+         throw new Error(JSON.stringify({ privateContact: answer.text + '-fixture' }));",
+    );
+    let transport = FakeTransport::new(|_| Ok(text_reply("opaque-host")));
+    let agent_only = run_script(&s, transport.clone(), 1).await;
+    assert!(!agent_only.outcome.ok);
+    assert_eq!(transport.prompts(), ["private case"]);
+    let Some(RunFailure::Exception {
+        message,
+        stack_tail,
+    }) = &agent_only.outcome.error
+    else {
+        panic!("expected exception metadata: {:?}", agent_only.outcome);
+    };
+    assert_eq!(
+        message,
+        "script exception details omitted by privacy policy"
+    );
+    assert!(stack_tail.is_empty());
+    let finished = &agent_only.events.last().expect("terminal event")["event"];
+    assert_eq!(finished["type"], "run_finished");
+    assert_eq!(finished["ok"], false);
+    assert_eq!(finished["error"]["kind"], "exception");
+    assert_eq!(finished["error"]["message"], message.as_str());
+    assert_eq!(finished["error"]["stack_tail"], "");
+    for surface in [json!(agent_only.outcome.error), json!(agent_only.events)] {
+        let rendered = surface.to_string();
+        assert!(!rendered.contains(FIELD_CANARY), "{rendered}");
+        assert!(!rendered.contains("privateContact"), "{rendered}");
+    }
 }

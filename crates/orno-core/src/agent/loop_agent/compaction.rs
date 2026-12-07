@@ -10,6 +10,7 @@ use crate::error::AgentError;
 use crate::events::Event;
 use crate::events::redactor::Keep;
 use crate::llm::{LlmRequest, OrnoChatMessage};
+use crate::middleware::compress;
 use crate::pipeline::OnHistoryOverflow;
 
 use super::LoopAgent;
@@ -105,19 +106,23 @@ impl LoopAgent {
         max_bytes: usize,
     ) -> Result<String, AgentError> {
         let ceiling = u32::try_from((max_bytes / BYTES_PER_TOKEN).max(1)).unwrap_or(u32::MAX);
-        let prompt = summary_prompt(
-            &self.config.redactor.redact_bounded(
+        let middleware = &st.req.middleware;
+        let task = if middleware.pii.is_some() {
+            let mut task = st.req.initial_prompt.to_string();
+            self.protect_text(middleware, &mut task)?;
+            crate::events::truncate_excerpt(&task, TASK_EXCERPT_BYTES)
+        } else {
+            self.config.redactor.redact_bounded(
                 &st.req.initial_prompt,
                 TASK_EXCERPT_BYTES,
                 Keep::Head,
-            ),
-            evicted,
-        );
-        let llm_req = LlmRequest {
+            )
+        };
+        let mut llm_req = LlmRequest {
             provider: Arc::clone(&st.req.provider),
             model: Arc::clone(&st.req.model),
             effort: st.req.effort,
-            prompt: Arc::from(prompt.as_str()),
+            prompt: Arc::from(""),
             system: Some(Arc::from(SUMMARIZER_SYSTEM)),
             temperature: None,
             max_tokens: Self::completion_cap(st, Some(ceiling))?,
@@ -125,15 +130,20 @@ impl LoopAgent {
             tools: Arc::new(Vec::new()),
             endpoint: st.req.endpoint.clone(),
         };
-        let response = self
-            .send_llm(
-                st,
-                llm_req,
-                self.excerpt_for_wire(&prompt),
-                Some(self.excerpt_for_wire(SUMMARIZER_SYSTEM)),
-            )
-            .await?;
-        Self::charge_usage(st, &response)?;
+        // Preserve tool identity for the Read exemption and field rules
+        // before the history is flattened into the summary prompt.
+        llm_req.prompt = if middleware.compression.is_some() || middleware.pii.is_some() {
+            llm_req.messages = Arc::new(evicted.to_vec());
+            if let Some(settings) = middleware.compression {
+                compress::apply(&mut llm_req, settings, 0);
+            }
+            self.protect_provider_request(middleware, &mut llm_req)?;
+            let messages = std::mem::take(&mut llm_req.messages);
+            Arc::from(summary_prompt(&task, &messages))
+        } else {
+            Arc::from(summary_prompt(&task, evicted))
+        };
+        let response = self.send_llm(st, llm_req, false).await?;
         Ok(self
             .config
             .redactor

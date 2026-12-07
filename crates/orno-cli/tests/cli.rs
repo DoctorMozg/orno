@@ -157,6 +157,989 @@ fn types_prints_the_orno_module_declarations() {
 }
 
 #[test]
+fn middleware_plan_shows_effective_policy_without_sensitive_rule_values() {
+    let mut parent = agent("openai", &strict_policy());
+    parent["middleware"] = json!({ "compression": false });
+    parent["headers"] = json!({ "Authorization": "private-header-value" });
+    let spec = json!({
+        "budget": budget(),
+        "middleware": {
+            "compression": {},
+            "context_budget": { "window_tokens": 4096, "completion_reserve": 128 },
+            "pii": {
+                "fields": [{ "id": "private-field-id", "pointer": "/private-field-pointer", "action": "block" }],
+                "recognizers": [{ "id": "private-regex-id", "kind": "regex", "pattern": "private-regex-pattern", "action": "redact" }]
+            }
+        },
+        "agents": { "parent": parent, "sibling": agent("openai", &strict_policy()) }
+    });
+    let (_dir, path) = write_script(&[], &spec, "");
+    let plan = || {
+        orno()
+            .args(["plan", &path])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone()
+    };
+    let printed = plan();
+    assert_eq!(printed, plan());
+    let stdout = String::from_utf8(printed).unwrap();
+    assert!(!stdout.contains("private-"));
+    let plan: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        plan["middleware"]["stage_order"],
+        json!([
+            "tool_privacy",
+            "command_filter",
+            "tool_selection",
+            "compression",
+            "request_privacy",
+            "context_budget",
+            "final_egress",
+            "cache_telemetry"
+        ])
+    );
+    let parent = &plan["agents"]["parent"]["middleware"];
+    assert!(parent.get("compression").is_none());
+    assert_eq!(parent["context_budget"]["window_tokens"], 4096);
+    assert_eq!(parent["context_budget"]["tools"], json!([]));
+    assert_eq!(
+        parent["pii"],
+        json!({ "field_count": 1, "recognizer_count": 1 })
+    );
+    assert_eq!(
+        plan["agents"]["sibling"]["middleware"]["compression"],
+        json!({})
+    );
+}
+
+#[test]
+fn middleware_plan_shows_tool_intersections_and_explicit_disables() {
+    let mut wildcard = agent("openai", &strict_policy());
+    wildcard["allowed_tools"] = json!(["Read", "mcp.repo.*"]);
+    wildcard["policy"]["max_tool_calls"] = json!(2);
+    wildcard["policy"]["allow_mutations"] = json!(true);
+    wildcard["policy"]["allow_network"] = json!(true);
+    wildcard["policy"]["roots"] = json!(["."]);
+    let mut concrete = wildcard.clone();
+    concrete["allowed_tools"] = json!(["mcp.repo.lookup.item"]);
+    let mut disabled = agent("openai", &strict_policy());
+    disabled["middleware"] = json!({
+        "command_filter": false, "compression": false, "context_budget": false,
+        "pii": false, "cache_telemetry": false
+    });
+    let spec = json!({
+        "budget": budget(),
+        "mcp_servers": { "repo": { "transport": "stdio", "command": ["unused"] } },
+        "middleware": {
+            "command_filter": {}, "compression": {}, "cache_telemetry": {}, "pii": {},
+            "context_budget": {
+                "window_tokens": 4096, "completion_reserve": 128, "tools": ["Read", "mcp.repo.*"]
+            }
+        },
+        "agents": { "wildcard": wildcard, "sibling": agent("openai", &strict_policy()), "concrete": concrete, "disabled": disabled }
+    });
+    let (_dir, path) = write_script(&[], &spec, "");
+    let output = orno().args(["plan", &path]).assert().success();
+    let plan: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    let wildcard = &plan["agents"]["wildcard"]["middleware"]["context_budget"];
+    assert_eq!(wildcard["tools"], json!(["Read", "mcp.repo.*"]));
+    assert_eq!(wildcard["mcp_expansion_pending"], true);
+    let sibling = &plan["agents"]["sibling"]["middleware"]["context_budget"];
+    assert_eq!(sibling["tools"], json!([]));
+    assert!(sibling.get("mcp_expansion_pending").is_none());
+    assert_eq!(
+        plan["middleware"]["defaults"]["context_budget"]["tools"],
+        json!(["Read", "mcp.repo.*"])
+    );
+    assert_eq!(
+        plan["agents"]["concrete"]["middleware"]["context_budget"]["tools"],
+        json!(["mcp.repo.lookup.item"])
+    );
+    assert_eq!(plan["agents"]["disabled"]["middleware"], json!({}));
+}
+
+#[test]
+fn middleware_plan_stage_metadata_survives_masking() {
+    let spec = json!({
+        "budget": budget(),
+        "middleware": { "compression": {} },
+        "agents": { "agent": agent("openai", &strict_policy()) }
+    });
+    let (_dir, path) = write_script(&[], &spec, "");
+    let baseline = orno().args(["plan", &path]).assert().success();
+    let baseline: Value = serde_json::from_slice(&baseline.get_output().stdout).unwrap();
+    for credential in ["stage_order", "compression", "agent", "openai", "fail"] {
+        let printed = orno()
+            .env("OPENAI_API_KEY", credential)
+            .args(["plan", &path])
+            .assert()
+            .success();
+        let plan: Value = serde_json::from_slice(&printed.get_output().stdout).unwrap();
+        assert_eq!(plan, baseline);
+    }
+}
+
+fn legacy_credential_spec() -> Value {
+    let mut worker = agent("openai", &strict_policy());
+    worker["headers"] = json!({ "Authorization": "policy" });
+    worker["price"] = json!({ "input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0 });
+    worker["system"] = json!("keep ordinary text, mask stdio-canary and bearer-canary");
+    worker["model"] = json!("model-literal-token-canary");
+    worker["allowed_tools"] = json!(["mcp.repo.literal-token-canary", "mcp.repo.stdio-canary"]);
+    worker["policy"]["max_tool_calls"] = json!(2);
+    worker["policy"]["allow_mutations"] = json!(true);
+    worker["policy"]["allow_network"] = json!(true);
+    worker["policy"]["roots"] = json!(["/tmp/declared-root"]);
+    worker["output_schema"] = json!({ "type": "object", "x-stdio-canary": "stdio-canary" });
+    json!({
+        "budget": budget(),
+        "agents": { "worker": worker },
+        "commands": { "inspect": {
+            "argv": ["unused", "bound-secret-canary", "literal-token-canary", "declared-key-canary", "http-canary", "password-canary", "second-literal-canary"],
+            "env": {
+                "MODE": "read-only", "API_TOKEN": "literal-token-canary", "DECLARED": "declared-key-canary",
+                "VALUE": "bound-secret-canary", "HANDLE": { "$secret": "BOUND", "prefix": "Bearer " },
+                "TOKEN_LIMIT": "4096", "PUBLIC_COPY": "literal-token-canary", "COOKIE": "second-literal-canary",
+                "MYAPI_KEY": "ordinary-key-label"
+            }
+        } },
+        "mcp_servers": {
+            "repo": { "transport": "stdio", "command": ["unused", "--mode", "local-only"],
+                "env": { "AUTH": "stdio-canary", "SERVER_MODE": "local-only" } },
+            "remote": { "transport": "http", "url": "https://example.com", "headers": { "X-Key": "http-canary" },
+                "auth": { "kind": "basic", "user": "service", "password": "password-canary" }
+            },
+            "bearer": { "transport": "http", "url": "https://example.com",
+                "auth": { "kind": "bearer", "token": "bearer-canary" }
+            }
+        }
+    })
+}
+
+#[test]
+fn legacy_plan_keeps_configuration_visible_and_masks_credentials() {
+    let spec = legacy_credential_spec();
+    let (_dir, path) = write_script(&["BOUND", "DECLARED"], &spec, "");
+    let print = |provider_key: &str| {
+        orno()
+            .env_remove("DECLARED")
+            .env("OPENAI_API_KEY", provider_key)
+            .env("BOUND", "bound-secret-canary")
+            .args(["plan", &path])
+            .assert()
+            .success()
+            .stdout(contains("canary").not())
+    };
+    let output = print("unused-provider-value");
+    let changed_provider = print("/tmp/declared-root");
+    assert_eq!(
+        output.get_output().stdout,
+        changed_provider.get_output().stdout
+    );
+    let plan: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert!(plan.get("middleware").is_none());
+    let worker = &plan["agents"]["worker"];
+    assert!(worker.get("middleware").is_none());
+    assert_eq!(worker["price"], spec["agents"]["worker"]["price"]);
+    assert_eq!(worker["policy"]["on_parse_error"], "fail");
+    assert_eq!(worker["headers"]["Authorization"], "***");
+    assert_eq!(worker["system"], "keep ordinary text, mask *** and ***");
+    assert_eq!(worker["model"], "model-***");
+    assert_eq!(worker["output_schema"]["x-***"], "***");
+    let tools = worker["allowed_tools"].as_array().unwrap();
+    assert_ne!(tools[0], tools[1]);
+    assert_eq!(worker["policy"]["roots"], json!(["/tmp/declared-root"]));
+    assert_eq!(
+        plan["commands"]["inspect"]["argv"],
+        json!(["unused", "***", "***", "***", "***", "***", "***"])
+    );
+    assert_eq!(
+        plan["commands"]["inspect"]["env"],
+        json!({
+            "MODE": "read-only", "API_TOKEN": "***", "DECLARED": "***", "VALUE": "***",
+            "HANDLE": { "$secret": "BOUND", "prefix": "Bearer " },
+            "TOKEN_LIMIT": "4096", "PUBLIC_COPY": "***", "COOKIE": "***",
+            "MYAPI_KEY": "ordinary-key-label"
+        })
+    );
+    assert_eq!(plan["mcp_servers"]["remote"]["auth"]["kind"], "basic");
+    let repo = &plan["mcp_servers"]["repo"];
+    assert_eq!(repo["command"], json!(["unused", "--mode", "local-only"]));
+    assert_eq!(
+        repo["env"],
+        json!({ "AUTH": "***", "SERVER_MODE": "local-only" })
+    );
+}
+
+fn configured_credential_spec() -> Value {
+    let mut worker = agent("openai", &strict_policy());
+    worker["allowed_tools"] = json!(["mcp.repo.other-tool-canary", "mcp.repo.selector-canary"]);
+    worker["policy"]["max_tool_calls"] = json!(2);
+    worker["policy"]["allow_mutations"] = json!(true);
+    worker["policy"]["allow_network"] = json!(true);
+    worker["headers"] = json!({
+        "X-selector-canary": { "$secret": "BOUND", "prefix": "Bearer " },
+        "X-***": "some-header",
+        "X-***#2": "another-header"
+    });
+    worker["output_schema"] = json!({
+        "type": "object",
+        "x-selector-canary": { "type": "object", "x-nested": {
+            "selector-canary": { "$ref": "#/$defs/%73elector-canary" },
+            "plain": {
+                "$ref": "#/$defs/selector-canary",
+                "properties": { "untouched": { "type": "string" } }
+            }
+        } },
+        "x-***": "existing annotation",
+        "properties": {
+            "selector-canary": { "$ref": "#/$defs/selector-canary~1item" },
+            "***": { "type": "boolean" },
+            "***#2": { "type": "integer" },
+            "properties": { "type": "string" },
+            "indirect": { "$ref": "#/properties/%70roperties" },
+            "extension": { "$ref": "#/x-selector-canary/x-nested/%73elector-canary" },
+            "extension_plain": { "$ref": "#/x-selector-canary/x-nested/plain" }
+        },
+        "required": ["selector-canary", "***", "properties"],
+        "propertyNames": { "anyOf": [
+            { "enum": ["selector-canary", "***", "properties", "***#2", "indirect"] },
+            { "const": "selector-canary" },
+            { "$ref": "#/$defs/name-choices" },
+            { "$ref": "#/$defs/one-name" }
+        ] },
+        "dependentRequired": { "selector-canary": ["***"], "***": ["selector-canary"] },
+        "$defs": {
+            "selector-canary": { "type": "boolean" },
+            "***": { "type": "integer" },
+            "selector-canary/item": { "type": "string" },
+            "name-choices": { "enum": ["selector-canary", "***", "extension"] },
+            "one-name": { "const": "selector-canary" }
+        }
+    });
+    json!({
+        "budget": budget(),
+        "agents": { "worker": worker },
+        "commands": { "inspect": {
+            "argv": ["unused", "properties"],
+            "env": { "selector-canary": "visible", "API_TOKEN": "properties", "COOKIE": "other-tool-canary" }
+        } },
+        "mcp_servers": { "repo": { "transport": "stdio", "command": ["unused"] } },
+        "middleware": {
+            "context_budget": {
+                "window_tokens": 4096, "completion_reserve": 128, "tools": ["mcp.repo.selector-canary"]
+            }
+        }
+    })
+}
+
+fn print_configured_credential_plan() -> Value {
+    let spec = configured_credential_spec();
+    let (_dir, path) = write_script(&["BOUND"], &spec, "");
+    let output = orno()
+        .env("BOUND", "BOUND")
+        .env("OPENAI_API_KEY", "selector-canary")
+        .args(["plan", &path])
+        .assert()
+        .success()
+        .stdout(
+            contains("selector-canary")
+                .not()
+                .and(contains("other-tool-canary").not()),
+        );
+    serde_json::from_slice(&output.get_output().stdout).unwrap()
+}
+
+#[test]
+fn middleware_plan_masks_dynamic_keys_and_tool_selectors() {
+    let plan = print_configured_credential_plan();
+    let worker = &plan["agents"]["worker"];
+    let allowed = worker["allowed_tools"].as_array().unwrap();
+    assert_ne!(allowed[0], allowed[1]);
+    for tools in [
+        &worker["middleware"]["context_budget"]["tools"],
+        &plan["middleware"]["defaults"]["context_budget"]["tools"],
+    ] {
+        assert_eq!(tools, &json!([allowed[1]]));
+    }
+    let command = &plan["commands"]["inspect"];
+    assert_eq!(command["env"]["***"], "visible");
+    assert_eq!(command["argv"], json!(["unused", "***"]));
+    let headers = worker["headers"].as_object().unwrap();
+    assert_eq!(headers.len(), 3);
+    assert_eq!(headers["X-***"], "***");
+    assert_eq!(headers["X-***#2"], "***");
+    assert_eq!(
+        headers["X-***#3"],
+        json!({ "$secret": "BOUND", "prefix": "Bearer " })
+    );
+}
+
+#[test]
+fn middleware_plan_preserves_schema_name_relationships() {
+    let plan = print_configured_credential_plan();
+    let schema = &plan["agents"]["worker"]["output_schema"];
+    assert_eq!(schema["x-***"], "existing annotation");
+    let required = schema["required"].as_array().unwrap();
+    assert_eq!(&required[1], "***");
+    assert!(
+        required
+            .iter()
+            .all(|name| schema["properties"].get(name.as_str().unwrap()).is_some())
+    );
+    let renamed = required[0].as_str().unwrap();
+    let names = &schema["propertyNames"]["anyOf"];
+    assert_eq!(names[0]["enum"][0], renamed);
+    assert_eq!(names[0]["enum"][1], "***");
+    assert_eq!(names[1]["const"], renamed);
+    assert_eq!(
+        schema["$defs"]["name-choices"]["enum"],
+        json!([renamed, "***", "extension"])
+    );
+    assert_eq!(schema["$defs"]["one-name"]["const"], renamed);
+    assert_eq!(
+        schema["properties"]["extension"]["$ref"],
+        format!("#/x-***%232/x-nested/{}", renamed.replace('#', "%23"))
+    );
+    let definitions = &schema["$defs"];
+    assert_eq!(definitions[renamed]["type"], "boolean");
+    assert_eq!(definitions["***"]["type"], "integer");
+    let nested = &schema["x-***#2"]["x-nested"];
+    assert_eq!(
+        schema["properties"]["extension_plain"]["$ref"],
+        "#/x-***%232/x-nested/plain"
+    );
+    assert_eq!(nested["plain"]["properties"]["untouched"]["type"], "string");
+    for source in [renamed, "plain"] {
+        assert_eq!(
+            nested[source]["$ref"],
+            format!("#/$defs/{}", renamed.replace('#', "%23"))
+        );
+    }
+    let reference = schema["properties"][renamed]["$ref"].as_str().unwrap();
+    assert_eq!(
+        schema
+            .pointer(reference.strip_prefix('#').unwrap())
+            .unwrap()["type"],
+        "string"
+    );
+    assert_eq!(schema["properties"]["***"]["type"], "boolean");
+    assert_eq!(schema["properties"]["***#2"]["type"], "integer");
+    assert_eq!(
+        schema["properties"][required[2].as_str().unwrap()]["type"],
+        "string"
+    );
+    assert_eq!(schema["properties"]["indirect"]["$ref"], "***");
+    assert_eq!(schema["dependentRequired"][renamed], json!(["***"]));
+    assert_eq!(schema["dependentRequired"]["***"], json!([renamed]));
+}
+
+fn inspect_schema(schema: &Value, credential: &str, configured: bool) -> Value {
+    let mut worker = agent("openai", &strict_policy());
+    worker["policy"]["max_tool_calls"] = json!(1);
+    worker["headers"] = json!({ "Authorization": credential });
+    worker["output_schema"] = schema.clone();
+    let mut spec = json!({ "agents": { "worker": worker }, "budget": budget() });
+    if configured {
+        spec["middleware"] =
+            json!({ "context_budget": { "window_tokens": 4096, "completion_reserve": 128 } });
+    }
+    let (_dir, path) = write_script(&[], &spec, "");
+    let output = orno().args(["plan", &path]).assert().success();
+    let mut plan: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(plan["middleware"].is_object(), configured);
+    assert_eq!(plan["agents"]["worker"]["headers"]["Authorization"], "***");
+    plan["agents"]["worker"]["output_schema"].take()
+}
+
+#[test]
+fn plan_schema_masks_credentials_spanning_reference_tokens() {
+    let credential = "review-group/nested-entry";
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "plain": { "$ref": "#/x-review-group~1nested-entry" },
+            "encoded": { "$ref": "#/x-encoded" }
+        },
+        "x-review-group/nested-entry": { "$ref": "#/x-container/review-group/nested-entry" },
+        "x-***": { "type": "boolean" },
+        "x-encoded": { "$ref": "#/x-container/review-group/%6Eested-entry" },
+        "x-container": { "review-group": { "nested-entry": { "type": "string" } } }
+    });
+    for configured in [false, true] {
+        let plan = inspect_schema(&schema, credential, configured);
+        assert_eq!(plan["properties"]["plain"]["$ref"], "#/x-***%232");
+        assert_eq!(plan["x-***"]["type"], "boolean");
+        assert_eq!(plan["x-***#2"]["$ref"], "***");
+        assert_eq!(plan["x-encoded"]["$ref"], "***");
+        assert_eq!(plan["x-container"], schema["x-container"]);
+    }
+}
+
+#[test]
+fn plan_schema_keeps_reference_shaped_literal_data() {
+    let schema = json!({
+        "type": "object",
+        "properties": { "field": {
+            "const": { "$ref": "#/asset~2region" },
+            "default": { "$ref": "#/x-unreached" },
+            "examples": [{ "$recursiveRef": "#/asset~2region", "$dynamicRef": 1 }]
+        } },
+        "x-unreached": { "type": "credential-canary", "$ref": "#/asset~2region" }
+    });
+    for configured in [false, true] {
+        let plan = inspect_schema(&schema, "credential-canary", configured);
+        assert_eq!(plan["properties"]["field"], schema["properties"]["field"]);
+        assert_eq!(
+            plan["x-unreached"],
+            json!({ "type": "***", "$ref": "#/asset~2region" })
+        );
+    }
+}
+
+#[test]
+fn plan_schema_rewrites_reachable_self_uri_chains() {
+    let schema = json!({
+        "$id": "https://example.invalid/root.json",
+        "type": "object",
+        "allOf": [{ "$ref": "#/x-entry/0" }],
+        "x-entry": [{
+            "if": { "$ref": "root.json#/x-%73ample-credential" },
+            "then": { "$ref": "https://example.invalid/root.json#/x-sample-credential" },
+            "else": { "$recursiveRef": "https://elsewhere.invalid/root.json#/x-foreign" }
+        }],
+        "x-***": { "type": "boolean" },
+        "x-foreign": { "type": "sample-credential" },
+        "x-sample-credential": {
+            "type": "string",
+            "not": { "$ref": "#/x-entry/0" }
+        }
+    });
+    for configured in [false, true] {
+        let plan = inspect_schema(&schema, "sample-credential", configured);
+        let entry = &plan["x-entry"][0];
+        for (keyword, resource) in [
+            ("if", "root.json"),
+            ("then", "https://example.invalid/root.json"),
+        ] {
+            let reference = entry[keyword]["$ref"].as_str().unwrap();
+            assert_eq!(reference, format!("{resource}#/x-***%232"));
+            let (_, pointer) = reference.split_once('#').unwrap();
+            let pointer = pointer.replace("%23", "#");
+            let target = plan.pointer(&pointer).unwrap();
+            assert_eq!(target["type"], "string");
+            assert_eq!(target["not"]["$ref"], "#/x-entry/0");
+        }
+        assert_eq!(entry["else"], schema["x-entry"][0]["else"]);
+        assert_eq!(plan["x-foreign"]["type"], "***");
+        assert_eq!(plan["x-***"]["type"], "boolean");
+    }
+}
+
+#[test]
+fn plan_schema_rewrites_references_into_embedded_resources() {
+    let schema = json!({
+        "$id": "https://example.invalid/schema/root.json",
+        "type": "object",
+        "properties": {
+            "relative": { "$ref": "child.json#/$defs/x-%73ample-credential" },
+            "absolute": { "$ref": "https://example.invalid/schema/child.json#/$defs/x-sample-credential" }
+        },
+        "$defs": { "child": {
+            "$id": "child.json",
+            "allOf": [{ "$ref": "/schema/child.json#/$defs/x-sample-credential" }],
+            "$defs": {
+                "x-***": { "type": "boolean" },
+                "x-sample-credential": { "type": "string" },
+                "same-resource": { "$id": "", "$ref": "#/$defs/x-%73ample-credential" }
+            }
+        } }
+    });
+    for configured in [false, true] {
+        let plan = inspect_schema(&schema, "sample-credential", configured);
+        assert_eq!(
+            plan["properties"]["relative"]["$ref"],
+            "child.json#/$defs/x-***%232"
+        );
+        assert_eq!(
+            plan["properties"]["absolute"]["$ref"],
+            "https://example.invalid/schema/child.json#/$defs/x-***%232"
+        );
+        let child = &plan["$defs"]["child"];
+        assert_eq!(
+            child["allOf"][0]["$ref"],
+            "/schema/child.json#/$defs/x-***%232"
+        );
+        assert_eq!(child["$defs"]["x-***"]["type"], "boolean");
+        assert_eq!(child["$defs"]["x-***#2"]["type"], "string");
+        assert_eq!(child["$defs"]["same-resource"]["$ref"], "#/$defs/x-***%232");
+    }
+}
+
+#[test]
+fn plan_schema_masks_data_behind_inactive_keywords() {
+    let schema = json!({
+        "$id": "https://example.invalid/schema/root.json",
+        "type": "object",
+        "then": { "$ref": "child.json#/x-literal" },
+        "$defs": { "child": { "$id": "child.json", "x-literal": { "type": "sample-credential" } } }
+    });
+    let draft7 = json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "$dynamicRef": "#/x-literal",
+        "x-literal": { "type": "sample-credential" }
+    });
+    for configured in [false, true] {
+        let plan = inspect_schema(&schema, "sample-credential", configured);
+        assert_eq!(plan["$defs"]["child"]["x-literal"]["type"], "***");
+        let plan = inspect_schema(&draft7, "sample-credential", configured);
+        assert_eq!(plan["x-literal"]["type"], "***");
+        let mut inactive = schema.clone();
+        inactive["$defs"]["child"]["x-literal"]["type"] = json!("string");
+        let plan = inspect_schema(&inactive, "string", configured);
+        assert_eq!(plan["$defs"]["child"]["x-literal"]["type"], "***");
+    }
+}
+
+#[test]
+fn plan_schema_masks_content_annotations_until_referenced() {
+    for draft in ["2019-09", "2020-12"] {
+        let mut schema = json!({
+            "$schema": format!("https://json-schema.org/draft/{draft}/schema"),
+            "type": "object",
+            "contentMediaType": "application/json",
+            "contentSchema": { "type": "string", "allOf": [{ "$ref": "#/x-extra" }] },
+            "x-extra": { "type": "string" }
+        });
+        for configured in [false, true] {
+            let plan = inspect_schema(&schema, "string", configured);
+            assert_eq!(plan["contentSchema"]["type"], "***");
+            assert_eq!(plan["x-extra"]["type"], "***");
+        }
+        schema["properties"] = json!({ "active": { "$ref": "#/contentSchema" } });
+        for configured in [false, true] {
+            let plan = inspect_schema(&schema, "string", configured);
+            assert_eq!(plan["contentSchema"], schema["contentSchema"]);
+            assert_eq!(plan["x-extra"], schema["x-extra"]);
+        }
+    }
+}
+
+#[test]
+fn plan_schema_respects_legacy_ref_siblings_and_tuple_items() {
+    let schema = json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {
+            "reference": {
+                "$ref": "#/definitions/actual",
+                "type": "string",
+                "allOf": [{ "$ref": "#/x-ignored" }],
+                "if": true,
+                "then": { "$ref": "#/x-conditional" }
+            },
+            "array": { "additionalItems": { "$ref": "#/x-no-tuple" } },
+            "tuple": { "items": [{ "type": "integer" }], "additionalItems": { "$ref": "#/x-active" } }
+        },
+        "definitions": {
+            "actual": { "type": "number" },
+            "unused": { "$ref": "#/x-unused" }
+        },
+        "x-ignored": { "type": "string" },
+        "x-conditional": { "type": "string" },
+        "x-no-tuple": { "type": "string" },
+        "x-unused": { "type": "string" },
+        "x-active": { "type": "string" }
+    });
+    for configured in [false, true] {
+        let plan = inspect_schema(&schema, "string", configured);
+        assert_eq!(
+            plan["properties"]["reference"]["$ref"],
+            "#/definitions/actual"
+        );
+        assert_eq!(plan["properties"]["reference"]["type"], "***");
+        for key in ["x-ignored", "x-conditional", "x-no-tuple", "x-unused"] {
+            assert_eq!(plan[key]["type"], "***", "inactive extension {key}");
+        }
+        assert_eq!(plan["x-active"]["type"], "string");
+    }
+}
+
+#[test]
+fn plan_schema_indexes_resources_in_ignored_branches() {
+    for draft in ["04", "06", "07"] {
+        let id = if draft == "04" { "id" } else { "$id" };
+        let schema = json!({
+            "$schema": format!("http://json-schema.org/draft-{draft}/schema#"),
+            (id): "https://example.invalid/schema/root.json",
+            "type": "object",
+            "properties": {
+                "reference": {
+                    "$ref": "child.json#/definitions/entry-%72eview-canary",
+                    "allOf": [{ (id): "child.json", "definitions": {
+                        "entry-review-canary": { "type": "number" },
+                        "entry-***": { "type": "boolean" }
+                    } }]
+                },
+                "inactive": { "additionalItems": { (id): "other.json", "definitions": {
+                    "entry-review-canary": { "type": "number" }
+                } } },
+                "other": { "$ref": "other.json#/definitions/entry-review-canary" }
+            }
+        });
+        for configured in [false, true] {
+            let plan = inspect_schema(&schema, "review-canary", configured);
+            let reference = &plan["properties"]["reference"];
+            assert_eq!(reference["$ref"], "child.json#/definitions/entry-***%232");
+            assert_eq!(
+                reference["allOf"][0]["definitions"]["entry-***#2"]["type"],
+                "number"
+            );
+            assert_eq!(
+                reference["allOf"][0]["definitions"]["entry-***"]["type"],
+                "boolean"
+            );
+            assert_eq!(
+                plan["properties"]["other"]["$ref"],
+                "other.json#/definitions/entry-***%232"
+            );
+        }
+    }
+}
+
+#[test]
+fn plan_schema_preserves_referenced_resource_and_anchor_types() {
+    for draft in ["04", "06", "07"] {
+        let id = if draft == "04" { "id" } else { "$id" };
+        let schema = json!({
+            "$schema": format!("http://json-schema.org/draft-{draft}/schema#"),
+            (id): "https://example.invalid/root.json",
+            "type": "object",
+            "properties": {
+                "whole": { "$ref": "types.json" },
+                "empty_fragment": { "$ref": "other.json#" },
+                "named": { "$ref": "#text" }
+            },
+            "definitions": {
+                "whole": { (id): "types.json", "type": "string" },
+                "empty_fragment": { (id): "other.json", "type": "string" },
+                "named": { (id): "#text", "type": "string" },
+                "unused": { "type": "string" }
+            }
+        });
+        for configured in [false, true] {
+            let plan = inspect_schema(&schema, "string", configured);
+            assert_eq!(plan["properties"], schema["properties"]);
+            for target in ["whole", "empty_fragment", "named"] {
+                assert_eq!(plan["definitions"][target], schema["definitions"][target]);
+            }
+            assert_eq!(plan["definitions"]["unused"]["type"], "***");
+        }
+    }
+
+    let schema = json!({
+        "$id": "https://example.invalid/root.json",
+        "type": "object",
+        "properties": {
+            "named": { "$ref": "#text" },
+            "embedded": { "$dynamicRef": "types.json#text" }
+        },
+        "$defs": {
+            "named": { "$anchor": "text", "type": "string" },
+            "embedded": { "$id": "types.json", "$dynamicAnchor": "text", "type": "string" }
+        }
+    });
+    for configured in [false, true] {
+        let plan = inspect_schema(&schema, "string", configured);
+        assert_eq!(plan, schema);
+    }
+}
+
+#[test]
+fn plan_schema_preserves_dynamically_scoped_anchor_types() {
+    for chained in [false, true] {
+        for keyword in ["$dynamicRef", "$ref"] {
+            let reference = json!({ (keyword): "child.json#tag" });
+            let mut schema = json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "https://example.invalid/root.json",
+                "type": "object",
+                "properties": { "field": reference },
+                "$defs": {
+                    "outer": { "$dynamicAnchor": "tag", "type": "string" },
+                    "child": { "$id": "child.json", "$dynamicAnchor": "tag", "type": "number" },
+                    "unrelated": { "$id": "other.json", "$dynamicAnchor": "tag", "type": "string" }
+                }
+            });
+            if chained {
+                schema["properties"]["field"] = json!({ "$ref": "delegate.json" });
+                schema["$defs"]["delegate"] =
+                    json!({ "$id": "delegate.json", "allOf": [reference] });
+            }
+            let outer = if keyword == "$dynamicRef" {
+                "string"
+            } else {
+                "***"
+            };
+            for configured in [false, true] {
+                let plan = inspect_schema(&schema, "string", configured);
+                assert_eq!(
+                    plan["$defs"]["outer"]["type"], outer,
+                    "{keyword}, chained={chained}"
+                );
+                assert_eq!(plan["$defs"]["child"]["type"], "number");
+                assert_eq!(plan["$defs"]["unrelated"]["type"], "***");
+            }
+        }
+    }
+}
+
+#[test]
+fn plan_schema_ignores_unregistered_dynamic_anchors_in_extensions() {
+    let schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://example.invalid/root.json",
+        "type": "object",
+        "properties": { "field": { "$ref": "#/x-hidden" } },
+        "x-hidden": {
+            "$defs": { "outer": { "$dynamicAnchor": "tag", "type": "string" } },
+            "$dynamicRef": "child.json#tag"
+        },
+        "$defs": {
+            "child": { "$id": "child.json", "$dynamicAnchor": "tag", "type": "number" }
+        }
+    });
+    for configured in [false, true] {
+        let plan = inspect_schema(&schema, "string", configured);
+        assert_eq!(plan["x-hidden"]["$defs"]["outer"]["type"], "***");
+        let plan = inspect_schema(&schema, "number", configured);
+        assert_eq!(plan["$defs"]["child"]["type"], "number");
+        assert_eq!(plan["x-hidden"]["$dynamicRef"], "child.json#tag");
+    }
+}
+
+#[test]
+fn plan_schema_masks_unused_recursive_resource_types() {
+    for (keyword, outer_anchor, inner_anchor, displayed_type) in [
+        ("$recursiveRef", true, true, "***"),
+        ("$ref", true, true, "string"),
+        ("$recursiveRef", false, true, "string"),
+        ("$recursiveRef", true, false, "string"),
+    ] {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2019-09/schema",
+            "$id": "https://example.invalid/root.json",
+            "$recursiveAnchor": outer_anchor,
+            "type": "object",
+            "description": "string",
+            "properties": { "field": { "$ref": "child.json#/$defs/use" } },
+            "$defs": { "child": {
+                "$id": "child.json",
+                "$recursiveAnchor": inner_anchor,
+                "type": "string",
+                "$defs": { "use": { (keyword): "#" } }
+            } }
+        });
+        for configured in [false, true] {
+            let plan = inspect_schema(&schema, "string", configured);
+            assert_eq!(plan["$defs"]["child"]["type"], displayed_type);
+            assert_eq!(plan["description"], "***");
+            assert_eq!(plan["$defs"]["child"]["$defs"]["use"][keyword], "#");
+        }
+    }
+}
+
+#[test]
+fn plan_schema_uses_validator_scope_across_drafts() {
+    let mut schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://example.invalid/root.json",
+        "type": "object",
+        "properties": { "field": { "$ref": "middle.json#/$defs/use" } },
+        "$defs": {
+            "middle": {
+                "$id": "middle.json",
+                "$schema": "https://json-schema.org/draft/2019-09/schema",
+                "$recursiveAnchor": true,
+                "type": "array",
+                "$defs": { "use": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$dynamicRef": "delegate.json#tag"
+                } }
+            },
+            "delegate": { "$id": "delegate.json", "$dynamicAnchor": "tag", "$ref": "inner.json#/$defs/use" },
+            "inner": {
+                "$id": "inner.json",
+                "$schema": "https://json-schema.org/draft/2019-09/schema",
+                "$recursiveAnchor": true,
+                "type": "string",
+                "$defs": { "use": { "$recursiveRef": "#" } }
+            }
+        }
+    });
+    for (keyword, inner_type, middle_type) in
+        [("$dynamicRef", "string", "***"), ("$ref", "***", "array")]
+    {
+        schema["$defs"]["middle"]["$defs"]["use"] = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            (keyword): "delegate.json#tag"
+        });
+        for configured in [false, true] {
+            let plan = inspect_schema(&schema, "string", configured);
+            assert_eq!(plan["$defs"]["inner"]["type"], inner_type, "{keyword}");
+            let plan = inspect_schema(&schema, "array", configured);
+            assert_eq!(plan["$defs"]["middle"]["type"], middle_type, "{keyword}");
+        }
+    }
+}
+
+#[test]
+fn plan_schema_skips_empty_static_and_dynamic_references() {
+    for keyword in ["$ref", "$dynamicRef"] {
+        for (reference, expected_type) in [("", "***"), ("#", "string")] {
+            let schema = json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "https://example.invalid/root.json",
+                "type": "object",
+                "properties": { "field": { "$ref": "child.json#/$defs/use" } },
+                "$defs": { "child": {
+                    "$id": "child.json",
+                    "type": "string",
+                    "$defs": { "use": { (keyword): reference } }
+                } }
+            });
+            for configured in [false, true] {
+                let plan = inspect_schema(&schema, "string", configured);
+                assert_eq!(
+                    plan["$defs"]["child"]["type"], expected_type,
+                    "{keyword} {reference:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn plan_schema_rewrites_draft_four_resource_ids() {
+    let schema = json!({
+        "$schema": "http://json-schema.org/draft-04/schema#",
+        "id": "https://example.invalid/schema/root.json",
+        "type": "object",
+        "properties": { "field": { "$ref": "child.json#/definitions/x-%73ample-credential" } },
+        "definitions": { "child": {
+            "id": "child.json",
+            "definitions": {
+                "x-***": { "type": "boolean" },
+                "x-sample-credential": { "type": "string" }
+            }
+        } }
+    });
+    for configured in [false, true] {
+        let plan = inspect_schema(&schema, "sample-credential", configured);
+        assert_eq!(
+            plan["properties"]["field"]["$ref"],
+            "child.json#/definitions/x-***%232"
+        );
+        assert_eq!(
+            plan["definitions"]["child"]["definitions"]["x-***#2"]["type"],
+            "string"
+        );
+    }
+}
+
+#[test]
+fn plan_rejects_unrepresentable_budget_limits_and_invalid_rule_ids() {
+    for (middleware, path) in [
+        (
+            json!({ "context_budget": { "window_tokens": 4_294_967_296_u64, "completion_reserve": 1 } }),
+            "middleware.context_budget.window_tokens",
+        ),
+        (
+            json!({ "context_budget": { "window_tokens": 4096, "completion_reserve": 4_294_967_296_u64 } }),
+            "middleware.context_budget.completion_reserve",
+        ),
+        (
+            json!({ "pii": { "fields": [{ "id": "private invalid id", "pointer": "/x", "action": "redact" }] } }),
+            "middleware.pii.fields.0.id",
+        ),
+        (
+            json!({ "pii": { "recognizers": [{ "id": "private invalid id", "kind": "email", "action": "block" }] } }),
+            "middleware.pii.recognizers.0.id",
+        ),
+    ] {
+        let spec = json!({ "budget": budget(), "middleware": middleware });
+        let (_dir, file) = write_script(&[], &spec, "");
+        orno()
+            .args(["plan", &file])
+            .assert()
+            .failure()
+            .stderr(contains("pipeline plan validation failed"))
+            .stderr(contains("orno schema"))
+            .stderr(contains(path).not())
+            .stderr(contains("private invalid id").not());
+    }
+}
+
+#[test]
+fn middleware_declarations_are_published_in_schema_and_types() {
+    let schema = orno().arg("schema").assert().success();
+    let schema: Value = serde_json::from_slice(&schema.get_output().stdout).unwrap();
+    assert_eq!(
+        schema["properties"]["middleware"]["$ref"],
+        schema["$defs"]["AgentConfig"]["properties"]["middleware"]["$ref"]
+    );
+    assert!(schema["properties"]["middleware"]["$ref"].is_string());
+    assert_eq!(schema["$defs"]["DisabledMiddleware"]["const"], false);
+    let types = orno().arg("types").assert().success();
+    let types = std::str::from_utf8(&types.get_output().stdout).unwrap();
+    assert_eq!(types, include_str!("../src/orno.d.ts"));
+    assert_eq!(types.matches("middleware?: MiddlewareConfig").count(), 2);
+    let plugins = schema["$defs"]["MiddlewareConfig"]["properties"]
+        .as_object()
+        .unwrap();
+    for plugin in plugins.keys() {
+        assert!(types.contains(&format!("{plugin}?:")));
+    }
+    let (_, middleware_types) = types.split_once("type PrivacyAction").unwrap();
+    let (middleware_types, _) = middleware_types
+        .split_once("interface AgentConfig")
+        .unwrap();
+    let declaration = middleware_types
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("/**"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let expected = r#"
+        = "redact" | "block";
+        type PiiRecognizer =
+          | { id: string; action: PrivacyAction; kind: "email" | "luhn" }
+          | { id: string; action: PrivacyAction; kind: "regex"; pattern: string };
+        interface MiddlewareConfig {
+          command_filter?: Record<string, never> | false;
+          compression?: Record<string, never> | false;
+          context_budget?: {
+            window_tokens: number;
+            completion_reserve: number;
+            tools?: string[];
+          } | false;
+          pii?: {
+            fields?: { id: string; action: PrivacyAction; pointer: string }[];
+            recognizers?: PiiRecognizer[];
+          } | false;
+          cache_telemetry?: Record<string, never> | false;
+        }
+    "#;
+    assert_eq!(
+        declaration.split_whitespace().collect::<Vec<_>>(),
+        expected.split_whitespace().collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn run_emits_lifecycle_events() {
     let assert = orno_with_dummy_transport()
         .args(["run", "../../examples/hello/pipeline.js"])
@@ -318,7 +1301,7 @@ fn credentials_in_an_mcp_url_are_refused_without_echoing_them() {
     let stdout = String::from_utf8(output.stdout.clone()).expect("utf8");
     let stderr = String::from_utf8(output.stderr.clone()).expect("utf8");
     assert!(
-        stderr.contains("must not carry credentials"),
+        stderr.contains("pipeline plan validation failed"),
         "stderr: {stderr}"
     );
     assert!(!stdout.contains("s3cr3tv"), "stdout: {stdout}");

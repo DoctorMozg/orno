@@ -116,7 +116,7 @@ fn parse_inline_env(s: &str) -> Result<(String, String)> {
 /// Declared secrets, the API keys of the providers this pipeline uses
 /// (read from the process env) and the literal agent header values, so
 /// credentials that were never declared as secrets are still redacted.
-pub(super) fn redaction_values(
+pub(crate) fn redaction_values(
     spec: &PipelineSpec,
     secrets: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {

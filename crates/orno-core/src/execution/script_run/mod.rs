@@ -12,30 +12,34 @@
 mod call;
 mod tape;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::task::{Id, JoinError, JoinSet};
 use tracing::instrument;
+use tracing::instrument::WithSubscriber;
 
 use super::RunnerConfig;
 use crate::agent::BudgetScope;
 use crate::error::ScriptError;
-use crate::events::redactor::Keep;
 use crate::events::{
     BudgetKind, CallMetadata, Event, EventSink, NodeFailure, Redactor, RunFailure,
+    truncate_excerpt, truncate_tail,
 };
+use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 use crate::node::NodeRegistry;
+use crate::node::worktree::with_worktree_privacy;
 use crate::pipeline::PipelineSpec;
-use crate::script::{HostCall, HostKind, RunParams, ScriptEvent, ScriptVm};
+use crate::script::{HostCall, HostKind, RunParams, ScriptEvent, ScriptVm, Thrown};
 use call::{CallEnv, CallOutput};
-use tape::Decision;
 pub use tape::{
     CallEntry, CallResult, CallUsage, OnMiss, ReplayTape, ScriptRef, ScriptTape,
     TAPE_FORMAT_VERSION, TapeHeader, TapePhase, TapeRecorder, digest_of, masked_secrets,
 };
+use tape::{Decision, OrderedCall, Publication};
 
 /// Lines of the JS stack kept on `RunFinished.error`.
 const STACK_TAIL_LINES: usize = 8;
@@ -105,6 +109,7 @@ impl ScriptRunner {
     /// aborts the script and every call in flight.
     #[instrument(skip(self, vm, inputs), fields(pipeline.run_id = %inputs.run_id))]
     pub async fn run(&self, vm: &ScriptVm, inputs: ScriptRunInputs) -> ScriptRunOutcome {
+        vm.admit_console(&inputs.spec, &self.redactor);
         self.sink
             .record(Event::RunStarted {
                 run_id: inputs.run_id.clone(),
@@ -120,11 +125,25 @@ impl ScriptRunner {
             tracing::info!(unused, "the recording holds calls this run did not make");
         }
 
-        let mut outcome = self.outcome_of(end, driver.failed);
-        // Replay has no worktree executor, so it neither creates nor cleans.
-        if let Some(worktrees) = self.registry.get("worktree") {
-            outcome.kept_worktrees = worktrees.end_run(&inputs.run_id, outcome.ok).await;
-        }
+        let defaults = inputs.spec.middleware.resolve(None);
+        let metadata_only = defaults.pii.is_none()
+            && inputs.spec.agents.values().any(|agent| {
+                inputs
+                    .spec
+                    .middleware
+                    .resolve(Some(&agent.middleware))
+                    .pii
+                    .is_some()
+            });
+        let mut outcome = self.outcome_of(end, driver.failed, &defaults, metadata_only);
+        outcome.kept_worktrees = self
+            .finish_worktrees(
+                &inputs.run_id,
+                outcome.ok,
+                &defaults,
+                driver.refused_worktrees,
+            )
+            .await;
         tracing::info!(
             ok = outcome.ok,
             failed_nodes = outcome.failed_nodes.len(),
@@ -144,7 +163,45 @@ impl ScriptRunner {
         outcome
     }
 
-    fn outcome_of(&self, end: End, failed_nodes: Vec<String>) -> ScriptRunOutcome {
+    async fn finish_worktrees(
+        &self,
+        run_id: &str,
+        run_ok: bool,
+        policy: &ResolvedMiddleware,
+        refused: HashSet<String>,
+    ) -> Vec<String> {
+        // Offline replay has no worktree executor.
+        let Some(worktrees) = self.registry.get("worktree") else {
+            return Vec::new();
+        };
+        let cleanup = with_worktree_privacy(
+            &self.redactor,
+            policy,
+            refused,
+            worktrees.end_run(run_id, run_ok),
+        );
+        let paths = if policy.pii.is_some() || !self.redactor.is_noop() {
+            cleanup.with_subscriber(tracing::Dispatch::none()).await
+        } else {
+            cleanup.await
+        };
+        let mut details = json!({ "kept_worktrees": paths });
+        if !self
+            .redactor
+            .protect_json(&mut details, policy, Boundary::Content)
+        {
+            return Vec::new();
+        }
+        serde_json::from_value(details["kept_worktrees"].take()).unwrap_or_default()
+    }
+
+    fn outcome_of(
+        &self,
+        end: End,
+        failed_nodes: Vec<String>,
+        defaults: &ResolvedMiddleware,
+        metadata_only: bool,
+    ) -> ScriptRunOutcome {
         let failure = |error| ScriptRunOutcome {
             ok: false,
             failed_nodes: failed_nodes.clone(),
@@ -153,9 +210,15 @@ impl ScriptRunner {
             kept_worktrees: Vec::new(),
         };
         match end {
-            End::Script(Ok(mut output)) => {
-                if let Some(value) = output.as_mut() {
-                    self.redactor.redact_json(value);
+            End::Script(Ok(mut output), _) => {
+                if let Some(value) = output.as_mut()
+                    && !self
+                        .redactor
+                        .protect_json(value, defaults, Boundary::Content)
+                {
+                    return failure(RunFailure::InvalidOutput {
+                        reason: "run output blocked by privacy policy".to_string(),
+                    });
                 }
                 ScriptRunOutcome {
                     ok: true,
@@ -165,55 +228,154 @@ impl ScriptRunner {
                     kept_worktrees: Vec::new(),
                 }
             },
-            End::Script(Err(error)) => failure(self.script_failure(error)),
+            End::Script(Err(error), thrown) => {
+                failure(self.script_failure(error, thrown, defaults, metadata_only))
+            },
             End::Breach(budget_kind) => failure(RunFailure::BudgetExceeded { budget_kind }),
-            End::Internal(message) => failure(RunFailure::Internal { message }),
-            End::ReplayMiss { node_id, reason } => {
+            End::Internal(message) => failure(RunFailure::Internal {
+                message: self.protect_diagnostic(message, defaults, metadata_only),
+            }),
+            End::ReplayMiss(ReplayMiss { node_id, reason }) => {
                 failure(RunFailure::ReplayMiss { node_id, reason })
             },
         }
     }
 
-    fn script_failure(&self, error: ScriptError) -> RunFailure {
-        let max = self.config.max_output_bytes;
+    fn script_failure(
+        &self,
+        error: ScriptError,
+        thrown: Option<Thrown>,
+        defaults: &ResolvedMiddleware,
+        metadata_only: bool,
+    ) -> RunFailure {
         match error {
-            ScriptError::Exception { message, stack } => RunFailure::Exception {
-                message: self.redactor.redact_bounded(&message, max, Keep::Head),
-                stack_tail: self
-                    .redactor
-                    .redact_bounded(&stack_tail(&stack), max, Keep::Tail),
-            },
+            ScriptError::Exception { message, stack } => self.exception(
+                ScriptException {
+                    message,
+                    stack,
+                    thrown,
+                },
+                defaults,
+                metadata_only,
+            ),
             ScriptError::Timeout { .. } => RunFailure::BudgetExceeded {
                 budget_kind: BudgetKind::WallClock,
             },
             ScriptError::MemoryLimit { limit_bytes } => RunFailure::MemoryLimit {
                 limit_bytes: limit_bytes as u64,
             },
-            ScriptError::RunResult { reason } => RunFailure::InvalidOutput { reason },
+            ScriptError::RunResult { reason } => RunFailure::InvalidOutput {
+                reason: self.protect_diagnostic(reason, defaults, metadata_only),
+            },
             other => RunFailure::Internal {
-                message: other.to_string(),
+                message: self.protect_diagnostic(other.to_string(), defaults, metadata_only),
             },
         }
     }
+
+    fn exception(
+        &self,
+        exception: ScriptException,
+        defaults: &ResolvedMiddleware,
+        metadata_only: bool,
+    ) -> RunFailure {
+        let omitted = || RunFailure::Exception {
+            message: "script exception details omitted by privacy policy".into(),
+            stack_tail: String::new(),
+        };
+        if metadata_only {
+            return omitted();
+        }
+        let ScriptException {
+            mut message,
+            stack,
+            thrown,
+        } = exception;
+        if defaults.pii.is_some() {
+            let (structured, prefix) = match thrown {
+                Some(Thrown::Opaque) => return omitted(),
+                Some(Thrown::Json(value)) => (Some(value), "thrown non-error value: "),
+                None => (
+                    serde_json::from_str::<Value>(&message)
+                        .ok()
+                        .filter(|value| value.is_array() || value.is_object()),
+                    "",
+                ),
+            };
+            if let Some(mut value) = structured {
+                if !self
+                    .redactor
+                    .protect_json(&mut value, defaults, Boundary::Content)
+                {
+                    return omitted();
+                }
+                message = format!("{prefix}{value}");
+            }
+        }
+        let mut detail = json!({ "message": message, "stack": stack });
+        if !self
+            .redactor
+            .protect_json(&mut detail, defaults, Boundary::Content)
+        {
+            return omitted();
+        }
+        let cap = self.config.max_output_bytes;
+        RunFailure::Exception {
+            message: truncate_excerpt(detail["message"].as_str().unwrap_or_default(), cap),
+            stack_tail: truncate_tail(
+                &stack_tail(detail["stack"].as_str().unwrap_or_default()),
+                cap,
+            ),
+        }
+    }
+
+    fn protect_diagnostic(
+        &self,
+        message: String,
+        defaults: &ResolvedMiddleware,
+        metadata_only: bool,
+    ) -> String {
+        let mut value = Value::String(message);
+        if !metadata_only
+            && self
+                .redactor
+                .protect_json(&mut value, defaults, Boundary::Content)
+            && let Value::String(allowed) = value
+        {
+            return truncate_excerpt(&allowed, self.config.max_output_bytes);
+        }
+        "script diagnostic details omitted by privacy policy".into()
+    }
+}
+
+struct ScriptException {
+    message: String,
+    stack: String,
+    thrown: Option<Thrown>,
+}
+
+struct ReplayMiss {
+    node_id: String,
+    reason: String,
 }
 
 /// How the driving loop ended.
 enum End {
-    Script(Result<Option<Value>, ScriptError>),
+    Script(Result<Option<Value>, ScriptError>, Option<Thrown>),
     Breach(BudgetKind),
     Internal(String),
-    ReplayMiss { node_id: String, reason: String },
+    ReplayMiss(ReplayMiss),
 }
 
 impl End {
     /// Why calls still in flight were cut off.
     fn reason(&self) -> String {
         match self {
-            Self::Script(Ok(_)) => "run() returned while the call was in flight".to_string(),
-            Self::Script(Err(_)) => "run() ended with an error".to_string(),
+            Self::Script(Ok(_), _) => "run() returned while the call was in flight".to_string(),
+            Self::Script(Err(_), _) => "run() ended with an error".to_string(),
             Self::Breach(kind) => format!("the run's {kind} budget was exceeded"),
             Self::Internal(_) => "the run failed internally".to_string(),
-            Self::ReplayMiss { .. } => "the recording could not answer a call".to_string(),
+            Self::ReplayMiss(_) => "the recording could not answer a call".to_string(),
         }
     }
 }
@@ -225,10 +387,22 @@ fn stack_tail(stack: &str) -> String {
 }
 
 /// A call whose task is running.
+#[derive(Clone)]
 struct Running {
     node_id: String,
     kind: HostKind,
     metadata: CallMetadata,
+    request_hash: String,
+    /// Keep the agent's ledger alive even if joining its task returns no output.
+    call_budget: Option<Arc<BudgetScope>>,
+}
+
+struct CallStart {
+    running: Running,
+    decision: Decision,
+    policy: ResolvedMiddleware,
+    prepared_prompt: Option<Result<String, NodeFailure>>,
+    identity_blocked: bool,
 }
 
 /// The mutable state of one run: queue, running tasks, counters.
@@ -249,7 +423,10 @@ struct Driver<'a> {
     tasks: JoinSet<(HostCall, CallOutput)>,
     running: HashMap<Id, Running>,
     failed: Vec<String>,
+    refused_worktrees: HashSet<String>,
     replay: Option<ReplayTape>,
+    publications: VecDeque<Publication>,
+    ordered_calls: HashMap<String, OrderedCall>,
 }
 
 impl<'a> Driver<'a> {
@@ -272,6 +449,10 @@ impl<'a> Driver<'a> {
             plan_value: inputs.plan_value.clone(),
             recorder: inputs.tape.recorder.clone(),
         });
+        let mut replay = inputs.tape.replay.clone();
+        let publications = replay
+            .as_mut()
+            .map_or_else(VecDeque::new, ReplayTape::take_publications);
         Self {
             runner,
             env,
@@ -288,7 +469,10 @@ impl<'a> Driver<'a> {
             tasks: JoinSet::new(),
             running: HashMap::new(),
             failed: Vec::new(),
-            replay: inputs.tape.replay.clone(),
+            refused_worktrees: HashSet::new(),
+            replay,
+            publications,
+            ordered_calls: HashMap::new(),
         }
     }
 
@@ -327,15 +511,19 @@ impl<'a> Driver<'a> {
                         return end;
                     }
                 },
-                event = script.next() => match event {
-                    Some(ScriptEvent::Call(call)) => {
-                        if let Some(kind) = self.admit(call) {
-                            script.abort();
-                            return End::Breach(kind);
+                event = script.next_with_throw() => {
+                    let Some(event) = event else {
+                        return End::Internal("the script VM stopped unexpectedly".to_string());
+                    };
+                    match event.event {
+                        ScriptEvent::Call(call) => {
+                            if let Some(kind) = self.admit(call) {
+                                script.abort();
+                                return End::Breach(kind);
+                            }
                         }
-                    },
-                    Some(ScriptEvent::Finished(result)) => return End::Script(result),
-                    None => return End::Internal("the script VM stopped unexpectedly".to_string()),
+                        ScriptEvent::Finished(result) => return End::Script(result, event.thrown),
+                    }
                 },
             }
         }
@@ -369,66 +557,59 @@ impl<'a> Driver<'a> {
         None
     }
 
-    /// Start queued calls while there is room. Starting in queue order,
-    /// here and nowhere else, keeps `node_started` in JS call order and
-    /// makes the replay decision for each call in that same order.
-    /// `Some` when a replay cannot answer a call.
-    ///
-    /// A replayed call settles right here instead of on a task, so replayed
-    /// calls never interleave: each call's events are one block, in call
-    /// order, however the recording was interleaved.
+    /// Start queued calls in JS call order. Legacy and resume hits settle as
+    /// call blocks, while strict replay can use the recording's publications.
     async fn start_ready(&mut self) -> Option<End> {
+        if let Some(end) = self.replay_ready().await {
+            return Some(end);
+        }
         while self.tasks.len() < self.max_parallel
             && let Some(call) = self.pending.pop_front()
         {
-            let node_id = call.node_id();
-            let kind = call.kind;
-            let hash = self.env.request_hash(&call);
-            let (offline, decision) = match self.replay.as_mut() {
-                Some(tape) => (tape.is_offline(), tape.decide(&node_id, &hash)),
-                None => (false, Decision::Live),
+            let CallStart {
+                running,
+                decision,
+                policy,
+                prepared_prompt,
+                identity_blocked,
+            } = match self.prepare_call(&call, None) {
+                Ok(start) => start,
+                Err(miss) => return Some(End::ReplayMiss(miss)),
             };
-            if let Decision::Miss(reason) = decision {
-                return Some(End::ReplayMiss { node_id, reason });
+            if identity_blocked {
+                // Cleanup must honor this refusal even if its task is cancelled before it runs.
+                self.retain_refused_worktree(&call, Some(&NodeFailure::PrivacyBlocked));
             }
-            tracing::debug!(
-                node.id = %node_id,
-                node.kind = kind.as_str(),
-                call.hash = %hash,
-                replayed = matches!(decision, Decision::Replay(_)),
-                "host call starting"
-            );
-            // Resume uses the current labels so editing them keeps cached results usable.
-            let metadata = match &decision {
-                Decision::Replay(entry) if offline => entry.metadata.clone(),
-                _ => self.env.scrub_metadata(&call.metadata),
-            };
-            self.runner
-                .sink
-                .record(Event::NodeStarted {
-                    run_id: self.run_id.clone(),
-                    node_id: node_id.clone(),
-                    node_kind: kind.as_str().to_string(),
-                    metadata: metadata.clone(),
-                })
-                .await;
-            let running = Running {
-                node_id: node_id.clone(),
-                kind,
-                metadata: metadata.clone(),
-            };
+            self.start_node(&running).await;
             if let Decision::Replay(entry) = decision {
-                let output = self.env.replay(&entry).await;
-                self.env.record(node_id, hash, metadata, &output);
+                let Some(output) = CallOutput::from_entry(&entry) else {
+                    return Some(End::Internal(
+                        "call-block replay has no recorded reply".into(),
+                    ));
+                };
+                self.env.replay(&entry).await;
+                if self.env.recorder.is_some() && !self.env.records_order() {
+                    self.env.record(&running, &output);
+                }
                 if let Some(end) = self.settle(&running, call, output).await {
                     return Some(end);
                 }
                 continue;
             }
             let env = Arc::clone(&self.env);
+            let legacy_recording =
+                (env.recorder.is_some() && !env.records_order()).then(|| running.clone());
+            let call_budget = running.call_budget.clone();
             let handle = self.tasks.spawn(async move {
-                let output = env.execute(&call).await;
-                env.record(node_id, hash, metadata, &output);
+                let output = if identity_blocked {
+                    CallOutput::rejected(NodeFailure::PrivacyBlocked)
+                } else {
+                    env.execute(&call, &policy, prepared_prompt, call_budget)
+                        .await
+                };
+                if let Some(recording) = legacy_recording {
+                    env.record(&recording, &output);
+                }
                 (call, output)
             });
             self.running.insert(handle.id(), running);
@@ -436,8 +617,111 @@ impl<'a> Driver<'a> {
         None
     }
 
-    /// Record a finished call and answer the script. `Some` when the call
-    /// pushed the run over a budget; the script is then never answered.
+    fn prepare_call(
+        &mut self,
+        call: &HostCall,
+        ordered_node: Option<&str>,
+    ) -> Result<CallStart, ReplayMiss> {
+        let policy = self.env.policy(call);
+        let mut node_id = call.node_id();
+        let identity_blocked = self.identity_blocked(call, &node_id, &policy, ordered_node);
+        let prepared_prompt = if identity_blocked {
+            node_id = call.identity_refusal_id();
+            None
+        } else {
+            self.env.prepare_agent_input(call, &policy)
+        };
+        let mut request_hash = self.env.request_hash(call, prepared_prompt.as_ref());
+        if identity_blocked {
+            // A refusal must never match an older recording of a live dispatch.
+            request_hash = blake3::Hasher::new_derive_key("orno host identity refusal v1")
+                .update(request_hash.as_bytes())
+                .finalize()
+                .to_hex()
+                .to_string();
+        }
+        let (offline, decision) = match self.replay.as_mut() {
+            Some(tape) => (
+                tape.is_offline(),
+                tape.decide(&node_id, &request_hash, ordered_node),
+            ),
+            None => (false, Decision::Live),
+        };
+        if let Decision::Miss(reason) = decision {
+            return Err(ReplayMiss { node_id, reason });
+        }
+        tracing::debug!(
+            node.id = %node_id,
+            node.kind = call.kind.as_str(),
+            call.hash = %request_hash,
+            replayed = matches!(decision, Decision::Replay(_)),
+            "host call starting"
+        );
+        // Resume uses the current labels so editing them keeps cached results usable.
+        let metadata = match &decision {
+            _ if identity_blocked => CallMetadata::default(),
+            Decision::Replay(entry) if offline => entry.metadata.clone(),
+            _ => self.env.scrub_metadata(&call.metadata, &policy),
+        };
+        let call_budget = (!identity_blocked
+            && call.kind == HostKind::Agent
+            && matches!(decision, Decision::Live))
+        .then(|| BudgetScope::new(0, None, 0, Some(Arc::clone(&self.budget))));
+        let running = Running {
+            node_id,
+            kind: call.kind,
+            metadata,
+            request_hash,
+            call_budget,
+        };
+        Ok(CallStart {
+            running,
+            decision,
+            policy,
+            prepared_prompt,
+            identity_blocked,
+        })
+    }
+
+    fn identity_blocked(
+        &self,
+        call: &HostCall,
+        node_id: &str,
+        policy: &ResolvedMiddleware,
+        ordered_node: Option<&str>,
+    ) -> bool {
+        let blocked = |value: &str| {
+            if policy.pii.is_none() {
+                return self.env.redactor.redact(value) != value;
+            }
+            let decision = privacy::apply(
+                Payload::Text(&mut value.to_owned()),
+                Boundary::Identity,
+                policy,
+                Some(&self.env.redactor),
+            );
+            matches!(decision.disposition, Disposition::Blocked(_))
+        };
+        [call.name.as_str(), node_id].into_iter().any(blocked)
+            || self.replay.as_ref().is_some_and(|tape| match ordered_node {
+                Some(recorded) => tape.has_identity_refusal(recorded),
+                None => tape.has_identity_refusal(&call.identity_refusal_id()),
+            })
+    }
+
+    async fn start_node(&self, running: &Running) {
+        self.runner
+            .sink
+            .record(Event::NodeStarted {
+                run_id: self.run_id.clone(),
+                node_id: running.node_id.clone(),
+                node_kind: running.kind.as_str().to_string(),
+                metadata: running.metadata.clone(),
+            })
+            .await;
+    }
+
+    /// Publish a finished call and answer the script if the run is within budget.
     async fn complete(
         &mut self,
         joined: Result<(Id, (HostCall, CallOutput)), JoinError>,
@@ -464,15 +748,38 @@ impl<'a> Driver<'a> {
         call: HostCall,
         output: CallOutput,
     ) -> Option<End> {
+        self.retain_refused_worktree(&call, output.failure.as_ref());
         self.finish_node(running, output.failure.as_ref()).await;
-        if let Some(kind) = self.budget.over_limit() {
-            return Some(End::Breach(kind));
+        if let Some(budget_kind) = self.budget.over_limit() {
+            if self.env.records_order() {
+                // In-flight siblings may already have charged the run. Preserve
+                // this decision even if their usage is published later.
+                self.env.record_result(
+                    running,
+                    output.failure.as_ref(),
+                    CallResult::BudgetExceeded { budget_kind },
+                    output.usage,
+                );
+            }
+            return Some(End::Breach(budget_kind));
+        }
+        if self.env.records_order() {
+            self.env.record(running, &output);
         }
         match output.js {
             Ok(value) => call.resolve(&value),
             Err(detail) => call.reject(&detail),
         }
         None
+    }
+
+    fn retain_refused_worktree(&mut self, call: &HostCall, failure: Option<&NodeFailure>) {
+        if call.kind == HostKind::Worktree
+            && matches!(failure, Some(NodeFailure::PrivacyBlocked))
+            && let Some(name) = call.payload["name"].as_str()
+        {
+            self.refused_worktrees.insert(name.to_string());
+        }
     }
 
     async fn finish_node(&mut self, running: &Running, failure: Option<&NodeFailure>) {
@@ -492,14 +799,31 @@ impl<'a> Driver<'a> {
             .await;
     }
 
+    async fn finish_unsettled(
+        &mut self,
+        running: &Running,
+        failure: Option<&NodeFailure>,
+        result: CallResult,
+        usage: CallUsage,
+    ) {
+        self.finish_node(running, failure).await;
+        if self.env.records_order() {
+            self.env.record_result(running, failure, result, usage);
+        }
+    }
+
     /// Abort whatever is still running, so every `node_started` gets its
     /// `node_finished`. A call that finished at the same moment keeps its
     /// own outcome.
     async fn cancel_in_flight(&mut self, reason: &str) {
+        self.cancel_ordered(reason).await;
         self.tasks.abort_all();
         while let Some(joined) = self.tasks.join_next_with_id().await {
-            let (id, own_failure) = match joined {
-                Ok((id, (_, output))) => (id, output.failure),
+            let (id, failure) = match joined {
+                Ok((id, (call, output))) => {
+                    self.retain_refused_worktree(&call, output.failure.as_ref());
+                    (id, output.failure)
+                },
                 Err(error) => (
                     error.id(),
                     Some(NodeFailure::Cancelled {
@@ -508,7 +832,9 @@ impl<'a> Driver<'a> {
                 ),
             };
             if let Some(running) = self.running.remove(&id) {
-                self.finish_node(&running, own_failure.as_ref()).await;
+                let usage = call::usage_of(running.call_budget.as_deref());
+                self.finish_unsettled(&running, failure.as_ref(), CallResult::Unsettled, usage)
+                    .await;
             }
         }
     }

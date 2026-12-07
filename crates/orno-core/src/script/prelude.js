@@ -2,17 +2,122 @@
 // timers, fs or process, so this pins the sources of nondeterminism, wires
 // console to the host log, and builds the ctx the pipeline's plan() and run()
 // receive.
-(host, cfg) => {
-  const show = (v) => {
-    if (typeof v === "string") return v;
+(host, cfg, isProxy) => {
+  const stringify = JSON.stringify;
+  const apply = Reflect.apply;
+  const builtinString = String;
+  const isWellFormed = Function.call.bind(String.prototype.isWellFormed);
+  const { create, getOwnPropertyDescriptor, getOwnPropertyNames, getPrototypeOf, hasOwn, keys, setPrototypeOf } = Object;
+  const objectPrototype = Object.prototype;
+  const arrayPrototype = Array.prototype;
+  const isArray = Array.isArray;
+  const Ancestors = Set;
+  const hasAncestor = Function.call.bind(Set.prototype.has);
+  const addAncestor = Function.call.bind(Set.prototype.add);
+  const deleteAncestor = Function.call.bind(Set.prototype.delete);
+  const opaqueSnapshot = Symbol();
+
+  const isArrayIndex = (key) => `${key >>> 0}` === key && (key >>> 0) < 0xffffffff;
+  const hasArrayIndex = (prototype) => {
+    const names = getOwnPropertyNames(prototype);
+    for (let i = 0; i < names.length; i++) {
+      if (isArrayIndex(names[i])) return true;
+    }
+    return false;
+  };
+
+  const plainSnapshot = (value, ancestors) => {
+    const type = typeof value;
+    // Stringify can call toJSON even on function and BigInt leaves.
+    if (type === "function" || type === "bigint") throw opaqueSnapshot;
+    if (value === null || typeof value !== "object") return value;
+    if (isProxy(value)) throw opaqueSnapshot;
+    const array = isArray(value);
+    const prototype = getPrototypeOf(value);
+    if ((array ? prototype !== arrayPrototype : prototype !== objectPrototype && prototype !== null) ||
+        getOwnPropertyDescriptor(value, "toJSON") || getOwnPropertyDescriptor(objectPrototype, "toJSON") ||
+        (array && getOwnPropertyDescriptor(arrayPrototype, "toJSON")) || hasAncestor(ancestors, value)) {
+      throw opaqueSnapshot;
+    }
+    addAncestor(ancestors, value);
+    const copy = array ? setPrototypeOf([], null) : create(null);
+    if (array) copy.length = getOwnPropertyDescriptor(value, "length").value;
+    const names = keys(value);
+    for (let i = 0; i < names.length; i++) {
+      const key = names[i];
+      const property = getOwnPropertyDescriptor(value, key);
+      if (!property || !hasOwn(property, "value") ||
+          (array && !(isArrayIndex(key) && (key >>> 0) < copy.length))) {
+        throw opaqueSnapshot;
+      }
+      copy[key] = plainSnapshot(property.value, ancestors);
+    }
+    deleteAncestor(ancestors, value);
+    return copy;
+  };
+
+  const jsonSnapshot = (jsonObject, serializer, value) => {
+    if (serializer !== stringify) {
+      return { json: apply(serializer, jsonObject, [value]), inspectable: false };
+    }
+    let plain;
     try {
-      const json = JSON.stringify(v);
-      return json === undefined ? String(v) : json;
+      const copy = plainSnapshot(value, new Ancestors());
+      // QuickJS stringify uses an internal Array stack for compound values.
+      // Indexed properties on its prototype chain may run inherited setters.
+      if (copy === null || typeof copy !== "object" ||
+          (getPrototypeOf(arrayPrototype) === objectPrototype &&
+           !hasArrayIndex(arrayPrototype) && !hasArrayIndex(objectPrototype))) {
+        plain = stringify(copy);
+      }
     } catch {
-      return String(v);
+      // Protected consumers must not inspect a replacement produced by user code.
+    }
+    const json = apply(serializer, jsonObject, [value]);
+    return { json, inspectable: json !== undefined && json === plain };
+  };
+
+  const snapshot = (v) => {
+    if (typeof v === "string") return { kind: "text", value: v };
+    try {
+      const jsonObject = JSON;
+      const { json, inspectable } = jsonSnapshot(jsonObject, jsonObject.stringify, v);
+      if (json !== undefined) {
+        return { kind: inspectable ? "json" : "opaque", value: json };
+      }
+      return { kind: "opaque", value: String(v) };
+    } catch {
+      // Legacy rendering retries conversion if the first String call threw.
+      return { kind: "opaque", value: String(v) };
     }
   };
-  const logger = (level) => (...args) => host.log(level, args.map(show).join(" "));
+
+  // Keep deferred snapshots in the VM heap so they count toward its memory limit.
+  let pendingConsole = setPrototypeOf([], null);
+  const logger = (level) => (...args) => {
+    // The legacy map finishes rendering every argument before join coerces any result.
+    const snapshots = setPrototypeOf([], null);
+    for (let i = 0; i < args.length; i++) snapshots[i] = snapshot(args[i]);
+    let record = "[";
+    for (let i = 0; i < snapshots.length; i++) {
+      const { kind, value } = snapshots[i];
+      const text = `${value ?? ""}`;
+      if (i > 0) record += ",";
+      // Keep an unpaired surrogate from invalidating the entire Rust record.
+      record += isWellFormed(text) ? `{"${kind}":${stringify(text)}}` : '"invalid_utf16"';
+    }
+    record += "]";
+    if (pendingConsole) pendingConsole[pendingConsole.length] = [level, record];
+    else host.log(level, record);
+  };
+  const flushConsole = () => {
+    const records = pendingConsole;
+    pendingConsole = undefined;
+    for (let i = 0; i < records.length; i++) {
+      const record = records[i];
+      host.log(record[0], record[1]);
+    }
+  };
   globalThis.console = Object.freeze({
     log: logger("log"),
     info: logger("info"),
@@ -51,10 +156,11 @@
   };
 
   const hex8 = () => Math.floor(rand() * 4294967296).toString(16).padStart(8, "0");
+  const fenceTag = () => `untrusted-${hex8()}${hex8()}`;
+  const fenceWithTag = (text, tag) => `<${tag}>\n${text}\n</${tag}>`;
   host.fence = (text) => {
     if (typeof text !== "string") throw new TypeError("fence(text) needs a string");
-    const nonce = hex8() + hex8();
-    return `<untrusted-${nonce}>\n${text}\n</untrusted-${nonce}>`;
+    return fenceWithTag(text, fenceTag());
   };
 
   const makeCtx = (env, runId) => {
@@ -123,14 +229,14 @@
   const pending = new Map();
   const seqByName = new Map();
   let nextCall = 0;
-  const dispatch = (kind, name, payload, { phase, label }) =>
+  const dispatch = (kind, name, payload, { phase, label }, inputJson) =>
     new Promise((resolve, reject) => {
       const seq = (seqByName.get(name) ?? 0) + 1;
       seqByName.set(name, seq);
       const id = ++nextCall;
       pending.set(id, { resolve, reject });
       try {
-        host.dispatch(id, kind, name, seq, JSON.stringify({ payload, phase, label }));
+        host.dispatch(id, kind, name, seq, JSON.stringify({ payload, phase, label }), inputJson);
       } catch (e) {
         pending.delete(id);
         reject(e);
@@ -161,13 +267,22 @@
     if (typeof prompt !== "string") throw new TypeError(`${where}: prompt must be a string`);
     const o = checkOpts(where, opts, ["input", "timeout_secs", "workspace"]);
     const workspace = checkWorkspace(where, o.workspace);
+    let inputJson;
     let text = prompt;
     if (o.input !== undefined) {
-      const json = JSON.stringify(o.input);
+      // Resolve the serializer before the second input read, like JSON.stringify(o.input).
+      const jsonObject = JSON;
+      const { json, inspectable } = jsonSnapshot(jsonObject, jsonObject.stringify, o.input);
       if (json === undefined) throw new TypeError(`${where}: input is not JSON-serializable`);
-      text = `${prompt}\n\n${host.fence(json)}`;
+      if (typeof json !== "string") throw new TypeError("fence(text) needs a string");
+      const tag = fenceTag();
+      // Serialization hooks see the same fenced prompt as in the legacy payload.
+      text = `${prompt}\n\n${fenceWithTag(json, tag)}`;
+      inputJson = `{"json":${stringify(json)},"inspectable":${inspectable},"tag":${stringify(tag)},"prompt":${stringify(prompt)}}`;
     }
-    return dispatch("agent", name, { prompt: text, timeout_secs: o.timeout_secs, workspace }, o);
+    // Input serialization can change an option before dispatch.
+    const payload = { prompt: text, timeout_secs: o.timeout_secs, workspace };
+    return dispatch("agent", name, payload, o, inputJson);
   };
 
   const cmdCall = (name) => async (args, opts) => {
@@ -242,11 +357,34 @@
   };
 
   const describe = (error) => {
-    if (error instanceof Error) {
-      const message = error.name === "Error" ? error.message : `${error.name}: ${error.message}`;
-      return { message, stack: String(error.stack ?? "") };
+    try {
+      if (error instanceof Error) {
+        const name = error.name;
+        const label = name === "Error" ? name : error.name;
+        const prefix = name === "Error" ? "" : `${label}: `;
+        const message = error.message;
+        const detail = name === "Error" ? message : `${prefix}${message}`;
+        // Keep the original String lookup before the potentially observable stack read.
+        const asString = String;
+        const stack = error.stack;
+        const stackText = asString(stack ?? "");
+        return {
+          message: detail,
+          stack: stackText,
+          opaque_throw: asString !== builtinString || isProxy(error) || typeof name !== "string" || typeof label !== "string" ||
+            typeof message !== "string" || (stack != null && typeof stack !== "string"),
+        };
+      }
+      const { kind, value } = snapshot(error);
+      return {
+        message: `thrown non-error value: ${value}`,
+        stack: "",
+        thrown_json: kind === "json" ? value : undefined,
+        opaque_throw: kind === "opaque",
+      };
+    } catch {
+      return { message: "unprintable exception", stack: "", opaque_throw: true };
     }
-    return { message: `thrown non-error value: ${show(error)}`, stack: "" };
   };
 
   const finish = (value) => {
@@ -272,5 +410,5 @@
   };
   const takeOutcome = () => outcome;
 
-  return { makeCtx, makeRunCtx, configure, settle, startRun, takeOutcome };
+  return { makeCtx, makeRunCtx, configure, flushConsole, settle, startRun, takeOutcome };
 }

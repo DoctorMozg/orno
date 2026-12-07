@@ -16,10 +16,10 @@ use serde_json::Value as Json;
 use crate::error::ScriptError;
 use crate::pipeline::spec::is_secret_name;
 
-use super::host::{HostState, build_host};
+use super::host::{ConsolePolicy, HostState, build_host};
 use super::jail::PipelineDir;
 use super::modules::{JailLoader, JailResolver, Rejection, RejectionSlot};
-use super::run::{RunParams, RunRequest};
+use super::run::{RunParams, RunRequest, Thrown};
 use super::watchdog::Watchdog;
 use super::{Declared, Request, ScriptLimits};
 
@@ -180,6 +180,7 @@ struct Prelude<'js> {
     make_ctx: Function<'js>,
     make_run_ctx: Function<'js>,
     configure: Function<'js>,
+    flush_console: Function<'js>,
     settle: Function<'js>,
     start_run: Function<'js>,
     take_outcome: Function<'js>,
@@ -201,10 +202,15 @@ fn serve(
 ) {
     let host_state = Rc::new(HostState {
         jail: boot.jail.clone(),
+        console: RefCell::new(None),
         declared_secrets: RefCell::new(None),
         run: RefCell::new(None),
     });
-    let loaded = match load(ctx, boot, guards, &host_state) {
+    // The import resolver can log details before the plan establishes policy.
+    let unresolved = tracing::Dispatch::none();
+    let loaded = match tracing::dispatcher::with_default(&unresolved, || {
+        load(ctx, boot, guards, &host_state)
+    }) {
         Ok(loaded) => loaded,
         Err(e) => {
             report_load_failure(ready, e);
@@ -218,9 +224,22 @@ fn serve(
     while let Ok(request) = inbox.recv() {
         match request {
             Request::Plan { env, reply } => {
-                let result = run_plan(ctx, &loaded, guards, &env);
+                let result = tracing::dispatcher::with_default(&unresolved, || {
+                    run_plan(ctx, &loaded, guards, &env)
+                });
                 if reply.send(result).is_err() {
                     tracing::debug!("plan() caller stopped waiting");
+                }
+            },
+            Request::AdmitConsole {
+                policy,
+                subscriber,
+                reply,
+            } => {
+                let admitted =
+                    release_console(ctx, &loaded.prelude, &host_state, policy, &subscriber);
+                if reply.send(admitted).is_err() {
+                    tracing::debug!("console admission caller stopped waiting");
                 }
             },
             Request::Run(run) => {
@@ -239,6 +258,26 @@ fn serve(
     }
 }
 
+fn release_console(
+    ctx: &Ctx<'_>,
+    prelude: &Prelude<'_>,
+    host: &HostState,
+    policy: Box<ConsolePolicy>,
+    subscriber: &tracing::Dispatch,
+) -> bool {
+    if host.console.borrow().is_some() {
+        return false;
+    }
+    *host.console.borrow_mut() = Some(policy);
+    tracing::dispatcher::with_default(subscriber, || {
+        if prelude.flush_console.call::<_, ()>(()).is_err() {
+            ctx.catch();
+            tracing::warn!("failed to release pending JS console records");
+        }
+    });
+    true
+}
+
 fn load<'js>(
     ctx: &Ctx<'js>,
     boot: &Boot,
@@ -253,11 +292,17 @@ fn load<'js>(
     let cfg = Object::new(ctx.clone()).map_err(classify)?;
     cfg.set("clock_ms", PLAN_CLOCK_MS).map_err(classify)?;
     cfg.set("rng_seed", PLAN_RNG_SEED).map_err(classify)?;
-    let prelude_out: Object = prelude.call((host.clone(), cfg)).map_err(classify)?;
+    // Keep the class check private to the prelude. JS_IsProxy never runs traps.
+    let is_proxy =
+        Function::new(ctx.clone(), |value: Value<'js>| value.is_proxy()).map_err(classify)?;
+    let prelude_out: Object = prelude
+        .call((host.clone(), cfg, is_proxy))
+        .map_err(classify)?;
     let prelude = Prelude {
         make_ctx: prelude_out.get("makeCtx").map_err(classify)?,
         make_run_ctx: prelude_out.get("makeRunCtx").map_err(classify)?,
         configure: prelude_out.get("configure").map_err(classify)?,
+        flush_console: prelude_out.get("flushConsole").map_err(classify)?,
         settle: prelude_out.get("settle").map_err(classify)?,
         start_run: prelude_out.get("startRun").map_err(classify)?,
         take_outcome: prelude_out.get("takeOutcome").map_err(classify)?,
@@ -414,6 +459,7 @@ fn call_plan<'js>(
 /// What `drive_run` ended with. `shutdown` means the VM must stop serving.
 struct RunEnd {
     result: Result<Option<Json>, ScriptError>,
+    thrown: Option<Thrown>,
     shutdown: bool,
 }
 
@@ -421,6 +467,7 @@ impl RunEnd {
     fn done(result: Result<Option<Json>, ScriptError>) -> Self {
         Self {
             result,
+            thrown: None,
             shutdown: false,
         }
     }
@@ -438,7 +485,7 @@ fn run_script<'js>(
     guards.watchdog.arm(run.params.timeout);
     let end = drive_run(ctx, loaded, guards, inbox, &run.params);
     guards.watchdog.disarm();
-    run.link.finish(end.result);
+    run.link.finish(end.result, end.thrown);
     !end.shutdown
 }
 
@@ -462,7 +509,7 @@ fn drive_run<'js>(
             return RunEnd::done(Err(classify_job(ctx, guards, &job, phase)));
         }
         match read_outcome(loaded) {
-            Ok(Some(result)) => return RunEnd::done(result),
+            Ok(Some(end)) => return end,
             Ok(None) => {},
             Err(e) => return RunEnd::done(Err(caught(e))),
         }
@@ -485,6 +532,7 @@ fn drive_run<'js>(
             Ok(Request::Shutdown) | Err(_) => {
                 return RunEnd {
                     result: Err(ScriptError::Cancelled),
+                    thrown: None,
                     shutdown: true,
                 };
             },
@@ -496,7 +544,12 @@ fn drive_run<'js>(
             },
             Ok(Request::Run(other)) => {
                 let busy = ScriptError::Engine("a run is already executing".into());
-                other.link.finish(Err(busy));
+                other.link.finish(Err(busy), None);
+            },
+            Ok(Request::AdmitConsole { reply, .. }) => {
+                if reply.send(false).is_err() {
+                    tracing::debug!("console admission caller stopped waiting");
+                }
             },
         }
     }
@@ -542,9 +595,7 @@ fn start_run<'js>(
 
 /// `Some` once `run()` has settled: its JSON (`None` for `undefined` or
 /// `null`), or why it failed.
-fn read_outcome(
-    loaded: &Loaded<'_>,
-) -> rquickjs::Result<Option<Result<Option<Json>, ScriptError>>> {
+fn read_outcome(loaded: &Loaded<'_>) -> rquickjs::Result<Option<RunEnd>> {
     let value: Value = loaded.prelude.take_outcome.call(())?;
     let Some(outcome) = value.as_object() else {
         return Ok(None);
@@ -552,22 +603,28 @@ fn read_outcome(
     let ok: bool = outcome.get("ok")?;
     if ok {
         let json: Option<String> = outcome.get("json")?;
-        return Ok(Some(match json {
+        return Ok(Some(RunEnd::done(match json {
             None => Ok(None),
             Some(text) => serde_json::from_str::<Json>(&text)
                 .map(|v| (!v.is_null()).then_some(v))
                 .map_err(|e| ScriptError::RunResult {
                     reason: e.to_string(),
                 }),
-        }));
+        })));
     }
     let invalid: Option<String> = outcome.get("invalid")?;
     if let Some(reason) = invalid {
-        return Ok(Some(Err(ScriptError::RunResult { reason })));
+        return Ok(Some(RunEnd::done(Err(ScriptError::RunResult { reason }))));
     }
     let message: String = outcome.get("message")?;
     let stack: String = outcome.get("stack")?;
-    Ok(Some(Err(ScriptError::Exception { message, stack })))
+    let mut end = RunEnd::done(Err(ScriptError::Exception { message, stack }));
+    if let Some(json) = outcome.get::<_, Option<String>>("thrown_json")? {
+        end.thrown = Some(serde_json::from_str(&json).map_or(Thrown::Opaque, Thrown::Json));
+    } else if outcome.get::<_, Option<bool>>("opaque_throw")? == Some(true) {
+        end.thrown = Some(Thrown::Opaque);
+    }
+    Ok(Some(end))
 }
 
 fn classify_job(ctx: &Ctx<'_>, guards: &Guards, job: &JobError, phase: Phase) -> ScriptError {

@@ -7,12 +7,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
+use tracing::instrument::WithSubscriber;
 
 use crate::agent::BudgetScope;
 use crate::error::NodeError;
-use crate::events::redactor::Keep;
-use crate::events::{CallMetadata, Event, EventSink, NodeFailure, Redactor};
+use crate::events::{
+    CallMetadata, Event, EventSink, NodeFailure, Redactor, truncate_excerpt, truncate_tail,
+};
 use crate::llm::Effort;
+use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy::Boundary;
+use crate::node::worktree::{CreateError, with_worktree_privacy};
 use crate::node::{
     AgentNodeRequest, MergeBranch, MergeNodeRequest, NodeExecutor, NodeRegistry, NodeRequest,
     NodeResponse, ShellNodeRequest, WorktreeNodeRequest,
@@ -21,6 +26,7 @@ use crate::pipeline::PipelineSpec;
 use crate::script::{HostCall, HostKind};
 use crate::util::canonical_json;
 
+use super::Running;
 use super::tape::{CallEntry, CallResult, CallUsage, FinishedCall, TapeRecorder};
 
 use super::super::{render_error_chain, typed_agent_failure};
@@ -37,7 +43,7 @@ pub(super) struct CallOutput {
 }
 
 impl CallOutput {
-    fn rejected(failure: NodeFailure) -> Self {
+    pub(super) fn rejected(failure: NodeFailure) -> Self {
         let mut detail = serde_json::to_value(&failure).unwrap_or_else(|_| json!({}));
         if let Some(map) = detail.as_object_mut() {
             map.insert("message".to_string(), Value::String(failure.message()));
@@ -50,14 +56,22 @@ impl CallOutput {
     }
 
     /// The answer a recording holds for a call.
-    fn from_entry(entry: &CallEntry) -> Self {
-        Self {
+    pub(super) fn from_entry(entry: &CallEntry) -> Option<Self> {
+        Some(Self {
             failure: entry.failure.clone(),
             js: match &entry.result {
                 CallResult::Resolved(value) => Ok(value.clone()),
                 CallResult::Rejected(detail) => Err(detail.clone()),
+                CallResult::Unsettled | CallResult::BudgetExceeded { .. } => return None,
             },
             usage: entry.usage,
+        })
+    }
+
+    fn privacy_blocked(self) -> Self {
+        Self {
+            usage: self.usage,
+            ..Self::rejected(NodeFailure::PrivacyBlocked)
         }
     }
 }
@@ -79,17 +93,55 @@ pub(super) struct CallEnv {
 }
 
 impl CallEnv {
-    pub(super) fn scrub_metadata(&self, metadata: &CallMetadata) -> CallMetadata {
-        let redact = |text: &str| self.redactor.redact_capped(text, self.max_output_bytes);
+    pub(super) fn policy(&self, call: &HostCall) -> ResolvedMiddleware {
+        let agent = if call.kind == HostKind::Agent {
+            self.spec
+                .agents
+                .get(&call.name)
+                .map(|config| &config.middleware)
+        } else {
+            None
+        };
+        self.spec.middleware.resolve(agent)
+    }
+
+    pub(super) fn scrub_metadata(
+        &self,
+        metadata: &CallMetadata,
+        policy: &ResolvedMiddleware,
+    ) -> CallMetadata {
+        if policy.pii.is_none() {
+            let redact = |text: &str| self.redactor.redact_capped(text, self.max_output_bytes);
+            return CallMetadata {
+                phase: metadata.phase.as_deref().map(redact),
+                label: metadata.label.as_deref().map(redact),
+            };
+        }
+        let mut value = json!(metadata);
+        if !self
+            .redactor
+            .protect_json(&mut value, policy, Boundary::Content)
+        {
+            return CallMetadata::default();
+        }
+        let bounded = |key: &str| {
+            value[key]
+                .as_str()
+                .map(|value| value[..value.floor_char_boundary(self.max_output_bytes)].to_string())
+        };
         CallMetadata {
-            phase: metadata.phase.as_deref().map(redact),
-            label: metadata.label.as_deref().map(redact),
+            phase: bounded("phase"),
+            label: bounded("label"),
         }
     }
 
     /// Hash of what the script asked for and of the declared config it asks
     /// under. With the node id it identifies a call across runs.
-    pub(super) fn request_hash(&self, call: &HostCall) -> String {
+    pub(super) fn request_hash(
+        &self,
+        call: &HostCall,
+        prepared_prompt: Option<&Result<String, NodeFailure>>,
+    ) -> String {
         // A worktree call is bound to the repository, not to a budget the
         // user may raise to resume a run that ran out of worktrees.
         let config = match call.kind {
@@ -114,12 +166,14 @@ impl CallEnv {
                     .map(|name| &self.plan_value["commands"][name]),
             ]),
         };
-        let request = json!([
-            call.kind.as_str(),
-            call.name,
-            portable_payload(&call.payload),
-            config
-        ]);
+        let mut payload = portable_payload(&call.payload);
+        match prepared_prompt {
+            Some(Ok(prompt)) => payload["prompt"] = json!(prompt),
+            // A refusal cannot reuse a recording made before structured admission.
+            Some(Err(_)) => payload["input_refused"] = json!(true),
+            None => {},
+        }
+        let request = json!([call.kind.as_str(), call.name, payload, config]);
         blake3::hash(canonical_json(&request).as_bytes())
             .to_hex()
             .to_string()
@@ -152,11 +206,14 @@ impl CallEnv {
     }
 
     /// Re-emit what a recorded call emitted and spend what it spent.
-    pub(super) async fn replay(&self, entry: &CallEntry) -> CallOutput {
+    pub(super) async fn replay(&self, entry: &CallEntry) {
         for event in &entry.events {
             self.sink.record(event.clone()).await;
         }
-        let usage = entry.usage;
+        self.replay_charge(entry.usage);
+    }
+
+    pub(super) fn replay_charge(&self, usage: CallUsage) {
         self.budget
             .record_split(usage.input_tokens, usage.output_tokens);
         // A breach shows through `over_limit` once the call settles.
@@ -164,41 +221,50 @@ impl CallEnv {
         if let Some(cost) = usage.cost_usd {
             let _ = self.budget.charge_cost(cost);
         }
-        CallOutput::from_entry(entry)
+    }
+
+    pub(super) fn records_order(&self) -> bool {
+        self.recorder
+            .as_ref()
+            .is_some_and(|recorder| recorder.records_order())
     }
 
     /// Append the call to the recording, if one is being written.
-    pub(super) fn record(
+    pub(super) fn record(&self, running: &Running, output: &CallOutput) {
+        let result = match &output.js {
+            Ok(value) => CallResult::Resolved(value.clone()),
+            Err(detail) => CallResult::Rejected(detail.clone()),
+        };
+        self.record_result(running, output.failure.as_ref(), result, output.usage);
+    }
+
+    pub(super) fn record_result(
         &self,
-        node_id: String,
-        request_hash: String,
-        metadata: CallMetadata,
-        output: &CallOutput,
+        running: &Running,
+        failure: Option<&NodeFailure>,
+        result: CallResult,
+        usage: CallUsage,
     ) {
         let Some(recorder) = &self.recorder else {
             return;
         };
-        let result = match &output.js {
-            Ok(value) => CallResult::Resolved(self.scrubbed(value)),
-            Err(detail) => CallResult::Rejected(self.scrubbed(detail)),
-        };
         recorder.complete(FinishedCall {
-            node_id,
-            metadata,
-            request_hash,
-            failure: output.failure.clone(),
+            node_id: running.node_id.clone(),
+            metadata: running.metadata.clone(),
+            request_hash: running.request_hash.clone(),
+            failure: failure.cloned(),
             result,
-            usage: output.usage,
+            usage,
         });
     }
 
-    fn scrubbed(&self, value: &Value) -> Value {
-        let mut value = value.clone();
-        self.redactor.redact_json(&mut value);
-        value
-    }
-
-    pub(super) async fn execute(&self, call: &HostCall) -> CallOutput {
+    pub(super) async fn execute(
+        &self,
+        call: &HostCall,
+        policy: &ResolvedMiddleware,
+        prepared_prompt: Option<Result<String, NodeFailure>>,
+        call_budget: Option<Arc<BudgetScope>>,
+    ) -> CallOutput {
         let node_id = call.node_id();
         let kind = call.kind.as_str();
         let Some(exec) = self.registry.get(executor_key(call.kind)) else {
@@ -207,11 +273,159 @@ impl CallEnv {
                 node_kind: kind.to_string(),
             });
         };
-        match call.kind {
-            HostKind::Agent => self.run_agent(call, &node_id, &exec).await,
-            HostKind::Cmd => self.run_cmd(call, &node_id, &exec).await,
-            HostKind::Worktree => self.run_worktree(call, &node_id, &exec).await,
-            HostKind::Merge => self.run_merge(call, &node_id, &exec).await,
+        if matches!(call.kind, HostKind::Worktree | HostKind::Merge)
+            && !self
+                .redactor
+                .protect_json(&mut call.payload.clone(), policy, Boundary::Identity)
+        {
+            return CallOutput::rejected(NodeFailure::PrivacyBlocked);
+        }
+        let dispatch = async {
+            match call.kind {
+                HostKind::Agent => {
+                    match prepared_prompt.unwrap_or_else(|| self.admit_prompt(call, policy)) {
+                        Ok(prompt) => self.run_agent(call, &exec, prompt, call_budget).await,
+                        Err(failure) => CallOutput::rejected(failure),
+                    }
+                },
+                HostKind::Cmd => self.run_cmd(call, &node_id, &exec).await,
+                HostKind::Worktree => {
+                    with_worktree_privacy(
+                        &self.redactor,
+                        policy,
+                        Default::default(),
+                        self.run_worktree(call, &node_id, &exec),
+                    )
+                    .await
+                },
+                HostKind::Merge => self.run_merge(call, &node_id, &exec).await,
+            }
+        };
+        let raw = if matches!(call.kind, HostKind::Worktree | HostKind::Merge)
+            && (policy.pii.is_some() || !self.redactor.is_noop())
+        {
+            // Git's internal diagnostics can contain paths and excerpts.
+            // The host logs the outcome when the complete payload is available.
+            dispatch.with_subscriber(tracing::Dispatch::none()).await
+        } else {
+            dispatch.await
+        };
+        let output = self.protect_settlement(call, raw, policy);
+        if let Err(detail) = &output.js {
+            tracing::warn!(node.id = %node_id, node.kind = kind, failure = %detail["kind"], "call rejected");
+        }
+        output
+    }
+
+    fn protect_settlement(
+        &self,
+        call: &HostCall,
+        mut output: CallOutput,
+        policy: &ResolvedMiddleware,
+    ) -> CallOutput {
+        match &mut output.js {
+            Ok(value) => {
+                if !self.protect_result(call, value, policy) {
+                    return output.privacy_blocked();
+                }
+                if let Some(
+                    NodeFailure::NodePayloadFailure { stderr_tail, .. }
+                    | NodeFailure::TimedOut { stderr_tail, .. },
+                ) = &mut output.failure
+                {
+                    *stderr_tail = value["stderr"]
+                        .as_str()
+                        .map(|stderr| truncate_tail(stderr, self.max_output_bytes));
+                }
+            },
+            Err(detail) => {
+                let boundary = Boundary::Structured {
+                    protected: &["/kind"],
+                    is_valid: &|value| value["message"].is_string(),
+                };
+                if !self.redactor.protect_json(detail, policy, boundary) {
+                    return output.privacy_blocked();
+                }
+                let Ok(mut failure) = serde_json::from_value::<NodeFailure>(detail.clone()) else {
+                    return output.privacy_blocked();
+                };
+                let message = (detail["message"] != failure.message()).then(|| {
+                    truncate_excerpt(
+                        detail["message"].as_str().unwrap_or_default(),
+                        self.max_output_bytes,
+                    )
+                });
+                self.bound_failure(&mut failure);
+                let mut safe = CallOutput::rejected(failure);
+                if let (Some(message), Err(detail)) = (message, &mut safe.js) {
+                    detail["message"] = Value::String(message);
+                }
+                safe.usage = output.usage;
+                return safe;
+            },
+        }
+        output
+    }
+
+    fn protect_result(
+        &self,
+        call: &HostCall,
+        value: &mut Value,
+        policy: &ResolvedMiddleware,
+    ) -> bool {
+        let boundary = match call.kind {
+            HostKind::Agent => Boundary::Structured {
+                protected: &["/usage", "/finish_reason"],
+                is_valid: &|value| self.valid_agent_result(&call.name, value),
+            },
+            HostKind::Cmd => Boundary::Structured {
+                protected: &["/ok", "/exit_code", "/signal", "/timed_out"],
+                is_valid: &|value| value["stdout"].is_string() && value["stderr"].is_string(),
+            },
+            HostKind::Worktree => Boundary::Identity,
+            HostKind::Merge => {
+                if policy.pii.is_some()
+                    && let Some(steps) = value["results"].as_array_mut()
+                {
+                    for step in steps {
+                        if let Some(tail) = step.get_mut("stderr_tail") {
+                            *tail = json!("[output omitted: incomplete git diagnostic]");
+                        }
+                    }
+                }
+                Boundary::Content
+            },
+        };
+        self.redactor.protect_json(value, policy, boundary)
+    }
+
+    fn valid_agent_result(&self, name: &str, value: &Value) -> bool {
+        value.get("text").is_some()
+            && value.get("state").is_some()
+            && self.spec.agents[name]
+                .output_schema
+                .as_ref()
+                .is_none_or(|schema| {
+                    value.get("json").is_some_and(|output| {
+                        jsonschema::validator_for(schema)
+                            .is_ok_and(|validator| validator.is_valid(output))
+                    })
+                })
+    }
+
+    fn bound_failure(&self, failure: &mut NodeFailure) {
+        let max = self.max_output_bytes;
+        match failure {
+            NodeFailure::ExecutorError { error } => *error = truncate_tail(error, max),
+            NodeFailure::ToolDenied { reason, .. } | NodeFailure::ContextOverflow { reason } => {
+                *reason = truncate_excerpt(reason, max);
+            },
+            NodeFailure::OutputSchemaViolation { errors } => {
+                for error in errors {
+                    *error = truncate_excerpt(error, max);
+                }
+            },
+            _ => {},
         }
     }
 
@@ -221,7 +435,7 @@ impl CallEnv {
         node_id: &str,
         exec: &Arc<dyn NodeExecutor>,
     ) -> CallOutput {
-        let request = match self.merge_request(call, node_id).await {
+        let request = match self.merge_request(call).await {
             Ok(request) => request,
             Err(failure) => return CallOutput::rejected(failure),
         };
@@ -234,17 +448,13 @@ impl CallEnv {
                 js: Ok(resp.output),
                 usage: CallUsage::default(),
             },
-            Err(err) => CallOutput::rejected(self.executor_failure(node_id, "merge", &err)),
+            Err(err) => CallOutput::rejected(Self::executor_failure(&err)),
         }
     }
 
     /// The merge request, with the verify command resolved and every branch
     /// checked against the worktrees this run created.
-    async fn merge_request(
-        &self,
-        call: &HostCall,
-        node_id: &str,
-    ) -> Result<MergeNodeRequest, NodeFailure> {
+    async fn merge_request(&self, call: &HostCall) -> Result<MergeNodeRequest, NodeFailure> {
         let verify = match call.payload["verify"].as_str() {
             Some(name) => Some(self.shell_request(name, &Value::Null, None)?.0),
             None => None,
@@ -255,7 +465,7 @@ impl CallEnv {
             let path = entry["path"].as_str().unwrap_or_default();
             branches.push(MergeBranch {
                 name: name.to_string(),
-                dir: self.locate_workspace(node_id, name, path).await?,
+                dir: self.locate_workspace(name, path).await?,
                 base_sha: entry["base_sha"].as_str().unwrap_or_default().to_string(),
             });
         }
@@ -289,27 +499,30 @@ impl CallEnv {
                 js: Ok(resp.output),
                 usage: CallUsage::default(),
             },
-            Err(err) => CallOutput::rejected(self.executor_failure(node_id, "worktree", &err)),
+            Err(NodeError::Execution { source, .. })
+                if matches!(
+                    source.downcast_ref::<CreateError>(),
+                    Some(CreateError::PrivacyBlocked)
+                ) =>
+            {
+                CallOutput::rejected(NodeFailure::PrivacyBlocked)
+            },
+            Err(err) => CallOutput::rejected(Self::executor_failure(&err)),
         }
     }
 
     async fn run_agent(
         &self,
         call: &HostCall,
-        node_id: &str,
         exec: &Arc<dyn NodeExecutor>,
+        prompt: String,
+        call_budget: Option<Arc<BudgetScope>>,
     ) -> CallOutput {
         let Some(cfg) = self.spec.agents.get(&call.name) else {
             return CallOutput::rejected(unknown("agent", &call.name));
         };
-        // Its own scope under the run's, so the call's spend can be recorded.
-        let spent = BudgetScope::new(0, None, 0, Some(Arc::clone(&self.budget)));
-        let prompt = call.payload["prompt"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
         let mut request =
-            match AgentNodeRequest::for_call(&call.name, prompt, cfg, Some(Arc::clone(&spent))) {
+            match AgentNodeRequest::for_call(&call.name, prompt, cfg, call_budget.clone()) {
                 Ok(request) => request,
                 Err(err) => {
                     return CallOutput::rejected(NodeFailure::ExecutorError {
@@ -317,36 +530,97 @@ impl CallEnv {
                     });
                 },
             };
-        match self.workspace_of(call, node_id).await {
+        match self.workspace_of(call).await {
             Ok(Some(dir)) => request.bind_workspace(&dir),
             Ok(None) => {},
             Err(failure) => return CallOutput::rejected(failure),
         }
         let request = NodeRequest::Agent(Box::new(request));
 
-        let result = match self.execute_agent(call, node_id, exec, request).await {
+        let result = self
+            .execute_agent(call, &call.node_id(), exec, request)
+            .await;
+        let usage = usage_of(call_budget.as_deref());
+        let result = match result {
             Ok(result) => result,
             Err(limit) => {
                 let mut output = CallOutput::rejected(NodeFailure::TimedOut {
                     limit_secs: limit.as_secs(),
                     stderr_tail: None,
                 });
-                output.usage = usage_of(&spent);
+                output.usage = usage;
                 return output;
             },
         };
         match result {
             Ok(resp) => CallOutput {
                 failure: None,
-                js: Ok(self.agent_result(resp)),
-                usage: usage_of(&spent),
+                js: Ok(Self::agent_result(resp)),
+                usage,
             },
             Err(err) => {
-                let mut output =
-                    CallOutput::rejected(self.executor_failure(node_id, "agent", &err));
-                output.usage = usage_of(&spent);
+                let mut output = CallOutput::rejected(Self::executor_failure(&err));
+                output.usage = usage;
                 output
             },
+        }
+    }
+
+    /// Admit active, structured input before a tape hit can settle the call.
+    pub(super) fn prepare_agent_input(
+        &self,
+        call: &HostCall,
+        policy: &ResolvedMiddleware,
+    ) -> Option<Result<String, NodeFailure>> {
+        let input = call.agent_input.as_ref()?;
+        policy.pii.as_ref()?;
+        Some((|| {
+            if !input.inspectable {
+                return Err(NodeFailure::PrivacyBlocked);
+            }
+            let original: Value =
+                serde_json::from_str(&input.json).map_err(|_| NodeFailure::PrivacyBlocked)?;
+            let mut payload = call.payload.clone();
+            payload["prompt"] = json!(input.prompt);
+            payload["input"] = original.clone();
+            self.admit_agent_payload(&mut payload, policy)?;
+
+            // Keep the JS serializer's exact JSON bytes whenever policy left them alone.
+            let mut allowed = std::borrow::Cow::Borrowed(input.json.as_str());
+            if payload["input"] != original {
+                allowed = std::borrow::Cow::Owned(payload["input"].to_string());
+            }
+            let prompt = input.fence(payload["prompt"].as_str().unwrap_or_default(), &allowed);
+            // A rule on the legacy /prompt field still covers the whole rendered prompt.
+            let mut rendered = json!({ "prompt": prompt });
+            self.admit_agent_payload(&mut rendered, policy)?;
+            Ok(rendered["prompt"].as_str().unwrap_or_default().to_string())
+        })())
+    }
+
+    fn admit_prompt(
+        &self,
+        call: &HostCall,
+        policy: &ResolvedMiddleware,
+    ) -> Result<String, NodeFailure> {
+        let mut payload = call.payload.clone();
+        self.admit_agent_payload(&mut payload, policy)?;
+        Ok(payload["prompt"].as_str().unwrap_or_default().to_string())
+    }
+
+    fn admit_agent_payload(
+        &self,
+        payload: &mut Value,
+        policy: &ResolvedMiddleware,
+    ) -> Result<(), NodeFailure> {
+        let boundary = Boundary::Structured {
+            protected: &["/workspace", "/timeout_secs"],
+            is_valid: &|value| value["prompt"].is_string(),
+        };
+        if self.redactor.protect_json(payload, policy, boundary) {
+            Ok(())
+        } else {
+            Err(NodeFailure::PrivacyBlocked)
         }
     }
 
@@ -419,7 +693,42 @@ impl CallEnv {
             env,
             timeout: limit,
         };
+        self.check_shell_effects(name, payload, &request)?;
         Ok((request, limit))
+    }
+
+    fn check_shell_effects(
+        &self,
+        name: &str,
+        payload: &Value,
+        request: &ShellNodeRequest,
+    ) -> Result<(), NodeFailure> {
+        let policy = self.spec.middleware.resolve(None);
+        if policy.pii.is_none() && self.redactor.is_noop() {
+            return Ok(());
+        }
+        // Explicit secret handles are the command's credential channel.
+        let env = request
+            .env
+            .iter()
+            .filter(|(key, _)| {
+                payload["env"].get(key.as_str()).is_some()
+                    || self.plan_value["commands"][name]["env"][key.as_str()]
+                        .get("$secret")
+                        .is_none()
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut effects = payload
+            .as_object()
+            .cloned()
+            .map_or_else(|| json!({}), Value::Object);
+        effects["argv"] = json!(self.spec.commands[name].argv);
+        effects["env"] = json!(env);
+        effects["cwd"] = json!(request.cwd.clone().or_else(|| std::env::current_dir().ok()));
+        self.redactor
+            .protect_json(&mut effects, &policy, Boundary::Identity)
+            .then_some(())
+            .ok_or(NodeFailure::PrivacyBlocked)
     }
 
     async fn run_cmd(
@@ -428,7 +737,7 @@ impl CallEnv {
         node_id: &str,
         exec: &Arc<dyn NodeExecutor>,
     ) -> CallOutput {
-        let cwd = match self.workspace_of(call, node_id).await {
+        let cwd = match self.workspace_of(call).await {
             Ok(dir) => dir,
             Err(failure) => return CallOutput::rejected(failure),
         };
@@ -441,7 +750,7 @@ impl CallEnv {
         let resp = match exec.execute(&self.run_id, node_id, request).await {
             Ok(resp) => resp,
             Err(err) => {
-                return CallOutput::rejected(self.executor_failure(node_id, "cmd", &err));
+                return CallOutput::rejected(Self::executor_failure(&err));
             },
         };
         let output = &resp.output;
@@ -455,16 +764,12 @@ impl CallEnv {
             .get("stderr")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let tail = self
-            .redactor
-            .redact_bounded(stderr, self.max_output_bytes, Keep::Tail);
-
         let failure = if timed_out {
             let limit = limit.unwrap_or_default();
             self.record_timeout(node_id, limit, started).await;
             Some(NodeFailure::TimedOut {
                 limit_secs: limit.as_secs(),
-                stderr_tail: Some(tail),
+                stderr_tail: None,
             })
         } else if exit_code == Some(0) {
             None
@@ -472,7 +777,7 @@ impl CallEnv {
             Some(NodeFailure::NodePayloadFailure {
                 exit_code,
                 signal,
-                stderr_tail: Some(tail),
+                stderr_tail: None,
             })
         };
         let result = json!({
@@ -492,27 +797,18 @@ impl CallEnv {
 
     /// The worktree directory a call is bound to, checked against what this
     /// run created. Replay never gets here: a recorded answer needs no disk.
-    async fn workspace_of(
-        &self,
-        call: &HostCall,
-        node_id: &str,
-    ) -> Result<Option<PathBuf>, NodeFailure> {
+    async fn workspace_of(&self, call: &HostCall) -> Result<Option<PathBuf>, NodeFailure> {
         let workspace = &call.payload["workspace"];
         if workspace.is_null() {
             return Ok(None);
         }
         let name = workspace["name"].as_str().unwrap_or_default();
         let path = workspace["path"].as_str().unwrap_or_default();
-        self.locate_workspace(node_id, name, path).await.map(Some)
+        self.locate_workspace(name, path).await.map(Some)
     }
 
     /// The directory of worktree `name`, if `path` is where this run made it.
-    async fn locate_workspace(
-        &self,
-        node_id: &str,
-        name: &str,
-        path: &str,
-    ) -> Result<PathBuf, NodeFailure> {
+    async fn locate_workspace(&self, name: &str, path: &str) -> Result<PathBuf, NodeFailure> {
         let Some(exec) = self.registry.get("worktree") else {
             return Err(NodeFailure::ExecutorError {
                 error: "`workspace` needs a `git` block in the spec".to_string(),
@@ -520,13 +816,12 @@ impl CallEnv {
         };
         exec.workspace(&self.run_id, name, path)
             .await
-            .map_err(|err| self.executor_failure(node_id, "workspace", &err))
+            .map_err(|err| Self::executor_failure(&err))
     }
 
     /// Shape the executor's payload as the script's `AgentResult`.
-    fn agent_result(&self, resp: NodeResponse) -> Value {
-        let mut output = resp.output;
-        self.redactor.redact_json(&mut output);
+    fn agent_result(resp: NodeResponse) -> Value {
+        let output = resp.output;
         let total = &output["total_usage"];
         let mut usage = Map::new();
         usage.insert("input_tokens".to_string(), total["input_tokens"].clone());
@@ -548,14 +843,12 @@ impl CallEnv {
         Value::Object(result)
     }
 
-    fn executor_failure(&self, node_id: &str, kind: &str, err: &NodeError) -> NodeFailure {
-        let max = self.max_output_bytes;
-        let error = self
-            .redactor
-            .redact_bounded(&render_error_chain(err), max, Keep::Tail);
-        tracing::warn!(node.id = %node_id, node.kind = kind, error = %error, "call failed");
-        typed_agent_failure(err, &self.redactor, max)
-            .unwrap_or(NodeFailure::ExecutorError { error })
+    fn executor_failure(err: &NodeError) -> NodeFailure {
+        typed_agent_failure(err, &Redactor::default(), usize::MAX).unwrap_or_else(|| {
+            NodeFailure::ExecutorError {
+                error: render_error_chain(err),
+            }
+        })
     }
 
     async fn record_timeout(&self, node_id: &str, limit: Duration, started: Instant) {
@@ -572,7 +865,10 @@ impl CallEnv {
     }
 }
 
-fn usage_of(scope: &BudgetScope) -> CallUsage {
+pub(super) fn usage_of(scope: Option<&BudgetScope>) -> CallUsage {
+    let Some(scope) = scope else {
+        return CallUsage::default();
+    };
     let cost = scope.cost_used_usd();
     CallUsage {
         tokens: scope.tokens_used(),

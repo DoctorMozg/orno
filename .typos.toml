@@ -20,6 +20,8 @@ check-file     = true
 [default.extend-words]
 # Project domain terms that typos-cli would otherwise flag.
 ulid = "ulid"
+# BuildKit SolveStatus JSON field.
+vertexes = "vertexes"
 
 [type.snap]
 extend-glob = ["*.snap"]

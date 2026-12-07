@@ -1,8 +1,10 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use genai::chat::{ChatOptions, ReasoningEffort};
+use genai::resolver::AuthData;
 use genai::{Client, ServiceTarget};
 use reqwest::{RequestBuilder, Url};
 use serde_json::{Value, json};
@@ -63,7 +65,7 @@ enum RequestFormat {
     OllamaSwitch,
 }
 
-struct Capabilities {
+pub(super) struct Capabilities {
     levels: Vec<Level>,
     format: RequestFormat,
 }
@@ -146,36 +148,56 @@ impl Capabilities {
 type CacheKey = (Arc<str>, Arc<str>, Option<Arc<EndpointOverride>>);
 type CachedCapabilities = Arc<OnceCell<Option<Capabilities>>>;
 
+fn cache_key(req: &LlmRequest) -> CacheKey {
+    (
+        req.provider.clone(),
+        req.model.clone(),
+        req.endpoint.clone(),
+    )
+}
+
 #[derive(Default)]
 pub(super) struct EffortResolver {
     cache: Mutex<HashMap<CacheKey, CachedCapabilities>>,
 }
 
 impl EffortResolver {
+    pub(super) fn plan_probe(
+        &self,
+        req: &LlmRequest,
+        target: &ServiceTarget,
+    ) -> Result<Option<MetadataProbe>, ()> {
+        if self
+            .cache
+            .lock()
+            .expect("effort capability cache lock poisoned")
+            .get(&cache_key(req))
+            .is_some_and(|probe| probe.initialized())
+        {
+            return Ok(None);
+        }
+        MetadataProbe::plan(req, target)
+    }
+
     pub(super) async fn apply(
         &self,
-        client: &Client,
         req: &LlmRequest,
         options: ChatOptions,
+        discover: impl Future<Output = Option<Capabilities>>,
     ) -> ChatOptions {
         let Some(requested) = req.effort else {
             return options;
         };
-        let key = (
-            req.provider.clone(),
-            req.model.clone(),
-            req.endpoint.clone(),
-        );
         let cached = self
             .cache
             .lock()
             .expect("effort capability cache lock poisoned")
-            .entry(key)
+            .entry(cache_key(req))
             .or_default()
             .clone();
         let capabilities = cached
             .get_or_init(|| async {
-                discover(client, req)
+                discover
                     .await
                     .or_else(|| documented(&req.provider, &req.model))
             })
@@ -198,63 +220,90 @@ impl EffortResolver {
     }
 }
 
-async fn discover(client: &Client, req: &LlmRequest) -> Option<Capabilities> {
-    if !matches!(req.provider.as_ref(), "anthropic" | "openrouter" | "ollama") {
+pub(super) async fn discover(client: &Client, req: &LlmRequest) -> Option<Capabilities> {
+    if !MetadataProbe::supported(req) {
         return None;
     }
     let target = client
         .resolve_service_target(req.model.as_ref())
         .await
         .ok()?;
-    let (_, model) = target.model.model_name.namespace_and_name();
-    let base = Url::parse(target.endpoint.base_url()).ok()?;
-    let http = reqwest::Client::builder()
-        .timeout(METADATA_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .ok()?;
+    MetadataProbe::plan(req, &target).ok()??.discover(req).await
+}
 
-    let request = match req.provider.as_ref() {
-        "anthropic" => {
-            let mut url = base.join("models/").ok()?;
-            url.path_segments_mut().ok()?.pop_if_empty().push(model);
-            http.get(url)
-        },
-        "openrouter" => http.get(base.join("models").ok()?),
-        "ollama" => http
-            .post(base.join("api/show").ok()?)
-            .json(&json!({"model": model})),
-        _ => return None,
-    };
-    let mut response = metadata_auth(request, &target, req)
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
-    // Providers may return a catalog, but bound the body even for custom
-    // gateways that omit Content-Length.
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
-        if bytes.len() + chunk.len() > MAX_METADATA_BYTES {
-            return None;
-        }
-        bytes.extend_from_slice(&chunk);
+pub(super) struct MetadataProbe {
+    pub(super) url: Url,
+    model: String,
+    auth: AuthData,
+}
+
+impl MetadataProbe {
+    fn supported(req: &LlmRequest) -> bool {
+        matches!(req.provider.as_ref(), "anthropic" | "openrouter" | "ollama")
     }
-    let data: Value = serde_json::from_slice(&bytes).ok()?;
-    match req.provider.as_ref() {
-        "anthropic" => anthropic_metadata(&data, model),
-        "openrouter" => router_metadata(&data, model),
-        "ollama" => ollama_metadata(&data),
-        _ => None,
+
+    pub(super) fn plan(req: &LlmRequest, target: &ServiceTarget) -> Result<Option<Self>, ()> {
+        if req.effort.is_none() || !Self::supported(req) {
+            return Ok(None);
+        }
+        let (_, model) = target.model.model_name.namespace_and_name();
+        let base = Url::parse(target.endpoint.base_url()).map_err(|_| ())?;
+        let url = match req.provider.as_ref() {
+            "anthropic" => {
+                let mut url = base.join("models/").map_err(|_| ())?;
+                url.path_segments_mut()?.pop_if_empty().push(model);
+                url
+            },
+            "openrouter" => base.join("models").map_err(|_| ())?,
+            "ollama" => base.join("api/show").map_err(|_| ())?,
+            _ => return Ok(None),
+        };
+        Ok(Some(Self {
+            url,
+            model: model.to_owned(),
+            auth: target.auth.clone(),
+        }))
+    }
+
+    pub(super) async fn discover(&self, req: &LlmRequest) -> Option<Capabilities> {
+        let http = reqwest::Client::builder()
+            .timeout(METADATA_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .ok()?;
+
+        let request = if req.provider.as_ref() == "ollama" {
+            http.post(self.url.clone())
+                .json(&json!({"model": self.model}))
+        } else {
+            http.get(self.url.clone())
+        };
+        let mut response = metadata_auth(request, &self.auth, req)
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        // Providers may return a catalog, but bound the body even for custom
+        // gateways that omit Content-Length.
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if bytes.len() + chunk.len() > MAX_METADATA_BYTES {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let data: Value = serde_json::from_slice(&bytes).ok()?;
+        match req.provider.as_ref() {
+            "anthropic" => anthropic_metadata(&data, &self.model),
+            "openrouter" => router_metadata(&data, &self.model),
+            "ollama" => ollama_metadata(&data),
+            _ => None,
+        }
     }
 }
 
-fn metadata_auth(
-    mut request: RequestBuilder,
-    target: &ServiceTarget,
-    req: &LlmRequest,
-) -> RequestBuilder {
+fn metadata_auth(mut request: RequestBuilder, auth: &AuthData, req: &LlmRequest) -> RequestBuilder {
     let headers = req.endpoint.as_ref().map(|endpoint| &endpoint.headers);
     let auth_header = match req.provider.as_ref() {
         "anthropic" => Some("x-api-key"),
@@ -263,7 +312,7 @@ fn metadata_auth(
     };
     if let Some(name) = auth_header
         && !headers.is_some_and(|headers| headers.keys().any(|key| key.eq_ignore_ascii_case(name)))
-        && let Ok(key) = target.auth.single_key_value()
+        && let Ok(key) = auth.single_key_value()
         && !key.is_empty()
     {
         request = if name == "authorization" {

@@ -23,7 +23,7 @@ use tracing::{instrument, warn};
 use crate::error::{NodeError, SandboxError};
 use crate::events::{Event, EventSink, Redactor};
 use crate::sandbox::{Bwrap, SandboxSpec};
-use crate::util::child_guard::{Capture, ChildGuard, Collected, Finished};
+use crate::util::child_guard::{CaptureOptions, ChildGuard, Collected, Finished, StreamCapture};
 
 use super::{NodeExecutor, NodeRequest, NodeResponse, ShellNodeRequest};
 
@@ -55,6 +55,7 @@ pub struct ShellExecutor {
     /// The run's secret redactor; captured output is redacted before it
     /// is bounded so a secret straddling the cap cannot leak a prefix.
     redactor: Arc<Redactor>,
+    private_capture: bool,
     /// Wraps requests that carry a `sandbox`. `None` makes such a request
     /// fail instead of running unconfined.
     bwrap: Option<Arc<Bwrap>>,
@@ -77,6 +78,7 @@ impl Default for ShellExecutor {
             cap: DEFAULT_MAX_NODE_OUTPUT_BYTES,
             sink: Arc::new(crate::events::InMemorySink::new()),
             redactor: Arc::new(Redactor::default()),
+            private_capture: false,
             bwrap: None,
         }
     }
@@ -92,6 +94,7 @@ impl ShellExecutor {
             cap,
             sink,
             redactor,
+            private_capture: false,
             bwrap: None,
         }
     }
@@ -103,10 +106,28 @@ impl ShellExecutor {
         self
     }
 
+    /// Keep the complete original streams for the host boundary and omit
+    /// incomplete or undecodable content as soon as capture ends.
+    #[must_use]
+    pub fn with_private_capture(mut self, enabled: bool) -> Self {
+        self.private_capture = enabled;
+        self
+    }
+
     /// Redact one captured stream. Only output that overflowed the cap is
     /// bounded, so a lossy-decoded but complete capture is never cut
     /// without a matching `NodeOutputTruncated`.
-    fn finish_stream(&self, buf: &[u8], total: usize) -> String {
+    fn finish_stream(&self, stream: &StreamCapture) -> String {
+        let buf = &stream.prefix.bytes;
+        let total = stream.prefix.total;
+        if self.private_capture {
+            if total > self.cap || !stream.is_complete() {
+                return "[output omitted: incomplete capture]".to_string();
+            }
+            return std::str::from_utf8(buf)
+                .unwrap_or("[output omitted: invalid UTF-8]")
+                .to_string();
+        }
         let text = String::from_utf8_lossy(buf);
         if total > self.cap {
             self.redactor.redact_capped(&text, self.cap)
@@ -255,7 +276,14 @@ impl NodeExecutor for ShellExecutor {
         let window = cap.saturating_add(self.redactor.max_secret_len());
         let finished = ChildGuard::spawn(&mut cmd, stdin)
             .map_err(to_node_err)?
-            .run_capped_within(window, timeout)
+            .run_with_capture(
+                window,
+                timeout,
+                CaptureOptions {
+                    require_natural_eof: self.private_capture,
+                    ..CaptureOptions::default()
+                },
+            )
             .await
             .map_err(to_node_err)?;
         let (status, stdout, stderr) = match finished {
@@ -279,14 +307,8 @@ impl NodeExecutor for ShellExecutor {
             },
             Finished::TimedOut { stdout, stderr } => (None, stdout, stderr),
         };
-        let Capture {
-            bytes: stdout_buf,
-            total: stdout_total,
-        } = stdout;
-        let Capture {
-            bytes: stderr_buf,
-            total: stderr_total,
-        } = stderr;
+        let stdout_total = stdout.prefix.total;
+        let stderr_total = stderr.prefix.total;
 
         // Emit one envelope per truncated stream. The cap is reported
         // alongside the captured total so a downstream tool can
@@ -300,8 +322,8 @@ impl NodeExecutor for ShellExecutor {
                 .await;
         }
 
-        let stdout = self.finish_stream(&stdout_buf, stdout_total);
-        let stderr = self.finish_stream(&stderr_buf, stderr_total);
+        let stdout = self.finish_stream(&stdout);
+        let stderr = self.finish_stream(&stderr);
         // exit_code is `None` exactly when the child was killed by a
         // signal on Unix; the matching `signal` value is populated
         // on the same path. The two fields are mutually exclusive in

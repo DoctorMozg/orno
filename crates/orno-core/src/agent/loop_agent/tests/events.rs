@@ -1,12 +1,19 @@
 use super::helpers::{FailingTransport, request};
-use crate::agent::Agent;
-use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
-use crate::error::AgentError;
-use crate::error::LlmError;
-use crate::events::{Event, InMemorySink, LlmFailure, Redactor};
-use crate::llm::DummyTransport;
+use crate::agent::loop_agent::{DEFAULT_BODY_EXCERPT_BYTES, LoopAgent, LoopAgentConfig};
+use crate::agent::{Agent, AgentOutput, AgentRequest, BudgetScope};
+use crate::error::{AgentError, LlmError};
+use crate::events::{Event, EventEnvelope, InMemorySink, LlmFailure, Redactor};
+use crate::llm::{DummyTransport, LlmRequest, LlmResponse, LlmTransport, ScriptedTransport, Usage};
+use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
+use crate::pipeline::Price;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+const FIXTURE_PRICE: Price = Price {
+    input_usd_per_mtok: 1_000_000.0,
+    output_usd_per_mtok: 2_000_000.0,
+};
 
 #[tokio::test]
 async fn emits_request_and_response_events_in_order() {
@@ -118,6 +125,579 @@ async fn transport_error_emits_llm_request_failed_before_propagating() {
         started < failed,
         "LlmRequestFailed must follow LlmRequestStarted in stream order",
     );
+    let start_wire = serde_json::to_value(&events[started]).unwrap();
+    let failure_wire = serde_json::to_value(&events[failed]).unwrap();
+    assert_eq!(start_wire["schema_version"], 7);
+    assert_eq!(
+        failure_wire,
+        serde_json::json!({
+            "schema_version": 7,
+            "seq": events[failed].seq,
+            "timestamp": failure_wire["timestamp"],
+            "event": {
+                "type": "llm_request_failed",
+                "run_id": "run_test",
+                "node_id": "n",
+                "provider": "openai",
+                "model": "gpt-5",
+                "failure": {"kind": "auth_failed"},
+            },
+        })
+    );
+}
+
+const PROVIDER_BODY_CANARY: &str = "provider-error-canary@example.test";
+const PROVIDER_CANARY_FRAGMENTS: [&str; 2] = ["provider-error-canary", "example.test"];
+const PROVIDER_FAILURE_STATUS: u16 = 422;
+// The raw email crosses this cap, while the shorter replacement fits.
+const SPLIT_PROVIDER_BODY_CAP: usize = 48;
+
+struct ApiErrorTransport;
+
+#[async_trait::async_trait]
+impl LlmTransport for ApiErrorTransport {
+    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        tracing::trace!("provider error fixture entered the transport");
+        Err(LlmError::ApiError {
+            provider: req.provider.to_string(),
+            status: PROVIDER_FAILURE_STATUS,
+            body: format!(
+                "Validation failed for {PROVIDER_BODY_CANARY} while checking request fields"
+            ),
+        })
+    }
+}
+
+async fn run_with_api_error(
+    privacy_enabled: bool,
+    body_excerpt_max_bytes: usize,
+) -> (AgentError, Vec<EventEnvelope>, String) {
+    let sink = Arc::new(InMemorySink::new());
+    let agent = LoopAgent::new(LoopAgentConfig {
+        transport: Arc::new(ApiErrorTransport),
+        sink: sink.clone(),
+        redactor: Arc::new(Redactor::default()),
+        body_excerpt_max_bytes,
+        tools: Vec::new(),
+    });
+    let mut req = request();
+    req.middleware = Arc::new(ResolvedMiddleware {
+        pii: privacy_enabled.then(|| PiiSettings {
+            recognizers: vec![Recognizer::Email {
+                id: "provider_error_email".into(),
+                action: PrivacyAction::Redact,
+            }],
+            ..PiiSettings::default()
+        }),
+        ..ResolvedMiddleware::default()
+    });
+
+    let (result, traces) = trace_agent_run(&agent, "provider_error", req).await;
+    let error = result.expect_err("provider API failure must propagate");
+    assert!(traces.contains("provider error fixture entered the transport"));
+    (error, sink.snapshot(), traces)
+}
+
+async fn trace_agent_run(
+    agent: &LoopAgent,
+    node_id: &str,
+    req: AgentRequest,
+) -> (Result<AgentOutput, AgentError>, String) {
+    use std::io::{Read as _, Seek as _};
+    use tracing::instrument::WithSubscriber as _;
+
+    let mut trace = tempfile::tempfile().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NEW)
+        .with_writer(trace.try_clone().unwrap())
+        .finish();
+    let result = async {
+        tracing::trace!("agent response fixture trace capture");
+        agent.run("run_test", node_id, req).await
+    }
+    .with_subscriber(subscriber)
+    .await;
+    trace.rewind().unwrap();
+    let mut traces = String::new();
+    trace.read_to_string(&mut traces).unwrap();
+    assert!(traces.contains("agent response fixture trace capture"));
+    (result, traces)
+}
+
+fn assert_provider_failure_events(events: &[EventEnvelope], expected_body: &str) {
+    let lifecycle: Vec<_> = events
+        .iter()
+        .filter(|envelope| {
+            matches!(
+                envelope.event,
+                Event::LlmRequestStarted { .. }
+                    | Event::LlmRequestFailed { .. }
+                    | Event::LlmResponseReceived { .. }
+            )
+        })
+        .collect();
+    let [started, failed] = lifecycle.as_slice() else {
+        panic!("expected one request start and one failure, got {events:?}");
+    };
+    assert!(started.seq < failed.seq);
+    assert!(matches!(
+        &started.event,
+        Event::LlmRequestStarted { run_id, node_id, provider, model, prompt_excerpt, .. }
+        if run_id == "run_test" && node_id == "provider_error" && provider == "openai"
+            && model == "gpt-5" && prompt_excerpt.contains("say hi")
+    ));
+    assert!(
+        matches!(
+            &failed.event,
+            Event::LlmRequestFailed {
+                run_id, node_id, provider, model,
+                failure: LlmFailure::ApiError { status, body_excerpt },
+            } if run_id == "run_test" && node_id == "provider_error" && provider == "openai"
+                && model == "gpt-5" && *status == PROVIDER_FAILURE_STATUS
+                && body_excerpt == expected_body
+        ),
+        "unexpected failed event: {:?}",
+        failed.event,
+    );
+}
+
+#[rstest::rstest]
+#[case::privacy_disabled(false, PROVIDER_BODY_CANARY, None)]
+#[case::privacy_enabled(true, "[REDACTED:EMAIL]", None)]
+#[case::split_privacy_disabled(
+    false,
+    PROVIDER_BODY_CANARY,
+    Some("Validation failed for provider-error-canary@e…")
+)]
+#[case::split_privacy_enabled(
+    true,
+    "[REDACTED:EMAIL]",
+    Some("Validation failed for [REDACTED:EMAIL] while …")
+)]
+#[tokio::test]
+async fn provider_api_error_preserves_safe_diagnostics(
+    #[case] privacy_enabled: bool,
+    #[case] expected_recipient: &str,
+    #[case] split_excerpt: Option<&str>,
+) {
+    let cap = if let Some(excerpt) = split_excerpt {
+        assert_eq!(excerpt.len(), SPLIT_PROVIDER_BODY_CAP);
+        SPLIT_PROVIDER_BODY_CAP
+    } else {
+        DEFAULT_BODY_EXCERPT_BYTES
+    };
+    let (error, events, traces) = run_with_api_error(privacy_enabled, cap).await;
+    let expected_body =
+        format!("Validation failed for {expected_recipient} while checking request fields");
+    let AgentError::Llm(LlmError::ApiError {
+        provider,
+        status,
+        body,
+    }) = &error
+    else {
+        panic!("expected typed provider API error, got {error:?}");
+    };
+    assert_eq!(provider, "openai");
+    assert_eq!(*status, PROVIDER_FAILURE_STATUS);
+    assert_eq!(body, &expected_body);
+    assert!(error.to_string().contains(&expected_body));
+    assert_provider_failure_events(&events, split_excerpt.unwrap_or(&expected_body));
+    if privacy_enabled {
+        let serialized_events = serde_json::to_string(&events).unwrap();
+        let mut cause: Option<&dyn std::error::Error> = Some(&error);
+        while let Some(error) = cause {
+            let diagnostic = format!("{error:?} {error:#}");
+            for fragment in PROVIDER_CANARY_FRAGMENTS {
+                assert!(!diagnostic.contains(fragment), "{diagnostic}");
+            }
+            cause = error.source();
+        }
+        for fragment in PROVIDER_CANARY_FRAGMENTS {
+            assert!(!serialized_events.contains(fragment), "{serialized_events}");
+            assert!(!traces.contains(fragment), "{traces}");
+        }
+    }
+}
+
+fn response_privacy(action: PrivacyAction) -> Arc<ResolvedMiddleware> {
+    Arc::new(ResolvedMiddleware {
+        pii: Some(PiiSettings {
+            recognizers: vec![Recognizer::Email {
+                id: "response_email".into(),
+                action,
+            }],
+            ..PiiSettings::default()
+        }),
+        ..ResolvedMiddleware::default()
+    })
+}
+
+#[tokio::test]
+async fn paid_privacy_block_preserves_one_charge_and_terminal_lifecycle() {
+    const RAW: &str = "blocked-provider-reply@example.test";
+    for protect in [false, true] {
+        let sink = Arc::new(InMemorySink::new());
+        let mut response = ScriptedTransport::text_response(format!("reply contains {RAW}"));
+        response.usage = Some(Usage {
+            prompt_tokens: 7,
+            completion_tokens: 3,
+            total_tokens: 10,
+        });
+        let agent = LoopAgent::with_defaults(
+            Arc::new(ScriptedTransport::new(vec![response])),
+            sink.clone(),
+        );
+        let mut req = request();
+        let parent = BudgetScope::new(100, Some(100.0), 0, None);
+        req.parent_budget = Some(parent.clone());
+        req.price = Some(FIXTURE_PRICE);
+        if protect {
+            req.middleware = response_privacy(PrivacyAction::Block);
+        }
+        let (result, traces) = trace_agent_run(&agent, "paid_response", req).await;
+        if protect {
+            let error = result.expect_err("a blocked model reply must not settle as output");
+            assert!(
+                matches!(error, AgentError::PrivacyBlocked { .. }),
+                "{error:?}"
+            );
+            let mut cause: Option<&dyn std::error::Error> = Some(&error);
+            while let Some(error) = cause {
+                let diagnostic = format!("{error:?} {error:#}");
+                assert!(!diagnostic.contains(RAW), "{diagnostic}");
+                cause = error.source();
+            }
+            assert!(!traces.contains(RAW), "{traces}");
+        } else {
+            let output = result.unwrap();
+            assert_eq!(output.content, format!("reply contains {RAW}"));
+            assert_eq!(output.total_tokens, 10);
+        }
+        assert_eq!(parent.input_tokens_used(), 7);
+        assert_eq!(parent.output_tokens_used(), 3);
+        assert_eq!(parent.tokens_used(), 10);
+        assert!((parent.cost_used_usd() - 13.0).abs() < 1e-9);
+        assert_paid_response_lifecycle(&sink.snapshot(), protect, RAW);
+    }
+}
+
+fn assert_paid_response_lifecycle(events: &[EventEnvelope], protect: bool, raw: &str) {
+    let lifecycle: Vec<_> = events
+        .iter()
+        .filter(|envelope| {
+            matches!(
+                envelope.event,
+                Event::LlmRequestStarted { .. }
+                    | Event::LlmResponseReceived { .. }
+                    | Event::LlmRequestFailed { .. }
+            )
+        })
+        .collect();
+    let [start, terminal] = lifecycle.as_slice() else {
+        panic!("a paid reply must pair its request start with one terminal event: {events:?}");
+    };
+    assert!(start.seq < terminal.seq);
+    assert!(
+        matches!(&start.event, Event::LlmRequestStarted { run_id, node_id, .. }
+        if run_id == "run_test" && node_id == "paid_response")
+    );
+    let (run_id, node_id) = match &terminal.event {
+        Event::LlmResponseReceived {
+            run_id,
+            node_id,
+            usage: Some(usage),
+            cost_usd: Some(cost),
+            ..
+        } => {
+            assert_eq!(usage.prompt_tokens, 7);
+            assert_eq!(usage.completion_tokens, 3);
+            assert!((*cost - 13.0).abs() < 1e-9);
+            (run_id, node_id)
+        },
+        Event::LlmRequestFailed {
+            run_id, node_id, ..
+        } if protect => (run_id, node_id),
+        event => panic!("unexpected terminal event {event:?}"),
+    };
+    assert_eq!(run_id, "run_test");
+    assert_eq!(node_id, "paid_response");
+    let serialized = serde_json::to_string(events).unwrap();
+    assert_eq!(serialized.contains(raw), !protect, "{serialized}");
+}
+
+const BLOCKED_SUMMARY_RAW: &str = "blocked-summary-reply@example.test";
+
+#[tokio::test]
+async fn blocked_paid_summary_is_charged_once_without_a_follow_up_send() {
+    use super::helpers::{LongOutputTool, RecordingScriptedTransport, agent_with_tools};
+    use crate::pipeline::OnHistoryOverflow;
+
+    for protect in [false, true] {
+        let sink = Arc::new(InMemorySink::new());
+        let tool_turn =
+            |id| ScriptedTransport::tool_call_response(id, "LongOutputTool", serde_json::json!({}));
+        let mut summary =
+            ScriptedTransport::text_response(format!("summary retains {BLOCKED_SUMMARY_RAW}"));
+        summary.usage = Some(Usage {
+            prompt_tokens: 7,
+            completion_tokens: 3,
+            total_tokens: 10,
+        });
+        let transport = Arc::new(RecordingScriptedTransport::new(vec![
+            tool_turn("summary-first"),
+            tool_turn("summary-second"),
+            summary,
+            ScriptedTransport::text_response("final settlement"),
+        ]));
+        let agent = agent_with_tools(
+            transport.clone(),
+            sink.clone(),
+            vec![Arc::new(LongOutputTool::new(600))],
+        );
+        let mut req = request();
+        req.policy.max_iterations = 3;
+        req.policy.max_tool_calls = 2;
+        req.policy.max_message_history_bytes = Some(1000);
+        req.policy.on_history_overflow = OnHistoryOverflow::Summarize;
+        req.allowed_tools = vec!["LongOutputTool".into()];
+        req.price = Some(FIXTURE_PRICE);
+        let ancestor = BudgetScope::new(100, Some(100.0), 0, None);
+        let parent = BudgetScope::new(100, Some(100.0), 0, Some(ancestor.clone()));
+        req.parent_budget = Some(parent.clone());
+        if protect {
+            req.middleware = response_privacy(PrivacyAction::Block);
+        }
+
+        let (result, traces) = trace_agent_run(&agent, "paid_summary", req).await;
+        let (input, output, cost) =
+            assert_paid_summary_result(result, &traces, &transport, protect);
+        let events = sink.snapshot();
+        let serialized = serde_json::to_string(&events).unwrap();
+        assert_eq!(
+            serialized.contains(BLOCKED_SUMMARY_RAW),
+            !protect,
+            "{serialized}"
+        );
+        for budget in [&parent, &ancestor] {
+            assert_eq!(budget.input_tokens_used(), input);
+            assert_eq!(budget.output_tokens_used(), output);
+            assert_eq!(budget.tokens_used(), input + output);
+            assert!((budget.cost_used_usd() - cost).abs() < 1e-9);
+        }
+        assert_paid_summary_lifecycle(&events, protect);
+    }
+}
+
+fn assert_paid_summary_result(
+    result: Result<AgentOutput, AgentError>,
+    traces: &str,
+    transport: &super::helpers::RecordingScriptedTransport,
+    protect: bool,
+) -> (u64, u64, f64) {
+    let prompts = transport.prompts_seen();
+    assert_eq!(prompts.len(), if protect { 3 } else { 4 });
+    assert!(prompts[2].contains("TOOL RESULT summary-first:"));
+    assert!(!prompts[2].contains("summary-second"));
+    assert!(transport.tools_seen()[2].is_empty());
+    assert!(transport.messages_seen()[2].is_empty());
+    if protect {
+        let error = result.expect_err("the summary reply matches an explicit block rule");
+        assert!(
+            matches!(error, AgentError::PrivacyBlocked { .. }),
+            "{error:?}"
+        );
+        let mut cause: Option<&dyn std::error::Error> = Some(&error);
+        while let Some(error) = cause {
+            assert!(!format!("{error:?} {error:#}").contains(BLOCKED_SUMMARY_RAW));
+            cause = error.source();
+        }
+        assert!(!traces.contains(BLOCKED_SUMMARY_RAW), "{traces}");
+        (27, 13, 53.0)
+    } else {
+        assert_eq!(result.unwrap().content, "final settlement");
+        assert!(
+            serde_json::to_string(&transport.messages_seen()[3])
+                .unwrap()
+                .contains(BLOCKED_SUMMARY_RAW)
+        );
+        (37, 18, 73.0)
+    }
+}
+
+fn assert_paid_summary_lifecycle(events: &[EventEnvelope], protect: bool) {
+    assert_eq!(
+        events
+            .iter()
+            .filter(|envelope| matches!(envelope.event, Event::HistoryCompacted { .. }))
+            .count(),
+        usize::from(!protect)
+    );
+    let lifecycle: Vec<_> = events
+        .iter()
+        .filter(|envelope| {
+            matches!(
+                envelope.event,
+                Event::LlmRequestStarted { .. }
+                    | Event::LlmResponseReceived { .. }
+                    | Event::LlmRequestFailed { .. }
+            )
+        })
+        .collect();
+    assert_eq!(lifecycle.len(), if protect { 6 } else { 8 });
+    for (index, pair) in lifecycle.chunks_exact(2).enumerate() {
+        assert!(pair[0].seq < pair[1].seq);
+        assert!(
+            matches!(&pair[0].event, Event::LlmRequestStarted { run_id, node_id, prompt_excerpt, .. }
+                if run_id == "run_test" && node_id == "paid_summary"
+                    && prompt_excerpt.contains("The agent's task:") == (index == 2)
+            )
+        );
+        let (run_id, node_id) = match &pair[1].event {
+            Event::LlmResponseReceived {
+                run_id,
+                node_id,
+                usage: Some(usage),
+                cost_usd: Some(cost),
+                ..
+            } => {
+                let (input, output, expected_cost) = if index == 2 {
+                    (7, 3, 13.0)
+                } else {
+                    (10, 5, 20.0)
+                };
+                assert_eq!(usage.prompt_tokens, input);
+                assert_eq!(usage.completion_tokens, output);
+                assert!((*cost - expected_cost).abs() < 1e-9);
+                (run_id, node_id)
+            },
+            Event::LlmRequestFailed {
+                run_id, node_id, ..
+            } if protect && index == 2 => (run_id, node_id),
+            event => panic!("unexpected terminal event {event:?}"),
+        };
+        assert_eq!(run_id, "run_test");
+        assert_eq!(node_id, "paid_summary");
+    }
+}
+
+#[tokio::test]
+async fn cache_telemetry_does_not_invent_a_missing_provider_report() {
+    use crate::middleware::cache::ReportedUsage;
+
+    let report = ReportedUsage {
+        input_tokens: Some(20),
+        output_tokens: Some(2),
+        cache_read_tokens: Some(5),
+        cache_write_tokens: None,
+    };
+    for (enabled, reported_usage) in [(false, Some(report)), (true, None), (true, Some(report))] {
+        let sink = Arc::new(InMemorySink::new());
+        let mut response = ScriptedTransport::text_response("stable answer");
+        response.reported_usage = reported_usage;
+        let agent = LoopAgent::with_defaults(
+            Arc::new(ScriptedTransport::new(vec![response])),
+            sink.clone(),
+        );
+        let mut req = request();
+        req.price = Some(FIXTURE_PRICE);
+        req.middleware = Arc::new(ResolvedMiddleware {
+            cache_telemetry: enabled.then(Default::default),
+            ..ResolvedMiddleware::default()
+        });
+        let output = agent.run("run_test", "legacy_usage", req).await.unwrap();
+        assert_eq!(output.content, "stable answer");
+        assert_eq!(
+            (
+                output.input_tokens,
+                output.output_tokens,
+                output.total_tokens
+            ),
+            (10, 5, 15)
+        );
+        assert!((output.total_cost_usd.unwrap() - 20.0).abs() < 1e-9);
+        let events = sink.snapshot();
+        let [response]: [&Event; 1] = events
+            .iter()
+            .map(|envelope| &envelope.event)
+            .filter(|event| matches!(event, Event::LlmResponseReceived { .. }))
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let wire = serde_json::to_value(response).unwrap();
+        assert_eq!(wire["node_id"], "legacy_usage");
+        assert_eq!(
+            wire["usage"],
+            serde_json::json!({"prompt_tokens":10,"completion_tokens":5,"total_tokens":15})
+        );
+        assert_eq!(wire["cost_usd"], 20.0);
+        if let (true, Some(report)) = (enabled, reported_usage) {
+            assert_eq!(
+                wire["reported_usage"],
+                serde_json::to_value(report).unwrap()
+            );
+        } else {
+            assert!(wire.get("reported_usage").is_none(), "{wire}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn provider_finish_reason_is_safe_in_events_and_settlement() {
+    const RAW: &str = "provider-finish-canary@example.test";
+    for protect in [false, true] {
+        let sink = Arc::new(InMemorySink::new());
+        let mut response = ScriptedTransport::text_response("safe final answer");
+        response.finish_reason = Some(RAW.into());
+        let agent = LoopAgent::with_defaults(
+            Arc::new(ScriptedTransport::new(vec![response])),
+            sink.clone(),
+        );
+        let mut req = request();
+        if protect {
+            req.middleware = response_privacy(PrivacyAction::Redact);
+        }
+        let (result, traces) = trace_agent_run(&agent, "provider_finish", req).await;
+        let output = result.unwrap();
+        assert_eq!(output.content, "safe final answer");
+        let events = sink.snapshot();
+        let [received]: [&Event; 1] = events
+            .iter()
+            .filter_map(|envelope| match &envelope.event {
+                event @ Event::LlmResponseReceived { .. } => Some(event),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let Event::LlmResponseReceived {
+            run_id,
+            node_id,
+            content_excerpt,
+            finish_reason,
+            ..
+        } = received
+        else {
+            unreachable!()
+        };
+        assert_eq!(run_id, "run_test");
+        assert_eq!(node_id, "provider_finish");
+        assert_eq!(content_excerpt, "safe final answer");
+        if protect {
+            assert!(!serde_json::to_string(&events).unwrap().contains(RAW));
+            assert!(
+                !output
+                    .finish_reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(RAW)
+            );
+            assert!(!traces.contains(RAW), "{traces}");
+        } else {
+            assert_eq!(finish_reason.as_deref(), Some(RAW));
+            assert_eq!(output.finish_reason.as_deref(), Some(RAW));
+        }
+    }
 }
 
 #[tokio::test]
@@ -192,6 +772,50 @@ async fn prompt_excerpt_redacts_known_secret_values() {
         prompt.contains("***"),
         "redactor must substitute `***` for the secret value: {prompt:?}",
     );
+}
+
+#[tokio::test]
+async fn active_privacy_checks_configured_secrets_and_pii_on_original_prompt() {
+    use super::helpers::RecordingScriptedTransport;
+
+    const SECRET: &str = "u8-secret-overlap";
+    const DOMAIN: &str = "@overlap-private.example.test";
+    let redactor = Arc::new(Redactor::new(&BTreeMap::from([(
+        "FIXTURE_TOKEN".to_string(),
+        SECRET.to_string(),
+    )])));
+    let sink = Arc::new(InMemorySink::new());
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        ScriptedTransport::text_response("done"),
+    ]));
+    let agent = LoopAgent::new(LoopAgentConfig {
+        transport: transport.clone(),
+        sink: sink.clone(),
+        redactor,
+        body_excerpt_max_bytes: 64,
+        tools: Vec::new(),
+    });
+    let mut req = request();
+    req.initial_prompt = Arc::from(format!("initial {SECRET}{DOMAIN} trailing"));
+    req.middleware = response_privacy(PrivacyAction::Redact);
+
+    let (result, traces) = trace_agent_run(&agent, "secret_overlap", req).await;
+    assert_eq!(result.unwrap().content, "done");
+    assert_eq!(
+        *transport.prompts_seen.lock().unwrap(),
+        ["[REDACTED:EMAIL]"]
+    );
+    let events = sink.snapshot();
+    let started = events.iter().find_map(|event| match &event.event {
+        Event::LlmRequestStarted { prompt_excerpt, .. } => Some(prompt_excerpt.as_str()),
+        _ => None,
+    });
+    assert_eq!(started, Some("[REDACTED:EMAIL]"));
+    let wire = serde_json::to_string(&events).unwrap();
+    for canary in [SECRET, DOMAIN] {
+        assert!(!wire.contains(canary), "{wire}");
+        assert!(!traces.contains(canary), "{traces}");
+    }
 }
 
 #[tokio::test]

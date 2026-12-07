@@ -6,13 +6,52 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+pub use jsonschema::{Draft as SchemaDraft, Registry as SchemaRegistry, Uri as SchemaUri};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::PipelineError;
 use crate::llm::{Effort, EndpointOverride, Usage};
+use crate::middleware::MiddlewareConfig;
 
 use super::secret::{RedactedValues, SecretString};
+
+/// Resolve the resource part of a schema URI reference without retrieving it.
+/// The fallback base is the same one used by the runtime schema validator.
+#[must_use]
+pub fn resolve_schema_resource(base: Option<&str>, reference: &str) -> Option<String> {
+    let resolved = match base {
+        Some(base) => {
+            jsonschema::uri::resolve_against(&jsonschema::Uri::parse(base).ok()?, reference)
+        },
+        None => jsonschema::uri::from_str(reference),
+    }
+    .ok()?;
+    Some(resolved.borrow().strip_fragment().as_str().to_owned())
+}
+
+/// Prepare a document for reference resolution using the validator's default
+/// draft and base URI. The registry's default retriever never fetches external resources.
+#[must_use]
+pub fn schema_reference_registry(
+    schema: &serde_json::Value,
+) -> Option<(
+    jsonschema::Registry<'_>,
+    jsonschema::Uri<String>,
+    SchemaDraft,
+)> {
+    let draft = SchemaDraft::default().detect(schema);
+    let resource = draft.create_resource_ref(schema);
+    let base = jsonschema::uri::from_str(resource.id().unwrap_or("")).ok()?;
+    let registry = jsonschema::Registry::new()
+        .draft(draft)
+        .skip_ignored_conditionals()
+        .add(base.as_str(), resource)
+        .ok()?
+        .prepare()
+        .ok()?;
+    Some((registry, base, draft))
+}
 
 /// Named agent configuration. Called from `run()` as `ctx.agent.<name>` and
 /// delegated to through `subagent.<name>` entries in another agent's
@@ -63,6 +102,9 @@ pub struct AgentConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price: Option<Price>,
     pub policy: AgentPolicy,
+    /// Whole-plugin overrides of the pipeline's middleware defaults.
+    #[serde(default, skip_serializing_if = "MiddlewareConfig::is_empty")]
+    pub middleware: MiddlewareConfig,
 }
 
 impl AgentConfig {
@@ -100,6 +142,7 @@ impl fmt::Debug for AgentConfig {
             .field("headers", &RedactedValues(&self.headers))
             .field("price", &self.price)
             .field("policy", &self.policy)
+            .field("middleware", &self.middleware)
             .finish()
     }
 }

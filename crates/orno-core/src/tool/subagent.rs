@@ -27,9 +27,12 @@ use serde_json::{Value, json};
 use tracing::{debug, instrument, warn};
 
 use super::{ToolEffect, ToolHandler, ToolInvocation};
-use crate::agent::{Agent, AgentRequest, LoopAgent};
-use crate::error::ToolError;
+use crate::agent::output_schema::OutputSchema;
+use crate::agent::{Agent, AgentOutput, AgentRequest, LoopAgent};
+use crate::error::{AgentError, ToolError};
 use crate::events::{Event, EventSink};
+use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::pipeline::{AgentConfig, AgentPolicy};
 
 #[derive(Clone)]
@@ -50,6 +53,7 @@ pub struct SubagentHandler {
     /// owns its copy so a mid-run pipeline mutation cannot change
     /// the child's policy.
     child_config: AgentConfig,
+    child_middleware: Arc<ResolvedMiddleware>,
     /// Effect class derived once from `child_config.policy` at
     /// construction. Pipeline-load compose-down already guarantees
     /// child.policy ≤ parent.policy on both axes, so returning the
@@ -99,14 +103,76 @@ impl SubagentHandler {
         sink: Arc<dyn EventSink>,
     ) -> Self {
         let declared_effect = effect_from_policy(&child_config.policy);
+        let child_middleware = Arc::new(child_config.middleware.resolve(None));
         Self {
             tool_name,
             child_agent_name,
             child_config,
+            child_middleware,
             declared_effect,
             parent,
             sink,
         }
+    }
+
+    /// Attach the child's policy resolved against pipeline defaults.
+    #[must_use]
+    pub fn with_middleware(mut self, middleware: Arc<ResolvedMiddleware>) -> Self {
+        self.child_middleware = middleware;
+        self
+    }
+
+    fn parent_feedback(
+        &self,
+        inv: &ToolInvocation<'_>,
+        output: AgentOutput,
+        model_cap: usize,
+    ) -> Result<String, ToolError> {
+        let (Some(middleware), Some(mut value)) = (inv.pii_policy(), output.json) else {
+            return Ok(output.content);
+        };
+        let mut decision = privacy::apply(
+            Payload::Json(&mut value),
+            Boundary::Content,
+            middleware,
+            inv.redactor,
+        );
+        if decision.disposition == Disposition::Redacted {
+            let valid = self
+                .child_config
+                .output_schema
+                .as_ref()
+                .and_then(|schema| OutputSchema::compile(schema).ok())
+                .is_some_and(|schema| schema.is_valid(&value));
+            if !valid {
+                decision.disposition = Disposition::Blocked(BlockReason::Schema);
+            }
+        }
+        if matches!(decision.disposition, Disposition::Blocked(_)) {
+            return Err(ToolError::PrivacyBlocked { decision });
+        }
+
+        let mut content = value.to_string();
+        // A recognizer can also match the serialized form. A text rewrite
+        // at this point could change the shape or invalidate the schema.
+        let decision = privacy::apply(
+            Payload::Text(&mut content),
+            Boundary::Identity,
+            middleware,
+            inv.redactor,
+        );
+        if matches!(decision.disposition, Disposition::Blocked(_)) {
+            return Err(ToolError::PrivacyBlocked { decision });
+        }
+        if content.len() > model_cap {
+            return Err(ToolError::PrivacyBlocked {
+                decision: Decision {
+                    disposition: Disposition::Blocked(BlockReason::Limit),
+                    rules: Vec::new(),
+                },
+            });
+        }
+        Ok(content)
     }
 
     /// Refuse a child whose roots are not inside the calling parent's. Spec
@@ -169,7 +235,12 @@ impl ToolHandler for SubagentHandler {
         self.declared_effect
     }
 
+    async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
+        self.invoke_bounded(inv, args, usize::MAX).await
+    }
+
     #[instrument(
+        name = "invoke",
         skip(self, args),
         fields(
             tool.name = %self.tool_name,
@@ -178,7 +249,12 @@ impl ToolHandler for SubagentHandler {
             tool.call_id = %inv.call_id,
         ),
     )]
-    async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
+    async fn invoke_bounded(
+        &self,
+        inv: ToolInvocation<'_>,
+        args: Value,
+        model_cap: usize,
+    ) -> Result<String, ToolError> {
         let prompt = args
             .get("prompt")
             .and_then(Value::as_str)
@@ -222,6 +298,7 @@ impl ToolHandler for SubagentHandler {
             model: Arc::from(self.child_config.model.as_str()),
             effort: self.child_config.effort,
             policy: self.child_config.policy.clone(),
+            middleware: Arc::clone(&self.child_middleware),
             allowed_tools: self.child_config.allowed_tools.clone(),
             depth: child_depth,
             // Charging the parent's scope is what makes token and tool-call
@@ -250,10 +327,38 @@ impl ToolHandler for SubagentHandler {
                         total_tokens: output.total_tokens,
                     })
                     .await;
-                Ok(output.content)
+                self.parent_feedback(&inv, output, model_cap)
             },
             Err(err) => {
-                let rendered = format!("{err:#}");
+                let has_field_rules = inv
+                    .middleware
+                    .and_then(|policy| policy.pii.as_ref())
+                    .is_some_and(|settings| !settings.fields.is_empty());
+                let mut rendered = match &err {
+                    AgentError::OutputSchemaViolation { errors } if has_field_rules => {
+                        format!(
+                            "agent output did not match output_schema ({} reported violations)",
+                            errors.len()
+                        )
+                    },
+                    _ => format!("{err:#}"),
+                };
+                // This event belongs to the caller, including when the child opts out.
+                if let Some(middleware) = inv.middleware {
+                    let decision = privacy::apply(
+                        Payload::Text(&mut rendered),
+                        Boundary::Content,
+                        middleware,
+                        inv.redactor,
+                    );
+                    if matches!(decision.disposition, Disposition::Blocked(_)) {
+                        warn!(
+                            ?decision,
+                            "child diagnostic blocked by parent privacy policy"
+                        );
+                        rendered.clear();
+                    }
+                }
                 self.sink
                     .record(Event::SubagentFailed {
                         run_id: inv.run_id.to_string(),

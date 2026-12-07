@@ -189,6 +189,11 @@ pub(crate) fn validate_agents(
 ) {
     validate_cost_coverage(agents, errors);
     for (name, config) in agents {
+        config.middleware.validate(
+            &format!("agents.{name}.middleware"),
+            &config.allowed_tools.iter().map(String::as_str),
+            errors,
+        );
         validate_budgets(name, config, errors);
         validate_roots_have_no_parent_dir(name, config, errors);
         validate_jailed_tools_have_roots(name, config, errors);
@@ -433,9 +438,9 @@ fn validate_tool(
                 "agent `{agent}` allowed_tools: `{tool}` references undeclared agent `{child_name}`"
             )),
         }
-    } else if let Some(rest) = tool.strip_prefix("mcp.") {
-        match rest.split_once('.') {
-            Some((server, name)) if !server.is_empty() && !name.split('.').any(str::is_empty) => {
+    } else if tool.starts_with("mcp.") {
+        match mcp_tool_parts(tool) {
+            Some((server, _)) => {
                 if mcp_servers.contains_key(server) {
                     // The server runs out of process, so its effects are unknown
                     // and gated like Bash.
@@ -462,6 +467,19 @@ fn validate_tool(
             "agent `{agent}` allowed_tools: `{tool}` is not a known builtin, subagent reference, or mcp tool"
         ));
     }
+}
+
+/// Parse the MCP namespace before discovery. Runtime expansion recognizes
+/// `mcp.<server>.*`; dots in concrete tool names belong to the tool, not the server.
+pub(crate) fn mcp_tool_parts(tool: &str) -> Option<(&str, &str)> {
+    let (server, name) = tool.strip_prefix("mcp.")?.split_once('.')?;
+    if server.is_empty() || server.contains('*') {
+        return None;
+    }
+    if name == "*" || (!name.contains('*') && name.split('.').all(|part| !part.is_empty())) {
+        return Some((server, name));
+    }
+    None
 }
 
 // Silent runtime denials become explicit validation failures.

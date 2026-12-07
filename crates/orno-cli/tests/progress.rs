@@ -157,7 +157,7 @@ fn redacts_metadata_before_writing_any_output() {
     let root = tempfile::tempdir().expect("tempdir");
     let source = r#"
 import { secret } from "orno";
-export const env = ["DISPLAY_NAME"];
+export const env = ["DISPLAY_PREFIX"];
 export const secrets = ["TOKEN"];
 export function plan() {
   return {
@@ -166,7 +166,9 @@ export function plan() {
   };
 }
 export async function run(ctx) {
-  await ctx.cmd.step([], { phase: ctx.env.DISPLAY_NAME, label: ctx.env.DISPLAY_NAME + "\n\x1b[31m" });
+  // Assemble the full marker after recording admits the safe header environment.
+  const displayName = ctx.env.DISPLAY_PREFIX + "secret-1234";
+  await ctx.cmd.step([], { phase: displayName, label: displayName + "\n\x1b[31m" });
 }
 "#;
     fs::write(root.path().join("pipeline.js"), source).expect("write pipeline");
@@ -180,7 +182,7 @@ export async function run(ctx) {
             "--progress",
         ])
         .env("TOKEN", sensitive)
-        .env("DISPLAY_NAME", sensitive)
+        .env("DISPLAY_PREFIX", "sample-")
         .assert()
         .success();
     for stream in [&result.get_output().stdout, &result.get_output().stderr] {

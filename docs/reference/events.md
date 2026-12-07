@@ -17,12 +17,14 @@ This page documents the envelope, every `Event` variant, and the typed failure p
 
 | Field            | Type    | Description                                                                                      |
 | ---------------- | ------- | ------------------------------------------------------------------------------------------------ |
-| `schema_version` | integer | Currently `7`. Bumped when an existing variant's shape changes.                                  |
+| `schema_version` | integer | Version `7` for existing envelopes and `8` for the middleware node failures below.               |
 | `seq`            | integer | Strictly increasing emission order, starting at `1`. The ordering key.                           |
 | `timestamp`      | string  | RFC 3339 UTC instant. Joinable with stderr `tracing` lines on wall clock.                        |
 | `event`          | object  | Internally tagged: `event.type` discriminates.                                                   |
 
 `Event` is `#[non_exhaustive]`: consumers must tolerate unknown `type` values. New variants land without a version bump.
+
+Middleware failures `privacy_blocked` and `context_overflow` use version `8` on their individual `node_finished` envelopes. Other envelopes in the same run can still use version `7`.
 
 Version history: 5 added `run_finished.output` / `error`, the `cancelled` failure and the `<name>#<n>` node ids with kinds `agent` and `cmd`. 6 removed `node_skipped`, `run_finished.skipped_nodes` and the `template_render_failed` failure with the YAML pipeline format. 7 added `worktree_created`, `merge_step`, `run_finished.kept_worktrees`, the `worktrees` budget kind and the node kinds `worktree` and `merge`.
 
@@ -211,6 +213,8 @@ Emitted immediately after a successful transport call.
 ```
 
 `finish_reason` is the provider-normalized value (`stop`, `length`, `tool_calls`, etc.) or `null` when the provider did not return one. `usage` is `null` when the provider did not return token counts. `cost_usd` is the call's cost from the agent's [`price`](pipeline-js.md#agents). The key is absent when the agent has no price or `usage` is `null`.
+
+With [`cache_telemetry`](middleware.md#controls) enabled, a supported response can add `reported_usage` to the version `7` envelope. Its fields are `input_tokens`, `output_tokens`, `cache_read_tokens`, and `cache_write_tokens`. An explicit zero is a provider observation. A null is unavailable. The observation is separate from `usage` and `cost_usd`.
 
 ### `llm_request_failed`
 
@@ -525,6 +529,8 @@ Carried on `node_finished.failure` exactly when `ok: false`, and copied onto the
 | `tool_denied`              | `tool_name`, `reason`                                      | A tool hit a terminal denial (path outside `roots`, `Bash` `cwd` outside the roots) and the loop ended. Effect and domain denials are non-terminal: see the [`tool_denied`](#tool_denied) event. |
 | `output_schema_violation`  | `errors`                                                   | The agent never delivered a `Respond` call matching `output_schema` within the correction budget. Last attempt's violations.               |
 | `timed_out`                | `limit_secs`, `stderr_tail?` (commands)                    | The call's `timeout_secs` elapsed. Preceded by a `node_timed_out` event.                                                                    |
+| `privacy_blocked`          |                                                            | Local privacy policy refused the payload or an effectful transformation.                                                                    |
+| `context_overflow`         | `reason`                                                   | Protected model input could not fit its configured window.                                                                                   |
 | `cancelled`                | `reason`                                                   | The call was in flight when the run ended (budget breach, uncaught throw, `run()` returning, interrupt) and was aborted.                    |
 
 The field is `node_kind` on `no_executor_registered` and `budget_kind` on `budget_exceeded` because `kind` is the serde tag.

@@ -16,6 +16,7 @@ pub mod events;
 pub mod execution;
 pub mod llm;
 pub mod mcp;
+pub mod middleware;
 pub mod node;
 pub mod pipeline;
 pub mod sandbox;

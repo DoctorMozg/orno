@@ -19,11 +19,18 @@ mod history;
 pub(crate) mod policy;
 mod run;
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
+use reqwest::header::HeaderValue;
+use serde_json::{Value, json};
+
+use crate::error::{AgentError, LlmError};
 use crate::events::redactor::Keep;
 use crate::events::{EventSink, Redactor};
-use crate::llm::LlmTransport;
+use crate::llm::{LlmRequest, LlmTransport, OrnoChatMessage, is_provider_auth_header};
+use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy::{self, Boundary, Decision, Disposition, Payload};
 use crate::tool::ToolHandler;
 use crate::tool::net_guard::{HostResolver, SystemResolver};
 
@@ -113,6 +120,243 @@ impl LoopAgent {
             .redact_bounded(s, self.config.body_excerpt_max_bytes, Keep::Head)
     }
 
+    pub(super) fn apply_privacy(
+        &self,
+        middleware: &ResolvedMiddleware,
+        payload: Payload<'_>,
+        boundary: Boundary<'_>,
+    ) -> Result<Decision, AgentError> {
+        let decision = privacy::apply(payload, boundary, middleware, Some(&self.config.redactor));
+        Self::check_privacy_decision(decision)
+    }
+
+    fn check_privacy_decision(decision: Decision) -> Result<Decision, AgentError> {
+        match decision.disposition {
+            Disposition::Blocked(reason) => {
+                tracing::warn!(
+                    privacy.reason = ?reason,
+                    privacy.rules = ?decision.rules,
+                    "privacy policy blocked payload",
+                );
+                Err(AgentError::PrivacyBlocked { decision })
+            },
+            Disposition::Redacted => {
+                tracing::debug!(privacy.rules = ?decision.rules, "privacy policy redacted payload");
+                Ok(decision)
+            },
+            Disposition::Unchanged => Ok(decision),
+        }
+    }
+
+    pub(super) fn protect_text(
+        &self,
+        middleware: &ResolvedMiddleware,
+        text: &mut String,
+    ) -> Result<(), AgentError> {
+        self.apply_privacy(middleware, Payload::Text(text), Boundary::Content)?;
+        Ok(())
+    }
+
+    /// Protect the full diagnostic so consumers can safely bound its excerpt.
+    pub(super) fn safe_diagnostic(&self, middleware: &ResolvedMiddleware, text: &str) -> String {
+        let mut safe = text.to_owned();
+        if self.protect_text(middleware, &mut safe).is_ok() {
+            self.config.redactor.redact(&safe).into_owned()
+        } else {
+            String::new()
+        }
+    }
+
+    /// Protect the request copy, keeping transport credentials and local history intact.
+    pub(super) fn protect_provider_request(
+        &self,
+        middleware: &ResolvedMiddleware,
+        request: &mut LlmRequest,
+    ) -> Result<(), AgentError> {
+        if middleware.pii.is_none() {
+            return Ok(());
+        }
+        self.protect_request_string(middleware, &mut request.provider, Boundary::Identity)?;
+        self.protect_request_string(middleware, &mut request.model, Boundary::Identity)?;
+        self.protect_provider_headers(middleware, request)?;
+        self.protect_request_string(middleware, &mut request.prompt, Boundary::Content)?;
+        if let Some(system) = &mut request.system {
+            self.protect_request_string(middleware, system, Boundary::Content)?;
+        }
+        for message in Arc::make_mut(&mut request.messages) {
+            self.protect_request_message(middleware, message)?;
+        }
+        for tool in Arc::make_mut(&mut request.tools) {
+            for text in [&mut tool.name, &mut tool.description] {
+                self.apply_privacy(middleware, Payload::Text(text), Boundary::Identity)?;
+            }
+            self.apply_privacy(
+                middleware,
+                Payload::Json(&mut tool.schema),
+                Boundary::Identity,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn protect_provider_headers(
+        &self,
+        middleware: &ResolvedMiddleware,
+        request: &mut LlmRequest,
+    ) -> Result<(), AgentError> {
+        let Some(endpoint) = &mut request.endpoint else {
+            return Ok(());
+        };
+        let header_policy = canonical_header_policy(middleware);
+        let mut rewritten = Vec::new();
+        for (name, value) in &endpoint.headers {
+            if is_provider_auth_header(&request.provider, name) {
+                continue;
+            }
+            if let Some(value) = self.protect_provider_header(&header_policy, name, value)? {
+                rewritten.push((name.clone(), value));
+            }
+        }
+        if !rewritten.is_empty() {
+            Arc::make_mut(endpoint).headers.extend(rewritten);
+        }
+        Ok(())
+    }
+
+    fn protect_provider_header(
+        &self,
+        middleware: &ResolvedMiddleware,
+        name: &str,
+        value: &str,
+    ) -> Result<Option<String>, AgentError> {
+        let wire_name = name.to_ascii_lowercase();
+        self.apply_privacy(
+            middleware,
+            Payload::Text(&mut wire_name.clone()),
+            Boundary::Identity,
+        )?;
+        if wire_name != name {
+            self.apply_privacy(
+                middleware,
+                Payload::Text(&mut name.to_owned()),
+                Boundary::Identity,
+            )?;
+        }
+        // Apply field pointers to canonical names without merging multiple
+        // declarations of the same header or changing their wire ordering.
+        let mut projection = json!({"headers": { (wire_name.as_str()): value }});
+        let is_valid = |candidate: &Value| {
+            candidate["headers"][&wire_name]
+                .as_str()
+                .is_some_and(|value| HeaderValue::from_str(value).is_ok())
+        };
+        let boundary = if wire_name == "host" {
+            Boundary::Identity
+        } else {
+            Boundary::Structured {
+                protected: &[],
+                is_valid: &is_valid,
+            }
+        };
+        // The diagnostic redactor registers all declared header literals.
+        // Only configured middleware rules rewrite wire header values.
+        let decision = Self::check_privacy_decision(privacy::apply(
+            Payload::Json(&mut projection),
+            boundary,
+            middleware,
+            None,
+        ))?;
+        let candidate = projection["headers"][&wire_name].as_str();
+        Ok(candidate
+            .filter(|_| decision.disposition == Disposition::Redacted)
+            .map(str::to_owned))
+    }
+
+    fn protect_request_string(
+        &self,
+        middleware: &ResolvedMiddleware,
+        text: &mut Arc<str>,
+        boundary: Boundary<'_>,
+    ) -> Result<(), AgentError> {
+        let mut candidate = text.to_string();
+        let decision = self.apply_privacy(middleware, Payload::Text(&mut candidate), boundary)?;
+        if decision.disposition == Disposition::Redacted {
+            *text = Arc::from(candidate);
+        }
+        Ok(())
+    }
+
+    fn protect_request_message(
+        &self,
+        middleware: &ResolvedMiddleware,
+        message: &mut OrnoChatMessage,
+    ) -> Result<(), AgentError> {
+        match message {
+            OrnoChatMessage::User { content } | OrnoChatMessage::Assistant { content } => {
+                self.protect_text(middleware, content)?;
+            },
+            OrnoChatMessage::ToolResult { call_id, content } => {
+                self.apply_privacy(middleware, Payload::Text(call_id), Boundary::Identity)?;
+                self.protect_text(middleware, content)?;
+            },
+            OrnoChatMessage::ToolCalls { calls } => {
+                for call in calls {
+                    for text in [&mut call.call_id, &mut call.fn_name] {
+                        self.apply_privacy(middleware, Payload::Text(text), Boundary::Identity)?;
+                    }
+                    self.apply_privacy(
+                        middleware,
+                        Payload::Json(&mut call.fn_arguments),
+                        Boundary::Content,
+                    )?;
+                }
+            },
+        }
+        Ok(())
+    }
+
+    /// Keep the provider failure classification while protecting its diagnostics.
+    pub(super) fn protect_llm_error(
+        &self,
+        middleware: &ResolvedMiddleware,
+        error: LlmError,
+    ) -> LlmError {
+        if middleware.pii.is_none() {
+            return error;
+        }
+        let safe = |text: &str| self.safe_diagnostic(middleware, text);
+        match error {
+            LlmError::Rejected(message) => LlmError::Rejected(safe(&message)),
+            LlmError::AuthFailed { provider } => LlmError::AuthFailed {
+                provider: safe(&provider),
+            },
+            LlmError::RateLimited { provider } => LlmError::RateLimited {
+                provider: safe(&provider),
+            },
+            LlmError::ModelNotFound { provider, model } => LlmError::ModelNotFound {
+                provider: safe(&provider),
+                model: safe(&model),
+            },
+            LlmError::ApiError {
+                provider,
+                status,
+                body,
+            } => LlmError::ApiError {
+                provider: safe(&provider),
+                status,
+                body: safe(&body),
+            },
+            LlmError::Transport(source) => {
+                // Keeping the original source could expose raw contents via Debug or source().
+                LlmError::Transport(Box::new(std::io::Error::other(safe(&format!(
+                    "{source:#}"
+                )))))
+            },
+            LlmError::ConfigError(message) => LlmError::ConfigError(safe(&message)),
+            LlmError::ParseError(message) => LlmError::ParseError(safe(&message)),
+        }
+    }
+
     /// Locate the handler for a tool by its declared name. Returns
     /// `None` only when the name slipped past the `allowed_tools`
     /// cross-check — treated as `AgentError::UnknownToolCalled` at the
@@ -120,6 +364,26 @@ impl LoopAgent {
     fn find_handler(&self, tool_name: &str) -> Option<&Arc<dyn ToolHandler>> {
         self.config.tools.iter().find(|h| h.name() == tool_name)
     }
+}
+
+fn canonical_header_policy(middleware: &ResolvedMiddleware) -> Cow<'_, ResolvedMiddleware> {
+    const PREFIX: &str = "/headers/";
+    let mut normalized = Cow::Borrowed(middleware);
+    if let Some(settings) = &middleware.pii {
+        for (index, field) in settings.fields.iter().enumerate() {
+            let Some(suffix) = field.pointer.strip_prefix(PREFIX) else {
+                continue;
+            };
+            let name = suffix.split('/').next().unwrap_or_default();
+            if name.bytes().any(|byte| byte.is_ascii_uppercase())
+                && let Some(settings) = &mut normalized.to_mut().pii
+            {
+                let name_range = PREFIX.len()..PREFIX.len() + name.len();
+                settings.fields[index].pointer[name_range].make_ascii_lowercase();
+            }
+        }
+    }
+    normalized
 }
 
 /// Translate a declared tool name (possibly containing dots, as

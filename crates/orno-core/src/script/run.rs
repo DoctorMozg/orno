@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -59,7 +60,23 @@ pub struct HostCall {
     pub payload: Value,
     /// Phase and label for events, separate from the request payload.
     pub metadata: CallMetadata,
+    pub(crate) agent_input: Option<AgentInput>,
     reply: Replier,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct AgentInput {
+    pub(crate) json: String,
+    pub(crate) inspectable: bool,
+    tag: String,
+    pub(crate) prompt: String,
+}
+
+impl AgentInput {
+    pub(crate) fn fence(&self, prompt: &str, json: &str) -> String {
+        let tag = &self.tag;
+        format!("{prompt}\n\n<{tag}>\n{json}\n</{tag}>")
+    }
 }
 
 #[derive(Debug)]
@@ -69,10 +86,17 @@ struct Replier {
 }
 
 impl HostCall {
+    pub(crate) const IDENTITY_REFUSAL_PREFIX: &str = "privacy-refusal:";
+
     /// The node id on events: `<name>#<seq>`.
     #[must_use]
     pub fn node_id(&self) -> String {
         format!("{}#{}", self.name, self.seq)
+    }
+
+    /// A stable refusal ID outside the namespace of named calls.
+    pub(crate) fn identity_refusal_id(&self) -> String {
+        format!("{}{}", Self::IDENTITY_REFUSAL_PREFIX, self.reply.id)
     }
 
     /// Resolve the script's promise with `value`.
@@ -120,6 +144,17 @@ pub enum ScriptEvent {
     Finished(Result<Option<Value>, ScriptError>),
 }
 
+/// The original structure of a non-Error throw, when it can be inspected.
+pub(crate) enum Thrown {
+    Json(Value),
+    Opaque,
+}
+
+pub(crate) struct RunEvent {
+    pub(crate) event: ScriptEvent,
+    pub(crate) thrown: Option<Thrown>,
+}
+
 /// Inputs of one run.
 #[derive(Debug, Clone)]
 pub struct RunParams {
@@ -146,7 +181,7 @@ pub(crate) struct RunRequest {
 /// The VM thread's ends of a run's channels.
 #[derive(Clone)]
 pub(crate) struct RunLink {
-    pub(crate) events: UnboundedSender<ScriptEvent>,
+    pub(crate) events: UnboundedSender<RunEvent>,
     pub(crate) requests: mpsc::Sender<Request>,
 }
 
@@ -157,6 +192,7 @@ pub(crate) struct CallRequest {
     pub(crate) seq: u32,
     pub(crate) payload: Value,
     pub(crate) metadata: CallMetadata,
+    pub(crate) agent_input: Option<AgentInput>,
 }
 
 impl RunLink {
@@ -167,6 +203,7 @@ impl RunLink {
             seq,
             payload,
             metadata,
+            agent_input,
         } = request;
         let call = HostCall {
             kind,
@@ -174,18 +211,31 @@ impl RunLink {
             seq,
             payload,
             metadata,
+            agent_input,
             reply: Replier {
                 id,
                 requests: self.requests.clone(),
             },
         };
-        if self.events.send(ScriptEvent::Call(call)).is_err() {
+        let event = RunEvent {
+            event: ScriptEvent::Call(call),
+            thrown: None,
+        };
+        if self.events.send(event).is_err() {
             tracing::debug!("the run's owner is gone; dropping a host call");
         }
     }
 
-    pub(crate) fn finish(&self, result: Result<Option<Value>, ScriptError>) {
-        if self.events.send(ScriptEvent::Finished(result)).is_err() {
+    pub(crate) fn finish(
+        &self,
+        result: Result<Option<Value>, ScriptError>,
+        thrown: Option<Thrown>,
+    ) {
+        let event = RunEvent {
+            event: ScriptEvent::Finished(result),
+            thrown,
+        };
+        if self.events.send(event).is_err() {
             tracing::debug!("the run's owner is gone; dropping the run result");
         }
     }
@@ -193,7 +243,7 @@ impl RunLink {
 
 /// A run in progress. Dropping it before `Finished` aborts the script.
 pub struct ScriptRun {
-    pub(crate) events: UnboundedReceiver<ScriptEvent>,
+    pub(crate) events: UnboundedReceiver<RunEvent>,
     pub(crate) requests: mpsc::Sender<Request>,
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) finished: bool,
@@ -202,11 +252,15 @@ pub struct ScriptRun {
 impl ScriptRun {
     /// The next call or the final result; `None` once the VM has hung up.
     pub async fn next(&mut self) -> Option<ScriptEvent> {
-        let event = self.events.recv().await;
-        if matches!(event, Some(ScriptEvent::Finished(_))) {
+        self.next_with_throw().await.map(|event| event.event)
+    }
+
+    pub(crate) async fn next_with_throw(&mut self) -> Option<RunEvent> {
+        let event = self.events.recv().await?;
+        if matches!(event.event, ScriptEvent::Finished(_)) {
             self.finished = true;
         }
-        event
+        Some(event)
     }
 
     /// Stop the script at its next interrupt check, or at once when it is

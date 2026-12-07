@@ -218,6 +218,8 @@ interface OrnoError extends Error {
     | "budget_exceeded"
     | "tool_denied"
     | "output_schema_violation"
+    | "privacy_blocked"
+    | "context_overflow"
     | "timed_out"
     | "cancelled";
   /** `executor_error`: the error chain. */
@@ -233,6 +235,7 @@ interface OrnoError extends Error {
   budget_kind?: BudgetKind;
   /** `tool_denied`. */
   tool_name?: string;
+  /** `tool_denied` or `context_overflow`. */
   reason?: string;
   /** `output_schema_violation`: the last attempt's violations. */
   errors?: string[];
@@ -310,6 +313,28 @@ interface AgentPolicy {
 
 type AgentEffort = "NONE" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH" | "MAX";
 
+type PrivacyAction = "redact" | "block";
+type PiiRecognizer =
+  | { id: string; action: PrivacyAction; kind: "email" | "luhn" }
+  | { id: string; action: PrivacyAction; kind: "regex"; pattern: string };
+
+interface MiddlewareConfig {
+  command_filter?: Record<string, never> | false;
+  compression?: Record<string, never> | false;
+  context_budget?: {
+    window_tokens: number;
+    /** Positive and smaller than window_tokens. */
+    completion_reserve: number;
+    /** Names as written in allowed_tools. Omission keeps the authorized catalog. */
+    tools?: string[];
+  } | false;
+  pii?: {
+    fields?: { id: string; action: PrivacyAction; pointer: string }[];
+    recognizers?: PiiRecognizer[];
+  } | false;
+  cache_telemetry?: Record<string, never> | false;
+}
+
 interface AgentConfig {
   model: string;
   provider: string;
@@ -328,6 +353,8 @@ interface AgentConfig {
   base_url?: string | null;
   headers?: Record<string, SecretString>;
   price?: Price | null;
+  /** An object replaces that plugin's settings, false disables it, and omission inherits. */
+  middleware?: MiddlewareConfig;
 }
 
 interface CommandSpec {
@@ -386,4 +413,6 @@ interface PlanSpec {
   commands?: Record<string, CommandSpec>;
   mcp_servers?: Record<string, McpServerConfig>;
   git?: GitSpec | null;
+  /** Middleware defaults for agents and run-level processing. */
+  middleware?: MiddlewareConfig;
 }

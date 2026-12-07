@@ -27,6 +27,7 @@ Task-shaped recipes. Pick the one that matches what you're trying to do.
 - [Pass secrets](how-to/pass-secrets.md): `export const secrets`, `secret()` handles, redaction, provider keys.
 - [Pass state between calls](how-to/pass-state-between-calls.md): `SetState`, `result.state` and plain JS variables.
 - [Tighten the budget](how-to/tighten-budget.md): sizing the run budget and per-agent ceilings.
+- [Benchmark middleware](how-to/benchmark-middleware.md). Reproduce the loopback matrix and check local comparator availability.
 - [Debug a failed run](how-to/debug-failure.md): reading the streams, identifying the failure kind, replaying a recording.
 - [Run parallel coders](how-to/run-parallel-coders.md): one agent per git worktree, landed through the merge queue behind a test command.
 - [Generate a pipeline](how-to/generate-a-pipeline.md): have a model draft `pipeline.js`, then review it before `orno run`.
@@ -37,6 +38,7 @@ Mechanical specs of every public surface, for looking something up. The explanat
 
 - [CLI](reference/cli.md): every subcommand and its flags.
 - [Pipeline JS](reference/pipeline-js.md): the pipeline file, covering `plan()`, `run()`, worktrees and the merge queue, the `orno` module, recording and replay.
+- [Middleware](reference/middleware.md). Configure the five opt-in controls and inspect their effective policy.
 - [Tools](reference/tools.md): every builtin tool, its arguments, and its effect class.
 - [Events](reference/events.md): wire format of the NDJSON event stream.
 - [Errors](reference/errors.md): typed error enums and their causes.

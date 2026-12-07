@@ -1,0 +1,182 @@
+//! Global publication order for configured strict replay.
+
+use std::collections::VecDeque;
+
+use crate::events::{Event, NodeFailure};
+use crate::script::HostCall;
+
+use super::super::{CallOutput, Driver, End, Running};
+use super::{CallEntry, CallResult, Decision};
+
+#[derive(Debug, Clone, Copy)]
+enum Action {
+    Start,
+    Event,
+    Finish,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Publication {
+    node_id: String,
+    action: Action,
+}
+
+impl Publication {
+    pub(super) fn collect(
+        schedule: &mut Vec<(u64, Self)>,
+        node_id: &str,
+        events: usize,
+        positions: Vec<u64>,
+    ) -> bool {
+        if positions.len() != events + 2 || !positions.is_sorted() {
+            return false;
+        }
+        let actions = std::iter::once(Action::Start)
+            .chain(std::iter::repeat_n(Action::Event, events))
+            .chain(std::iter::once(Action::Finish));
+        schedule.extend(
+            positions
+                .into_iter()
+                .zip(actions)
+                .map(|(position, action)| {
+                    (
+                        position,
+                        Self {
+                            node_id: node_id.to_string(),
+                            action,
+                        },
+                    )
+                }),
+        );
+        true
+    }
+
+    pub(super) fn schedule(mut positions: Vec<(u64, Self)>) -> VecDeque<Self> {
+        positions.sort_unstable_by_key(|(position, _)| *position);
+        // An interrupted tape may have snapshots of some calls but miss the
+        // publications of other calls. Keep its existing call-block semantics.
+        if positions
+            .iter()
+            .zip(0..)
+            .any(|((position, _), expected)| *position != expected)
+        {
+            return VecDeque::new();
+        }
+        positions
+            .into_iter()
+            .map(|(_, publication)| publication)
+            .collect()
+    }
+}
+
+pub(crate) struct OrderedCall {
+    call: HostCall,
+    running: Running,
+    events: VecDeque<Event>,
+    entry: Box<CallEntry>,
+}
+
+impl Driver<'_> {
+    pub(in crate::execution::script_run) async fn replay_ready(&mut self) -> Option<End> {
+        while let Some(next) = self.publications.front() {
+            if matches!(next.action, Action::Start) && self.pending.is_empty() {
+                return None;
+            }
+            let next = self.publications.pop_front()?;
+            match next.action {
+                Action::Start => {
+                    let call = self.pending.pop_front()?;
+                    let start = match self.prepare_call(&call, Some(&next.node_id)) {
+                        Ok(start) => start,
+                        Err(miss) => return Some(End::ReplayMiss(miss)),
+                    };
+                    let Decision::Replay(mut entry) = start.decision else {
+                        return Some(End::Internal("ordered replay has no recorded call".into()));
+                    };
+                    self.start_node(&start.running).await;
+                    self.ordered_calls.insert(
+                        next.node_id,
+                        OrderedCall {
+                            call,
+                            running: start.running,
+                            events: std::mem::take(&mut entry.events).into(),
+                            entry,
+                        },
+                    );
+                },
+                Action::Event => {
+                    let Some(event) = self
+                        .ordered_calls
+                        .get_mut(&next.node_id)
+                        .and_then(|call| call.events.pop_front())
+                    else {
+                        return Some(End::Internal("ordered replay has no recorded event".into()));
+                    };
+                    self.runner.sink.record(event).await;
+                },
+                Action::Finish => {
+                    let Some(call) = self.ordered_calls.remove(&next.node_id) else {
+                        return Some(End::Internal("ordered replay has no pending call".into()));
+                    };
+                    if let Some(end) = self.replay_finish(call).await {
+                        return Some(end);
+                    }
+                },
+            }
+        }
+        None
+    }
+
+    async fn replay_finish(&mut self, call: OrderedCall) -> Option<End> {
+        if let Some(output) = CallOutput::from_entry(&call.entry) {
+            self.env.replay_charge(output.usage);
+            return self.settle(&call.running, call.call, output).await;
+        }
+        let end = match call.entry.result {
+            CallResult::BudgetExceeded { budget_kind } => Some(End::Breach(budget_kind)),
+            _ => None,
+        };
+        self.replay_unsettled(call).await;
+        end
+    }
+
+    async fn replay_unsettled(&mut self, call: OrderedCall) {
+        let CallEntry {
+            result,
+            failure,
+            usage,
+            ..
+        } = *call.entry;
+        self.env.replay_charge(usage);
+        self.finish_unsettled(&call.running, failure.as_ref(), result, usage)
+            .await;
+    }
+
+    pub(in crate::execution::script_run) async fn cancel_ordered(&mut self, reason: &str) {
+        let failure = NodeFailure::Cancelled {
+            reason: reason.to_string(),
+        };
+        while let Some(publication) = self.publications.pop_front() {
+            match publication.action {
+                Action::Event => {
+                    if let Some(call) = self.ordered_calls.get_mut(&publication.node_id)
+                        && matches!(call.entry.result, CallResult::Unsettled)
+                        && let Some(event) = call.events.pop_front()
+                    {
+                        self.runner.sink.record(event).await;
+                    }
+                },
+                Action::Finish => {
+                    if let Some(call) = self.ordered_calls.remove(&publication.node_id) {
+                        if matches!(call.entry.result, CallResult::Unsettled) {
+                            self.replay_unsettled(call).await;
+                        } else {
+                            self.finish_node(&call.running, Some(&failure)).await;
+                        }
+                    }
+                },
+                Action::Start => {},
+            }
+        }
+    }
+}
