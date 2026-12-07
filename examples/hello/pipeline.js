@@ -7,6 +7,7 @@ export function plan() {
       greeter: {
         model: "openai/gpt-5",
         provider: "openrouter",
+        effort: "NONE",
         system: "You are friendly.",
         allowed_tools: [],
         policy: {

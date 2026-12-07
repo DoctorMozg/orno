@@ -13,6 +13,8 @@
 //   export async function run(ctx) { ... }
 
 declare module "orno" {
+  export {};
+
   /** A reference to a secret declared in `export const secrets`. */
   export interface SecretRef {
     readonly $secret: string;
@@ -43,6 +45,28 @@ declare module "orno" {
    * `ctx.agent.<name>(prompt, { input })` serializes and fences `input`.
    */
   export function fence(text: string): string;
+
+  type SchemaObject = Record<string, unknown>;
+  type SchemaFragment = SchemaObject | boolean;
+  const optionalSchemaField: unique symbol;
+  interface OptionalSchemaField {
+    readonly [optionalSchemaField]: SchemaFragment;
+  }
+
+  /** Builds ordinary JSON Schema for fields such as `output_schema`. */
+  export const schema: {
+    string(): SchemaObject;
+    number(): SchemaObject;
+    integer(): SchemaObject;
+    boolean(): SchemaObject;
+    null(): SchemaObject;
+    enum(values: readonly string[]): SchemaObject;
+    array(items: SchemaFragment): SchemaObject;
+    /** Allows an object field to be omitted. */
+    optional(field: SchemaFragment): OptionalSchemaField;
+    /** Fields are required by default. Extra properties are rejected. */
+    object(fields: Readonly<Record<string, SchemaFragment | OptionalSchemaField>>): SchemaObject;
+  };
 }
 
 /** Literal text, or a secret handle from `secret()`. */

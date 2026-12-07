@@ -4,6 +4,24 @@ use serde_json::{Value, json};
 use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+fn transport_for(provider: &str) -> GenAiTransport {
+    let config = AgentConfig {
+        model: "unused".into(),
+        provider: provider.into(),
+        effort: None,
+        system: None,
+        allowed_tools: Vec::new(),
+        output_schema: None,
+        base_url: None,
+        headers: BTreeMap::new(),
+        price: None,
+        middleware: Default::default(),
+        policy: tests::default_policy(),
+    };
+    GenAiTransport::from_agents(&BTreeMap::from([("test".into(), config)]), &BTreeMap::new())
+        .unwrap()
+}
+
 fn request(server: &MockServer, provider: &str, model: &str, effort: Option<Effort>) -> LlmRequest {
     let mut request = LlmRequest::from_prompt(provider, model, "hi");
     let base_url = if provider == "ollama" {
@@ -75,7 +93,7 @@ async fn openai_uses_documented_efforts(
         1,
     )
     .await;
-    let transport = GenAiTransport::from_providers(["openai"], &BTreeMap::new()).unwrap();
+    let transport = transport_for("openai");
     transport
         .complete(request(&server, "openai", model, Some(effort)))
         .await
@@ -103,7 +121,7 @@ async fn router_prefers_model_metadata_and_caches_it() {
         2,
     )
     .await;
-    let transport = GenAiTransport::from_providers(["openrouter"], &BTreeMap::new()).unwrap();
+    let transport = transport_for("openrouter");
     for effort in [Effort::None, Effort::Medium] {
         transport
             .complete(request(&server, "openrouter", "openai/gpt-5", Some(effort)))
@@ -127,7 +145,7 @@ async fn anthropic_uses_advertised_max_even_without_xhigh() {
         .expect(1)
         .mount(&server)
         .await;
-    let transport = GenAiTransport::from_providers(["anthropic"], &BTreeMap::new()).unwrap();
+    let transport = transport_for("anthropic");
     let model = "claude-sonnet-4-6";
     for (effort, body) in [
         (
@@ -172,7 +190,7 @@ async fn ollama_sends_the_native_thinking_setting(
         1,
     )
     .await;
-    let transport = GenAiTransport::from_providers(["ollama"], &BTreeMap::new()).unwrap();
+    let transport = transport_for("ollama");
     transport
         .complete(request(&server, "ollama", "local", Some(effort)))
         .await
@@ -190,7 +208,7 @@ async fn unknown_effort_support_uses_default_and_legacy_suffix_still_works() {
         1,
     )
     .await;
-    let transport = GenAiTransport::from_providers(["openai"], &BTreeMap::new()).unwrap();
+    let transport = transport_for("openai");
     transport
         .complete(request(
             &server,
@@ -226,7 +244,7 @@ async fn legacy_anthropic_thinking_respects_the_completion_cap() {
         1,
     )
     .await;
-    let transport = GenAiTransport::from_providers(["anthropic"], &BTreeMap::new()).unwrap();
+    let transport = transport_for("anthropic");
     for cap in [1024, 2048] {
         let mut request = request(
             &server,

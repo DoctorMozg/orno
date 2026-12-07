@@ -657,6 +657,7 @@ impl<'a> Driver<'a> {
             replayed = matches!(decision, Decision::Replay(_)),
             "host call starting"
         );
+        // Resume uses the current labels so editing them keeps cached results usable.
         let metadata = match &decision {
             _ if identity_blocked => CallMetadata::default(),
             Decision::Replay(entry) if offline => entry.metadata.clone(),

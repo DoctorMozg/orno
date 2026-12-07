@@ -72,6 +72,15 @@ fn repairs_a_draft_and_publishes_without_executing_it() {
 }
 
 #[test]
+fn accepts_a_fenced_draft_with_trailing_commentary() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let response = format!("```javascript\n{VALID_SOURCE}```  \nThis drafts the workflow.");
+    draft(root.path(), &[&response]).assert().success();
+    let written = fs::read_to_string(root.path().join("review.js")).expect("draft file");
+    assert_eq!(written.trim(), VALID_SOURCE.trim());
+}
+
+#[test]
 fn leaves_no_destination_when_repair_rounds_are_exhausted() {
     let root = tempfile::tempdir().expect("tempdir");
     draft(root.path(), &["broken", "broken", "broken", VALID_SOURCE])

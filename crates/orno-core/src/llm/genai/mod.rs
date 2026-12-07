@@ -350,7 +350,7 @@ async fn exec_chat_with_retry(
                         clippy::cast_possible_truncation,
                         reason = "the low 64 random bits are the intended jitter source"
                     )]
-                    let random = ulid::Ulid::new().random() as u64;
+                    let random = ulid::Ulid::generate().random() as u64;
                     let delay_ms = jittered_delay_ms(
                         RETRY_BASE_DELAY_MS.saturating_mul(1u64 << attempt),
                         random,

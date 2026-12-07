@@ -30,3 +30,66 @@ export const secret = (name, options = {}) => {
 };
 
 export const fence = (text) => host.fence(text);
+
+const optionalField = Symbol("optionalField");
+
+const isPlainObject = (value) => {
+  if (value === null || typeof value !== "object") return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+};
+
+const isOptional = (value) => isPlainObject(value) && Object.hasOwn(value, optionalField);
+
+const requireFragment = (value, where) => {
+  if (isOptional(value)) {
+    throw new TypeError(where + ": schema.optional() is only for object fields");
+  }
+  if (typeof value !== "boolean" && !isPlainObject(value)) {
+    throw new TypeError(where + ": expected a JSON Schema object or boolean");
+  }
+  return value;
+};
+
+export const schema = Object.freeze({
+  string: () => ({ type: "string" }),
+  number: () => ({ type: "number" }),
+  integer: () => ({ type: "integer" }),
+  boolean: () => ({ type: "boolean" }),
+  null: () => ({ type: "null" }),
+  enum(values) {
+    if (!Array.isArray(values) || values.length === 0) {
+      throw new TypeError("schema.enum(): expected a non-empty array of strings");
+    }
+    const choices = Array.from(values);
+    if (!choices.every((value) => typeof value === "string")) {
+      throw new TypeError("schema.enum(): expected an array of strings");
+    }
+    if (new Set(choices).size !== choices.length) {
+      throw new TypeError("schema.enum(): values must be unique");
+    }
+    return { type: "string", enum: choices };
+  },
+  array(items) {
+    return { type: "array", items: requireFragment(items, "schema.array()") };
+  },
+  optional(field) {
+    return Object.freeze({ [optionalField]: requireFragment(field, "schema.optional()") });
+  },
+  object(fields) {
+    if (!isPlainObject(fields) || isOptional(fields)) {
+      throw new TypeError("schema.object(): expected an object of field schemas");
+    }
+    const properties = Object.create(null);
+    const required = [];
+    for (const [name, field] of Object.entries(fields)) {
+      if (isOptional(field)) {
+        properties[name] = field[optionalField];
+      } else {
+        properties[name] = requireFragment(field, "schema.object() field " + JSON.stringify(name));
+        required.push(name);
+      }
+    }
+    return { type: "object", properties, required, additionalProperties: false };
+  },
+});

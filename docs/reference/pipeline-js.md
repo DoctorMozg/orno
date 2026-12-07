@@ -12,6 +12,7 @@ export function plan() {
       greeter: {
         model: "openai/gpt-5",
         provider: "openrouter",
+        effort: "NONE",
         policy: {
           max_iterations: 1,
           max_total_tokens: 1000,
@@ -165,6 +166,8 @@ Set `effort` to `"NONE"`, `"LOW"`, `"MEDIUM"`, `"HIGH"`, `"XHIGH"`, or `"MAX"`. 
 
 Orno uses provider capability metadata where available and falls back to documented model capabilities. With a custom `base_url`, the configured `provider` still selects the request format. When Orno cannot determine a supported setting, it logs a warning with a link to [open an issue](https://github.com/DoctorMozg/orno/issues/new) and uses the endpoint's default behavior.
 
+The [hello example](../../examples/hello/) requests `NONE` for a short reply. The [PR review example](../../examples/pr-review/) requests `HIGH` for the reviewer and `MEDIUM` for each lens.
+
 #### allowed_tools
 
 Entries are exact strings:
@@ -225,6 +228,30 @@ output_schema: {
   required: ["verdict"],
 },
 ```
+
+##### Schema helpers
+
+Import `schema` from `orno` to build JSON Schema in JavaScript. Use its result directly as an agent's `output_schema`.
+
+```js
+import { schema as s } from "orno";
+
+const output_schema = s.object({
+  verdict: s.enum(["ok", "block"]),
+  findings: s.array(s.string()),
+  summary: s.optional({ type: "string", maxLength: 500 }),
+});
+```
+
+| Helper | Description |
+| ------ | ----------- |
+| `s.object(fields)` | Builds an object schema. All fields are required by default, and extra properties are rejected. |
+| `s.optional(field)` | Lets a field be omitted from an object. When the field is present, its value must match its schema. |
+| `s.array(items)` | Applies the item schema to every element of an array. |
+| `s.enum(values)` | Accepts one of the listed strings. Supply at least one value, with no duplicates. |
+| `s.string()`, `s.number()`, `s.integer()`, `s.boolean()`, `s.null()` | Build schemas for the corresponding JSON types. |
+
+Object fields and array items can also use raw JSON Schema fragments. `orno plan` prints the resulting schema, and `Respond` uses it for the same runtime validation as any `output_schema`. In the editor declarations, the validated `result.json` has type `unknown`.
 
 #### base_url and headers
 
@@ -572,6 +599,7 @@ import { file, secret, fence } from "orno";
 | `file.json(path)` | any      | The file parsed as JSON. A parse error is rethrown as `file.json("path"): ...`.                    |
 | `secret(name)`    | handle   | See [secrets](#secrets).                                                                           |
 | `fence(text)`     | string   | See below.                                                                                         |
+| `schema`          | object   | [Helpers for building JSON Schema](#schema-helpers).                                                |
 
 Both file helpers work at module load, in `plan()` and in `run()`. They resolve relative to the entry script's directory, even when called in an imported module. Absolute paths and paths that resolve outside that directory throw. For example, `./prompts/../settings.json` works if its canonical path stays inside the directory.
 
@@ -634,7 +662,7 @@ Script behavior depends on its declared inputs, local modules and data files, an
 
 `orno run x.js --record run.ndjson` writes one NDJSON line per finished call, as it ends, so a killed run leaves a usable file. It creates the file with mode 0600 and fails if it exists. The header holds the format version, the script path and its BLAKE3 hash, the run id, the clock `Date` read, and the declared `env`. Per call, a line holds the node id, a request hash, how the promise settled, the tokens and cost charged, the failure, and every event the call emitted. MCP lifecycle events go in as run-level lines.
 
-The request hash covers the call's payload and the agent or command entry from `plan()` (secrets as handles), so a changed prompt, model, system prompt or argv is a different request. An agent call's hash also covers the effort settings of its reachable subagents. Replay prefers the entry with the same node ID and request hash. Otherwise it uses the earliest unused entry with the same hash and re-stamps its events with the current call's ID.
+The request hash covers the call's payload and the agent or command entry from `plan()` (secrets as handles), so a changed prompt, model, effort, system prompt or argv is a different request. An agent call's hash also covers the effort settings of its reachable subagents. Replay prefers the entry with the same node ID and request hash. Otherwise it uses the earliest unused entry with the same hash and re-stamps its events with the current call's ID.
 
 For record and resume, Orno checks declared environment values as supplied. If existing secret redaction or active privacy rules would change or block a value, admission fails before tape writes, events, or tool effects. The original environment drives `plan()`. Recorded call settlements and events have already passed their applicable privacy and secret checks.
 

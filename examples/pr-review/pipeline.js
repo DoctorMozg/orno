@@ -46,8 +46,9 @@ const VERDICT_SCHEMA = {
 
 // Lenses are read-only and jailed to the checkout; the parent only delegates.
 const lens = (name, limits) => ({
-  model: "anthropic/claude-sonnet-4.5",
+  model: "anthropic/claude-sonnet-4.6",
   provider: "openrouter",
+  effort: "MEDIUM",
   system: `${prompt(`prompts/${name}.md`)}\n\n${prompt("prompts/lens-reply.md")}`,
   allowed_tools: ["Read"],
   policy: {
@@ -65,8 +66,9 @@ export function plan() {
     budget: { max_agent_calls: 1, max_cmd_calls: 1, timeout_secs: 1800 },
     agents: {
       pr_reviewer: {
-        model: "anthropic/claude-sonnet-4.5",
+        model: "anthropic/claude-sonnet-4.6",
         provider: "openrouter",
+        effort: "HIGH",
         system: prompt("prompts/reviewer.md"),
         // The verdict arrives validated in `result.json`, so run() never
         // parses model text.
