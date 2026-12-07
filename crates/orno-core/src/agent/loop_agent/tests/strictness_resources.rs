@@ -8,6 +8,7 @@ use crate::events::{BudgetKind, Event, InMemorySink, Redactor};
 use crate::llm::{LlmResponse, OrnoChatMessage, OrnoChatToolCall, Usage, dummy::ScriptedTransport};
 use crate::tool::ToolEffect;
 use crate::util::trace_capture::{TRACE_CAPTURE_LOCK, capture_drain, install_global_capture};
+use rstest::rstest;
 use std::sync::Arc;
 
 #[tokio::test]
@@ -183,6 +184,32 @@ async fn max_tokens_decrements_across_iterations() {
         Some(600),
         "second iteration must request the remaining budget after a 400-token first turn",
     );
+}
+
+#[rstest]
+#[case::large_budget_leaves_provider_default(4_000_000, None)]
+#[case::just_above_threshold(16_385, None)]
+#[case::at_threshold(16_384, Some(16_384))]
+#[case::small_budget_caps(1_000, Some(1_000))]
+#[tokio::test]
+async fn budget_derived_cap_only_when_small(#[case] budget: u64, #[case] expected: Option<u32>) {
+    // Providers reject a `max_tokens` above the model's output limit, so a
+    // multi-million run budget must not become the per-request completion cap.
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        ScriptedTransport::text_response("done"),
+    ]));
+    let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), Vec::new());
+
+    let mut req = request();
+    req.policy.max_iterations = 1;
+    req.policy.max_total_tokens = budget;
+
+    agent
+        .run("run_test", "n", req)
+        .await
+        .expect("run must succeed");
+
+    assert_eq!(transport.max_tokens_seen(), vec![expected]);
 }
 
 #[tokio::test]

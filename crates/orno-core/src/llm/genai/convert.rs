@@ -406,9 +406,27 @@ fn status_to_error(provider: &str, model: &str, status: u16, body: &str) -> LlmE
         _ => LlmError::ApiError {
             provider: provider.to_string(),
             status,
-            body: String::new(),
+            body: truncate_api_err_body(body),
         },
     }
+}
+
+/// In-memory cap on `LlmError::ApiError.body`, so a multi-megabyte HTML error
+/// page does not follow the error chain; the head holds the JSON message.
+const MAX_API_ERR_BODY_BYTES: usize = 512;
+
+/// Keeps the body's head up to the cap, cut back to a UTF-8 boundary, and
+/// names the dropped byte count so a cut body is never mistaken for a short one.
+fn truncate_api_err_body(body: &str) -> String {
+    if body.len() <= MAX_API_ERR_BODY_BYTES {
+        return body.to_string();
+    }
+    let mut end = MAX_API_ERR_BODY_BYTES;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    let dropped = body.len() - end;
+    format!("{}…[{dropped} bytes truncated]", &body[..end])
 }
 
 /// Usage reported by a provider uses `Option<i32>` fields (genai
@@ -675,7 +693,7 @@ mod tests {
                 LlmError::ApiError {
                     status: 500, body, ..
                 },
-            ) => assert!(!body.contains("boom")),
+            ) => assert_eq!(body, "boom"),
             _ => panic!("HTTP {status} mapped to {err:?}"),
         }
     }
@@ -772,10 +790,46 @@ mod tests {
         match status_to_error("ollama", "llama3", 404, "404 page not found") {
             LlmError::ApiError { status, body, .. } => {
                 assert_eq!(status, 404);
-                assert!(!body.contains("404 page not found"));
+                assert_eq!(body, "404 page not found");
             },
             other => panic!("expected ApiError, got {other:?}"),
         }
+    }
+
+    fn api_error_body(body: &str) -> String {
+        match status_to_error("x", "m", 500, body) {
+            LlmError::ApiError { body, .. } => body,
+            other => panic!("expected ApiError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn api_error_body_keeps_a_bounded_head_with_a_marker() {
+        let body = format!("{}{}", "a".repeat(MAX_API_ERR_BODY_BYTES), "b".repeat(100));
+        assert_eq!(
+            api_error_body(&body),
+            format!(
+                "{}…[100 bytes truncated]",
+                "a".repeat(MAX_API_ERR_BODY_BYTES)
+            ),
+        );
+    }
+
+    #[test]
+    fn api_error_body_cuts_on_a_char_boundary() {
+        // 'é' is two bytes, so byte 512 falls inside the last kept character.
+        let body = format!(
+            "{}é{}",
+            "a".repeat(MAX_API_ERR_BODY_BYTES - 1),
+            "z".repeat(10)
+        );
+        assert_eq!(
+            api_error_body(&body),
+            format!(
+                "{}…[12 bytes truncated]",
+                "a".repeat(MAX_API_ERR_BODY_BYTES - 1)
+            ),
+        );
     }
 
     #[test]
@@ -804,7 +858,7 @@ mod tests {
             } => {
                 assert_eq!(provider, "x");
                 assert_eq!(status, 503);
-                assert!(!body.contains("upstream boom"));
+                assert_eq!(body, "upstream boom");
             },
             other => panic!("expected ApiError, got {other:?}"),
         }

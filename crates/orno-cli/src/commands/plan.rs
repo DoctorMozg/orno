@@ -51,23 +51,25 @@ fn inspection_redactor(
         McpServerConfig::Stdio(server) => Some(&server.env),
         _ => None,
     });
-    let env_literals = spec
+    // Run-time redaction misses literals under declared names; inspection masks them too.
+    let declared_env_literals = spec
         .commands
         .values()
         .map(|command| &command.env)
         .chain(stdio_env)
         .flatten()
-        .filter(|(key, _)| credential_env_key(key, declared))
-        .filter_map(|(_, value)| value.literal());
+        .filter(|(key, _)| declared.contains(key))
+        .filter_map(|(_, value)| value.literal())
+        .map(str::to_owned);
     // Number the entries so equally named slots in different scopes all contribute.
     let patterns = secrets
         .values()
         .chain(providers.values())
-        .map(String::as_str)
-        .chain(spec.inspection_literal_credentials())
-        .chain(env_literals)
+        .cloned()
+        .chain(spec.literal_credentials().into_values())
+        .chain(declared_env_literals)
         .enumerate()
-        .map(|(index, value)| (index.to_string(), value.to_owned()))
+        .map(|(index, value)| (index.to_string(), value))
         .collect();
     Redactor::new(&patterns)
 }
@@ -148,30 +150,7 @@ fn mask_plan_values(redactor: &Redactor, declared: &[String], plan: &mut Value, 
 }
 
 fn credential_env_key(key: &str, declared: &[String]) -> bool {
-    let upper = key.to_ascii_uppercase();
-    declared.iter().any(|name| name == key)
-        || upper == "AUTH"
-        || [
-            "TOKEN",
-            "PASSWORD",
-            "PASSWD",
-            "SECRET",
-            "CREDENTIAL",
-            "CREDENTIALS",
-            "AUTHORIZATION",
-            "COOKIE",
-            "APIKEY",
-            "API_KEY",
-            "PRIVATE_KEY",
-            "ACCESS_KEY",
-        ]
-        .iter()
-        .any(|&name| {
-            upper == name
-                || upper
-                    .strip_suffix(name)
-                    .is_some_and(|prefix| prefix.ends_with('_'))
-        })
+    declared.iter().any(|name| name == key) || orno_core::pipeline::credential_env_key(key)
 }
 
 fn mask_credentials(

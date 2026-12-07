@@ -27,6 +27,19 @@ once the first tagged release ships.
 
 ### Fixed
 
+- An agent no longer sends its whole remaining `max_total_tokens` budget as the
+  provider's `max_tokens`. The budget becomes the completion cap only while
+  16,384 or fewer tokens remain; above that the provider default applies, so a
+  multi-million budget no longer fails with HTTP 400.
+- Provider HTTP error bodies are kept again on `LlmError::ApiError` (first 512
+  bytes, with a truncation marker). Configured secrets in the body are masked
+  in the node failure message as well as in `llm_request_failed`.
+- Literal credentials outside agent headers are now redacted at run time:
+  MCP http headers, bearer tokens and basic passwords (with the encoded
+  `user:password` pair), and MCP stdio or command `env` values that have a
+  credential name such as `GITHUB_TOKEN` or look like a token. `orno plan`
+  masks the same values, and `orno validate` warns when a credential-named env
+  entry holds a literal instead of `secret("NAME")`.
 - The Python and npm SDKs no longer wait forever on a hung worker. A new
   `timeout_secs` (Python) / `timeoutSecs` (npm) option, defaulting to the budget's
   `timeout_secs` plus 60 seconds, raises `OrnoError` with kind

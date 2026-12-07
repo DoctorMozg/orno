@@ -146,7 +146,7 @@ Before an event reaches stdout, a log line reaches stderr, or a call lands in a 
 - `run()`'s return value, which becomes `output` on `run_finished`.
 - recordings written by `--record`.
 
-So a command that echoes its `DEPLOY_TOKEN` prints `***` in `cmd.stdout`, in the events and in the recording. Literal values you put in an agent's `headers` are redacted too, though a handle is the better place for them.
+So a command that echoes its `DEPLOY_TOKEN` prints `***` in `cmd.stdout`, in the events and in the recording. Literal values in an agent's `headers`, in MCP `headers` and `auth`, and in `env` entries with a credential name or a token shape are redacted too (see [what gets redacted](add-mcp-server.md#what-gets-redacted)), though a handle is the better place for them.
 
 The check is by value. It misses a hash or HMAC of the secret, a base32 or custom encoding, a secret that straddles two events, and an empty value. If a tool can emit a transformed form, declare that form as its own secret or keep the tool away from the credential.
 

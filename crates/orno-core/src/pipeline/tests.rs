@@ -494,3 +494,106 @@ mod warnings {
         );
     }
 }
+
+mod literal_credentials {
+    use super::*;
+
+    fn credentials_of(mcp_servers: Value, commands: Value) -> Vec<String> {
+        let mut value = spec(json!({ "a": agent(&[]) }), mcp_servers);
+        value["commands"] = commands;
+        PipelineSpec::from_plan_value(value, &["GH".to_string()])
+            .expect("spec is valid")
+            .literal_credentials()
+            .into_values()
+            .collect()
+    }
+
+    fn stdio_env(env: Value) -> Value {
+        json!({ "s": { "transport": "stdio", "command": ["srv"], "env": env } })
+    }
+
+    #[rstest]
+    #[case::credential_key(json!({ "GITHUB_TOKEN": "ghp_x" }), Some("ghp_x"))]
+    #[case::opaque_value(json!({ "UPSTREAM": "k9Fq2LzP0wXa7RtY" }), Some("k9Fq2LzP0wXa7RtY"))]
+    #[case::boolean(json!({ "VERBOSE_OUTPUT": "true" }), None)]
+    #[case::short_flag(json!({ "DEBUG": "1" }), None)]
+    #[case::short_mixed(json!({ "REGION": "eu-west-1" }), None)]
+    #[case::long_word(json!({ "MODE": "read-only-ordinary-label" }), None)]
+    #[case::number(json!({ "MAX_BYTES": "12345678901234567" }), None)]
+    #[case::path(json!({ "DATA_DIR": "/var/lib/fixture-2026-12" }), None)]
+    #[case::plain_url(json!({ "API_BASE": "https://api2.example.test/v1" }), None)]
+    #[case::url_with_userinfo(
+        json!({ "DB_URL": "postgres://u:pw@db.test/x" }),
+        Some("postgres://u:pw@db.test/x")
+    )]
+    fn stdio_env_literals_are_classified(#[case] env: Value, #[case] expected: Option<&str>) {
+        let found = credentials_of(stdio_env(env), json!({}));
+        assert_eq!(
+            found,
+            expected.into_iter().map(String::from).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn command_env_literal_with_credential_key_is_included() {
+        let commands = json!({ "c": { "argv": ["true"], "env": { "NPM_TOKEN": "npm_x" } } });
+        assert_eq!(credentials_of(json!({}), commands), ["npm_x"]);
+    }
+
+    #[test]
+    fn secret_handles_contribute_no_literal() {
+        let env = json!({ "GITHUB_TOKEN": { "$secret": "GH" } });
+        assert!(credentials_of(stdio_env(env), json!({})).is_empty());
+    }
+
+    #[test]
+    fn http_header_and_bearer_literals_are_included() {
+        let servers = json!({ "h": {
+            "transport": "http", "url": "https://mcp.example.test",
+            "headers": { "X-Api-Key": "header-literal" },
+            "auth": { "kind": "bearer", "token": "bearer-literal" }
+        }});
+        let mut found = credentials_of(servers, json!({}));
+        found.sort();
+        assert_eq!(found, ["bearer-literal", "header-literal"]);
+    }
+
+    #[test]
+    fn basic_auth_includes_the_encoded_pair() {
+        let servers = json!({ "h": {
+            "transport": "http", "url": "https://mcp.example.test",
+            "auth": { "kind": "basic", "user": "bot", "password": "pw-literal" }
+        }});
+        let mut found = credentials_of(servers, json!({}));
+        found.sort();
+        // The redactor derives the base64 form sent on the wire from the pair.
+        assert_eq!(found, ["bot:pw-literal", "pw-literal"]);
+    }
+}
+
+mod credential_env_warnings {
+    use super::*;
+
+    #[test]
+    fn a_literal_under_a_credential_key_suggests_a_secret() {
+        let mut value = spec(
+            json!({ "a": agent(&[]) }),
+            json!({ "s": { "transport": "stdio", "command": ["srv"],
+                           "env": { "GITHUB_TOKEN": "ghp_x", "DEBUG": "1" } } }),
+        );
+        value["commands"] =
+            json!({ "c": { "argv": ["true"], "env": { "API_KEY": { "$secret": "K" } } } });
+        let warnings = PipelineSpec::from_plan_value(value, &["K".to_string()])
+            .expect("only a warning")
+            .warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("mcp_servers.s.env.GITHUB_TOKEN"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[0].contains(r#"secret("GITHUB_TOKEN")"#),
+            "{warnings:?}"
+        );
+    }
+}

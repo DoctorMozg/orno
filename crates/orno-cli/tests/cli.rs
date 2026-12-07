@@ -374,6 +374,48 @@ fn legacy_plan_keeps_configuration_visible_and_masks_credentials() {
     );
 }
 
+fn literal_env_credential_spec() -> Value {
+    json!({
+        "budget": budget(),
+        "agents": { "worker": agent("openai", &strict_policy()) },
+        "mcp_servers": { "repo": { "transport": "stdio", "command": ["unused"],
+            "env": {
+                "GITHUB_TOKEN": "ghp-env-canary", "UPSTREAM_ID": "opaque9canary7value",
+                "DEBUG": "1", "REGION": "eu-west-1"
+            } } }
+    })
+}
+
+#[test]
+fn plan_masks_the_env_literals_a_run_redacts() {
+    // `orno run` builds its redactor from the same `literal_credentials()`.
+    let (_dir, path) = write_script(&[], &literal_env_credential_spec(), "");
+    let output = orno()
+        .args(["plan", &path])
+        .assert()
+        .success()
+        .stdout(contains("canary").not());
+    let plan: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(
+        plan["mcp_servers"]["repo"]["env"],
+        json!({ "GITHUB_TOKEN": "***", "UPSTREAM_ID": "***", "DEBUG": "1", "REGION": "eu-west-1" })
+    );
+}
+
+#[test]
+fn validate_warns_about_a_literal_credential_env_value() {
+    let (_dir, path) = write_script(&[], &literal_env_credential_spec(), "");
+    orno()
+        .args(["validate", &path])
+        .assert()
+        .success()
+        .stderr(contains(
+            "warning: `mcp_servers.repo.env.GITHUB_TOKEN` holds a literal credential",
+        ))
+        .stderr(contains(r#"secret("GITHUB_TOKEN")"#))
+        .stderr(contains("UPSTREAM_ID").not());
+}
+
 fn configured_credential_spec() -> Value {
     let mut worker = agent("openai", &strict_policy());
     worker["allowed_tools"] = json!(["mcp.repo.other-tool-canary", "mcp.repo.selector-canary"]);

@@ -1145,7 +1145,7 @@ mod cache_usage_tests {
     }
 
     #[tokio::test]
-    async fn provider_bodies_stay_out_of_errors_and_trace_diagnostics() {
+    async fn provider_bodies_stay_out_of_trace_diagnostics_and_success_errors() {
         const SUCCESS_CANARY: &str = "u6-success-body-canary";
         const USAGE_CANARY: &str = "u6-malformed-usage-canary";
         const TRACE_MARKER: &str = "U6 trace capture is active";
@@ -1172,8 +1172,10 @@ mod cache_usage_tests {
 
         assert_eq!(success.content, "hello");
         assert!(matches!(rejected, LlmError::ParseError(_)), "{rejected:?}");
+        // A non-2xx body is the provider's diagnosis, kept on the error (bounded)
+        // for the agent loop to redact; it must still never reach tracing.
         assert!(
-            matches!(unavailable, LlmError::ApiError { status: 503, .. }),
+            matches!(&unavailable, LlmError::ApiError { status: 503, body, .. } if body.contains(RETRY_BODY_CANARY)),
             "{unavailable:?}"
         );
         let diagnostic = String::from_utf8(traces.0.lock().unwrap().clone()).unwrap();
@@ -1200,7 +1202,7 @@ mod cache_usage_tests {
         ];
         assert_canaries_absent(&diagnostic, &canaries, "tracing");
         assert_canaries_absent(&format!("{success:?}"), &canaries, "the response value");
-        for error in [rejected, invalid_json, non_json, unavailable] {
+        for error in [rejected, invalid_json, non_json] {
             assert_canaries_absent(&format!("{error}\n{error:?}"), &canaries, "an error");
         }
         assert_usage_and_charge(success, Some((None, Some(7), Some(0), None)), None).await;
