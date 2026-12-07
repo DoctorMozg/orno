@@ -98,6 +98,18 @@ schemas, compresses eligible results, applies request privacy, fits context when
 configured, and checks final egress. Summary and repair sends use the same
 request boundary. Provider cache observations are attached after the response.
 
+## Provider usage limits
+
+Orno uses the published GenAI 0.7.7 SDK. Its Anthropic and native Ollama adapters
+combine usage counts with signed 32-bit arithmetic before Orno receives the
+response. An oversized provider usage count or total can produce incomplete or
+incorrect accounting. Aggregate overflow can also panic when overflow checks
+are enabled. This limitation applies even when cache telemetry is disabled.
+If you operate a proxy or a custom endpoint for either protocol, return valid
+usage counts and keep their aggregates within the signed 32-bit range.
+
+## Privacy limits
+
 Privacy is rule-based. Review which values and boundaries your rules cover.
 Orno controls its own request, tool dispatch, event, diagnostic, settlement, and
 tape boundaries. Inspect external service retention separately. If a workload's

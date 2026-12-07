@@ -676,9 +676,8 @@ mod tests {
 #[cfg(test)]
 mod cache_usage_tests {
     use super::*;
-    use crate::agent::{Agent, AgentRequest, BudgetScope, LoopAgent};
-    use crate::error::AgentError;
-    use crate::events::{Event, InMemorySink, LlmFailure};
+    use crate::agent::{Agent, AgentRequest, LoopAgent};
+    use crate::events::{Event, InMemorySink};
     use crate::llm::{ScriptedTransport, Usage};
     use crate::middleware::cache::ReportedUsage;
     use crate::pipeline::Price;
@@ -1063,82 +1062,6 @@ mod cache_usage_tests {
         assert!(
             canaries.iter().all(|&canary| !rendered.contains(canary)),
             "response body escaped into {surface}"
-        );
-    }
-
-    #[rstest]
-    #[case::anthropic_prompt("anthropic", "claude-sonnet-4-6", "/v1/messages", anthropic_answer(anthropic_usage(MAX_ADAPTER_TOKENS - 1, json!({"cache_read_input_tokens": 1, "cache_creation_input_tokens": 1}))), "Anthropic usage prompt_tokens exceeds the signed 32-bit range")]
-    #[case::anthropic_total("anthropic", "claude-sonnet-4-6", "/v1/messages", anthropic_answer(anthropic_usage(MAX_ADAPTER_TOKENS - 46, json!({"cache_read_input_tokens": 30, "cache_creation_input_tokens": 10}))), "Anthropic usage total_tokens exceeds the signed 32-bit range")]
-    #[case::ollama_total("ollama", "local", "/api/chat", ollama_answer(MAX_ADAPTER_TOKENS - 6, Some(30)), "Ollama usage total_tokens exceeds the signed 32-bit range")]
-    #[tokio::test]
-    async fn usage_aggregate_overflow_is_permanent_and_uncharged(
-        #[case] provider: &str,
-        #[case] model: &str,
-        #[case] route: &str,
-        #[case] mut answer: Value,
-        #[case] expected: &str,
-    ) {
-        const BODY_CANARY: &str = "u6-overflow-body-canary";
-        const TRACE_MARKER: &str = "U6 overflow trace capture is active";
-        answer["unrecognized"] = json!(BODY_CANARY);
-        let server = MockServer::start().await;
-        mount(
-            &server,
-            route,
-            ResponseTemplate::new(200).set_body_json(answer),
-            1,
-        )
-        .await;
-
-        let budget = BudgetScope::new(0, None, 0, None);
-        let mut req = budget_request(false, MAX_ADAPTER_TOKENS, 50_000.0);
-        req.provider = Arc::from(provider);
-        req.model = Arc::from(model);
-        req.endpoint = request(&server, provider, model).endpoint;
-        req.parent_budget = Some(budget.clone());
-        let sink = Arc::new(InMemorySink::new());
-        let agent = LoopAgent::with_defaults(Arc::new(transport(provider)), sink.clone());
-
-        let traces = TraceBuffer::default();
-        let writer = traces.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_max_level(tracing::Level::TRACE)
-            .finish();
-        let err = async {
-            tracing::trace!("{TRACE_MARKER}");
-            agent.run("run_test", "cache_usage", req).await
-        }
-        .with_subscriber(subscriber)
-        .await
-        .expect_err("an unrepresentable aggregate must reject the response");
-
-        assert!(
-            matches!(&err, AgentError::Llm(LlmError::ParseError(message)) if message == expected)
-        );
-        assert_eq!(budget.tokens_used(), 0);
-        assert!(budget.cost_used_usd().abs() < f64::EPSILON);
-        server.verify().await;
-
-        let events = sink.snapshot();
-        assert!(
-            events
-                .iter()
-                .all(|event| !matches!(event.event, Event::LlmResponseReceived { .. }))
-        );
-        assert!(events.iter().any(|event| matches!(&event.event,
-            Event::LlmRequestFailed { provider: actual_provider, model: actual_model,
-                failure: LlmFailure::ParseError { message }, .. }
-            if actual_provider == provider && actual_model == model && message == expected)));
-        let diagnostic = String::from_utf8(traces.0.lock().unwrap().clone()).unwrap();
-        assert!(diagnostic.contains(TRACE_MARKER));
-        assert!(!diagnostic.contains("LLM transient error; retrying after backoff"));
-        assert_canaries_absent(&diagnostic, &[BODY_CANARY], "tracing");
-        assert_canaries_absent(&format!("{err}\n{err:?}"), &[BODY_CANARY], "the error");
-        assert_canaries_absent(
-            &serde_json::to_string(&events).unwrap(),
-            &[BODY_CANARY],
-            "events",
         );
     }
 

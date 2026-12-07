@@ -355,8 +355,6 @@ pub(super) fn map_genai_error(provider: &str, model: &str, err: genai::Error) ->
             resolver_error: genai::resolver::Error::ApiKeyEnvNotFound { env_name },
             ..
         } => missing_api_key(provider, Some(&env_name)),
-        // This adapter error carries only the adapter kind and aggregate name.
-        error @ G::UsageTokenOverflow { .. } => LlmError::ParseError(error.to_string()),
         // Both the raw body and the adapter's cause can include response values.
         G::ChatResponseGeneration { .. } | G::ChatResponse { .. } => {
             LlmError::ParseError("provider returned an invalid chat response".into())

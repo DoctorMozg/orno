@@ -1,3 +1,0 @@
-# Keep the vendored package out of repository-wide source scanners.
-/*
-!/PATCH.md
