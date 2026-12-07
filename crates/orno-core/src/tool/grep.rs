@@ -17,7 +17,7 @@ use tracing::{debug, instrument};
 
 use super::fs_util::{MAX_FILE_BYTES, open_nofollow, run_blocking};
 use super::path_guard::jail_path;
-use super::search_util::{PathMatcher, canonical_primary_root, display_path, walk_files};
+use super::search_util::{PathMatcher, canonical_primary_root, walk_files};
 use super::{ToolEffect, ToolHandler, ToolInvocation, protect_jail_diagnostic};
 use crate::error::ToolError;
 use crate::events::Redactor;
@@ -122,7 +122,7 @@ impl ToolHandler for GrepHandler {
                     limit,
                     |path, line, bytes| {
                         let text = clip_line(String::from_utf8_lossy(bytes));
-                        let _ = writeln!(out, "{path}:{line}:{text}");
+                        let _ = writeln!(out, "{}:{line}:{text}", path.display());
                         true
                     },
                 );
@@ -143,13 +143,15 @@ impl ToolHandler for GrepHandler {
                     [&search_root, &primary_root],
                     limit,
                     |path, line, bytes| {
-                        matches
-                            .blocking_send(SearchHit {
+                        let hit = match (path.to_str(), std::str::from_utf8(bytes)) {
+                            (Some(path), Ok(text)) => SearchHit::Text {
                                 path: path.to_owned(),
                                 line,
-                                text: String::from_utf8_lossy(bytes).into_owned(),
-                            })
-                            .is_ok()
+                                text: text.to_owned(),
+                            },
+                            _ => SearchHit::UnsupportedEncoding,
+                        };
+                        matches.blocking_send(hit).is_ok()
                     },
                 )
             });
@@ -157,12 +159,16 @@ impl ToolHandler for GrepHandler {
         });
         let render = async {
             let mut out = String::new();
-            while let Some(SearchHit {
-                mut path,
-                line,
-                mut text,
-            }) = received.recv().await
-            {
+            while let Some(hit) = received.recv().await {
+                let SearchHit::Text {
+                    mut path,
+                    line,
+                    mut text,
+                } = hit
+                else {
+                    out.push_str("[Grep match omitted: unsupported text encoding]\n");
+                    continue;
+                };
                 protect_match(&mut path, middleware, inv.redactor)?;
                 protect_match(&mut text, middleware, inv.redactor)?;
                 let text = clip_line(Cow::Owned(text));
@@ -200,10 +206,13 @@ fn effective_limit(requested: Option<u32>) -> Result<usize, ToolError> {
     }
 }
 
-struct SearchHit {
-    path: String,
-    line: usize,
-    text: String,
+enum SearchHit {
+    Text {
+        path: String,
+        line: usize,
+        text: String,
+    },
+    UnsupportedEncoding,
 }
 
 fn protect_match(
@@ -223,7 +232,7 @@ fn search(
     matcher: Option<&PathMatcher>,
     [search_root, primary_root]: [&Path; 2],
     limit: usize,
-    mut emit: impl FnMut(&str, usize, &[u8]) -> bool,
+    mut emit: impl FnMut(&Path, usize, &[u8]) -> bool,
 ) -> bool {
     let mut found = 0;
 
@@ -231,13 +240,12 @@ fn search(
         if matcher.is_some_and(|m| !m.is_match(search_root, &file)) {
             continue;
         }
-        let mut path = None;
+        let path = file.strip_prefix(primary_root).unwrap_or(&file);
         let on_match = |line, bytes: &[u8]| {
             // One match past the limit proves the output is truncated.
             if found == limit {
                 return ControlFlow::Break(true);
             }
-            let path = path.get_or_insert_with(|| display_path(&file, primary_root));
             if !emit(path, line, bytes) {
                 return ControlFlow::Break(false);
             }
@@ -364,6 +372,43 @@ mod tests {
         GrepHandler
             .invoke(ToolInvocation::for_test_with_roots("call-1", roots), args)
             .await
+    }
+
+    #[tokio::test]
+    async fn private_search_omits_unrepresentable_hits() {
+        let root = TempDir::new().unwrap();
+        std::fs::write(root.path().join("valid.txt"), "needle safe sibling\n").unwrap();
+        std::fs::write(
+            root.path().join("invalid.txt"),
+            b"needle half\xffidentifier\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let path = std::ffi::OsStr::from_bytes(b"invalid\xfffilename");
+            std::fs::write(
+                root.path().join(path),
+                "needle content under invalid path\n",
+            )
+            .unwrap();
+        }
+        let roots = [root.path().to_owned()];
+        let policy: MiddlewareConfig = serde_json::from_value(json!({"pii":{}})).unwrap();
+        let policy = policy.resolve(None);
+        let args = json!({"pattern": "needle"});
+
+        let legacy = grep(&roots, args.clone()).await.unwrap();
+        assert!(legacy.contains("half\u{fffd}identifier"));
+
+        let mut inv = ToolInvocation::for_test_with_roots("private-match", &roots);
+        inv.middleware = Some(&policy);
+        let protected = GrepHandler.invoke(inv, args).await.unwrap();
+        assert!(protected.contains("valid.txt:1:needle safe sibling"));
+        assert!(protected.contains("[Grep match omitted: unsupported text encoding]"));
+        assert!(!protected.contains("half"));
+        assert!(!protected.contains("identifier"));
+        assert!(!protected.contains("invalid"));
     }
 
     #[tokio::test]

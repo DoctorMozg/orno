@@ -181,7 +181,7 @@ impl McpToolHandler {
         &self,
         error: &mut McpError,
         middleware: &ResolvedMiddleware,
-    ) -> Result<(), ToolError> {
+    ) -> Result<String, ToolError> {
         let protect = |text: &mut String| {
             if self
                 .protect_payload(Payload::Text(text), middleware)
@@ -196,6 +196,7 @@ impl McpToolHandler {
             protect(&mut diagnostic);
             *source = Box::new(std::io::Error::other(diagnostic));
         };
+        let mut metadata_only = false;
         match error {
             McpError::SpawnFailed { server, source }
             | McpError::HandshakeFailed { server, source } => {
@@ -209,17 +210,10 @@ impl McpToolHandler {
             } => {
                 protect(server);
                 protect(tool);
-                if let Some(rejection) = protocol_error(source.as_ref()) {
-                    let reply = McpToolReply {
-                        ok: false,
-                        text_blocks: vec![format!(
-                            "Mcp error: {}: {}",
-                            rejection.code, rejection.message
-                        )],
-                        structured_content: rejection.data.cloned(),
-                    };
-                    let diagnostic = self.protect_reply(reply, middleware)?.content;
-                    *source = Box::new(std::io::Error::other(diagnostic));
+                if let Some(protocol_metadata_only) =
+                    self.protect_protocol_source(source, middleware)?
+                {
+                    metadata_only = protocol_metadata_only;
                 } else {
                     protect_source(source);
                 }
@@ -239,7 +233,40 @@ impl McpToolHandler {
                 *message = self.protect_reply(reply, middleware)?.content;
             },
         }
-        Ok(())
+        Ok(if metadata_only {
+            error.to_string()
+        } else {
+            render_error_chain(error)
+        })
+    }
+
+    fn protect_protocol_source(
+        &self,
+        source: &mut Box<dyn std::error::Error + Send + Sync>,
+        middleware: &ResolvedMiddleware,
+    ) -> Result<Option<bool>, ToolError> {
+        let Some(rejection) = protocol_error(source.as_ref()) else {
+            return Ok(None);
+        };
+        let metadata_only = rejection.data.is_some();
+        let reply = McpToolReply {
+            ok: false,
+            text_blocks: vec![format!(
+                "Mcp error: {}: {}",
+                rejection.code, rejection.message
+            )],
+            structured_content: rejection.data.cloned(),
+        };
+        let diagnostic = self.protect_reply(reply, middleware)?.content;
+        let reason = if metadata_only {
+            // Keep structured protocol data on the diagnostic surface.
+            tracing::debug!(error = %self.excerpt(&diagnostic), "MCP protocol error details");
+            "MCP protocol error".into()
+        } else {
+            diagnostic
+        };
+        *source = Box::new(std::io::Error::other(reason));
+        Ok(Some(metadata_only))
     }
 
     async fn record_completion(&self, inv: &ToolInvocation<'_>, ok: bool, text: &str) {
@@ -576,11 +603,13 @@ impl ToolHandler for McpToolHandler {
             },
             Err(mut error) => {
                 let reason = if let Some(middleware) = pii {
-                    if let Err(refusal) = self.protect_error(&mut error, middleware) {
-                        self.record_completion(&inv, false, "").await;
-                        return Err(refusal);
+                    match self.protect_error(&mut error, middleware) {
+                        Ok(reason) => reason,
+                        Err(refusal) => {
+                            self.record_completion(&inv, false, "").await;
+                            return Err(refusal);
+                        },
                     }
-                    render_error_chain(&error)
                 } else {
                     error.to_string()
                 };

@@ -5721,9 +5721,10 @@ fn agent_boundary_mcp_protocol_error_protects_data_and_keeps_siblings() {
                 "executor_error"
             );
             if action.is_some() {
-                assert!(excerpt.contains("-32603"), "{excerpt}");
-                assert!(excerpt.contains("safe RPC sibling"), "{excerpt}");
-                assert!(excerpt.contains("[REDACTED:FIELD]"), "{excerpt}");
+                assert_eq!(excerpt, "MCP server `fake` tool call `echo` failed");
+                assert!(!result.stdout.contains("safe RPC sibling"));
+                assert!(result.stderr.contains("safe RPC sibling"));
+                assert!(result.stderr.contains("[REDACTED:FIELD]"));
                 result.excludes(&[PRIVATE]);
             } else {
                 assert_eq!(excerpt, "MCP server `fake` tool call `echo` failed");
@@ -5970,7 +5971,7 @@ fn agent_boundary_provider_protects_metadata_and_preserves_authentication() {
         let upstream = Upstream::start();
         let mut plan = spec(&upstream.url, &[]);
         plan["agents"]["a"]["headers"] = json!({
-            "AuThOrIzAtIoN":"Bearer synthetic-auth@example.test",
+            "AUTHORIZATION":"Bearer synthetic-auth@example.test",
             "X-Fixture-Context":format!("before {PRIVATE} after"),
             "X-Fixture-Field":"synthetic metadata ID",
             "X-Fixture-Sibling":"keep synthetic sibling"
