@@ -118,7 +118,8 @@ pub enum ScriptError {
 }
 
 /// Why a sandbox cannot be set up or applied. The first three variants stop
-/// a run before it starts; the rest surface when a call is wrapped.
+/// a run before it starts; the rest surface when a call is wrapped, except
+/// `FeatureDisabled`, which can do either.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SandboxError {
@@ -158,6 +159,10 @@ pub enum SandboxError {
     /// A sandboxed call reached an executor that was built without `bwrap`.
     #[error("a sandbox is configured but this executor has no `bwrap`")]
     NotPrepared,
+
+    /// A sandbox is configured in a build compiled without bubblewrap support.
+    #[error("a sandbox is configured but this orno-core build lacks the `sandbox` cargo feature")]
+    FeatureDisabled,
 }
 
 /// Failures of a JS run recording.

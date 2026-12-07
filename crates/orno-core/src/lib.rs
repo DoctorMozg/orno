@@ -20,6 +20,7 @@ pub mod middleware;
 pub mod node;
 pub mod pipeline;
 pub mod sandbox;
+#[cfg(feature = "script")]
 pub mod script;
 pub mod tool;
 pub mod util;

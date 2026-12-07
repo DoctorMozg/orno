@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "sandbox")]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::process::Command;
+#[cfg(feature = "sandbox")]
 use tracing::subscriber::{NoSubscriber, with_default};
 use tracing::{debug, instrument, warn};
 
@@ -21,7 +23,8 @@ use crate::error::{RecoverableKind, SandboxError, ToolError};
 use crate::events::{Redactor, ToolDenialCode, truncate_excerpt};
 use crate::middleware::command::{self, CapturedOutput, CommandIdentity, Termination};
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
-use crate::sandbox::Bwrap;
+#[cfg(feature = "sandbox")]
+use crate::sandbox::{Bwrap, SandboxSpec};
 use crate::util::child_guard::{CaptureOptions, ChildGuard, Collected, Finished, StreamCapture};
 
 /// Default `timeout_secs` when the caller omits the field.
@@ -70,11 +73,13 @@ struct BashArgs {
 /// sets one, which needs the `bwrap` this handler was built with.
 #[derive(Debug, Default, Clone)]
 pub struct BashHandler {
+    #[cfg(feature = "sandbox")]
     bwrap: Option<Arc<Bwrap>>,
 }
 
 impl BashHandler {
     /// A handler whose sandboxed calls run through `bwrap`.
+    #[cfg(feature = "sandbox")]
     #[must_use]
     pub fn with_sandbox(bwrap: Option<Arc<Bwrap>>) -> Self {
         Self { bwrap }
@@ -83,28 +88,45 @@ impl BashHandler {
     /// The command for one call: `/bin/sh -c`, wrapped in bubblewrap when the
     /// agent's policy sets a sandbox. A sandbox without `bwrap` is denied
     /// rather than run unconfined.
+    #[cfg_attr(
+        not(feature = "sandbox"),
+        expect(clippy::unused_self, reason = "only the bwrap handle needs self")
+    )]
     fn command(
         &self,
         inv: &ToolInvocation<'_>,
         script: &str,
         workdir: Option<&Path>,
     ) -> Result<Command, ToolError> {
-        let Some(spec) = inv.sandbox else {
-            let mut cmd = Command::new("/bin/sh");
-            cmd.arg("-c").arg(script);
-            if let Some(dir) = workdir {
-                cmd.current_dir(dir);
-            }
-            return Ok(cmd);
-        };
-        let denied = |e: SandboxError| ToolError::Denied {
-            code: ToolDenialCode::SandboxUnavailable,
-            reason: format!("sandboxed Bash cannot start: {e}"),
-        };
+        match inv.sandbox {
+            #[cfg(feature = "sandbox")]
+            Some(spec) => self.sandboxed_command(spec, inv, script, workdir),
+            // Without bubblewrap a sandboxed call is denied, never run unconfined.
+            #[cfg(not(feature = "sandbox"))]
+            Some(_) => Err(sandbox_denied(&SandboxError::FeatureDisabled)),
+            None => {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.arg("-c").arg(script);
+                if let Some(dir) = workdir {
+                    cmd.current_dir(dir);
+                }
+                Ok(cmd)
+            },
+        }
+    }
+
+    #[cfg(feature = "sandbox")]
+    fn sandboxed_command(
+        &self,
+        spec: &SandboxSpec,
+        inv: &ToolInvocation<'_>,
+        script: &str,
+        workdir: Option<&Path>,
+    ) -> Result<Command, ToolError> {
         let bwrap = self
             .bwrap
             .as_ref()
-            .ok_or_else(|| denied(SandboxError::NotPrepared))?;
+            .ok_or_else(|| sandbox_denied(&SandboxError::NotPrepared))?;
         // A sandbox must start somewhere it mounts: the agent's first root
         // is the one place its policy already points at.
         let start = match workdir.or_else(|| inv.roots.first().map(PathBuf::as_path)) {
@@ -121,7 +143,14 @@ impl BashHandler {
                 &["-c".to_string(), script.to_string()],
             )
         })
-        .map_err(denied)
+        .map_err(|e| sandbox_denied(&e))
+    }
+}
+
+fn sandbox_denied(e: &SandboxError) -> ToolError {
+    ToolError::Denied {
+        code: ToolDenialCode::SandboxUnavailable,
+        reason: format!("sandboxed Bash cannot start: {e}"),
     }
 }
 

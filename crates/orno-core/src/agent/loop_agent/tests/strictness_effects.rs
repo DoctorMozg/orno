@@ -228,7 +228,7 @@ async fn run_bash_effect_fixture(child_mode: &str) {
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(feature = "mcp", unix))]
 #[tokio::test]
 async fn active_privacy_keeps_the_mcp_network_effect_gate() {
     use super::helpers::RecordingScriptedTransport;
@@ -291,7 +291,7 @@ async fn active_privacy_keeps_the_mcp_network_effect_gate() {
     .unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(all(feature = "mcp", unix))]
 async fn start_mcp_gate_fixture(
     invoked: &std::path::Path,
 ) -> (crate::mcp::RmcpClient, crate::mcp::McpTool) {
@@ -341,7 +341,7 @@ for line in sys.stdin:
     (client, discovered)
 }
 
-#[cfg(unix)]
+#[cfg(all(feature = "mcp", unix))]
 fn assert_mcp_effect_feedback(
     transport: &super::helpers::RecordingScriptedTransport,
     sink: &InMemorySink,

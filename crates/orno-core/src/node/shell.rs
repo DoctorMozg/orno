@@ -12,6 +12,7 @@
 //! buffer (the overflow is drained to `/dev/null`). This is the only
 //! built-in defense against a node that prints unbounded output.
 
+#[cfg(feature = "sandbox")]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -22,6 +23,7 @@ use tracing::{instrument, warn};
 
 use crate::error::{NodeError, SandboxError};
 use crate::events::{Event, EventSink, Redactor};
+#[cfg(feature = "sandbox")]
 use crate::sandbox::{Bwrap, SandboxSpec};
 use crate::util::child_guard::{CaptureOptions, ChildGuard, Collected, Finished, StreamCapture};
 
@@ -58,6 +60,7 @@ pub struct ShellExecutor {
     private_capture: bool,
     /// Wraps requests that carry a `sandbox`. `None` makes such a request
     /// fail instead of running unconfined.
+    #[cfg(feature = "sandbox")]
     bwrap: Option<Arc<Bwrap>>,
 }
 
@@ -79,6 +82,7 @@ impl Default for ShellExecutor {
             sink: Arc::new(crate::events::InMemorySink::new()),
             redactor: Arc::new(Redactor::default()),
             private_capture: false,
+            #[cfg(feature = "sandbox")]
             bwrap: None,
         }
     }
@@ -95,11 +99,13 @@ impl ShellExecutor {
             sink,
             redactor,
             private_capture: false,
+            #[cfg(feature = "sandbox")]
             bwrap: None,
         }
     }
 
     /// Let requests that carry a `sandbox` run through `bwrap`.
+    #[cfg(feature = "sandbox")]
     #[must_use]
     pub fn with_sandbox(mut self, bwrap: Option<Arc<Bwrap>>) -> Self {
         self.bwrap = bwrap;
@@ -138,6 +144,7 @@ impl ShellExecutor {
 
     /// The command wrapped in `bwrap`, starting in `cwd` or else the
     /// process's working directory, which must be inside a mounted path.
+    #[cfg(feature = "sandbox")]
     fn sandboxed_command(
         &self,
         id: &str,
@@ -187,6 +194,7 @@ impl ShellExecutor {
 }
 
 /// What a sandboxed child runs, and where it starts.
+#[cfg(feature = "sandbox")]
 #[derive(Clone, Copy)]
 struct Launch<'a> {
     command: &'a str,
@@ -233,8 +241,9 @@ impl NodeExecutor for ShellExecutor {
             id: id.to_string(),
             source: Box::new(e),
         };
-        let mut cmd = if let Some(spec) = &sandbox {
-            self.sandboxed_command(
+        let mut cmd = match &sandbox {
+            #[cfg(feature = "sandbox")]
+            Some(spec) => self.sandboxed_command(
                 id,
                 spec,
                 Launch {
@@ -242,14 +251,23 @@ impl NodeExecutor for ShellExecutor {
                     args: &args,
                     cwd: cwd.as_deref(),
                 },
-            )?
-        } else {
-            let mut plain = Command::new(&command);
-            plain.args(&args);
-            if let Some(dir) = &cwd {
-                plain.current_dir(dir);
-            }
-            plain
+            )?,
+            // Without bubblewrap a sandboxed command is refused, never run unconfined.
+            #[cfg(not(feature = "sandbox"))]
+            Some(_) => {
+                return Err(NodeError::Execution {
+                    id: id.to_string(),
+                    source: Box::new(SandboxError::FeatureDisabled),
+                });
+            },
+            None => {
+                let mut plain = Command::new(&command);
+                plain.args(&args);
+                if let Some(dir) = &cwd {
+                    plain.current_dir(dir);
+                }
+                plain
+            },
         };
 
         // Defense against secret leakage: a child inheriting the orno

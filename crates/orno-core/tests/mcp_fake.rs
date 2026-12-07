@@ -5,6 +5,7 @@
 //!
 //! Tests requiring a live server (real npm packages, etc.) live in
 //! `mcp_real.rs` and are gated behind `#[ignore]`.
+#![cfg(feature = "mcp")]
 #![allow(clippy::print_stderr)] // skip-tracing in integration tests
 
 use orno_core::mcp::{McpClient, RmcpClient};

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use rstest::rstest;
 use tempfile::TempDir;
 
+#[cfg(feature = "sandbox")]
 use super::bwrap::sandbox_args;
 use super::*;
 
@@ -111,6 +112,7 @@ fn resolve_rejects_parent_dir_before_touching_the_disk() {
     );
 }
 
+#[cfg(feature = "sandbox")]
 #[test]
 fn prepare_without_sandboxes_never_looks_for_bwrap() {
     let located = prepare(Vec::new(), Path::new("."), || {
@@ -121,7 +123,43 @@ fn prepare_without_sandboxes_never_looks_for_bwrap() {
     assert!(located.is_none());
 }
 
-#[cfg(target_os = "linux")]
+#[test]
+fn require_sandbox_feature_accepts_a_run_without_sandboxes() {
+    require_sandbox_feature(Vec::new()).expect("no sandbox, nothing to refuse");
+}
+
+// A build without the `sandbox` feature must refuse any sandbox rather than run the child unconfined.
+#[rstest]
+#[case::one_site(1)]
+#[case::two_sites(2)]
+fn require_sandbox_feature_refuses_any_configured_sandbox(#[case] count: usize) {
+    let mut specs: Vec<SandboxSpec> = (0..count)
+        .map(|_| spec(&[], &[Path::new("/work")], false))
+        .collect();
+    let sites = specs
+        .iter_mut()
+        .map(|spec| SandboxSite { spec, roots: None });
+
+    let err = require_sandbox_feature(sites).expect_err("must refuse");
+
+    assert!(matches!(err, SandboxError::FeatureDisabled), "{err:?}");
+    let message = err.to_string();
+    assert!(message.contains("`sandbox` cargo feature"), "{message}");
+    // Installing bubblewrap cannot fix a build that left the feature out.
+    assert!(!message.contains("install bubblewrap"), "{message}");
+}
+
+// Feature on but binary missing is a different cause, and installing bubblewrap does fix it.
+#[test]
+fn bwrap_not_found_still_tells_the_user_to_install_bubblewrap() {
+    let err = SandboxError::BwrapNotFound {
+        searched: "PATH".to_string(),
+    };
+
+    assert!(err.to_string().contains("install bubblewrap"), "{err}");
+}
+
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
 #[test]
 fn prepare_rejects_an_rw_symlink_that_leaves_the_roots() {
     let root = tmp();
@@ -144,7 +182,7 @@ fn prepare_rejects_an_rw_symlink_that_leaves_the_roots() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
 #[test]
 fn prepare_resolves_every_site_and_returns_bwrap() {
     let base = tmp();
@@ -169,12 +207,12 @@ fn prepare_resolves_every_site_and_returns_bwrap() {
 }
 
 /// A handle that is never executed; a test that runs it would fail loudly.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
 fn fake_bwrap() -> Bwrap {
     Bwrap::at(Path::new("/bin/sh")).expect("a file on every Unix host")
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(feature = "sandbox", not(target_os = "linux")))]
 #[test]
 fn off_linux_a_sandbox_is_refused() {
     let err = Bwrap::locate().expect_err("bubblewrap is Linux only");
@@ -184,7 +222,7 @@ fn off_linux_a_sandbox_is_refused() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
 mod linux {
     use std::collections::BTreeMap;
     use std::ffi::OsStr;

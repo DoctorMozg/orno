@@ -1,8 +1,9 @@
 //! MCP client seam.
 //!
 //! Callers speak to [`McpClient`], never to `rmcp` directly. The concrete
-//! implementation ([`RmcpClient`]) wraps `rmcp` and maps its errors into
-//! [`McpError`]. No `rmcp` types reach orno-core's public surface.
+//! implementation (`RmcpClient`, behind the `mcp` feature) wraps `rmcp` and
+//! maps its errors into [`McpError`]. No `rmcp` types reach orno-core's
+//! public surface.
 //!
 //! The trait surface is intentionally minimal: `initialize` collapses
 //! spawn + handshake + `tools/list`; `call_tool` handles invocation;
@@ -10,13 +11,16 @@
 //! run orchestration in `orno-cli/src/commands/run/mod.rs`, NOT inside the
 //! client — the client's job is protocol, not observability.
 
+#[cfg(feature = "mcp")]
 mod oauth;
+#[cfg(feature = "mcp")]
 pub mod rmcp_client;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[cfg(feature = "mcp")]
 pub use rmcp_client::RmcpClient;
 
 use crate::error::McpError;
@@ -66,13 +70,22 @@ pub(crate) struct McpProtocolError<'a> {
     pub data: Option<&'a Value>,
 }
 
+#[cfg(feature = "mcp")]
 pub(crate) use rmcp_client::protocol_error;
+
+// Without rmcp no transport error can carry an MCP protocol rejection.
+#[cfg(not(feature = "mcp"))]
+pub(crate) fn protocol_error<'a>(
+    _source: &'a (dyn std::error::Error + 'static),
+) -> Option<McpProtocolError<'a>> {
+    None
+}
 
 /// Protocol client seam. Dispatched as `Arc<dyn McpClient>` for tool
 /// invocations (`call_tool` takes `&self`) and as `Box<dyn McpClient>` for
 /// lifecycle management (`initialize`/`shutdown` take `&mut self`).
 ///
-/// Exactly one concrete implementation exists in v0.1: [`RmcpClient`], which
+/// Exactly one concrete implementation exists in v0.1: `RmcpClient`, which
 /// wraps the `rmcp` crate. Swapping to a hand-rolled client requires touching
 /// only `rmcp_client.rs`.
 #[async_trait]
