@@ -134,7 +134,7 @@ async fn every_refusal_emits_one_typed_tool_denied(
     (case.policy)(&mut req.policy);
     req.allowed_tools = vec![declared_tool];
 
-    let result = agent.run("run_test", "review#1", req).await;
+    let result = agent.run("run_test", "review#1", req).await.result;
 
     let denials: Vec<_> = sink
         .snapshot()

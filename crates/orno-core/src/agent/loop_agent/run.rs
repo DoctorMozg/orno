@@ -12,7 +12,9 @@ use crate::agent::output_schema::{
     OutputContract, OutputSchema, RESPOND_TOOL, Verdict, final_turn_notice, invalid_args_feedback,
     missing_respond_feedback, reserved_turn_feedback,
 };
-use crate::agent::{Agent, AgentOutput, AgentRequest, BudgetScope};
+use crate::agent::{
+    Agent, AgentOutput, AgentRequest, AgentRun, BudgetScope, RESPOND_ACCEPTED_RESULT,
+};
 use crate::error::{AgentError, LlmError};
 use crate::events::failure::NOT_LISTED_REASON;
 use crate::events::redactor::Keep;
@@ -27,6 +29,7 @@ use crate::tool::{StateHandle, ToolInvocation};
 
 use super::history::History;
 use super::policy::{Denial, ToolCall, ToolFeedback};
+use super::turns::{OpenBatch, opening_turns};
 use super::{LoopAgent, SUBAGENT_PREFIX, wire_name};
 
 /// Per-call cap on tool output appended to the history when the policy
@@ -95,6 +98,8 @@ pub(super) struct RunState<'a> {
     declared_tools: Arc<Vec<OrnoChatTool>>,
     wire_to_declared: HashMap<String, String>,
     pub(super) history: History,
+    /// Messages this call added to the conversation; compaction never touches it.
+    pub(super) transcript: Vec<OrnoChatMessage>,
     /// Calibration and eviction cut for `context_budget`, kept across turns.
     pub(super) context: ContextFit,
     budget: Arc<BudgetScope>,
@@ -152,38 +157,55 @@ impl Agent for LoopAgent {
             agent.depth = req.depth,
         ),
     )]
-    async fn run(
-        &self,
-        run_id: &str,
-        node_id: &str,
-        req: AgentRequest,
-    ) -> Result<AgentOutput, AgentError> {
-        self.validate_request(&req)?;
-
+    async fn run(&self, run_id: &str, node_id: &str, req: AgentRequest) -> AgentRun {
         // One buffer per `run`: a subagent's `run` gets its own, so child
         // state never leaks into the parent.
         let state_buffer = Mutex::new(Value::Object(Map::new()));
-        let mut st = self.new_run_state(run_id, node_id, &req, &state_buffer)?;
-        if st.output.is_some() {
-            st.budget.reserve_tool_call();
+        let started = self
+            .validate_request(&req)
+            .and_then(|()| self.new_run_state(run_id, node_id, &req, &state_buffer));
+        let mut st = match started {
+            Ok(st) => st,
+            Err(err) => {
+                return AgentRun {
+                    transcript: opening_turns(&req),
+                    result: Err(err),
+                };
+            },
+        };
+        let result = self.drive(&mut st).await;
+        AgentRun {
+            transcript: st.transcript,
+            result,
         }
-
-        for iteration in 0..req.policy.max_iterations {
-            if let Some(output) = self.iterate(&mut st, iteration).await? {
-                return Ok(output);
-            }
-        }
-        Err(AgentError::IterationLimitExceeded {
-            max: req.policy.max_iterations,
-        })
     }
 }
 
 impl LoopAgent {
+    async fn drive(&self, st: &mut RunState<'_>) -> Result<AgentOutput, AgentError> {
+        if st.output.is_some() {
+            st.budget.reserve_tool_call();
+        }
+        let max_iterations = st.req.policy.max_iterations;
+        for iteration in 0..max_iterations {
+            if let Some(output) = self.iterate(st, iteration).await? {
+                return Ok(output);
+            }
+        }
+        Err(AgentError::IterationLimitExceeded {
+            max: max_iterations,
+        })
+    }
+
     fn validate_request(&self, req: &AgentRequest) -> Result<(), AgentError> {
         if req.policy.max_iterations == 0 {
             return Err(AgentError::InvalidPolicy(
                 "max_iterations must be >= 1".to_string(),
+            ));
+        }
+        if req.initial_prompt.is_empty() && req.history.is_empty() {
+            return Err(AgentError::InvalidPolicy(
+                "initial_prompt must be non-empty when history is empty".to_string(),
             ));
         }
 
@@ -274,7 +296,7 @@ impl LoopAgent {
             .map(|h| (wire_name(h.name()), h.name().to_string()))
             .collect();
 
-        Ok(RunState {
+        let mut st = RunState {
             run_id,
             node_id,
             req,
@@ -282,6 +304,7 @@ impl LoopAgent {
             declared_tools: Arc::new(declared_tools),
             wire_to_declared,
             history: History::new(),
+            transcript: Vec::new(),
             context: ContextFit::default(),
             // Linked to the parent scope so child spend counts against
             // every ancestor's limits.
@@ -294,7 +317,9 @@ impl LoopAgent {
             parse_retry_spent: false,
             output,
             iteration: 0,
-        })
+        };
+        st.open_conversation();
+        Ok(st)
     }
 
     /// A reply without tool calls ends the run, unless `output_schema` still
@@ -306,6 +331,8 @@ impl LoopAgent {
         iteration: u32,
     ) -> Result<Option<AgentOutput>, AgentError> {
         let Some(contract) = st.output.as_mut() else {
+            st.transcript
+                .push(OrnoChatMessage::assistant(response.content.clone()));
             return Ok(Some(Self::finish(st, response, iteration, None)));
         };
         match contract.missing_respond() {
@@ -316,12 +343,11 @@ impl LoopAgent {
                     "agent finished without calling `Respond`, which output_schema requires",
                 );
                 if !response.content.is_empty() {
-                    st.history
-                        .push(OrnoChatMessage::assistant(response.content));
+                    st.push_turn(OrnoChatMessage::assistant(response.content));
                 }
                 let mut content = missing_respond_feedback();
                 self.protect_text(&st.req.middleware, &mut content)?;
-                st.history.push(OrnoChatMessage::user(content));
+                st.push_turn(OrnoChatMessage::user(content));
                 self.compact_history(st).await?;
                 Ok(None)
             },
@@ -347,38 +373,63 @@ impl LoopAgent {
             })
             .await;
 
-        let response = self.request_llm(st).await?;
+        let mut response = self.request_llm(st).await?;
 
         if response.tool_calls.is_empty() {
             return self.finish_without_calls(st, response, iteration).await;
         }
 
-        let mut calls = Vec::with_capacity(response.tool_calls.len());
-        let mut results = Vec::with_capacity(response.tool_calls.len());
-        for tool_call in &response.tool_calls {
-            match self.dispatch_tool(st, tool_call).await? {
-                Dispatched::Responded(value) => {
-                    return Ok(Some(Self::finish(st, response, iteration, Some(value))));
-                },
-                Dispatched::Continue(feedback) => {
-                    results.push(self.record_tool_feedback(st, &feedback).await?);
-                    calls.push(feedback.call);
-                },
-            }
+        let reasoning = std::mem::take(&mut response.reasoning);
+        let mut batch = OpenBatch::new(reasoning, response.tool_calls.len());
+        match self.run_batch(st, &response.tool_calls, &mut batch).await {
+            Err(err) => {
+                self.close_interrupted(st, batch, &response.tool_calls);
+                return Err(err);
+            },
+            Ok(Some(answer)) => {
+                st.transcript.extend(batch.into_messages());
+                return Ok(Some(Self::finish(st, response, iteration, Some(answer))));
+            },
+            Ok(None) => {},
         }
         if st.respond_only_at(iteration.saturating_add(1))
-            && let Some(OrnoChatMessage::ToolResult { content, .. }) = results.last_mut()
+            && let Some(OrnoChatMessage::ToolResult { content, .. }) = batch.results.last_mut()
         {
             content.push_str("\n\n");
             content.push_str(&final_turn_notice());
         }
         // Add the full paired turn before history compaction can inspect it.
-        st.history
-            .push(OrnoChatMessage::tool_calls(calls, response.reasoning));
-        for result in results {
-            st.history.push(result);
+        for msg in batch.into_messages() {
+            st.push_turn(msg);
         }
         self.compact_history(st).await?;
+        Ok(None)
+    }
+
+    /// Runs the turn's calls in order. `Some` is an accepted `Respond`
+    /// answer, which ends the turn: later calls in the batch never run.
+    async fn run_batch(
+        &self,
+        st: &mut RunState<'_>,
+        tool_calls: &[OrnoChatToolCall],
+        batch: &mut OpenBatch,
+    ) -> Result<Option<Value>, AgentError> {
+        for tool_call in tool_calls {
+            match self.dispatch_tool(st, tool_call).await? {
+                Dispatched::Responded(answer) => {
+                    let mut call = tool_call.clone();
+                    call.fn_arguments = answer.clone();
+                    let accepted =
+                        OrnoChatMessage::tool_result(call.call_id.clone(), RESPOND_ACCEPTED_RESULT);
+                    batch.push(call, accepted);
+                    return Ok(Some(answer));
+                },
+                Dispatched::Continue(feedback) => {
+                    let result = self.record_tool_feedback(st, &feedback).await?;
+                    batch.push(feedback.call, result);
+                },
+            }
+        }
         Ok(None)
     }
 
@@ -418,7 +469,12 @@ impl LoopAgent {
             provider: Arc::clone(&st.req.provider),
             model: Arc::clone(&st.req.model),
             effort: st.req.effort,
-            prompt: Arc::clone(&st.req.initial_prompt),
+            // A seeded run carries its prompt as the last history message.
+            prompt: if st.req.history.is_empty() {
+                Arc::clone(&st.req.initial_prompt)
+            } else {
+                Arc::from("")
+            },
             system: st.req.system.clone(),
             temperature: None,
             max_tokens,
@@ -528,7 +584,7 @@ impl LoopAgent {
     ) -> Result<LlmResponse, AgentError> {
         let req = st.req;
         let (llm_req, estimated_input_tokens) = self.prepare_llm_request(st, llm_req, kind)?;
-        let prompt_excerpt = self.excerpt_for_wire(&llm_req.prompt);
+        let prompt_excerpt = self.prompt_excerpt(req, &llm_req)?;
         let system_excerpt = llm_req.system.as_deref().map(|s| self.excerpt_for_wire(s));
         let transport = &self.config.transport;
         let completion = if req.middleware.pii.is_some() {
@@ -585,6 +641,21 @@ impl LoopAgent {
         charged?;
         reject_empty_reply(kind, &response)?;
         Ok(response)
+    }
+
+    /// A seeded run sends its prompt inside `messages`; the excerpt still
+    /// names the new turn, protected like the provider copy.
+    fn prompt_excerpt(
+        &self,
+        req: &AgentRequest,
+        llm_req: &LlmRequest,
+    ) -> Result<String, AgentError> {
+        if !llm_req.prompt.is_empty() {
+            return Ok(self.excerpt_for_wire(&llm_req.prompt));
+        }
+        let mut prompt = req.initial_prompt.to_string();
+        self.protect_text(&req.middleware, &mut prompt)?;
+        Ok(self.excerpt_for_wire(&prompt))
     }
 
     async fn report_llm_error(&self, st: &RunState<'_>, error: LlmError) -> AgentError {

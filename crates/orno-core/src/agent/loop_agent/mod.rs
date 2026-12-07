@@ -12,12 +12,13 @@
 //! `function.name`, and are mapped back when routing a tool call.
 //!
 //! `mod.rs` owns the struct and tests, `policy.rs` the effect gate and
-//! parse retry, `run.rs` the loop.
+//! parse retry, `run.rs` the loop, `turns.rs` the seeded history and transcript.
 
 mod compaction;
 mod history;
 pub(crate) mod policy;
 mod run;
+mod turns;
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -419,6 +420,7 @@ pub(crate) mod tests {
     mod subagent;
     mod tool_denials;
     mod tool_errors;
+    mod transcript;
 
     use super::wire_name;
 

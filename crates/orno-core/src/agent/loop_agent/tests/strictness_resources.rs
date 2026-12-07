@@ -33,6 +33,7 @@ async fn max_total_tokens_zero_sends_no_cap() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("zero max_total_tokens must not error");
 
     let seen = transport.max_tokens_seen();
@@ -68,6 +69,7 @@ async fn tool_call_budget_exceeded() {
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("must exceed tool call budget");
     match err {
         AgentError::BudgetExceeded { kind } => assert!(matches!(kind, BudgetKind::ToolCalls)),
@@ -97,6 +99,7 @@ async fn token_budget_breach_still_emits_llm_response_received() {
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("must trip the token budget");
     match err {
         AgentError::BudgetExceeded { kind } => assert!(matches!(kind, BudgetKind::Tokens)),
@@ -170,6 +173,7 @@ async fn max_tokens_decrements_across_iterations() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("two iterations must complete within the token budget");
 
     let seen = transport.max_tokens_seen();
@@ -207,6 +211,7 @@ async fn budget_derived_cap_only_when_small(#[case] budget: u64, #[case] expecte
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("run must succeed");
 
     assert_eq!(transport.max_tokens_seen(), vec![expected]);
@@ -249,6 +254,7 @@ async fn tool_output_truncated_in_conversation_history() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("loop must complete after the truncated tool result");
 
     let observed = transport.messages_seen();
@@ -260,7 +266,9 @@ async fn tool_output_truncated_in_conversation_history() {
     let result_msg = second_req
         .iter()
         .find_map(|m| match m {
-            OrnoChatMessage::ToolResult { call_id, content } if call_id == "c1" => Some(content),
+            OrnoChatMessage::ToolResult {
+                call_id, content, ..
+            } if call_id == "c1" => Some(content),
             _ => None,
         })
         .expect("second request must contain the tool-result message");
@@ -308,6 +316,7 @@ async fn tool_output_redacts_secret_straddling_the_cap() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("loop completes");
 
     let observed = transport.messages_seen();
@@ -374,6 +383,7 @@ async fn message_history_cap_truncates_oldest_messages() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("loop must complete despite huge tool outputs");
 
     let observed = transport.messages_seen();
@@ -434,6 +444,7 @@ async fn message_history_cap_disabled_lets_history_grow() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("loop must complete");
 
     let observed = transport.messages_seen();
@@ -482,13 +493,16 @@ async fn tool_output_under_cap_passes_through_unchanged() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("under-cap tool result must not derail the loop");
 
     let observed = transport.messages_seen();
     let result_msg = observed[1]
         .iter()
         .find_map(|m| match m {
-            OrnoChatMessage::ToolResult { call_id, content } if call_id == "c1" => Some(content),
+            OrnoChatMessage::ToolResult {
+                call_id, content, ..
+            } if call_id == "c1" => Some(content),
             _ => None,
         })
         .expect("second request must contain the tool-result message");
@@ -537,6 +551,7 @@ async fn history_cap_evicts_multiple_messages_in_single_pass() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("loop must complete despite tiny history cap");
 
     let observed = transport.messages_seen();
@@ -577,6 +592,7 @@ async fn history_cap_keeps_at_least_two_messages() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("loop must not crash when the cap is smaller than any single message");
 
     let observed = transport.messages_seen();
@@ -620,10 +636,10 @@ async fn token_budget_exhausted_before_iteration_does_not_call_transport() {
     req.policy.max_tool_calls = 5;
     req.allowed_tools = vec!["EchoTool".into()];
 
-    let err = agent
-        .run("run_test", "n", req)
-        .await
-        .expect_err("budget exactly exhausted at iteration boundary must return BudgetExceeded");
+    let err =
+        agent.run("run_test", "n", req).await.result.expect_err(
+            "budget exactly exhausted at iteration boundary must return BudgetExceeded",
+        );
     assert!(
         matches!(
             err,
@@ -667,6 +683,7 @@ async fn missing_usage_warns_when_parent_caps_tokens() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("a missing usage block degrades the cap but does not fail");
 
     let logs = capture_drain(&buf);

@@ -82,6 +82,7 @@ async fn child_spend_accumulates_into_the_parent_total() {
     let out = agent
         .run("run_test", "n", parent_request(1.0))
         .await
+        .result
         .expect("0.60 USD fits a 1.00 USD limit");
 
     let total = out.total_cost_usd.expect("a priced agent reports its cost");
@@ -111,6 +112,7 @@ async fn limit_is_breached_by_the_sum_across_the_tree() {
     let err = agent
         .run("run_test", "n", parent_request(0.5))
         .await
+        .result
         .expect_err("0.60 USD must trip a 0.50 USD limit");
 
     assert!(
@@ -140,6 +142,7 @@ async fn a_spent_limit_stops_the_next_call_before_it_is_made() {
     let err = agent
         .run("run_test", "n", parent_request(0.4))
         .await
+        .result
         .expect_err("0.40 USD is spent after two calls");
 
     assert!(
@@ -171,6 +174,7 @@ async fn unpriced_agent_reports_no_cost() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("no limit, no price");
 
     assert_eq!(out.total_cost_usd, None);
@@ -198,7 +202,7 @@ async fn cached_prompt_tokens_count_at_the_cache_price(
         ..PRICE
     });
 
-    let result = agent.run("run_test", "n", req).await;
+    let result = agent.run("run_test", "n", req).await.result;
 
     if fits {
         let out = result.expect("cache reads fit the cap at their price");
@@ -228,6 +232,7 @@ async fn missing_usage_leaves_the_response_unmetered() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("without a usage block nothing can be charged");
 
     assert_eq!(out.total_cost_usd, Some(0.0));

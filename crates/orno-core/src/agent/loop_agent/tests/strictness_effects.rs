@@ -32,6 +32,7 @@ async fn context_writes_denied_feeds_back_as_tool_result_and_loop_continues() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("context-writes denial must feed back, not terminate");
 
     assert!(
@@ -98,13 +99,13 @@ async fn an_omitted_set_state_call_still_honors_the_effect_gate() {
                 ..ResolvedMiddleware::default()
             });
         }
-        let out = agent.run("test", "effect_gate", req).await.unwrap();
+        let out = agent.run("test", "effect_gate", req).await.result.unwrap();
         assert!(out.state.is_none());
         assert_eq!(out.content, "noted");
         assert_eq!(transport.tools_seen()[0].is_empty(), selected);
         let history = transport.messages_seen();
         assert!(history[1].iter().any(|message| matches!(
-            message, OrnoChatMessage::ToolResult { call_id, content }
+            message, OrnoChatMessage::ToolResult { call_id, content, .. }
             if call_id == "gated-state" && content.contains("allow_context_writes=false")
         )));
         let recorded = sink.snapshot();
@@ -181,7 +182,7 @@ async fn projected_bash_keeps_the_ordinary_effect_gate() {
             }),
             ..ResolvedMiddleware::default()
         });
-        let out = agent.run("test", "bash_gate", req).await.unwrap();
+        let out = agent.run("test", "bash_gate", req).await.result.unwrap();
         assert_eq!(out.content, "noted");
         assert_eq!(transport.tools_seen()[0].is_empty(), omit_schema);
         assert_eq!(marker.is_file(), denial.is_none(), "synthetic Cargo effect");
@@ -278,7 +279,7 @@ async fn active_privacy_keeps_the_mcp_network_effect_gate() {
         req.policy.allow_mutations = true;
         req.policy.allow_network = allow_network;
         req.middleware = Arc::new(privacy.resolve(None));
-        let output = agent.run("test", "mcp_gate", req).await.unwrap();
+        let output = agent.run("test", "mcp_gate", req).await.result.unwrap();
         assert_eq!(output.content, "noted");
         assert_mcp_effect_feedback(&transport, &sink, &invoked, allow_network, RAW);
     }
@@ -356,9 +357,9 @@ fn assert_mcp_effect_feedback(
     let feedback = messages[1]
         .iter()
         .find_map(|message| match message {
-            OrnoChatMessage::ToolResult { call_id, content } if call_id == "gated-mcp" => {
-                Some(content.as_str())
-            },
+            OrnoChatMessage::ToolResult {
+                call_id, content, ..
+            } if call_id == "gated-mcp" => Some(content.as_str()),
             _ => None,
         })
         .unwrap();
@@ -405,9 +406,9 @@ fn assert_cargo_effect_feedback(
     let feedback = history[1]
         .iter()
         .find_map(|message| match message {
-            OrnoChatMessage::ToolResult { call_id, content } if call_id == "gated-cargo" => {
-                Some(content.as_str())
-            },
+            OrnoChatMessage::ToolResult {
+                call_id, content, ..
+            } if call_id == "gated-cargo" => Some(content.as_str()),
             _ => None,
         })
         .expect("both outcomes are paired with the original Bash call");
@@ -460,6 +461,7 @@ async fn mutations_denied_feeds_back_as_tool_result_and_loop_continues() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("policy denial must not terminate the loop — it feeds back to the model");
 
     assert!(
@@ -517,6 +519,7 @@ async fn tool_denied_emits_declared_name_for_dotted_subagent() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("mutations denial must feed back, not terminate");
 
     let events = sink.snapshot();
@@ -574,6 +577,7 @@ async fn network_denied_feeds_back_as_tool_result_and_loop_continues() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("network denial must feed back, not terminate");
 
     assert!(
@@ -634,6 +638,7 @@ async fn domain_blocked_feeds_back_and_emits_tool_denied_event() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("domain denial must feed back, not terminate");
     assert!(
         out.content.contains("acknowledging domain denial"),
@@ -698,6 +703,7 @@ async fn mutations_and_network_tool_denied_when_mutations_false() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("MutationsAndNetwork denial must feed back, not terminate");
 
     let events = sink.snapshot();
@@ -741,6 +747,7 @@ async fn mutations_and_network_tool_denied_when_network_false() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("MutationsAndNetwork denial must feed back, not terminate");
 
     let events = sink.snapshot();
@@ -790,10 +797,10 @@ async fn bash_with_allowed_domains_and_allow_network_is_permitted() {
     req.policy.allowed_domains = vec!["example.com".into()];
     req.allowed_tools = vec!["Bash".into()];
 
-    let out = agent
-        .run("run_test", "n", req)
-        .await
-        .expect("Bash must be permitted when allow_network=true even if allowed_domains is set");
+    let out =
+        agent.run("run_test", "n", req).await.result.expect(
+            "Bash must be permitted when allow_network=true even if allowed_domains is set",
+        );
 
     assert!(
         out.content.contains("done"),
@@ -849,6 +856,7 @@ async fn mutations_and_network_tool_allowed_when_both_true() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("both flags on must allow the tool to execute");
 
     assert!(
@@ -1016,6 +1024,7 @@ async fn url_destination_gate(
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("a gate decision must feed back, not terminate");
 
     let reasons = denial_reasons(&sink);
@@ -1051,6 +1060,7 @@ async fn url_nested_in_arguments_is_gated() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("denial is non-terminal");
 
     let reasons = denial_reasons(&sink);
@@ -1078,6 +1088,7 @@ async fn subagent_prompt_that_looks_like_a_url_is_not_gated() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("prompt is not a destination");
 
     assert!(
@@ -1127,7 +1138,11 @@ async fn agent_domain_lists_reach_the_handler() {
     req.policy.allowed_domains = vec!["good.test".into()];
     req.policy.blocked_domains = vec!["evil.test".into()];
     req.allowed_tools = vec!["Spy".into()];
-    agent.run("run_test", "n", req).await.expect("run succeeds");
+    agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("run succeeds");
 
     let seen = spy.0.lock().expect("spy lock").clone();
     assert_eq!(

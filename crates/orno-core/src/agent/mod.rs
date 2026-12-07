@@ -19,12 +19,19 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AgentError;
-use crate::llm::{Effort, EndpointOverride, Usage};
+use crate::llm::{Effort, EndpointOverride, OrnoChatMessage, Usage};
 use crate::middleware::ResolvedMiddleware;
 use crate::pipeline::schema::{AgentPolicy, Price};
 
 pub use budget::BudgetScope;
 pub use loop_agent::{LoopAgent, LoopAgentConfig};
+
+/// Result of a tool call that was open when its run ended: seeded calls a
+/// previous run never answered, and calls a failed run never finished.
+pub const INTERRUPTED_TOOL_RESULT: &str = "interrupted: the tool call did not complete";
+
+/// Result recorded in the transcript for the `Respond` call that ended a run.
+pub const RESPOND_ACCEPTED_RESULT: &str = "accepted";
 
 /// Input to an [`Agent`] call. Structurally mirrors
 /// `crate::node::AgentNodeRequest` but is independent of `NodeRequest`
@@ -40,8 +47,13 @@ pub struct AgentRequest {
     /// Named reference from the pipeline's `agents:` map. Kept for
     /// diagnostics and subagent-event correlation.
     pub agent_name: String,
-    /// First user message, already rendered.
+    /// New user message, already rendered. May be empty only when
+    /// `history` is not, to continue a conversation without a new turn.
     pub initial_prompt: Arc<str>,
+    /// Prior conversation the call continues, oldest first. Tool calls left
+    /// open at its end are closed with [`INTERRUPTED_TOOL_RESULT`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<OrnoChatMessage>,
     /// System prompt, already rendered. `None` when the agent config
     /// omits `system:`.
     pub system: Option<Arc<str>>,
@@ -130,15 +142,21 @@ pub struct AgentOutput {
     pub json: Option<serde_json::Value>,
 }
 
+/// What an [`Agent`] call returns, on success and on failure. A call that
+/// fails before any model reply still records its prompt and resume results.
+#[derive(Debug)]
+pub struct AgentRun {
+    /// Messages the call added to the conversation, so `history` followed by
+    /// `transcript` is a valid `history` for the next call.
+    pub transcript: Vec<OrnoChatMessage>,
+    /// The final answer, or why the call failed.
+    pub result: Result<AgentOutput, AgentError>,
+}
+
 /// Agent-loop contract. Every agent call executes through an
 /// implementation of this trait. The `run_id` / `node_id` pair scopes
 /// events the impl emits into the shared `EventSink`.
 #[async_trait]
 pub trait Agent: Send + Sync {
-    async fn run(
-        &self,
-        run_id: &str,
-        node_id: &str,
-        req: AgentRequest,
-    ) -> Result<AgentOutput, AgentError>;
+    async fn run(&self, run_id: &str, node_id: &str, req: AgentRequest) -> AgentRun;
 }

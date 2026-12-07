@@ -321,7 +321,13 @@ fn chat_response_to_llm_response(mut response: ChatResponse) -> Result<LlmRespon
 }
 
 fn build_chat(req: &LlmRequest) -> ChatRequest {
-    let mut chat = ChatRequest::new(vec![ChatMessage::user(&*req.prompt)]);
+    // An empty prompt means the conversation, new turn included, is all in `messages`.
+    let opening = if req.prompt.is_empty() {
+        Vec::new()
+    } else {
+        vec![ChatMessage::user(&*req.prompt)]
+    };
+    let mut chat = ChatRequest::new(opening);
     if let Some(system) = &req.system {
         chat = chat.with_system(&**system);
     }
@@ -445,6 +451,8 @@ fn legacy_effort<'a>(provider: &str, model: &'a str) -> (&'a str, Option<Reasoni
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::OrnoChatMessage;
+    use genai::chat::ChatRole;
 
     pub(super) fn default_policy() -> crate::pipeline::AgentPolicy {
         crate::pipeline::AgentPolicy {
@@ -747,6 +755,46 @@ mod tests {
             "delay {delay} outside [{lo}, {hi}]"
         );
     }
+
+    fn chat_turns(prompt: &str, messages: Vec<OrnoChatMessage>) -> Vec<(ChatRole, String)> {
+        let mut req = LlmRequest::from_prompt("openai", "gpt-5", prompt);
+        req.messages = Arc::new(messages);
+        build_chat(&req)
+            .messages
+            .iter()
+            .map(|m| {
+                let text = m.content.first_text().unwrap_or_default().to_string();
+                (m.role.clone(), text)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn build_chat_skips_the_leading_user_message_for_an_empty_prompt() {
+        let turns = chat_turns(
+            "",
+            vec![OrnoChatMessage::user("a"), OrnoChatMessage::assistant("b")],
+        );
+        assert_eq!(
+            turns,
+            [
+                (ChatRole::User, "a".to_string()),
+                (ChatRole::Assistant, "b".to_string())
+            ],
+        );
+    }
+
+    #[test]
+    fn build_chat_opens_with_a_non_empty_prompt() {
+        let turns = chat_turns("hello", vec![OrnoChatMessage::assistant("b")]);
+        assert_eq!(
+            turns,
+            [
+                (ChatRole::User, "hello".to_string()),
+                (ChatRole::Assistant, "b".to_string())
+            ],
+        );
+    }
 }
 
 #[cfg(test)]
@@ -922,6 +970,7 @@ mod cache_usage_tests {
         let out = agent
             .run("run_test", "cache_usage", request)
             .await
+            .result
             .expect("legacy token and cost charges fit their caps");
         assert_eq!(out.input_tokens, u64::from(prompt));
         assert_eq!(out.output_tokens, u64::from(output));

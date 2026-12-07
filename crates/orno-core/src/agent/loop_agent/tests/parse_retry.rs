@@ -76,6 +76,7 @@ async fn retry_once_feeds_invalid_args_back_as_tool_result() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("RetryOnce must feed back, loop continues");
     assert!(out.content.contains("done"));
 }
@@ -122,6 +123,7 @@ async fn retry_once_second_parse_error_on_same_call_id_terminates_with_parse_fai
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("second InvalidArgs on same call_id must terminate");
     match err {
         AgentError::ParseFailed { tool, error } => {
@@ -186,6 +188,7 @@ async fn on_parse_error_fail_terminates_on_first_invalid_args() {
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("OnParseError::Fail must terminate on first InvalidArgs");
     match err {
         AgentError::ParseFailed { tool, .. } => assert_eq!(tool, "InvalidOnce"),
@@ -218,6 +221,7 @@ async fn retry_once_is_spent_per_run_across_turns() {
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("second parse error in the run must terminate");
     match err {
         AgentError::ParseFailed { tool, error } => {

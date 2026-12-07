@@ -9,21 +9,33 @@ use serde_json::Value;
 
 use crate::error::LlmError;
 
-use super::{LlmRequest, LlmResponse, LlmTransport, OrnoChatToolCall, Usage};
+use super::{LlmRequest, LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall, Usage};
 
 /// Returns the same canned reply for every request, echoing the model and
-/// the start of the prompt.
+/// the start of the prompt, or of the last user message when it is empty.
 #[derive(Debug, Default, Clone)]
 pub struct DummyTransport;
 
 #[async_trait]
 impl LlmTransport for DummyTransport {
     async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        let prompt = if req.prompt.is_empty() {
+            req.messages
+                .iter()
+                .rev()
+                .find_map(|msg| match msg {
+                    OrnoChatMessage::User { content, .. } => Some(content.as_str()),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        } else {
+            &req.prompt
+        };
         Ok(LlmResponse {
             content: format!(
                 "[dummy] model={} prompt={:?}",
                 req.model,
-                req.prompt.chars().take(40).collect::<String>()
+                prompt.chars().take(40).collect::<String>()
             ),
             finish_reason: Some("stop".to_string()),
             usage: Some(Usage {
@@ -110,6 +122,7 @@ impl LlmTransport for ScriptedTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::OrnoChatMessage;
     use serde_json::json;
 
     fn sample_request() -> LlmRequest {
@@ -137,6 +150,31 @@ mod tests {
 
         let third = transport.complete(sample_request()).await.unwrap();
         assert_eq!(third.content, "third");
+    }
+
+    fn dummy_request(prompt: &str) -> LlmRequest {
+        let mut req = LlmRequest::from_prompt("openai", "gpt-5", prompt);
+        req.messages = std::sync::Arc::new(vec![
+            OrnoChatMessage::user("older"),
+            OrnoChatMessage::assistant("reply"),
+            OrnoChatMessage::user("hi"),
+        ]);
+        req
+    }
+
+    #[tokio::test]
+    async fn dummy_echoes_the_last_user_message_when_the_prompt_is_empty() {
+        let reply = DummyTransport.complete(dummy_request("")).await.unwrap();
+        assert_eq!(reply.content, r#"[dummy] model=gpt-5 prompt="hi""#);
+    }
+
+    #[tokio::test]
+    async fn dummy_echoes_a_non_empty_prompt() {
+        let reply = DummyTransport
+            .complete(dummy_request("hello"))
+            .await
+            .unwrap();
+        assert_eq!(reply.content, r#"[dummy] model=gpt-5 prompt="hello""#);
     }
 
     #[tokio::test]

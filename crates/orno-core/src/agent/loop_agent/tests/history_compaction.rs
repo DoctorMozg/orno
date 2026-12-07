@@ -71,7 +71,7 @@ fn compactions(sink: &InMemorySink) -> Vec<(String, u64, u64, u64)> {
 
 fn summary_text(msg: &OrnoChatMessage) -> &str {
     match msg {
-        OrnoChatMessage::User { content } => content,
+        OrnoChatMessage::User { content, .. } => content,
         other => panic!("history must open with the summary message, got {other:?}"),
     }
 }
@@ -92,6 +92,7 @@ async fn truncate_drops_the_oldest_turn_and_reports_it() {
             capped_request(OnHistoryOverflow::Truncate, 2),
         )
         .await
+        .result
         .expect("loop must complete");
 
     let seen = transport.messages_seen();
@@ -120,6 +121,7 @@ async fn summarize_replaces_the_oldest_turn_with_a_summary() {
     let out = agent(transport.clone(), sink.clone())
         .run("run_test", "n", req)
         .await
+        .result
         .expect("loop must complete");
     assert_eq!(out.content, "done");
     assert_eq!(transport.effort_seen(), [Some(Effort::Medium); 4]);
@@ -180,6 +182,7 @@ async fn a_later_summary_folds_in_the_earlier_one() {
             capped_request(OnHistoryOverflow::Summarize, 3),
         )
         .await
+        .result
         .expect("loop must complete");
 
     let second_prompt = &transport.prompts_seen()[4];
@@ -216,6 +219,7 @@ async fn summary_tokens_count_against_the_budget() {
             capped_request(OnHistoryOverflow::Summarize, 2),
         )
         .await
+        .result
         .expect_err("a summary over max_total_tokens must end the node");
     assert!(
         matches!(
@@ -244,6 +248,7 @@ async fn a_failed_summary_call_ends_the_node() {
             capped_request(OnHistoryOverflow::Summarize, 2),
         )
         .await
+        .result
         .expect_err("a failed summary call must end the node");
     assert!(
         matches!(err, AgentError::Llm(LlmError::Rejected(_))),
@@ -299,7 +304,10 @@ async fn provider_usage_calibrates_the_next_context_fit(
         ..ResolvedMiddleware::default()
     });
 
-    let result = agent(transport.clone(), sink).run("run", "n", req).await;
+    let result = agent(transport.clone(), sink)
+        .run("run", "n", req)
+        .await
+        .result;
 
     if fits {
         assert_eq!(result.expect("the turn fits by bytes").content, "done");

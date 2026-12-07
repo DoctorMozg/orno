@@ -882,6 +882,7 @@ mod tests {
                     privacy_redirect_request(pattern),
                 )
                 .await
+                .result
         }
         .with_subscriber(subscriber)
         .await;
