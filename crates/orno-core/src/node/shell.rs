@@ -12,7 +12,6 @@
 //! buffer (the overflow is drained to `/dev/null`). This is the only
 //! built-in defense against a node that prints unbounded output.
 
-#[cfg(feature = "sandbox")]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -23,8 +22,7 @@ use tracing::{instrument, warn};
 
 use crate::error::{NodeError, SandboxError};
 use crate::events::{Event, EventSink, Redactor};
-#[cfg(feature = "sandbox")]
-use crate::sandbox::{Bwrap, SandboxSpec};
+use crate::sandbox::{Bwrap, SandboxSpec, missing_bwrap};
 use crate::util::child_guard::{CaptureOptions, ChildGuard, Collected, Finished, StreamCapture};
 
 use super::{NodeExecutor, NodeRequest, NodeResponse, ShellNodeRequest};
@@ -58,9 +56,8 @@ pub struct ShellExecutor {
     /// is bounded so a secret straddling the cap cannot leak a prefix.
     redactor: Arc<Redactor>,
     private_capture: bool,
-    /// Wraps requests that carry a `sandbox`. `None` makes such a request
-    /// fail instead of running unconfined.
-    #[cfg(feature = "sandbox")]
+    /// Wraps requests that carry a `sandbox`. `None`, or a build without the
+    /// `sandbox` feature, makes such a request fail instead of running unconfined.
     bwrap: Option<Arc<Bwrap>>,
 }
 
@@ -82,7 +79,6 @@ impl Default for ShellExecutor {
             sink: Arc::new(crate::events::InMemorySink::new()),
             redactor: Arc::new(Redactor::default()),
             private_capture: false,
-            #[cfg(feature = "sandbox")]
             bwrap: None,
         }
     }
@@ -99,13 +95,11 @@ impl ShellExecutor {
             sink,
             redactor,
             private_capture: false,
-            #[cfg(feature = "sandbox")]
             bwrap: None,
         }
     }
 
     /// Let requests that carry a `sandbox` run through `bwrap`.
-    #[cfg(feature = "sandbox")]
     #[must_use]
     pub fn with_sandbox(mut self, bwrap: Option<Arc<Bwrap>>) -> Self {
         self.bwrap = bwrap;
@@ -144,7 +138,6 @@ impl ShellExecutor {
 
     /// The command wrapped in `bwrap`, starting in `cwd` or else the
     /// process's working directory, which must be inside a mounted path.
-    #[cfg(feature = "sandbox")]
     fn sandboxed_command(
         &self,
         id: &str,
@@ -155,10 +148,7 @@ impl ShellExecutor {
             id: id.to_string(),
             source: Box::new(source),
         };
-        let bwrap = self
-            .bwrap
-            .as_ref()
-            .ok_or_else(|| fail(SandboxError::NotPrepared))?;
+        let bwrap = self.bwrap.as_ref().ok_or_else(|| fail(missing_bwrap()))?;
         let Launch { command, args, cwd } = launch;
         let cwd = match cwd {
             Some(dir) => dir.to_path_buf(),
@@ -194,7 +184,6 @@ impl ShellExecutor {
 }
 
 /// What a sandboxed child runs, and where it starts.
-#[cfg(feature = "sandbox")]
 #[derive(Clone, Copy)]
 struct Launch<'a> {
     command: &'a str,
@@ -241,9 +230,8 @@ impl NodeExecutor for ShellExecutor {
             id: id.to_string(),
             source: Box::new(e),
         };
-        let mut cmd = match &sandbox {
-            #[cfg(feature = "sandbox")]
-            Some(spec) => self.sandboxed_command(
+        let mut cmd = if let Some(spec) = &sandbox {
+            self.sandboxed_command(
                 id,
                 spec,
                 Launch {
@@ -251,23 +239,14 @@ impl NodeExecutor for ShellExecutor {
                     args: &args,
                     cwd: cwd.as_deref(),
                 },
-            )?,
-            // Without bubblewrap a sandboxed command is refused, never run unconfined.
-            #[cfg(not(feature = "sandbox"))]
-            Some(_) => {
-                return Err(NodeError::Execution {
-                    id: id.to_string(),
-                    source: Box::new(SandboxError::FeatureDisabled),
-                });
-            },
-            None => {
-                let mut plain = Command::new(&command);
-                plain.args(&args);
-                if let Some(dir) = &cwd {
-                    plain.current_dir(dir);
-                }
-                plain
-            },
+            )?
+        } else {
+            let mut plain = Command::new(&command);
+            plain.args(&args);
+            if let Some(dir) = &cwd {
+                plain.current_dir(dir);
+            }
+            plain
         };
 
         // Defense against secret leakage: a child inheriting the orno
@@ -945,5 +924,51 @@ mod tests {
             wait_until_gone(pid).await,
             "grandchild {pid} survived the timeout"
         );
+    }
+
+    // A sandbox-less build must refuse a sandboxed command, with or without a `Bwrap`, never run it open.
+    #[cfg(all(unix, not(feature = "sandbox")))]
+    #[rstest::rstest]
+    #[case::without_bwrap(false)]
+    #[case::with_bwrap(true)]
+    #[tokio::test]
+    async fn without_the_feature_a_sandboxed_command_is_refused(#[case] has_bwrap: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let bwrap = has_bwrap.then(|| Arc::new(Bwrap::for_test(Path::new("/nonexistent/bwrap"))));
+        let exec = ShellExecutor::default().with_sandbox(bwrap);
+        let req = NodeRequest::Shell(ShellNodeRequest {
+            command: "touch".into(),
+            args: vec![marker.display().to_string()],
+            stdin: None,
+            env: BTreeMap::new(),
+            timeout: None,
+            sandbox: Some(SandboxSpec {
+                ro: vec![],
+                rw: vec![std::path::PathBuf::from("/work")],
+                network: false,
+            }),
+            cwd: None,
+        });
+
+        let err = exec
+            .execute("run_test", "test_node", req)
+            .await
+            .expect_err("a sandboxed command must be refused");
+
+        match err {
+            NodeError::Execution { id, source } => {
+                assert_eq!(id, "test_node");
+                assert!(
+                    matches!(
+                        source.downcast_ref::<SandboxError>(),
+                        Some(SandboxError::FeatureDisabled)
+                    ),
+                    "{source:?}"
+                );
+            },
+            other => panic!("expected NodeError::Execution, got {other:?}"),
+        }
+        assert!(!marker.exists(), "the command ran unconfined");
     }
 }

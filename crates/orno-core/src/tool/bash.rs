@@ -4,7 +4,6 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "sandbox")]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +12,6 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::process::Command;
-#[cfg(feature = "sandbox")]
 use tracing::subscriber::{NoSubscriber, with_default};
 use tracing::{debug, instrument, warn};
 
@@ -23,8 +21,7 @@ use crate::error::{RecoverableKind, SandboxError, ToolError};
 use crate::events::{Redactor, ToolDenialCode, truncate_excerpt};
 use crate::middleware::command::{self, CapturedOutput, CommandIdentity, Termination};
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
-#[cfg(feature = "sandbox")]
-use crate::sandbox::{Bwrap, SandboxSpec};
+use crate::sandbox::{Bwrap, SandboxSpec, missing_bwrap};
 use crate::util::child_guard::{CaptureOptions, ChildGuard, Collected, Finished, StreamCapture};
 
 /// Default `timeout_secs` when the caller omits the field.
@@ -73,13 +70,11 @@ struct BashArgs {
 /// sets one, which needs the `bwrap` this handler was built with.
 #[derive(Debug, Default, Clone)]
 pub struct BashHandler {
-    #[cfg(feature = "sandbox")]
     bwrap: Option<Arc<Bwrap>>,
 }
 
 impl BashHandler {
     /// A handler whose sandboxed calls run through `bwrap`.
-    #[cfg(feature = "sandbox")]
     #[must_use]
     pub fn with_sandbox(bwrap: Option<Arc<Bwrap>>) -> Self {
         Self { bwrap }
@@ -88,34 +83,23 @@ impl BashHandler {
     /// The command for one call: `/bin/sh -c`, wrapped in bubblewrap when the
     /// agent's policy sets a sandbox. A sandbox without `bwrap` is denied
     /// rather than run unconfined.
-    #[cfg_attr(
-        not(feature = "sandbox"),
-        expect(clippy::unused_self, reason = "only the bwrap handle needs self")
-    )]
     fn command(
         &self,
         inv: &ToolInvocation<'_>,
         script: &str,
         workdir: Option<&Path>,
     ) -> Result<Command, ToolError> {
-        match inv.sandbox {
-            #[cfg(feature = "sandbox")]
-            Some(spec) => self.sandboxed_command(spec, inv, script, workdir),
-            // Without bubblewrap a sandboxed call is denied, never run unconfined.
-            #[cfg(not(feature = "sandbox"))]
-            Some(_) => Err(sandbox_denied(&SandboxError::FeatureDisabled)),
-            None => {
-                let mut cmd = Command::new("/bin/sh");
-                cmd.arg("-c").arg(script);
-                if let Some(dir) = workdir {
-                    cmd.current_dir(dir);
-                }
-                Ok(cmd)
-            },
+        if let Some(spec) = inv.sandbox {
+            return self.sandboxed_command(spec, inv, script, workdir);
         }
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(script);
+        if let Some(dir) = workdir {
+            cmd.current_dir(dir);
+        }
+        Ok(cmd)
     }
 
-    #[cfg(feature = "sandbox")]
     fn sandboxed_command(
         &self,
         spec: &SandboxSpec,
@@ -126,7 +110,7 @@ impl BashHandler {
         let bwrap = self
             .bwrap
             .as_ref()
-            .ok_or_else(|| sandbox_denied(&SandboxError::NotPrepared))?;
+            .ok_or_else(|| sandbox_denied(&missing_bwrap()))?;
         // A sandbox must start somewhere it mounts: the agent's first root
         // is the one place its policy already points at.
         let start = match workdir.or_else(|| inv.roots.first().map(PathBuf::as_path)) {
@@ -1255,5 +1239,44 @@ mod tests {
                 .unwrap()
                 .starts_with("exit_code: signal (signal: 15)\n")
         );
+    }
+
+    // Without the feature, a sandboxed call is denied even when a `Bwrap` handle is present.
+    #[cfg(all(unix, not(feature = "sandbox")))]
+    #[rstest::rstest]
+    #[case::without_bwrap(false)]
+    #[case::with_bwrap(true)]
+    #[tokio::test]
+    async fn without_the_feature_a_sandboxed_call_is_denied(#[case] has_bwrap: bool) {
+        let dir = TempDir::new().expect("create tempdir");
+        let marker = dir.path().join("ran");
+        let spec = SandboxSpec {
+            ro: vec![],
+            rw: vec![dir.path().to_path_buf()],
+            network: false,
+        };
+        let handler = BashHandler::with_sandbox(
+            has_bwrap.then(|| Arc::new(Bwrap::for_test(Path::new("/nonexistent/bwrap")))),
+        );
+
+        let err = handler
+            .invoke(
+                ToolInvocation {
+                    sandbox: Some(&spec),
+                    ..ToolInvocation::for_test("call-1")
+                },
+                json!({ "command": format!("touch {}", marker.display()) }),
+            )
+            .await
+            .expect_err("a sandboxed call must be denied");
+
+        match err {
+            ToolError::Denied {
+                code: ToolDenialCode::SandboxUnavailable,
+                reason,
+            } => assert!(reason.contains("`sandbox` cargo feature"), "{reason}"),
+            other => panic!("expected a SandboxUnavailable denial, got {other:?}"),
+        }
+        assert!(!marker.exists(), "the call ran unconfined");
     }
 }

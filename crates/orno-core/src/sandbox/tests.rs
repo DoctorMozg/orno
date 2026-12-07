@@ -112,7 +112,6 @@ fn resolve_rejects_parent_dir_before_touching_the_disk() {
     );
 }
 
-#[cfg(feature = "sandbox")]
 #[test]
 fn prepare_without_sandboxes_never_looks_for_bwrap() {
     let located = prepare(Vec::new(), Path::new("."), || {
@@ -123,16 +122,12 @@ fn prepare_without_sandboxes_never_looks_for_bwrap() {
     assert!(located.is_none());
 }
 
-#[test]
-fn require_sandbox_feature_accepts_a_run_without_sandboxes() {
-    require_sandbox_feature(Vec::new()).expect("no sandbox, nothing to refuse");
-}
-
 // A build without the `sandbox` feature must refuse any sandbox rather than run the child unconfined.
+#[cfg(not(feature = "sandbox"))]
 #[rstest]
 #[case::one_site(1)]
 #[case::two_sites(2)]
-fn require_sandbox_feature_refuses_any_configured_sandbox(#[case] count: usize) {
+fn without_the_feature_prepare_refuses_any_configured_sandbox(#[case] count: usize) {
     let mut specs: Vec<SandboxSpec> = (0..count)
         .map(|_| spec(&[], &[Path::new("/work")], false))
         .collect();
@@ -140,12 +135,42 @@ fn require_sandbox_feature_refuses_any_configured_sandbox(#[case] count: usize) 
         .iter_mut()
         .map(|spec| SandboxSite { spec, roots: None });
 
-    let err = require_sandbox_feature(sites).expect_err("must refuse");
+    let err = prepare(sites, Path::new("."), || {
+        panic!("bwrap must not be looked up without the `sandbox` feature")
+    })
+    .expect_err("must refuse");
 
     assert!(matches!(err, SandboxError::FeatureDisabled), "{err:?}");
     let message = err.to_string();
     assert!(message.contains("`sandbox` cargo feature"), "{message}");
     // Installing bubblewrap cannot fix a build that left the feature out.
+    assert!(!message.contains("install bubblewrap"), "{message}");
+}
+
+// `/bin/sh` exists, so a refusal here proves no lookup happened first.
+#[cfg(not(feature = "sandbox"))]
+#[test]
+fn without_the_feature_bwrap_constructors_refuse() {
+    let located = Bwrap::locate();
+    assert!(
+        matches!(located, Err(SandboxError::FeatureDisabled)),
+        "{located:?}"
+    );
+    let located_in = Bwrap::locate_in(Some(std::ffi::OsStr::new("/usr/bin:/bin")));
+    assert!(
+        matches!(located_in, Err(SandboxError::FeatureDisabled)),
+        "{located_in:?}"
+    );
+    let at = Bwrap::at(Path::new("/bin/sh"));
+    assert!(matches!(at, Err(SandboxError::FeatureDisabled)), "{at:?}");
+}
+
+// Kept in the default build so the message contract is checked on every `cargo test`.
+#[test]
+fn feature_disabled_names_the_cargo_feature_not_bubblewrap() {
+    let message = SandboxError::FeatureDisabled.to_string();
+
+    assert!(message.contains("`sandbox` cargo feature"), "{message}");
     assert!(!message.contains("install bubblewrap"), "{message}");
 }
 

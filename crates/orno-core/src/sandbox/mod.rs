@@ -1,24 +1,20 @@
 //! Filesystem and network confinement for commands and the `Bash` tool.
 //!
-//! A [`SandboxSpec`] declares what a child may touch; `Bwrap` turns it into
+//! A [`SandboxSpec`] declares what a child may touch; [`Bwrap`] turns it into
 //! a bubblewrap invocation. Bubblewrap on Linux is the only backend, so a
 //! configured sandbox on any other platform, without `bwrap` installed, or
 //! in a build without the `sandbox` feature, stops the run at start-up
 //! ([`prepare`]) instead of running unconfined.
 
-#[cfg(feature = "sandbox")]
 mod bwrap;
 
 use std::path::{Component, Path, PathBuf};
-#[cfg(feature = "sandbox")]
 use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "sandbox")]
 use tracing::info;
 
-#[cfg(feature = "sandbox")]
 pub use bwrap::Bwrap;
 
 use crate::error::SandboxError;
@@ -129,10 +125,15 @@ pub struct SandboxSite<'a> {
 /// without calling `locate` when `sites` is empty, so a run without sandboxes
 /// never needs bubblewrap.
 ///
-/// Errors: `SandboxError` when `bwrap` is missing or unsupported, a path does
-/// not resolve, or an `rw` path leaves its agent's roots once symlinks are
-/// followed.
-#[cfg(feature = "sandbox")]
+/// Embedders must call this before `ScriptRunner::run`: it alone canonicalizes
+/// the paths and checks `rw` against the roots. Skipping it leaves paths
+/// unresolved and `rw` unchecked against the roots, and without the feature
+/// defers refusal to each sandboxed call.
+///
+/// Errors: `SandboxError::FeatureDisabled` in a build without the `sandbox`
+/// feature; otherwise `SandboxError` when `bwrap` is missing or unsupported, a
+/// path does not resolve, or an `rw` path leaves its agent's roots once
+/// symlinks are followed.
 pub fn prepare<'a>(
     sites: impl IntoIterator<Item = SandboxSite<'a>>,
     base: &Path,
@@ -142,6 +143,7 @@ pub fn prepare<'a>(
     if sites.peek().is_none() {
         return Ok(None);
     }
+    require_feature()?;
     let bwrap = locate()?;
     let mut count = 0_usize;
     for SandboxSite { spec, roots } in sites {
@@ -160,26 +162,23 @@ pub fn prepare<'a>(
     Ok(Some(Arc::new(bwrap)))
 }
 
-/// Run-start check for a build without the `sandbox` feature.
-///
-/// Errors: `SandboxError::FeatureDisabled` when any sandbox is configured, so
-/// no child runs unconfined.
-#[cfg(not(feature = "sandbox"))]
-pub fn prepare<'a>(sites: impl IntoIterator<Item = SandboxSite<'a>>) -> Result<(), SandboxError> {
-    require_sandbox_feature(sites)
-}
-
-#[cfg(any(test, not(feature = "sandbox")))]
-fn require_sandbox_feature<'a>(
-    sites: impl IntoIterator<Item = SandboxSite<'a>>,
-) -> Result<(), SandboxError> {
-    if sites.into_iter().next().is_none() {
-        return Ok(());
+/// Refuses in a build without the `sandbox` feature, before any host lookup.
+fn require_feature() -> Result<(), SandboxError> {
+    if cfg!(feature = "sandbox") {
+        Ok(())
+    } else {
+        Err(SandboxError::FeatureDisabled)
     }
-    Err(SandboxError::FeatureDisabled)
 }
 
-#[cfg(feature = "sandbox")]
+/// The refusal for a sandboxed call reaching an executor that holds no `Bwrap`.
+pub(crate) fn missing_bwrap() -> SandboxError {
+    match require_feature() {
+        Ok(()) => SandboxError::NotPrepared,
+        Err(disabled) => disabled,
+    }
+}
+
 fn check_rw_in_roots(
     declared: &[PathBuf],
     resolved: &[PathBuf],

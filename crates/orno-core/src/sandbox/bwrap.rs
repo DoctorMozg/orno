@@ -12,12 +12,14 @@ use crate::error::SandboxError;
 /// Host paths that make up the read-only system view. A symlink on the host
 /// (merged `/usr`: `/bin -> usr/bin`) is recreated as a symlink so the
 /// layout inside matches the host without mounting the target twice.
+#[cfg(feature = "sandbox")]
 const SYSTEM_DIRS: &[&str] = &[
     "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc",
 ];
 
 /// Where `resolv.conf` points on systemd-resolved hosts; without it a
 /// networked sandbox has a dangling `/etc/resolv.conf`.
+#[cfg(feature = "sandbox")]
 const RESOLVED_DIR: &str = "/run/systemd/resolve";
 
 /// A located `bwrap` executable.
@@ -29,15 +31,19 @@ pub struct Bwrap {
 impl Bwrap {
     /// Find `bwrap` in the directories of the `PATH` variable of this process.
     ///
-    /// Errors: `SandboxError::UnsupportedPlatform` off Linux,
+    /// Errors: `SandboxError::FeatureDisabled` in a build without the `sandbox`
+    /// feature, `SandboxError::UnsupportedPlatform` off Linux,
     /// `SandboxError::BwrapNotFound` when `PATH` holds no `bwrap`.
     pub fn locate() -> Result<Self, SandboxError> {
         Self::locate_in(std::env::var_os("PATH").as_deref())
     }
 
     /// Like [`Bwrap::locate`], over an explicit `PATH` value.
+    ///
+    /// Errors: as [`Bwrap::locate`], including `SandboxError::FeatureDisabled`
+    /// in a build without the `sandbox` feature.
     pub fn locate_in(path_var: Option<&OsStr>) -> Result<Self, SandboxError> {
-        require_linux()?;
+        require_backend()?;
         let found = path_var.and_then(|paths| {
             std::env::split_paths(paths)
                 .map(|dir| dir.join("bwrap"))
@@ -52,9 +58,10 @@ impl Bwrap {
 
     /// Use the `bwrap` at `program`.
     ///
-    /// Errors: as [`Bwrap::locate`], with the path in the message.
+    /// Errors: as [`Bwrap::locate`], with the path in the message, including
+    /// `SandboxError::FeatureDisabled` in a build without the `sandbox` feature.
     pub fn at(program: &Path) -> Result<Self, SandboxError> {
-        require_linux()?;
+        require_backend()?;
         if program.is_file() {
             Ok(Self {
                 program: program.to_path_buf(),
@@ -63,6 +70,14 @@ impl Bwrap {
             Err(SandboxError::BwrapNotFound {
                 searched: format!("no file at `{}`", program.display()),
             })
+        }
+    }
+
+    /// A handle around `program` that skips the lookup, for refusal tests.
+    #[cfg(all(test, unix, not(feature = "sandbox")))]
+    pub(crate) fn for_test(program: &Path) -> Self {
+        Self {
+            program: program.to_path_buf(),
         }
     }
 
@@ -79,7 +94,8 @@ impl Bwrap {
     ///
     /// Errors: `SandboxError::Workdir` when `cwd` cannot be resolved,
     /// `SandboxError::WorkdirNotMounted` when it lies in no `ro` or `rw` path,
-    /// `SandboxError::InvalidPath` for a relative sandbox path.
+    /// `SandboxError::InvalidPath` for a relative sandbox path,
+    /// `SandboxError::FeatureDisabled` in a build without the `sandbox` feature.
     pub fn wrap(
         &self,
         sandbox: &SandboxSpec,
@@ -87,6 +103,7 @@ impl Bwrap {
         program: &str,
         args: &[String],
     ) -> Result<Command, SandboxError> {
+        super::require_feature()?;
         let cwd = cwd.canonicalize().map_err(|source| SandboxError::Workdir {
             cwd: cwd.display().to_string(),
             source,
@@ -105,7 +122,8 @@ impl Bwrap {
     }
 }
 
-fn require_linux() -> Result<(), SandboxError> {
+fn require_backend() -> Result<(), SandboxError> {
+    super::require_feature()?;
     if cfg!(target_os = "linux") {
         Ok(())
     } else {
@@ -117,6 +135,7 @@ fn require_linux() -> Result<(), SandboxError> {
 
 /// Everything before the `--` that separates bubblewrap's options from the
 /// command. `cwd` must already be canonical.
+#[cfg(feature = "sandbox")]
 pub(super) fn sandbox_args(
     sandbox: &SandboxSpec,
     cwd: &Path,
@@ -172,6 +191,15 @@ pub(super) fn sandbox_args(
     Ok(args)
 }
 
+#[cfg(not(feature = "sandbox"))]
+pub(super) fn sandbox_args(
+    _sandbox: &SandboxSpec,
+    _cwd: &Path,
+) -> Result<Vec<OsString>, SandboxError> {
+    Err(SandboxError::FeatureDisabled)
+}
+
+#[cfg(feature = "sandbox")]
 fn bind(flag: &str, path: &Path, args: &mut Vec<OsString>) {
     args.extend([
         OsString::from(flag),
@@ -182,6 +210,7 @@ fn bind(flag: &str, path: &Path, args: &mut Vec<OsString>) {
 
 /// Mount one system path read-only, recreate it as a symlink when the host
 /// has a symlink, or leave it out when the host lacks it.
+#[cfg(feature = "sandbox")]
 fn system_mount(path: &Path, args: &mut Vec<OsString>) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;

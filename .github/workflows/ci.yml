@@ -58,6 +58,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo check -p orno-core --no-default-features --locked
       - run: cargo clippy -p orno-core --no-default-features --all-targets -- -D warnings
+      - run: cargo test -p orno-core --no-default-features --lib --locked
       - run: cargo check -p orno-core --no-default-features --features script --locked
       - run: cargo check -p orno-core --no-default-features --features mcp --locked
       - run: cargo check -p orno-core --no-default-features --features sandbox --locked
