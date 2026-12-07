@@ -20,10 +20,24 @@ once the first tagged release ships.
 - A `py3-none-any` Python wheel for platforms without a native wheel. The SDK
   and its `orno` command use an `orno` binary found on `PATH`, skipping the
   SDK's own command shim.
+- `tool_denied` events carry `reason_code`, a stable code for the cause
+  (`not_listed`, `effect_disallowed`, `domain_blocked`, `outside_roots`, …),
+  and `terminal`. Every refusal now emits exactly one `tool_denied` event with
+  the declared tool name, terminal ones included. These envelopes use
+  `schema_version: 9`.
+- The `tool_denied` node failure and `OrnoError` carry `reason_code`.
+- Every call rejection a script sees carries `node_id`, so the results of
+  `Promise.allSettled` map back to their nodes.
 
 ### Changed
 
 - npm Linux packages ship the static musl build and no longer require glibc.
+- **Breaking:** a model calling a tool missing from `allowed_tools` now fails
+  the call with `tool_denied` (`reason_code: not_listed`) instead of
+  `executor_error`, and a terminal `WebFetch` URL or redirect refusal moves
+  from `executor_error` to `tool_denied` too. Consumers matching on
+  `executor_error` for these cases must switch. An `allowed_tools` entry with
+  no registered handler is still `executor_error`.
 
 ### Security
 

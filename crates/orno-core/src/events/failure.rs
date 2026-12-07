@@ -548,4 +548,15 @@ mod tests {
             other => panic!("expected Other, got {other:?}"),
         }
     }
+
+    const EVENTS_MD: &str = include_str!("../../../../docs/reference/events.md");
+
+    #[test]
+    fn every_tool_denial_code_is_documented() {
+        for code in ToolDenialCode::ALL {
+            let name = serde_json::to_value(code).expect("code serializes");
+            let row = format!("| `{}` |", name.as_str().expect("a string"));
+            assert!(EVENTS_MD.contains(&row), "events.md lacks a {row} row");
+        }
+    }
 }

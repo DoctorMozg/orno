@@ -57,4 +57,15 @@ mod tests {
             "orno.d.ts lacks PipelineSpec properties: {missing:?}"
         );
     }
+
+    #[test]
+    fn every_tool_denial_code_is_declared() {
+        for code in orno_core::events::ToolDenialCode::ALL {
+            let name = serde_json::to_string(&code).expect("code serializes");
+            assert!(
+                ORNO_D_TS.contains(&format!("| {name}")),
+                "orno.d.ts lacks ToolDenialCode {name}"
+            );
+        }
+    }
 }

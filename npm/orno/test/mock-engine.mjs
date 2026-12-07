@@ -104,7 +104,10 @@ for await (const line of lines) {
       if (message.name === "denied") {
         send({
           type: "reply", id: message.id, ok: false,
-          value: { kind: "tool_denied", message: "denied", tool_name: "Read" },
+          value: {
+            kind: "tool_denied", message: "denied", tool_name: "Read",
+            reason: "path outside roots", reason_code: "outside_roots", node_id: "denied#1",
+          },
         });
         break;
       }
