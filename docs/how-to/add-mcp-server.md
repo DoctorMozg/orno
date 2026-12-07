@@ -144,6 +144,16 @@ The child gets `PATH` and these entries and nothing else, so list every variable
 
 Use `auth` and let orno build the `Bearer` or `Basic` value. Setting `auth` and an `Authorization` header together is a validation error.
 
+### What gets redacted
+
+Handle values are always redacted. Literals are redacted too, but a handle is still the better place for a credential:
+
+- every literal http `headers` value and `auth` token or password, plus the `user:password` pair a `basic` login sends as base64;
+- a literal stdio `env` value (or a command `env` value) whose name looks like a credential, such as `GITHUB_TOKEN`, `DB_PASSWORD` or `AWS_SECRET_ACCESS_KEY`;
+- a literal `env` value shaped like a token under any name: at least 16 characters that mix letters and digits, or a URL with a `user:password@` part.
+
+So an error from the server that echoes `GITHUB_TOKEN` shows `***` in its `mcp_tool_call_completed` excerpt. Ordinary settings such as `DEBUG: "1"` or `REGION: "eu-west-1"` stay visible. `orno plan` masks the same values, and `orno validate` warns about a literal under a credential name so you can move it to `secret("NAME")`.
+
 ## Run behavior
 
 At run start, before `run()`:

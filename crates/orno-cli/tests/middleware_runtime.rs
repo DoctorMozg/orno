@@ -1803,11 +1803,15 @@ for line in sys.stdin:
             contents = "INFO periodic fixture heartbeat completed\n" * repeated + "ERROR preserved synthetic failure"
             if mode == "summary_repeat":
                 contents = "INFO summary canary U8SUMMARYTOKEN safely retained neighbor\n" + contents
+        elif mode == "env_error":
+            import os
+            contents = ("credentials rejected: " + os.environ["GITHUB_TOKEN"] +
+                        " and " + os.environ["UPSTREAM_ID"])
         elif mode == "tool_error":
             contents = "x"*83 + " rejected-mcp-canary@example.test"
         else:
             contents = "x"*83 + " returned-mcp-canary@example.test"
-        result = {"content":[{"type":"text","text":contents}],"isError":mode=="tool_error"}
+        result = {"content":[{"type":"text","text":contents}],"isError":mode in ("tool_error", "env_error")}
         if mode.startswith("field_"):
             structured = {"private_id":"MCP_SYNTHETIC_STRUCTURED_ID","label":"structured neighbor"}
             text_json = {"private_id":"MCP_SYNTHETIC_TEXT_ID","label":"text neighbor"}
@@ -1883,6 +1887,32 @@ fn mcp_plan(url: &str, dir: &Path, mode: &str) -> Value {
         "fake":{"transport":"stdio","command":["python3",script,dir.join("mcp.jsonl"),mode]}
     });
     plan
+}
+
+#[test]
+#[cfg(unix)]
+fn mcp_error_echoing_literal_env_credentials_is_masked() {
+    const TOKEN: &str = "ghp_literalFixtureToken42";
+    const OPAQUE: &str = "k9Fq2LzP0wXa7RtY";
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let mut plan = mcp_plan(&upstream.url, dir.path(), "env_error");
+    plan["mcp_servers"]["fake"]["env"] = json!({"GITHUB_TOKEN": TOKEN, "UPSTREAM_ID": OPAQUE});
+    let result = run(
+        upstream,
+        &plan,
+        vec![
+            tool("env-call", "mcp_fake_echo", &json!({"message":"hi"})),
+            text("done", 4, 2),
+        ],
+        dir.path(),
+    );
+    result.require_success();
+    let output = result.events("mcp_tool_call_completed")[0]["output_excerpt"]
+        .as_str()
+        .unwrap();
+    assert_eq!(output, "credentials rejected: *** and ***");
+    assert!(!result.stdout.contains(TOKEN) && !result.stdout.contains(OPAQUE));
 }
 
 #[test]

@@ -16,6 +16,12 @@ once the first tagged release ships.
 - Provider HTTP error bodies are kept again on `LlmError::ApiError` (first 512
   bytes, with a truncation marker). Configured secrets in the body are masked
   in the node failure message as well as in `llm_request_failed`.
+- Literal credentials outside agent headers are now redacted at run time:
+  MCP http headers, bearer tokens and basic passwords (with the encoded
+  `user:password` pair), and MCP stdio or command `env` values that have a
+  credential name such as `GITHUB_TOKEN` or look like a token. `orno plan`
+  masks the same values, and `orno validate` warns when a credential-named env
+  entry holds a literal instead of `secret("NAME")`.
 
 ## 2.2.0 - unreleased
 

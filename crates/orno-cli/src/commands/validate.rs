@@ -1,7 +1,6 @@
 use std::path::Path;
 
 use anyhow::Result;
-use orno_core::pipeline::checks::warnings;
 
 use super::run::RunFlags;
 use super::script;
@@ -10,7 +9,7 @@ use super::script;
 /// so every command that loads a pipeline rejects the same inputs.
 pub fn run(path: &Path, flags: &RunFlags) -> Result<()> {
     let spec = script::load_spec(path, flags)?;
-    for w in warnings(&spec.agents) {
+    for w in spec.warnings() {
         eprintln!("warning: {w}");
     }
     println!(
