@@ -90,24 +90,20 @@ mod tests {
     use rstest::rstest;
 
     fn calls(ids: &[&str]) -> OrnoChatMessage {
-        OrnoChatMessage::ToolCalls {
-            calls: ids
-                .iter()
+        OrnoChatMessage::tool_calls(
+            ids.iter()
                 .map(|id| OrnoChatToolCall {
                     call_id: (*id).into(),
                     fn_name: "T".into(),
                     fn_arguments: serde_json::json!({}),
                 })
                 .collect(),
-            reasoning: Vec::new(),
-        }
+            Vec::new(),
+        )
     }
 
     fn result(id: &str, len: usize) -> OrnoChatMessage {
-        OrnoChatMessage::ToolResult {
-            call_id: id.into(),
-            content: "x".repeat(len),
-        }
+        OrnoChatMessage::tool_result(id, "x".repeat(len))
     }
 
     fn turn(history: &mut History, ids: &[&str], result_len: usize) {

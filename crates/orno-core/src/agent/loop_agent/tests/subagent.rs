@@ -139,37 +139,29 @@ async fn parent_token_budget_covers_subagent_spend() {
     let sink = Arc::new(InMemorySink::new());
 
     let parent_first = LlmResponse {
-        content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
-        reported_usage: None,
-        usage: None,
         tool_calls: vec![OrnoChatToolCall {
             call_id: "c1".into(),
             fn_name: "subagent_child".into(),
             fn_arguments: serde_json::json!({"prompt": "do thing"}),
         }],
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     };
     let child_only = LlmResponse {
         content: "child done".into(),
         finish_reason: Some("stop".to_string()),
-        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 40,
             completion_tokens: 40,
             total_tokens: 80,
             cache_read_tokens: None,
         }),
-        tool_calls: Vec::new(),
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     };
     let parent_second = LlmResponse {
         content: "all done".into(),
         finish_reason: Some("stop".to_string()),
-        reported_usage: None,
-        usage: None,
-        tool_calls: Vec::new(),
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     };
     let transport = Arc::new(RecordingScriptedTransport::new(vec![
         parent_first,
@@ -252,44 +244,37 @@ async fn parent_token_budget_breach_on_subagent_overrun() {
     let sink = Arc::new(InMemorySink::new());
 
     let parent_first = LlmResponse {
-        content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
-        reported_usage: None,
-        usage: None,
         tool_calls: vec![OrnoChatToolCall {
             call_id: "c1".into(),
             fn_name: "subagent_child".into(),
             fn_arguments: serde_json::json!({"prompt": "do thing"}),
         }],
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     };
     let child_only = LlmResponse {
         content: "child done".into(),
         finish_reason: Some("stop".to_string()),
-        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 40,
             completion_tokens: 40,
             total_tokens: 80,
             cache_read_tokens: None,
         }),
-        tool_calls: Vec::new(),
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     };
     // Parent's second response would charge another 30 tokens; the
     // post-response check totals 80 + 30 = 110 > 50 → BudgetExceeded.
     let parent_second = LlmResponse {
         content: "after child".into(),
         finish_reason: Some("stop".to_string()),
-        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 15,
             completion_tokens: 15,
             total_tokens: 30,
             cache_read_tokens: None,
         }),
-        tool_calls: Vec::new(),
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     };
     let transport = Arc::new(RecordingScriptedTransport::new(vec![
         parent_first,
@@ -440,16 +425,13 @@ async fn grandchild_token_spend_trips_the_root_budget() {
     let mut grandchild = child_agent_config();
     grandchild.policy.max_total_tokens = 10_000;
 
-    let grandchild_reply = LlmResponse {
-        reported_usage: None,
-        usage: Some(Usage {
-            prompt_tokens: 75,
-            completion_tokens: 75,
-            total_tokens: 150,
-            cache_read_tokens: None,
-        }),
-        ..text_response("grandchild done")
-    };
+    let mut grandchild_reply = text_response("grandchild done");
+    grandchild_reply.usage = Some(Usage {
+        prompt_tokens: 75,
+        completion_tokens: 75,
+        total_tokens: 150,
+        cache_read_tokens: None,
+    });
     let transport = Arc::new(RecordingScriptedTransport::new(vec![
         tool_calls_response(&[("c1", "subagent_child", serde_json::json!({"prompt": "go"}))]),
         tool_calls_response(&[(

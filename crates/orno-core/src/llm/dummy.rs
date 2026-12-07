@@ -26,15 +26,13 @@ impl LlmTransport for DummyTransport {
                 req.prompt.chars().take(40).collect::<String>()
             ),
             finish_reason: Some("stop".to_string()),
-            reported_usage: None,
             usage: Some(Usage {
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 total_tokens: 0,
                 cache_read_tokens: None,
             }),
-            tool_calls: Vec::new(),
-            reasoning: Vec::new(),
+            ..LlmResponse::default()
         })
     }
 }
@@ -63,15 +61,13 @@ impl ScriptedTransport {
         LlmResponse {
             content: content.into(),
             finish_reason: Some("stop".to_string()),
-            reported_usage: None,
             usage: Some(Usage {
                 prompt_tokens: 10,
                 completion_tokens: 5,
                 total_tokens: 15,
                 cache_read_tokens: None,
             }),
-            tool_calls: Vec::new(),
-            reasoning: Vec::new(),
+            ..LlmResponse::default()
         }
     }
 
@@ -83,9 +79,7 @@ impl ScriptedTransport {
         args: Value,
     ) -> LlmResponse {
         LlmResponse {
-            content: String::new(),
             finish_reason: Some("tool_calls".to_string()),
-            reported_usage: None,
             usage: Some(Usage {
                 prompt_tokens: 10,
                 completion_tokens: 5,
@@ -97,7 +91,7 @@ impl ScriptedTransport {
                 fn_name: fn_name.into(),
                 fn_arguments: args,
             }],
-            reasoning: Vec::new(),
+            ..LlmResponse::default()
         }
     }
 }

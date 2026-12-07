@@ -559,21 +559,21 @@ mod tests {
     }
 
     fn turn(ids: &[&str], content: &str) -> Vec<OrnoChatMessage> {
-        let mut messages = vec![OrnoChatMessage::ToolCalls {
-            calls: ids
-                .iter()
+        let mut messages = vec![OrnoChatMessage::tool_calls(
+            ids.iter()
                 .map(|id| OrnoChatToolCall {
                     call_id: (*id).into(),
                     fn_name: "Read".into(),
                     fn_arguments: json!({"path": "a\\b"}),
                 })
                 .collect(),
-            reasoning: Vec::new(),
-        }];
-        messages.extend(ids.iter().rev().map(|id| OrnoChatMessage::ToolResult {
-            call_id: (*id).into(),
-            content: content.into(),
-        }));
+            Vec::new(),
+        )];
+        messages.extend(
+            ids.iter()
+                .rev()
+                .map(|id| OrnoChatMessage::tool_result(*id, content)),
+        );
         messages
     }
 
@@ -715,9 +715,7 @@ mod tests {
         ]
         .concat();
         let oldest = [
-            vec![OrnoChatMessage::User {
-                content: "older summary".into(),
-            }],
+            vec![OrnoChatMessage::user("older summary")],
             turn(&["old1", "old2"], &"old".repeat(100)),
         ]
         .concat();
@@ -747,12 +745,8 @@ mod tests {
         request.messages = Arc::new(turn(&["new1", "new2"], &"large result".repeat(100)));
         let protected_tokens = estimate_input_tokens(&request);
         let budget = settings(protected_tokens + 15);
-        Arc::make_mut(&mut request.messages).insert(
-            0,
-            OrnoChatMessage::Assistant {
-                content: "evictable previous reply".into(),
-            },
-        );
+        Arc::make_mut(&mut request.messages)
+            .insert(0, OrnoChatMessage::assistant("evictable previous reply"));
 
         assert_eq!(
             fit(&request, &budget, &[], false).unwrap_err(),

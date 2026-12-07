@@ -325,10 +325,7 @@ mod tests {
     use crate::llm::{LlmRequest, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall};
 
     fn result(call_id: &str, content: String) -> OrnoChatMessage {
-        OrnoChatMessage::ToolResult {
-            call_id: call_id.into(),
-            content,
-        }
+        OrnoChatMessage::tool_result(call_id, content)
     }
 
     fn request(messages: Vec<OrnoChatMessage>) -> LlmRequest {
@@ -430,14 +427,14 @@ mod tests {
     fn preserves_log_shaped_file_reads() {
         let text = "INFO production scheduler checked worker availability\n".repeat(4);
         let mut request = request(vec![
-            OrnoChatMessage::ToolCalls {
-                calls: vec![OrnoChatToolCall {
+            OrnoChatMessage::tool_calls(
+                vec![OrnoChatToolCall {
                     call_id: "read".into(),
                     fn_name: "Read".into(),
                     fn_arguments: json!({"path": "fixture.txt"}),
                 }],
-                reasoning: Vec::new(),
-            },
+                Vec::new(),
+            ),
             result("read", text.clone()),
         ]);
         assert_eq!(apply(&mut request, CompressionSettings {}, 1), 0);
@@ -493,14 +490,14 @@ mod tests {
                 json!(vec![json!({"message": message}); 4]).to_string(),
             ] {
                 let mut request = request(vec![
-                    OrnoChatMessage::ToolCalls {
-                        calls: vec![OrnoChatToolCall {
+                    OrnoChatMessage::tool_calls(
+                        vec![OrnoChatToolCall {
                             call_id: "status".into(),
                             fn_name: "mcp_fixture_status".into(),
                             fn_arguments: json!({}),
                         }],
-                        reasoning: Vec::new(),
-                    },
+                        Vec::new(),
+                    ),
                     result("status", payload),
                 ]);
                 let original = serde_json::to_vec(&request).unwrap();
@@ -524,14 +521,14 @@ mod tests {
                 format!("INFO worker availability{separator}waiting for allocated capacity\n")
                     .repeat(4);
             let mut request = request(vec![
-                OrnoChatMessage::ToolCalls {
-                    calls: vec![OrnoChatToolCall {
+                OrnoChatMessage::tool_calls(
+                    vec![OrnoChatToolCall {
                         call_id: "export".into(),
                         fn_name: "mcp_fixture_export".into(),
                         fn_arguments: json!({}),
                     }],
-                    reasoning: Vec::new(),
-                },
+                    Vec::new(),
+                ),
                 result("export", rows),
             ]);
             let original = serde_json::to_vec(&request).unwrap();
@@ -586,23 +583,21 @@ mod tests {
     #[test]
     fn only_changes_unprotected_tool_content_and_shrinks_complete_request() {
         let repetitive = "INFO scheduler checked worker availability\n".repeat(6);
-        let calls = |id: &str| OrnoChatMessage::ToolCalls {
-            calls: vec![OrnoChatToolCall {
-                call_id: id.into(),
-                fn_name: "SyntheticTool".into(),
-                fn_arguments: json!({"selector": "preserve"}),
-            }],
-            reasoning: Vec::new(),
+        let calls = |id: &str| {
+            OrnoChatMessage::tool_calls(
+                vec![OrnoChatToolCall {
+                    call_id: id.into(),
+                    fn_name: "SyntheticTool".into(),
+                    fn_arguments: json!({"selector": "preserve"}),
+                }],
+                Vec::new(),
+            )
         };
         let original = request(vec![
             calls("cached"),
             result("cached", repetitive.clone()),
-            OrnoChatMessage::User {
-                content: repetitive.clone(),
-            },
-            OrnoChatMessage::Assistant {
-                content: repetitive.clone(),
-            },
+            OrnoChatMessage::user(repetitive.clone()),
+            OrnoChatMessage::assistant(repetitive.clone()),
             calls("fresh"),
             result("fresh", repetitive.clone()),
         ])

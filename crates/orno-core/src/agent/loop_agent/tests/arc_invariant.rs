@@ -82,9 +82,7 @@ async fn transport_that_retains_arc_does_not_cause_deep_clone() {
     // First response is a tool call (forces a `messages` push), second
     // is a text answer that terminates the loop.
     let first = LlmResponse {
-        content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
-        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 1,
             completion_tokens: 1,
@@ -96,20 +94,18 @@ async fn transport_that_retains_arc_does_not_cause_deep_clone() {
             fn_name: "EchoTool".into(),
             fn_arguments: serde_json::json!({}),
         }],
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     };
     let second = LlmResponse {
         content: "done".into(),
         finish_reason: Some("stop".to_string()),
-        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 1,
             completion_tokens: 1,
             total_tokens: 2,
             cache_read_tokens: None,
         }),
-        tool_calls: Vec::new(),
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     };
     let transport = Arc::new(RetainingTransport::new(vec![first, second]));
 

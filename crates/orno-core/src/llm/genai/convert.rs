@@ -986,9 +986,7 @@ mod tests {
 
     #[test]
     fn test_orno_msg_user_converts_to_genai() {
-        let msg = OrnoChatMessage::User {
-            content: "hi there".to_string(),
-        };
+        let msg = OrnoChatMessage::user("hi there");
         let genai_msg = orno_msg_to_genai(&msg);
         assert_eq!(genai_msg.role, genai::chat::ChatRole::User);
     }

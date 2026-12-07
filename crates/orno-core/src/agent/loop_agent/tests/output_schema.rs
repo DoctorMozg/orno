@@ -161,17 +161,14 @@ async fn third_correction_fails_with_output_schema_violation(#[case] script: Vec
 
 fn empty_reply() -> LlmResponse {
     LlmResponse {
-        content: String::new(),
         finish_reason: Some("length".to_string()),
-        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 40,
             completion_tokens: 900,
             total_tokens: 940,
             cache_read_tokens: None,
         }),
-        tool_calls: Vec::new(),
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     }
 }
 

@@ -316,13 +316,12 @@ impl LoopAgent {
                     "agent finished without calling `Respond`, which output_schema requires",
                 );
                 if !response.content.is_empty() {
-                    st.history.push(OrnoChatMessage::Assistant {
-                        content: response.content,
-                    });
+                    st.history
+                        .push(OrnoChatMessage::assistant(response.content));
                 }
                 let mut content = missing_respond_feedback();
                 self.protect_text(&st.req.middleware, &mut content)?;
-                st.history.push(OrnoChatMessage::User { content });
+                st.history.push(OrnoChatMessage::user(content));
                 self.compact_history(st).await?;
                 Ok(None)
             },
@@ -374,10 +373,8 @@ impl LoopAgent {
             content.push_str(&final_turn_notice());
         }
         // Add the full paired turn before history compaction can inspect it.
-        st.history.push(OrnoChatMessage::ToolCalls {
-            calls,
-            reasoning: response.reasoning,
-        });
+        st.history
+            .push(OrnoChatMessage::tool_calls(calls, response.reasoning));
         for result in results {
             st.history.push(result);
         }
@@ -883,10 +880,10 @@ impl LoopAgent {
         };
         self.record_tool_call(st, &feedback.call, &feedback.content)
             .await;
-        Ok(OrnoChatMessage::ToolResult {
-            call_id: feedback.call.call_id.clone(),
+        Ok(OrnoChatMessage::tool_result(
+            feedback.call.call_id.clone(),
             content,
-        })
+        ))
     }
 
     pub(super) fn bound_mcp_feedback(

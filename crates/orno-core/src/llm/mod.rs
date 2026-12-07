@@ -277,8 +277,41 @@ pub enum OrnoChatMessage {
     },
 }
 
+impl OrnoChatMessage {
+    /// A user turn with plain-text `content`.
+    #[must_use]
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::User {
+            content: content.into(),
+        }
+    }
+
+    /// An assistant turn with plain-text `content` and no tool calls.
+    #[must_use]
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self::Assistant {
+            content: content.into(),
+        }
+    }
+
+    /// The result of the tool call `call_id`, sent back to the model.
+    #[must_use]
+    pub fn tool_result(call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self::ToolResult {
+            call_id: call_id.into(),
+            content: content.into(),
+        }
+    }
+
+    /// An assistant turn made only of tool calls, with the reasoning that came with them.
+    #[must_use]
+    pub fn tool_calls(calls: Vec<OrnoChatToolCall>, reasoning: Vec<ReasoningPart>) -> Self {
+        Self::ToolCalls { calls, reasoning }
+    }
+}
+
 /// A model reply.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LlmResponse {
     /// Text of the reply; empty when the turn is only tool calls.
     pub content: String,
@@ -297,6 +330,26 @@ pub struct LlmResponse {
     /// Reasoning that came with `tool_calls`, to send back with them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning: Vec<ReasoningPart>,
+}
+
+impl LlmResponse {
+    /// A plain-text reply; every other field is empty.
+    #[must_use]
+    pub fn text(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            ..Self::default()
+        }
+    }
+
+    /// A reply made only of `calls`, with no text, reasoning or usage.
+    #[must_use]
+    pub fn tool_calls(calls: Vec<OrnoChatToolCall>) -> Self {
+        Self {
+            tool_calls: calls,
+            ..Self::default()
+        }
+    }
 }
 
 /// Token counts for one LLM call.
@@ -449,5 +502,30 @@ mod tests {
             !wire.contains("sk-live-1") && !wire.contains("proxy.example"),
             "{wire}"
         );
+    }
+
+    #[test]
+    fn text_response_leaves_every_other_field_empty() {
+        let resp = LlmResponse::text("x");
+
+        assert_eq!(resp.content, "x");
+        assert!(resp.tool_calls.is_empty(), "tool_calls");
+        assert!(resp.reasoning.is_empty(), "reasoning");
+        assert!(resp.usage.is_none(), "usage");
+        assert!(resp.finish_reason.is_none(), "finish_reason");
+        assert!(resp.reported_usage.is_none(), "reported_usage");
+    }
+
+    #[test]
+    fn message_constructors_keep_the_wire_shape() {
+        // Pin the exact keys so adding optional fields to these variants stays wire-compatible.
+        let tool_result =
+            serde_json::to_value(OrnoChatMessage::tool_result("c", "r")).expect("serializes");
+        assert_eq!(
+            tool_result,
+            serde_json::json!({"role": "tool_result", "call_id": "c", "content": "r"})
+        );
+        let user = serde_json::to_value(OrnoChatMessage::user("u")).expect("serializes");
+        assert_eq!(user, serde_json::json!({"role": "user", "content": "u"}));
     }
 }

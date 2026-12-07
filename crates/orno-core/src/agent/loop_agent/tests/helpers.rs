@@ -77,7 +77,7 @@ pub(super) fn agent_with_tools(
     })
 }
 
-pub(super) fn request() -> AgentRequest {
+pub(crate) fn request() -> AgentRequest {
     AgentRequest {
         agent_name: "greeter".into(),
         initial_prompt: Arc::from("say hi"),
@@ -389,10 +389,7 @@ impl HostResolver for FixedResolver {
 /// `(call_id, tool name, args)`.
 pub(super) fn tool_calls_response(calls: &[(&str, &str, serde_json::Value)]) -> LlmResponse {
     LlmResponse {
-        content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
-        reported_usage: None,
-        usage: None,
         tool_calls: calls
             .iter()
             .map(|(id, name, args)| crate::llm::OrnoChatToolCall {
@@ -401,7 +398,7 @@ pub(super) fn tool_calls_response(calls: &[(&str, &str, serde_json::Value)]) -> 
                 fn_arguments: args.clone(),
             })
             .collect(),
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     }
 }
 
@@ -409,9 +406,6 @@ pub(super) fn text_response(content: &str) -> LlmResponse {
     LlmResponse {
         content: content.into(),
         finish_reason: Some("stop".to_string()),
-        reported_usage: None,
-        usage: None,
-        tool_calls: Vec::new(),
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     }
 }

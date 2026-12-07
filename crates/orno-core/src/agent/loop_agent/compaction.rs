@@ -60,9 +60,9 @@ impl LoopAgent {
         st.context.reset_cut();
         if strategy == OnHistoryOverflow::Summarize {
             let summary = self.summarize(st, &evicted, cap / 8).await?;
-            st.history.push_front(OrnoChatMessage::User {
-                content: format!("{SUMMARY_HEADER}\n\n{summary}"),
-            });
+            st.history.push_front(OrnoChatMessage::user(format!(
+                "{SUMMARY_HEADER}\n\n{summary}"
+            )));
         }
 
         let bytes_after = st.history.bytes();
