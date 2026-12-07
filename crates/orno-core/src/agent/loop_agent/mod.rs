@@ -404,11 +404,11 @@ pub fn wire_name(tool_name: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     mod arc_invariant;
     mod cost_budget;
     mod events;
-    mod helpers;
+    pub(crate) mod helpers;
     mod history_compaction;
     mod output_schema;
     mod parse_retry;

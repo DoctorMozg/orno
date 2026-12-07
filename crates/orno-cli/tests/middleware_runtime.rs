@@ -2815,10 +2815,10 @@ fn paid_summary_keeps_compressible_read_result_verbatim() {
 
     // Prove these exact bytes can be compressed when Read's identity is missing.
     let mut anonymous = LlmRequest::from_prompt("openai", MODEL, "control");
-    anonymous.messages = Arc::new(vec![OrnoChatMessage::ToolResult {
-        call_id: "older-read".into(),
-        content: raw.clone(),
-    }]);
+    anonymous.messages = Arc::new(vec![OrnoChatMessage::tool_result(
+        "older-read",
+        raw.clone(),
+    )]);
     assert_eq!(apply(&mut anonymous, CompressionSettings {}, 0), 1);
 
     let upstream = Upstream::start();

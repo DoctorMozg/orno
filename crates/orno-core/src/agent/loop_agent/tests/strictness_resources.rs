@@ -133,9 +133,7 @@ async fn max_tokens_decrements_across_iterations() {
     // terminating the loop. The recording transport captures `max_tokens` on
     // both `complete` calls.
     let first = LlmResponse {
-        content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
-        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 200,
             completion_tokens: 200,
@@ -147,20 +145,18 @@ async fn max_tokens_decrements_across_iterations() {
             fn_name: "EchoTool".into(),
             fn_arguments: serde_json::json!({}),
         }],
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     };
     let second = LlmResponse {
         content: "done".into(),
         finish_reason: Some("stop".to_string()),
-        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 0,
             completion_tokens: 0,
             total_tokens: 0,
             cache_read_tokens: None,
         }),
-        tool_calls: Vec::new(),
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     };
     let transport = Arc::new(RecordingScriptedTransport::new(vec![first, second]));
 
@@ -227,24 +223,18 @@ async fn tool_output_truncated_in_conversation_history() {
     let tool = Arc::new(LongOutputTool::new(1_000));
 
     let first = LlmResponse {
-        content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
-        reported_usage: None,
-        usage: None,
         tool_calls: vec![OrnoChatToolCall {
             call_id: "c1".into(),
             fn_name: "LongOutputTool".into(),
             fn_arguments: serde_json::json!({}),
         }],
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     };
     let second = LlmResponse {
         content: "done".into(),
         finish_reason: Some("stop".to_string()),
-        reported_usage: None,
-        usage: None,
-        tool_calls: Vec::new(),
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     };
     let transport = Arc::new(RecordingScriptedTransport::new(vec![first, second]));
 
@@ -336,16 +326,13 @@ async fn tool_output_redacts_secret_straddling_the_cap() {
 /// focused on its own assertions rather than the response shape boilerplate.
 fn long_tool_call_response(call_id: &str) -> LlmResponse {
     LlmResponse {
-        content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
-        reported_usage: None,
-        usage: None,
         tool_calls: vec![OrnoChatToolCall {
             call_id: call_id.into(),
             fn_name: "LongOutputTool".into(),
             fn_arguments: serde_json::json!({}),
         }],
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     }
 }
 
@@ -353,10 +340,7 @@ fn final_text_response() -> LlmResponse {
     LlmResponse {
         content: "done".into(),
         finish_reason: Some("stop".to_string()),
-        reported_usage: None,
-        usage: None,
-        tool_calls: Vec::new(),
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     }
 }
 
@@ -472,24 +456,18 @@ async fn tool_output_under_cap_passes_through_unchanged() {
     let tool = Arc::new(LongOutputTool::new(5));
 
     let first = LlmResponse {
-        content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
-        reported_usage: None,
-        usage: None,
         tool_calls: vec![OrnoChatToolCall {
             call_id: "c1".into(),
             fn_name: "LongOutputTool".into(),
             fn_arguments: serde_json::json!({}),
         }],
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     };
     let second = LlmResponse {
         content: "done".into(),
         finish_reason: Some("stop".to_string()),
-        reported_usage: None,
-        usage: None,
-        tool_calls: Vec::new(),
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     };
     let transport = Arc::new(RecordingScriptedTransport::new(vec![first, second]));
 
@@ -536,16 +514,13 @@ async fn history_cap_evicts_multiple_messages_in_single_pass() {
     // after the first must carry at most the two most recent messages.
     let mut responses: Vec<LlmResponse> = (0..5)
         .map(|i| LlmResponse {
-            content: String::new(),
             finish_reason: Some("tool_calls".to_string()),
-            reported_usage: None,
-            usage: None,
             tool_calls: vec![OrnoChatToolCall {
                 call_id: format!("c{i}"),
                 fn_name: "LongOutputTool".into(),
                 fn_arguments: serde_json::json!({}),
             }],
-            reasoning: Vec::new(),
+            ..LlmResponse::default()
         })
         .collect();
     responses.push(final_text_response());
@@ -621,9 +596,7 @@ async fn token_budget_exhausted_before_iteration_does_not_call_transport() {
     // (and billable) call that was only detected after the response.
     let sink = Arc::new(InMemorySink::new());
     let transport = Arc::new(RecordingScriptedTransport::new(vec![LlmResponse {
-        content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
-        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 200,
             completion_tokens: 200,
@@ -635,7 +608,7 @@ async fn token_budget_exhausted_before_iteration_does_not_call_transport() {
             fn_name: "EchoTool".into(),
             fn_arguments: serde_json::json!({}),
         }],
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     }]));
 
     let tool = Arc::new(EchoTool::new(ToolEffect::ReadOnly, "ok"));

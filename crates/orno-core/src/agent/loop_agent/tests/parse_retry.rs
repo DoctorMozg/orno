@@ -94,9 +94,7 @@ async fn retry_once_second_parse_error_on_same_call_id_terminates_with_parse_fai
         fn_arguments: serde_json::json!({}),
     };
     let dual_call = LlmResponse {
-        content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
-        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 10,
             completion_tokens: 5,
@@ -104,7 +102,7 @@ async fn retry_once_second_parse_error_on_same_call_id_terminates_with_parse_fai
             cache_read_tokens: None,
         }),
         tool_calls: vec![same_call.clone(), same_call],
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     };
     let transport = ScriptedTransport::new(vec![dual_call]);
 

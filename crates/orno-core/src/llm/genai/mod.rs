@@ -291,13 +291,18 @@ fn chat_response_to_llm_response(mut response: ChatResponse) -> Result<LlmRespon
         .as_ref()
         .map(StopReason::raw)
         .map(str::to_string);
-    let usage = convert_usage(&response.usage);
+    let mut reply = LlmResponse {
+        finish_reason,
+        usage: convert_usage(&response.usage),
+        reported_usage,
+        ..LlmResponse::default()
+    };
 
     if !response.tool_calls().is_empty() {
         // Models often explain a tool call in prose; keep it.
-        let content = response.first_text().unwrap_or_default().to_string();
-        let reasoning = reasoning_from_genai(&response);
-        let tool_calls = response
+        reply.content = response.first_text().unwrap_or_default().to_string();
+        reply.reasoning = reasoning_from_genai(&response);
+        reply.tool_calls = response
             .into_tool_calls()
             .into_iter()
             .map(|c| OrnoChatToolCall {
@@ -306,28 +311,13 @@ fn chat_response_to_llm_response(mut response: ChatResponse) -> Result<LlmRespon
                 fn_arguments: c.fn_arguments,
             })
             .collect();
-        return Ok(LlmResponse {
-            content,
-            finish_reason,
-            usage,
-            reported_usage,
-            tool_calls,
-            reasoning,
-        });
+        return Ok(reply);
     }
 
     // An empty reply is still billed, so it reaches the loop, which charges
     // it before deciding whether to correct the model or fail.
-    let content = response.into_first_text().unwrap_or_default();
-
-    Ok(LlmResponse {
-        content,
-        finish_reason,
-        usage,
-        reported_usage,
-        tool_calls: Vec::new(),
-        reasoning: Vec::new(),
-    })
+    reply.content = response.into_first_text().unwrap_or_default();
+    Ok(reply)
 }
 
 fn build_chat(req: &LlmRequest) -> ChatRequest {
@@ -762,6 +752,7 @@ mod tests {
 #[cfg(test)]
 mod cache_usage_tests {
     use super::*;
+    use crate::agent::loop_agent::tests::helpers;
     use crate::agent::{Agent, AgentRequest, LoopAgent};
     use crate::events::{Event, InMemorySink};
     use crate::llm::{ScriptedTransport, Usage};
@@ -953,22 +944,13 @@ mod cache_usage_tests {
         if tool_call {
             policy.max_tool_calls = 1;
         }
-        AgentRequest {
-            agent_name: "cache_usage".into(),
-            initial_prompt: "hi".into(),
-            system: None,
-            provider: "openai".into(),
-            model: "gpt-5".into(),
-            effort: None,
-            policy,
-            middleware: Arc::default(),
-            allowed_tools: Vec::new(),
-            depth: 0,
-            parent_budget: None,
-            output_schema: tool_call.then(|| json!({"type": "object"})),
-            endpoint: None,
-            price: Some(PRICE),
-        }
+        let mut req = helpers::request();
+        req.agent_name = "cache_usage".into();
+        req.initial_prompt = "hi".into();
+        req.policy = policy;
+        req.output_schema = tool_call.then(|| json!({"type": "object"}));
+        req.price = Some(PRICE);
+        req
     }
 
     #[rstest]
@@ -1421,14 +1403,8 @@ mod reasoning_tests {
 
         let first = transport.complete(req.clone()).await.expect("mock answers");
         req.messages = Arc::new(vec![
-            OrnoChatMessage::ToolCalls {
-                calls: first.tool_calls,
-                reasoning: first.reasoning,
-            },
-            OrnoChatMessage::ToolResult {
-                call_id: "c1".into(),
-                content: "file a".into(),
-            },
+            OrnoChatMessage::tool_calls(first.tool_calls, first.reasoning),
+            OrnoChatMessage::tool_result("c1", "file a"),
         ]);
         transport.complete(req).await.expect("mock answers");
 

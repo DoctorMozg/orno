@@ -64,15 +64,13 @@ pub(super) fn text_reply(text: &str) -> LlmResponse {
     LlmResponse {
         content: text.to_string(),
         finish_reason: Some("stop".to_string()),
-        reported_usage: None,
         usage: Some(Usage {
             prompt_tokens: 10,
             completion_tokens: 5,
             total_tokens: 15,
             cache_read_tokens: None,
         }),
-        tool_calls: Vec::new(),
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     }
 }
 
@@ -514,15 +512,14 @@ async fn settled_rejections_name_their_node_and_reason_code() {
          reason_code: r.reason.reason_code, tool_name: r.reason.tool_name }));",
     );
     let transport = FakeTransport::new(|_| {
-        Ok(LlmResponse {
-            finish_reason: Some("tool_calls".to_string()),
-            tool_calls: vec![crate::llm::OrnoChatToolCall {
-                call_id: "c1".into(),
-                fn_name: "Nope".into(),
-                fn_arguments: json!({}),
-            }],
-            ..text_reply("")
-        })
+        let mut reply = text_reply("");
+        reply.finish_reason = Some("tool_calls".to_string());
+        reply.tool_calls = vec![crate::llm::OrnoChatToolCall {
+            call_id: "c1".into(),
+            fn_name: "Nope".into(),
+            fn_arguments: json!({}),
+        }];
+        Ok(reply)
     });
 
     let done = run_script(&s, transport, 4).await;

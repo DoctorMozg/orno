@@ -813,7 +813,7 @@ mod tests {
     }
 
     fn privacy_redirect_request(pattern: &str) -> crate::agent::AgentRequest {
-        use crate::agent::AgentRequest;
+        use crate::agent::loop_agent::tests::helpers;
         use crate::middleware::MiddlewareConfig;
 
         let policy = serde_json::from_value(json!({
@@ -829,22 +829,14 @@ mod tests {
             }]}
         }))
         .unwrap();
-        AgentRequest {
-            agent_name: "redirect_fixture".into(),
-            initial_prompt: Arc::from("Read the synthetic redirect"),
-            system: None,
-            provider: Arc::from("openai"),
-            model: Arc::from("gpt-5-mini"),
-            effort: None,
-            policy,
-            allowed_tools: vec!["WebFetch".into()],
-            depth: 0,
-            parent_budget: None,
-            output_schema: None,
-            endpoint: None,
-            price: None,
-            middleware: Arc::new(middleware.resolve(None)),
-        }
+        let mut req = helpers::request();
+        req.agent_name = "redirect_fixture".into();
+        req.initial_prompt = Arc::from("Read the synthetic redirect");
+        req.model = Arc::from("gpt-5-mini");
+        req.policy = policy;
+        req.allowed_tools = vec!["WebFetch".into()];
+        req.middleware = Arc::new(middleware.resolve(None));
+        req
     }
 
     async fn fetch_through_agent(
