@@ -27,22 +27,30 @@ export const secrets = ["OPENROUTER_API_KEY"];
 // run on the model with the cheapest cached input; the questioner runs on the
 // strongest model under the price cap; the blind wave spans three families so
 // a single model's blind spots don't decide what counts as a blind spot.
-// Prices are OpenRouter list prices in USD per million tokens, taken from a
-// mainstream host rather than the cheapest one, so the cost cap errs high.
+// Prices are OpenRouter list prices in USD per million tokens (input, output)
+// from its models API on 2026-12-07. orno 2.2.0 charges cache reads at the
+// input price, so reported cost errs high.
 const MODELS = {
-  deepseek: { model: "deepseek/deepseek-v4.1-flash", price: [0.3, 1.2] },
-  glm: { model: "z-ai/glm-5.4", price: [1.2, 4] },
-  gemini: { model: "google/gemini-3.8-flash", price: [0.75, 3.75] },
+  deepseek: { model: "deepseek/deepseek-v4.1-flash", price: [0.05, 0.48] },
+  glm: { model: "z-ai/glm-5.4", price: [1.4, 4.4] },
+  gemini: { model: "google/gemini-3.8-flash", price: [0.825, 4.125] },
 };
 const TIERS = { lens: "deepseek", answerer: "deepseek", questioner: "glm" };
 const BLIND_MODELS = ["glm", "gemini", "deepseek"];
+// Gemini's MEDIUM wrote about 31k reasoning tokens per blind review.
+const BLIND_EFFORT = { gemini: "LOW" };
 // DeepSeek's thinking mode refuses a tool turn without its earlier reasoning.
 // orno sends it back from 2.3.0 on; the dogfood pin is still 2.2.0.
 const EXPLORER_EFFORT = { deepseek: "NONE" };
 const MAX_QUESTIONS = 8;
-// Agents that explore the repository. The prompts state the tool budget so a
-// model plans its reads instead of running into the cap.
+// Agents that explore the repository. The prompts state a smaller budget than
+// the hard cap: models miscount their calls and batch several per turn, and at
+// 30 stated five of six lenses ran into the cap before answering.
 const EXPLORE_TOOL_CALLS = 30;
+const STATED_TOOL_CALLS = 22;
+// Every turn re-sends the whole history and orno 2.2.0 counts cached tokens at
+// full weight, so ~25 turns of a ~130k-token prompt need room for ~3.5M.
+const EXPLORE_TOKENS = 4000000;
 // Diffs above this are cut so ten agents don't each pay for a huge prompt;
 // the lenses can still Read what the cut leaves out.
 const MAX_DIFF_BYTES = "80000";
@@ -127,10 +135,10 @@ export function plan(ctx) {
   const explorer = {
     roots: [PR_REPO],
     max_iterations: EXPLORE_TOOL_CALLS + 5,
-    max_total_tokens: 900000,
+    max_total_tokens: EXPLORE_TOKENS,
     max_tool_calls: EXPLORE_TOOL_CALLS,
   };
-  const exploreVars = { REPO: PR_REPO, MAX_TOOL_CALLS: EXPLORE_TOOL_CALLS };
+  const exploreVars = { REPO: PR_REPO, MAX_TOOL_CALLS: STATED_TOOL_CALLS };
 
   for (const lens of LENSES) {
     agents[lensKey(lens)] = agent(TIERS.lens, {
@@ -145,7 +153,7 @@ export function plan(ctx) {
   for (const role of Object.keys(BLIND_CORROBORATES))
     for (const tier of BLIND_MODELS)
       agents[blindKey(role, tier)] = agent(tier, {
-        effort: "MEDIUM",
+        effort: BLIND_EFFORT[tier] ?? "MEDIUM",
         systemPrompt: render("prompts/blind/shared.md"),
         schema: schemas.BLIND,
         tools: [],
@@ -174,7 +182,7 @@ export function plan(ctx) {
       max_agent_calls: Object.keys(agents).length,
       max_cmd_calls: 9,
       timeout_secs: 2700,
-      // A review is expected to cost about $0.80; the cap stops a runaway loop.
+      // A review is expected to cost well under $1; the cap stops a runaway loop.
       max_cost_usd: 5,
     },
     // Every token-saving control orno ships. Read output is not a recognized

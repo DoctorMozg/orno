@@ -114,6 +114,8 @@ function usageTable(usage) {
 
 function assessment({ verdict, findings }) {
   if (verdict === "FAIL") return "SIGNIFICANT ISSUES";
+  // Missing reviewers mean missing findings, so nothing here can read as an approval.
+  if (verdict === "INCOMPLETE") return "INCOMPLETE";
   return findings.some((f) => f.severity === "Optional" || f.severity === "Nit")
     ? "NEEDS WORK"
     : "LOOKS GOOD";

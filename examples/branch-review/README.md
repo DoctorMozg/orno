@@ -125,15 +125,15 @@ PASS         otherwise
 
 | Tier | Model | Used for | Effort | Price in / out, USD per Mtok |
 | --- | --- | --- | --- | --- |
-| `deepseek` | `deepseek/deepseek-v4.1-flash` | Six lenses, answerer, one blind family | `NONE` for lenses and answerer, MEDIUM for blind reviewers | 0.3 / 1.2 |
-| `glm` | `z-ai/glm-5.4` | Questioner, grader, one blind family | HIGH for questioner and grader, MEDIUM for blind reviewers | 1.2 / 4 |
-| `gemini` | `google/gemini-3.8-flash` | Blind reviewers only | MEDIUM | 0.75 / 3.75 |
+| `deepseek` | `deepseek/deepseek-v4.1-flash` | Six lenses, answerer, one blind family | `NONE` for lenses and answerer, MEDIUM for blind reviewers | 0.05 / 0.48 |
+| `glm` | `z-ai/glm-5.4` | Questioner, grader, one blind family | HIGH for questioner and grader, MEDIUM for blind reviewers | 1.4 / 4.4 |
+| `gemini` | `google/gemini-3.8-flash` | Blind reviewers only | LOW (MEDIUM wrote about 31k reasoning tokens per review) | 0.825 / 4.125 |
 
 The tiers deliberately do not follow the skill's Sonnet/Opus split. Lenses and answerer run on the cheapest model, and the questioner and grader on the strongest model under the price cap. This is a cost decision, not a claim that the cheaper models review as well. The blind wave uses all three families (`BLIND_MODELS`: glm, gemini, deepseek). If one model defines what a blind spot is, its own blind spots define it. Three families have to miss the same thing before a gap goes unreported.
 
 DeepSeek explorers run with effort `NONE`. Its thinking mode refuses a tool turn unless the earlier reasoning comes back with it. orno 2.3.0 sends that reasoning back, but the dogfood workflow is still pinned to 2.2.0, so `EXPLORER_EFFORT` stays until the pin moves.
 
-Prices are OpenRouter list prices from a mainstream host, kept in `MODELS` in `pipeline.js`, so the cost cap errs high. Reported cost is computed from them. The expected cost is roughly $0.80 per review. That is an estimate from list prices, not a measurement. The run budget is `max_cost_usd: 5`, `max_agent_calls` equals the agent count (no retry headroom), `max_cmd_calls` is 9 and `timeout_secs` is 2700.
+Prices are OpenRouter list prices from its models API on 2026-12-07, kept in `MODELS` in `pipeline.js`. Reported cost is computed from them. orno 2.2.0 charges cache reads at the full input price, so the reported cost errs high; orno 2.3.0 adds `price.cache_read_usd_per_mtok`, which the example adopts once the dogfood pin moves. Explorers get `max_total_tokens` of 4M (`EXPLORE_TOKENS`) for the same reason: every turn re-sends the whole history, and 2.2.0 counts the cached part at full weight. The run budget is `max_cost_usd: 5`, `max_agent_calls` equals the agent count (no retry headroom), `max_cmd_calls` is 9 and `timeout_secs` is 2700.
 
 ## Middleware
 
@@ -165,7 +165,13 @@ Measured with the previous Opus/Sonnet lineup on orno 2.2.0, before the model sw
 - **Blind reviewers** are single-turn with no tools. No middleware can shrink them.
 - **Caching:** `cache_telemetry` showed zero cache reads on every Anthropic call. That was true on 2.2.0, which did not send Anthropic `cache_control`. The `prompt_cache` middleware now covers it for Anthropic models. GPT calls reported automatic cache writes.
 
-The current lineup (DeepSeek, GLM, Gemini) has not been measured yet. The OpenRouter credits ran out before a run, so the next run needs to record tokens and cost.
+The current lineup (DeepSeek, GLM, Gemini) was measured on 2026-12-07 against a 57-file change of about 2,800 added lines, using orno built from the 2.3.0 branch:
+
+- **Explorer token cap at 900k:** every lens and the answerer hit `max_total_tokens` before answering. Each turn re-sends a prompt of 56k to 128k tokens, and the cap counted cached tokens at full weight.
+- **Cap at 4M, 30 tool calls stated:** five of six lenses ran out of tool calls before `Respond`. The change had more files than the 120 KB source cap holds, and the lenses read the rest one by one.
+- **22 calls stated, 30 enforced:** three of six lenses answered and the blind wave returned 8 of 9. The run took 7 minutes and sent 11.8M input tokens, 85% of them cache reads. It cost about $0.93 at OpenRouter list prices with cache reads at the cache rate; orno 2.2.0 reports $1.59 because it prices cache reads at the input rate.
+
+Two lenses and the answerer still spent all 30 calls without answering. A stated budget does not bind every model, so a large change can still come back `INCOMPLETE`.
 
 For that workload the middleware was a guardrail, not a large saver: it bounds history growth, bounds tool output and redacts PII.
 
@@ -195,7 +201,7 @@ For that workload the middleware was a guardrail, not a large saver: it bounds h
 | Critical confidence (80), low-confidence cutoff (60), line slack (3), blind-to-lens mapping | Constants and `BLIND_CORROBORATES` at the top of `lib/consolidate.js` |
 | Diff size cap (80,000 bytes) | `MAX_DIFF_BYTES` in `pipeline.js` |
 | Changed-file text cap for lenses (120,000 bytes) | `MAX_SOURCE_BYTES` in `pipeline.js` |
-| Question count (8), tool calls per explorer (30) | `MAX_QUESTIONS`, `EXPLORE_TOOL_CALLS` in `pipeline.js` |
+| Question count (8), tool calls per explorer (30 hard cap, 22 stated in the prompts) | `MAX_QUESTIONS`, `EXPLORE_TOOL_CALLS`, `STATED_TOOL_CALLS` in `pipeline.js` |
 | What a reviewer is told | Files under `prompts/` |
 
 Prompts are Markdown with `${name}` placeholders, filled by `lib/template.js`. A placeholder with no value throws, so a typo fails the run instead of sending the text `undefined`. Inserted values are not scanned again, so a diff that contains `${...}` reaches the model unchanged. Changing a prompt invalidates existing recordings.
