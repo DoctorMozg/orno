@@ -36,6 +36,8 @@ export interface RunOptions {
   secrets?: readonly string[];
   signal?: RunSignal;
   onEvent?: (event: EventEnvelope) => void;
+  /** Bounds a hung worker. Defaults to the plan's `budget.timeout_secs` plus 60 seconds. */
+  timeoutMs?: number;
 }
 
 export interface RunResult<Result> {
@@ -79,15 +81,38 @@ export function secret(name: string, options: { prefix?: string } = {}): SecretR
   return Object.freeze(prefix === undefined ? { $secret: name } : { $secret: name, prefix });
 }
 
+const SHUTDOWN_GRACE_MS = 10_000;
+const HANDSHAKE_TIMEOUT_MS = 30_000;
+// The worker enforces the budget itself; this margin covers MCP setup and drain.
+const TIMEOUT_MARGIN_MS = 60_000;
+// Node's timers fire immediately for delays above a signed 32-bit integer.
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
 interface PendingCall {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
 }
 
-function abortError(): Error {
-  const error = new Error("Orno run aborted");
+function abortError(message = "Orno run aborted", cause?: unknown): Error {
+  const error = new Error(message, cause === undefined ? undefined : { cause });
   error.name = "AbortError";
   return error;
+}
+
+function workerTimeout(ms: number, stage: string): OrnoError {
+  return new OrnoError(`The Orno worker did not ${stage} within ${ms} ms`, {
+    kind: "worker_timeout",
+    timeout_ms: ms,
+  });
+}
+
+function runTimeoutMs(plan: Record<string, unknown>, requested: number | undefined): number {
+  if (requested !== undefined) return requested;
+  const budget = plan.budget;
+  const seconds = isRecord(budget) ? budget.timeout_secs : undefined;
+  // The worker rejects an invalid budget before the run starts.
+  if (typeof seconds !== "number" || !(seconds > 0)) return TIMEOUT_MARGIN_MS;
+  return Math.min(seconds * 1000 + TIMEOUT_MARGIN_MS, MAX_TIMER_MS);
 }
 
 function isErrorDetails(value: unknown): value is OrnoErrorDetails {
@@ -134,10 +159,14 @@ export function run<P extends PlanSpec, Result>(
 export async function run<P extends PlanSpec>(
   plan: Plan<P>, callback: RunCallback<NoInfer<P>, unknown>, options: RunOptions = {},
 ): Promise<RunResult<unknown>> {
-  const { signal } = options;
+  const { signal, timeoutMs } = options;
   if (signal?.aborted) throw abortError();
   if (typeof plan !== "function" || typeof callback !== "function") {
     throw new TypeError("orno.run() requires plan and run callbacks");
+  }
+  if (timeoutMs !== undefined
+    && (typeof timeoutMs !== "number" || !(timeoutMs > 0) || timeoutMs > MAX_TIMER_MS)) {
+    throw new RangeError(`timeoutMs must be a positive number up to ${MAX_TIMER_MS}, got ${String(timeoutMs)}`);
   }
   const env = Object.freeze({ ...options.env });
   const secrets = [...(options.secrets ?? [])];
@@ -151,19 +180,40 @@ export async function run<P extends PlanSpec>(
   let runFailure: OrnoErrorDetails | undefined;
   let returned: { output: unknown } | undefined;
   let callbackError: unknown;
+  let timedOut: OrnoError | undefined;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  let stopReason: unknown;
 
-  const stop = (error: Error): void => {
+  // Pending callbacks get an AbortError so they unwind like a cancelled fetch.
+  const endedError = (): Error =>
+    signal?.aborted ? abortError() : abortError("Orno run already ended", stopReason);
+  const stop = (cause?: unknown): void => {
     if (stopped) return;
     stopped = true;
+    stopReason = cause;
     engine.closeInput();
+    const error = endedError();
     for (const request of pending.values()) request.reject(error);
     pending.clear();
   };
-  const onAbort = (): void => { stop(abortError()); };
+  // A hung worker never closes stdout, so the line loop must be ended from here.
+  const abandon = (cause?: unknown): void => {
+    stop(cause);
+    engine.lines.close();
+  };
+  const arm = (ms: number, stage: string): void => {
+    clearTimeout(deadline);
+    deadline = setTimeout(() => {
+      timedOut = workerTimeout(ms, stage);
+      abandon(timedOut);
+    }, ms);
+  };
+  const onAbort = (): void => { abandon(); };
   signal?.addEventListener("abort", onAbort, { once: true });
+  arm(HANDSHAKE_TIMEOUT_MS, "open the SDK session");
 
   const dispatch = <Reply>(call: Omit<CallFrame, "type" | "id">): Promise<Reply> => {
-    if (stopped) return Promise.reject(signal?.aborted ? abortError() : new Error("Orno run already ended"));
+    if (stopped) return Promise.reject(endedError());
     const callId = ++id;
     return new Promise((resolve, reject) => {
       // The pinned Rust engine sends the result shape of the matching host operation.
@@ -211,6 +261,7 @@ export async function run<P extends PlanSpec>(
           }
           handshake = { ctx: createRunContext<P>(base, value, dispatch), runId: frame.runId };
           engine.send({ type: "start", plan: value, env, secrets });
+          arm(runTimeoutMs(value, timeoutMs), "finish the run");
           break;
         }
         case "started":
@@ -239,13 +290,14 @@ export async function run<P extends PlanSpec>(
         }
         case "finished":
           terminal = frame;
-          stop(new Error("Orno run already ended"));
+          stop();
           break;
       }
     }
 
-    const exit = await engine.closed;
     if (signal?.aborted) throw abortError();
+    if (timedOut !== undefined) throw timedOut;
+    const exit = await engine.terminate(SHUTDOWN_GRACE_MS);
     if (callbackError !== undefined) throw callbackError;
     if (!terminal || !terminal.ok || exit.code !== 0 || !handshake || !returned) {
       const error = terminal?.ok === false ? new Error(terminal.error) : engine.failure(exit);
@@ -254,8 +306,9 @@ export async function run<P extends PlanSpec>(
     // The callback runs locally. Orno's protected copy is available through onEvent.
     return { runId: handshake.runId, output: returned.output };
   } finally {
+    clearTimeout(deadline);
     signal?.removeEventListener("abort", onAbort);
-    stop(new Error("Orno run already ended"));
-    await engine.closed;
+    stop();
+    await engine.terminate(SHUTDOWN_GRACE_MS);
   }
 }

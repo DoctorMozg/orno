@@ -550,6 +550,8 @@ Carried on `node_finished.failure` exactly when `ok: false`, and copied onto the
 | `context_overflow`         | `reason`                                                   | Protected model input could not fit its configured window.                                                                                   |
 | `cancelled`                | `reason`                                                   | The call was in flight when the run ended (budget breach, uncaught throw, `run()` returning, interrupt) and was aborted.                    |
 
+In the SDKs, a callback's pending call raises `asyncio.CancelledError` in [Python](../../python/README.md) and rejects with an `AbortError` in [Node.js](../../npm/orno/README.md) when the run ends.
+
 The field is `node_kind` on `no_executor_registered` and `budget_kind` on `budget_exceeded` because `kind` is the serde tag.
 
 `budget_kind` values: `tokens`, `tool_calls`, `cost`, `agent_calls`, `cmd_calls`, `wall_clock`, `worktrees`.

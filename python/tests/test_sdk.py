@@ -1,6 +1,7 @@
 import asyncio
 import os
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import assert_type
@@ -266,28 +267,145 @@ def test_reported_usage_distinguishes_zero_from_unknown() -> None:
 def test_cancelling_run_cancels_callback() -> None:
     async def scenario() -> None:
         started = asyncio.Event()
-        stopped = asyncio.Event()
+        cancellations: list[int] = []
 
-        async def callback(_ctx: RunContext) -> None:
+        async def callback(ctx: RunContext) -> None:
             started.set()
             try:
-                await asyncio.Event().wait()
-            finally:
-                stopped.set()
+                await ctx.cmd["python"]()
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                assert task is not None
+                cancellations.append(task.cancelling())
+                raise
 
         task = asyncio.create_task(
-            run(
-                lambda _: {"budget": {"max_agent_calls": 1, "timeout_secs": 10}},
-                callback,
-            )
+            run(lambda _: command_plan("-c", "import time; time.sleep(30)"), callback)
         )
         await asyncio.wait_for(started.wait(), 5)
+        # Let the host call reach the worker so the callback awaits its reply.
+        await asyncio.sleep(0.2)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, 5)
-        assert stopped.is_set()
+            await asyncio.wait_for(task, 15)
+        assert len(cancellations) == 1
+        assert cancellations[0] > 0
 
     asyncio.run(scenario())
+
+
+HUNG_WORKER = """\
+import json, os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(os.environ["ORNO_TEST_PID_FILE"], "w") as pid_file:
+    pid_file.write(str(os.getpid()))
+if os.environ.get("ORNO_TEST_SILENT") != "1":
+    sys.stdout.write(json.dumps({"type": "ready", "run_id": "run_hung"}) + "\\n")
+    sys.stdout.flush()
+while True:
+    time.sleep(1)
+"""
+
+
+@pytest.fixture
+def hung_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Point ORNO_BINARY at a worker that ignores stdin EOF and SIGTERM."""
+    script = tmp_path / "hung-worker"
+    script.write_text(f"#!{sys.executable}\n{HUNG_WORKER}")
+    script.chmod(0o700)
+    pid_file = tmp_path / "worker.pid"
+    monkeypatch.setenv("ORNO_BINARY", str(script))
+    monkeypatch.setenv("ORNO_TEST_PID_FILE", str(pid_file))
+    monkeypatch.setattr("orno._run._SHUTDOWN_TIMEOUT", 0.3)
+    monkeypatch.setattr("orno._run._TERMINATE_TIMEOUT", 0.3)
+    return pid_file
+
+
+async def assert_process_gone(pid_file: Path) -> None:
+    pid = int(pid_file.read_text())
+    # The event loop's child watcher reaps the killed worker shortly after.
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        await asyncio.sleep(0.1)
+    pytest.fail(f"Orno worker PID {pid} is still running")
+
+
+def never_called(_ctx: RunContext) -> None:
+    pytest.fail("the hung worker never starts the callback")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
+class TestHungWorker:
+    def test_run_timeout_raises_worker_timeout_and_kills_worker(
+        self, hung_worker: Path
+    ) -> None:
+        async def scenario() -> None:
+            began = time.monotonic()
+            with pytest.raises(OrnoError, match=r"0\.5") as failure:
+                await run(
+                    lambda _: {"budget": {"max_agent_calls": 1, "timeout_secs": 5}},
+                    never_called,
+                    timeout=0.5,
+                )
+            assert time.monotonic() - began < 4
+            assert failure.value.kind == "worker_timeout"
+            assert failure.value.details == {
+                "kind": "worker_timeout",
+                "timeout_secs": 0.5,
+            }
+            await assert_process_gone(hung_worker)
+
+        asyncio.run(scenario())
+
+    def test_handshake_has_its_own_timeout(
+        self, hung_worker: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("ORNO_TEST_SILENT", "1")
+        monkeypatch.setattr("orno._run._HANDSHAKE_TIMEOUT", 0.5)
+
+        async def scenario() -> None:
+            with pytest.raises(OrnoError, match="SDK session") as failure:
+                await run(
+                    lambda _: {"budget": {"max_agent_calls": 1, "timeout_secs": 5}},
+                    never_called,
+                )
+            assert failure.value.kind == "worker_timeout"
+            await assert_process_gone(hung_worker)
+
+        asyncio.run(scenario())
+
+    def test_cancelling_twice_during_close_kills_worker(
+        self, hung_worker: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("orno._run._SHUTDOWN_TIMEOUT", 30)
+
+        async def scenario() -> None:
+            task = asyncio.create_task(
+                run(
+                    lambda _: {"budget": {"max_agent_calls": 1, "timeout_secs": 5}},
+                    never_called,
+                )
+            )
+            while not hung_worker.exists():
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(0.2)
+            task.cancel()
+            # The first cancellation leaves run() waiting for a graceful exit.
+            await asyncio.sleep(0.3)
+            assert not task.done()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+            await assert_process_gone(hung_worker)
+
+        asyncio.run(scenario())
+
+    def test_rejects_an_invalid_timeout(self) -> None:
+        with pytest.raises(ValueError, match="timeout"):
+            asyncio.run(run(lambda _: command_plan(), never_called, timeout=0))
 
 
 def test_invalid_plan_leaves_callback_unstarted() -> None:

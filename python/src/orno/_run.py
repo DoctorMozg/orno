@@ -3,6 +3,8 @@
 import asyncio
 import inspect
 import logging
+import math
+import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from os import PathLike
@@ -40,7 +42,11 @@ _LOG = logging.getLogger(__name__)
 # JSON can escape each byte of the worker's two 8 MiB command streams.
 _FRAME_LIMIT = 128 * 1024**2
 _STDERR_LIMIT = 8 * 1024
-_SHUTDOWN_TIMEOUT = 10
+_SHUTDOWN_TIMEOUT: float = 10
+_TERMINATE_TIMEOUT: float = 3
+_HANDSHAKE_TIMEOUT: float = 30
+# The worker enforces the budget itself; this margin covers MCP setup and drain.
+_TIMEOUT_MARGIN = 60
 
 
 class _Worker:
@@ -63,6 +69,8 @@ class _Worker:
                 "sdk-run",
                 cwd=cwd,
                 env=None if worker_env is None else dict(worker_env),
+                # Keep terminal signals away so only the SDK stops the worker.
+                start_new_session=os.name != "nt",
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -110,20 +118,40 @@ class _Worker:
         await asyncio.shield(self._diagnostics)
         return status
 
-    async def close(self) -> int:
-        self.disconnect()
+    async def _exit_within(self, seconds: float) -> int | None:
         try:
-            async with asyncio.timeout(_SHUTDOWN_TIMEOUT):
+            async with asyncio.timeout(seconds):
                 return await self._drain_exit()
         except TimeoutError:
-            _LOG.warning(
-                "Orno worker PID %s did not exit after stdin closed", self._process.pid
-            )
-            try:
-                self._process.kill()
-            except ProcessLookupError:
-                _LOG.debug("Orno worker PID %s already exited", self._process.pid)
-            return await self._drain_exit()
+            return None
+
+    def _signal(self, send: Callable[[], None]) -> None:
+        try:
+            send()
+        except ProcessLookupError:
+            _LOG.debug("Orno worker PID %s already exited", self._process.pid)
+
+    async def close(self) -> int:
+        """Stop the worker: stdin EOF, then SIGTERM (POSIX), then SIGKILL."""
+        pid = self._process.pid
+        try:
+            self.disconnect()
+            status = await self._exit_within(_SHUTDOWN_TIMEOUT)
+            if status is None and os.name != "nt":
+                _LOG.warning(
+                    "Orno worker PID %s ignored stdin EOF, sending SIGTERM", pid
+                )
+                self._signal(self._process.terminate)
+                status = await self._exit_within(_TERMINATE_TIMEOUT)
+            if status is None:
+                _LOG.warning("Orno worker PID %s did not stop, killing it", pid)
+                self._signal(self._process.kill)
+                status = await self._drain_exit()
+            return status
+        except BaseException:
+            # A cancellation mid-shutdown must not leak the worker process.
+            self._signal(self._process.kill)
+            raise
 
     async def failure_message(self, status: int) -> str:
         diagnostics = await self._diagnostics
@@ -135,6 +163,26 @@ class _Options:
     env: Mapping[str, str]
     secrets: Sequence[str]
     on_event: EventCallback | None
+    timeout: float | None
+
+
+def _worker_timeout(seconds: float, stage: str) -> OrnoError:
+    return OrnoError(
+        f"The Orno worker did not {stage} within {seconds:g} seconds",
+        kind="worker_timeout",
+        details={"kind": "worker_timeout", "timeout_secs": seconds},
+    )
+
+
+def _run_timeout(spec: PlanSpec, requested: float | None) -> float:
+    if requested is not None:
+        return requested
+    budget = spec.get("budget")
+    seconds = budget.get("timeout_secs") if isinstance(budget, dict) else None
+    if isinstance(seconds, int) and not isinstance(seconds, bool) and seconds > 0:
+        return seconds + _TIMEOUT_MARGIN
+    # The worker rejects an invalid budget before the run starts.
+    return _TIMEOUT_MARGIN
 
 
 class _Session:
@@ -204,8 +252,12 @@ class _Session:
             self._worker.disconnect()
             raise
 
-    async def _start(self, plan: Plan, options: _Options) -> RunContext:
-        frame = await self._worker.read()
+    async def _start(self, plan: Plan, options: _Options) -> tuple[RunContext, float]:
+        try:
+            async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
+                frame = await self._worker.read()
+        except TimeoutError:
+            raise _worker_timeout(_HANDSHAKE_TIMEOUT, "open the SDK session") from None
         if frame is None:
             status = await self._worker.close()
             raise OrnoError(await self._worker.failure_message(status))
@@ -226,37 +278,47 @@ class _Session:
                 "secrets": list(options.secrets),
             }
         )
-        return create_run_context(base, spec, self._dispatch)
+        context = create_run_context(base, spec, self._dispatch)
+        return context, _run_timeout(spec, options.timeout)
 
     async def run(
         self, plan: Plan, callback: RunCallback[OutputT], options: _Options
     ) -> RunResult[OutputT]:
-        ctx = await self._start(plan, options)
+        ctx, timeout = await self._start(plan, options)
         invocation: asyncio.Task[RunResult[OutputT] | None] | None = None
         terminal: Finished | None = None
         failure_details: Mapping[str, JsonValue] | None = None
+        deadline = asyncio.timeout(timeout)
         try:
-            while frame := await self._worker.read():
-                match frame["type"]:
-                    case "event":
-                        event = frame["event"]["event"]
-                        if event.get("type") == "run_finished":
-                            details = event.get("error")
-                            if isinstance(details, dict):
-                                failure_details = details.copy()
-                        if options.on_event is not None:
-                            options.on_event(frame["event"])
-                    case "started" if invocation is None:
-                        invocation = asyncio.create_task(self._invoke(callback, ctx))
-                    case "reply" if invocation is not None:
-                        self._reply(frame)
-                    case "finished" if invocation is not None:
-                        terminal = frame
-                        break
-                    case _:
-                        raise OrnoError(
-                            f"Unexpected Orno SDK message {frame['type']!r}"
-                        )
+            try:
+                async with deadline:
+                    while frame := await self._worker.read():
+                        match frame["type"]:
+                            case "event":
+                                event = frame["event"]["event"]
+                                if event.get("type") == "run_finished":
+                                    details = event.get("error")
+                                    if isinstance(details, dict):
+                                        failure_details = details.copy()
+                                if options.on_event is not None:
+                                    options.on_event(frame["event"])
+                            case "started" if invocation is None:
+                                invocation = asyncio.create_task(
+                                    self._invoke(callback, ctx)
+                                )
+                            case "reply" if invocation is not None:
+                                self._reply(frame)
+                            case "finished" if invocation is not None:
+                                terminal = frame
+                                break
+                            case _:
+                                raise OrnoError(
+                                    f"Unexpected Orno SDK message {frame['type']!r}"
+                                )
+            except TimeoutError:
+                if not deadline.expired():
+                    raise
+                raise _worker_timeout(timeout, "finish the run") from None
 
             status = await self._worker.close()
             kind = failure_details.get("kind") if failure_details is not None else None
@@ -282,9 +344,11 @@ class _Session:
                 raise OrnoError(message, kind=kind, details=failure_details)
             raise OrnoError(message)
         finally:
-            self._stop()
+            # Cancel the task first so callbacks see a real task cancellation.
             if invocation is not None:
                 invocation.cancel()
+            self._stop()
+            if invocation is not None:
                 await asyncio.gather(invocation, return_exceptions=True)
 
 
@@ -297,17 +361,30 @@ async def run(
     worker_env: Mapping[str, str] | None = None,
     secrets: Sequence[str] = (),
     on_event: EventCallback | None = None,
+    timeout: float | None = None,
 ) -> RunResult[OutputT]:
     """Validate a plan and execute a Python callback with the native Orno engine.
 
     A supplied worker_env replaces the worker's inherited process environment.
-    The env mapping remains the pipeline data exposed in ctx.env.
+    The env mapping remains the pipeline data exposed in ctx.env. The timeout in
+    seconds bounds a hung worker and defaults to the budget's timeout_secs + 60.
     """
     if not callable(plan) or not callable(callback):
         raise TypeError("orno.run() requires plan and run callbacks")
     if isinstance(secrets, str):
         raise TypeError("secrets must be a sequence of names")
-    options = _Options(MappingProxyType(dict(env or {})), tuple(secrets), on_event)
+    if timeout is not None and (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, int | float)
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ValueError(
+            f"timeout must be a positive number of seconds, got {timeout!r}"
+        )
+    options = _Options(
+        MappingProxyType(dict(env or {})), tuple(secrets), on_event, timeout
+    )
     worker = await _Worker.start(cwd, worker_env)
     try:
         return await _Session(worker).run(plan, callback, options)

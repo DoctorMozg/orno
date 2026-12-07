@@ -11,6 +11,20 @@ once the first tagged release ships.
 
 - Python SDK exports `AgentEffort`, the type alias for `AgentConfig.effort`.
 
+### Fixed
+
+- The Python and npm SDKs no longer wait forever on a hung worker. A new
+  `timeout` (Python) / `timeoutMs` (npm) option, defaulting to the budget's
+  `timeout_secs` plus 60 seconds, raises `OrnoError` with kind
+  `worker_timeout`; the session handshake has its own 30-second limit.
+- SDK shutdown escalates from closing stdin to `SIGTERM` (POSIX) and then
+  `SIGKILL`, and the worker runs in its own session so only the SDK signals it.
+  The npm SDK previously had no kill path at all.
+- Cancelling a Python run during shutdown, for example a second Ctrl-C, no
+  longer leaks the worker process.
+- Pending npm callback calls reject with an `AbortError` when the run ends, and
+  Python callbacks see a real task cancellation. Both READMEs now document this.
+
 ### Documentation
 
 - `tool_denied` example now shows the real `allow_mutations=false` reason, and
