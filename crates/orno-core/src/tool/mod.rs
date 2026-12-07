@@ -385,6 +385,12 @@ pub trait ToolHandler: Send + Sync {
         false
     }
 
+    /// Tool calls the invocation holds back for its own finish, beyond the
+    /// call itself: a subagent with an `output_schema` needs one for `Respond`.
+    fn reserved_tool_calls(&self) -> u32 {
+        0
+    }
+
     /// Execute the tool with the per-call `inv` context and JSON `args`.
     /// Returns the tool output as a plain string (forwarded as a
     /// `ToolResult` message in the next LLM turn).

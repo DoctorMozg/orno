@@ -13,14 +13,15 @@ subdirectory.
 | [`release-notes/`](release-notes/)                   | Command collector, then a networked enricher (WebFetch, allow-listed domains), then a mutating synthesizer, chained in `run()`.           | yes                          |
 | [`commit-digest/`](commit-digest/)                   | Exercises the `Bash`, `Read`, `WebFetch`, `Edit` and `Write` builtins, plus a `subagent.contributor_vibes` delegation. Commands gather evidence in parallel with `Promise.all`. | yes                          |
 | [`scoped-state/`](scoped-state/)                     | Demonstrates `SetState` + `policy.allow_context_writes` + reading the agent's `state` from the call result.                  | yes                          |
-| [`self-review/`](self-review/)                       | Dogfood pipeline: command steps around a reviewer agent jailed with `policy.roots`. A command's `env` carries `secret("GH_TOKEN")`. Backs `dogfood-self-review`. | yes                          |
+| [`branch-review/`](branch-review/)                   | The review-branch skill as a pipeline: six lenses, a blind wave on three model families with no tools, and a design-question round, consolidated by plain JS into one report. Every middleware control on. Backs `dogfood-self-review`. | yes                          |
+| [`self-review/`](self-review/)                       | Single-agent review: command steps around a reviewer agent jailed with `policy.roots`. A command's `env` carries `secret("GH_TOKEN")`. | yes                          |
 | [`parallel-worktrees/`](parallel-worktrees/)         | `git` block, `ctx.worktree.create`, `{ workspace }` on agent calls and `ctx.merge`: three coders in parallel worktrees merged into one branch, with a verify command. A scripted-model integration test runs it in CI. | yes (or the scripted transport in `tests/worktree.rs`) |
 | [`pipeline-writer/`](pipeline-writer/)               | An agent writes a pipeline into a jailed `generated/` directory, `orno validate` runs as a command, and its errors feed a bounded repair loop. README covers the review flow before `orno run`. | yes                          |
 | [`mcp-http-demo/`](mcp-http-demo/)                   | Streamable-HTTP MCP transport via the public, no-auth GitMCP server. Record/replay walkthrough script included.               | yes (live and record phases, while replay needs none) |
 
 ## Running an example
 
-Most examples need `OPENROUTER_API_KEY` set in the environment. Only `mcp-http-demo/` and `self-review/` declare it in `export const secrets`, so only those can also take it from `--secrets-file`. For the rest it must be in the process environment, because every key in a secrets file must be declared.
+Most examples need `OPENROUTER_API_KEY` set in the environment. Only `mcp-http-demo/`, `self-review/` and `branch-review/` declare it in `export const secrets`, so only those can also take it from `--secrets-file`. For the rest it must be in the process environment, because every key in a secrets file must be declared.
 
 
 ```

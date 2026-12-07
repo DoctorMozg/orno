@@ -54,6 +54,7 @@ class AgentPolicy(TypedDict):
 class Price(TypedDict):
     input_usd_per_mtok: float
     output_usd_per_mtok: float
+    cache_read_usd_per_mtok: NotRequired[float]
 
 
 class ToggleMiddlewareSettings(TypedDict):
@@ -96,6 +97,10 @@ class PiiSettings(TypedDict, total=False):
     recognizers: list[PiiRecognizer]
 
 
+class PromptCacheSettings(TypedDict, total=False):
+    ttl: Literal["5m", "1h"]
+
+
 class MiddlewareConfig(TypedDict, total=False):
     """Omission inherits defaults, an object enables a control, and False disables it."""
 
@@ -104,6 +109,7 @@ class MiddlewareConfig(TypedDict, total=False):
     context_budget: ContextBudgetSettings | Literal[False]
     pii: PiiSettings | Literal[False]
     cache_telemetry: ToggleMiddlewareSettings | Literal[False]
+    prompt_cache: PromptCacheSettings | Literal[False]
 
 
 class AgentConfig(TypedDict):

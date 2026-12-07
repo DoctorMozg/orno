@@ -5,6 +5,44 @@ All notable changes to orno are recorded here. The format follows
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 once the first tagged release ships.
 
+## Unreleased
+
+### Added
+
+- `prompt_cache` middleware. It asks Anthropic models, direct or through
+  OpenRouter, to cache each request's prefix, with an optional `1h` TTL. See
+  [Prompt caching](docs/reference/middleware.md#prompt-caching).
+
+- `price.cache_read_usd_per_mtok`. Cached prompt tokens are charged at that
+  price and count toward `max_total_tokens` at the ratio of the cache price to
+  the input price. The event shape is unchanged; cache reads stay visible
+  through `cache_telemetry`.
+
+- Agents with `output_schema` keep their last iteration and last tool call for
+  `Respond`. Other tool calls on that turn are not run or charged, and the model
+  is told beforehand, so a long exploration ends with an answer instead of
+  `budget_exceeded`. In a subagent tree each such agent keeps its call on
+  every shared limit, so a child cannot spend the call its parent answers with.
+
+### Changed
+
+- `context_budget` scales its byte estimate by the input tokens the provider
+  reports, so code-heavy turns no longer overflow the window unnoticed.
+- `context_budget` evicts old turns in a batch down to three quarters of the
+  input budget and keeps that cut on later turns, so a provider's prefix cache
+  survives between evictions.
+
+### Fixed
+
+- Reasoning a model returns with its tool calls now goes back with those calls
+  on the next turn, so DeepSeek and Kimi thinking mode works with tools, and
+  Anthropic, OpenRouter and Gemini keep their reasoning across a tool round
+  trip. See [effort](docs/reference/pipeline-js.md#effort).
+- A reply with no text and no tool call is now charged against the token and
+  cost budgets. An agent with `output_schema` gets the usual reminder to call
+  `Respond` instead of failing. The parse error raised for agents without a
+  schema names the provider's `finish_reason`.
+
 ## 2.2.0 - unreleased
 
 ### Added

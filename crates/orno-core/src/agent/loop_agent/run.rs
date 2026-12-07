@@ -6,18 +6,18 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use tracing::{instrument, warn};
+use tracing::{info, instrument, warn};
 
 use crate::agent::output_schema::{
-    OutputContract, OutputSchema, RESPOND_TOOL, Verdict, invalid_args_feedback,
-    missing_respond_feedback,
+    OutputContract, OutputSchema, RESPOND_TOOL, Verdict, final_turn_notice, invalid_args_feedback,
+    missing_respond_feedback, reserved_turn_feedback,
 };
 use crate::agent::{Agent, AgentOutput, AgentRequest, BudgetScope};
 use crate::error::{AgentError, LlmError};
 use crate::events::redactor::Keep;
 use crate::events::{BudgetKind, Event, LlmFailure};
 use crate::llm::{LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall};
-use crate::middleware::budget::{self, ContextBudgetError};
+use crate::middleware::budget::{self, ContextBudgetError, ContextFit};
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::middleware::{ResolvedMiddleware, compress};
 use crate::tool::mcp_handler::{check_json_cap, check_rendered_json};
@@ -50,6 +50,37 @@ enum Dispatched {
     Responded(Value),
 }
 
+/// With an output contract, the loop corrects an empty reply like any reply
+/// that skipped `Respond`; without one there is nothing to use.
+fn reject_empty_reply(kind: RequestKind, response: &LlmResponse) -> Result<(), AgentError> {
+    if kind.require_respond() || !response.content.is_empty() || !response.tool_calls.is_empty() {
+        return Ok(());
+    }
+    let finish_reason = response.finish_reason.as_deref().unwrap_or("unknown");
+    warn!(finish_reason, "provider returned an empty reply");
+    Err(AgentError::Llm(LlmError::ParseError(format!(
+        "provider returned no text content (finish_reason: {finish_reason})"
+    ))))
+}
+
+/// What a model request is for. Only conversation turns move the context cut.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum RequestKind {
+    Turn { require_respond: bool },
+    Summary,
+}
+
+impl RequestKind {
+    fn require_respond(self) -> bool {
+        matches!(
+            self,
+            Self::Turn {
+                require_respond: true
+            }
+        )
+    }
+}
+
 /// Inputs fixed for the whole `run` plus the history that grows with it.
 pub(super) struct RunState<'a> {
     pub(super) run_id: &'a str,
@@ -59,11 +90,15 @@ pub(super) struct RunState<'a> {
     declared_tools: Arc<Vec<OrnoChatTool>>,
     wire_to_declared: HashMap<String, String>,
     pub(super) history: History,
+    /// Calibration and eviction cut for `context_budget`, kept across turns.
+    pub(super) context: ContextFit,
     budget: Arc<BudgetScope>,
     /// The `on_parse_error: retry_once` allowance is one per run, not per turn.
     parse_retry_spent: bool,
     /// `Some` when the request carries an `output_schema`.
     output: Option<OutputContract>,
+    /// Zero-based index of the iteration in progress.
+    iteration: u32,
 }
 
 impl RunState<'_> {
@@ -72,6 +107,31 @@ impl RunState<'_> {
             .policy
             .max_tool_output_bytes
             .unwrap_or(DEFAULT_MAX_TOOL_OUTPUT_BYTES)
+    }
+
+    /// Under `output_schema` the last iteration and the last tool call are
+    /// kept for `Respond`, so a run that explored too long still answers.
+    fn respond_only_at(&self, iteration: u32) -> bool {
+        self.output.is_some()
+            && (iteration.saturating_add(1) >= self.req.policy.max_iterations
+                || self.budget.tool_calls_free(false) == Some(0))
+    }
+
+    /// Whether a call that would itself hold back `held` calls must not run,
+    /// so every loop on the chain keeps a call for its answer. A call the
+    /// plain budget cannot fit still fails with `BudgetExceeded`.
+    fn kept_for_answers(&self, held: u32) -> bool {
+        if self.respond_only_at(self.iteration) {
+            return true;
+        }
+        let fits = self
+            .budget
+            .tool_calls_remaining()
+            .is_none_or(|left| left > 0);
+        fits && self
+            .budget
+            .tool_calls_free(false)
+            .is_some_and(|free| free <= held)
     }
 }
 
@@ -99,6 +159,9 @@ impl Agent for LoopAgent {
         // state never leaks into the parent.
         let state_buffer = Mutex::new(Value::Object(Map::new()));
         let mut st = self.new_run_state(run_id, node_id, &req, &state_buffer)?;
+        if st.output.is_some() {
+            st.budget.reserve_tool_call();
+        }
 
         for iteration in 0..req.policy.max_iterations {
             if let Some(output) = self.iterate(&mut st, iteration).await? {
@@ -214,6 +277,7 @@ impl LoopAgent {
             declared_tools: Arc::new(declared_tools),
             wire_to_declared,
             history: History::new(),
+            context: ContextFit::default(),
             // Linked to the parent scope so child spend counts against
             // every ancestor's limits.
             budget: BudgetScope::new(
@@ -224,7 +288,42 @@ impl LoopAgent {
             ),
             parse_retry_spent: false,
             output,
+            iteration: 0,
         })
+    }
+
+    /// A reply without tool calls ends the run, unless `output_schema` still
+    /// waits for `Respond`; then the model is reminded and the loop goes on.
+    async fn finish_without_calls(
+        &self,
+        st: &mut RunState<'_>,
+        response: LlmResponse,
+        iteration: u32,
+    ) -> Result<Option<AgentOutput>, AgentError> {
+        let Some(contract) = st.output.as_mut() else {
+            return Ok(Some(Self::finish(st, response, iteration, None)));
+        };
+        match contract.missing_respond() {
+            Verdict::Retry(_) => {
+                warn!(
+                    finish_reason = response.finish_reason.as_deref().unwrap_or("unknown"),
+                    empty = response.content.is_empty(),
+                    "agent finished without calling `Respond`, which output_schema requires",
+                );
+                if !response.content.is_empty() {
+                    st.history.push(OrnoChatMessage::Assistant {
+                        content: response.content,
+                    });
+                }
+                let mut content = missing_respond_feedback();
+                self.protect_text(&st.req.middleware, &mut content)?;
+                st.history.push(OrnoChatMessage::User { content });
+                self.compact_history(st).await?;
+                Ok(None)
+            },
+            Verdict::Exhausted(errors) => Err(self.schema_violation(&st.req.middleware, errors)),
+            Verdict::Accepted => unreachable!("a missing Respond is never accepted"),
+        }
     }
 
     async fn iterate(
@@ -232,6 +331,7 @@ impl LoopAgent {
         st: &mut RunState<'_>,
         iteration: u32,
     ) -> Result<Option<AgentOutput>, AgentError> {
+        st.iteration = iteration;
         self.config
             .sink
             .record(Event::AgentIterationStarted {
@@ -246,28 +346,7 @@ impl LoopAgent {
         let response = self.request_llm(st).await?;
 
         if response.tool_calls.is_empty() {
-            let Some(contract) = st.output.as_mut() else {
-                return Ok(Some(Self::finish(st, response, iteration, None)));
-            };
-            match contract.missing_respond() {
-                Verdict::Retry(_) => {
-                    warn!("agent finished in plain text but output_schema requires `Respond`");
-                    if !response.content.is_empty() {
-                        st.history.push(OrnoChatMessage::Assistant {
-                            content: response.content,
-                        });
-                    }
-                    let mut content = missing_respond_feedback();
-                    self.protect_text(&st.req.middleware, &mut content)?;
-                    st.history.push(OrnoChatMessage::User { content });
-                    self.compact_history(st).await?;
-                    return Ok(None);
-                },
-                Verdict::Exhausted(errors) => {
-                    return Err(self.schema_violation(&st.req.middleware, errors));
-                },
-                Verdict::Accepted => unreachable!("a missing Respond is never accepted"),
-            }
+            return self.finish_without_calls(st, response, iteration).await;
         }
 
         let mut calls = Vec::with_capacity(response.tool_calls.len());
@@ -283,8 +362,17 @@ impl LoopAgent {
                 },
             }
         }
+        if st.respond_only_at(iteration.saturating_add(1))
+            && let Some(OrnoChatMessage::ToolResult { content, .. }) = results.last_mut()
+        {
+            content.push_str("\n\n");
+            content.push_str(&final_turn_notice());
+        }
         // Add the full paired turn before history compaction can inspect it.
-        st.history.push(OrnoChatMessage::ToolCalls { calls });
+        st.history.push(OrnoChatMessage::ToolCalls {
+            calls,
+            reasoning: response.reasoning,
+        });
         for result in results {
             st.history.push(result);
         }
@@ -331,21 +419,28 @@ impl LoopAgent {
             max_tokens,
             messages: st.history.snapshot(),
             tools: Arc::clone(&st.declared_tools),
+            prompt_cache: st.req.middleware.prompt_cache,
             endpoint: st.req.endpoint.clone(),
         })
     }
 
     async fn request_llm(&self, st: &RunState<'_>) -> Result<LlmResponse, AgentError> {
         let llm_req = Self::build_llm_request(st)?;
-        self.send_llm(st, llm_req, st.output.is_some()).await
+        let kind = RequestKind::Turn {
+            require_respond: st.output.is_some(),
+        };
+        self.send_llm(st, llm_req, kind).await
     }
 
+    /// Returns the provider copy and, under `context_budget`, its uncalibrated estimate.
     fn prepare_llm_request(
         &self,
-        req: &AgentRequest,
+        st: &RunState<'_>,
         mut llm_req: LlmRequest,
-        require_respond: bool,
-    ) -> Result<LlmRequest, AgentError> {
+        kind: RequestKind,
+    ) -> Result<(LlmRequest, Option<u32>), AgentError> {
+        let req = st.req;
+        let require_respond = kind.require_respond();
         let middleware = &req.middleware;
         if let Some(settings) = &middleware.context_budget {
             llm_req.tools =
@@ -357,26 +452,38 @@ impl LoopAgent {
         }
         self.protect_provider_request(middleware, &mut llm_req)?;
 
-        if let Some(settings) = &middleware.context_budget {
-            llm_req = budget::fit(&llm_req, settings, &req.allowed_tools, require_respond)
-                .map_err(AgentError::ContextOverflow)?;
-            self.protect_provider_request(middleware, &mut llm_req)?;
-
-            let estimated_input_tokens = budget::estimate_input_tokens(&llm_req);
-            let available_input_tokens = settings.window_tokens - settings.completion_reserve;
-            if estimated_input_tokens > available_input_tokens {
-                return Err(AgentError::ContextOverflow(
-                    ContextBudgetError::ProtectedInputOverflow {
-                        estimated_input_tokens,
-                        available_input_tokens,
-                    },
-                ));
-            }
-            llm_req.max_tokens = llm_req
-                .max_tokens
-                .map(|cap| cap.min(settings.window_tokens - estimated_input_tokens));
+        let Some(settings) = &middleware.context_budget else {
+            return Ok((llm_req, None));
+        };
+        let allowed = &req.allowed_tools;
+        llm_req = match kind {
+            RequestKind::Turn { .. } => {
+                st.context
+                    .fit_turn(&llm_req, settings, allowed, require_respond)
+            },
+            RequestKind::Summary => {
+                st.context
+                    .fit_once(&llm_req, settings, allowed, require_respond)
+            },
         }
-        Ok(llm_req)
+        .map_err(AgentError::ContextOverflow)?;
+        self.protect_provider_request(middleware, &mut llm_req)?;
+
+        let estimated_input_tokens = st.context.estimate(&llm_req);
+        let available_input_tokens = settings.window_tokens - settings.completion_reserve;
+        if estimated_input_tokens > available_input_tokens {
+            return Err(AgentError::ContextOverflow(
+                ContextBudgetError::ProtectedInputOverflow {
+                    estimated_input_tokens,
+                    available_input_tokens,
+                },
+            ));
+        }
+        llm_req.max_tokens = llm_req
+            .max_tokens
+            .map(|cap| cap.min(settings.window_tokens - estimated_input_tokens));
+        let uncalibrated = budget::estimate_input_tokens(&llm_req);
+        Ok((llm_req, Some(uncalibrated)))
     }
 
     fn protect_llm_response(
@@ -412,10 +519,10 @@ impl LoopAgent {
         &self,
         st: &RunState<'_>,
         llm_req: LlmRequest,
-        require_respond: bool,
+        kind: RequestKind,
     ) -> Result<LlmResponse, AgentError> {
         let req = st.req;
-        let llm_req = self.prepare_llm_request(req, llm_req, require_respond)?;
+        let (llm_req, estimated_input_tokens) = self.prepare_llm_request(st, llm_req, kind)?;
         let prompt_excerpt = self.excerpt_for_wire(&llm_req.prompt);
         let system_excerpt = llm_req.system.as_deref().map(|s| self.excerpt_for_wire(s));
         let transport = &self.config.transport;
@@ -443,6 +550,9 @@ impl LoopAgent {
             Err(err) => return Err(self.report_llm_error(st, err).await),
         };
 
+        if let (Some(estimated), Some(usage)) = (estimated_input_tokens, &response.usage) {
+            st.context.observe(estimated, usage.prompt_tokens);
+        }
         // A received reply can be billable even when privacy blocks its payload.
         let charged = Self::charge_usage(st, &response);
         let protection = self.protect_llm_response(&req.middleware, &mut response);
@@ -468,6 +578,7 @@ impl LoopAgent {
             .await;
         protection?;
         charged?;
+        reject_empty_reply(kind, &response)?;
         Ok(response)
     }
 
@@ -504,7 +615,10 @@ impl LoopAgent {
                 u64::from(usage.prompt_tokens),
                 u64::from(usage.completion_tokens),
             );
-            let token_charge = st.budget.charge_tokens(u64::from(usage.total_tokens));
+            let charged = st.req.price.map_or(u64::from(usage.total_tokens), |price| {
+                price.budget_tokens(usage)
+            });
+            let token_charge = st.budget.charge_tokens(charged);
             let cost_charge =
                 Self::response_cost(st, response).map(|cost| st.budget.charge_cost(cost));
             if cost_charge.is_none()
@@ -577,6 +691,34 @@ impl LoopAgent {
         st: &mut RunState<'_>,
         tool_call: &OrnoChatToolCall,
     ) -> Result<Dispatched, AgentError> {
+        let tool_name = st
+            .wire_to_declared
+            .get(&tool_call.fn_name)
+            .map_or(tool_call.fn_name.as_str(), String::as_str);
+        let allowed = st.req.allowed_tools.iter().any(|n| n == tool_name);
+        let held = self
+            .find_handler(tool_name)
+            .map_or(0, |h| h.reserved_tool_calls());
+        // Not charged, so the calls it would have taken stay free for answers.
+        if allowed && st.kept_for_answers(held) {
+            info!(tool.name = %tool_name, "tool call not run: the calls left are kept for answers");
+            let mut call = tool_call.clone();
+            self.protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
+            return Ok(Dispatched::Continue(ToolFeedback {
+                call,
+                content: reserved_turn_feedback(st.output.is_some()),
+            }));
+        }
+        // A retried `Respond` may spend this loop's hold but never an ancestor's.
+        if st.output.is_some()
+            && tool_call.fn_name == RESPOND_TOOL
+            && st.budget.tool_calls_free(true) == Some(0)
+        {
+            return Err(AgentError::BudgetExceeded {
+                kind: BudgetKind::ToolCalls,
+            });
+        }
+
         st.budget
             .charge_tool_call()
             .map_err(|kind| AgentError::BudgetExceeded { kind })?;
@@ -587,10 +729,6 @@ impl LoopAgent {
             return self.dispatch_respond(st, tool_call).await;
         }
 
-        let tool_name = st
-            .wire_to_declared
-            .get(&tool_call.fn_name)
-            .map_or(tool_call.fn_name.as_str(), String::as_str);
         // The fallback above lets an unallowed wire name through, and
         // `find_handler` searches every registered handler, so the
         // allowlist is enforced here.

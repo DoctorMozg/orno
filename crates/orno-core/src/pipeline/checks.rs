@@ -251,9 +251,13 @@ fn validate_cost(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
     }
     if let Some(price) = &config.price {
         for (field, value) in [
-            ("input_usd_per_mtok", price.input_usd_per_mtok),
-            ("output_usd_per_mtok", price.output_usd_per_mtok),
-        ] {
+            ("input_usd_per_mtok", Some(price.input_usd_per_mtok)),
+            ("output_usd_per_mtok", Some(price.output_usd_per_mtok)),
+            ("cache_read_usd_per_mtok", price.cache_read_usd_per_mtok),
+        ]
+        .into_iter()
+        .filter_map(|(field, value)| Some((field, value?)))
+        {
             if !(value.is_finite() && value >= 0.0) {
                 errors.push(format!(
                     "agent `{name}`: price.{field} must be a finite number >= 0"

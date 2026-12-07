@@ -11,7 +11,7 @@ use crate::agent::Agent;
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::error::{AgentError, RecoverableKind, ToolError};
 use crate::events::{InMemorySink, Redactor};
-use crate::llm::OrnoChatMessage;
+use crate::llm::{OrnoChatMessage, ReasoningPart};
 use crate::tool::{ReadHandler, ToolEffect, ToolHandler, ToolInvocation};
 
 /// Handler whose every call fails with a freshly built error.
@@ -221,7 +221,7 @@ async fn multi_call_turn_under_tight_history_cap_keeps_calls_paired_with_results
             matches!(msgs.first(), Some(OrnoChatMessage::ToolCalls { .. })),
             "request {i} must not start with a ToolResult: {msgs:?}",
         );
-        let OrnoChatMessage::ToolCalls { calls } = &msgs[0] else {
+        let OrnoChatMessage::ToolCalls { calls, .. } = &msgs[0] else {
             unreachable!("checked above");
         };
         let result_ids: Vec<&str> = msgs[1..]
@@ -234,4 +234,37 @@ async fn multi_call_turn_under_tight_history_cap_keeps_calls_paired_with_results
         let call_ids: Vec<&str> = calls.iter().map(|c| c.call_id.as_str()).collect();
         assert_eq!(result_ids, call_ids, "request {i}: pairs must stay intact");
     }
+}
+
+#[tokio::test]
+async fn reasoning_returned_with_tool_calls_goes_back_with_them() {
+    let reasoning = vec![
+        ReasoningPart::Signature {
+            signature: "sig".into(),
+        },
+        ReasoningPart::Text {
+            text: "read it first".into(),
+        },
+    ];
+    let mut turn = tool_calls_response(&[("c1", "LongOutputTool", json!({}))]);
+    turn.reasoning = reasoning.clone();
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        turn,
+        text_response("done"),
+    ]));
+    let agent = agent_with(transport.clone(), vec![Arc::new(LongOutputTool::new(10))]);
+    let mut req = request();
+    req.policy.max_iterations = 2;
+    req.allowed_tools = vec!["LongOutputTool".into()];
+
+    agent
+        .run("run_test", "n", req)
+        .await
+        .expect("loop finishes");
+
+    let second = &transport.messages_seen()[1];
+    assert!(
+        matches!(&second[0], OrnoChatMessage::ToolCalls { reasoning: sent, .. } if *sent == reasoning),
+        "{second:?}",
+    );
 }

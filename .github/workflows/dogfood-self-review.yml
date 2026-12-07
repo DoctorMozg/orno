@@ -1,13 +1,15 @@
 name: dogfood-self-review
 
-# Runs the orno `examples/self-review` pipeline against every internal pull
-# request — orno reviewing its own diffs.
+# Runs the orno `examples/branch-review` pipeline against every internal pull
+# request — orno reviewing its own diffs with six lenses, a blind wave on three
+# model families and a design-question round.
 #
 # Trust model — read before changing anything in this file.
 # --------------------------------------------------------
-#   1. The pipeline.js and rubric come from a TRUSTED-MASTER checkout, not
-#      from the PR head. A malicious PR therefore cannot rewrite the pipeline to
-#      grant Bash, allow_mutations, or escalate the policy.
+#   1. The pipeline, its lib/ modules and its prompts come from a
+#      TRUSTED-MASTER checkout, not from the PR head. A malicious PR therefore
+#      cannot rewrite the pipeline to grant Bash, allow_mutations, or escalate
+#      the policy.
 #   2. The orno binary is installed by `DoctorMozg/orno@v<pinned>` — never
 #      built from the PR commit. A malicious PR cannot patch BashHandler /
 #      WebFetchHandler / SecretsResolver to leak credentials.
@@ -15,14 +17,15 @@ name: dogfood-self-review
 #      to forked PRs, so without the guard the run would fail at LLM
 #      auth time anyway; the explicit guard makes the boundary obvious and
 #      shows up as `Skipped` in the PR check list rather than `Failed`.
-#   4. The reviewer agent has Read-only access scoped to the PR-head
-#      checkout. Mutations and network are denied at the policy level.
+#   4. Every agent is read-only: lenses and question agents can Read, Grep and
+#      Glob inside the PR-head checkout, blind reviewers get no tools at all.
+#      Mutations and network are denied at the policy level.
 #   5. `OPENROUTER_API_KEY` is delivered via `--secrets-file` so the value
 #      lives only inside orno's secret store, gets redacted from every
-#      event, and never reaches a tool's environment. `GH_TOKEN` is in the
-#      step env; the pipeline declares it in `export const secrets` (so it is read
-#      from the process env and redacted) and the `post_comment` command
-#      hands it to `gh` through its `env`.
+#      event, and never reaches a tool's environment. `GH_TOKEN` never enters
+#      orno: a separate step posts the saved report with `gh`.
+#   6. The PR description reaches the pipeline as a file written from an env
+#      var, never interpolated into a shell line.
 
 on:
   pull_request:
@@ -31,6 +34,7 @@ permissions:
   contents: read
 
 jobs:
+  # The job id stays `self-review` so branch protection keeps matching it.
   self-review:
     name: self-review
     # Skip fork PRs: secrets are not exposed to forked-pull-request runs,
@@ -43,7 +47,7 @@ jobs:
       pull-requests: write
 
     steps:
-      - name: Checkout trusted master (pipeline + rubric)
+      - name: Checkout trusted master (pipeline + prompts)
         uses: actions/checkout@v7
         with:
           ref: master
@@ -56,18 +60,17 @@ jobs:
           path: pr-head
 
       - name: Detect bootstrap (pipeline not yet on master)
-        # The trust model fetches pipeline.js from trusted-master so a
+        # The trust model fetches the pipeline from trusted-master so a
         # malicious PR cannot rewrite reviewer policy. That breaks for the
-        # bootstrap PR that *introduces* the self-review pipeline: master
-        # has no `examples/self-review/pipeline.js` to read. Detect that
-        # state and short-circuit the run with a notice rather than failing
-        # — once the bootstrap PR merges, every subsequent PR finds the
-        # pipeline on master and runs normally.
+        # bootstrap PR that *introduces* the pipeline: master has no
+        # `examples/branch-review/pipeline.js` to read. Detect that state and
+        # short-circuit with a notice rather than failing — once the bootstrap
+        # PR merges, every subsequent PR finds the pipeline on master.
         id: bootstrap
         run: |
           set -euo pipefail
-          if [ ! -f "trusted-master/examples/self-review/pipeline.js" ]; then
-            echo "::notice::self-review pipeline not yet on master; this is the bootstrap PR — skipping self-review (it will activate after merge)"
+          if [ ! -f "trusted-master/examples/branch-review/pipeline.js" ]; then
+            echo "::notice::branch-review pipeline not yet on master; this is the bootstrap PR — skipping self-review (it will activate after merge)"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -90,62 +93,72 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Write secrets file
+      - name: Write secrets and description files
         if: steps.bootstrap.outputs.skip != 'true' && steps.empty.outputs.skip != 'true'
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -euo pipefail
-          # umask 077 ensures the file is created with mode 600 — the
+          # umask 077 ensures the files are created with mode 600 — the
           # secrets file is process-private to orno on this runner.
           umask 077
           printf 'OPENROUTER_API_KEY=%s\n' "$OPENROUTER_API_KEY" \
             > "${RUNNER_TEMP}/orno-secrets.env"
+          printf '%s\n' "$PR_BODY" > "${RUNNER_TEMP}/pr-body.md"
 
-      - name: Run self-review
+      - name: Run branch review
+        id: review
         if: steps.bootstrap.outputs.skip != 'true' && steps.empty.outputs.skip != 'true'
         # Pinned to a released tag — never `@master`. Building orno from a
         # PR commit would let a malicious PR patch the runtime to bypass
         # bounded-effects enforcement. The pinned tag isolates the supply
         # chain from PR content.
-        uses: DoctorMozg/orno@v2.1.0
+        uses: DoctorMozg/orno@v2.2.0
         env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_REPO: ${{ github.workspace }}/pr-head
           # Diff base from the event payload, so a re-run after merge still
           # reviews the PR's own change rather than the live master tip.
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          GH_REPO: ${{ github.repository }}
-          # GH_TOKEN is declared in the pipeline's `secrets` export; orno reads
-          # it from this env and the `post_comment` command passes it to `gh`
-          # through its `env`.
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_BODY_FILE: ${{ runner.temp }}/pr-body.md
         with:
-          version: v2.1.0
-          pipeline: trusted-master/examples/self-review/pipeline.js
+          version: v2.2.0
+          pipeline: trusted-master/examples/branch-review/pipeline.js
           secrets-file: ${{ runner.temp }}/orno-secrets.env
+          # Wave A, Wave B and the questioner start together: 16 calls.
+          args: --max-parallel 16
+
+      - name: Post review comment
+        if: always() && steps.review.outcome != 'skipped' && hashFiles('pr-head/.orno-branch-review.md') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: gh pr comment "$PR_NUMBER" --repo "$GH_REPO" --body-file pr-head/.orno-branch-review.md
 
       - name: Enforce verdict
         if: steps.bootstrap.outputs.skip != 'true' && steps.empty.outputs.skip != 'true'
-        # The reviewer agent ends its report with `VERDICT: PASS` or
-        # `VERDICT: FAIL`. FAIL marks this check failing so the PR cannot
-        # merge until the author addresses findings (or pushes a commit
-        # that earns a PASS). Markdown decoration around the line
-        # (`## VERDICT: PASS`, `**VERDICT: PASS**`) is stripped first.
+        # The report ends with `VERDICT: PASS`, `VERDICT: FAIL` (a Critical
+        # finding survived the two-signal gate) or `VERDICT: INCOMPLETE` (a
+        # mandatory reviewer did not return). Only PASS lets the PR merge.
         run: |
           set -euo pipefail
-          verdict_file="${{ github.workspace }}/pr-head/.orno-self-review.md"
+          verdict_file="${{ github.workspace }}/pr-head/.orno-branch-review.md"
           if [ ! -f "$verdict_file" ]; then
-            echo "::error::self-review verdict file not produced"
+            echo "::error::branch review report not produced"
             exit 1
           fi
-          last_line=$(tail -n1 "$verdict_file" | sed -E 's/^[#*[:space:]]+//; s/[*[:space:]]+$//')
+          last_line=$(tail -n1 "$verdict_file")
           case "$last_line" in
             "VERDICT: PASS")
               echo "self-review: PASS"
               ;;
             "VERDICT: FAIL")
               echo "::error::self-review: FAIL — see PR comment for findings"
+              exit 1
+              ;;
+            "VERDICT: INCOMPLETE")
+              echo "::error::self-review: INCOMPLETE — a mandatory reviewer did not return; re-run the job"
               exit 1
               ;;
             *)
@@ -156,4 +169,4 @@ jobs:
 
       - name: Cleanup secrets file
         if: always() && steps.bootstrap.outputs.skip != 'true' && steps.empty.outputs.skip != 'true'
-        run: rm -f "${RUNNER_TEMP}/orno-secrets.env"
+        run: rm -f "${RUNNER_TEMP}/orno-secrets.env" "${RUNNER_TEMP}/pr-body.md"

@@ -235,6 +235,10 @@ impl ToolHandler for SubagentHandler {
         self.declared_effect
     }
 
+    fn reserved_tool_calls(&self) -> u32 {
+        u32::from(self.child_config.output_schema.is_some())
+    }
+
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
         self.invoke_bounded(inv, args, usize::MAX).await
     }

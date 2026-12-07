@@ -150,7 +150,7 @@ Run-level limits. A breach ends the run: see [Run budget](#run-budget).
 | `output_schema` | no       | JSON Schema object           | none    | [Structured final answer](#output_schema).                              |
 | `base_url`      | no       | string                       | none    | [Endpoint override](#base_url-and-headers).                             |
 | `headers`       | no       | map of name to string or secret | `{}` | Extra request headers.                                                  |
-| `price`         | no       | `{ input_usd_per_mtok, output_usd_per_mtok }` | none | USD per million tokens, each a finite number, 0 or more. No built-in table exists, so prices cannot go stale. Cache reads are charged at the input price. |
+| `price`         | no       | `{ input_usd_per_mtok, output_usd_per_mtok, cache_read_usd_per_mtok? }` | none | USD per million tokens, each a finite number, 0 or more. No built-in table exists, so prices cannot go stale. Cache reads are charged at `cache_read_usd_per_mtok` when it is set, otherwise at the input price. With it set, a cached prompt token also counts toward `max_total_tokens` at the ratio of the cache price to the input price, so a long cached conversation does not use up the token cap at full weight. |
 | `middleware`    | no       | object                       | inherits | [Per-agent overrides](middleware.md#policy-resolution). |
 | `policy`        | yes      | object                       |         | [policy](#policy).                                                      |
 
@@ -161,6 +161,8 @@ Set `effort` to `"NONE"`, `"LOW"`, `"MEDIUM"`, `"HIGH"`, `"XHIGH"`, or `"MAX"`. 
 - `NONE` turns reasoning off when the model allows it. Otherwise it picks the lowest supported level.
 - `LOW`, `MEDIUM`, `HIGH`, and `XHIGH` use the exact level when available. If the level is missing, Orno selects the highest enabled level below it, or the lowest enabled level above it when there is no lower level. For example, `XHIGH` becomes `HIGH` on a model that tops out at `HIGH`.
 - `MAX` picks the configured model's highest supported level.
+
+When a model returns reasoning with its tool calls, orno sends that reasoning back with those calls on the next turn, in the form the provider asks for: `reasoning_content` for DeepSeek and Kimi, signed `thinking` blocks for Anthropic, `reasoning_details` for OpenRouter and thought signatures for Gemini. Providers that refuse the field never receive it. The returned reasoning counts as input tokens and toward [`context_budget`](middleware.md#context-fitting).
 
 Orno uses provider capability metadata where available and falls back to documented model capabilities. With a custom `base_url`, the configured `provider` still selects the request format. When Orno cannot determine a supported setting, it logs a warning with a link to [open an issue](https://github.com/DoctorMozg/orno/issues/new) and uses the endpoint's default behavior.
 
@@ -217,7 +219,7 @@ Two warnings print to stderr and do not fail validation: domain lists with `allo
 
 #### output_schema
 
-A JSON Schema whose root has `"type": "object"`. The agent finishes by calling a synthetic `Respond` tool whose parameters are the schema, and the validated value comes back as `result.json`. An invalid `Respond` call or a plain-text finish gets corrective feedback, twice at most. The next failure ends the call with `output_schema_violation`. Remote `$ref`s are not resolved. Validation rejects a schema that does not compile and `max_tool_calls: 0`.
+A JSON Schema whose root has `"type": "object"`. The agent finishes by calling a synthetic `Respond` tool whose parameters are the schema, and the validated value comes back as `result.json`. An invalid `Respond` call or a plain-text finish gets corrective feedback, twice at most. The next failure ends the call with `output_schema_violation`. The last iteration and the last tool call are kept for `Respond`: on them any other tool call is answered with "not run" and is not charged, and the tool result before that turn tells the model so. An agent that explores too long still answers instead of failing with `budget_exceeded`. In a subagent tree every agent with an `output_schema` holds its call back on each limit it shares with its ancestors: a child's calls stop while the parent still needs its own, a subagent call whose child has a schema runs only when one more call is free for the child's `Respond`, and a child without a schema is told to reply with what it has. Provider-side `tool_choice` is not used, because several models reject a forced tool in thinking mode. Remote `$ref`s are not resolved. Validation rejects a schema that does not compile and `max_tool_calls: 0`.
 
 ```js
 output_schema: {
