@@ -75,7 +75,7 @@ reports rule counts and masks sensitive settings.
 
 | Key | Setting | Behavior |
 | --- | --- | --- |
-| `command_filter` | `{}` | Projects recognized literal `cargo test`, `git diff` and `git status` Bash output. It keeps status and failure evidence inline. Ambiguous commands and output use bounded fallback. `ctx.cmd` keeps its separate output contract. |
+| `command_filter` | `{}` | Projects recognized [Bash command output](#command-filter-packs) while keeping status and failure evidence. |
 | `compression` | `{}` | Shrinks eligible repeated log lines or repeated items in JSON arrays on the model-facing copy. It preserves unique evidence, call IDs and the event's original safe excerpt. |
 | `context_budget` | `{ window_tokens, completion_reserve, tools? }` | Optionally selects a subset of authorized schemas, reserves completion room, and evicts complete eligible turns. Protected input that cannot fit fails before transport. Token estimates use a byte proxy. |
 | `pii` | `{ fields?, recognizers? }` | Applies local redaction or blocking to matched values before disclosure or effects. Incomplete Bash streams are replaced with omission metadata. The complete sibling still follows its own privacy checks. |
@@ -90,6 +90,29 @@ For field rules, supply an ID, a JSON pointer, and `action: "redact"` or
 `"luhn"`, or `"regex"`. A regex rule also takes `pattern`. A policy can refuse
 an altered effect target, unsafe argument, or invalid transformed schema. Existing
 credential redaction applies alongside local rules.
+
+## Command filter packs
+
+`command_filter: {}` enables the supported command packs for Bash. Orno runs
+the original literal invocation and projects its captured result for the model.
+`ctx.cmd` keeps its separate output contract.
+
+| Pack | Supported command families | Evidence kept |
+| --- | --- | --- |
+| Cargo tests | `cargo test`, including named test filters | Counts, failed tests, assertions and locations |
+| Git | `git diff`, including literal pathspecs after `--`, and `git status` | File names, complete changed hunks and status entries |
+| Test runners | pytest, Vitest and Jest JSON reports, and `go test -json` | Test or package identity, failures, diagnostics and totals |
+| Diagnostics | `cargo check`, `cargo clippy`, `tsc --noEmit`, `ruff check`, and ESLint | Distinct diagnostics with locations, notes and fixes |
+| Builds | BuildKit output from `docker build` or `docker buildx build`, Gradle, and Maven | Terminal status, failed tasks or steps, and causal output |
+| Infrastructure | Kubernetes event JSON and Terraform machine-readable plan output | Event identity and messages, plan actions, and diagnostics |
+
+Test script wrappers such as `npm test`, `pnpm test`, and `make test` need an
+identifiable supported runner and transcript. Passing a recognized command
+name alone does not establish eligibility. Each pack checks its argument
+shape and report format. Unknown formats, ambiguous transcripts and results
+that cannot be projected inside the output cap use the bounded fallback. The
+newer packs require complete captures. Existing Cargo test projection can
+also use a proven progress gap.
 
 ## Stage order
 
