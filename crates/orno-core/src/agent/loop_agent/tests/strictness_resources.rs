@@ -145,6 +145,7 @@ async fn max_tokens_decrements_across_iterations() {
             fn_name: "EchoTool".into(),
             fn_arguments: serde_json::json!({}),
         }],
+        reasoning: Vec::new(),
     };
     let second = LlmResponse {
         content: "done".into(),
@@ -156,6 +157,7 @@ async fn max_tokens_decrements_across_iterations() {
             total_tokens: 0,
         }),
         tool_calls: Vec::new(),
+        reasoning: Vec::new(),
     };
     let transport = Arc::new(RecordingScriptedTransport::new(vec![first, second]));
 
@@ -205,6 +207,7 @@ async fn tool_output_truncated_in_conversation_history() {
             fn_name: "LongOutputTool".into(),
             fn_arguments: serde_json::json!({}),
         }],
+        reasoning: Vec::new(),
     };
     let second = LlmResponse {
         content: "done".into(),
@@ -212,6 +215,7 @@ async fn tool_output_truncated_in_conversation_history() {
         reported_usage: None,
         usage: None,
         tool_calls: Vec::new(),
+        reasoning: Vec::new(),
     };
     let transport = Arc::new(RecordingScriptedTransport::new(vec![first, second]));
 
@@ -312,6 +316,7 @@ fn long_tool_call_response(call_id: &str) -> LlmResponse {
             fn_name: "LongOutputTool".into(),
             fn_arguments: serde_json::json!({}),
         }],
+        reasoning: Vec::new(),
     }
 }
 
@@ -322,6 +327,7 @@ fn final_text_response() -> LlmResponse {
         reported_usage: None,
         usage: None,
         tool_calls: Vec::new(),
+        reasoning: Vec::new(),
     }
 }
 
@@ -446,6 +452,7 @@ async fn tool_output_under_cap_passes_through_unchanged() {
             fn_name: "LongOutputTool".into(),
             fn_arguments: serde_json::json!({}),
         }],
+        reasoning: Vec::new(),
     };
     let second = LlmResponse {
         content: "done".into(),
@@ -453,6 +460,7 @@ async fn tool_output_under_cap_passes_through_unchanged() {
         reported_usage: None,
         usage: None,
         tool_calls: Vec::new(),
+        reasoning: Vec::new(),
     };
     let transport = Arc::new(RecordingScriptedTransport::new(vec![first, second]));
 
@@ -508,6 +516,7 @@ async fn history_cap_evicts_multiple_messages_in_single_pass() {
                 fn_name: "LongOutputTool".into(),
                 fn_arguments: serde_json::json!({}),
             }],
+            reasoning: Vec::new(),
         })
         .collect();
     responses.push(final_text_response());
@@ -596,6 +605,7 @@ async fn token_budget_exhausted_before_iteration_does_not_call_transport() {
             fn_name: "EchoTool".into(),
             fn_arguments: serde_json::json!({}),
         }],
+        reasoning: Vec::new(),
     }]));
 
     let tool = Arc::new(EchoTool::new(ToolEffect::ReadOnly, "ok"));

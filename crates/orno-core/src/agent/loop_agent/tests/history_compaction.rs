@@ -256,3 +256,60 @@ async fn a_failed_summary_call_ends_the_node() {
     );
     assert!(compactions(&sink).is_empty());
 }
+
+/// The provider's own input count teaches `context_budget` that the byte
+/// estimate undercounts, so the next turn is measured at the provider's rate.
+#[rstest::rstest]
+#[case::byte_estimate(None, true)]
+#[case::calibrated(Some(5_000), false)]
+#[tokio::test]
+async fn provider_usage_calibrates_the_next_context_fit(
+    #[case] reported_prompt_tokens: Option<u32>,
+    #[case] fits: bool,
+) {
+    use crate::middleware::ResolvedMiddleware;
+    use crate::middleware::budget::{ContextBudgetError, ContextBudgetSettings};
+
+    let mut first = tool_turn("c1");
+    if let Some(prompt_tokens) = reported_prompt_tokens {
+        first.usage = Some(Usage {
+            prompt_tokens,
+            completion_tokens: 5,
+            total_tokens: prompt_tokens + 5,
+        });
+    }
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        first,
+        summary("done"),
+    ]));
+    let sink = Arc::new(InMemorySink::new());
+    let mut req = request();
+    req.allowed_tools = vec!["LongOutputTool".into()];
+    req.policy.max_iterations = 3;
+    req.policy.max_tool_calls = 2;
+    req.policy.max_total_tokens = 100_000;
+    req.middleware = Arc::new(ResolvedMiddleware {
+        context_budget: Some(ContextBudgetSettings {
+            window_tokens: 1400,
+            completion_reserve: 1000,
+            tools: None,
+        }),
+        ..ResolvedMiddleware::default()
+    });
+
+    let result = agent(transport.clone(), sink).run("run", "n", req).await;
+
+    if fits {
+        assert_eq!(result.expect("the turn fits by bytes").content, "done");
+    } else {
+        let err = result.expect_err("at four tokens per estimated token it cannot fit");
+        assert!(
+            matches!(
+                err,
+                AgentError::ContextOverflow(ContextBudgetError::ProtectedInputOverflow { .. })
+            ),
+            "got {err:?}",
+        );
+        assert_eq!(transport.prompts_seen().len(), 1, "no second paid request");
+    }
+}

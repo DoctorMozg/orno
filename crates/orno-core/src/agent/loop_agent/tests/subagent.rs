@@ -148,6 +148,7 @@ async fn parent_token_budget_covers_subagent_spend() {
             fn_name: "subagent_child".into(),
             fn_arguments: serde_json::json!({"prompt": "do thing"}),
         }],
+        reasoning: Vec::new(),
     };
     let child_only = LlmResponse {
         content: "child done".into(),
@@ -159,6 +160,7 @@ async fn parent_token_budget_covers_subagent_spend() {
             total_tokens: 80,
         }),
         tool_calls: Vec::new(),
+        reasoning: Vec::new(),
     };
     let parent_second = LlmResponse {
         content: "all done".into(),
@@ -166,6 +168,7 @@ async fn parent_token_budget_covers_subagent_spend() {
         reported_usage: None,
         usage: None,
         tool_calls: Vec::new(),
+        reasoning: Vec::new(),
     };
     let transport = Arc::new(RecordingScriptedTransport::new(vec![
         parent_first,
@@ -257,6 +260,7 @@ async fn parent_token_budget_breach_on_subagent_overrun() {
             fn_name: "subagent_child".into(),
             fn_arguments: serde_json::json!({"prompt": "do thing"}),
         }],
+        reasoning: Vec::new(),
     };
     let child_only = LlmResponse {
         content: "child done".into(),
@@ -268,6 +272,7 @@ async fn parent_token_budget_breach_on_subagent_overrun() {
             total_tokens: 80,
         }),
         tool_calls: Vec::new(),
+        reasoning: Vec::new(),
     };
     // Parent's second response would charge another 30 tokens; the
     // post-response check totals 80 + 30 = 110 > 50 → BudgetExceeded.
@@ -281,6 +286,7 @@ async fn parent_token_budget_breach_on_subagent_overrun() {
             total_tokens: 30,
         }),
         tool_calls: Vec::new(),
+        reasoning: Vec::new(),
     };
     let transport = Arc::new(RecordingScriptedTransport::new(vec![
         parent_first,

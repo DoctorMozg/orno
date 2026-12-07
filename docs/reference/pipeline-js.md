@@ -162,6 +162,8 @@ Set `effort` to `"NONE"`, `"LOW"`, `"MEDIUM"`, `"HIGH"`, `"XHIGH"`, or `"MAX"`. 
 - `LOW`, `MEDIUM`, `HIGH`, and `XHIGH` use the exact level when available. If the level is missing, Orno selects the highest enabled level below it, or the lowest enabled level above it when there is no lower level. For example, `XHIGH` becomes `HIGH` on a model that tops out at `HIGH`.
 - `MAX` picks the configured model's highest supported level.
 
+When a model returns reasoning with its tool calls, orno sends that reasoning back with those calls on the next turn, in the form the provider asks for: `reasoning_content` for DeepSeek and Kimi, signed `thinking` blocks for Anthropic, `reasoning_details` for OpenRouter and thought signatures for Gemini. Providers that refuse the field never receive it. The returned reasoning counts as input tokens and toward [`context_budget`](middleware.md#context-fitting).
+
 Orno uses provider capability metadata where available and falls back to documented model capabilities. With a custom `base_url`, the configured `provider` still selects the request format. When Orno cannot determine a supported setting, it logs a warning with a link to [open an issue](https://github.com/DoctorMozg/orno/issues/new) and uses the endpoint's default behavior.
 
 The [hello example](../../examples/hello/) requests `NONE` for a short reply. The [PR review example](../../examples/pr-review/) requests `HIGH` for the reviewer and `MEDIUM` for each lens.

@@ -8,9 +8,9 @@ use super::helpers::{
 };
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::agent::{Agent, AgentOutput, AgentRequest};
-use crate::error::AgentError;
+use crate::error::{AgentError, LlmError};
 use crate::events::{BudgetKind, Event, EventSink, InMemorySink, Redactor};
-use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage};
+use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage, Usage};
 use crate::pipeline::AgentConfig;
 use crate::tool::{SubagentHandler, ToolHandler};
 
@@ -155,6 +155,54 @@ async fn third_correction_fails_with_output_schema_violation(#[case] script: Vec
         transport.tools_seen().len(),
         3,
         "no fourth request after the cap",
+    );
+}
+
+fn empty_reply() -> LlmResponse {
+    LlmResponse {
+        content: String::new(),
+        finish_reason: Some("length".to_string()),
+        reported_usage: None,
+        usage: Some(Usage {
+            prompt_tokens: 40,
+            completion_tokens: 900,
+            total_tokens: 940,
+        }),
+        tool_calls: Vec::new(),
+        reasoning: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn empty_reply_is_charged_and_corrected_like_plain_text() {
+    let (result, transport, _) =
+        run_with(vec![empty_reply(), respond("c1", good())], schema_request()).await;
+
+    let out = result.expect("Respond after the reminder must finish the run");
+    assert_eq!(out.json, Some(good()));
+    assert_eq!(out.total_tokens, 940, "the empty reply was billed");
+    let second = &transport.messages_seen()[1];
+    assert!(
+        matches!(&second[..], [OrnoChatMessage::User { content }] if content.contains("Respond")),
+        "only the reminder follows an empty reply: {second:?}",
+    );
+}
+
+#[tokio::test]
+async fn empty_reply_without_a_schema_fails_after_it_is_charged() {
+    let (result, _, sink) = run_with(vec![empty_reply()], request()).await;
+
+    let err = result.expect_err("an empty answer is unusable");
+    assert!(
+        matches!(&err, AgentError::Llm(LlmError::ParseError(m)) if m.contains("finish_reason: length")),
+        "got {err:?}",
+    );
+    let billed = sink.snapshot().into_iter().any(|e| {
+        matches!(&e.event, Event::LlmResponseReceived { usage: Some(u), .. } if u.total_tokens == 940)
+    });
+    assert!(
+        billed,
+        "the reply's usage must be recorded before the failure"
     );
 }
 

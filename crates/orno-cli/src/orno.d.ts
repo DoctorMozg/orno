@@ -333,6 +333,8 @@ interface MiddlewareConfig {
     recognizers?: PiiRecognizer[];
   } | false;
   cache_telemetry?: Record<string, never> | false;
+  /** Asks Anthropic models to cache each request's prefix; other providers cache on their own. */
+  prompt_cache?: { ttl?: "5m" | "1h" } | false;
 }
 
 interface AgentConfig {

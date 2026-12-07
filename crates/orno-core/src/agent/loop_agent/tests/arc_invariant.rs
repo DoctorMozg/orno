@@ -95,6 +95,7 @@ async fn transport_that_retains_arc_does_not_cause_deep_clone() {
             fn_name: "EchoTool".into(),
             fn_arguments: serde_json::json!({}),
         }],
+        reasoning: Vec::new(),
     };
     let second = LlmResponse {
         content: "done".into(),
@@ -106,6 +107,7 @@ async fn transport_that_retains_arc_does_not_cause_deep_clone() {
             total_tokens: 2,
         }),
         tool_calls: Vec::new(),
+        reasoning: Vec::new(),
     };
     let transport = Arc::new(RetainingTransport::new(vec![first, second]));
 

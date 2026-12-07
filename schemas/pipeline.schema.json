@@ -273,6 +273,14 @@
         }
       ]
     },
+    "CacheTtl": {
+      "description": "Lifetime of a cached prefix. Writing a `1h` entry costs more than a `5m` one.",
+      "type": "string",
+      "enum": [
+        "5m",
+        "1h"
+      ]
+    },
     "CommandFilterSettings": {
       "description": "Opt in to projection for supported commands.",
       "type": "object",
@@ -626,6 +634,9 @@
         },
         "pii": {
           "$ref": "#/$defs/PiiSettingsDeclaration"
+        },
+        "prompt_cache": {
+          "$ref": "#/$defs/PromptCacheSettingsDeclaration"
         }
       },
       "additionalProperties": false
@@ -717,6 +728,28 @@
       "enum": [
         "redact",
         "block"
+      ]
+    },
+    "PromptCacheSettings": {
+      "description": "Ask providers whose prompt cache is opt-in to cache each request's prefix.",
+      "type": "object",
+      "properties": {
+        "ttl": {
+          "description": "How long a cached prefix lives after its last use. Omission is `5m`.",
+          "$ref": "#/$defs/CacheTtl"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PromptCacheSettingsDeclaration": {
+      "description": "A plugin declaration. Absence is represented by the registry's optional fields.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PromptCacheSettings"
+        },
+        {
+          "$ref": "#/$defs/DisabledMiddleware"
+        }
       ]
     },
     "Recognizer": {

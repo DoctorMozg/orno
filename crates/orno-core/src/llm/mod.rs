@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AgentError, LlmError};
 use crate::middleware::ResolvedMiddleware;
-use crate::middleware::cache::ReportedUsage;
+use crate::middleware::cache::{PromptCacheSettings, ReportedUsage};
 
 pub use dummy::DummyTransport;
 pub use dummy::ScriptedTransport;
@@ -136,6 +136,9 @@ pub struct LlmRequest {
     /// every iteration shares one definition list.
     #[serde(default)]
     pub tools: Arc<Vec<OrnoChatTool>>,
+    /// Prompt caching for providers whose cache is opt-in; others cache on their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<PromptCacheSettings>,
     /// Endpoint override from the agent config. Skipped on the wire so
     /// credentials never reach a tape and tape keys stay stable.
     #[serde(skip)]
@@ -161,6 +164,7 @@ impl LlmRequest {
             max_tokens: None,
             messages: Arc::new(Vec::new()),
             tools: Arc::new(Vec::new()),
+            prompt_cache: None,
             endpoint: None,
         }
     }
@@ -185,6 +189,45 @@ pub struct OrnoChatToolCall {
     pub fn_name: String,
     /// JSON arguments the model passed to the tool.
     pub fn_arguments: serde_json::Value,
+}
+
+/// Provider reasoning that must go back with the tool calls it led to.
+///
+/// Orno-owned mirror of the provider's reasoning parts, kept in the order
+/// the provider sent them. Some providers refuse a tool round trip without
+/// the reasoning that led to it; others lose its continuity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ReasoningPart {
+    /// Plain reasoning text.
+    Text {
+        /// The reasoning as the provider returned it.
+        text: String,
+    },
+    /// Opaque signature over the reasoning or the call that follows it.
+    Signature {
+        /// The provider's signature, returned verbatim.
+        signature: String,
+    },
+    /// A provider reasoning block kept verbatim, such as a
+    /// `reasoning_details` entry or a `redacted_thinking` block.
+    Block {
+        /// The block exactly as the provider sent it.
+        data: serde_json::Value,
+    },
+}
+
+impl ReasoningPart {
+    /// Bytes this part adds to a request, for context budgeting.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Text { text } => text.len(),
+            Self::Signature { signature } => signature.len(),
+            Self::Block { data } => data.to_string().len(),
+        }
+    }
 }
 
 /// A tool available for the model to call on this request.
@@ -221,6 +264,9 @@ pub enum OrnoChatMessage {
     ToolCalls {
         /// The tool calls the assistant issued on this turn.
         calls: Vec<OrnoChatToolCall>,
+        /// Reasoning the provider returned with these calls, sent back with them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reasoning: Vec<ReasoningPart>,
     },
     /// A tool-execution result sent back to the model.
     ToolResult {
@@ -248,6 +294,9 @@ pub struct LlmResponse {
     /// Tool calls the model issued on this turn; empty for a plain-text reply.
     #[serde(default)]
     pub tool_calls: Vec<OrnoChatToolCall>,
+    /// Reasoning that came with `tool_calls`, to send back with them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning: Vec<ReasoningPart>,
 }
 
 /// Token counts for one LLM call.

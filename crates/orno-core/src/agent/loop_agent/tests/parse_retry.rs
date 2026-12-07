@@ -103,6 +103,7 @@ async fn retry_once_second_parse_error_on_same_call_id_terminates_with_parse_fai
             total_tokens: 15,
         }),
         tool_calls: vec![same_call.clone(), same_call],
+        reasoning: Vec::new(),
     };
     let transport = ScriptedTransport::new(vec![dual_call]);
 

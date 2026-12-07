@@ -33,6 +33,7 @@ impl LlmTransport for DummyTransport {
                 total_tokens: 0,
             }),
             tool_calls: Vec::new(),
+            reasoning: Vec::new(),
         })
     }
 }
@@ -68,6 +69,7 @@ impl ScriptedTransport {
                 total_tokens: 15,
             }),
             tool_calls: Vec::new(),
+            reasoning: Vec::new(),
         }
     }
 
@@ -92,6 +94,7 @@ impl ScriptedTransport {
                 fn_name: fn_name.into(),
                 fn_arguments: args,
             }],
+            reasoning: Vec::new(),
         }
     }
 }

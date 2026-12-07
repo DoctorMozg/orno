@@ -71,6 +71,7 @@ pub(super) fn text_reply(text: &str) -> LlmResponse {
             total_tokens: 15,
         }),
         tool_calls: Vec::new(),
+        reasoning: Vec::new(),
     }
 }
 

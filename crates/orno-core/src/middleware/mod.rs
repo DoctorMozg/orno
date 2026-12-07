@@ -13,13 +13,13 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use budget::ContextBudgetSettings;
-use cache::CacheTelemetrySettings;
+use cache::{CacheTelemetrySettings, PromptCacheSettings};
 use command::CommandFilterSettings;
 use compress::CompressionSettings;
 use privacy::PiiSettings;
 
 /// Processing order across tool handling, model requests and responses.
-pub const STAGE_ORDER: [&str; 8] = [
+pub const STAGE_ORDER: [&str; 9] = [
     "tool_privacy",
     "command_filter",
     "tool_selection",
@@ -27,6 +27,7 @@ pub const STAGE_ORDER: [&str; 8] = [
     "request_privacy",
     "context_budget",
     "final_egress",
+    "prompt_cache",
     "cache_telemetry",
 ];
 
@@ -121,6 +122,13 @@ pub struct MiddlewareConfig {
     )]
     #[schemars(with = "Plugin<CacheTelemetrySettings>")]
     pub cache_telemetry: Option<Plugin<CacheTelemetrySettings>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Plugin<PromptCacheSettings>")]
+    pub prompt_cache: Option<Plugin<PromptCacheSettings>>,
 }
 
 impl MiddlewareConfig {
@@ -132,6 +140,7 @@ impl MiddlewareConfig {
             && self.context_budget.is_none()
             && self.pii.is_none()
             && self.cache_telemetry.is_none()
+            && self.prompt_cache.is_none()
     }
 
     /// Resolve pipeline defaults with an optional override for one agent.
@@ -165,6 +174,10 @@ impl MiddlewareConfig {
                 self.cache_telemetry.as_ref(),
                 agent.and_then(|a| a.cache_telemetry.as_ref()),
             ),
+            prompt_cache: resolve_plugin(
+                self.prompt_cache.as_ref(),
+                agent.and_then(|a| a.prompt_cache.as_ref()),
+            ),
         }
     }
 
@@ -196,6 +209,8 @@ pub struct ResolvedMiddleware {
     pub pii: Option<PiiSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_telemetry: Option<CacheTelemetrySettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<PromptCacheSettings>,
 }
 
 impl ResolvedMiddleware {
@@ -207,6 +222,7 @@ impl ResolvedMiddleware {
             && self.context_budget.is_none()
             && self.pii.is_none()
             && self.cache_telemetry.is_none()
+            && self.prompt_cache.is_none()
     }
 
     /// Effective settings safe for plan inspection. Keep raw rules out of the display.
@@ -231,6 +247,9 @@ impl ResolvedMiddleware {
                 budget["tools"] = json!(tools);
             }
             value["context_budget"] = budget;
+        }
+        if let Some(settings) = &self.prompt_cache {
+            value["prompt_cache"] = json!(settings);
         }
         if let Some(settings) = &self.pii {
             value["pii"] = json!({

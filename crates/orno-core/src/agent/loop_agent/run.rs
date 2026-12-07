@@ -17,7 +17,7 @@ use crate::error::{AgentError, LlmError};
 use crate::events::redactor::Keep;
 use crate::events::{BudgetKind, Event, LlmFailure};
 use crate::llm::{LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall};
-use crate::middleware::budget::{self, ContextBudgetError};
+use crate::middleware::budget::{self, ContextBudgetError, ContextFit};
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::middleware::{ResolvedMiddleware, compress};
 use crate::tool::mcp_handler::{check_json_cap, check_rendered_json};
@@ -50,6 +50,37 @@ enum Dispatched {
     Responded(Value),
 }
 
+/// With an output contract, the loop corrects an empty reply like any reply
+/// that skipped `Respond`; without one there is nothing to use.
+fn reject_empty_reply(kind: RequestKind, response: &LlmResponse) -> Result<(), AgentError> {
+    if kind.require_respond() || !response.content.is_empty() || !response.tool_calls.is_empty() {
+        return Ok(());
+    }
+    let finish_reason = response.finish_reason.as_deref().unwrap_or("unknown");
+    warn!(finish_reason, "provider returned an empty reply");
+    Err(AgentError::Llm(LlmError::ParseError(format!(
+        "provider returned no text content (finish_reason: {finish_reason})"
+    ))))
+}
+
+/// What a model request is for. Only conversation turns move the context cut.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum RequestKind {
+    Turn { require_respond: bool },
+    Summary,
+}
+
+impl RequestKind {
+    fn require_respond(self) -> bool {
+        matches!(
+            self,
+            Self::Turn {
+                require_respond: true
+            }
+        )
+    }
+}
+
 /// Inputs fixed for the whole `run` plus the history that grows with it.
 pub(super) struct RunState<'a> {
     pub(super) run_id: &'a str,
@@ -59,6 +90,8 @@ pub(super) struct RunState<'a> {
     declared_tools: Arc<Vec<OrnoChatTool>>,
     wire_to_declared: HashMap<String, String>,
     pub(super) history: History,
+    /// Calibration and eviction cut for `context_budget`, kept across turns.
+    pub(super) context: ContextFit,
     budget: Arc<BudgetScope>,
     /// The `on_parse_error: retry_once` allowance is one per run, not per turn.
     parse_retry_spent: bool,
@@ -214,6 +247,7 @@ impl LoopAgent {
             declared_tools: Arc::new(declared_tools),
             wire_to_declared,
             history: History::new(),
+            context: ContextFit::default(),
             // Linked to the parent scope so child spend counts against
             // every ancestor's limits.
             budget: BudgetScope::new(
@@ -225,6 +259,40 @@ impl LoopAgent {
             parse_retry_spent: false,
             output,
         })
+    }
+
+    /// A reply without tool calls ends the run, unless `output_schema` still
+    /// waits for `Respond`; then the model is reminded and the loop goes on.
+    async fn finish_without_calls(
+        &self,
+        st: &mut RunState<'_>,
+        response: LlmResponse,
+        iteration: u32,
+    ) -> Result<Option<AgentOutput>, AgentError> {
+        let Some(contract) = st.output.as_mut() else {
+            return Ok(Some(Self::finish(st, response, iteration, None)));
+        };
+        match contract.missing_respond() {
+            Verdict::Retry(_) => {
+                warn!(
+                    finish_reason = response.finish_reason.as_deref().unwrap_or("unknown"),
+                    empty = response.content.is_empty(),
+                    "agent finished without calling `Respond`, which output_schema requires",
+                );
+                if !response.content.is_empty() {
+                    st.history.push(OrnoChatMessage::Assistant {
+                        content: response.content,
+                    });
+                }
+                let mut content = missing_respond_feedback();
+                self.protect_text(&st.req.middleware, &mut content)?;
+                st.history.push(OrnoChatMessage::User { content });
+                self.compact_history(st).await?;
+                Ok(None)
+            },
+            Verdict::Exhausted(errors) => Err(self.schema_violation(&st.req.middleware, errors)),
+            Verdict::Accepted => unreachable!("a missing Respond is never accepted"),
+        }
     }
 
     async fn iterate(
@@ -246,28 +314,7 @@ impl LoopAgent {
         let response = self.request_llm(st).await?;
 
         if response.tool_calls.is_empty() {
-            let Some(contract) = st.output.as_mut() else {
-                return Ok(Some(Self::finish(st, response, iteration, None)));
-            };
-            match contract.missing_respond() {
-                Verdict::Retry(_) => {
-                    warn!("agent finished in plain text but output_schema requires `Respond`");
-                    if !response.content.is_empty() {
-                        st.history.push(OrnoChatMessage::Assistant {
-                            content: response.content,
-                        });
-                    }
-                    let mut content = missing_respond_feedback();
-                    self.protect_text(&st.req.middleware, &mut content)?;
-                    st.history.push(OrnoChatMessage::User { content });
-                    self.compact_history(st).await?;
-                    return Ok(None);
-                },
-                Verdict::Exhausted(errors) => {
-                    return Err(self.schema_violation(&st.req.middleware, errors));
-                },
-                Verdict::Accepted => unreachable!("a missing Respond is never accepted"),
-            }
+            return self.finish_without_calls(st, response, iteration).await;
         }
 
         let mut calls = Vec::with_capacity(response.tool_calls.len());
@@ -284,7 +331,10 @@ impl LoopAgent {
             }
         }
         // Add the full paired turn before history compaction can inspect it.
-        st.history.push(OrnoChatMessage::ToolCalls { calls });
+        st.history.push(OrnoChatMessage::ToolCalls {
+            calls,
+            reasoning: response.reasoning,
+        });
         for result in results {
             st.history.push(result);
         }
@@ -331,21 +381,28 @@ impl LoopAgent {
             max_tokens,
             messages: st.history.snapshot(),
             tools: Arc::clone(&st.declared_tools),
+            prompt_cache: st.req.middleware.prompt_cache,
             endpoint: st.req.endpoint.clone(),
         })
     }
 
     async fn request_llm(&self, st: &RunState<'_>) -> Result<LlmResponse, AgentError> {
         let llm_req = Self::build_llm_request(st)?;
-        self.send_llm(st, llm_req, st.output.is_some()).await
+        let kind = RequestKind::Turn {
+            require_respond: st.output.is_some(),
+        };
+        self.send_llm(st, llm_req, kind).await
     }
 
+    /// Returns the provider copy and, under `context_budget`, its uncalibrated estimate.
     fn prepare_llm_request(
         &self,
-        req: &AgentRequest,
+        st: &RunState<'_>,
         mut llm_req: LlmRequest,
-        require_respond: bool,
-    ) -> Result<LlmRequest, AgentError> {
+        kind: RequestKind,
+    ) -> Result<(LlmRequest, Option<u32>), AgentError> {
+        let req = st.req;
+        let require_respond = kind.require_respond();
         let middleware = &req.middleware;
         if let Some(settings) = &middleware.context_budget {
             llm_req.tools =
@@ -357,26 +414,38 @@ impl LoopAgent {
         }
         self.protect_provider_request(middleware, &mut llm_req)?;
 
-        if let Some(settings) = &middleware.context_budget {
-            llm_req = budget::fit(&llm_req, settings, &req.allowed_tools, require_respond)
-                .map_err(AgentError::ContextOverflow)?;
-            self.protect_provider_request(middleware, &mut llm_req)?;
-
-            let estimated_input_tokens = budget::estimate_input_tokens(&llm_req);
-            let available_input_tokens = settings.window_tokens - settings.completion_reserve;
-            if estimated_input_tokens > available_input_tokens {
-                return Err(AgentError::ContextOverflow(
-                    ContextBudgetError::ProtectedInputOverflow {
-                        estimated_input_tokens,
-                        available_input_tokens,
-                    },
-                ));
-            }
-            llm_req.max_tokens = llm_req
-                .max_tokens
-                .map(|cap| cap.min(settings.window_tokens - estimated_input_tokens));
+        let Some(settings) = &middleware.context_budget else {
+            return Ok((llm_req, None));
+        };
+        let allowed = &req.allowed_tools;
+        llm_req = match kind {
+            RequestKind::Turn { .. } => {
+                st.context
+                    .fit_turn(&llm_req, settings, allowed, require_respond)
+            },
+            RequestKind::Summary => {
+                st.context
+                    .fit_once(&llm_req, settings, allowed, require_respond)
+            },
         }
-        Ok(llm_req)
+        .map_err(AgentError::ContextOverflow)?;
+        self.protect_provider_request(middleware, &mut llm_req)?;
+
+        let estimated_input_tokens = st.context.estimate(&llm_req);
+        let available_input_tokens = settings.window_tokens - settings.completion_reserve;
+        if estimated_input_tokens > available_input_tokens {
+            return Err(AgentError::ContextOverflow(
+                ContextBudgetError::ProtectedInputOverflow {
+                    estimated_input_tokens,
+                    available_input_tokens,
+                },
+            ));
+        }
+        llm_req.max_tokens = llm_req
+            .max_tokens
+            .map(|cap| cap.min(settings.window_tokens - estimated_input_tokens));
+        let uncalibrated = budget::estimate_input_tokens(&llm_req);
+        Ok((llm_req, Some(uncalibrated)))
     }
 
     fn protect_llm_response(
@@ -412,10 +481,10 @@ impl LoopAgent {
         &self,
         st: &RunState<'_>,
         llm_req: LlmRequest,
-        require_respond: bool,
+        kind: RequestKind,
     ) -> Result<LlmResponse, AgentError> {
         let req = st.req;
-        let llm_req = self.prepare_llm_request(req, llm_req, require_respond)?;
+        let (llm_req, estimated_input_tokens) = self.prepare_llm_request(st, llm_req, kind)?;
         let prompt_excerpt = self.excerpt_for_wire(&llm_req.prompt);
         let system_excerpt = llm_req.system.as_deref().map(|s| self.excerpt_for_wire(s));
         let transport = &self.config.transport;
@@ -443,6 +512,9 @@ impl LoopAgent {
             Err(err) => return Err(self.report_llm_error(st, err).await),
         };
 
+        if let (Some(estimated), Some(usage)) = (estimated_input_tokens, &response.usage) {
+            st.context.observe(estimated, usage.prompt_tokens);
+        }
         // A received reply can be billable even when privacy blocks its payload.
         let charged = Self::charge_usage(st, &response);
         let protection = self.protect_llm_response(&req.middleware, &mut response);
@@ -468,6 +540,7 @@ impl LoopAgent {
             .await;
         protection?;
         charged?;
+        reject_empty_reply(kind, &response)?;
         Ok(response)
     }
 
