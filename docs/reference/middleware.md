@@ -102,18 +102,36 @@ request boundary. Provider cache observations are attached after the response.
 
 Orno uses the published GenAI 0.7.7 SDK. Its Anthropic and native Ollama adapters
 combine usage counts with signed 32-bit arithmetic before Orno receives the
-response. An oversized provider usage count or total can produce incomplete or
-incorrect accounting. Aggregate overflow can also panic when overflow checks
-are enabled. This limitation applies even when cache telemetry is disabled.
+response. Oversized usage counts can produce incomplete accounting. In
+release builds, an overflowing total can wrap and Orno clamps negative
+values to zero. This can undercharge `max_total_tokens` and cost budgets.
+Aggregate overflow can panic in builds with overflow checks enabled. This
+limitation applies even when cache telemetry is disabled.
 If you operate a proxy or a custom endpoint for either protocol, return valid
 usage counts and keep their aggregates within the signed 32-bit range.
 
 ## Privacy limits
 
 Privacy is rule-based. Review which values and boundaries your rules cover.
-Orno controls its own request, tool dispatch, event, diagnostic, settlement, and
-tape boundaries. Inspect external service retention separately. If a workload's
-only evidence was in a suppressed stream, the model may be unable to finish it.
+Rules apply at supported request, tool dispatch, event, settlement, and
+recording boundaries. Some file-tool diagnostics can still include raw paths
+on operator stderr. Examples include Glob search roots, file-walk errors, and
+symlink refusals. Review external service retention separately.
+
+With `pii` enabled, Orno checks the application-level provider completion URL
+and any planned capability-probe URL before sending either request. Only
+HTTP(S) URLs are accepted. URLs with userinfo such as `user:pass@` are
+refused, and the protected client disables redirects. This check covers the
+provider URL. Environment proxy hops and proxy URL credentials are outside its
+scope. Recognizers inspect the serialized URL and host without
+percent-decoding arbitrary personal data in URL components. Secret matching
+still checks the registered encoded forms of known secrets.
+
+A privacy refusal, missing authentication, or protected client setup failure
+can occur before either LLM request lifecycle event is emitted. A parent's
+privacy rules can also block a structured child `Respond` result that exceeds
+the parent's model-facing tool output cap. If a workload's only evidence was
+in a suppressed stream, the model may be unable to finish it.
 
 See [events](events.md#llm_response_received) for usage fields,
 [recording and replay](pipeline-js.md#recording-replay-and-resume) for policy

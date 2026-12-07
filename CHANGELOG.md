@@ -5,7 +5,32 @@ All notable changes to orno are recorded here. The format follows
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 once the first tagged release ships.
 
-## 2.1.0 - unreleased
+## 2.2.0 - unreleased
+
+### Added
+
+- Five [opt-in middleware controls](docs/reference/middleware.md). Set pipeline
+  defaults or override individual controls per agent. Each control is off by
+  default.
+  - `command_filter` projects recognized Bash output from `cargo test`,
+    `git diff`, and `git status`, preserving failure and status evidence.
+  - `compression` shrinks eligible repeated lines and JSON array items in
+    model-facing tool results.
+  - `context_budget` reserves completion space, can narrow the model-visible
+    tool catalog, and evicts eligible turns to fit a configured window.
+  - `pii` applies local rules to redact or block matched values at supported
+    boundaries.
+  - `cache_telemetry` exposes supported provider cache observations on response
+    events. Billing and budget accounting still use normalized provider usage.
+- JSON Schema helpers in the JavaScript `orno` module for building structured
+  agent output schemas.
+
+See the [provider usage limits](docs/reference/middleware.md#provider-usage-limits)
+for how GenAI 0.7.7 usage overflow can undercharge token and cost budgets. The
+[benchmark guide](docs/how-to/benchmark-middleware.md) records historical
+synthetic results, skipped comparators, and unmeasured real-provider usage.
+
+## 2.1.0 - 2026-12-05
 
 Parallel coding agents that each work in their own git worktree, and a merge
 queue that lands their branches one at a time behind a test command. Every

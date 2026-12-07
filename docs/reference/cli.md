@@ -13,7 +13,7 @@ orno <COMMAND> [OPTIONS]
 | [`run`](#orno-run)            | Execute a pipeline.                                            |
 | [`replay`](#orno-replay)      | Re-run a recorded run with no model, network or commands.      |
 | [`validate`](#orno-validate)  | Evaluate `plan()` and check the spec.                          |
-| [`plan`](#orno-plan)          | Print the validated spec as JSON.                              |
+| [`plan`](#orno-plan)          | Print a masked JSON inspection of the validated spec.          |
 | [`draft`](#orno-draft)        | Generate and validate a new pipeline file.                     |
 | [`schema`](#orno-schema)      | Print the JSON Schema of the spec.                             |
 | [`types`](#orno-types)        | Print TypeScript declarations for pipeline scripts.            |
@@ -40,7 +40,7 @@ orno run <PIPELINE> [OPTIONS]
 | `--max-parallel <N>`              | integer   | Most `ctx.agent`, `ctx.cmd`, `ctx.worktree.create` and `ctx.merge` calls in flight at once, and the rest wait in call order. Default 4. `0` is treated as 1.                                                      |
 | `--progress`                     | flag      | Show call starts, finishes, and counts by phase on stderr. |
 | `--record <PATH>`                 | path      | Write every agent and command call to this file for `orno replay` and `--resume`. Fails if the file exists. The file is created with mode 0600.                          |
-| `--resume <PATH>`                 | path      | Answer calls from this recording while each call's id and request hash match, then run live from the first miss. Keeps the recorded run id and clock. Add `--record` to save the combined run. |
+| `--resume <PATH>`                 | path      | Answer calls using the [recording's matching rules](pipeline-js.md#recording-replay-and-resume), then run live from the first miss. Keeps the recorded run id and clock. Add `--record` to save the combined run. |
 
 Dotenv files (`--env-file`, `--secrets-file`) must not be readable by group or others on Unix: use `chmod 600`. The dialect is `KEY=VAL` lines, `#` comments, an optional `export ` prefix, and single or double quotes with no escape processing and no `$VAR` expansion.
 
@@ -95,19 +95,19 @@ Evaluate `plan()` and run the full spec validation without running anything.
 orno validate <PIPELINE> [-e KEY=VAL]... [--env-file PATH]...
 ```
 
-`-e` and `--env-file` behave as in [`orno run`](#orno-run) and are the only options. On success it prints `ok: agents=<n> mcp_servers=<n> commands=<n>` to stdout. Warnings print to stderr as `warning: ...`. On failure it prints the errors to stderr and exits `1`. No events are emitted, no secret needs a value, and neither `bwrap` nor a git repository is needed.
+`-e` and `--env-file` behave as in [`orno run`](#orno-run) and are the only options. On success it prints `ok: agents=<n> mcp_servers=<n> commands=<n>` to stdout. Warnings print to stderr as `warning: ...`. On failure it prints a diagnostic to stderr and exits `1`. Invalid plans get a generic validation error that omits spec values and field details. No events are emitted, no secret needs a value, and neither `bwrap` nor a git repository is needed.
 
 A declared `env` name with no value is an error, since `plan()` may read it. It also rejects an unknown `provider`, a file tool (`Read`, `Write`, `Edit`, `Grep`, `Glob`) with no `policy.roots`, and a module without a `run` export.
 
 ## orno plan
 
-Write the validated spec that `plan()` returned.
+Print a masked inspection of the validated spec that `plan()` returned.
 
 ```
 orno plan <PIPELINE> [-e KEY=VAL]... [--env-file PATH]...
 ```
 
-Same options as `validate`. Stdout is one pretty-printed JSON document: keys sorted, defaults filled in, secrets shown as `{"$secret": "NAME"}`, never as values. Two runs print the same bytes, so the output is safe to diff or snapshot. No LLM call, network or tool execution happens. A reviewer can read the declared tools, effects, token and call ceilings, and MCP dependencies before any spend is authorized.
+Same options as `validate`. Stdout is one pretty-printed JSON document with sorted keys and defaults filled in. Secret handles stay as references. Orno masks literal credentials and recognized secret values in inspected fields. Middleware inspection shows effective settings and stage order, with privacy rules summarized by count. The inspection is intended for review. Use the original pipeline to run it. No LLM call, network or tool execution happens.
 
 ```bash
 orno plan examples/hello/pipeline.js

@@ -46,7 +46,7 @@ A pipeline is an ES module evaluated in a sandboxed QuickJS VM. The file must en
 | `env`    | no       | `string[]`              | Environment names the script may read.             |
 | `secrets`| no       | `string[]`              | Credential names the script may reference.         |
 
-The runtime is embedded in orno. Import from `"orno"` or use a relative specifier such as `./lib/prompts.js`. Relative imports resolve from the importing module, must end in `.js` or `.mjs`, and must stay under the entry script's directory after symlink resolution. Use [`file.json()`](#orno-module) to read adjacent JSON data. Package imports, `node:` builtins, URLs, absolute paths and other file extensions are rejected with a message naming the importer and specifier.
+The runtime is embedded in orno. Import from `"orno"` or use a relative specifier such as `./lib/prompts.js`. Relative imports resolve from the importing module, must end in `.js` or `.mjs`, and must stay under the entry script's directory after symlink resolution. Use [`file.json()`](#orno-module) to read adjacent JSON data. Package imports, `node:` builtins, URLs, absolute paths and other file extensions cause a module load error.
 
 ### env
 
@@ -54,7 +54,7 @@ The runtime is embedded in orno. Import from `"orno"` or use a relative specifie
 export const env = ["TICKET"];
 ```
 
-Names must match `[A-Za-z_][A-Za-z0-9_]*`, appear once, and not also appear in `secrets`. The module is rejected otherwise (`export `env` is invalid: ...`).
+Names must match `[A-Za-z_][A-Za-z0-9_]*`, appear once, and not also appear in `secrets`. Violations cause a module load error.
 
 `ctx.env` holds exactly these names, in both `plan()` and `run()`. Reading any other property throws `ReferenceError: env var `X` is not declared in `export const env``. A declared name with no value stops the run before `plan()` is called.
 
@@ -64,7 +64,7 @@ Values come from, lowest to highest precedence:
 2. `--env-file` files, later files over earlier ones.
 3. `-e KEY=VAL` flags, last flag wins.
 
-A `-e` flag for an undeclared name is an error. An env-file key that is not declared is ignored with a warning on stderr. Env values are not secret: they appear in events and recordings. See [CLI](cli.md#orno-run) for the flags.
+A `-e` flag for an undeclared name is an error. An env-file key that is not declared is ignored with a warning on stderr. Use `secrets` for credentials. Recordings store admitted declared environment values, as described in [Recording, replay and resume](#recording-replay-and-resume). See [CLI](cli.md#orno-run) for the flags.
 
 Commands do not inherit `ctx.env`. A child sees only `PATH`, `HOME`, `USER`, `TMPDIR`, `LANG`, `LC_ALL` and `TERM` from orno's environment, plus the command's own `env`. Pass a value on explicitly with `env: { TICKET: ctx.env.TICKET }`.
 
@@ -80,9 +80,9 @@ export const secrets = ["GATEWAY_TOKEN"];
 
 Same name rules as `env`. Secret values come from the process environment, then `--secrets-file` (later files win). Any `--env-file` entry whose name is declared here is routed to secrets. `-e` refuses a secret name, because argv leaks into shell history. If a referenced secret has no value, the run fails to start: `secret `X` has no value; set it in the process environment or pass it with `--secrets-file``.
 
-`secret(name)` returns the frozen handle `{ "$secret": name }`. JS never sees the value. orno swaps handles for values after `plan()` and redacts the values (`***`) from events, logs, recordings and `run()`'s output.
+`secret(name)` returns the frozen handle `{ "$secret": name }`. JS never sees the value. Orno resolves handles after `plan()` and redacts known secret values in protected output. See [Privacy limits](middleware.md#privacy-limits) for coverage.
 
-A handle is accepted only in these fields. Anywhere else the schema check fails and says where handles go.
+A handle is accepted only in these fields. A handle elsewhere causes plan validation to fail.
 
 | Field                          | Example                                   |
 | ------------------------------ | ----------------------------------------- |
@@ -98,7 +98,7 @@ Provider API keys (`OPENAI_API_KEY` and so on) are separate: see [environment va
 
 ## plan()
 
-`plan(ctx)` runs once, synchronously. It must return a JSON-serializable object. A promise (`plan() must be synchronous but returned a promise`), `undefined`, or a non-JSON value is an error. The result is checked against the spec schema first, so unknown fields are rejected and errors carry a field path (`agents.triage.policy.max_iterations`), then secret handles are checked, then the semantic checks below run. Every problem found is reported at once as `N errors:` with one bullet each.
+`plan(ctx)` runs once, synchronously. It must return a JSON-serializable object. A promise, `undefined`, or a non-JSON value is an error. Orno checks the spec schema, secret handles, and semantic constraints. The CLI reports the failure category for module load and plan evaluation errors. For invalid specs, it prints a generic validation error and points to `orno schema`.
 
 ### PlanCtx
 
@@ -122,7 +122,7 @@ The generated TypeScript declarations name this type `PlanContext`.
 | `git`         | no       | object                          | [git](#git)                |
 | `middleware`  | no       | object                          | [Middleware defaults](middleware.md) |
 
-Every object in the spec rejects unknown keys. `orno plan x.js` prints the validated spec with defaults filled in and secrets as handles. `orno schema` prints its JSON Schema and `orno types` its TypeScript declarations (see [Editor support](#editor-support)).
+Spec objects reject unknown fields. `orno plan x.js` prints a [masked inspection](cli.md#orno-plan) with defaults filled in and secret handles kept as references. `orno schema` prints the spec's JSON Schema and `orno types` its TypeScript declarations (see [Editor support](#editor-support)).
 
 ### budget
 
@@ -136,8 +136,6 @@ Run-level limits. A breach ends the run: see [Run budget](#run-budget).
 | `max_total_tokens` | no       | integer | greater than 0 when set     | Tokens across every agent call.                      |
 | `max_cost_usd`     | no       | number  | finite, greater than 0      | USD across every agent call. Every agent needs a `price`. |
 
-Errors read `budget.max_agent_calls must be greater than zero` or `budget.max_cost_usd is set but agents.<name> has no `price``.
-
 ### agents
 
 `agents.<name>` configures one agent, called as `ctx.agent.<name>(...)` and delegated to as `subagent.<name>`. `policy` is required, and so are `model` and `provider`.
@@ -145,7 +143,7 @@ Errors read `budget.max_agent_calls must be greater than zero` or `budget.max_co
 | Field           | Required | Type                         | Default | Meaning                                                                 |
 | --------------- | -------- | ---------------------------- | ------- | ----------------------------------------------------------------------- |
 | `model`         | yes      | string                       |         | Provider-side model id. For `openrouter` it is the route (`openai/gpt-5`). |
-| `provider`      | yes      | string                       |         | `openai`, `anthropic`, `ollama` or `openrouter`. Checked when the run starts, not by `validate`: anything else is a config error `unknown provider`. |
+| `provider`      | yes      | string                       |         | `openai`, `anthropic`, `ollama` or `openrouter`. Validated with the spec. |
 | `effort`        | no       | [Reasoning effort](#effort) or `null` | omitted | Requested reasoning effort for this agent.                        |
 | `system`        | no       | string                       | none    | System prompt.                                                          |
 | `allowed_tools` | no       | string[]                     | `[]`    | The tool allowlist, below. Empty means no tools.                        |
@@ -662,7 +660,9 @@ Script behavior depends on its declared inputs, local modules and data files, an
 
 `orno run x.js --record run.ndjson` writes one NDJSON line per finished call, as it ends, so a killed run leaves a usable file. It creates the file with mode 0600 and fails if it exists. The header holds the format version, the script path and its BLAKE3 hash, the run id, the clock `Date` read, and the declared `env`. Per call, a line holds the node id, a request hash, how the promise settled, the tokens and cost charged, the failure, and every event the call emitted. MCP lifecycle events go in as run-level lines.
 
-The request hash covers the call's payload and the agent or command entry from `plan()` (secrets as handles), so a changed prompt, model, effort, system prompt or argv is a different request. An agent call's hash also covers the effort settings of its reachable subagents. Replay prefers the entry with the same node ID and request hash. Otherwise it uses the earliest unused entry with the same hash and re-stamps its events with the current call's ID.
+The request hash covers the call's payload and the agent or command entry from `plan()` (secrets as handles), including model, effort, system prompt and argv where applicable. Agent calls include the effort settings of reachable subagents. When input admission prepares a protected prompt, the hash uses that prompt. Privacy refusals of input or call identity cannot reuse the corresponding live result.
+
+Strict offline replay uses recorded start positions when a configured tape has complete ordering data. At each start it requires the request hash of that recorded call. Resume and tapes without usable ordering data use call blocks. They prefer a reply with the same node ID and request hash, then the earliest unused reply with the same hash. If the current ID and hash match an entry without a reply, that is a miss. A reply found under another ID has its events re-stamped with the current call ID.
 
 For record and resume, Orno checks declared environment values as supplied. If existing secret redaction or active privacy rules would change or block a value, admission fails before tape writes, events, or tool effects. The original environment drives `plan()`. Recorded call settlements and events have already passed their applicable privacy and secret checks.
 
@@ -672,7 +672,7 @@ For record and resume, Orno checks declared environment values as supplied. If e
 
 Configured recordings carry a `policy_digest` for effective middleware and algorithm versions, including reachable child overrides. Replay and resume require a matching digest before emitting tape events or starting live resources. A legacy header without a digest is compatible with all controls off. A policy mismatch also stops a resume that would otherwise go live on a changed call.
 
-Replay preserves the clock and random sequence, but concurrent tasks can consume that sequence in a different order. Node events can be re-stamped with new IDs, event timestamps and global ordering can differ, and replay omits `run_finished.kept_worktrees`. The pipeline computes its output again from the recorded call results and the files it loads.
+Replay preserves the clock and random sequence. Call-block replay can change the interleaving of concurrent calls and how they consume the random sequence. Ordered replay follows the recorded call starts, events, and finishes. Event timestamps can differ, and replay omits `run_finished.kept_worktrees`. The pipeline computes its output again from recorded call results and the files it loads.
 
 `orno run x.js --resume run.ndjson` answers calls from the file while each call finds an entry, then goes live. It reuses the recorded run id and clock. The first miss is decided in call order:
 
@@ -682,7 +682,7 @@ Replay preserves the clock and random sequence, but concurrent tasks can consume
 
 Under `Promise.all`, if a killed run left calls 1 and 3 finished but not 2, resuming runs 2 and 3 again.
 
-Add `--record` to a resumed run to save the combined run: the replayed prefix followed by the live tail. Replayed calls are not concurrent: each call's events come out as one block, in call order, and spend the recorded tokens and cost against the run budget. A fan-out replay therefore has the same events per call as the recording, and the same global order only if the calls ran one at a time or did not overlap.
+Add `--record` to a resumed run to save the replayed prefix and live tail. Resume publishes each replayed call as one block in call order. Replay and resume charge recorded tokens and cost against the run budget.
 
 ## Editor support
 
