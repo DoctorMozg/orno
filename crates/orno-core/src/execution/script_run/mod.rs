@@ -29,7 +29,7 @@ use crate::events::{
     truncate_excerpt, truncate_tail,
 };
 use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::Boundary;
+use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 use crate::node::NodeRegistry;
 use crate::node::worktree::with_worktree_privacy;
 use crate::pipeline::PipelineSpec;
@@ -689,12 +689,19 @@ impl<'a> Driver<'a> {
         policy: &ResolvedMiddleware,
         ordered_node: Option<&str>,
     ) -> bool {
-        ((policy.pii.is_some() || !self.env.redactor.is_noop())
-            && !self.env.redactor.protect_json(
-                &mut json!({ "name": call.name, "node_id": node_id }),
-                policy,
+        let blocked = |value: &str| {
+            if policy.pii.is_none() {
+                return self.env.redactor.redact(value) != value;
+            }
+            let decision = privacy::apply(
+                Payload::Text(&mut value.to_owned()),
                 Boundary::Identity,
-            ))
+                policy,
+                Some(&self.env.redactor),
+            );
+            matches!(decision.disposition, Disposition::Blocked(_))
+        };
+        [call.name.as_str(), node_id].into_iter().any(blocked)
             || self.replay.as_ref().is_some_and(|tape| match ordered_node {
                 Some(recorded) => tape.has_identity_refusal(recorded),
                 None => tape.has_identity_refusal(&call.identity_refusal_id()),

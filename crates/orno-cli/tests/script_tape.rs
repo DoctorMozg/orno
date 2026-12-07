@@ -228,6 +228,29 @@ fn private_host_call_blocks_declared_identity_before_dispatch_and_replays_refusa
 
 #[cfg(unix)]
 #[test]
+fn host_identity_checks_do_not_apply_unrelated_json_field_rules() {
+    let fixture = Fixture::from_source(&HOST_IDENTITY_SCRIPT.replace(
+        "POLICY",
+        r#"{ fields: [{ id: "name", pointer: "/name", action: "redact" }] }"#,
+    ));
+    let result = orno()
+        .current_dir(fixture.dir.path())
+        .args(["run", &fixture.script()])
+        .assert()
+        .success();
+    let events = stream(&result.get_output().stdout);
+    assert_eq!(
+        events.last().unwrap()["event"]["output"],
+        serde_json::json!([true, true])
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.file("effects.txt")).unwrap(),
+        "firstsecond"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn host_identity_refused_by_a_resolved_secret_replays_without_the_secret() {
     let fixture = Fixture::from_source(
         r#"
@@ -267,6 +290,59 @@ export async function run(ctx) {
         .success();
     assert_eq!(stream(&replay.get_output().stdout), original);
     assert!(!String::from_utf8_lossy(&replay.get_output().stderr).contains("placeholder-token"));
+}
+
+#[test]
+fn configured_tape_from_previous_privacy_boundary_is_refused() {
+    // Recorded with boundary_version 1 for this fixture's resolved policy.
+    const V1_POLICY: &str = "2be8ada001652362cf42be5348761ab08c620342d16c947cce1d1f87476a89f4";
+    let fixture = Fixture::from_source(
+        r#"
+export function plan() {
+  return {
+    budget: { max_agent_calls: 1, max_cmd_calls: 1, timeout_secs: 15 },
+    middleware: { pii: {} },
+    commands: { echo: { argv: ["echo"] } },
+  };
+}
+export async function run(ctx) { return (await ctx.cmd.echo(["hello"])).stdout; }
+"#,
+    );
+    let current = fixture.file("current.ndjson");
+    orno()
+        .args(["run", &fixture.script(), "--record", &current])
+        .assert()
+        .success();
+    orno().args(["replay", &current]).assert().success();
+    let recording = std::fs::read_to_string(&current).expect("read current tape");
+    let (header, entries) = recording.split_once('\n').expect("split tape header");
+    let mut header: Value = serde_json::from_str(header).expect("decode current header");
+    header["policy_digest"] = Value::String(V1_POLICY.to_owned());
+    let old = fixture.file("old-boundary.ndjson");
+    let old_recording = format!("{header}\n{entries}");
+    std::fs::write(&old, &old_recording).expect("write old boundary header");
+    let destination = fixture.file("refused.ndjson");
+    orno()
+        .args(["replay", &old])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("policy"));
+    orno()
+        .args([
+            "run",
+            &fixture.script(),
+            "--resume",
+            &old,
+            "--record",
+            &destination,
+        ])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("policy"));
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), old_recording);
+    assert!(!std::path::Path::new(&destination).exists());
 }
 
 #[test]

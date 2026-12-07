@@ -155,7 +155,9 @@ impl TapeHeader {
         }
 
         let declarations = json!({
-            "boundary_version": 1,
+            // Old tapes may contain results from before host identity and
+            // process stream completeness were enforced.
+            "boundary_version": 2,
             "privacy_algorithm": privacy::ALGORITHM_VERSION,
             "defaults": defaults,
             "agents": agents,
