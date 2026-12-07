@@ -348,7 +348,8 @@ jobs:
   publish-pypi:
     name: Publish Python wheels to PyPI
     needs: package-pypi
-    if: ${{ vars.PYPI_PUBLISH_ENABLED == 'true' }}
+    # A recovery run skips the GitHub Release jobs but must pass the wheel matrix.
+    if: ${{ !cancelled() && needs.package-pypi.result == 'success' && vars.PYPI_PUBLISH_ENABLED == 'true' }}
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
