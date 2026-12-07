@@ -261,9 +261,26 @@ Emitted when a tool call is denied by the policy gate (mutation/network/context-
   "run_id": "run_...",
   "node_id": "review#1",
   "tool_name": "Bash",
-  "reason": "allow_mutations is false"
+  "reason": "allow_mutations=false"
 }
 ```
+
+`reason` is one of these strings (`<scheme>`, `<host>` and `<ip>` are filled in from the request):
+
+| Cause | `reason` |
+| --- | --- |
+| Tool mutates, `allow_mutations` is off | `allow_mutations=false` |
+| Tool uses the network, `allow_network` is off | `allow_network=false` |
+| `SetState`, `allow_context_writes` is off | `allow_context_writes=false` |
+| URL scheme other than http/https | `` scheme `<scheme>` not permitted; only http and https are allowed `` |
+| Literal IP that is not public | `` IP `<ip>` is not a routable public address `` |
+| Host matches `blocked_domains` | `` blocked_domains contains `<host>` `` |
+| Host missing from a non-empty `allowed_domains` | `` allowed_domains does not contain `<host>` `` |
+| Host resolves to a non-public IP | `` host `<host>` resolved to blocked IP `<ip>` `` |
+| DNS lookup failed (host not allowlisted) | `` DNS resolution failed for host `<host>`: <error> `` |
+| Any network reason that redaction emptied | `network policy` |
+
+Network reasons pass through the redactor and PII middleware first. Treat the strings as human-readable; they are not a stable API.
 
 Non-terminal. The loop continues with the denial fed back to the model. Always paired with a `tool_call_recorded` carrying the same denial string.
 
