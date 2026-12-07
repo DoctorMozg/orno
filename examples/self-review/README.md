@@ -10,10 +10,9 @@ budget. A truncated diff ends with a `[diff truncated: ...]` line, and the
 agent `Read`s the files it could not see and marks the review as partial.
 When the PR has no changes against its base, the workflow skips the review.
 
-This example backs the `dogfood-self-review` GitHub Actions workflow under
-`.github/workflows/dogfood-self-review.yml`. Of the two, the workflow is the
-canonical runtime, and this directory is the source of truth for the rubric and
-the pipeline shape.
+The `dogfood-self-review` workflow used to run this pipeline and now runs
+[`branch-review/`](../branch-review/), its multi-lens successor. This example
+stays as the smallest working shape of a trusted-checkout review.
 
 ## Surface exercised
 
@@ -86,9 +85,10 @@ genuinely want the comment.
 
 ## Trust model
 
-The workflow runs on `pull_request` events. Its pipeline file and rubric
-come from the trusted-master clone, never from the PR head, and the orno
-binary is installed from a pinned action release, never built from the PR
+Run it the way the dogfood workflow runs `branch-review`: on
+`pull_request` events, with the pipeline file and rubric taken from a
+trusted-master clone, never from the PR head, and the orno
+binary installed from a pinned action release, never built from the PR
 commit. Tools for the reviewer agent are limited to `Read`, with mutations
 and network denied.
 
@@ -111,5 +111,6 @@ to fork PRs anyway, but the explicit guard makes the boundary visible.
   secret lifecycle this example builds on.
 - [`examples/pr-review/`](../pr-review/): the larger multi-agent variant
   with security/performance/docs lens subagents.
-- [`.github/workflows/dogfood-self-review.yml`](../../.github/workflows/dogfood-self-review.yml):
-  the workflow that runs this pipeline on every internal PR.
+- [`examples/branch-review/`](../branch-review/): six lenses, a blind wave on
+  three model families and design questions; the pipeline the dogfood workflow
+  runs.
