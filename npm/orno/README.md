@@ -1,0 +1,126 @@
+# Orno for Node.js
+
+Install `@doctormozg/orno` to use the Orno CLI and run pipelines from a Node.js application.
+
+The [full SDK example](https://github.com/DoctorMozg/orno/blob/master/examples/sdk-pipelines.md) covers a disposable Git
+workflow with parallel worktrees, a verified merge, command options, secrets,
+events, and optional agent and MCP calls.
+
+```sh
+npm install @doctormozg/orno
+npx orno --version
+```
+
+```js
+import * as orno from "@doctormozg/orno";
+
+const name = "Orno";
+const { output } = await orno.run(
+  () => ({
+    budget: { max_agent_calls: 1, timeout_secs: 30 },
+    commands: {
+      greet: {
+        argv: [process.execPath, "-e", "console.log('Hello, ' + process.argv[1])"],
+      },
+    },
+  }),
+  async (ctx) => {
+    const greeting = await ctx.cmd.greet([name]);
+    if (!greeting.ok) throw new Error(greeting.stderr);
+    return { greeting: greeting.stdout.trim() };
+  },
+);
+```
+
+The same example works in TypeScript. Orno infers the declared command and agent
+names for `ctx` and the callback's result type for `output`. The package also
+exports the types for separately declared callbacks. Use `satisfies PlanSpec`
+to check the plan while preserving its literal names.
+
+```ts
+import { run, type PlanContext, type PlanSpec, type RunContext } from "@doctormozg/orno";
+
+const plan = (_ctx: PlanContext) => ({
+  budget: { max_agent_calls: 1, timeout_secs: 30 },
+  commands: {
+    greet: {
+      argv: [process.execPath, "-e", "console.log('Hello, ' + process.argv[1])"],
+    },
+  },
+}) satisfies PlanSpec;
+
+const greet = async (ctx: RunContext<ReturnType<typeof plan>>): Promise<{ greeting: string }> => {
+  const result = await ctx.cmd.greet(["Orno"]);
+  if (!result.ok) throw new Error(result.stderr);
+  return { greeting: result.stdout.trim() };
+};
+
+const { output } = await run(plan, greet);
+```
+
+`plan` must return a plan object synchronously. The second callback can be
+asynchronous and may return a JSON value or omit its output. Both callbacks
+execute in your application with ordinary Node.js permissions. Orno validates
+the plan and applies the configured policies and budgets to calls made through
+`ctx`. The SDK returns your callback's value as `output`. The
+`run_finished` event contains Orno's redacted copy.
+
+The optional third argument accepts `cwd` for the worker's directory,
+`env` for pipeline data available through `ctx.env`, `secrets` for declared
+secret names, `signal` to cancel the run, and `onEvent` for structured events.
+
+Use `workerEnv` to give the worker a specific process environment. Pass
+`{}` to start without inherited application variables. Include variables
+the worker needs, such as `PATH` for commands or credentials for the
+selected provider. On Windows, Node may supply OS variables such as
+`SystemRoot`. Orno resolves `orno.secret(name)` against the worker
+environment. Your Node callbacks use the application's environment.
+
+When Orno reports a structured run failure, the SDK throws an `OrnoError`
+with `kind` and `details`. A run that exceeds its wall-clock budget has kind
+`budget_exceeded` and `details.budget_kind` of `wall_clock`.
+
+## Middleware
+
+Set `middleware` in `PlanSpec` to configure defaults. An agent inherits any
+setting it omits. Its own settings object replaces the default for that
+control, and `false` disables the control for that agent.
+
+```ts
+import { isReportedUsage, run, type PlanSpec } from "@doctormozg/orno";
+
+const plan = () => ({
+  budget: { max_agent_calls: 1, timeout_secs: 30 },
+  middleware: {
+    pii: { recognizers: [{ id: "email", kind: "email", action: "redact" }] },
+    cache_telemetry: {},
+  },
+}) satisfies PlanSpec;
+
+await run(plan, () => ({ contact: "demo@example.test" }), {
+  onEvent({ event }) {
+    if (event.type === "run_finished" && event.ok === true) {
+      console.log(event.output); // { contact: "[REDACTED:EMAIL]" }
+    }
+    if (event.type === "llm_response_received" && isReportedUsage(event.reported_usage)) {
+      console.log(event.reported_usage.cache_read_tokens);
+    }
+  },
+});
+```
+
+Privacy policy applies to supported Orno model, tool, command, event, and
+settlement boundaries. The SDK keeps the local callback's original return
+value and type in `RunResult.output`. Use `run_finished.output` when logging
+the worker's protected copy. Cache telemetry appears on supported model
+responses and is separate from normalized billing and budget usage.
+See the [middleware reference](https://github.com/DoctorMozg/orno/blob/master/docs/reference/middleware.md)
+for all controls and their boundaries.
+
+The CLI continues to run standalone pipeline files. Recording and replay of
+those files are available through the CLI.
+
+The package uses ES modules and supports Node.js 18.19 and later. It includes
+binary dependencies for Linux x64 with glibc, macOS ARM64, and Windows x64.
+The types require TypeScript 5.4 or later. Set `ORNO_BINARY` to use a matching
+local build.

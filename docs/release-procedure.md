@@ -5,7 +5,7 @@ This page is the operator-facing checklist for cutting an orno release. The rele
 ## Prerequisites
 
 - Local clone is on `master`, fully up to date.
-- All seven CI gates green on the head commit (`fmt`, `clippy`, `test`, `deny`, `machete`, `typos`, `doc`).
+- CI is green on the head commit, including the npm and Python SDK middleware tests.
 - `CHANGELOG.md` updated with the new version block, including any entries under a `### Security` heading for advisory-grade fixes.
 - You have push rights to tags on `DoctorMozg/orno`.
 
@@ -18,7 +18,7 @@ This page is the operator-facing checklist for cutting an orno release. The rele
    git push origin v<X.Y.Z>
    ```
    Pre-release? Use `v<X.Y.Z>-rc.1` (or similar `-` suffix). The release workflow auto-detects pre-releases via `contains(github.ref, '-')`.
-   The tag must equal `workspace.package.version` in the root `Cargo.toml`; the workflow fails otherwise. Also bump the pinned version in the README install command and examples to the new tag.
+   Match the tag to `workspace.package.version` in the root `Cargo.toml`. Use that same version in `npm/orno/package.json`, its three optional dependencies, and the npm lockfile. Also bump the pinned version in the README install command and examples to the new tag.
 3. **Wait for the draft release.** The `release` workflow creates the GitHub Release as a **draft** first, then runs the `upload-assets` matrix. If any platform build fails, `fail-fast: true` aborts the rest and the draft stays in place for you to triage. **Do not retry by re-tagging** — fix the source, delete the draft, retag.
 4. **Verify all assets attached.** On the draft release page, confirm:
    - `orno-v<X.Y.Z>-x86_64-unknown-linux-gnu.tar.gz` (+ `.sha256`)
@@ -26,6 +26,24 @@ This page is the operator-facing checklist for cutting an orno release. The rele
    - `orno-v<X.Y.Z>-x86_64-pc-windows-msvc.zip` (+ `.sha256`)
    Six files total. Anything missing means the matrix didn't complete — investigate before continuing.
 5. **Approve publication.** The `publish-release` job flips `draft: false` automatically once `upload-assets` reports green. There's no manual checkbox today, but the draft window is your verification step. If you spot a problem, delete the draft before the un-draft step lands.
+
+## Publish to npm
+
+After the GitHub Release goes live, `package-npm` verifies the checksums and packs those same binaries for npm. It installs the SDK and Linux binary package, checks the CLI version, and verifies email redaction in a command result through the SDK. The four tarballs are available in the `npm-tarballs` workflow artifact.
+
+For the first npm release, use an account with publishing rights in the `@doctormozg` scope. Download the verified tarballs and publish the three platform packages first, then `@doctormozg/orno`. Use `npm publish ./<tarball> --access public --tag latest` for a stable release and `--tag next` for a prerelease.
+
+For subsequent releases, configure GitHub Actions as a trusted publisher on all four packages. Use owner `DoctorMozg`, repository `orno`, workflow `release.yml`, and allow the `npm publish` action. Once configured, set the GitHub repository variable `NPM_PUBLISH_ENABLED` to `true`. [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/)
+
+The `publish-npm` job publishes the platform packages before the SDK. If a publish fails midway, rerun the failed job. It checks the tarball integrity of versions that are already on npm before continuing.
+
+## Publish to PyPI
+
+The `package-pypi` jobs verify each GitHub Release archive and build a wheel containing that executable and the Python SDK. Each job installs its wheel on the matching platform, checks the CLI version, and verifies email redaction in a command result through a Python callback. Linux uses the wheel tag reported by auditwheel for that executable. The Mac wheel uses the executable's deployment target, rounded up if it requires a minor or patch release. The Python package version comes from Cargo, with prereleases normalized to PEP 440. For example, `v2.1.0-rc.1` becomes `2.1.0rc1` on PyPI. [Platform tags](https://packaging.python.org/en/latest/specifications/platform-compatibility-tags/), [Version specifiers](https://packaging.python.org/en/latest/specifications/version-specifiers/)
+
+Before the first PyPI release, configure a pending Trusted Publisher for the project `orno`. Specify owner `DoctorMozg`, repository `orno`, workflow `release.yml`, and environment `pypi`. Set the GitHub repository variable `PYPI_PUBLISH_ENABLED` to `true` once you are ready to publish. The first successful upload creates the PyPI project. [PyPI pending publishers](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
+
+The `publish-pypi` job collects the wheels after all three native smoke tests pass. If the upload stops midway, rerun the publish job. It checks the checksums of wheels already on PyPI before uploading the missing ones. A release with publishing disabled still produces the wheel artifacts.
 
 ## Move the major tag (`@v0`, `@v1`, …)
 

@@ -15,10 +15,10 @@ Pipelines are JavaScript files, but you don't install Node to run them. The scri
 ## Install a release binary
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/DoctorMozg/orno/v2.0.0/install.sh | bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/DoctorMozg/orno/v2.2.0/install.sh | bash
 ```
 
-The script pulls `orno` from GitHub Releases into `${CARGO_HOME:-$HOME/.cargo}/bin`. Set `ORNO_INSTALL_DIR=/path/to/bin` to change the destination or `ORNO_VERSION=v2.0.0` to pin a version. Supported targets: `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc` (via Git Bash).
+The script pulls `orno` from GitHub Releases into `${CARGO_HOME:-$HOME/.cargo}/bin`. Set `ORNO_INSTALL_DIR=/path/to/bin` to change the destination or `ORNO_VERSION=v2.2.0` to pin a version. Supported targets: `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc` (via Git Bash).
 
 ## Install from crates.io
 
@@ -27,6 +27,18 @@ cargo install orno
 ```
 
 This builds the `orno` crate with Rust 1.95 or newer and puts the binary in `${CARGO_HOME:-$HOME/.cargo}/bin`. Use it on platforms without a release binary. Add `--version 2.0.0` to pin a version.
+
+## Install the Python or Node.js SDK
+
+```bash
+python -m pip install orno
+npm install @doctormozg/orno
+```
+
+The packages include the CLI and a callback API, with type definitions for
+plans, run contexts, and middleware. Use Python 3.11 or later, or Node.js 18.19
+or later. See the [SDK examples](../examples/sdk-pipelines.md) for the supported
+worker targets and a runnable pipeline for each language.
 
 ## Build from source
 

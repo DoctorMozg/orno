@@ -1,8 +1,9 @@
 # Middleware
 
 Orno has five built-in middleware controls. Each is off until a pipeline or an
-agent enables it. Configure them in the JavaScript value returned by
-[`plan()`](pipeline-js.md#plan).
+agent enables it. Configure them in the value returned by
+[`plan()`](pipeline-js.md#plan) or by the plan callback in either SDK.
+[Python and npm examples](../../examples/sdk-pipelines.md#configure-middleware).
 
 ## Policy resolution
 

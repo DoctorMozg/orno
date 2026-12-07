@@ -1,0 +1,45 @@
+{
+  "name": "@doctormozg/orno",
+  "version": "2.2.0",
+  "description": "Run Orno pipelines from JavaScript or TypeScript",
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DoctorMozg/orno.git",
+    "directory": "npm/orno"
+  },
+  "files": ["dist", "LICENSE"],
+  "bin": {
+    "orno": "./dist/cli.js"
+  },
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=18.19"
+  },
+  "scripts": {
+    "build": "node scripts/generate-types.mjs && tsc --project tsconfig.json",
+    "build:examples": "npm run build && tsc --project examples/tsconfig.json",
+    "test": "npm run build && npm run typecheck && node --test test/run.test.mjs",
+    "test:middleware": "node --test test/middleware.test.mjs",
+    "typecheck": "tsc --project tsconfig.test.json"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "optionalDependencies": {
+    "@doctormozg/orno-darwin-arm64": "2.2.0",
+    "@doctormozg/orno-linux-x64": "2.2.0",
+    "@doctormozg/orno-win32-x64": "2.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "18.19.130",
+    "typescript": "5.9.3"
+  }
+}

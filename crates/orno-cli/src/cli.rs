@@ -32,6 +32,10 @@ pub struct EnvArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// Private worker protocol for SDK clients.
+    #[command(hide = true)]
+    SdkRun,
+
     /// Execute a JS pipeline: a `.js` / `.mjs` file with `plan()` and `run()`.
     Run {
         /// Path to the pipeline file (`.js` or `.mjs`).

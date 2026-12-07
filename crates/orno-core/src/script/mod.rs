@@ -28,7 +28,7 @@ use crate::pipeline::PipelineSpec;
 use host::ConsolePolicy;
 use jail::PipelineDir;
 pub(crate) use run::Thrown;
-pub use run::{HostCall, HostKind, RunParams, ScriptEvent, ScriptRun};
+pub use run::{CallRequest, ExternalReply, HostCall, HostKind, RunParams, ScriptEvent, ScriptRun};
 use run::{Reply, RunLink, RunRequest};
 
 /// Bounds on a script. Wall-clock and memory limits are the only thing
@@ -221,12 +221,11 @@ impl ScriptVm {
         requests
             .send(Request::Run(Box::new(RunRequest { params, link })))
             .map_err(|_| ScriptError::VmUnavailable)?;
-        Ok(ScriptRun {
-            events: receiver,
-            requests: requests.clone(),
-            cancel: Arc::clone(&self.cancel),
-            finished: false,
-        })
+        Ok(ScriptRun::vm(
+            receiver,
+            requests.clone(),
+            Arc::clone(&self.cancel),
+        ))
     }
 
     /// Ask the running script to stop at its next interrupt check.

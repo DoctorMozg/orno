@@ -24,6 +24,8 @@ once the first tagged release ships.
     boundaries.
   - `cache_telemetry` exposes supported provider cache observations on response
     events. Billing and budget accounting still use normalized provider usage.
+- Typed [Python and npm SDKs](examples/sdk-pipelines.md) with callback-driven
+  pipelines, middleware, native binaries, and async events.
 - JSON Schema helpers in the JavaScript `orno` module for building structured
   agent output schemas.
 - Per-agent [reasoning effort](docs/reference/pipeline-js.md#effort) on

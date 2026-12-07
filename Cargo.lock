@@ -1767,6 +1767,7 @@ dependencies = [
  "insta",
  "orno-core",
  "predicates",
+ "serde",
  "serde_json",
  "tempfile",
  "time",
