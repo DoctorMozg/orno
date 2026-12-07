@@ -2,9 +2,8 @@
 
 All notable changes to orno are recorded here. From 2.3.0, each release lists
 one line per change under Features, Improvements, Changes, Fixes and Breaking
-changes, with a link to its PR. Earlier releases keep the
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) headings. The project
-adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+changes, with a link to its PR. Earlier releases keep their original headings.
+The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## 2.3.0 - 2026-12-07
 

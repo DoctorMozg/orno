@@ -18,7 +18,7 @@ One bad prompt and an agent loop in CI will burn a weekend of tokens, hit endpoi
 - **The contract is data.** `plan()` returns the limits as a plain object, orno validates it before anything runs and enforces it at runtime. No policy library to keep in sync, and no place for the script to quietly disable the limits.
 - **One binary, one JS file.** There's no server, database or scheduler to babysit. Drop the binary on a runner and call it.
 - **Two streams, no parser.** NDJSON events go to stdout and tracing JSON to stderr. Pipe stdout into `jq`, Splunk, or Datadog as-is. The streams never cross.
-- **A GitHub Action you pin like any other.** Put `DoctorMozg/orno@v2.0.0` in the workflow, add a secrets file alongside, done.
+- **A GitHub Action you pin like any other.** Put `DoctorMozg/orno@v2.3.0` in the workflow, add a secrets file alongside, done.
 
 ## The five strictness dimensions
 
@@ -69,7 +69,7 @@ an `orno` binary on `PATH`, for example one built with `cargo install orno`. [Ru
 Run an orno pipeline from a workflow without bringing your own binary:
 
 ```yaml
-- uses: DoctorMozg/orno@v2.0.0
+- uses: DoctorMozg/orno@v2.3.0
   with:
     pipeline: examples/hello/pipeline.js
     command: run                # run | plan | validate | replay (default: run)
