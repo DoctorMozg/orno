@@ -282,8 +282,8 @@ pub enum MergeError {
 
 /// Agent-loop errors surfaced from [`crate::agent::Agent::run`]. Carries
 /// the variants enforced by the strictness contract: `InvalidPolicy`,
-/// `IterationLimitExceeded`, `UnknownToolCalled`, `BudgetExceeded`,
-/// `OutputSchemaViolation`, and `ParseFailed`.
+/// `IterationLimitExceeded`, `UnknownToolCalled`, `UnregisteredTool`,
+/// `BudgetExceeded`, `OutputSchemaViolation`, and `ParseFailed`.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum AgentError {
@@ -298,10 +298,15 @@ pub enum AgentError {
     #[error("agent exceeded max_iterations ({max})")]
     IterationLimitExceeded { max: u32 },
 
-    /// The LLM called a tool not listed in `allowed_tools` or not
-    /// registered in the executor's handler map.
+    /// The LLM called a tool not listed in `allowed_tools`. Reported as
+    /// `NodeFailure::ToolDenied` with `reason_code: not_listed`.
     #[error("agent called unknown tool `{name}`")]
     UnknownToolCalled { name: String },
+
+    /// `allowed_tools` names a tool no handler is registered for: a
+    /// configuration error raised before any LLM call.
+    #[error("allowed_tools names `{name}`, but no handler is registered for it")]
+    UnregisteredTool { name: String },
 
     /// A running budget dimension was exceeded. `kind` is from
     /// `crate::events::BudgetKind` so the wire format shares the
@@ -525,7 +530,10 @@ pub enum ToolError {
     /// terminates the loop). Returned, e.g., by the file-handler
     /// root-jail when the requested path escapes the configured roots.
     #[error("tool access denied: {reason}")]
-    Denied { reason: String },
+    Denied {
+        code: crate::events::ToolDenialCode,
+        reason: String,
+    },
 }
 
 impl ToolError {

@@ -211,11 +211,9 @@ fn assert_authorization(case: Case) {
     assert!(
         denied.events.iter().any(|event| {
             event["type"] == "node_finished"
-                && event["failure"]["kind"] == "executor_error"
-                && event["failure"]["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("unknown tool `Write`")
+                && event["failure"]["kind"] == "tool_denied"
+                && event["failure"]["tool_name"] == "Write"
+                && event["failure"]["reason_code"] == "not_listed"
         }),
         "{case:?}: missing authorization failure"
     );

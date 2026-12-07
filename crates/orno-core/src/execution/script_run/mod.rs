@@ -781,7 +781,13 @@ impl<'a> Driver<'a> {
         }
         match output.js {
             Ok(value) => call.resolve(&value),
-            Err(detail) => call.reject(&detail),
+            Err(mut detail) => {
+                // Added after recording, so replay attaches it the same way.
+                if let Some(map) = detail.as_object_mut() {
+                    map.insert("node_id".into(), Value::String(running.node_id.clone()));
+                }
+                call.reject(&detail);
+            },
         }
         None
     }

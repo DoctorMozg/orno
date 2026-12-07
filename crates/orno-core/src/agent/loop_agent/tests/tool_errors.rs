@@ -106,7 +106,7 @@ async fn recoverable_tool_error_is_fed_back_and_the_loop_continues(
 }
 
 #[rstest]
-#[case::denied(|| ToolError::Denied { reason: "outside root".into() })]
+#[case::denied(|| ToolError::Denied { code: crate::events::ToolDenialCode::OutsideRoots, reason: "outside root".into() })]
 #[case::state_too_large(|| ToolError::StateTooLarge { name: "FailingTool".into(), bytes: 9, cap: 1 })]
 #[case::internal_invocation(|| ToolError::Invocation {
     name: "FailingTool".into(),

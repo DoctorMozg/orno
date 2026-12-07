@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 pub use event::{CallMetadata, Event, MergeStatus};
-pub use failure::{BudgetKind, LlmFailure, NodeFailure, RunFailure};
+pub use failure::{BudgetKind, LlmFailure, NodeFailure, RunFailure, ToolDenialCode};
 pub use in_memory_sink::InMemorySink;
 pub use redactor::Redactor;
 pub use sink::EventSink;
@@ -56,10 +56,15 @@ impl EventEnvelope {
     #[must_use]
     pub fn new(seq: u64, event: Event) -> Self {
         let schema_version = match &event {
+            Event::ToolDenied { .. }
+            | Event::NodeFinished {
+                failure: Some(NodeFailure::ToolDenied { .. }),
+                ..
+            } => CURRENT_SCHEMA_VERSION,
             Event::NodeFinished {
                 failure: Some(NodeFailure::PrivacyBlocked | NodeFailure::ContextOverflow { .. }),
                 ..
-            } => CURRENT_SCHEMA_VERSION,
+            } => 8,
             _ => 7,
         };
         Self {
@@ -79,8 +84,10 @@ impl EventEnvelope {
 /// produced them. Version 7 added `Event::WorktreeCreated`,
 /// `RunFinished.kept_worktrees`, `BudgetKind::Worktrees`, `Event::MergeStep`
 /// and the node kinds `worktree` and `merge`. Version 8 adds middleware
-/// failure variants. Existing event shapes continue to use version 7.
-pub const CURRENT_SCHEMA_VERSION: u32 = 8;
+/// failure variants. Version 9 adds `reason_code` and `terminal` to
+/// `tool_denied` and `reason_code` to the `tool_denied` node failure.
+/// Existing event shapes continue to use version 7.
+pub const CURRENT_SCHEMA_VERSION: u32 = 9;
 
 /// Keep the head of a string on a UTF-8 boundary, suffixed with `"…"`
 /// when truncation occurred; the result, marker included, fits `max_bytes`.

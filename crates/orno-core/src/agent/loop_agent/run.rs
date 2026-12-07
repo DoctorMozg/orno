@@ -14,8 +14,9 @@ use crate::agent::output_schema::{
 };
 use crate::agent::{Agent, AgentOutput, AgentRequest, BudgetScope};
 use crate::error::{AgentError, LlmError};
+use crate::events::failure::NOT_LISTED_REASON;
 use crate::events::redactor::Keep;
-use crate::events::{BudgetKind, Event, LlmFailure};
+use crate::events::{BudgetKind, Event, LlmFailure, ToolDenialCode};
 use crate::llm::{LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall};
 use crate::middleware::budget::{self, ContextBudgetError};
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
@@ -25,7 +26,7 @@ use crate::tool::net_guard::DomainRules;
 use crate::tool::{StateHandle, ToolInvocation};
 
 use super::history::History;
-use super::policy::{ToolCall, ToolFeedback};
+use super::policy::{Denial, ToolCall, ToolFeedback};
 use super::{LoopAgent, SUBAGENT_PREFIX, wire_name};
 
 /// Per-call cap on tool output appended to the history when the policy
@@ -141,7 +142,7 @@ impl LoopAgent {
         // Fail up-front so the model never sees a schema it cannot call.
         for name in &req.allowed_tools {
             if self.find_handler(name).is_none() {
-                return Err(AgentError::UnknownToolCalled { name: name.clone() });
+                return Err(AgentError::UnregisteredTool { name: name.clone() });
             }
         }
 
@@ -616,8 +617,23 @@ impl LoopAgent {
         // `find_handler` searches every registered handler, so the
         // allowlist is enforced here.
         if !st.req.allowed_tools.iter().any(|n| n == tool_name) {
+            // The model chose this name, so it can carry private data.
+            self.apply_privacy(
+                &st.req.middleware,
+                Payload::Text(&mut tool_name.to_owned()),
+                Boundary::Identity,
+            )?;
+            self.record_denial(Denial {
+                run_id: st.run_id,
+                node_id: st.node_id,
+                declared: &self.config.redactor.redact(tool_name),
+                reason: NOT_LISTED_REASON,
+                code: ToolDenialCode::NotListed,
+                terminal: true,
+            })
+            .await;
             return Err(AgentError::UnknownToolCalled {
-                name: tool_call.fn_name.clone(),
+                name: tool_name.to_owned(),
             });
         }
 
@@ -814,11 +830,11 @@ impl LoopAgent {
         tool_call: &OrnoChatToolCall,
         parse_retry_spent: &mut bool,
     ) -> Result<ToolFeedback, AgentError> {
-        let handler =
-            self.find_handler(tool_name)
-                .ok_or_else(|| AgentError::UnknownToolCalled {
-                    name: tool_call.fn_name.clone(),
-                })?;
+        let handler = self
+            .find_handler(tool_name)
+            .ok_or_else(|| AgentError::UnregisteredTool {
+                name: tool_name.to_owned(),
+            })?;
         let inv = ToolInvocation {
             run_id: st.run_id,
             node_id: st.node_id,

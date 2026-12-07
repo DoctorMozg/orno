@@ -50,6 +50,65 @@ impl std::fmt::Display for BudgetKind {
     }
 }
 
+/// Why a tool call was refused, serialized as the `reason_code` string on
+/// `Event::ToolDenied` and `NodeFailure::ToolDenied`. Unlike the human
+/// `reason`, these names are a stable API. For `EffectDisallowed` the
+/// `reason` names the flag exactly: `allow_mutations=false`,
+/// `allow_network=false` or `allow_context_writes=false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ToolDenialCode {
+    /// The model called a tool that is not in `allowed_tools`.
+    NotListed,
+    /// `allow_mutations`, `allow_network` or `allow_context_writes` is off.
+    EffectDisallowed,
+    /// The host matches `blocked_domains`.
+    DomainBlocked,
+    /// The host is missing from a non-empty `allowed_domains`.
+    DomainNotAllowed,
+    /// The URL scheme is not http or https.
+    SchemeNotPermitted,
+    /// A literal or resolved IP is not a routable public address.
+    BlockedAddress,
+    /// DNS resolution failed for a host that is not allowlisted.
+    DnsFailed,
+    /// A path escapes the agent's `roots`, `..` included.
+    OutsideRoots,
+    /// A path is malformed or names something other than a regular file.
+    InvalidPath,
+    /// The handler refused to follow a symlink.
+    Symlink,
+    /// The tool needs `roots` and the agent has none.
+    NoRoots,
+    /// The `Bash` sandbox could not start.
+    SandboxUnavailable,
+    /// A subagent's roots are not inside its parent's roots.
+    SubagentRootEscape,
+}
+
+/// The human `reason` for a call to a tool missing from `allowed_tools`.
+pub(crate) const NOT_LISTED_REASON: &str = "tool is not listed in allowed_tools";
+
+impl ToolDenialCode {
+    /// Every variant, so docs and tests can enumerate the wire names.
+    pub const ALL: [Self; 13] = [
+        Self::NotListed,
+        Self::EffectDisallowed,
+        Self::DomainBlocked,
+        Self::DomainNotAllowed,
+        Self::SchemeNotPermitted,
+        Self::BlockedAddress,
+        Self::DnsFailed,
+        Self::OutsideRoots,
+        Self::InvalidPath,
+        Self::Symlink,
+        Self::NoRoots,
+        Self::SandboxUnavailable,
+        Self::SubagentRootEscape,
+    ];
+}
+
 /// Why a node finished with `ok: false`. Carried on
 /// `Event::NodeFinished` so downstream consumers see the cause without
 /// reconstructing it from stderr or `tracing` JSON. Agent strictness
@@ -99,12 +158,17 @@ pub enum NodeFailure {
     /// `NoExecutorRegistered { node_kind }` convention above. Emitted for
     /// `AgentError::BudgetExceeded`.
     BudgetExceeded { budget_kind: BudgetKind },
-    /// A tool returned the terminal `ToolError::Denied` (file-handler path
-    /// jail, Bash `cwd` outside the roots), ending the agent loop. Effect and
-    /// domain denials stay non-terminal: the model sees them as a tool result
-    /// and the stream carries `Event::ToolDenied`. `reason` is redacted and
-    /// head-truncated to the node output cap.
-    ToolDenied { tool_name: String, reason: String },
+    /// A tool refusal ended the agent loop: a tool missing from
+    /// `allowed_tools`, or a handler's terminal `ToolError::Denied` (path
+    /// jail, Bash `cwd` without roots, sandbox start, `WebFetch` URL check).
+    /// Effect and domain denials stay non-terminal and only appear as
+    /// `Event::ToolDenied`. `tool_name` is the declared name; `reason` is
+    /// redacted and head-truncated to the node output cap.
+    ToolDenied {
+        tool_name: String,
+        reason: String,
+        reason_code: ToolDenialCode,
+    },
     /// The agent's `output_schema` correction budget ran out without a
     /// valid `Respond` call. `errors` are the last attempt's violations,
     /// redacted and bounded. Emitted for `AgentError::OutputSchemaViolation`.
@@ -185,7 +249,9 @@ impl NodeFailure {
             Self::BudgetExceeded { budget_kind } => {
                 format!("the {budget_kind} budget was exceeded")
             },
-            Self::ToolDenied { tool_name, reason } => {
+            Self::ToolDenied {
+                tool_name, reason, ..
+            } => {
                 format!("tool `{tool_name}` was denied: {reason}")
             },
             Self::OutputSchemaViolation { errors } => {
