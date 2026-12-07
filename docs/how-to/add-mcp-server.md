@@ -172,7 +172,7 @@ Events show it: `mcp_server_starting`, `mcp_server_handshaked`, then per call `m
 | A server does not finish starting in time   | The same, with a `reason` naming the limit, such as ``MCP server `scanner` did not start within 30s (`startup_timeout_secs`)``, or `` (`budget.timeout_secs`)`` when the run's wall clock ran out first. |
 | A server crashes mid-run                    | An `mcp_server_crashed` event with the `reason`. The calling agent fails.                              |
 | A tool reports `isError: true`              | `mcp_tool_call_completed` with `ok: false`. The model gets `error: ...` and the loop continues.        |
-| A call gets no reply in `call_timeout_secs`, or the transport drops | `mcp_tool_call_completed` with `ok: false`. The call fails, and `run()` catches an `OrnoError` with `kind: "executor_error"`. |
+| A call gets no reply in `call_timeout_secs` (default 30), or the transport drops | `mcp_tool_call_completed` with `ok: false`. The agent call fails, and `run()` catches an `OrnoError` with `kind: "executor_error"`. A timeout's message says ``call_tool timed out after 30s; raise `call_timeout_secs` on this server``. |
 | A blocked `url` (non-loopback `http`, or a literal private, link-local or metadata IP) | Validation error. |
 
 To handle a flaky server in the script, catch the call's `OrnoError`:

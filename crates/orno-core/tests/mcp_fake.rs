@@ -303,6 +303,7 @@ async fn rmcp_client_call_timeout_is_configurable() {
     let source = std::error::Error::source(&err).expect("source").to_string();
 
     assert!(source.contains("timed out after 1s"), "got: {source}");
+    assert!(source.contains("`call_timeout_secs`"), "got: {source}");
     assert!(
         started.elapsed() < std::time::Duration::from_secs(5),
         "timeout fired late: {:?}",

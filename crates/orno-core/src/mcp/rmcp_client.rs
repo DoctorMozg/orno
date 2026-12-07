@@ -335,7 +335,11 @@ impl McpClient for RmcpClient {
                 tool: tool.to_string(),
                 source: Box::new(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    format!("call_tool timed out after {}s", self.call_timeout.as_secs()),
+                    format!(
+                        "call_tool timed out after {}s; raise `call_timeout_secs` on this \
+                         server (default {DEFAULT_CALL_TIMEOUT_SECS})",
+                        self.call_timeout.as_secs()
+                    ),
                 )),
             })?
             .map_err(|e| McpError::CallFailed {
