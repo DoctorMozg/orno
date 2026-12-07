@@ -19,7 +19,7 @@ This page is the operator-facing checklist for cutting an orno release. The rele
    git push origin v<X.Y.Z>
    ```
    Pre-release? Use `v<X.Y.Z>-rc.1` (or similar `-` suffix). The release workflow auto-detects pre-releases via `contains(github.ref, '-')`.
-   Match the tag to `workspace.package.version` in the root `Cargo.toml`. Use that same version in `npm/orno/package.json`, its four optional dependencies, and the npm lockfile. Give the top `CHANGELOG.md` heading the release date (`## X.Y.Z - YYYY-MM-DD`); the release and PyPI jobs fail without it, and the heading must match the tag's version exactly. Prerelease tags such as `vX.Y.Z-rc.1` skip this check. Also bump the pinned version in the README install command and in its `uses: DoctorMozg/orno@v<X.Y.Z>` examples to the new tag.
+   Match the tag to `workspace.package.version` in the root `Cargo.toml`. Use that same version in `Cargo.lock` (run `cargo update --workspace`), `npm/orno/package.json`, its four optional dependencies, and the npm lockfile. Give the top `CHANGELOG.md` heading the release date (`## X.Y.Z - YYYY-MM-DD`); the release and PyPI jobs fail without it, and the heading must match the tag's version without the leading `v`. Prerelease tags such as `vX.Y.Z-rc.1` skip this check. Also bump the pinned version to the new tag in the README (install command, `uses: DoctorMozg/orno@v<X.Y.Z>` examples and prose) and in the `cargo install` and `ORNO_VERSION` examples in `docs/install.md`.
 3. **Wait for the draft release.** The `release` workflow creates the GitHub Release as a **draft** first, then runs the `upload-assets` matrix. If any platform build fails, `fail-fast: true` aborts the rest and the draft stays in place for you to triage. **Do not retry by re-tagging** — fix the source, delete the draft, retag.
 4. **Verify all assets attached.** On the draft release page, confirm:
    - `orno-v<X.Y.Z>-x86_64-unknown-linux-gnu.tar.gz` (+ `.sha256`)
@@ -29,6 +29,7 @@ This page is the operator-facing checklist for cutting an orno release. The rele
    - `orno-v<X.Y.Z>-x86_64-pc-windows-msvc.zip` (+ `.sha256`)
    Ten files total. The glibc tarball stays for older `install.sh` pins; npm, PyPI, and the current `install.sh` use the static musl builds. Anything missing means the matrix didn't complete — investigate before continuing.
 5. **Approve publication.** The `publish-release` job flips `draft: false` automatically once `upload-assets` reports green. There's no manual checkbox today, but the draft window is your verification step. If you spot a problem, delete the draft before the un-draft step lands.
+6. **Publish the crates.** Once the release is live, publish `orno-core` and `orno` to crates.io by hand, as described in [Publish to crates.io](#publish-to-cratesio). No workflow job does it.
 
 ## Publish to npm
 
@@ -36,7 +37,7 @@ After the GitHub Release goes live, `package-npm` verifies the checksums and pac
 
 The `publish-npm` job uses npm trusted publishing and runs only when the repository variable `NPM_PUBLISH_ENABLED` is `true`. It needs a trusted publisher on all five packages: owner `DoctorMozg`, repository `orno`, workflow `release.yml`, and the `npm publish` action allowed. [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/)
 
-npm only lets you configure a trusted publisher on a package that already exists. A package that is new in a release, such as `@doctormozg/orno-linux-arm64` in 2.3.0, therefore needs a first manual publish (a `0.0.0-stage` placeholder published with `--tag stage` is enough, so `latest` never points at it) and its trusted publisher before you push the tag. Without that, `publish-npm` fails on the new package and nothing from that release reaches npm.
+npm only lets you configure a trusted publisher on a package that already exists. A package that is new in a release, such as `@doctormozg/orno-linux-arm64` in 2.3.0, therefore needs a first manual publish (a `0.0.0-stage` placeholder published with `--tag stage` is enough, so `latest` never points at it) and its trusted publisher before you push the tag. Without that, `publish-npm` fails on the new package after the platform packages ahead of it have already published, and the SDK is not published. Fix the trusted publisher and rerun the job: it skips packages already on npm with identical contents.
 
 To publish by hand instead, when CI publishing is off or for a package's first release, download the verified tarballs from the `npm-tarballs` artifact and publish the four platform packages first, then `@doctormozg/orno`. Use `npm publish ./<tarball> --access public --tag latest` for a stable release and `--tag next` for a prerelease.
 
@@ -97,7 +98,7 @@ If a published version turns out broken or compromised:
 Write each release block as a dry list of changes. No narrative and no first person: an entry names what changed, not who changed it.
 
 - One line per change.
-- Group lines under these headings, in this order, and drop the empty ones: Features, Improvements, Changes, Fixes (bugs and problems), Breaking changes.
+- Group lines under these headings, in this order, and drop the empty ones: `### Features`, `### Improvements`, `### Changes`, `### Fixes` (bugs and problems), `### Breaking changes`.
 - Link the PR on every entry. Add the task link only when a task exists.
 - A security fix goes under Fixes and names its advisory id (`RUSTSEC-…`, `CVE-…` or `GHSA-…`).
 
@@ -113,7 +114,7 @@ Write each release block as a dry list of changes. No narrative and no first per
 - A call to a tool missing from `allowed_tools` fails with `tool_denied` instead of `executor_error`. ([#53](https://github.com/DoctorMozg/orno/pull/53))
 ```
 
-Releases before 2.3.0 keep their older Keep a Changelog headings. The release workflow checks only the dated `## X.Y.Z - YYYY-MM-DD` heading.
+Releases before 2.3.0 keep their older headings (`### Added`, `### Changed`, `### Security`). The release workflow checks only the dated `## X.Y.Z - YYYY-MM-DD` heading.
 
 ## Why so manual?
 

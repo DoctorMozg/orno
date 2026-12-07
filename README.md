@@ -79,7 +79,7 @@ Run an orno pipeline from a workflow without bringing your own binary:
 
 `pipeline` is the file handed to the subcommand, so with `command: replay` it is the recording. `secrets-file` is forwarded as `--secrets-file`, which only `orno run` accepts.
 
-Pin to a tagged release (`@v2.0.0`) when you want the run reproducible. Pin to the major tag (`@v2`) if you'd rather take non-breaking patches as they ship. The action installs orno into the runner's tool cache and runs the pipeline. Stdout is NDJSON and stderr is tracing JSON, the same shape you'd see invoking it locally.
+Pin to a tagged release (`@v2.3.0`) when you want the run reproducible. Pin to the major tag (`@v2`) if you'd rather take non-breaking patches as they ship. The action installs orno into the runner's tool cache and runs the pipeline. Stdout is NDJSON and stderr is tracing JSON, the same shape you'd see invoking it locally.
 
 ### Build from source
 
