@@ -24,6 +24,7 @@ async fn emits_request_and_response_events_in_order() {
     let out = agent
         .run("run_test", "n", request())
         .await
+        .result
         .expect("dummy transport always succeeds");
 
     assert!(out.content.contains("[dummy]"));
@@ -95,6 +96,7 @@ async fn transport_error_emits_llm_request_failed_before_propagating() {
     let err = agent
         .run("run_test", "n", request())
         .await
+        .result
         .expect_err("transport failure must propagate as AgentError");
     match err {
         AgentError::Llm(LlmError::AuthFailed { provider }) => assert_eq!(provider, "openai"),
@@ -215,7 +217,7 @@ async fn trace_agent_run(
         .finish();
     let result = async {
         tracing::trace!("agent response fixture trace capture");
-        agent.run("run_test", node_id, req).await
+        agent.run("run_test", node_id, req).await.result
     }
     .with_subscriber(subscriber)
     .await;
@@ -355,6 +357,7 @@ async fn provider_error_body_masks_configured_secrets_everywhere() {
     let error = agent
         .run("run_test", "n", request())
         .await
+        .result
         .expect_err("provider failure must propagate");
 
     let excerpt = sink
@@ -661,7 +664,11 @@ async fn cache_telemetry_does_not_invent_a_missing_provider_report() {
             cache_telemetry: enabled.then(Default::default),
             ..ResolvedMiddleware::default()
         });
-        let output = agent.run("run_test", "legacy_usage", req).await.unwrap();
+        let output = agent
+            .run("run_test", "legacy_usage", req)
+            .await
+            .result
+            .unwrap();
         assert_eq!(output.content, "stable answer");
         assert_eq!(
             (
@@ -769,6 +776,7 @@ async fn system_excerpt_present_when_agent_config_declared_a_system_prompt() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("dummy transport always succeeds");
 
     let events = sink.snapshot();
@@ -810,6 +818,7 @@ async fn prompt_excerpt_redacts_known_secret_values() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("dummy transport always succeeds");
 
     let events = sink.snapshot();
@@ -896,6 +905,7 @@ async fn prompt_excerpt_truncates_at_configured_cap() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("dummy transport always succeeds");
 
     let events = sink.snapshot();

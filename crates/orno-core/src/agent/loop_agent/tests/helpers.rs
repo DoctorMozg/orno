@@ -81,6 +81,7 @@ pub(crate) fn request() -> AgentRequest {
     AgentRequest {
         agent_name: "greeter".into(),
         initial_prompt: Arc::from("say hi"),
+        history: Vec::new(),
         system: None,
         provider: Arc::from("openai"),
         model: Arc::from("gpt-5"),

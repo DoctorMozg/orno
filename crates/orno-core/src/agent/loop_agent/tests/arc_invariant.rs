@@ -124,6 +124,7 @@ async fn transport_that_retains_arc_does_not_cause_deep_clone() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("loop must complete");
 
     let captured = transport.captured();

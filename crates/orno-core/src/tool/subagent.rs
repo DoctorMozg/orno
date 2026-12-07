@@ -298,6 +298,7 @@ impl ToolHandler for SubagentHandler {
         let child_req = AgentRequest {
             agent_name: self.child_agent_name.clone(),
             initial_prompt: Arc::from(prompt),
+            history: Vec::new(),
             system: self.child_config.system.clone().map(Arc::from),
             provider: Arc::from(self.child_config.provider.as_str()),
             model: Arc::from(self.child_config.model.as_str()),
@@ -320,7 +321,8 @@ impl ToolHandler for SubagentHandler {
             "entering subagent loop",
         );
 
-        match parent.run(inv.run_id, inv.node_id, child_req).await {
+        // The child's transcript stays private: the parent sees only its answer.
+        match parent.run(inv.run_id, inv.node_id, child_req).await.result {
             Ok(output) => {
                 self.sink
                     .record(Event::SubagentCompleted {

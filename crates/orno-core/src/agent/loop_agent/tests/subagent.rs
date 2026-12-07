@@ -43,6 +43,7 @@ async fn subagent_depth_gate_denies_when_child_depth_exceeds_max_and_emits_event
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("depth-gate denial is non-terminal");
     assert!(
         out.content.contains("acknowledging denial"),
@@ -202,6 +203,7 @@ async fn parent_token_budget_covers_subagent_spend() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("parent loop must terminate cleanly within budget");
     assert_eq!(
         out.total_tokens, 80,
@@ -312,6 +314,7 @@ async fn parent_token_budget_breach_on_subagent_overrun() {
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("budget breach via child spend must terminate the parent");
     assert!(
         matches!(
@@ -352,6 +355,7 @@ async fn unlisted_subagent_call_terminates_with_unknown_tool(#[case] called: &st
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("unlisted subagent must terminate the loop");
     assert!(
         matches!(&err, AgentError::UnknownToolCalled { name } if name == called),
@@ -458,6 +462,7 @@ async fn grandchild_token_spend_trips_the_root_budget() {
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("depth-2 spend must reach the root budget");
 
     assert!(
@@ -524,7 +529,11 @@ async fn child_with_one_remaining_level_can_delegate() {
     req.policy.max_subagent_depth = 2;
     req.allowed_tools = vec!["subagent.child".into()];
 
-    let out = agent.run("run_test", "n", req).await.expect("run succeeds");
+    let out = agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("run succeeds");
 
     let events = sink.snapshot();
     assert!(
@@ -558,7 +567,11 @@ async fn deep_request_with_remaining_depth_delegates() {
     req.policy.max_subagent_depth = 1;
     req.allowed_tools = vec!["subagent.child".into()];
 
-    let out = agent.run("run_test", "n", req).await.expect("run succeeds");
+    let out = agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("run succeeds");
 
     let events = sink.snapshot();
     assert!(
@@ -600,6 +613,7 @@ async fn child_tool_calls_count_against_the_parent_limit() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("the parent survives its child's failure");
 
     assert_eq!(
@@ -655,7 +669,11 @@ async fn child_gets_its_own_system_prompt_roots_and_effort() {
     req.policy.roots = vec![root.clone()];
     req.allowed_tools = vec!["subagent.child".into()];
 
-    let out = agent.run("run_test", "n", req).await.expect("run succeeds");
+    let out = agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("run succeeds");
 
     assert_eq!(out.content, "parent done");
     assert_eq!(
@@ -714,6 +732,7 @@ async fn child_root_outside_the_parent_roots_is_rejected(#[case] dotdot: bool) {
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("a root outside the parent's must be a terminal policy error");
 
     assert!(
@@ -767,6 +786,7 @@ async fn child_run_gets_its_own_parse_retry() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("the child's first parse error must be fed back, not terminate");
 
     assert_eq!(out.content, "parent done");

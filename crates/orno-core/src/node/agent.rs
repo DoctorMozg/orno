@@ -111,6 +111,7 @@ impl NodeExecutor for AgentExecutor {
             middleware: self.middleware.get(&agent).cloned().unwrap_or_default(),
             agent_name: agent,
             initial_prompt: Arc::from(initial_prompt),
+            history: Vec::new(),
             system: system.map(Arc::from),
             provider: Arc::from(provider),
             model: Arc::from(model),
@@ -133,6 +134,7 @@ impl NodeExecutor for AgentExecutor {
             .agent
             .run(run_id, node_id, agent_req)
             .await
+            .result
             .map_err(|err| agent_error_to_node(node_id, err))?;
 
         Ok(NodeResponse {
@@ -181,7 +183,7 @@ fn agent_output_to_json(out: &AgentOutput) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::{Agent, AgentOutput, AgentRequest};
+    use crate::agent::{Agent, AgentOutput, AgentRequest, AgentRun};
     use crate::error::AgentError;
     use crate::events::InMemorySink;
     use crate::llm::{DummyTransport, Usage};
@@ -210,17 +212,17 @@ mod tests {
 
     #[async_trait]
     impl Agent for FakeAgent {
-        async fn run(
-            &self,
-            _run_id: &str,
-            _node_id: &str,
-            _req: AgentRequest,
-        ) -> Result<AgentOutput, AgentError> {
-            self.result
+        async fn run(&self, _run_id: &str, _node_id: &str, _req: AgentRequest) -> AgentRun {
+            let result = self
+                .result
                 .lock()
                 .unwrap()
                 .take()
-                .expect("FakeAgent called more than once")
+                .expect("FakeAgent called more than once");
+            AgentRun {
+                transcript: Vec::new(),
+                result,
+            }
         }
     }
 

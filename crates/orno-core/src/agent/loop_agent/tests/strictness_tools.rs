@@ -20,6 +20,7 @@ async fn unknown_tool_in_allowed_list_is_rejected_before_any_call() {
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("unknown tool must be rejected");
     match err {
         AgentError::UnregisteredTool { name } => assert_eq!(name, "UnregisteredTool"),
@@ -56,6 +57,7 @@ async fn model_calling_unknown_tool_terminates_with_unknown_tool_called() {
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("calling unknown tool must terminate");
     match err {
         AgentError::UnknownToolCalled { name } => assert_eq!(name, "HackerTool"),
@@ -91,6 +93,7 @@ async fn tool_dispatch_success_feeds_result_to_next_llm_turn() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("tool dispatch succeeds");
     assert!(
         out.content.contains("successfully"),
@@ -136,6 +139,7 @@ async fn dotted_tool_name_translates_to_underscore_on_wire_and_back() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("dotted-name dispatch should succeed after wire translation");
     assert!(out.content.contains("done"));
 
@@ -193,6 +197,7 @@ async fn set_state_call_surfaces_in_agent_output_state() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("SetState dispatch succeeds");
 
     let state = out
@@ -226,6 +231,7 @@ async fn colliding_wire_names_are_invalid_policy() {
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("two allowed tools sharing a wire name must be rejected");
     match err {
         AgentError::InvalidPolicy(msg) => assert!(msg.contains("a_b"), "{msg}"),
@@ -259,6 +265,7 @@ async fn search_tools_without_roots_fail_with_invalid_policy(#[case] tool: &str)
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("search tools need a jail");
     match err {
         AgentError::InvalidPolicy(msg) => assert!(msg.contains("roots"), "{msg}"),
@@ -287,6 +294,7 @@ async fn search_tool_outside_allowed_tools_is_unknown_tool_called(
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("unlisted search tool must terminate");
     match err {
         AgentError::UnknownToolCalled { name } => assert_eq!(name, tool),
@@ -317,6 +325,7 @@ async fn search_tools_run_under_a_read_only_policy(
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("ReadOnly tool needs no effect flags");
     assert_eq!(out.content, "found it");
 }
