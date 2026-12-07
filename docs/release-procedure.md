@@ -8,7 +8,7 @@ This page is the operator-facing checklist for cutting an orno release. The rele
 - CI is green on the head commit, including the npm and Python SDK middleware tests.
 - `CHANGELOG.md` has the new version block, written to the [changelog format](#changelog-format) below.
 - You have push rights to tags on `DoctorMozg/orno`.
-- Publishing is switched on for every registry you expect the release to reach. Run `gh variable list`: `PYPI_PUBLISH_ENABLED` and `NPM_PUBLISH_ENABLED` must both be `true`, because `publish-pypi` and `publish-npm` are skipped without them and the release still looks green. Every npm package the release publishes must already exist with a trusted publisher (see [Publish to npm](#publish-to-npm)). crates.io has no CI job, so it needs your own token (see [Publish to crates.io](#publish-to-cratesio)).
+- Publishing is switched on for every registry you expect the release to reach. Run `gh variable list`: `PYPI_PUBLISH_ENABLED`, `NPM_PUBLISH_ENABLED` and `CRATES_PUBLISH_ENABLED` must all be `true`, because `publish-pypi`, `publish-npm` and `publish-crates` are skipped without them and the release still looks green. Every npm package the release publishes must already exist with a trusted publisher (see [Publish to npm](#publish-to-npm)), and both crates need a trusted publisher on crates.io (see [Publish to crates.io](#publish-to-cratesio)).
 
 ## Cut a release
 
@@ -29,7 +29,7 @@ This page is the operator-facing checklist for cutting an orno release. The rele
    - `orno-v<X.Y.Z>-x86_64-pc-windows-msvc.zip` (+ `.sha256`)
    Ten files total. The glibc tarball stays for older `install.sh` pins; npm, PyPI, and the current `install.sh` use the static musl builds. Anything missing means the matrix didn't complete — investigate before continuing.
 5. **Approve publication.** The `publish-release` job flips `draft: false` automatically once `upload-assets` reports green. There's no manual checkbox today, but the draft window is your verification step. If you spot a problem, delete the draft before the un-draft step lands.
-6. **Publish the crates.** Once the release is live, publish `orno-core` and `orno` to crates.io by hand, as described in [Publish to crates.io](#publish-to-cratesio). No workflow job does it.
+6. **Check the registries.** Once the release is live, `publish-npm`, `publish-pypi` and `publish-crates` run on their own. Confirm each registry shows the new version.
 
 ## Publish to npm
 
@@ -63,15 +63,16 @@ gh workflow run release.yml --ref master -f tag=v<X.Y.Z>
 
 ## Publish to crates.io
 
-No workflow job publishes the crates. After the GitHub Release is live, publish `orno-core` and `orno` by hand from the tag. A published crate version cannot be replaced, only yanked, so dry-run first.
+The `publish-crates` job runs after `publish-release` and only when the repository variable `CRATES_PUBLISH_ENABLED` is `true`. It authenticates with crates.io trusted publishing (`rust-lang/crates-io-auth-action`), which trades the job's OIDC identity for a short-lived token, so no registry secret is stored. Each of `orno-core` and `orno` needs a trusted publisher under its crates.io settings: owner `DoctorMozg`, repository `orno`, workflow `release.yml`, no environment. [crates.io trusted publishing](https://crates.io/docs/trusted-publishing)
+
+The job publishes `orno-core`, then `orno`, and skips a crate whose version is already on crates.io, so a failed run can be rerun. A published crate version cannot be replaced, only yanked. Dry-run from the tag before the first CI publish and after dependency changes:
 
 ```
 git checkout v<X.Y.Z>
 cargo publish --workspace --dry-run --locked
-cargo publish --workspace --locked
 ```
 
-`--workspace` publishes `orno-core` before `orno`. The token comes from `credentials.toml` under `CARGO_HOME` or from `CARGO_REGISTRY_TOKEN`. Confirm afterwards that `https://crates.io/crates/orno` and `https://crates.io/crates/orno-core` show the new version.
+To publish by hand, for example when the variable is off, run `cargo publish --package orno-core --locked`, then `cargo publish --package orno --locked`, with a token from `credentials.toml` under `CARGO_HOME` or `CARGO_REGISTRY_TOKEN`. Confirm afterwards that `https://crates.io/crates/orno` and `https://crates.io/crates/orno-core` show the new version.
 
 ## Move the major tag (`@v0`, `@v1`, …)
 
