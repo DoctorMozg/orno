@@ -13,6 +13,7 @@ use std::sync::Arc;
 const FIXTURE_PRICE: Price = Price {
     input_usd_per_mtok: 1_000_000.0,
     output_usd_per_mtok: 2_000_000.0,
+    cache_read_usd_per_mtok: None,
 };
 
 #[tokio::test]
@@ -343,6 +344,7 @@ async fn paid_privacy_block_preserves_one_charge_and_terminal_lifecycle() {
             prompt_tokens: 7,
             completion_tokens: 3,
             total_tokens: 10,
+            cache_read_tokens: None,
         });
         let agent = LoopAgent::with_defaults(
             Arc::new(ScriptedTransport::new(vec![response])),
@@ -443,6 +445,7 @@ async fn blocked_paid_summary_is_charged_once_without_a_follow_up_send() {
             prompt_tokens: 7,
             completion_tokens: 3,
             total_tokens: 10,
+            cache_read_tokens: None,
         });
         let transport = Arc::new(RecordingScriptedTransport::new(vec![
             tool_turn("summary-first"),

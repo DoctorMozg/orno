@@ -273,6 +273,14 @@
         }
       ]
     },
+    "CacheTtl": {
+      "description": "Lifetime of a cached prefix. Writing a `1h` entry costs more than a `5m` one.",
+      "type": "string",
+      "enum": [
+        "5m",
+        "1h"
+      ]
+    },
     "CommandFilterSettings": {
       "description": "Opt in to projection for supported commands.",
       "type": "object",
@@ -626,6 +634,9 @@
         },
         "pii": {
           "$ref": "#/$defs/PiiSettingsDeclaration"
+        },
+        "prompt_cache": {
+          "$ref": "#/$defs/PromptCacheSettingsDeclaration"
         }
       },
       "additionalProperties": false
@@ -693,9 +704,17 @@
       ]
     },
     "Price": {
-      "description": "Model prices in USD per million tokens. Cache reads are reported inside\nthe prompt token count, so they are charged at the input price.",
+      "description": "Model prices in USD per million tokens. Without a cache-read price,\ncached prompt tokens are charged at the input price.",
       "type": "object",
       "properties": {
+        "cache_read_usd_per_mtok": {
+          "description": "Price of prompt tokens served from the provider cache.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
         "input_usd_per_mtok": {
           "type": "number",
           "format": "double"
@@ -717,6 +736,28 @@
       "enum": [
         "redact",
         "block"
+      ]
+    },
+    "PromptCacheSettings": {
+      "description": "Ask providers whose prompt cache is opt-in to cache each request's prefix.",
+      "type": "object",
+      "properties": {
+        "ttl": {
+          "description": "How long a cached prefix lives after its last use. Omission is `5m`.",
+          "$ref": "#/$defs/CacheTtl"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PromptCacheSettingsDeclaration": {
+      "description": "A plugin declaration. Absence is represented by the registry's optional fields.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PromptCacheSettings"
+        },
+        {
+          "$ref": "#/$defs/DisabledMiddleware"
+        }
       ]
     },
     "Recognizer": {

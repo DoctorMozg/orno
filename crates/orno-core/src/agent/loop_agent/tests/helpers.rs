@@ -401,6 +401,7 @@ pub(super) fn tool_calls_response(calls: &[(&str, &str, serde_json::Value)]) -> 
                 fn_arguments: args.clone(),
             })
             .collect(),
+        reasoning: Vec::new(),
     }
 }
 
@@ -411,5 +412,6 @@ pub(super) fn text_response(content: &str) -> LlmResponse {
         reported_usage: None,
         usage: None,
         tool_calls: Vec::new(),
+        reasoning: Vec::new(),
     }
 }

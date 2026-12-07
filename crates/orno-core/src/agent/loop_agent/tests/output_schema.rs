@@ -4,15 +4,16 @@ use rstest::rstest;
 use serde_json::{Value, json};
 
 use super::helpers::{
-    RecordingScriptedTransport, agent_with_tools, request, text_response, tool_calls_response,
+    EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
+    tool_calls_response,
 };
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::agent::{Agent, AgentOutput, AgentRequest};
-use crate::error::AgentError;
+use crate::error::{AgentError, LlmError};
 use crate::events::{BudgetKind, Event, EventSink, InMemorySink, Redactor};
-use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage};
+use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage, Usage};
 use crate::pipeline::AgentConfig;
-use crate::tool::{SubagentHandler, ToolHandler};
+use crate::tool::{SubagentHandler, ToolEffect, ToolHandler};
 
 fn schema() -> Value {
     json!({
@@ -155,6 +156,55 @@ async fn third_correction_fails_with_output_schema_violation(#[case] script: Vec
         transport.tools_seen().len(),
         3,
         "no fourth request after the cap",
+    );
+}
+
+fn empty_reply() -> LlmResponse {
+    LlmResponse {
+        content: String::new(),
+        finish_reason: Some("length".to_string()),
+        reported_usage: None,
+        usage: Some(Usage {
+            prompt_tokens: 40,
+            completion_tokens: 900,
+            total_tokens: 940,
+            cache_read_tokens: None,
+        }),
+        tool_calls: Vec::new(),
+        reasoning: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn empty_reply_is_charged_and_corrected_like_plain_text() {
+    let (result, transport, _) =
+        run_with(vec![empty_reply(), respond("c1", good())], schema_request()).await;
+
+    let out = result.expect("Respond after the reminder must finish the run");
+    assert_eq!(out.json, Some(good()));
+    assert_eq!(out.total_tokens, 940, "the empty reply was billed");
+    let second = &transport.messages_seen()[1];
+    assert!(
+        matches!(&second[..], [OrnoChatMessage::User { content }] if content.contains("Respond")),
+        "only the reminder follows an empty reply: {second:?}",
+    );
+}
+
+#[tokio::test]
+async fn empty_reply_without_a_schema_fails_after_it_is_charged() {
+    let (result, _, sink) = run_with(vec![empty_reply()], request()).await;
+
+    let err = result.expect_err("an empty answer is unusable");
+    assert!(
+        matches!(&err, AgentError::Llm(LlmError::ParseError(m)) if m.contains("finish_reason: length")),
+        "got {err:?}",
+    );
+    let billed = sink.snapshot().into_iter().any(|e| {
+        matches!(&e.event, Event::LlmResponseReceived { usage: Some(u), .. } if u.total_tokens == 940)
+    });
+    assert!(
+        billed,
+        "the reply's usage must be recorded before the failure"
     );
 }
 
@@ -303,4 +353,193 @@ async fn subagent_with_schema_hands_the_parent_the_json_string() {
         "the child is offered Respond, the parent is not",
     );
     assert!(!transport.tools_seen()[0].contains(&"Respond".to_string()));
+}
+
+const NOT_RUN: &str = "not run: only `Respond` can run now";
+const NOTICE: &str = "on your next turn only `Respond` will run";
+
+fn echo(call_id: &str) -> (&str, &'static str, Value) {
+    (call_id, "EchoTool", json!({}))
+}
+
+async fn run_with_echo(
+    script: Vec<LlmResponse>,
+    max_iterations: u32,
+    max_tool_calls: u32,
+) -> (
+    Result<AgentOutput, AgentError>,
+    Arc<RecordingScriptedTransport>,
+) {
+    let mut req = schema_request();
+    req.allowed_tools = vec!["EchoTool".to_string()];
+    req.policy.max_iterations = max_iterations;
+    req.policy.max_tool_calls = max_tool_calls;
+    let transport = Arc::new(RecordingScriptedTransport::new(script));
+    let tool: Arc<dyn ToolHandler> = Arc::new(EchoTool::new(ToolEffect::ReadOnly, "echoed"));
+    let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), vec![tool]);
+    (agent.run("run_test", "n", req).await, transport)
+}
+
+#[tokio::test]
+async fn the_last_tool_call_is_kept_for_respond() {
+    let script = vec![
+        tool_calls_response(&[echo("c1")]),
+        tool_calls_response(&[echo("c2"), echo("c3")]),
+        respond("c4", good()),
+    ];
+    let (result, transport) = run_with_echo(script, 6, 3).await;
+
+    assert_eq!(result.unwrap().json, Some(good()));
+    let seen = transport.messages_seen();
+    let texts = tool_result_texts(&seen[2]);
+    assert_eq!(texts[1], "echoed", "the second call still fits");
+    assert!(texts[2].starts_with(NOT_RUN), "{texts:?}");
+    assert!(
+        texts[2].contains(NOTICE),
+        "the notice rides on the last result"
+    );
+    assert!(!texts[1].contains(NOTICE));
+}
+
+#[tokio::test]
+async fn the_last_iteration_runs_only_respond() {
+    let script = vec![
+        tool_calls_response(&[echo("c1")]),
+        tool_calls_response(&[echo("c2"), ("c3", "Respond", good())]),
+    ];
+    let (result, transport) = run_with_echo(script, 2, 10).await;
+
+    assert_eq!(result.unwrap().json, Some(good()));
+    let seen = transport.messages_seen();
+    assert!(tool_result_texts(&seen[1])[0].contains(NOTICE));
+}
+
+#[tokio::test]
+async fn a_model_that_keeps_exploring_still_stops_at_the_iteration_limit() {
+    let script = vec![
+        tool_calls_response(&[echo("c1")]),
+        tool_calls_response(&[echo("c2")]),
+    ];
+    let (result, transport) = run_with_echo(script, 2, 10).await;
+
+    assert!(
+        matches!(result, Err(AgentError::IterationLimitExceeded { max: 2 })),
+        "{result:?}",
+    );
+    assert_eq!(transport.messages_seen().len(), 2);
+}
+
+#[tokio::test]
+async fn without_a_schema_every_call_runs_until_the_budget_fails() {
+    let mut req = request();
+    req.allowed_tools = vec!["EchoTool".to_string()];
+    req.policy.max_iterations = 6;
+    req.policy.max_tool_calls = 1;
+    let script = vec![tool_calls_response(&[echo("c1"), echo("c2")])];
+    let transport = Arc::new(RecordingScriptedTransport::new(script));
+    let tool: Arc<dyn ToolHandler> = Arc::new(EchoTool::new(ToolEffect::ReadOnly, "echoed"));
+    let agent = agent_with_tools(transport, Arc::new(InMemorySink::new()), vec![tool]);
+    let result = agent.run("run_test", "n", req).await;
+
+    assert!(
+        matches!(
+            result,
+            Err(AgentError::BudgetExceeded {
+                kind: BudgetKind::ToolCalls
+            })
+        ),
+        "{result:?}",
+    );
+}
+
+/// Parent with an `output_schema` over a child that can call `EchoTool`.
+async fn run_tree(
+    script: Vec<LlmResponse>,
+    child_schema: Option<Value>,
+    parent_tool_calls: u32,
+) -> (
+    Result<AgentOutput, AgentError>,
+    Arc<RecordingScriptedTransport>,
+) {
+    let transport = Arc::new(RecordingScriptedTransport::new(script));
+    let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
+    let transport_dyn: Arc<dyn LlmTransport> = transport.clone();
+    let mut config = child_config();
+    config.output_schema = child_schema;
+    config.allowed_tools = vec!["EchoTool".into()];
+    let agent: Arc<LoopAgent> = Arc::new_cyclic(|weak: &Weak<LoopAgent>| {
+        let child: Arc<dyn ToolHandler> = Arc::new(SubagentHandler::new(
+            "subagent.child".into(),
+            "child".into(),
+            config,
+            weak.clone(),
+            sink.clone(),
+        ));
+        let echo: Arc<dyn ToolHandler> = Arc::new(EchoTool::new(ToolEffect::ReadOnly, "echoed"));
+        LoopAgent::new(LoopAgentConfig {
+            transport: transport_dyn,
+            sink,
+            redactor: Arc::new(Redactor::default()),
+            body_excerpt_max_bytes: 256,
+            tools: vec![child, echo],
+        })
+    });
+    let mut req = schema_request();
+    req.policy.max_tool_calls = parent_tool_calls;
+    req.policy.max_subagent_depth = 1;
+    req.allowed_tools = vec!["subagent.child".into()];
+    (agent.run("run_test", "n", req).await, transport)
+}
+
+fn call_child() -> LlmResponse {
+    tool_calls_response(&[("p1", "subagent_child", json!({ "prompt": "look" }))])
+}
+
+#[tokio::test]
+async fn a_child_cannot_spend_its_parents_answer() {
+    let script = vec![
+        call_child(),
+        tool_calls_response(&[echo("c1")]),
+        respond("c2", good()),
+        respond("p2", good()),
+    ];
+    let (result, transport) = run_tree(script, Some(schema()), 3).await;
+
+    assert_eq!(result.unwrap().json, Some(good()));
+    let child_turn = &transport.messages_seen()[2];
+    assert!(tool_result_texts(child_turn)[0].starts_with(NOT_RUN));
+}
+
+#[tokio::test]
+async fn a_child_without_a_schema_is_told_to_reply() {
+    let script = vec![
+        call_child(),
+        tool_calls_response(&[echo("c1"), echo("c2")]),
+        text_response("partial findings"),
+        respond("p2", good()),
+    ];
+    let (result, transport) = run_tree(script, None, 3).await;
+
+    assert_eq!(result.unwrap().json, Some(good()));
+    let texts = transport.messages_seen()[2]
+        .iter()
+        .filter_map(|m| match m {
+            OrnoChatMessage::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(texts[0], "echoed", "the first call fits");
+    assert!(
+        texts[1].starts_with("not run: the tool calls left are kept for the calling agent"),
+        "{texts:?}",
+    );
+}
+
+#[tokio::test]
+async fn a_subagent_call_needs_room_for_the_child_to_answer() {
+    let script = vec![call_child(), respond("p2", good())];
+    let (result, transport) = run_tree(script, Some(schema()), 2).await;
+
+    assert_eq!(result.unwrap().json, Some(good()));
+    assert!(tool_result_texts(&transport.messages_seen()[1])[0].starts_with(NOT_RUN));
 }

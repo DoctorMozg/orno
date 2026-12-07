@@ -35,7 +35,7 @@ pub fn apply(
         .messages
         .iter()
         .filter_map(|message| match message {
-            OrnoChatMessage::ToolCalls { calls } => Some(calls),
+            OrnoChatMessage::ToolCalls { calls, .. } => Some(calls),
             _ => None,
         })
         .flatten()
@@ -436,6 +436,7 @@ mod tests {
                     fn_name: "Read".into(),
                     fn_arguments: json!({"path": "fixture.txt"}),
                 }],
+                reasoning: Vec::new(),
             },
             result("read", text.clone()),
         ]);
@@ -498,6 +499,7 @@ mod tests {
                             fn_name: "mcp_fixture_status".into(),
                             fn_arguments: json!({}),
                         }],
+                        reasoning: Vec::new(),
                     },
                     result("status", payload),
                 ]);
@@ -528,6 +530,7 @@ mod tests {
                         fn_name: "mcp_fixture_export".into(),
                         fn_arguments: json!({}),
                     }],
+                    reasoning: Vec::new(),
                 },
                 result("export", rows),
             ]);
@@ -589,6 +592,7 @@ mod tests {
                 fn_name: "SyntheticTool".into(),
                 fn_arguments: json!({"selector": "preserve"}),
             }],
+            reasoning: Vec::new(),
         };
         let original = request(vec![
             calls("cached"),

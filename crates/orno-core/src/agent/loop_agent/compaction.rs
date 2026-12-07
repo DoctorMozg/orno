@@ -14,7 +14,7 @@ use crate::middleware::compress;
 use crate::pipeline::OnHistoryOverflow;
 
 use super::LoopAgent;
-use super::run::RunState;
+use super::run::{RequestKind, RunState};
 
 /// Opens the message that replaces summarized turns, so the model knows
 /// the text is a digest written by orno and not a user request.
@@ -56,6 +56,8 @@ impl LoopAgent {
         if evicted.is_empty() {
             return Ok(());
         }
+        // The history lost its head, so the context cut no longer points at a turn boundary.
+        st.context.reset_cut();
         if strategy == OnHistoryOverflow::Summarize {
             let summary = self.summarize(st, &evicted, cap / 8).await?;
             st.history.push_front(OrnoChatMessage::User {
@@ -128,6 +130,8 @@ impl LoopAgent {
             max_tokens: Self::completion_cap(st, Some(ceiling))?,
             messages: Arc::new(Vec::new()),
             tools: Arc::new(Vec::new()),
+            // A one-off summary has no later request to reuse its prefix.
+            prompt_cache: None,
             endpoint: st.req.endpoint.clone(),
         };
         // Preserve tool identity for the Read exemption and field rules
@@ -143,7 +147,7 @@ impl LoopAgent {
         } else {
             Arc::from(summary_prompt(&task, evicted))
         };
-        let response = self.send_llm(st, llm_req, false).await?;
+        let response = self.send_llm(st, llm_req, RequestKind::Summary).await?;
         Ok(self
             .config
             .redactor
@@ -167,7 +171,7 @@ fn summary_prompt(task: &str, evicted: &[OrnoChatMessage]) -> String {
             OrnoChatMessage::Assistant { content } => {
                 let _ = writeln!(out, "ASSISTANT:\n{content}\n");
             },
-            OrnoChatMessage::ToolCalls { calls } => {
+            OrnoChatMessage::ToolCalls { calls, .. } => {
                 for c in calls {
                     let _ = writeln!(
                         out,
