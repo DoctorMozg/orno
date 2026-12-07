@@ -5,6 +5,12 @@ on:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
       - 'v[0-9]+.[0-9]+.[0-9]+-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag to package for PyPI
+        required: true
+        type: string
 
 permissions: {}
 
@@ -17,6 +23,7 @@ env:
 jobs:
   create-release:
     name: create-release
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -236,6 +243,9 @@ jobs:
   package-pypi:
     name: Package Python wheel (${{ matrix.target }})
     needs: publish-release
+    if: >-
+      ${{ !cancelled() && (needs.publish-release.result == 'success' ||
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master')) }}
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -246,8 +256,16 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Validate the published release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = false
       - uses: actions/checkout@v7
         with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
@@ -261,7 +279,7 @@ jobs:
       - name: Verify the release archive and build the wheel
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
           TARGET: ${{ matrix.target }}
           ARCHIVE_EXTENSION: ${{ matrix.archive }}
         run: |
@@ -271,13 +289,15 @@ jobs:
             work_dir=$(cygpath -u "$work_dir")
           fi
           assets="$work_dir/release-assets"
-          archive="orno-$TAG-$TARGET.$ARCHIVE_EXTENSION"
-          gh release download "$TAG" --dir "$assets" --pattern "$archive" --pattern "$archive.sha256"
+          base="orno-$TAG-$TARGET"
+          archive="$base.$ARCHIVE_EXTENSION"
+          gh release download "$TAG" --dir "$assets" --pattern "$archive" --pattern "$base.sha256"
+          mv "$assets/$base.sha256" "$assets/$archive.sha256"
           python python/package_wheel.py "$TAG" "$TARGET" "$assets" "$work_dir/pypi"
           python -m twine check --strict "$work_dir"/pypi/*.whl
       - name: Install and exercise the wheel
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           work_dir="$RUNNER_TEMP"
