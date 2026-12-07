@@ -29,7 +29,7 @@ This page is the operator-facing checklist for cutting an orno release. The rele
    - `orno-v<X.Y.Z>-x86_64-pc-windows-msvc.zip` (+ `.sha256`)
    Ten files total. The glibc tarball stays for older `install.sh` pins; npm, PyPI, and the current `install.sh` use the static musl builds. Anything missing means the matrix didn't complete — investigate before continuing.
 5. **Approve publication.** The `publish-release` job flips `draft: false` automatically once `upload-assets` reports green. There's no manual checkbox today, but the draft window is your verification step. If you spot a problem, delete the draft before the un-draft step lands.
-6. **Check the registries.** Once the release is live, `publish-npm`, `publish-pypi` and `publish-crates` run on their own. Confirm each registry shows the new version.
+6. **Check the registries.** Once the release is live, `publish-npm`, `publish-pypi` and `publish-crates` run on their own, unless the matching `*_PUBLISH_ENABLED` variable is not `true`; then that job is skipped and you publish by hand (see the sections below). Confirm each registry shows the new version.
 
 ## Publish to npm
 
@@ -65,7 +65,7 @@ gh workflow run release.yml --ref master -f tag=v<X.Y.Z>
 
 The `publish-crates` job runs after `publish-release` and only when the repository variable `CRATES_PUBLISH_ENABLED` is `true`. It authenticates with crates.io trusted publishing (`rust-lang/crates-io-auth-action`), which trades the job's OIDC identity for a short-lived token, so no registry secret is stored. Each of `orno-core` and `orno` needs a trusted publisher under its crates.io settings: owner `DoctorMozg`, repository `orno`, workflow `release.yml`, no environment. [crates.io trusted publishing](https://crates.io/docs/trusted-publishing)
 
-The job publishes `orno-core`, then `orno`, and skips a crate whose version is already on crates.io, so a failed run can be rerun. A published crate version cannot be replaced, only yanked. Dry-run from the tag before the first CI publish and after dependency changes:
+The job runs only on a tag push, like `publish-npm`; the `workflow_dispatch` rebuild does not publish crates. Configure the trusted publishers before pushing the tag. The job publishes `orno-core`, then `orno`, and skips a crate whose version is already on crates.io, so rerunning the failed job on the tag's run, for example after fixing a trusted publisher, finishes the publish. A published crate version cannot be replaced, only yanked. Dry-run from the tag before the first CI publish and after dependency changes:
 
 ```
 git checkout v<X.Y.Z>
