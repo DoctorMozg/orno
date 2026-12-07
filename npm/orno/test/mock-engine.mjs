@@ -14,7 +14,7 @@ function sendFailure(error) {
       schema_version: 7,
       seq: 2,
       timestamp: "2026-12-06T00:00:01Z",
-      event: { type: "run_finished", run_id: "run_sdk_test", ok: false, error },
+      event: { type: "run_finished", run_id: "run_sdk_test", ok: false, failed_nodes: [], error },
     },
   });
 }
@@ -140,7 +140,7 @@ for await (const line of lines) {
           schema_version: 7,
           seq: 2,
           timestamp: "2026-12-06T00:00:01Z",
-          event: { type: "run_finished", run_id: "run_sdk_test", output },
+          event: { type: "run_finished", run_id: "run_sdk_test", ok: true, failed_nodes: [], output },
         },
       });
       send({

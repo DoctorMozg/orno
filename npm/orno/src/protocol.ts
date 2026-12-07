@@ -1,3 +1,4 @@
+import type { ReportedUsage } from "./events.js";
 import type { PlanSpec } from "./pipeline-types.js";
 
 export type JsonValue =
@@ -10,14 +11,6 @@ export interface EventEnvelope {
   readonly seq: number;
   readonly timestamp: string;
   readonly event: { readonly type: string; readonly [key: string]: unknown };
-}
-
-/** Provider-reported observations when `cache_telemetry` is enabled. */
-export interface ReportedUsage {
-  readonly input_tokens: number | null;
-  readonly output_tokens: number | null;
-  readonly cache_read_tokens: number | null;
-  readonly cache_write_tokens: number | null;
 }
 
 /** Narrow `llm_response_received.reported_usage` without changing the event. */

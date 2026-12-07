@@ -13,13 +13,13 @@ from ._protocol import (
     json_object,
     optional_field,
 )
+from ._events import MergeStatus
 from ._types import (
     AgentResult,
     CommandResult,
     JsonValue,
     MergeBranchResult,
     MergeResult,
-    MergeStatus,
     OrnoError,
     OutputValue,
     PlanContext,

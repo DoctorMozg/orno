@@ -4,7 +4,11 @@ import { isRecord, readFrame, type CallFrame, type EngineFrame, type EventEnvelo
 import type { OrnoError as PipelineCallError, PlanSpec, SecretRef } from "./pipeline-types.js";
 
 export type * from "./pipeline-types.js";
-export { isReportedUsage, type EventEnvelope, type JsonValue, type ReportedUsage } from "./protocol.js";
+export type * from "./events.js";
+// Both modules declare these with the same members; the pipeline copies win.
+export type { BudgetKind, MergeStatus, ToolDenialCode } from "./pipeline-types.js";
+export { EVENT_TYPES, isEvent } from "./events.js";
+export { isReportedUsage, type EventEnvelope, type JsonValue } from "./protocol.js";
 export type { PlanContext, RunContext } from "./context.js";
 
 export type Plan<P extends PlanSpec = PlanSpec> = (ctx: PlanContext) => P;
