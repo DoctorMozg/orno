@@ -49,7 +49,9 @@ The `package-pypi` jobs verify each GitHub Release archive and build a wheel con
 
 PyPI publishes through the Trusted Publisher for the project `orno` (owner `DoctorMozg`, repository `orno`, workflow `release.yml`, environment `pypi`) and runs only when the repository variable `PYPI_PUBLISH_ENABLED` is `true`. A new project needs a pending publisher before its first upload. [PyPI pending publishers](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
 
-The `publish-pypi` job collects the seven wheels after all five smoke tests pass. If the upload stops midway, rerun the publish job. It checks the checksums of wheels already on PyPI before uploading the missing ones. A release with publishing disabled still produces the wheel artifacts.
+The `any` job also builds the source distribution, `orno-<X.Y.Z>.tar.gz`, and runs `twine check --strict` on it along with its wheel. `pip install orno-<X.Y.Z>.tar.gz` builds the binary-less `py3-none-any` wheel, so the sdist works on any platform that has `orno` on `PATH`.
+
+The `publish-pypi` job collects the seven wheels and the sdist after all five smoke tests pass. If the upload stops midway, rerun the publish job. It checks the checksums of files already on PyPI before uploading the missing ones. A release with publishing disabled still produces the wheel and sdist artifacts.
 
 To rebuild wheels for a published release after a workflow fix, run the release
 workflow from `master` with the existing tag. It uses the source and native
