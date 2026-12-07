@@ -161,7 +161,7 @@ A pipeline is one JavaScript file. `plan()` returns the spec: a run `budget`, na
 - **`orno replay <recording.ndjson>`**: re-execute a run recorded with `--record`. No live LLM calls, no network, no MCP servers, no commands.
 - **`orno validate <pipeline.js>`**: evaluate `plan()` and validate the full policy surface (tool names, agent and MCP references, budget fields).
 - **`orno plan <pipeline.js>`**: static preview. No LLM or network. Prints the validated spec as JSON, with secrets as handles.
-- **`orno draft <goal>`**: ask a model for a pipeline. Only a draft whose `plan()` validates is written; `run()` is not checked, so review it before you run the draft.
+- **`orno draft <goal> --provider <provider> --model <model> --output <path.js>`**: ask a model for a pipeline. Only a draft whose `plan()` validates is written; `run()` is not checked, so review it before you run the draft.
 - **`orno types`**: print the TypeScript declarations (`orno.d.ts`) for pipeline scripts.
 - **`orno schema`**: print the JSON Schema of the spec `plan()` returns. Used to regenerate `schemas/pipeline.schema.json`.
 - **`orno completions <shell>`**: emit shell completions (bash, zsh, fish, elvish, powershell).
