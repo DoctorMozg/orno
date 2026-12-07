@@ -9,13 +9,16 @@ pub mod genai;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::error::LlmError;
+use crate::error::{AgentError, LlmError};
+use crate::middleware::ResolvedMiddleware;
 use crate::middleware::cache::ReportedUsage;
 
 pub use dummy::DummyTransport;
@@ -24,6 +27,12 @@ pub use genai::{GenAiTransport, provider_api_key_env};
 
 /// Every `provider` value an agent may name.
 pub const KNOWN_PROVIDERS: &[&str] = &["openai", "anthropic", "ollama", "openrouter"];
+
+pub(crate) fn is_provider_auth_header(provider: &str, name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || (provider == "anthropic" && name.eq_ignore_ascii_case("x-api-key"))
+}
 
 /// Requested reasoning effort, in increasing order. Each provider maps it
 /// onto the settings the configured model supports.
@@ -77,8 +86,8 @@ impl<'de> Deserialize<'de> for Effort {
 }
 
 /// Where and how to reach a provider when the agent does not use its
-/// default endpoint. Header values are credentials, so `Debug` hides them
-/// and the type is never serialized.
+/// default endpoint. Destinations and header values can hold credentials,
+/// so `Debug` hides them and the type is never serialized.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct EndpointOverride {
     /// Replaces the provider's default base URL (and `OLLAMA_HOST`).
@@ -92,7 +101,7 @@ impl fmt::Debug for EndpointOverride {
         let headers: BTreeMap<&String, &str> =
             self.headers.keys().map(|k| (k, "<redacted>")).collect();
         f.debug_struct("EndpointOverride")
-            .field("base_url", &self.base_url)
+            .field("base_url", &self.base_url.as_ref().map(|_| "<redacted>"))
             .field("headers", &headers)
             .finish()
     }
@@ -263,7 +272,27 @@ pub trait LlmTransport: Send + Sync {
     /// Returns an [`LlmError`] when the provider call, configuration or
     /// response parsing fails.
     async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError>;
+
+    /// Prepare any outbound destinations before the agent records a request start.
+    /// The returned future sends the prepared request when polled.
+    /// Network transports must override this method to enforce the destination
+    /// policy. The default delegates to an in-process transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if preparation fails or privacy refuses a destination.
+    async fn prepare_protected(
+        &self,
+        req: LlmRequest,
+        _middleware: &ResolvedMiddleware,
+    ) -> Result<PreparedCompletion<'_>, AgentError> {
+        Ok(self.complete(req))
+    }
 }
+
+/// A completion that the transport has prepared but has not started.
+pub type PreparedCompletion<'a> =
+    Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>>;
 
 #[cfg(test)]
 mod tests {
@@ -346,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_override_debug_hides_header_values_and_is_not_serialized() {
+    fn endpoint_override_hides_destination_and_credentials() {
         let endpoint = Arc::new(EndpointOverride {
             base_url: Some("https://proxy.example".into()),
             headers: BTreeMap::from([("Authorization".into(), "Bearer sk-live-1".into())]),
@@ -356,7 +385,9 @@ mod tests {
 
         let debug = format!("{req:?}");
         assert!(
-            debug.contains("Authorization") && !debug.contains("sk-live-1"),
+            debug.contains("Authorization")
+                && !debug.contains("sk-live-1")
+                && !debug.contains("proxy.example"),
             "{debug}"
         );
         let wire = serde_json::to_string(&req).expect("serializes");

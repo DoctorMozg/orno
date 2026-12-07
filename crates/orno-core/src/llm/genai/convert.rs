@@ -122,9 +122,7 @@ fn warn_if_ollama_remote(endpoint: &str) {
     };
     let Some(host) = url.host_str() else { return };
     if !matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
-        // Host only: the raw value may carry `user:password@`.
         tracing::warn!(
-            llm.ollama_host = %host,
             "OLLAMA_HOST points to a non-loopback address; \
              prompts and tool-call payloads will leave this machine in cleartext",
         );
@@ -631,7 +629,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_ollama_warning_logs_host_without_credentials() {
+    fn remote_ollama_warning_omits_the_unchecked_destination() {
         use crate::util::trace_capture::{
             TRACE_CAPTURE_LOCK, capture_drain, install_global_capture,
         };
@@ -645,9 +643,12 @@ mod tests {
         )));
 
         let logs = capture_drain(&buf);
-        assert!(logs.contains("gpu.example"), "{logs}");
         assert!(
-            !logs.contains("s3cret") && !logs.contains("user:"),
+            logs.contains("OLLAMA_HOST points to a non-loopback address"),
+            "{logs}"
+        );
+        assert!(
+            !logs.contains("gpu.example") && !logs.contains("s3cret") && !logs.contains("user:"),
             "{logs}"
         );
     }

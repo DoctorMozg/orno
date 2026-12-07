@@ -416,6 +416,16 @@ impl LoopAgent {
     ) -> Result<LlmResponse, AgentError> {
         let req = st.req;
         let llm_req = self.prepare_llm_request(req, llm_req, require_respond)?;
+        let prompt_excerpt = self.excerpt_for_wire(&llm_req.prompt);
+        let system_excerpt = llm_req.system.as_deref().map(|s| self.excerpt_for_wire(s));
+        let transport = &self.config.transport;
+        let completion = if req.middleware.pii.is_some() {
+            transport
+                .prepare_protected(llm_req, &req.middleware)
+                .await?
+        } else {
+            transport.complete(llm_req)
+        };
         self.config
             .sink
             .record(Event::LlmRequestStarted {
@@ -423,12 +433,12 @@ impl LoopAgent {
                 node_id: st.node_id.to_string(),
                 provider: req.provider.to_string(),
                 model: req.model.to_string(),
-                prompt_excerpt: self.excerpt_for_wire(&llm_req.prompt),
-                system_excerpt: llm_req.system.as_deref().map(|s| self.excerpt_for_wire(s)),
+                prompt_excerpt,
+                system_excerpt,
             })
             .await;
 
-        let mut response = match self.config.transport.complete(llm_req).await {
+        let mut response = match completion.await {
             Ok(resp) => resp,
             Err(err) => return Err(self.report_llm_error(st, err).await),
         };

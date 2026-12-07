@@ -25,9 +25,11 @@ const SPLIT_PIPE_RENDER_CAP: u32 = 264_000;
 struct Upstream {
     url: String,
     listener: TcpListener,
+    expected_line: Option<&'static str>,
 }
 
 struct UpstreamRequest {
+    line: String,
     body: String,
     headers: BTreeMap<String, Vec<String>>,
 }
@@ -41,7 +43,13 @@ impl Upstream {
         Self {
             url: format!("http://{}/v1", listener.local_addr().unwrap()),
             listener,
+            expected_line: Some("POST /v1/chat/completions HTTP/1.1"),
         }
+    }
+
+    fn capture_all_routes(mut self) -> Self {
+        self.expected_line = None;
+        self
     }
 
     fn serve(
@@ -55,7 +63,11 @@ impl Upstream {
             match self.listener.accept() {
                 Ok((socket, _)) => {
                     let reply = replies.pop_front();
-                    requests.push(exchange(socket, reply.as_ref()));
+                    let request = exchange(socket, reply.as_ref());
+                    if let Some(expected) = self.expected_line {
+                        assert_eq!(request.line, expected);
+                    }
+                    requests.push(request);
                 },
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     if !matches!(
@@ -77,7 +89,6 @@ fn exchange(mut socket: TcpStream, reply: Option<&Value>) -> UpstreamRequest {
     let mut reader = BufReader::new(&mut socket);
     let mut first = String::new();
     reader.read_line(&mut first).unwrap();
-    assert_eq!(first.trim_end(), "POST /v1/chat/completions HTTP/1.1");
 
     let mut headers = BTreeMap::<String, Vec<String>>::new();
     loop {
@@ -97,7 +108,10 @@ fn exchange(mut socket: TcpStream, reply: Option<&Value>) -> UpstreamRequest {
                 .push(value.trim().to_owned());
         }
     }
-    let mut body = vec![0; headers["content-length"][0].parse().unwrap()];
+    let length = headers
+        .get("content-length")
+        .map_or(0, |values| values[0].parse().unwrap());
+    let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
     let request = String::from_utf8(body).expect("provider request is UTF-8");
     let (status, response) = match reply {
@@ -115,6 +129,7 @@ fn exchange(mut socket: TcpStream, reply: Option<&Value>) -> UpstreamRequest {
     )
     .unwrap();
     UpstreamRequest {
+        line: first.trim_end().to_owned(),
         body: request,
         headers,
     }
@@ -190,6 +205,7 @@ struct Run {
     stdout: String,
     stderr: String,
     envelopes: Vec<Value>,
+    request_lines: Vec<String>,
     requests: Vec<Value>,
     request_bodies: Vec<String>,
     request_headers: Vec<BTreeMap<String, Vec<String>>>,
@@ -197,13 +213,23 @@ struct Run {
 
 impl Run {
     fn from_output(output: std::process::Output, captured: Vec<UpstreamRequest>) -> Self {
+        let request_lines = captured
+            .iter()
+            .map(|request| request.line.clone())
+            .collect();
         let (request_bodies, request_headers): (Vec<_>, Vec<_>) = captured
             .into_iter()
             .map(|request| (request.body, request.headers))
             .unzip();
         let requests = request_bodies
             .iter()
-            .map(|body| serde_json::from_str(body).expect("provider request is JSON"))
+            .map(|body| {
+                if body.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_str(body).expect("provider request is JSON")
+                }
+            })
             .collect();
         let stdout = String::from_utf8(output.stdout).unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
@@ -216,6 +242,7 @@ impl Run {
             stdout,
             stderr,
             envelopes,
+            request_lines,
             requests,
             request_bodies,
             request_headers,
@@ -295,6 +322,8 @@ struct RunOptions<'a> {
     fixture_path: Option<&'a Path>,
     script_dir: Option<&'a Path>,
     trace_filter: &'a str,
+    ollama_host: Option<&'a str>,
+    declared_secret: Option<&'a str>,
 }
 
 impl Default for RunOptions<'_> {
@@ -305,6 +334,8 @@ impl Default for RunOptions<'_> {
             fixture_path: None,
             script_dir: None,
             trace_filter: "orno_core=trace,orno=trace",
+            ollama_host: None,
+            declared_secret: None,
         }
     }
 }
@@ -318,10 +349,16 @@ fn run_with_options(
 ) -> Run {
     let file = options.script_dir.unwrap_or(cwd).join("pipeline.js");
     let task = json!(options.task);
+    let secrets = if options.declared_secret.is_some() {
+        r#"export const secrets = ["ORNO_ROUTE_FIXTURE_SECRET"];"#
+    } else {
+        ""
+    };
     std::fs::write(
         &file,
         format!(
-            r"export function plan() {{ return {spec}; }}
+            r"{secrets}
+export function plan() {{ return {spec}; }}
 export async function run(ctx) {{
   const r = await ctx.agent.a({task});
   return {{
@@ -338,6 +375,12 @@ export async function run(ctx) {{
     if let Some(path) = options.fixture_path {
         command.env("PATH", path);
     }
+    if let Some(host) = options.ollama_host {
+        command.env("OLLAMA_HOST", host);
+    }
+    if let Some(secret) = options.declared_secret {
+        command.env("ORNO_ROUTE_FIXTURE_SECRET", secret);
+    }
     let output = command
         .current_dir(cwd)
         .args([
@@ -348,6 +391,7 @@ export async function run(ctx) {{
         .arg(file)
         .env_remove("ORNO_TEST_LLM_TRANSPORT")
         .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
         .env("NO_PROXY", "127.0.0.1")
         .env("no_proxy", "127.0.0.1")
         .env("RUST_LOG", options.trace_filter)
@@ -5971,7 +6015,7 @@ fn agent_boundary_provider_protects_metadata_and_preserves_authentication() {
         let upstream = Upstream::start();
         let mut plan = spec(&upstream.url, &[]);
         plan["agents"]["a"]["headers"] = json!({
-            "AUTHORIZATION":"Bearer synthetic-auth@example.test",
+            "aUTHORIZATION":"Bearer synthetic-auth@example.test",
             "X-Fixture-Context":format!("before {PRIVATE} after"),
             "X-Fixture-Field":"synthetic metadata ID",
             "X-Fixture-Sibling":"keep synthetic sibling"
@@ -6028,5 +6072,154 @@ fn agent_boundary_provider_treats_host_header_as_destination_identity() {
             result.require_success();
             assert_eq!(result.request_headers[0]["host"], ["loopback-fixture.test"]);
         }
+    }
+}
+
+#[test]
+fn agent_boundary_provider_checks_completion_and_probe_routes_before_any_request() {
+    for (pattern, blocked) in [
+        (None, false),
+        (Some(r"unmatched-route-fixture"), false),
+        (Some(r"/chat/completions$"), true),
+        (Some(r"/models$"), true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start().capture_all_routes();
+        let mut plan = spec(&upstream.url, &[]);
+        plan["agents"]["a"]["provider"] = json!("openrouter");
+        plan["agents"]["a"]["effort"] = json!("LOW");
+        if let Some(pattern) = pattern {
+            plan["agents"]["a"]["middleware"]["pii"] = host_privacy("route", pattern);
+        }
+        let result = run(
+            upstream,
+            &plan,
+            vec![json!({"data":[]}), text("done", 4, 2)],
+            dir.path(),
+        );
+        if blocked {
+            result.require_privacy_failure();
+            assert!(result.request_lines.is_empty());
+            assert!(result.llm_lifecycle().is_empty());
+        } else {
+            result.require_success();
+            assert_eq!(
+                result.request_lines,
+                [
+                    "GET /v1/models HTTP/1.1",
+                    "POST /v1/chat/completions HTTP/1.1"
+                ]
+            );
+            assert!(
+                result
+                    .request_headers
+                    .iter()
+                    .all(|headers| { headers["authorization"] == ["Bearer fixture-key"] })
+            );
+        }
+    }
+}
+
+#[test]
+fn agent_boundary_provider_checks_ollama_environment_route() {
+    for protect in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start().capture_all_routes();
+        let host = upstream.url.replace("/v1", "/private-route-fixture/v1");
+        let mut plan = spec(&upstream.url, &[]);
+        let agent = plan["agents"]["a"].as_object_mut().unwrap();
+        agent.remove("base_url");
+        agent.remove("headers");
+        agent.insert("provider".into(), json!("ollama"));
+        agent.insert("model".into(), json!("local"));
+        if protect {
+            agent.insert(
+                "middleware".into(),
+                json!({"pii":host_privacy("route", r"/private-route-fixture/api/chat$")}),
+            );
+        }
+        let result = run_with_options(
+            upstream,
+            &plan,
+            vec![json!({
+                "model":"local","message":{"role":"assistant","content":"done"},
+                "done":true,"done_reason":"stop","prompt_eval_count":4,"eval_count":2,
+            })],
+            dir.path(),
+            RunOptions {
+                ollama_host: Some(&host),
+                ..RunOptions::default()
+            },
+        );
+        if protect {
+            result.require_privacy_failure();
+            assert!(result.request_lines.is_empty());
+            assert!(result.llm_lifecycle().is_empty());
+            result.excludes(&["private-route-fixture"]);
+        } else {
+            result.require_success();
+            assert_eq!(
+                result.request_lines,
+                ["POST /private-route-fixture/api/chat HTTP/1.1"]
+            );
+        }
+    }
+}
+
+#[test]
+fn agent_boundary_provider_distinguishes_header_literals_from_secrets_in_routes() {
+    const VALUE: &str = "tenant-fixture-r6q2b";
+    for (protect, declared_secret, auth_literal) in [
+        (false, true, true),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+        (true, false, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start().capture_all_routes();
+        let url = upstream.url.replace("/v1", &format!("/{VALUE}/v1"));
+        let authorization = if auth_literal {
+            format!("Bearer {VALUE}")
+        } else {
+            "Bearer fixture-key".into()
+        };
+        let mut plan = spec(&url, &[]);
+        let auth = if declared_secret && auth_literal {
+            json!({"$secret":"ORNO_ROUTE_FIXTURE_SECRET","prefix":"Bearer "})
+        } else {
+            json!(authorization)
+        };
+        plan["agents"]["a"]["headers"] = json!({
+            "aUTHORIZATION": auth,
+            "X-Tenant": VALUE,
+        });
+        if protect {
+            plan["agents"]["a"]["middleware"]["pii"] = email_pii();
+        }
+        let result = run_with_options(
+            upstream,
+            &plan,
+            vec![text("done", 4, 2)],
+            dir.path(),
+            RunOptions {
+                declared_secret: declared_secret.then_some(VALUE),
+                ..RunOptions::default()
+            },
+        );
+        if protect && (declared_secret || auth_literal) {
+            result.require_privacy_failure();
+            assert!(result.request_lines.is_empty());
+            assert!(result.llm_lifecycle().is_empty());
+        } else {
+            result.require_success();
+            assert_eq!(
+                result.request_lines,
+                [format!("POST /{VALUE}/v1/chat/completions HTTP/1.1")]
+            );
+            assert_eq!(result.request_headers[0]["authorization"], [authorization]);
+            assert_eq!(result.request_headers[0]["x-tenant"], [VALUE]);
+        }
+        result.excludes(&[VALUE]);
     }
 }

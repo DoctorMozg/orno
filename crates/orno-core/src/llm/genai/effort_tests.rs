@@ -246,3 +246,126 @@ async fn legacy_anthropic_thinking_respects_the_completion_cap() {
         .unwrap();
     assert!(undersized.get("thinking").is_none());
 }
+
+fn route_policy(pattern: &str) -> ResolvedMiddleware {
+    let config: crate::middleware::MiddlewareConfig = serde_json::from_value(json!({
+        "pii":{"recognizers":[{"id":"route_fixture","kind":"regex","pattern":pattern,"action":"redact"}]}
+    }))
+    .unwrap();
+    config.resolve(None)
+}
+
+#[rstest::rstest]
+#[case("openai", "gpt-5", "/v1/chat/completions")]
+#[case("openrouter", "openai/gpt-5", "/api/v1/chat/completions")]
+#[case("anthropic", "claude-sonnet-4-6", "/v1/messages")]
+#[tokio::test]
+async fn checked_default_route_is_refused_without_sending(
+    #[case] provider: &str,
+    #[case] model: &str,
+    #[case] route: &str,
+) {
+    let transport = GenAiTransport::from_providers([provider], &BTreeMap::new()).unwrap();
+    let request = LlmRequest::from_prompt(provider, model, "loopback fixture");
+    let policy = route_policy(&format!("{route}$"));
+    let result = transport.prepare_protected(request, &policy).await;
+    assert!(matches!(
+        result,
+        Err(AgentError::PrivacyBlocked { decision })
+            if decision.disposition == crate::middleware::privacy::Disposition::Blocked(
+                crate::middleware::privacy::BlockReason::Identity
+            ) && decision.rules.iter().any(|rule| rule.rule_id == "route_fixture")
+    ));
+}
+
+#[rstest::rstest]
+#[case("openai", "gpt-5", "aUTHORIZATION", "Bearer fixture-override")]
+#[case(
+    "openrouter",
+    "openai/gpt-5",
+    "aUTHORIZATION",
+    "Bearer fixture-override"
+)]
+#[case("anthropic", "claude-sonnet-4-6", "X-aPi-KeY", "fixture-override")]
+#[case("ollama", "local", "aUTHORIZATION", "Bearer fixture-override")]
+#[tokio::test]
+async fn checked_completion_matches_locked_adapter_wire_defaults(
+    #[case] provider: &str,
+    #[case] model: &str,
+    #[case] auth_header: &str,
+    #[case] auth_value: &str,
+) {
+    let server = MockServer::start().await;
+    mount_completion(&server, provider, json!({"model":model}), 4).await;
+    let secrets = provider_api_key_env(provider)
+        .map(|env| (env.to_string(), "fixture-provider-key".into()))
+        .into_iter()
+        .collect();
+    let transport = GenAiTransport::from_providers([provider], &secrets).unwrap();
+    let policy = route_policy("never-matching-route-fixture");
+    for declared_auth in [false, true] {
+        let mut request = request(&server, provider, model, None);
+        let endpoint = Arc::make_mut(request.endpoint.as_mut().unwrap());
+        if matches!(provider, "openai" | "openrouter") {
+            let base = endpoint.base_url.as_mut().unwrap();
+            base.push_str("/?fixture=wire-control");
+        }
+        if declared_auth {
+            endpoint
+                .headers
+                .insert(auth_header.into(), auth_value.into());
+        }
+        transport.complete(request.clone()).await.unwrap();
+        transport
+            .prepare_protected(request, &policy)
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+    }
+    let captured = server.received_requests().await.unwrap();
+    assert_eq!(captured.len(), 4);
+    for pair in captured.chunks_exact(2) {
+        assert_eq!(pair[0].method, pair[1].method);
+        assert_eq!(pair[0].url, pair[1].url);
+        assert_eq!(pair[0].headers, pair[1].headers);
+        assert_eq!(pair[0].body, pair[1].body);
+    }
+    if provider == "anthropic" {
+        assert_eq!(captured[0].headers["anthropic-version"], "2023-06-01");
+    }
+    assert_eq!(captured[3].headers.get(auth_header).unwrap(), auth_value);
+}
+
+#[tokio::test]
+async fn checked_completion_keeps_redirects_inside_the_privacy_boundary() {
+    let server = MockServer::start().await;
+    let other = MockServer::start().await;
+    let destination = format!("{}/unprepared-route", other.uri());
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", destination))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/unprepared-route"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model":"gpt-5","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},
+            "finish_reason":"stop"}]
+        })))
+        .expect(1)
+        .mount(&other)
+        .await;
+    let transport = GenAiTransport::from_providers(["openai"], &BTreeMap::new()).unwrap();
+    let request = request(&server, "openai", "gpt-5", None);
+    let policy = route_policy("/unprepared-route$");
+    let protected = transport
+        .prepare_protected(request.clone(), &policy)
+        .await
+        .unwrap();
+    assert!(protected.await.is_err());
+    assert!(other.received_requests().await.unwrap().is_empty());
+    transport.complete(request).await.unwrap();
+    assert_eq!(other.received_requests().await.unwrap().len(), 1);
+}

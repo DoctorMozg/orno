@@ -10,6 +10,7 @@ mod convert;
 mod effort;
 #[cfg(test)]
 mod effort_tests;
+mod routes;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -18,18 +19,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use genai::Client;
 use genai::chat::{
     ChatMessage, ChatOptions, ChatRequest, ChatResponse, ReasoningEffort, StopReason,
 };
+use genai::{Client, ModelSpec, ServiceTarget};
 use tracing::instrument::WithSubscriber;
 use tracing::{Dispatch, instrument};
 
-use crate::error::LlmError;
+use crate::error::{AgentError, LlmError};
 use crate::llm::KNOWN_PROVIDERS;
+use crate::middleware::ResolvedMiddleware;
 use crate::pipeline::AgentConfig;
 
-use super::{EndpointOverride, LlmRequest, LlmResponse, LlmTransport, OrnoChatToolCall};
+use super::{
+    EndpointOverride, LlmRequest, LlmResponse, LlmTransport, OrnoChatToolCall, PreparedCompletion,
+};
 pub use convert::provider_api_key_env;
 use convert::{
     build_client, build_override_client, convert_reported_usage, convert_usage,
@@ -37,6 +41,7 @@ use convert::{
     request_headers,
 };
 use effort::EffortResolver;
+use routes::PreparedRoutes;
 
 pub(crate) fn has_legacy_effort_suffix(provider: &str, model: &str) -> bool {
     let (_, model) = model.split_once("::").unwrap_or(("", model));
@@ -68,6 +73,7 @@ type ClientKey = (String, String);
 /// plus one per `(provider, base_url)` an agent overrides.
 pub struct GenAiTransport {
     clients: HashMap<String, Arc<Client>>,
+    protected_client: Client,
     /// Kept to build override clients on first use; holds credentials, so
     /// `Debug` never prints it.
     secrets: BTreeMap<String, String>,
@@ -129,6 +135,7 @@ impl GenAiTransport {
         }
         Ok(Self {
             clients,
+            protected_client: routes::redirect_free_client()?,
             secrets: secrets.clone(),
             overridden: Mutex::new(HashMap::new()),
             effort: EffortResolver::default(),
@@ -161,14 +168,8 @@ impl GenAiTransport {
             base_url,
             &self.secrets,
         )?);
-        // Host only: the url may carry `user:password@`.
-        let host = reqwest::Url::parse(base_url)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_string))
-            .unwrap_or_default();
         tracing::debug!(
             llm.provider = %req.provider,
-            llm.base_url_host = %host,
             "built client for overridden endpoint",
         );
         cache.insert(key, Arc::clone(&client));
@@ -187,10 +188,34 @@ impl LlmTransport for GenAiTransport {
     )]
     async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
         let client = self.client_for(&req)?;
+        self.complete_using(&client, req, None).await
+    }
 
+    async fn prepare_protected(
+        &self,
+        req: LlmRequest,
+        middleware: &ResolvedMiddleware,
+    ) -> Result<PreparedCompletion<'_>, AgentError> {
+        let prepared = self.prepare_routes(&req, middleware).await?;
+        Ok(Box::pin(self.complete_using(
+            &self.protected_client,
+            req,
+            Some(prepared),
+        )))
+    }
+}
+
+impl GenAiTransport {
+    async fn complete_using(
+        &self,
+        client: &Client,
+        req: LlmRequest,
+        prepared: Option<PreparedRoutes>,
+    ) -> Result<LlmResponse, LlmError> {
         // The adapter can normalize explicit zero and omission to the same value.
         let mut options = ChatOptions::default().with_capture_raw_body(true);
-        if let Some(EndpointOverride { headers, .. }) = req.endpoint.as_deref()
+        if prepared.is_none()
+            && let Some(EndpointOverride { headers, .. }) = req.endpoint.as_deref()
             && !headers.is_empty()
         {
             options = options.with_extra_headers(request_headers(&req.provider, headers));
@@ -202,8 +227,17 @@ impl LlmTransport for GenAiTransport {
             options = options.with_max_tokens(max);
         }
 
-        let options = self.effort.apply(&client, &req, options).await;
-        let response = exec_chat_with_retry(&client, &req, &options).await?;
+        let options = self
+            .effort
+            .apply(&req, options, async {
+                match &prepared {
+                    Some(routes) => routes.probe.as_ref()?.discover(&req).await,
+                    None => effort::discover(client, &req).await,
+                }
+            })
+            .await;
+        let target = prepared.map(|routes| routes.completion);
+        let response = exec_chat_with_retry(client, &req, &options, target).await?;
         chat_response_to_llm_response(response)
     }
 }
@@ -279,17 +313,23 @@ fn build_chat(req: &LlmRequest) -> ChatRequest {
 /// `ChatRequest`, so a retry rebuilds it from `req` instead of every
 /// attempt paying for a clone up front. An attempt that exceeds
 /// [`LLM_REQUEST_TIMEOUT`] is not retried.
+fn chat_model(req: &LlmRequest) -> (&str, Option<ReasoningEffort>) {
+    if req.effort.is_none() {
+        legacy_effort(&req.provider, &req.model)
+    } else {
+        (&req.model, None)
+    }
+}
+
 async fn exec_chat_with_retry(
     client: &Client,
     req: &LlmRequest,
     options: &ChatOptions,
+    target: Option<ServiceTarget>,
 ) -> Result<ChatResponse, LlmError> {
-    let (provider, model) = (&*req.provider, &*req.model);
-    let (model, legacy_effort) = if req.effort.is_none() {
-        legacy_effort(provider, model)
-    } else {
-        (model, None)
-    };
+    let provider = req.provider.as_ref();
+    let (model, legacy_effort) = chat_model(req);
+    let target: ModelSpec = target.map_or_else(|| model.into(), Into::into);
     let legacy_options = legacy_effort.map(|effort| options.clone().with_reasoning_effort(effort));
     let options = legacy_options.as_ref().unwrap_or(options);
     let mut attempt: u32 = 0;
@@ -297,7 +337,7 @@ async fn exec_chat_with_retry(
         // genai can trace raw bodies and echo malformed values in adapter logs.
         // Scope the suppression to this SDK call and log safe metadata here.
         let call = client
-            .exec_chat(model, build_chat(req), Some(options))
+            .exec_chat(target.clone(), build_chat(req), Some(options))
             .with_subscriber(Dispatch::none());
         match within(LLM_REQUEST_TIMEOUT, call).await? {
             Ok(resp) => return Ok(resp),
