@@ -58,6 +58,15 @@ pub struct McpToolReply {
     pub structured_content: Option<Value>,
 }
 
+/// A protocol rejection projected from a transport error without rendering it.
+pub(crate) struct McpProtocolError<'a> {
+    pub code: i32,
+    pub message: &'a str,
+    pub data: Option<&'a Value>,
+}
+
+pub(crate) use rmcp_client::protocol_error;
+
 /// Protocol client seam. Dispatched as `Arc<dyn McpClient>` for tool
 /// invocations (`call_tool` takes `&self`) and as `Box<dyn McpClient>` for
 /// lifecycle management (`initialize`/`shutdown` take `&mut self`).

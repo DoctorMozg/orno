@@ -50,6 +50,10 @@ impl OutputSchema {
         }
     }
 
+    pub(crate) fn is_valid(&self, args: &Value) -> bool {
+        self.validator.is_valid(args)
+    }
+
     fn violations(&self, args: &Value) -> Vec<String> {
         self.validator
             .iter_errors(args)
@@ -94,6 +98,10 @@ impl OutputContract {
         self.schema.tool()
     }
 
+    pub(crate) fn is_valid(&self, args: &Value) -> bool {
+        self.schema.is_valid(args)
+    }
+
     /// Judge the arguments of one `Respond` call.
     pub(crate) fn judge(&mut self, args: &Value) -> Verdict {
         let errors = self.schema.violations(args);
@@ -102,6 +110,19 @@ impl OutputContract {
         } else {
             self.reject(errors)
         }
+    }
+
+    /// Spend a correction using only schema metadata. Validation errors can
+    /// contain instance values and even instance-derived property names.
+    pub(crate) fn reject_protected(&mut self, args: &Value) -> Verdict {
+        let errors = self
+            .schema
+            .validator
+            .iter_errors(args)
+            .take(MAX_REPORTED_ERRORS)
+            .map(|error| format!("violated schema constraint at #{}", error.schema_path()))
+            .collect();
+        self.reject(errors)
     }
 
     /// Judge a turn that ended in plain text without calling `Respond`.

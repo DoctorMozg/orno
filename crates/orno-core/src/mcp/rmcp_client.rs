@@ -38,7 +38,20 @@ use crate::events::Redactor;
 use crate::pipeline::schema::{McpAuthConfig, McpHttpConfig, McpStdioConfig};
 use crate::pipeline::secret::SecretString;
 
-use super::{McpClient, McpTool, McpToolCallResult, McpToolReply};
+use super::{McpClient, McpProtocolError, McpTool, McpToolCallResult, McpToolReply};
+
+pub(crate) fn protocol_error<'a>(
+    source: &'a (dyn std::error::Error + 'static),
+) -> Option<McpProtocolError<'a>> {
+    let rmcp::ServiceError::McpError(error) = source.downcast_ref()? else {
+        return None;
+    };
+    Some(McpProtocolError {
+        code: error.code.0,
+        message: &error.message,
+        data: error.data.as_ref(),
+    })
+}
 
 /// Maximum time a single MCP handshake step (transport `serve`,
 /// `list_all_tools`, shutdown `cancel`) may run before the client
