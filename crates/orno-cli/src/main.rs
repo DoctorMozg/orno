@@ -116,7 +116,7 @@ async fn dispatch(args: Cli) -> Result<()> {
             model,
             output,
         } => commands::draft::run(&goal, &provider, &model, &output).await,
-        Command::Schema => commands::schema::run(),
+        Command::Schema { events } => commands::schema::run(events),
         Command::Types => commands::types::run(),
         Command::Completions { shell } => commands::completions::run(shell),
     }
