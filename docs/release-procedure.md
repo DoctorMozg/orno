@@ -6,8 +6,9 @@ This page is the operator-facing checklist for cutting an orno release. The rele
 
 - Local clone is on `master`, fully up to date.
 - CI is green on the head commit, including the npm and Python SDK middleware tests.
-- `CHANGELOG.md` updated with the new version block, including any entries under a `### Security` heading for advisory-grade fixes.
+- `CHANGELOG.md` has the new version block, written to the [changelog format](#changelog-format) below.
 - You have push rights to tags on `DoctorMozg/orno`.
+- Publishing is switched on for every registry you expect the release to reach. Run `gh variable list`: `PYPI_PUBLISH_ENABLED` and `NPM_PUBLISH_ENABLED` must both be `true`, because `publish-pypi` and `publish-npm` are skipped without them and the release still looks green. Every npm package the release publishes must already exist with a trusted publisher (see [Publish to npm](#publish-to-npm)). crates.io has no CI job, so it needs your own token (see [Publish to crates.io](#publish-to-cratesio)).
 
 ## Cut a release
 
@@ -18,7 +19,7 @@ This page is the operator-facing checklist for cutting an orno release. The rele
    git push origin v<X.Y.Z>
    ```
    Pre-release? Use `v<X.Y.Z>-rc.1` (or similar `-` suffix). The release workflow auto-detects pre-releases via `contains(github.ref, '-')`.
-   Match the tag to `workspace.package.version` in the root `Cargo.toml`. Use that same version in `npm/orno/package.json`, its four optional dependencies, and the npm lockfile. Give the top `CHANGELOG.md` heading the release date (`## X.Y.Z - YYYY-MM-DD`); the release and PyPI jobs fail without it. Prerelease tags such as `vX.Y.Z-rc.1` skip this check. Also bump the pinned version in the README install command and examples to the new tag.
+   Match the tag to `workspace.package.version` in the root `Cargo.toml`. Use that same version in `npm/orno/package.json`, its four optional dependencies, and the npm lockfile. Give the top `CHANGELOG.md` heading the release date (`## X.Y.Z - YYYY-MM-DD`); the release and PyPI jobs fail without it, and the heading must match the tag's version exactly. Prerelease tags such as `vX.Y.Z-rc.1` skip this check. Also bump the pinned version in the README install command and examples to the new tag.
 3. **Wait for the draft release.** The `release` workflow creates the GitHub Release as a **draft** first, then runs the `upload-assets` matrix. If any platform build fails, `fail-fast: true` aborts the rest and the draft stays in place for you to triage. **Do not retry by re-tagging** — fix the source, delete the draft, retag.
 4. **Verify all assets attached.** On the draft release page, confirm:
    - `orno-v<X.Y.Z>-x86_64-unknown-linux-gnu.tar.gz` (+ `.sha256`)
@@ -33,9 +34,11 @@ This page is the operator-facing checklist for cutting an orno release. The rele
 
 After the GitHub Release goes live, `package-npm` verifies the checksums and packs those same binaries for npm. It installs the SDK and Linux binary package, checks the CLI version, and verifies email redaction in a command result through the SDK. The five tarballs are available in the `npm-tarballs` workflow artifact.
 
-For the first npm release, use an account with publishing rights in the `@doctormozg` scope. Download the verified tarballs and publish the four platform packages first, then `@doctormozg/orno`. Use `npm publish ./<tarball> --access public --tag latest` for a stable release and `--tag next` for a prerelease.
+The `publish-npm` job uses npm trusted publishing and runs only when the repository variable `NPM_PUBLISH_ENABLED` is `true`. It needs a trusted publisher on all five packages: owner `DoctorMozg`, repository `orno`, workflow `release.yml`, and the `npm publish` action allowed. [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/)
 
-For subsequent releases, configure GitHub Actions as a trusted publisher on all five packages. Use owner `DoctorMozg`, repository `orno`, workflow `release.yml`, and allow the `npm publish` action. Once configured, set the GitHub repository variable `NPM_PUBLISH_ENABLED` to `true`. [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/)
+npm only lets you configure a trusted publisher on a package that already exists. A package that is new in a release, such as `@doctormozg/orno-linux-arm64` in 2.3.0, therefore needs a first manual publish (a `0.0.0-stage` placeholder is enough) and its trusted publisher before you push the tag. Without that, `publish-npm` fails on the new package and nothing from that release reaches npm.
+
+To publish by hand instead, when CI publishing is off or for a package's first release, download the verified tarballs from the `npm-tarballs` artifact and publish the four platform packages first, then `@doctormozg/orno`. Use `npm publish ./<tarball> --access public --tag latest` for a stable release and `--tag next` for a prerelease.
 
 The `publish-npm` job publishes the platform packages before the SDK. If a publish fails midway, rerun the failed job. It checks the tarball integrity of versions that are already on npm before continuing.
 
@@ -43,7 +46,7 @@ The `publish-npm` job publishes the platform packages before the SDK. If a publi
 
 The `package-pypi` jobs verify each GitHub Release archive and build a wheel containing that executable and the Python SDK. Each job installs its wheel on the matching platform, checks the CLI version, and verifies email redaction in a command result through a Python callback. Each static Linux musl executable ships as two wheels, tagged `manylinux_2_17_<arch>` and `musllinux_1_2_<arch>`, after `readelf` confirms it has no interpreter and no shared-library dependencies; Alpine also installs and runs the musllinux wheel. A `py3-none-any` wheel without an executable covers other platforms and uses an `orno` found on `PATH`. The Mac wheel uses the executable's deployment target, rounded up if it requires a minor or patch release. The Python package version comes from Cargo, with prereleases normalized to PEP 440. For example, `v2.1.0-rc.1` becomes `2.1.0rc1` on PyPI. [Platform tags](https://packaging.python.org/en/latest/specifications/platform-compatibility-tags/), [Version specifiers](https://packaging.python.org/en/latest/specifications/version-specifiers/)
 
-Before the first PyPI release, configure a pending Trusted Publisher for the project `orno`. Specify owner `DoctorMozg`, repository `orno`, workflow `release.yml`, and environment `pypi`. Set the GitHub repository variable `PYPI_PUBLISH_ENABLED` to `true` once you are ready to publish. The first successful upload creates the PyPI project. [PyPI pending publishers](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
+PyPI publishes through the Trusted Publisher for the project `orno` (owner `DoctorMozg`, repository `orno`, workflow `release.yml`, environment `pypi`) and runs only when the repository variable `PYPI_PUBLISH_ENABLED` is `true`. A new project needs a pending publisher before its first upload. [PyPI pending publishers](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
 
 The `publish-pypi` job collects the seven wheels after all five smoke tests pass. If the upload stops midway, rerun the publish job. It checks the checksums of wheels already on PyPI before uploading the missing ones. A release with publishing disabled still produces the wheel artifacts.
 
@@ -56,6 +59,18 @@ for v2.3.0 and later.
 ```bash
 gh workflow run release.yml --ref master -f tag=v<X.Y.Z>
 ```
+
+## Publish to crates.io
+
+No workflow job publishes the crates. After the GitHub Release is live, publish `orno-core` and `orno` by hand from the tag. A published crate version cannot be replaced, only yanked, so dry-run first.
+
+```
+git checkout v<X.Y.Z>
+cargo publish --workspace --dry-run --locked
+cargo publish --workspace --locked
+```
+
+`--workspace` publishes `orno-core` before `orno`. The token comes from `credentials.toml` under `CARGO_HOME` or from `CARGO_REGISTRY_TOKEN`. Confirm afterwards that `https://crates.io/crates/orno` and `https://crates.io/crates/orno-core` show the new version.
 
 ## Move the major tag (`@v0`, `@v1`, …)
 
@@ -74,25 +89,31 @@ If a published version turns out broken or compromised:
    git push -f origin v0
    ```
    This is the single point of truth for `uses: DoctorMozg/orno@v0` consumers — once the major tag moves, new CI runs pick up the rollback automatically.
-3. **Do not delete the version tag** (`v<bad>`). Keep the bad tag in git so users referencing it get a clean, identifiable version rather than a confusing 404. Note the rollback in `CHANGELOG.md` under `### Security` if the cause was a vulnerability.
+3. **Do not delete the version tag** (`v<bad>`). Keep the bad tag in git so users referencing it get a clean, identifiable version rather than a confusing 404. Note the rollback in `CHANGELOG.md` under Fixes, naming the advisory id, if the cause was a vulnerability.
 4. **Cut a fixed release** on top of master with the next patch number. Roll the major tag forward to it.
 
-## CHANGELOG security format
+## Changelog format
 
-Security-relevant fixes go under a `### Security` heading inside the version block:
+Write each release block as a dry list of changes. No narrative and no first person: an entry names what changed, not who changed it.
+
+- One line per change.
+- Group lines under these headings, in this order, and drop the empty ones: Features, Improvements, Changes, Fixes (bugs and problems), Breaking changes.
+- Link the PR on every entry. Add the task link only when a task exists.
+- A security fix goes under Fixes and names its advisory id (`RUSTSEC-…`, `CVE-…` or `GHSA-…`).
 
 ```
-## [0.1.2] - 2026-04-28
+## 2.3.0 - 2026-12-07
 
-### Security
-- Fix supply-chain RCE in `action.yml` (would download install.sh from
-  attacker-controlled `master` if `ORNO_VERSION` was unset). CVE-pending.
+### Fixes
 
-### Fixed
-- ...
+- `serde_json` 1.0.157 for RUSTSEC-2026-0649. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+
+### Breaking changes
+
+- A call to a tool missing from `allowed_tools` fails with `tool_denied` instead of `executor_error`. ([#53](https://github.com/DoctorMozg/orno/pull/53))
 ```
 
-This format is what RustSec and downstream advisory feeds parse. Skipping the `### Security` heading hides the fix from automated tooling even if it lands in the patch notes.
+Releases before 2.3.0 keep their older Keep a Changelog headings. The release workflow checks only the dated `## X.Y.Z - YYYY-MM-DD` heading.
 
 ## Why so manual?
 
