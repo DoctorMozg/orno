@@ -6,6 +6,7 @@
   const stringify = JSON.stringify;
   const apply = Reflect.apply;
   const builtinString = String;
+  const isWellFormed = Function.call.bind(String.prototype.isWellFormed);
   const { create, getOwnPropertyDescriptor, getOwnPropertyNames, getPrototypeOf, hasOwn, keys, setPrototypeOf } = Object;
   const objectPrototype = Object.prototype;
   const arrayPrototype = Array.prototype;
@@ -100,8 +101,10 @@
     let record = "[";
     for (let i = 0; i < snapshots.length; i++) {
       const { kind, value } = snapshots[i];
+      const text = `${value ?? ""}`;
       if (i > 0) record += ",";
-      record += `{"${kind}":${stringify(`${value ?? ""}`)}}`;
+      // Keep an unpaired surrogate from invalidating the entire Rust record.
+      record += isWellFormed(text) ? `{"${kind}":${stringify(text)}}` : '"invalid_utf16"';
     }
     record += "]";
     if (pendingConsole) pendingConsole[pendingConsole.length] = [level, record];

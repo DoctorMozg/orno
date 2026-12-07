@@ -1547,6 +1547,51 @@ export async function run() {
 }
 
 #[test]
+fn console_preserves_safe_siblings_of_unpaired_surrogates() {
+    let (_dir, path) = write_script(
+        "pipeline.js",
+        r#"
+export function plan() {
+    return { budget: { max_agent_calls: 1, timeout_secs: 30 }, middleware: { pii: {} } };
+}
+export async function run() {
+    const original = String;
+    let attempts = 0;
+    try {
+        globalThis.String = () => {
+            if (++attempts === 1) throw new Error("retry");
+            return "opaque-fallback-canary\uD800";
+        };
+        console.info("before", Symbol(), "after 🌱");
+    } finally {
+        globalThis.String = original;
+    }
+    console.info("before text", "opaque-text-canary\uDC00", "after text");
+    return { attempts };
+}
+"#,
+    );
+    let result = traced_script("run", &path).assert().success();
+    let events = envelopes(&result.get_output().stdout);
+    assert_eq!(last_event(&events)["output"]["attempts"], 2);
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    let rows = console_rows(&stderr);
+    let omitted = "[console argument omitted by privacy policy]";
+    let messages: Vec<_> = rows
+        .iter()
+        .map(|row| row["fields"]["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            format!("before {omitted} after 🌱"),
+            format!("before text {omitted} after text"),
+        ]
+    );
+    assert!(!stderr.contains("-canary"));
+}
+
+#[test]
 fn serialization_custom_error_stack_is_opaque_under_privacy() {
     let source = r#"
 export function plan() {

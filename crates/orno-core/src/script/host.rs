@@ -163,6 +163,7 @@ enum ConsoleArgument {
     Text(String),
     Json(String),
     Opaque(String),
+    InvalidUtf16,
 }
 
 impl ConsolePolicy {
@@ -196,6 +197,7 @@ impl ConsolePolicy {
                 ConsoleArgument::Text(text)
                 | ConsoleArgument::Json(text)
                 | ConsoleArgument::Opaque(text) => text,
+                ConsoleArgument::InvalidUtf16 => OMITTED_ARGUMENT.into(),
             };
         }
 
@@ -205,7 +207,9 @@ impl ConsolePolicy {
                 Ok(value) => value,
                 Err(_) => return OMITTED_ARGUMENT.into(),
             },
-            ConsoleArgument::Opaque(_) => return OMITTED_ARGUMENT.into(),
+            ConsoleArgument::Opaque(_) | ConsoleArgument::InvalidUtf16 => {
+                return OMITTED_ARGUMENT.into();
+            },
         };
         let decision = privacy::apply(
             Payload::Json(&mut value),
