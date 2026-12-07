@@ -86,10 +86,17 @@ struct Replier {
 }
 
 impl HostCall {
+    pub(crate) const IDENTITY_REFUSAL_PREFIX: &str = "privacy-refusal:";
+
     /// The node id on events: `<name>#<seq>`.
     #[must_use]
     pub fn node_id(&self) -> String {
         format!("{}#{}", self.name, self.seq)
+    }
+
+    /// A stable refusal ID outside the namespace of named calls.
+    pub(crate) fn identity_refusal_id(&self) -> String {
+        format!("{}{}", Self::IDENTITY_REFUSAL_PREFIX, self.reply.id)
     }
 
     /// Resolve the script's promise with `value`.

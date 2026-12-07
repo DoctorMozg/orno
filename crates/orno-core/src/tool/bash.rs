@@ -22,7 +22,7 @@ use crate::events::{Redactor, truncate_excerpt};
 use crate::middleware::command::{self, CapturedOutput, CommandIdentity, Termination};
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 use crate::sandbox::Bwrap;
-use crate::util::child_guard::{ChildGuard, Collected, Finished, StreamCapture};
+use crate::util::child_guard::{CaptureOptions, ChildGuard, Collected, Finished, StreamCapture};
 
 /// Default `timeout_secs` when the caller omits the field.
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
@@ -233,7 +233,8 @@ impl BashHandler {
         let identity = enable_projection
             .then(|| CommandIdentity::identify(&command))
             .flatten();
-        let mut captured = capture_command(&mut cmd, timeout_secs, identity).await?;
+        let mut captured =
+            capture_command(&mut cmd, timeout_secs, identity, inv.pii_policy().is_some()).await?;
         captured.protect_streams(&inv)?;
         captured.trace_completion();
         Ok(captured)
@@ -287,6 +288,7 @@ async fn capture_command(
     cmd: &mut Command,
     timeout_secs: u64,
     identity: Option<CommandIdentity>,
+    require_natural_eof: bool,
 ) -> Result<BashCapture, ToolError> {
     let run = async {
         let tail_cap = if identity.is_some() {
@@ -299,9 +301,12 @@ async fn capture_command(
         ChildGuard::spawn(cmd, None)?
             .run_with_capture(
                 MAX_OUTPUT_BYTES_PER_STREAM,
-                tail_cap,
                 Some(Duration::from_secs(timeout_secs)),
-                stderr_line_classifier,
+                CaptureOptions {
+                    tail_cap,
+                    stderr_line_classifier,
+                    require_natural_eof,
+                },
             )
             .await
     };
@@ -898,6 +903,42 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn private_bash_omits_a_pipe_closed_by_group_cleanup() {
+        let middleware = crate::middleware::ResolvedMiddleware {
+            pii: Some(Default::default()),
+            ..Default::default()
+        };
+        let handler = BashHandler::default();
+        let command = "printf complete; exec 1>&-; printf partial >&2; sleep 30 &";
+        for policy in [None, Some(&middleware)] {
+            let mut invocation = ToolInvocation::for_test("call-1");
+            invocation.middleware = policy;
+            let out = handler
+                .invoke(invocation, json!({ "command": command }))
+                .await
+                .unwrap();
+            assert!(out.contains("complete"), "{out}");
+            assert_eq!(out.contains("partial"), policy.is_none(), "{out}");
+            assert_eq!(out.contains("stderr omitted"), policy.is_some(), "{out}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_with_controls_off_does_not_wait_for_late_background_output() {
+        let out = BashHandler::default()
+            .invoke(
+                ToolInvocation::for_test("call-1"),
+                json!({ "command": "printf leader; (sleep 0.35; printf late) &" }),
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("leader"), "{out}");
+        assert!(!out.contains("late"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn timeout_is_recoverable_and_keeps_partial_output() {
         let err = BashHandler::default()
             .invoke(
@@ -989,9 +1030,14 @@ mod tests {
         "#;
         let mut child = Command::new("/bin/sh");
         child.args(["-c", script, "fixture", stderr_variant, status_width]);
-        capture_command(&mut child, 5, CommandIdentity::identify("cargo test"))
-            .await
-            .unwrap()
+        capture_command(
+            &mut child,
+            5,
+            CommandIdentity::identify("cargo test"),
+            false,
+        )
+        .await
+        .unwrap()
     }
 
     #[cfg(unix)]
@@ -1108,9 +1154,14 @@ mod tests {
             "-c",
             "printf 'fixture diagnostic: compilation stopped\\n'; printf '%0256d\\n' 0; exit 1",
         ]);
-        let captured = capture_command(&mut child, 5, CommandIdentity::identify("cargo test"))
-            .await
-            .unwrap();
+        let captured = capture_command(
+            &mut child,
+            5,
+            CommandIdentity::identify("cargo test"),
+            false,
+        )
+        .await
+        .unwrap();
         assert!(captured.projection(usize::MAX).is_none());
         let rendered = captured.render_for_model(128).unwrap();
         assert!(rendered.starts_with("exit_code: 1\nstdout:\n"));
@@ -1158,9 +1209,14 @@ mod tests {
     async fn signaled_result_keeps_numeric_signal_in_fallback() {
         let mut child = Command::new("/bin/sh");
         child.args(["-c", "kill -TERM $$"]);
-        let captured = capture_command(&mut child, 5, CommandIdentity::identify("cargo test"))
-            .await
-            .unwrap();
+        let captured = capture_command(
+            &mut child,
+            5,
+            CommandIdentity::identify("cargo test"),
+            false,
+        )
+        .await
+        .unwrap();
         assert!(captured.projection(900).is_none());
         assert!(
             captured

@@ -107,6 +107,73 @@ fn run_id(events: &[Value]) -> String {
         .to_string()
 }
 
+const TARGET_POLICIES: [(&str, bool); 3] = [
+    (
+        r#"{ recognizers: [{ id: "path", kind: "regex", pattern: "/orno-worktrees/[^/]+/safe$", action: "redact" }] }"#,
+        true,
+    ),
+    (
+        r#"{ recognizers: [{ id: "branch", kind: "regex", pattern: "^orno/[^/]+/safe$", action: "block" }] }"#,
+        true,
+    ),
+    ("false", false),
+];
+
+#[test]
+fn derived_worktree_identity_is_checked_before_git_mutation() {
+    for (policy, private) in TARGET_POLICIES {
+        let fx = Fixture::new(
+            r#"try { return (await ctx.worktree.create({ name: "safe" })).branch; }
+                catch (err) { return err.kind; }"#,
+        );
+        let source = std::fs::read_to_string(fx.script()).unwrap();
+        std::fs::write(
+            fx.script(),
+            source.replace(
+                "git: {",
+                &format!("middleware: {{ pii: {policy} }}, git: {{"),
+            ),
+        )
+        .unwrap();
+        let git_state = || {
+            (
+                git(fx.repo.path(), &["worktree", "list", "--porcelain"]),
+                git(fx.repo.path(), &["show-ref"]),
+                git(fx.repo.path(), &["status", "--porcelain"]),
+            )
+        };
+        let before = git_state();
+        let run = orno(fx.repo.path())
+            .arg("run")
+            .arg(fx.script())
+            .assert()
+            .success();
+        let observed = events(&run.get_output().stdout);
+        let kinds: Vec<_> = observed
+            .iter()
+            .map(|row| row["event"]["type"].as_str().unwrap())
+            .collect();
+        let output = &observed.last().unwrap()["event"]["output"];
+        if private {
+            assert_eq!(output, "privacy_blocked");
+            assert_eq!(
+                kinds,
+                [
+                    "run_started",
+                    "node_started",
+                    "node_finished",
+                    "run_finished"
+                ]
+            );
+            assert!(!fx.git_dir().join("orno-worktrees").exists());
+        } else {
+            assert_eq!(output, &format!("orno/{}/safe", run_id(&observed)));
+            assert!(kinds.contains(&"worktree_created"));
+        }
+        assert_eq!(git_state(), before);
+    }
+}
+
 #[test]
 fn a_successful_run_leaves_no_worktree_behind() {
     let fx = Fixture::new("return (await ctx.worktree.create({ name: \"t1\" })).branch;");
