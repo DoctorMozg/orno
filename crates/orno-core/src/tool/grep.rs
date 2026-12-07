@@ -685,7 +685,7 @@ mod tests {
         .unwrap_err();
 
         match err {
-            ToolError::Denied { reason } => {
+            ToolError::Denied { reason, .. } => {
                 assert!(
                     reason.contains(&second.path().display().to_string()),
                     "{reason}"

@@ -502,6 +502,40 @@ async fn a_caught_agent_failure_leaves_the_run_ok() {
 }
 
 #[tokio::test]
+async fn settled_rejections_name_their_node_and_reason_code() {
+    let mut spec = spec_json(&budget(4, 30));
+    spec["agents"]["lens"]["policy"]["max_tool_calls"] = json!(1);
+    let s = script(
+        &spec,
+        "const all = await Promise.allSettled([ctx.agent.lens(\"a\"), ctx.agent.lens(\"b\")]);\n\
+         return all.map((r) => ({ node_id: r.reason.node_id, kind: r.reason.kind, \
+         reason_code: r.reason.reason_code, tool_name: r.reason.tool_name }));",
+    );
+    let transport = FakeTransport::new(|_| {
+        Ok(LlmResponse {
+            finish_reason: Some("tool_calls".to_string()),
+            tool_calls: vec![crate::llm::OrnoChatToolCall {
+                call_id: "c1".into(),
+                fn_name: "Nope".into(),
+                fn_arguments: json!({}),
+            }],
+            ..text_reply("")
+        })
+    });
+
+    let done = run_script(&s, transport, 4).await;
+
+    let rejection = |node_id: &str| {
+        json!({ "node_id": node_id, "kind": "tool_denied",
+                "reason_code": "not_listed", "tool_name": "Nope" })
+    };
+    assert_eq!(
+        done.outcome.output,
+        Some(json!([rejection("lens#1"), rejection("lens#2")]))
+    );
+}
+
+#[tokio::test]
 async fn orno_error_kind_names_the_node_failure() {
     let s = script(
         &spec_json(&budget(4, 30)),

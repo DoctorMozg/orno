@@ -539,14 +539,14 @@ Each of these is a failed node, so its id (`merge#1`) lands in `failed_nodes` ev
 
 ### OrnoError
 
-When an agent call fails, or a command call fails at the orno level, it rejects with an `OrnoError`: `name === "OrnoError"`, `message` says what happened, and `kind` plus the fields of the matching [node failure](events.md#nodefailure) are copied onto it. The class is not exported, so test `e.kind`.
+When an agent call fails, or a command call fails at the orno level, it rejects with an `OrnoError`: `name === "OrnoError"`, `message` says what happened, and `kind` plus the fields of the matching [node failure](events.md#nodefailure) are copied onto it. `node_id` names the call that rejected (`triage#2`), so the results of `Promise.allSettled` map back to their nodes in the event stream. The class is not exported, so test `e.kind`.
 
 | `kind`                     | Extra fields                                     |
 | -------------------------- | ------------------------------------------------ |
 | `executor_error`           | `error`: the error chain, including LLM and MCP failures |
 | `iteration_limit_exceeded` | `max_iterations`                                 |
 | `budget_exceeded`          | `budget_kind`: `tokens`, `tool_calls` or `cost`  |
-| `tool_denied`              | `tool_name`, `reason`                            |
+| `tool_denied`              | `tool_name`, `reason`, `reason_code` (see [codes](events.md#tool_denied)) |
 | `output_schema_violation`  | `errors`                                         |
 | `timed_out`                | `limit_secs`, `stderr_tail` (commands)           |
 | `no_executor_registered`   | `node_kind`                                      |

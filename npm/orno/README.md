@@ -95,6 +95,9 @@ environment. Your Node callbacks use the application's environment.
 When Orno reports a structured run failure, the SDK throws an `OrnoError`
 with `kind` and `details`. A run that exceeds its wall-clock budget has kind
 `budget_exceeded` and `details.budget_kind` of `wall_clock`.
+A failed `ctx.agent` or `ctx.cmd` call rejects with one too: it carries the
+call's `node_id` (`review#1`) and the node failure's fields, such as
+`tool_name` and `reason_code` for kind `tool_denied`.
 
 ## Middleware
 

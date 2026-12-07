@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{LlmFailure, NodeFailure, RunFailure, Usage};
+use super::{LlmFailure, NodeFailure, RunFailure, ToolDenialCode, Usage};
 
 /// Presentation metadata on a top-level pipeline call.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -237,19 +237,19 @@ pub enum Event {
         depth_attempted: u32,
         max_depth: u32,
     },
-    /// Emitted when a tool call was denied by the policy gate
-    /// (`allow_mutations`, `allow_network`, `allow_context_writes`,
-    /// or domain allow/block lists). Effect-based denials are
-    /// non-terminal — the loop feeds a denial string back to the
-    /// model as the tool's `ToolResult`; this envelope records the
-    /// structured observability trail for the gate firing. Paired
-    /// with a `ToolCallRecorded` envelope whose `output_excerpt`
-    /// carries the same denial string.
+    /// Emitted once for every refused tool call. Policy-gate denials
+    /// (effect flags, domain lists) are non-terminal: the denial string
+    /// goes back to the model and a `ToolCallRecorded` carries it too.
+    /// Terminal refusals (unlisted tool, handler `ToolError::Denied`) end
+    /// the loop with `NodeFailure::ToolDenied`. `tool_name` is the
+    /// declared name; `reason` is human detail, `reason_code` the stable one.
     ToolDenied {
         run_id: String,
         node_id: String,
         tool_name: String,
         reason: String,
+        reason_code: ToolDenialCode,
+        terminal: bool,
     },
     /// Emitted when a node's wall-clock budget (its timeout)
     /// elapsed before the executor returned. Paired with the

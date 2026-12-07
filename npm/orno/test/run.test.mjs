@@ -165,6 +165,9 @@ test("rejected host calls have their structured failure", async () => {
         assert.equal(error.kind, "tool_denied");
         assert.equal(error.tool_name, "Read");
         assert.equal(error.details.tool_name, "Read");
+        assert.equal(error.reason_code, "outside_roots");
+        assert.equal(error.node_id, "denied#1");
+        assert.equal(error.details.node_id, "denied#1");
         return true;
       });
       return true;

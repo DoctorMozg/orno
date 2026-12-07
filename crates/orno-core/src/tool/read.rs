@@ -251,7 +251,7 @@ mod tests {
         let err = read_capped_lossy(&root.join("link")).expect_err("symlink must not be followed");
 
         match err {
-            ToolError::Denied { reason } => {
+            ToolError::Denied { reason, .. } => {
                 assert!(reason.contains("symlink"), "unexpected reason: {reason}");
             },
             other => panic!("expected Denied, got {other:?}"),

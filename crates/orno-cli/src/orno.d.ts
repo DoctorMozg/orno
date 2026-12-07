@@ -204,6 +204,22 @@ type BudgetKind =
   | "wall_clock"
   | "worktrees";
 
+/** Why a tool call was refused: `OrnoError.reason_code` on `tool_denied`. */
+type ToolDenialCode =
+  | "not_listed"
+  | "effect_disallowed"
+  | "domain_blocked"
+  | "domain_not_allowed"
+  | "scheme_not_permitted"
+  | "blocked_address"
+  | "dns_failed"
+  | "outside_roots"
+  | "invalid_path"
+  | "symlink"
+  | "no_roots"
+  | "sandbox_unavailable"
+  | "subagent_root_escape";
+
 /**
  * Why an agent or command call rejected, by `kind`. Its `name` is
  * `"OrnoError"`; the class itself is not exported, so test `e.kind`.
@@ -233,8 +249,12 @@ interface OrnoError extends Error {
   max_iterations?: number;
   /** `budget_exceeded`. */
   budget_kind?: BudgetKind;
-  /** `tool_denied`. */
+  /** The `<name>#<n>` id of the call that rejected. */
+  node_id: string;
+  /** `tool_denied`: the declared tool name. */
   tool_name?: string;
+  /** `tool_denied`: the stable cause; `reason` is the human detail. */
+  reason_code?: ToolDenialCode;
   /** `tool_denied` or `context_overflow`. */
   reason?: string;
   /** `output_schema_violation`: the last attempt's violations. */

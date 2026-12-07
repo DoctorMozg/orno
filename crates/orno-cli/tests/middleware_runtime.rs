@@ -1091,18 +1091,25 @@ fn unlisted_bash_failure(cwd: &Path, plan: &mut Value) -> Value {
     );
     assert_eq!(denied.requests.len(), 1);
     assert!(!marker.exists());
-    assert!(
-        denied
-            .envelopes
-            .iter()
-            .all(|envelope| envelope["schema_version"] == 7)
+    for envelope in &denied.envelopes {
+        let tool_denial = envelope["event"]["type"] == "tool_denied"
+            || envelope["event"]["failure"]["kind"] == "tool_denied";
+        assert_eq!(envelope["schema_version"], if tool_denial { 9 } else { 7 });
+    }
+    assert_eq!(
+        denied.events("tool_denied"),
+        vec![&json!({
+            "type":"tool_denied","run_id":denied.events("run_started")[0]["run_id"],
+            "node_id":"a#1","tool_name":"Bash","reason":"tool is not listed in allowed_tools",
+            "reason_code":"not_listed","terminal":true
+        })]
     );
     let failure = &denied.events("node_finished")[0]["failure"];
     assert_eq!(
         failure,
         &json!({
-            "kind":"executor_error",
-            "error":"node `a#1` failed: agent called unknown tool `Bash`"
+            "kind":"tool_denied","tool_name":"Bash",
+            "reason":"tool is not listed in allowed_tools","reason_code":"not_listed"
         })
     );
     failure.clone()
@@ -2872,7 +2879,7 @@ fn privacy_blocks_a_matched_unknown_tool_name_before_dispatch() {
         assert_eq!(result.requests[0]["tools"][0]["function"]["name"], "Bash");
         assert!(!marker.exists());
         assert!(result.events("tool_call_recorded").is_empty());
-        assert!(result.events("tool_denied").is_empty());
+        assert_eq!(result.events("tool_denied").len(), usize::from(!protect));
         assert_unknown_tool_failure(&result, UNKNOWN_NAME, protect);
         if !protect {
             let upstream = Upstream::start();
@@ -2909,9 +2916,10 @@ fn assert_unknown_tool_failure(result: &Run, name: &str, protect: bool) {
         result.excludes(&[name]);
     } else {
         let failure = &result.events("node_finished")[0]["failure"];
-        let reason = format!("agent called unknown tool `{name}`");
-        assert_eq!(failure["kind"], "executor_error");
-        assert!(failure["error"].as_str().unwrap().contains(&reason));
+        assert_eq!(failure["kind"], "tool_denied");
+        assert_eq!(failure["tool_name"], name);
+        assert_eq!(failure["reason_code"], "not_listed");
+        let reason = format!("tool `{name}` was denied");
         assert!(
             finished[0]["error"]["message"]
                 .as_str()

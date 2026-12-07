@@ -10,8 +10,8 @@ use std::sync::Arc;
 #[tokio::test]
 async fn unknown_tool_in_allowed_list_is_rejected_before_any_call() {
     // `run` cross-checks `allowed_tools` against registered handlers at the
-    // top of `run`. A name absent from the handler set terminates with
-    // `UnknownToolCalled` before the LLM is even contacted.
+    // top of `run`. A name absent from the handler set is a configuration
+    // error, `UnregisteredTool`, raised before the LLM is even contacted.
     let sink = Arc::new(InMemorySink::new());
     let agent = LoopAgent::with_defaults(Arc::new(DummyTransport), sink);
     let mut req = request();
@@ -22,8 +22,8 @@ async fn unknown_tool_in_allowed_list_is_rejected_before_any_call() {
         .await
         .expect_err("unknown tool must be rejected");
     match err {
-        AgentError::UnknownToolCalled { name } => assert_eq!(name, "UnregisteredTool"),
-        other => panic!("expected UnknownToolCalled, got {other:?}"),
+        AgentError::UnregisteredTool { name } => assert_eq!(name, "UnregisteredTool"),
+        other => panic!("expected UnregisteredTool, got {other:?}"),
     }
 }
 

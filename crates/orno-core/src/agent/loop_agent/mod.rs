@@ -417,6 +417,7 @@ mod tests {
     mod strictness_resources;
     mod strictness_tools;
     mod subagent;
+    mod tool_denials;
     mod tool_errors;
 
     use super::wire_name;

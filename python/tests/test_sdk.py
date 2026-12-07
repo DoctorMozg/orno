@@ -1,8 +1,11 @@
 import asyncio
+import json
 import os
 import sys
+import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import assert_type
 
@@ -247,6 +250,98 @@ def test_agent_middleware_blocks_structured_input_before_transport(
     assert result.output == "privacy_blocked"
     assert not any(event["event"]["type"] == "llm_request_started" for event in events)
     assert contact not in str(events)
+
+
+class _UnlistedToolProvider(BaseHTTPRequestHandler):
+    """An OpenAI-style endpoint whose every reply calls an unlisted tool."""
+
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers["Content-Length"]))
+        call = {
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "Nope", "arguments": "{}"},
+        }
+        body = json.dumps(
+            {
+                "id": "fixture",
+                "object": "chat.completion",
+                "model": "gpt-4o-mini",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [call],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 4,
+                    "completion_tokens": 2,
+                    "total_tokens": 6,
+                },
+            }
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def unlisted_tool_provider() -> Iterator[str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _UnlistedToolProvider)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}/v1"
+    server.shutdown()
+    server.server_close()
+
+
+def test_call_error_carries_node_id_and_reason_code(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, unlisted_tool_provider: str
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sdk-test-provider-key")
+    plan: PlanSpec = {
+        "budget": {"max_agent_calls": 1, "timeout_secs": 10},
+        "agents": {
+            "review": {
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+                "base_url": unlisted_tool_provider,
+                "policy": {
+                    "max_iterations": 2,
+                    "max_total_tokens": 1000,
+                    "max_tool_calls": 1,
+                    "max_subagent_depth": 0,
+                    "allow_network": False,
+                    "allow_mutations": False,
+                    "on_parse_error": "fail",
+                },
+            }
+        },
+    }
+
+    async def callback(ctx: RunContext) -> list[str | None]:
+        with pytest.raises(OrnoError) as failure:
+            await ctx.agent["review"]("Review.")
+        details = failure.value.details or {}
+        return [
+            failure.value.kind,
+            str(details.get("node_id")),
+            str(details.get("reason_code")),
+            str(details.get("tool_name")),
+        ]
+
+    result = asyncio.run(run(lambda _: plan, callback, cwd=tmp_path))
+    assert result.output == ["tool_denied", "review#1", "not_listed", "Nope"]
 
 
 def test_reported_usage_distinguishes_zero_from_unknown() -> None:

@@ -23,7 +23,7 @@ A degenerate or adversarial model cannot loop forever. `policy.max_iterations` i
 
 ### 2. Tool surface integrity
 
-The model can only call tools listed in `allowed_tools`. Any other tool name is **terminal**: the loop stops with `UnknownToolCalled`. If a model tries to invoke a tool the operator didn't authorize, the model and the runtime disagree about reality. The right response is termination, not retry or fallback.
+The model can only call tools listed in `allowed_tools`. Any other tool name is **terminal**: the loop stops with `UnknownToolCalled`, reported as a `tool_denied` failure with `reason_code: not_listed`. If a model tries to invoke a tool the operator didn't authorize, the model and the runtime disagree about reality. The right response is termination, not retry or fallback.
 
 ### 3. Effect bounds
 

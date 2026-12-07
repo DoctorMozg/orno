@@ -290,7 +290,10 @@ class MergeResult:
 
 
 class OrnoError(RuntimeError):
-    """The native runner rejected a run or a call."""
+    """The native runner rejected a run or a call.
+
+    A call error's ``details`` hold its ``node_id`` and node failure fields.
+    """
 
     def __init__(
         self,

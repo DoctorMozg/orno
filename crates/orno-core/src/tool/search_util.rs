@@ -89,6 +89,7 @@ pub(super) fn display_path(file: &Path, primary_root: &Path) -> String {
 /// Canonical form of `roots[0]`, the prefix `display_path` strips.
 pub(super) fn canonical_primary_root(tool: &str, roots: &[PathBuf]) -> Result<PathBuf, ToolError> {
     let root = roots.first().ok_or_else(|| ToolError::Denied {
+        code: crate::events::ToolDenialCode::NoRoots,
         reason: "no jail boundary is configured: `roots` is empty".to_string(),
     })?;
     root.canonicalize()

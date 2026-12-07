@@ -24,6 +24,14 @@ once the first tagged release ships.
   bounds a server's whole startup, spawn or connect plus `tools/list`, where
   each step used to get its own 30 s. A timeout fails the run with
   `mcp_server_failed` and a `reason` naming the limit.
+- `tool_denied` events carry `reason_code`, a stable code for the cause
+  (`not_listed`, `effect_disallowed`, `domain_blocked`, `outside_roots`, …),
+  and `terminal`. Every refusal now emits exactly one `tool_denied` event with
+  the declared tool name, terminal ones included. These envelopes use
+  `schema_version: 9`.
+- The `tool_denied` node failure and `OrnoError` carry `reason_code`.
+- Every call rejection a script sees carries `node_id`, so the results of
+  `Promise.allSettled` map back to their nodes.
 
 ### Changed
 
@@ -34,6 +42,12 @@ once the first tagged release ships.
 - MCP server startup counts against the run's `budget.timeout_secs`: the clock
   starts before the servers do, and a server's startup never outlasts what is
   left of it.
+- **Breaking:** a model calling a tool missing from `allowed_tools` now fails
+  the call with `tool_denied` (`reason_code: not_listed`) instead of
+  `executor_error`, and a terminal `WebFetch` URL or redirect refusal moves
+  from `executor_error` to `tool_denied` too. Consumers matching on
+  `executor_error` for these cases must switch. An `allowed_tools` entry with
+  no registered handler is still `executor_error`.
 
 ### Security
 

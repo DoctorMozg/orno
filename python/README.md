@@ -85,6 +85,9 @@ Python callbacks use the application's environment.
 When Orno reports a structured run failure, the SDK raises an `OrnoError`
 with `kind` and `details`. A run that exceeds its wall-clock budget has kind
 `budget_exceeded` and a `budget_kind` of `wall_clock` in its details.
+A failed `ctx.agent` or `ctx.cmd` call raises one too: its details hold the
+call's `node_id` (`review#1`) and the node failure's fields, such as
+`tool_name` and `reason_code` for kind `tool_denied`.
 
 ## Middleware
 
