@@ -5,7 +5,33 @@ All notable changes to orno are recorded here. The format follows
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 once the first tagged release ships.
 
-## 2.2.0 - unreleased
+## 2.2.1 - unreleased
+
+### Added
+
+- Static Linux builds for `x86_64-unknown-linux-musl` and
+  `aarch64-unknown-linux-musl`. They run on glibc and musl distributions,
+  including Alpine, and Linux ARM64 is now supported. `install.sh` picks
+  them for v2.2.1 and later. The `x86_64-unknown-linux-gnu` tarball is still
+  published.
+- PyPI wheels for Linux x64 and ARM64 tagged `manylinux_2_17` and
+  `musllinux_1_2`, plus an npm package `@doctormozg/orno-linux-arm64`.
+- A `py3-none-any` Python wheel for platforms without a native wheel. The SDK
+  and its `orno` command use an `orno` binary found on `PATH`, skipping the
+  SDK's own command shim.
+
+### Changed
+
+- npm Linux packages ship the static musl build and no longer require glibc.
+
+### Fixed
+
+- Python wheels include the license as `.dist-info/licenses/LICENSE` with a
+  `License-File` entry instead of a copy inside the `orno` package.
+- The release workflow fails when `CHANGELOG.md` has no dated heading for the
+  tag's version.
+
+## 2.2.0 - 2026-12-07
 
 ### Added
 

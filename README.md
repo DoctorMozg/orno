@@ -48,7 +48,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/DoctorMo
 
 The script pulls `orno` from GitHub Releases and drops it into `${CARGO_HOME:-$HOME/.cargo}/bin`. Override the destination with `ORNO_INSTALL_DIR=/path/to/bin`, or pin a version with `ORNO_VERSION=v2.2.0`.
 
-Supported targets: `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc` (via Git Bash).
+Supported targets: `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (static, for any Linux distribution), `aarch64-apple-darwin`, and `x86_64-pc-windows-msvc` (via Git Bash). Releases before v2.2.1 ship only `x86_64-unknown-linux-gnu` for Linux, which the script picks for those versions.
 
 On any other platform, build it from crates.io with Rust 1.95 or newer:
 
@@ -60,7 +60,9 @@ cargo install orno
 
 Install `orno` from PyPI or `@doctormozg/orno` from npm to use a plan and
 callback from application code. Both packages include a platform-specific
-worker and typed middleware settings. [Runnable SDK examples](examples/sdk-pipelines.md).
+worker for Linux x64 and ARM64 (glibc or musl), macOS ARM64, and Windows x64,
+plus typed middleware settings. On other platforms the Python package finds
+an `orno` binary on `PATH`, for example one built with `cargo install orno`. [Runnable SDK examples](examples/sdk-pipelines.md).
 
 ### Use as a GitHub Action
 

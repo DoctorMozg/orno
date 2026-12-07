@@ -9,28 +9,49 @@ BINARY="orno"
 # This must match .github/workflows/release.yml archive: $bin-$tag-$target
 DEFAULT_INSTALL_DIR="${CARGO_HOME:-$HOME/.cargo}/bin"
 
+SUPPORTED_TARGETS="x86_64-unknown-linux-musl, aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-pc-windows-msvc"
+
+unsupported() {
+  echo "error: unsupported platform: $1. Supported targets: ${SUPPORTED_TARGETS}" >&2
+  exit 1
+}
+
+# Releases before v2.2.1 shipped only a glibc build for Linux.
+has_musl_build() {
+  local major minor patch
+  IFS=. read -r major minor patch <<< "${1#v}"
+  patch="${patch%%-*}"
+  [ "$major" -gt 2 ] ||
+    { [ "$major" -eq 2 ] && { [ "$minor" -gt 2 ] || { [ "$minor" -eq 2 ] && [ "$patch" -ge 1 ]; }; }; }
+}
+
 detect_target() {
-  local os arch
+  local version="$1" os arch
   os=$(uname -s)
   arch=$(uname -m)
 
   case "$os" in
     Linux)
+      # The static musl builds run on glibc and musl distributions alike.
       case "$arch" in
-        x86_64) echo "x86_64-unknown-linux-gnu" ;;
-        *)
-          echo "error: unsupported platform: $os/$arch. Supported targets: x86_64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-pc-windows-msvc" >&2
-          exit 1
+        x86_64)
+          if has_musl_build "$version"; then
+            echo "x86_64-unknown-linux-musl"
+          else
+            echo "x86_64-unknown-linux-gnu"
+          fi
           ;;
+        aarch64|arm64)
+          has_musl_build "$version" || unsupported "$os/$arch for $version"
+          echo "aarch64-unknown-linux-musl"
+          ;;
+        *) unsupported "$os/$arch" ;;
       esac
       ;;
     Darwin)
       case "$arch" in
         arm64) echo "aarch64-apple-darwin" ;;
-        *)
-          echo "error: unsupported platform: $os/$arch. Supported targets: x86_64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-pc-windows-msvc" >&2
-          exit 1
-          ;;
+        *) unsupported "$os/$arch" ;;
       esac
       ;;
     MINGW*|MSYS*|CYGWIN*)
@@ -39,16 +60,10 @@ detect_target() {
           echo "note: detected Windows shell ($os); installation works under Git Bash" >&2
           echo "x86_64-pc-windows-msvc"
           ;;
-        *)
-          echo "error: unsupported platform: $os/$arch. Supported targets: x86_64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-pc-windows-msvc" >&2
-          exit 1
-          ;;
+        *) unsupported "$os/$arch" ;;
       esac
       ;;
-    *)
-      echo "error: unsupported platform: $os/$arch. Supported targets: x86_64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-pc-windows-msvc" >&2
-      exit 1
-      ;;
+    *) unsupported "$os/$arch" ;;
   esac
 }
 
@@ -225,11 +240,11 @@ main() {
   INSTALL_DIR="${ORNO_INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
   VERSION="${ORNO_VERSION:-}"
 
-  target=$(detect_target)
   if [ -n "$VERSION" ]; then
     validate_version "$VERSION" "ORNO_VERSION"
   fi
   version="${VERSION:-$(latest_version)}"
+  target=$(detect_target "$version")
 
   scratch_dir=$(mktemp -d)
   # Use double quotes so the path is expanded at trap-define-time; the local
