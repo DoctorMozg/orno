@@ -1,148 +1,67 @@
 # Changelog
 
-All notable changes to orno are recorded here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
-project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
-once the first tagged release ships.
+All notable changes to orno are recorded here. From 2.3.0, each release lists
+one line per change under Features, Improvements, Changes, Fixes and Breaking
+changes, with a link to its PR. Earlier releases keep their original headings.
+The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 2.3.0 - unreleased
+## 2.3.0 - 2026-12-07
 
-### Added
+### Features
 
-- OAuth client credentials for http MCP servers: `auth` kinds
-  `oauth_client_secret` and `oauth_private_key_jwt` (RS256/384/512, ES256/384).
-  orno discovers the token endpoint from the server's metadata, fetches a
-  token at startup and renews it before it expires. A server that publishes no
-  OAuth metadata fails the startup and is sent no credential. Issued tokens
-  join the run's redaction.
-- Python SDK exports `AgentEffort`, the type alias for `AgentConfig.effort`.
-- Static Linux builds for `x86_64-unknown-linux-musl` and
-  `aarch64-unknown-linux-musl`. They run on glibc and musl distributions,
-  including Alpine, and Linux ARM64 is now supported. `install.sh` picks
-  them for v2.3.0 and later. The `x86_64-unknown-linux-gnu` tarball is still
-  published.
-- PyPI wheels for Linux x64 and ARM64 tagged `manylinux_2_17` and
-  `musllinux_1_2`, plus an npm package `@doctormozg/orno-linux-arm64`.
-- A `py3-none-any` Python wheel for platforms without a native wheel. The SDK
-  and its `orno` command use an `orno` binary found on `PATH`, skipping the
-  SDK's own command shim.
-- Optional `startup_timeout_secs` on `mcp_servers` entries (default 30). It
-  bounds a server's whole startup, spawn or connect plus `tools/list`, where
-  each step used to get its own 30 s. A timeout fails the run with
-  `mcp_server_failed` and a `reason` naming the limit.
-- `tool_denied` events carry `reason_code`, a stable code for the cause
-  (`not_listed`, `effect_disallowed`, `domain_blocked`, `outside_roots`, …),
-  and `terminal`. Every refusal now emits exactly one `tool_denied` event with
-  the declared tool name, terminal ones included. These envelopes use
-  `schema_version: 9`.
-- The `tool_denied` node failure and `OrnoError` carry `reason_code`.
-- Every call rejection a script sees carries `node_id`, so the results of
-  `Promise.allSettled` map back to their nodes.
-- `orno schema --events` prints the JSON Schema of the event envelopes, also
-  checked in as `schemas/events.schema.json`.
-- Typed SDK events generated from that schema: a `TypedDict` or interface per
-  event (`RunFinishedEvent`, …) and per failure, a `KnownEvent` union, and the
-  narrowing guards `is_event(event, "run_finished")` in Python and
-  `isEvent(event, "run_finished")` in npm, which also exports `EVENT_TYPES`.
-  `EventEnvelope.event` stays open to event types from newer engines.
-- `prompt_cache` middleware. It asks Anthropic models, direct or through
-  OpenRouter, to cache each request's prefix, with an optional `1h` TTL. See
-  [Prompt caching](docs/reference/middleware.md#prompt-caching).
+- OAuth client credentials for http MCP servers: `auth` kinds `oauth_client_secret` and `oauth_private_key_jwt` (RS256/384/512, ES256/384). ([#55](https://github.com/DoctorMozg/orno/pull/55))
+- `prompt_cache` middleware for Anthropic models, direct or through OpenRouter, with an optional `1h` TTL. See [Prompt caching](docs/reference/middleware.md#prompt-caching). ([#52](https://github.com/DoctorMozg/orno/pull/52))
+- `price.cache_read_usd_per_mtok` prices cache reads and counts them toward `max_total_tokens` at the cache-to-input price ratio. ([#52](https://github.com/DoctorMozg/orno/pull/52))
+- Agents with `output_schema` keep their last iteration and last tool call for `Respond`. ([#52](https://github.com/DoctorMozg/orno/pull/52))
+- Static `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` builds; `install.sh` picks them for v2.3.0 and later. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- PyPI wheels for Linux x64 and ARM64 (`manylinux_2_17`, `musllinux_1_2`). ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- npm package `@doctormozg/orno-linux-arm64`. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- `py3-none-any` Python wheel that uses an `orno` binary from `PATH`. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- `startup_timeout_secs` on `mcp_servers` entries (default 30). ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- `reason_code` and `terminal` on `tool_denied` events, and exactly one `tool_denied` event per refusal (`schema_version: 9`). ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- `reason_code` on the `tool_denied` node failure and `OrnoError`. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- `node_id` on every call rejection a script sees. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- `orno schema --events` and `schemas/events.schema.json`. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- Generated SDK event types: `KnownEvent`, `is_event` (Python), `isEvent` and `EVENT_TYPES` (npm). ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- Python SDK exports `AgentEffort`. ([#53](https://github.com/DoctorMozg/orno/pull/53))
 
-- `price.cache_read_usd_per_mtok`. Cached prompt tokens are charged at that
-  price and count toward `max_total_tokens` at the ratio of the cache price to
-  the input price. The event shape is unchanged; cache reads stay visible
-  through `cache_telemetry`.
+### Improvements
 
-- Agents with `output_schema` keep their last iteration and last tool call for
-  `Respond`. Other tool calls on that turn are not run or charged, and the model
-  is told beforehand, so a long exploration ends with an answer instead of
-  `budget_exceeded`. In a subagent tree each such agent keeps its call on
-  every shared limit, so a child cannot spend the call its parent answers with.
+- `context_budget` scales its byte estimate by the input tokens the provider reports. ([#52](https://github.com/DoctorMozg/orno/pull/52))
+- `context_budget` evicts old turns in a batch down to three quarters of the input budget. ([#52](https://github.com/DoctorMozg/orno/pull/52))
+- MCP `tools/call` timeout error names `call_timeout_secs` and its default. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- Docs: exact `tool_denied` reasons, `allowed_tools` default, `context_budget` eviction, cost without `price`, SDK timeouts and cancellation. ([#53](https://github.com/DoctorMozg/orno/pull/53))
 
-### Changed
+### Changes
 
-- npm Linux packages ship the static musl build and no longer require glibc.
-- `orno run` starts only the MCP servers some agent lists in `allowed_tools`.
-  A declared server no agent references is skipped, and `orno validate` warns
-  about it.
-- MCP server startup counts against the run's `budget.timeout_secs`: the clock
-  starts before the servers do, and a server's startup never outlasts what is
-  left of it.
-- **Breaking:** a model calling a tool missing from `allowed_tools` now fails
-  the call with `tool_denied` (`reason_code: not_listed`) instead of
-  `executor_error`, and a terminal `WebFetch` URL or redirect refusal moves
-  from `executor_error` to `tool_denied` too. Consumers matching on
-  `executor_error` for these cases must switch. An `allowed_tools` entry with
-  no registered handler is still `executor_error`.
-- `context_budget` scales its byte estimate by the input tokens the provider
-  reports, so code-heavy turns no longer overflow the window unnoticed.
-- `context_budget` evicts old turns in a batch down to three quarters of the
-  input budget and keeps that cut on later turns, so a provider's prefix cache
-  survives between evictions.
+- npm Linux packages ship the static musl build. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- `orno run` starts only MCP servers an agent lists in `allowed_tools`. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- `orno validate` warns about MCP servers no agent references. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- MCP server startup counts against `budget.timeout_secs`. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- The release workflow requires a dated changelog heading; prerelease tags skip the check. ([#53](https://github.com/DoctorMozg/orno/pull/53))
 
-### Security
+### Fixes
 
-- Upgrade `serde_json` to 1.0.157 for RUSTSEC-2026-0649 (stack overflow when
-  parsing untrusted input) and the `RawValue`-from-map validation advisory.
+- `serde_json` 1.0.157 for RUSTSEC-2026-0649 and the `RawValue`-from-map validation advisory. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- Provider `max_tokens` is set from the remaining token budget only at 16,384 tokens or fewer; larger budgets failed with HTTP 400. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- Provider HTTP error bodies are kept on `LlmError::ApiError` (first 512 bytes) with secrets masked. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- Literal credentials in MCP http headers, bearer tokens, basic passwords and credential-named `env` values are redacted. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- `orno plan` masks literal credentials. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- `orno validate` warns on literal values in credential-named `env` entries. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- SDKs raise `worker_timeout` on a hung worker (`timeout_secs` / `timeoutSecs`, default budget timeout plus 60 s). ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- SDK shutdown escalates from closing stdin to `SIGTERM` and `SIGKILL`; the worker runs in its own session. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- Cancelling a Python run during shutdown leaked the worker process. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- Pending npm callbacks reject with `AbortError` when the run ends; Python callbacks see task cancellation. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- Python wheels carry the license as `.dist-info/licenses/LICENSE`. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- Reasoning returned with tool calls is sent back on the next turn. See [effort](docs/reference/pipeline-js.md#effort). ([#52](https://github.com/DoctorMozg/orno/pull/52))
+- A reply with no text and no tool call is charged against token and cost budgets. ([#52](https://github.com/DoctorMozg/orno/pull/52))
+- An `output_schema` agent gets the `Respond` reminder after an empty reply instead of failing. ([#52](https://github.com/DoctorMozg/orno/pull/52))
+- The parse error for agents without a schema names `finish_reason`. ([#52](https://github.com/DoctorMozg/orno/pull/52))
 
-### Fixed
+### Breaking changes
 
-- An agent no longer sends its whole remaining `max_total_tokens` budget as the
-  provider's `max_tokens`. The budget becomes the completion cap only while
-  16,384 or fewer tokens remain; above that the provider default applies, so a
-  multi-million budget no longer fails with HTTP 400.
-- Provider HTTP error bodies are kept again on `LlmError::ApiError` (first 512
-  bytes, with a truncation marker). Configured secrets in the body are masked
-  in the node failure message as well as in `llm_request_failed`.
-- Literal credentials outside agent headers are now redacted at run time:
-  MCP http headers, bearer tokens and basic passwords (with the encoded
-  `user:password` pair), and MCP stdio or command `env` values that have a
-  credential name such as `GITHUB_TOKEN` or look like a token. `orno plan`
-  masks the same values, and `orno validate` warns when a credential-named env
-  entry holds a literal instead of `secret("NAME")`.
-- The Python and npm SDKs no longer wait forever on a hung worker. A new
-  `timeout_secs` (Python) / `timeoutSecs` (npm) option, defaulting to the budget's
-  `timeout_secs` plus 60 seconds, raises `OrnoError` with kind
-  `worker_timeout`; the session handshake has its own 30-second limit.
-- SDK shutdown escalates from closing stdin to `SIGTERM` (POSIX) and then
-  `SIGKILL`, and the worker runs in its own session so only the SDK signals it.
-  The npm SDK previously had no kill path at all.
-- Cancelling a Python run during shutdown, for example a second Ctrl-C, no
-  longer leaks the worker process.
-- Pending npm callback calls reject with an `AbortError` when the run ends, and
-  Python callbacks see a real task cancellation. Both READMEs now document this.
-- Python wheels include the license as `.dist-info/licenses/LICENSE` with a
-  `License-File` entry instead of a copy inside the `orno` package.
-- The release workflow fails when `CHANGELOG.md` has no dated heading for the
-  tag's version.
-- An MCP `tools/call` timeout now names `call_timeout_secs` and its default of
-  30 seconds in the error.
-- Reasoning a model returns with its tool calls now goes back with those calls
-  on the next turn, so DeepSeek and Kimi thinking mode works with tools, and
-  Anthropic, OpenRouter and Gemini keep their reasoning across a tool round
-  trip. See [effort](docs/reference/pipeline-js.md#effort).
-- A reply with no text and no tool call is now charged against the token and
-  cost budgets. An agent with `output_schema` gets the usual reminder to call
-  `Respond` instead of failing. The parse error raised for agents without a
-  schema names the provider's `finish_reason`.
-
-### Documentation
-
-- `tool_denied` example now shows the real `allow_mutations=false` reason, and
-  the [events reference](docs/reference/events.md#tool_denied) lists every
-  reason string the policy gate emits.
-- [Tools reference](docs/reference/tools.md), `orno.d.ts` and the Python types
-  state that an omitted `allowed_tools` equals `[]`.
-- [Middleware reference](docs/reference/middleware.md) explains how
-  `context_budget` evicts turns, its byte-based token estimate, and why to leave
-  headroom below the real model window.
-- New [FAQ entry](docs/faq.md) on cost without `price`: `cost_usd` is omitted,
-  not zero, and `max_cost_usd` needs a price on every reachable agent.
-- The [events reference](docs/reference/events.md#tool_call_recorded) gives the
-  exact text a non-terminal denial records, ``denied: tool `<tool_name>` blocked
-  by <reason>``, instead of claiming it equals `tool_denied.reason`.
-- `orno.d.ts` and the Python types document the `call_timeout_secs` default.
+- A call to a tool missing from `allowed_tools` fails with `tool_denied` (`reason_code: not_listed`) instead of `executor_error`. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- Terminal `WebFetch` URL and redirect refusals fail with `tool_denied` instead of `executor_error`. ([#53](https://github.com/DoctorMozg/orno/pull/53))
 
 ## 2.2.0 - 2026-12-07
 
