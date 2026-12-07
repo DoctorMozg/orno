@@ -19,7 +19,7 @@ Agent runs that nobody watches need more than a good prompt. orno turns the work
 - **Resume, don't rerun.** A crashed or killed run leaves a usable recording. `--resume` answers the finished calls from it and goes live at the first miss, so you pay only for the rest.
 - **Parallel coders, verified merges.** `ctx.worktree.create` gives each agent its own git worktree, and `ctx.merge` lands branches one at a time after a verify command passes.
 - **The contract is data.** `plan()` returns the limits as a plain object. orno validates it before anything runs and enforces it on every call, and the script has no way to switch it off.
-- **One binary, any provider.** No server, database or scheduler. NDJSON events on stdout, tracing JSON on stderr. Use the GitHub Action (`DoctorMozg/orno@v2.3.0`), any other CI, a systemd timer, or the [Python and Node.js SDKs](#call-orno-from-python-or-nodejs).
+- **One binary, any model provider.** No server, database or scheduler. NDJSON events on stdout, tracing JSON on stderr. Use the GitHub Action (`DoctorMozg/orno@v2.3.0`), any other CI, a systemd timer, or the [Python and Node.js SDKs](#call-orno-from-python-or-nodejs).
 
 ## The five strictness dimensions
 
@@ -161,7 +161,7 @@ A pipeline is one JavaScript file. `plan()` returns the spec: a run `budget`, na
 - **`orno replay <recording.ndjson>`**: re-execute a run recorded with `--record`. No live LLM calls, no network, no MCP servers, no commands.
 - **`orno validate <pipeline.js>`**: evaluate `plan()` and validate the full policy surface (tool names, agent and MCP references, budget fields).
 - **`orno plan <pipeline.js>`**: static preview. No LLM or network. Prints the validated spec as JSON, with secrets as handles.
-- **`orno draft <goal>`**: ask a model for a pipeline. Only a draft whose `plan()` validates is written.
+- **`orno draft <goal>`**: ask a model for a pipeline. Only a draft whose `plan()` validates is written; `run()` is not checked, so review it before you run the draft.
 - **`orno types`**: print the TypeScript declarations (`orno.d.ts`) for pipeline scripts.
 - **`orno schema`**: print the JSON Schema of the spec `plan()` returns. Used to regenerate `schemas/pipeline.schema.json`.
 - **`orno completions <shell>`**: emit shell completions (bash, zsh, fish, elvish, powershell).
