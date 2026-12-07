@@ -118,7 +118,8 @@ pub struct LlmRequest {
     /// Reasoning effort; an absent value leaves the endpoint default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
-    /// First user message.
+    /// First user message; empty when a seeded history carries the task as the
+    /// last `User` message in `messages`.
     pub prompt: Arc<str>,
     /// System prompt, when the agent has one.
     #[serde(default)]

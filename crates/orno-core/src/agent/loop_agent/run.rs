@@ -29,7 +29,7 @@ use crate::tool::{StateHandle, ToolInvocation};
 
 use super::history::History;
 use super::policy::{Denial, ToolCall, ToolFeedback};
-use super::turns::{OpenBatch, opening_turns};
+use super::turns::{OpenBatch, check_seeded_history, opening_turns};
 use super::{LoopAgent, SUBAGENT_PREFIX, wire_name};
 
 /// Per-call cap on tool output appended to the history when the policy
@@ -186,6 +186,10 @@ impl LoopAgent {
         if st.output.is_some() {
             st.budget.reserve_tool_call();
         }
+        // A seeded history may already be over the cap before the first request.
+        if !st.req.history.is_empty() {
+            self.compact_history(st).await?;
+        }
         let max_iterations = st.req.policy.max_iterations;
         for iteration in 0..max_iterations {
             if let Some(output) = self.iterate(st, iteration).await? {
@@ -208,6 +212,7 @@ impl LoopAgent {
                 "initial_prompt must be non-empty when history is empty".to_string(),
             ));
         }
+        check_seeded_history(&req.history).map_err(AgentError::InvalidPolicy)?;
 
         // Without a root the path-jail is a no-op, so any handler that
         // declares `requires_jail` forces `policy.roots` to be set.
@@ -380,14 +385,16 @@ impl LoopAgent {
         }
 
         let reasoning = std::mem::take(&mut response.reasoning);
-        let mut batch = OpenBatch::new(reasoning, response.tool_calls.len());
+        let transcript_reasoning =
+            self.transcript_reasoning(&st.req.middleware, st.node_id, &reasoning)?;
+        let mut batch = OpenBatch::new(reasoning, transcript_reasoning, response.tool_calls.len());
         match self.run_batch(st, &response.tool_calls, &mut batch).await {
             Err(err) => {
                 self.close_interrupted(st, batch, &response.tool_calls);
                 return Err(err);
             },
             Ok(Some(answer)) => {
-                st.transcript.extend(batch.into_messages());
+                st.transcript.extend(batch.into_transcript());
                 return Ok(Some(Self::finish(st, response, iteration, Some(answer))));
             },
             Ok(None) => {},
@@ -399,9 +406,7 @@ impl LoopAgent {
             content.push_str(&final_turn_notice());
         }
         // Add the full paired turn before history compaction can inspect it.
-        for msg in batch.into_messages() {
-            st.push_turn(msg);
-        }
+        st.push_batch(batch);
         self.compact_history(st).await?;
         Ok(None)
     }
@@ -518,10 +523,13 @@ impl LoopAgent {
         };
         let allowed = &req.allowed_tools;
         llm_req = match kind {
-            RequestKind::Turn { .. } => {
-                st.context
-                    .fit_turn(&llm_req, settings, allowed, require_respond)
-            },
+            RequestKind::Turn { .. } => st.context.fit_turn(
+                &llm_req,
+                settings,
+                allowed,
+                require_respond,
+                st.history.pinned(),
+            ),
             RequestKind::Summary => {
                 st.context
                     .fit_once(&llm_req, settings, allowed, require_respond)

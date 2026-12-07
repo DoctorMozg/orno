@@ -6,7 +6,10 @@ use std::collections::HashSet;
 use tracing::{debug, info};
 
 use crate::agent::{AgentRequest, INTERRUPTED_TOOL_RESULT};
+use crate::error::AgentError;
 use crate::llm::{OrnoChatMessage, OrnoChatToolCall, ReasoningPart};
+use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy::{Boundary, Disposition, Payload};
 
 use super::LoopAgent;
 use super::run::RunState;
@@ -14,28 +17,41 @@ use super::run::RunState;
 /// One tool-call turn while its calls run. Every exit closes it into the
 /// transcript, so the caller's next history never holds an unanswered call.
 pub(super) struct OpenBatch {
+    /// The provider's reasoning, sent back verbatim through the history.
     reasoning: Vec<ReasoningPart>,
+    /// The privacy-checked copy the transcript records.
+    transcript_reasoning: Vec<ReasoningPart>,
     calls: Vec<OrnoChatToolCall>,
     pub(super) results: Vec<OrnoChatMessage>,
 }
 
 impl OpenBatch {
-    pub(super) fn new(reasoning: Vec<ReasoningPart>, capacity: usize) -> Self {
+    pub(super) fn new(
+        reasoning: Vec<ReasoningPart>,
+        transcript_reasoning: Vec<ReasoningPart>,
+        capacity: usize,
+    ) -> Self {
         Self {
             reasoning,
+            transcript_reasoning,
             calls: Vec::with_capacity(capacity),
             results: Vec::with_capacity(capacity),
         }
     }
 
+    /// Callers push finished calls in call order, one result each.
     pub(super) fn push(&mut self, call: OrnoChatToolCall, result: OrnoChatMessage) {
         self.calls.push(call);
         self.results.push(result);
     }
 
-    /// The `ToolCalls` message followed by its results.
-    pub(super) fn into_messages(self) -> impl Iterator<Item = OrnoChatMessage> {
-        std::iter::once(OrnoChatMessage::tool_calls(self.calls, self.reasoning)).chain(self.results)
+    /// The transcript's `ToolCalls` message followed by its results.
+    pub(super) fn into_transcript(self) -> impl Iterator<Item = OrnoChatMessage> {
+        std::iter::once(OrnoChatMessage::tool_calls(
+            self.calls,
+            self.transcript_reasoning,
+        ))
+        .chain(self.results)
     }
 }
 
@@ -45,6 +61,26 @@ impl RunState<'_> {
     pub(super) fn push_turn(&mut self, msg: OrnoChatMessage) {
         self.transcript.push(msg.clone());
         self.history.push(msg);
+    }
+
+    /// Pushes a finished turn: verbatim reasoning to the history, the checked
+    /// copy to the transcript.
+    pub(super) fn push_batch(&mut self, batch: OpenBatch) {
+        let OpenBatch {
+            reasoning,
+            transcript_reasoning,
+            calls,
+            results,
+        } = batch;
+        self.transcript.push(OrnoChatMessage::tool_calls(
+            calls.clone(),
+            transcript_reasoning,
+        ));
+        self.history
+            .push(OrnoChatMessage::tool_calls(calls, reasoning));
+        for result in results {
+            self.push_turn(result);
+        }
     }
 
     /// Seeds the history with the caller's conversation followed by the
@@ -70,6 +106,10 @@ impl RunState<'_> {
         for msg in opening {
             self.push_turn(msg);
         }
+        // The new task must outlive compaction, or the model loses what it was asked.
+        if !req.initial_prompt.is_empty() {
+            self.history.pin_newest();
+        }
     }
 }
 
@@ -87,8 +127,8 @@ pub(super) fn opening_turns(req: &AgentRequest) -> Vec<OrnoChatMessage> {
 }
 
 impl LoopAgent {
-    /// Closes `batch` after a failure: each of `all_calls` that did not finish
-    /// gets an interrupted result.
+    /// Closes `batch` after a failure. Relies on `batch` holding the finished calls in
+    /// call order with one result each, so `all_calls[finished..]` are exactly the calls left open.
     pub(super) fn close_interrupted(
         &self,
         st: &mut RunState<'_>,
@@ -111,8 +151,74 @@ impl LoopAgent {
             interrupted_calls = pending.len(),
             "run failed mid tool-call turn; closing the turn in the transcript",
         );
-        st.transcript.extend(batch.into_messages());
+        st.transcript.extend(batch.into_transcript());
     }
+
+    /// Reasoning for the transcript: text parts the privacy policy would change
+    /// are dropped, since an altered signed block cannot be replayed.
+    pub(super) fn transcript_reasoning(
+        &self,
+        middleware: &ResolvedMiddleware,
+        node_id: &str,
+        reasoning: &[ReasoningPart],
+    ) -> Result<Vec<ReasoningPart>, AgentError> {
+        if middleware.pii.is_none() {
+            return Ok(reasoning.to_vec());
+        }
+        let mut kept = Vec::with_capacity(reasoning.len());
+        for part in reasoning {
+            if let ReasoningPart::Text { text } = part {
+                let mut copy = text.clone();
+                match self.apply_privacy(middleware, Payload::Text(&mut copy), Boundary::Content) {
+                    Ok(decision) if decision.disposition == Disposition::Unchanged => {},
+                    // The provider already saw this text; a block only keeps it out
+                    // of the transcript.
+                    Ok(_) | Err(AgentError::PrivacyBlocked { .. }) => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            kept.push(part.clone());
+        }
+        let dropped_parts = reasoning.len() - kept.len();
+        if dropped_parts > 0 {
+            info!(
+                node.id = %node_id,
+                dropped_parts,
+                "reasoning changed by the privacy policy left out of the transcript",
+            );
+        }
+        Ok(kept)
+    }
+}
+
+/// Rejects a seeded history with a tool result naming no earlier call, or an
+/// open tool-call batch that is not the last tool-call turn; returns the reason.
+pub(super) fn check_seeded_history(history: &[OrnoChatMessage]) -> Result<(), String> {
+    let mut known: HashSet<&str> = HashSet::new();
+    let mut open: Vec<&str> = Vec::new();
+    for msg in history {
+        match msg {
+            OrnoChatMessage::ToolCalls { calls, .. } => {
+                if let Some(id) = open.first() {
+                    return Err(format!(
+                        "history tool call `{id}` has no result, but only the last tool-call turn may be left open"
+                    ));
+                }
+                open = calls.iter().map(|call| call.call_id.as_str()).collect();
+                known.extend(open.iter().copied());
+            },
+            OrnoChatMessage::ToolResult { call_id, .. } => {
+                if !known.contains(call_id.as_str()) {
+                    return Err(format!(
+                        "history tool result `{call_id}` answers no earlier tool call"
+                    ));
+                }
+                open.retain(|id| *id != call_id);
+            },
+            _ => {},
+        }
+    }
+    Ok(())
 }
 
 /// Ids of the last `ToolCalls` message's calls that no later `ToolResult`

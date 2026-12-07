@@ -26,6 +26,8 @@ fn estimated_message_bytes(msg: &OrnoChatMessage) -> usize {
 pub(super) struct History {
     messages: Arc<Vec<OrnoChatMessage>>,
     bytes: usize,
+    /// Index of the message eviction never removes, such as a seeded run's task.
+    pinned: Option<usize>,
 }
 
 impl History {
@@ -33,6 +35,7 @@ impl History {
         Self {
             messages: Arc::new(Vec::new()),
             bytes: 0,
+            pinned: None,
         }
     }
 
@@ -56,30 +59,55 @@ impl History {
     /// `target`. A unit is a `ToolCalls` message with all of its
     /// `ToolResult`s, or any other message alone, because providers reject
     /// a result whose call is gone. The newest unit always stays so the
-    /// model sees the latest turn.
+    /// model sees the latest turn, and the pinned message stays first.
     pub(super) fn evict_to(&mut self, target: usize) -> Vec<OrnoChatMessage> {
-        let mut evict = 0usize;
+        let mut end = 0usize;
         let mut remaining = self.bytes;
-        let mut units = evictable_history_units(&self.messages);
+        let mut units = evictable_history_units(&self.messages, self.pinned);
         while remaining > target
-            && let Some(unit) = units.next()
+            && let Some((start, unit)) = units.next()
         {
             let unit_bytes: usize = unit.iter().map(estimated_message_bytes).sum();
-            evict += unit.len();
+            end = start + unit.len();
             remaining = remaining.saturating_sub(unit_bytes);
         }
         drop(units);
-        if evict == 0 {
+        if end == 0 {
             return Vec::new();
         }
         self.bytes = remaining;
-        Arc::make_mut(&mut self.messages).drain(..evict).collect()
+        let messages = Arc::make_mut(&mut self.messages);
+        let mut evicted: Vec<_> = messages.drain(..end).collect();
+        match self.pinned {
+            Some(pin) if pin < end => {
+                messages.insert(0, evicted.remove(pin));
+                self.pinned = Some(0);
+            },
+            Some(pin) => self.pinned = Some(pin - end),
+            None => {},
+        }
+        evicted
+    }
+
+    /// Protects the newest message from eviction; it must be a `User` message.
+    pub(super) fn pin_newest(&mut self) {
+        debug_assert!(
+            matches!(self.messages.last(), Some(OrnoChatMessage::User { .. })),
+            "only a user message can be pinned"
+        );
+        self.pinned = self.messages.len().checked_sub(1);
+    }
+
+    /// Index of the pinned message in the snapshot, if any.
+    pub(super) fn pinned(&self) -> Option<usize> {
+        self.pinned
     }
 
     /// Put `msg` before every other message.
     pub(super) fn push_front(&mut self, msg: OrnoChatMessage) {
         self.bytes = self.bytes.saturating_add(estimated_message_bytes(&msg));
         Arc::make_mut(&mut self.messages).insert(0, msg);
+        self.pinned = self.pinned.map(|pin| pin + 1);
     }
 }
 
@@ -150,5 +178,95 @@ mod tests {
 
         let fresh: usize = history.snapshot().iter().map(estimated_message_bytes).sum();
         assert_eq!(history.bytes, fresh);
+    }
+
+    /// One line per message, so whole histories compare with `assert_eq!`.
+    fn lines(messages: &[OrnoChatMessage]) -> Vec<String> {
+        messages
+            .iter()
+            .map(|m| match m {
+                OrnoChatMessage::User { content, .. } => format!("user: {content}"),
+                OrnoChatMessage::Assistant { content, .. } => format!("assistant: {content}"),
+                OrnoChatMessage::ToolCalls { calls, .. } => {
+                    let ids: Vec<&str> = calls.iter().map(|c| c.call_id.as_str()).collect();
+                    format!("calls: {}", ids.join(", "))
+                },
+                OrnoChatMessage::ToolResult { call_id, .. } => format!("result: {call_id}"),
+            })
+            .collect()
+    }
+
+    /// Seed, pinned task, two tool turns: 100 + 4 + 105 + 105 = 314 bytes.
+    fn history_with_pinned_task() -> History {
+        let mut history = History::new();
+        history.push(OrnoChatMessage::user("s".repeat(100)));
+        history.push(OrnoChatMessage::user("task"));
+        history.pin_newest();
+        turn(&mut history, &["a1"], 100);
+        turn(&mut history, &["b1"], 100);
+        assert_eq!(history.bytes(), 314);
+        history
+    }
+
+    #[test]
+    fn pinned_message_survives_eviction() {
+        let mut history = history_with_pinned_task();
+
+        let evicted = history.evict_to(1);
+
+        assert_eq!(
+            lines(&history.snapshot()),
+            ["user: task", "calls: b1", "result: b1"],
+        );
+        assert_eq!(history.pinned(), Some(0));
+        assert_eq!(
+            lines(&evicted),
+            [
+                format!("user: {}", "s".repeat(100)),
+                "calls: a1".into(),
+                "result: a1".into()
+            ],
+            "the pinned message is never handed out for summarizing",
+        );
+        let fresh: usize = history.snapshot().iter().map(estimated_message_bytes).sum();
+        assert_eq!(history.bytes(), fresh);
+    }
+
+    #[test]
+    fn summary_goes_before_the_pinned_message() {
+        let mut history = history_with_pinned_task();
+        history.evict_to(1);
+
+        history.push_front(OrnoChatMessage::user("summary"));
+
+        let messages = history.snapshot();
+        assert_eq!(lines(&messages[..2]), ["user: summary", "user: task"]);
+        assert_eq!(history.pinned(), Some(1));
+    }
+
+    #[test]
+    fn pin_shifts_back_when_earlier_units_go() {
+        let mut history = History::new();
+        history.push(OrnoChatMessage::user("x".repeat(100)));
+        history.push(OrnoChatMessage::user("y".repeat(100)));
+        history.push(OrnoChatMessage::user("t".repeat(10)));
+        history.pin_newest();
+        turn(&mut history, &["a1"], 50);
+        // 100 + 100 + 10, the calls turn 3 (name "T" + args "{}"), the result 52 (id "a1" + 50).
+        assert_eq!(history.bytes(), 265);
+
+        // Evicting "x" alone reaches 165 <= 170, so "y" stays and the pin moves from 2 to 1.
+        history.evict_to(170);
+
+        assert_eq!(
+            lines(&history.snapshot()),
+            [
+                format!("user: {}", "y".repeat(100)),
+                format!("user: {}", "t".repeat(10)),
+                "calls: a1".into(),
+                "result: a1".into(),
+            ],
+        );
+        assert_eq!(history.pinned(), Some(1));
     }
 }
