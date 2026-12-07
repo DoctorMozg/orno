@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { after, test } from "node:test";
+import { after, describe, test } from "node:test";
 import * as orno from "../dist/index.js";
 
 const { run, secret } = orno;
@@ -187,6 +187,81 @@ test("cancellation rejects the run while a host request is pending", async () =>
     ),
     { name: "AbortError" },
   );
+});
+
+describe("a hung worker", { concurrency: true, skip: process.platform === "win32" }, () => {
+  const hangingRun = async (callback, options) => {
+    const temp = mkdtempSync(join(tmpdir(), "orno-hung-"));
+    const pidFile = join(temp, "worker.pid");
+    try {
+      const outcome = await run(
+        () => ({ budget: { ...budget, timeout_secs: 3 }, commands: { never: command } }),
+        callback,
+        { ...options, workerEnv: { ...process.env, ORNO_TEST_PID_FILE: pidFile } },
+      ).then(() => assert.fail("the hung run resolved"), (error) => error);
+      return { error: outcome, pid: Number(readFileSync(pidFile, "utf8")) };
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  };
+  const assertGone = (pid) => {
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  };
+
+  test("times out with worker_timeout, aborts pending calls, and kills the worker", async () => {
+    let callError;
+    const started = Date.now();
+    const { error, pid } = await hangingRun(async (ctx) => {
+      try {
+        await ctx.cmd.never();
+      } catch (caught) {
+        callError = caught;
+        throw caught;
+      }
+    }, { timeoutMs: 500 });
+    assert.ok(error instanceof orno.OrnoError);
+    assert.equal(error.kind, "worker_timeout");
+    assert.match(error.message, /500 ms/);
+    assert.deepEqual(error.details, { kind: "worker_timeout", timeout_ms: 500 });
+    assert.equal(callError.name, "AbortError");
+    assert.equal(callError.cause, error);
+    // 0.5 s timeout, 10 s stdin grace, 3 s SIGTERM grace, then SIGKILL.
+    assert.ok(Date.now() - started < 20_000);
+    assertGone(pid);
+  });
+
+  test("abort kills a worker that ignores SIGTERM", async () => {
+    const controller = new AbortController();
+    let callError;
+    const { error, pid } = await hangingRun(async (ctx) => {
+      const reply = ctx.cmd.never();
+      controller.abort();
+      try {
+        await reply;
+      } catch (caught) {
+        callError = caught;
+      }
+    }, { signal: controller.signal });
+    assert.equal(error.name, "AbortError");
+    assert.equal(callError.name, "AbortError");
+    assertGone(pid);
+  });
+});
+
+test("rejects an invalid timeoutMs", async () => {
+  await assert.rejects(run(() => ({ budget }), () => {}, { timeoutMs: 0 }), RangeError);
+});
+
+test("calls pending when the run ends reject with AbortError", async () => {
+  let callError;
+  await run(
+    () => ({ budget, commands: { never: command } }),
+    (ctx) => {
+      ctx.cmd.never().catch((error) => { callError = error; });
+      return "done";
+    },
+  );
+  assert.equal(callError?.name, "AbortError");
 });
 
 test("secret creates a reference without reading its value", () => {

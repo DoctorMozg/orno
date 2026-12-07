@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 function send(message) {
@@ -54,6 +55,14 @@ for await (const line of lines) {
         process.stderr.write("invalid timeout\n");
         process.exitCode = 1;
         lines.close();
+        break;
+      }
+      if (timeout === 3) {
+        // Hang mode: a stuck worker that ignores stdin EOF and SIGTERM.
+        process.on("SIGTERM", () => {});
+        setInterval(() => {}, 1000);
+        writeFileSync(process.env.ORNO_TEST_PID_FILE, String(process.pid));
+        send({ type: "started" });
         break;
       }
       if (timeout === 2) {
