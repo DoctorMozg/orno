@@ -451,3 +451,95 @@ async fn without_a_schema_every_call_runs_until_the_budget_fails() {
         "{result:?}",
     );
 }
+
+/// Parent with an `output_schema` over a child that can call `EchoTool`.
+async fn run_tree(
+    script: Vec<LlmResponse>,
+    child_schema: Option<Value>,
+    parent_tool_calls: u32,
+) -> (
+    Result<AgentOutput, AgentError>,
+    Arc<RecordingScriptedTransport>,
+) {
+    let transport = Arc::new(RecordingScriptedTransport::new(script));
+    let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
+    let transport_dyn: Arc<dyn LlmTransport> = transport.clone();
+    let mut config = child_config();
+    config.output_schema = child_schema;
+    config.allowed_tools = vec!["EchoTool".into()];
+    let agent: Arc<LoopAgent> = Arc::new_cyclic(|weak: &Weak<LoopAgent>| {
+        let child: Arc<dyn ToolHandler> = Arc::new(SubagentHandler::new(
+            "subagent.child".into(),
+            "child".into(),
+            config,
+            weak.clone(),
+            sink.clone(),
+        ));
+        let echo: Arc<dyn ToolHandler> = Arc::new(EchoTool::new(ToolEffect::ReadOnly, "echoed"));
+        LoopAgent::new(LoopAgentConfig {
+            transport: transport_dyn,
+            sink,
+            redactor: Arc::new(Redactor::default()),
+            body_excerpt_max_bytes: 256,
+            tools: vec![child, echo],
+        })
+    });
+    let mut req = schema_request();
+    req.policy.max_tool_calls = parent_tool_calls;
+    req.policy.max_subagent_depth = 1;
+    req.allowed_tools = vec!["subagent.child".into()];
+    (agent.run("run_test", "n", req).await, transport)
+}
+
+fn call_child() -> LlmResponse {
+    tool_calls_response(&[("p1", "subagent_child", json!({ "prompt": "look" }))])
+}
+
+#[tokio::test]
+async fn a_child_cannot_spend_its_parents_answer() {
+    let script = vec![
+        call_child(),
+        tool_calls_response(&[echo("c1")]),
+        respond("c2", good()),
+        respond("p2", good()),
+    ];
+    let (result, transport) = run_tree(script, Some(schema()), 3).await;
+
+    assert_eq!(result.unwrap().json, Some(good()));
+    let child_turn = &transport.messages_seen()[2];
+    assert!(tool_result_texts(child_turn)[0].starts_with(NOT_RUN));
+}
+
+#[tokio::test]
+async fn a_child_without_a_schema_is_told_to_reply() {
+    let script = vec![
+        call_child(),
+        tool_calls_response(&[echo("c1"), echo("c2")]),
+        text_response("partial findings"),
+        respond("p2", good()),
+    ];
+    let (result, transport) = run_tree(script, None, 3).await;
+
+    assert_eq!(result.unwrap().json, Some(good()));
+    let texts = transport.messages_seen()[2]
+        .iter()
+        .filter_map(|m| match m {
+            OrnoChatMessage::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(texts[0], "echoed", "the first call fits");
+    assert!(
+        texts[1].starts_with("not run: the tool calls left are kept for the calling agent"),
+        "{texts:?}",
+    );
+}
+
+#[tokio::test]
+async fn a_subagent_call_needs_room_for_the_child_to_answer() {
+    let script = vec![call_child(), respond("p2", good())];
+    let (result, transport) = run_tree(script, Some(schema()), 2).await;
+
+    assert_eq!(result.unwrap().json, Some(good()));
+    assert!(tool_result_texts(&transport.messages_seen()[1])[0].starts_with(NOT_RUN));
+}

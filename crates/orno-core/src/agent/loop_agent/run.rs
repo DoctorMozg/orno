@@ -114,7 +114,24 @@ impl RunState<'_> {
     fn respond_only_at(&self, iteration: u32) -> bool {
         self.output.is_some()
             && (iteration.saturating_add(1) >= self.req.policy.max_iterations
-                || self.budget.tool_calls_remaining() == Some(1))
+                || self.budget.tool_calls_free(false) == Some(0))
+    }
+
+    /// Whether a call that would itself hold back `held` calls must not run,
+    /// so every loop on the chain keeps a call for its answer. A call the
+    /// plain budget cannot fit still fails with `BudgetExceeded`.
+    fn kept_for_answers(&self, held: u32) -> bool {
+        if self.respond_only_at(self.iteration) {
+            return true;
+        }
+        let fits = self
+            .budget
+            .tool_calls_remaining()
+            .is_none_or(|left| left > 0);
+        fits && self
+            .budget
+            .tool_calls_free(false)
+            .is_some_and(|free| free <= held)
     }
 }
 
@@ -142,6 +159,9 @@ impl Agent for LoopAgent {
         // state never leaks into the parent.
         let state_buffer = Mutex::new(Value::Object(Map::new()));
         let mut st = self.new_run_state(run_id, node_id, &req, &state_buffer)?;
+        if st.output.is_some() {
+            st.budget.reserve_tool_call();
+        }
 
         for iteration in 0..req.policy.max_iterations {
             if let Some(output) = self.iterate(&mut st, iteration).await? {
@@ -675,15 +695,28 @@ impl LoopAgent {
             .wire_to_declared
             .get(&tool_call.fn_name)
             .map_or(tool_call.fn_name.as_str(), String::as_str);
-        // Not charged, so the slot it would have taken stays free for `Respond`.
-        if st.respond_only_at(st.iteration) && st.req.allowed_tools.iter().any(|n| n == tool_name) {
-            info!(tool.name = %tool_name, "tool call not run: only `Respond` may run now");
+        let allowed = st.req.allowed_tools.iter().any(|n| n == tool_name);
+        let held = self
+            .find_handler(tool_name)
+            .map_or(0, |h| h.reserved_tool_calls());
+        // Not charged, so the calls it would have taken stay free for answers.
+        if allowed && st.kept_for_answers(held) {
+            info!(tool.name = %tool_name, "tool call not run: the calls left are kept for answers");
             let mut call = tool_call.clone();
             self.protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
             return Ok(Dispatched::Continue(ToolFeedback {
                 call,
-                content: reserved_turn_feedback(),
+                content: reserved_turn_feedback(st.output.is_some()),
             }));
+        }
+        // A retried `Respond` may spend this loop's hold but never an ancestor's.
+        if st.output.is_some()
+            && tool_call.fn_name == RESPOND_TOOL
+            && st.budget.tool_calls_free(true) == Some(0)
+        {
+            return Err(AgentError::BudgetExceeded {
+                kind: BudgetKind::ToolCalls,
+            });
         }
 
         st.budget

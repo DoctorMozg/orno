@@ -155,12 +155,19 @@ pub(crate) fn missing_respond_feedback() -> String {
     format!("Your answer was not delivered. Call the `{RESPOND_TOOL}` tool with your final answer.")
 }
 
-/// Tool-result text for a call refused because the last turn is kept for `Respond`.
-pub(crate) fn reserved_turn_feedback() -> String {
-    format!(
-        "not run: only `{RESPOND_TOOL}` can run now. Call `{RESPOND_TOOL}` with what you have \
-         and say what is left unfinished."
-    )
+/// Tool-result text for a call refused because the calls left are kept for
+/// answers: this agent's `Respond` when `respond` is set, else its caller's.
+pub(crate) fn reserved_turn_feedback(respond: bool) -> String {
+    if respond {
+        format!(
+            "not run: only `{RESPOND_TOOL}` can run now. Call `{RESPOND_TOOL}` with what you \
+             have and say what is left unfinished."
+        )
+    } else {
+        "not run: the tool calls left are kept for the calling agent's answer. Reply now with \
+         what you have and say what is left unfinished."
+            .to_string()
+    }
 }
 
 /// Appended to the last tool result before the turn where only `Respond` runs.

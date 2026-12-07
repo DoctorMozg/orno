@@ -43,6 +43,8 @@ pub struct BudgetScope {
     output_tokens: AtomicU64,
     cost_nanos: AtomicU64,
     tool_calls: AtomicU32,
+    /// Calls held back for this loop's own final answer.
+    reserved_tool_calls: AtomicU32,
     parent: Option<Arc<BudgetScope>>,
 }
 
@@ -64,6 +66,7 @@ impl BudgetScope {
             output_tokens: AtomicU64::new(0),
             cost_nanos: AtomicU64::new(0),
             tool_calls: AtomicU32::new(0),
+            reserved_tool_calls: AtomicU32::new(0),
             parent,
         })
     }
@@ -205,6 +208,33 @@ impl BudgetScope {
         }
     }
 
+    /// Hold one tool call back for this loop's final answer.
+    pub fn reserve_tool_call(&self) {
+        self.reserved_tool_calls.store(1, Ordering::Relaxed);
+    }
+
+    /// Calls this loop can still make while every scope on the chain keeps
+    /// what it and its descendants hold back; `None` when none is bounded.
+    /// `spend_own_reserve` lets the loop's final answer use its own hold.
+    #[must_use]
+    pub fn tool_calls_free(&self, spend_own_reserve: bool) -> Option<u32> {
+        let mut held = 0u32;
+        let mut free: Option<u32> = None;
+        for (i, scope) in self.chain().enumerate() {
+            if i > 0 || !spend_own_reserve {
+                held = held.saturating_add(scope.reserved_tool_calls.load(Ordering::Relaxed));
+            }
+            if scope.max_tool_calls > 0 {
+                let left = scope
+                    .max_tool_calls
+                    .saturating_sub(scope.tool_calls.load(Ordering::Relaxed))
+                    .saturating_sub(held);
+                free = Some(free.map_or(left, |f| f.min(left)));
+            }
+        }
+        free
+    }
+
     /// Count one tool call against this scope and all ancestors.
     ///
     /// Errors: [`BudgetKind::ToolCalls`] when any scope on the chain is over its limit.
@@ -263,6 +293,31 @@ mod tests {
         assert!(child.charge_tool_call().is_ok());
         assert!(child.charge_tool_call().is_ok());
         assert_eq!(child.tool_calls_remaining(), Some(0));
+    }
+
+    #[test]
+    fn every_scope_on_the_chain_keeps_its_hold() {
+        let parent = BudgetScope::new(0, None, 4, None);
+        parent.reserve_tool_call();
+        let child = BudgetScope::new(0, None, 10, Some(Arc::clone(&parent)));
+        child.reserve_tool_call();
+
+        assert_eq!(child.tool_calls_free(false), Some(2), "4 minus both holds");
+        assert!(child.charge_tool_call().is_ok());
+        assert!(child.charge_tool_call().is_ok());
+        assert_eq!(child.tool_calls_free(false), Some(0));
+        assert_eq!(child.tool_calls_free(true), Some(1), "the child may answer");
+        assert!(child.charge_tool_call().is_ok());
+        assert_eq!(
+            child.tool_calls_free(true),
+            Some(0),
+            "the parent's hold is untouched"
+        );
+        assert_eq!(parent.tool_calls_free(true), Some(1));
+        assert_eq!(
+            BudgetScope::new(0, None, 0, None).tool_calls_free(false),
+            None
+        );
     }
 
     #[test]

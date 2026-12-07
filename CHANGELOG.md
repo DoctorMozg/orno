@@ -21,7 +21,8 @@ once the first tagged release ships.
 - Agents with `output_schema` keep their last iteration and last tool call for
   `Respond`. Other tool calls on that turn are not run or charged, and the model
   is told beforehand, so a long exploration ends with an answer instead of
-  `budget_exceeded`.
+  `budget_exceeded`. In a subagent tree each such agent keeps its call on
+  every shared limit, so a child cannot spend the call its parent answers with.
 
 ### Changed
 
