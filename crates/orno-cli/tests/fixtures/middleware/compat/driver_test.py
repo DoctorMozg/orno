@@ -221,6 +221,7 @@ class EvidenceTests(unittest.TestCase):
                 ambiguous = "Content-Length: 2\r\nTransfer-Encoding: chunked"
                 self.assertEqual(framed_post(server.url, ambiguous, b"0\r\n\r\n", body_delay=0.2), 400)
                 self.assertEqual(server.errors, ["unexpected_request_framing"])
+                self.assertEqual(server.requests, [])
 
     def test_json_null_is_rejected_without_consuming_a_turn(self) -> None:
         with TemporaryDirectory() as temporary:
