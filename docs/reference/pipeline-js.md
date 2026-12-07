@@ -119,6 +119,7 @@ The generated TypeScript declarations name this type `PlanContext`.
 | `mcp_servers` | no       | map of name to server           | [mcp_servers](#mcp_servers) |
 | `commands`    | no       | map of name to command          | [commands](#commands)      |
 | `git`         | no       | object                          | [git](#git)                |
+| `middleware`  | no       | object                          | [Middleware defaults](middleware.md) |
 
 Every object in the spec rejects unknown keys. `orno plan x.js` prints the validated spec with defaults filled in and secrets as handles. `orno schema` prints its JSON Schema and `orno types` its TypeScript declarations (see [Editor support](#editor-support)).
 
@@ -151,6 +152,7 @@ Errors read `budget.max_agent_calls must be greater than zero` or `budget.max_co
 | `base_url`      | no       | string                       | none    | [Endpoint override](#base_url-and-headers).                             |
 | `headers`       | no       | map of name to string or secret | `{}` | Extra request headers.                                                  |
 | `price`         | no       | `{ input_usd_per_mtok, output_usd_per_mtok }` | none | USD per million tokens, each a finite number, 0 or more. No built-in table exists, so prices cannot go stale. Cache reads are charged at the input price. |
+| `middleware`    | no       | object                       | inherits | [Per-agent overrides](middleware.md#policy-resolution). |
 | `policy`        | yes      | object                       |         | [policy](#policy).                                                      |
 
 #### effort
@@ -632,11 +634,15 @@ Script behavior depends on its declared inputs, local modules and data files, an
 
 `orno run x.js --record run.ndjson` writes one NDJSON line per finished call, as it ends, so a killed run leaves a usable file. It creates the file with mode 0600 and fails if it exists. The header holds the format version, the script path and its BLAKE3 hash, the run id, the clock `Date` read, and the declared `env`. Per call, a line holds the node id, a request hash, how the promise settled, the tokens and cost charged, the failure, and every event the call emitted. MCP lifecycle events go in as run-level lines.
 
-The request hash covers the call's payload and the agent or command entry from `plan()` (secrets as handles), so a changed prompt, model, system prompt or argv is a different request. An agent call's hash also covers the effort settings of its reachable subagents. Replay prefers the entry with the same node ID and request hash. Otherwise it uses the earliest unused entry with the same hash and re-stamps its events with the current call's ID. Orno redacts known secret values from events as it emits them and from results and `env` before writing the recording.
+The request hash covers the call's payload and the agent or command entry from `plan()` (secrets as handles), so a changed prompt, model, system prompt or argv is a different request. An agent call's hash also covers the effort settings of its reachable subagents. Replay prefers the entry with the same node ID and request hash. Otherwise it uses the earliest unused entry with the same hash and re-stamps its events with the current call's ID.
+
+For record and resume, Orno checks declared environment values as supplied. If existing secret redaction or active privacy rules would change or block a value, admission fails before tape writes, events, or tool effects. The original environment drives `plan()`. Recorded call settlements and events have already passed their applicable privacy and secret checks.
 
 `ctx.worktree.create` and `ctx.merge` are recorded like any call, and a bound call hashes the worktree's name, not its path, so a recording made in one checkout answers a run in another. A worktree call's hash covers `git.repo`, so raising `max_worktrees` to resume a run that ran out of worktrees is fine. A merge call's covers `repo`, `merge_into` and the verify command's entry.
 
 `orno replay run.ndjson` evaluates `plan()` again using the recorded environment and calls `run()` with the recorded run ID and clock. All host calls are answered from the recording offline and secret values are masked. The entry script must match the recorded hash. Use `--script` if it moved. If the recording cannot answer a call, the run ends with `error.kind: "replay_miss"` and exits 1.
+
+Configured recordings carry a `policy_digest` for effective middleware and algorithm versions, including reachable child overrides. Replay and resume require a matching digest before emitting tape events or starting live resources. A legacy header without a digest is compatible with all controls off. A policy mismatch also stops a resume that would otherwise go live on a changed call.
 
 Replay preserves the clock and random sequence, but concurrent tasks can consume that sequence in a different order. Node events can be re-stamped with new IDs, event timestamps and global ordering can differ, and replay omits `run_finished.kept_worktrees`. The pipeline computes its output again from the recorded call results and the files it loads.
 

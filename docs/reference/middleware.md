@@ -1,0 +1,109 @@
+# Middleware
+
+Orno has five built-in middleware controls. Each is off until a pipeline or an
+agent enables it. Configure them in the JavaScript value returned by
+[`plan()`](pipeline-js.md#plan).
+
+## Policy resolution
+
+Pipeline `middleware` sets the defaults. For each key in an agent's
+`middleware` object, omission inherits the default, an object replaces that
+control's full settings, and `false` disables it. Orno resolves each delegated
+agent by its own declaration. Pipeline defaults protect command-only and
+run-level surfaces.
+
+This example enables command projection and email redaction by default.
+`review` keeps its approved allowlist and narrows the model-visible catalog.
+`literal` overrides the default command projection for its Bash calls.
+
+```js
+export function plan() {
+  return {
+    budget: { max_agent_calls: 2, timeout_secs: 90 },
+    middleware: {
+      command_filter: {},
+      pii: {
+        recognizers: [{ id: "email", kind: "email", action: "redact" }],
+      },
+    },
+    agents: {
+      review: {
+        provider: "openai",
+        model: "gpt-5-mini",
+        allowed_tools: ["Read", "Glob"],
+        middleware: {
+          context_budget: {
+            window_tokens: 16000,
+            completion_reserve: 2000,
+            tools: ["Read"],
+          },
+          cache_telemetry: {},
+        },
+        policy: {
+          max_iterations: 4, max_total_tokens: 12000, max_tool_calls: 4,
+          max_subagent_depth: 0, allow_mutations: false, allow_network: false,
+          roots: ["."],
+          on_parse_error: "fail",
+        },
+      },
+      literal: {
+        provider: "openai",
+        model: "gpt-5-mini",
+        allowed_tools: ["Bash"],
+        middleware: { command_filter: false },
+        policy: {
+          max_iterations: 4, max_total_tokens: 12000, max_tool_calls: 4,
+          max_subagent_depth: 0, allow_mutations: true, allow_network: true,
+          on_parse_error: "fail",
+        },
+      },
+    },
+  };
+}
+
+export async function run(ctx) {
+  const result = await ctx.agent.review("Read README.md and summarize its setup steps.");
+  return result.text;
+}
+```
+
+Run `orno plan pipeline.js` to inspect effective controls and stage order without
+spawning MCP. Wildcard expansion is pending until startup. Privacy inspection
+reports rule counts and masks sensitive settings.
+
+## Controls
+
+| Key | Setting | Behavior |
+| --- | --- | --- |
+| `command_filter` | `{}` | Projects recognized literal `cargo test`, `git diff` and `git status` Bash output. It keeps status and failure evidence inline. Ambiguous commands and output use bounded fallback. `ctx.cmd` keeps its separate output contract. |
+| `compression` | `{}` | Shrinks eligible repeated log lines or repeated items in JSON arrays on the model-facing copy. It preserves unique evidence, call IDs and the event's original safe excerpt. |
+| `context_budget` | `{ window_tokens, completion_reserve, tools? }` | Optionally selects a subset of authorized schemas, reserves completion room, and evicts complete eligible turns. Protected input that cannot fit fails before transport. Token estimates use a byte proxy. |
+| `pii` | `{ fields?, recognizers? }` | Applies local redaction or blocking to matched values before disclosure or effects. Incomplete Bash streams are replaced with omission metadata. The complete sibling still follows its own privacy checks. |
+| `cache_telemetry` | `{}` | Includes optional provider cache observations on response events. Existing billing and budget counters keep using their normalized usage and configured prices. |
+
+The model-visible selection intersects the allowlist. Dispatch still applies the
+agent's tool and effect authorization. Use a positive `completion_reserve`
+smaller than `window_tokens`.
+
+For field rules, supply an ID, a JSON pointer, and `action: "redact"` or
+`"block"`. Recognizer rules take an ID and action plus `kind: "email"`,
+`"luhn"`, or `"regex"`. A regex rule also takes `pattern`. A policy can refuse
+an altered effect target, unsafe argument, or invalid transformed schema. Existing
+credential redaction applies alongside local rules.
+
+## Stage order
+
+Tool privacy precedes command projection. On each model send, Orno selects
+schemas, compresses eligible results, applies request privacy, fits context when
+configured, and checks final egress. Summary and repair sends use the same
+request boundary. Provider cache observations are attached after the response.
+
+Privacy is rule-based. Review which values and boundaries your rules cover.
+Orno controls its own request, tool dispatch, event, diagnostic, settlement, and
+tape boundaries. Inspect external service retention separately. If a workload's
+only evidence was in a suppressed stream, the model may be unable to finish it.
+
+See [events](events.md#llm_response_received) for usage fields,
+[recording and replay](pipeline-js.md#recording-replay-and-resume) for policy
+compatibility, and the [benchmark guide](../how-to/benchmark-middleware.md) for
+measured cases and coverage limits.
