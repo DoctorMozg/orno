@@ -1,20 +1,37 @@
 //! `AgentRequest.history` in, `AgentRun.transcript` out: what a call adds to
 //! the conversation, on success and on failure.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use rstest::rstest;
 use serde_json::{Value, json};
 
 use super::helpers::{
     EchoTool, FailingTransport, LongOutputTool, RecordingScriptedTransport, agent_with_tools,
     request, text_response, tool_calls_response,
 };
+use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
+use crate::agent::output_schema::missing_respond_feedback;
 use crate::agent::{Agent, AgentRequest, INTERRUPTED_TOOL_RESULT, RESPOND_ACCEPTED_RESULT};
 use crate::error::{AgentError, LlmError};
-use crate::events::{BudgetKind, Event, InMemorySink};
-use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall};
+use crate::events::{BudgetKind, Event, InMemorySink, Redactor};
+use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall, ReasoningPart};
+use crate::middleware::ResolvedMiddleware;
+use crate::middleware::budget::{ContextBudgetError, ContextBudgetSettings};
+use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
 use crate::pipeline::OnHistoryOverflow;
 use crate::tool::{ToolEffect, ToolHandler};
+
+const SUMMARY_PREFIX: &str = "[orno: summary of earlier turns";
+const HISTORY_CAP: usize = 1000;
+const SEED_LEN: usize = 100;
+const TASK_LEN: usize = 400;
+const OUTPUT_LEN: usize = 600;
+/// Each of two seeded messages alone stays under `HISTORY_CAP`; both together pass it.
+const OVER_CAP_SEED_LEN: usize = 600;
+const BUDGET_SEED_LEN: usize = 16_000;
+const BUDGET_TASK_LEN: usize = 24_000;
 
 /// One line per message, so whole conversations compare with `assert_eq!`.
 fn turns(messages: &[OrnoChatMessage]) -> Vec<String> {
@@ -74,6 +91,18 @@ fn seeded_request(history: Vec<OrnoChatMessage>) -> AgentRequest {
 
 fn scripted(script: Vec<LlmResponse>) -> Arc<RecordingScriptedTransport> {
     Arc::new(RecordingScriptedTransport::new(script))
+}
+
+fn assert_tool_call_budget_exceeded<T: std::fmt::Debug>(result: &Result<T, AgentError>) {
+    assert!(
+        matches!(
+            result,
+            Err(AgentError::BudgetExceeded {
+                kind: BudgetKind::ToolCalls
+            })
+        ),
+        "{result:?}",
+    );
 }
 
 #[tokio::test]
@@ -225,16 +254,7 @@ async fn failure_mid_batch_returns_closed_transcript() {
 
     let run = agent.run("run_test", "n", echo_request(2, 1)).await;
 
-    assert!(
-        matches!(
-            run.result,
-            Err(AgentError::BudgetExceeded {
-                kind: BudgetKind::ToolCalls
-            })
-        ),
-        "{:?}",
-        run.result,
-    );
+    assert_tool_call_budget_exceeded(&run.result);
     assert_eq!(
         turns(&run.transcript),
         [
@@ -380,4 +400,743 @@ async fn empty_prompt_with_history_continues_the_conversation() {
     assert_eq!(transport.prompts_seen(), [""]);
     assert_eq!(turns(&transport.messages_seen()[0]), ["user: a"]);
     assert_eq!(turns(&run.transcript), ["assistant: done"]);
+}
+
+fn long_call(call_id: &str) -> LlmResponse {
+    tool_calls_response(&[(call_id, "LongOutputTool", json!({}))])
+}
+
+fn long_output_agent(transport: Arc<dyn LlmTransport>, len: usize) -> LoopAgent {
+    let tool: Arc<dyn ToolHandler> = Arc::new(LongOutputTool::new(len));
+    agent_with_tools(transport, Arc::new(InMemorySink::new()), vec![tool])
+}
+
+/// Like `agent_with_tools`, but the redactor knows `secret` as a credential.
+fn agent_redacting(
+    secret: &str,
+    transport: Arc<dyn LlmTransport>,
+    tools: Vec<Arc<dyn ToolHandler>>,
+) -> LoopAgent {
+    LoopAgent::new(LoopAgentConfig {
+        transport,
+        sink: Arc::new(InMemorySink::new()),
+        redactor: Arc::new(Redactor::new(&BTreeMap::from([(
+            "K".to_string(),
+            secret.to_string(),
+        )]))),
+        body_excerpt_max_bytes: 256,
+        tools,
+    })
+}
+
+fn email_privacy(action: PrivacyAction) -> Arc<ResolvedMiddleware> {
+    Arc::new(ResolvedMiddleware {
+        pii: Some(PiiSettings {
+            recognizers: vec![Recognizer::Email {
+                id: "email".into(),
+                action,
+            }],
+            ..PiiSettings::default()
+        }),
+        ..ResolvedMiddleware::default()
+    })
+}
+
+/// Seed and task under the cap; one `LongOutputTool` turn (16 + 2 + 600 bytes)
+/// pushes the history to 1118, and evicting the seed alone leaves 1018.
+fn pinned_task_request(strategy: OnHistoryOverflow) -> AgentRequest {
+    let mut req = seeded_request(vec![OrnoChatMessage::user("a".repeat(SEED_LEN))]);
+    req.initial_prompt = Arc::from("t".repeat(TASK_LEN));
+    req.policy.max_iterations = 2;
+    req.policy.max_tool_calls = 1;
+    req.policy.max_message_history_bytes = Some(HISTORY_CAP);
+    req.policy.on_history_overflow = strategy;
+    req.allowed_tools = vec!["LongOutputTool".into()];
+    req
+}
+
+/// The pinned task followed by the `c1` `LongOutputTool` turn, as `turns` lines.
+fn pinned_task_then_turn(task: &str, output: &str) -> Vec<String> {
+    vec![
+        format!("user: {task}"),
+        "calls: c1=LongOutputTool".to_string(),
+        format!("result c1: {output}"),
+    ]
+}
+
+#[tokio::test]
+async fn pinned_task_survives_truncation() {
+    let transport = scripted(vec![long_call("c1"), text_response("done")]);
+    let agent = long_output_agent(transport.clone(), OUTPUT_LEN);
+
+    let run = agent
+        .run(
+            "run_test",
+            "n",
+            pinned_task_request(OnHistoryOverflow::Truncate),
+        )
+        .await;
+
+    assert_eq!(run.result.expect("the run must finish").content, "done");
+    // The seed goes; the task stays even though the history is still over the cap.
+    assert_eq!(
+        turns(&transport.messages_seen()[1]),
+        pinned_task_then_turn(&"t".repeat(TASK_LEN), &"a".repeat(OUTPUT_LEN)),
+    );
+}
+
+#[tokio::test]
+async fn pinned_task_follows_the_summary() {
+    let transport = scripted(vec![
+        long_call("c1"),
+        text_response("seed digest"),
+        text_response("done"),
+    ]);
+    let agent = long_output_agent(transport.clone(), OUTPUT_LEN);
+    let task = "t".repeat(TASK_LEN);
+    let output = "a".repeat(OUTPUT_LEN);
+
+    let run = agent
+        .run(
+            "run_test",
+            "n",
+            pinned_task_request(OnHistoryOverflow::Summarize),
+        )
+        .await;
+
+    assert_eq!(run.result.expect("the run must finish").content, "done");
+    let after_summary = &transport.messages_seen()[2];
+    assert!(
+        matches!(
+            after_summary.first(),
+            Some(OrnoChatMessage::User { content, .. }) if content.starts_with(SUMMARY_PREFIX)
+        ),
+        "{after_summary:?}",
+    );
+    assert_eq!(
+        turns(&after_summary[1..]),
+        pinned_task_then_turn(&task, &output)
+    );
+    let mut expected = pinned_task_then_turn(&task, &output);
+    expected.push("assistant: done".to_string());
+    assert_eq!(turns(&run.transcript), expected);
+}
+
+/// Seed (~4000 tokens) and task (~6000) under 12000 input tokens: a 13000
+/// window minus a 1000 completion reserve. A turn that overflows evicts toward 9000.
+fn budgeted_pinned_task_request() -> AgentRequest {
+    let mut req = seeded_request(vec![OrnoChatMessage::user("s".repeat(BUDGET_SEED_LEN))]);
+    req.initial_prompt = Arc::from("p".repeat(BUDGET_TASK_LEN));
+    req.policy.max_iterations = 2;
+    req.policy.max_tool_calls = 1;
+    req.policy.max_total_tokens = 1_000_000;
+    req.allowed_tools = vec!["LongOutputTool".into()];
+    req.middleware = Arc::new(ResolvedMiddleware {
+        context_budget: Some(ContextBudgetSettings {
+            window_tokens: 13_000,
+            completion_reserve: 1_000,
+            tools: None,
+        }),
+        ..ResolvedMiddleware::default()
+    });
+    req
+}
+
+#[tokio::test]
+async fn pinned_task_survives_context_budget_fitting() {
+    // ~3600 tokens of output: the second turn overflows and evicts the seed,
+    // and the task plus the turn still fit at ~9_700. Margins absorb estimator drift.
+    const OUTPUT: usize = 14_400;
+    let transport = scripted(vec![long_call("c1"), text_response("done")]);
+    let agent = long_output_agent(transport.clone(), OUTPUT);
+
+    let run = agent
+        .run("run_test", "n", budgeted_pinned_task_request())
+        .await;
+
+    run.result.expect("the run must finish");
+    assert_eq!(
+        turns(&transport.messages_seen()[1]),
+        pinned_task_then_turn(&"p".repeat(BUDGET_TASK_LEN), &"a".repeat(OUTPUT)),
+    );
+}
+
+#[tokio::test]
+async fn pinned_task_and_newest_turn_over_the_window_is_a_context_overflow() {
+    // ~7000 tokens of output: the task (~6000) and the newest turn alone pass
+    // the 12_000 input budget, and neither may be evicted.
+    let transport = scripted(vec![long_call("c1"), text_response("done")]);
+    let agent = long_output_agent(transport.clone(), 28_000);
+
+    let run = agent
+        .run("run_test", "n", budgeted_pinned_task_request())
+        .await;
+
+    assert!(
+        matches!(
+            run.result,
+            Err(AgentError::ContextOverflow(
+                ContextBudgetError::ProtectedInputOverflow { .. }
+            ))
+        ),
+        "{:?}",
+        run.result,
+    );
+    assert_eq!(
+        transport.prompts_seen().len(),
+        1,
+        "the overflowing turn is never sent"
+    );
+}
+
+/// Two seeded messages together over `HISTORY_CAP`; the task fits on its own.
+fn over_cap_seeded_request(strategy: OnHistoryOverflow) -> AgentRequest {
+    let mut req = seeded_request(vec![
+        OrnoChatMessage::user("a".repeat(OVER_CAP_SEED_LEN)),
+        OrnoChatMessage::assistant("b".repeat(OVER_CAP_SEED_LEN)),
+    ]);
+    req.policy.max_message_history_bytes = Some(HISTORY_CAP);
+    req.policy.on_history_overflow = strategy;
+    req
+}
+
+/// Content bytes of a text-only request, the way the history cap counts them.
+fn text_bytes(messages: &[OrnoChatMessage]) -> usize {
+    messages
+        .iter()
+        .map(|m| match m {
+            OrnoChatMessage::User { content, .. } | OrnoChatMessage::Assistant { content, .. } => {
+                content.len()
+            },
+            other => panic!("unexpected message in a text-only request: {other:?}"),
+        })
+        .sum()
+}
+
+fn assert_compacted_before_first_iteration(sink: &InMemorySink) {
+    let events = sink.snapshot();
+    let position = |wanted: fn(&Event) -> bool| events.iter().position(|env| wanted(&env.event));
+    let compacted = position(|e| matches!(e, Event::HistoryCompacted { .. }))
+        .expect("the seeded history must be compacted");
+    let started = position(|e| matches!(e, Event::AgentIterationStarted { .. }))
+        .expect("the run must start an iteration");
+    assert!(
+        compacted < started,
+        "compacted at {compacted}, first iteration at {started}"
+    );
+}
+
+#[tokio::test]
+async fn seeded_history_over_the_cap_is_compacted_before_the_first_request() {
+    let transport = scripted(vec![text_response("done")]);
+    let sink = Arc::new(InMemorySink::new());
+    let agent = agent_with_tools(transport.clone(), sink.clone(), Vec::new());
+
+    let run = agent
+        .run(
+            "run_test",
+            "n",
+            over_cap_seeded_request(OnHistoryOverflow::Truncate),
+        )
+        .await;
+
+    run.result.expect("the run must finish");
+    let first = &transport.messages_seen()[0];
+    assert_eq!(
+        turns(first),
+        [
+            format!("assistant: {}", "b".repeat(OVER_CAP_SEED_LEN)),
+            "user: say hi".to_string()
+        ],
+    );
+    assert!(
+        text_bytes(first) <= HISTORY_CAP,
+        "the first request must already respect the history cap: {} bytes",
+        text_bytes(first),
+    );
+    assert_eq!(
+        transport.prompts_seen().len(),
+        1,
+        "truncation makes no extra LLM call"
+    );
+    assert_compacted_before_first_iteration(&sink);
+    assert_eq!(turns(&run.transcript), ["user: say hi", "assistant: done"]);
+}
+
+#[tokio::test]
+async fn seeded_history_over_the_cap_is_summarized_before_the_first_request() {
+    let transport = scripted(vec![text_response("seed digest"), text_response("done")]);
+    let sink = Arc::new(InMemorySink::new());
+    let agent = agent_with_tools(transport.clone(), sink.clone(), Vec::new());
+
+    let run = agent
+        .run(
+            "run_test",
+            "n",
+            over_cap_seeded_request(OnHistoryOverflow::Summarize),
+        )
+        .await;
+
+    let prompts = transport.prompts_seen();
+    assert_eq!(
+        prompts.len(),
+        2,
+        "a summary call, then the first turn: {prompts:?}"
+    );
+    // Summarize evicts toward half the cap, so both seeded messages are summarized.
+    assert!(
+        prompts[0].contains(&"a".repeat(OVER_CAP_SEED_LEN))
+            && prompts[0].contains(&"b".repeat(OVER_CAP_SEED_LEN)),
+        "{}",
+        prompts[0],
+    );
+    assert_eq!(run.result.expect("the run must finish").content, "done");
+    let first_turn = &transport.messages_seen()[1];
+    assert!(
+        matches!(
+            first_turn.first(),
+            Some(OrnoChatMessage::User { content, .. })
+                if content.starts_with(SUMMARY_PREFIX) && content.ends_with("seed digest")
+        ),
+        "{first_turn:?}",
+    );
+    assert_eq!(turns(&first_turn[1..]), ["user: say hi"]);
+    assert!(
+        text_bytes(first_turn) <= HISTORY_CAP,
+        "the first request must already respect the history cap: {} bytes",
+        text_bytes(first_turn),
+    );
+    assert_compacted_before_first_iteration(&sink);
+    assert_eq!(turns(&run.transcript), ["user: say hi", "assistant: done"]);
+}
+
+#[test]
+fn request_serializes_history_only_when_present() {
+    let bare = serde_json::to_value(request()).expect("serialize");
+    assert!(bare.get("history").is_none(), "{bare}");
+    let back: AgentRequest = serde_json::from_value(bare).expect("deserialize");
+    assert!(back.history.is_empty());
+
+    let seeded = seeded_request(vec![
+        OrnoChatMessage::user("a"),
+        OrnoChatMessage::assistant("b"),
+    ]);
+    let json = serde_json::to_value(&seeded).expect("serialize");
+    assert_eq!(
+        json["history"],
+        json!([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]),
+    );
+    let back: AgentRequest = serde_json::from_value(json).expect("deserialize");
+    assert_eq!(turns(&back.history), ["user: a", "assistant: b"]);
+}
+
+fn verdict_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": { "verdict": { "type": "string" } },
+        "required": ["verdict"],
+    })
+}
+
+#[tokio::test]
+async fn missing_respond_retry_turns_are_recorded() {
+    let transport = scripted(vec![
+        text_response("let me think"),
+        tool_calls_response(&[("c1", "Respond", json!({ "verdict": "ok" }))]),
+    ]);
+    let agent = echo_agent(transport, Arc::new(InMemorySink::new()));
+    let mut req = echo_request(3, 2);
+    req.output_schema = Some(verdict_schema());
+
+    let run = agent.run("run_test", "n", req).await;
+
+    run.result.expect("the retried Respond must finish the run");
+    assert_eq!(
+        turns(&run.transcript),
+        [
+            "user: say hi".to_string(),
+            "assistant: let me think".to_string(),
+            format!("user: {}", missing_respond_feedback()),
+            "calls: c1=Respond".to_string(),
+            format!("result c1: {RESPOND_ACCEPTED_RESULT}"),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn truncated_tool_output_is_recorded_truncated() {
+    let transport = scripted(vec![long_call("c1"), text_response("done")]);
+    let agent = long_output_agent(transport, 1000);
+    let mut req = request();
+    req.policy.max_iterations = 2;
+    req.policy.max_tool_calls = 1;
+    req.policy.max_tool_output_bytes = Some(10);
+    req.allowed_tools = vec!["LongOutputTool".into()];
+
+    let run = agent.run("run_test", "n", req).await;
+
+    run.result.expect("the run must finish");
+    // The 3-byte ellipsis counts against the 10-byte cap: 7 bytes of 'a' + '…'.
+    assert_eq!(turns(&run.transcript)[2], "result c1: aaaaaaa…");
+}
+
+#[tokio::test]
+async fn unrun_call_arguments_are_redacted_in_the_transcript() {
+    const SECRET: &str = "sk-live-0123456789abcdef";
+    let transport = scripted(vec![tool_calls_response(&[
+        echo("c1"),
+        ("c2", "EchoTool", json!({ "token": SECRET })),
+    ])]);
+    let tool: Arc<dyn ToolHandler> = Arc::new(EchoTool::new(ToolEffect::ReadOnly, "echoed"));
+    let agent = agent_redacting(SECRET, transport, vec![tool]);
+
+    let run = agent.run("run_test", "n", echo_request(2, 1)).await;
+
+    assert_tool_call_budget_exceeded(&run.result);
+    let unrun = run
+        .transcript
+        .iter()
+        .find_map(|m| match m {
+            OrnoChatMessage::ToolCalls { calls, .. } => calls.get(1),
+            _ => None,
+        })
+        .expect("the transcript must record the tool-call turn");
+    assert_eq!(unrun.call_id, "c2");
+    assert!(
+        !unrun.fn_arguments.to_string().contains(SECRET),
+        "{:?}",
+        unrun.fn_arguments,
+    );
+    assert_eq!(turns(&run.transcript).last(), Some(&interrupted("c2")));
+}
+
+#[tokio::test]
+async fn privacy_block_exit_closes_the_batch() {
+    let transport = scripted(vec![tool_calls_response(&[echo("c1"), echo("c2")])]);
+    let tool: Arc<dyn ToolHandler> = Arc::new(EchoTool::new(
+        ToolEffect::ReadOnly,
+        "reach me at bob@example.com",
+    ));
+    let agent = agent_with_tools(transport, Arc::new(InMemorySink::new()), vec![tool]);
+    let mut req = echo_request(2, 2);
+    req.middleware = email_privacy(PrivacyAction::Block);
+
+    let run = agent.run("run_test", "n", req).await;
+
+    assert!(
+        matches!(run.result, Err(AgentError::PrivacyBlocked { .. })),
+        "{:?}",
+        run.result,
+    );
+    // c1 ran, but its result was withheld, so it is closed like c2.
+    assert_eq!(
+        turns(&run.transcript),
+        [
+            "user: say hi".to_string(),
+            "calls: c1=EchoTool, c2=EchoTool".to_string(),
+            interrupted("c1"),
+            interrupted("c2"),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn unknown_tool_exit_closes_the_batch() {
+    let transport = scripted(vec![tool_calls_response(&[
+        echo("c1"),
+        ("c2", "Nope", json!({})),
+    ])]);
+    let agent = echo_agent(transport, Arc::new(InMemorySink::new()));
+
+    let run = agent.run("run_test", "n", echo_request(2, 0)).await;
+
+    assert!(
+        matches!(&run.result, Err(AgentError::UnknownToolCalled { name }) if name == "Nope"),
+        "{:?}",
+        run.result,
+    );
+    assert_eq!(
+        turns(&run.transcript),
+        [
+            "user: say hi".to_string(),
+            "calls: c1=EchoTool, c2=Nope".to_string(),
+            "result c1: echoed".to_string(),
+            interrupted("c2"),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn early_validation_failure_returns_closures_and_prompt() {
+    let transport = scripted(vec![text_response("done")]);
+    let agent = echo_agent(transport.clone(), Arc::new(InMemorySink::new()));
+    let mut req = seeded_request(vec![
+        OrnoChatMessage::user("task"),
+        OrnoChatMessage::tool_calls(vec![echo_call("c1")], Vec::new()),
+    ]);
+    req.policy.max_iterations = 0;
+
+    let run = agent.run("run_test", "n", req).await;
+
+    assert!(
+        matches!(run.result, Err(AgentError::InvalidPolicy(_))),
+        "{:?}",
+        run.result,
+    );
+    assert!(transport.prompts_seen().is_empty());
+    assert_eq!(
+        turns(&run.transcript),
+        [interrupted("c1"), "user: say hi".to_string()],
+    );
+}
+
+fn signature(value: &str) -> ReasoningPart {
+    ReasoningPart::Signature {
+        signature: value.into(),
+    }
+}
+
+fn thought(text: &str) -> ReasoningPart {
+    ReasoningPart::Text { text: text.into() }
+}
+
+/// Signed thinking where only the first text matches the email recognizer.
+fn reasoning_with_email() -> Vec<ReasoningPart> {
+    vec![
+        signature("sig-1"),
+        thought("mail bob@example.com"),
+        signature("sig-2"),
+        thought("read the file first"),
+    ]
+}
+
+/// `reasoning_with_email` minus the changed text: signatures and the unchanged text stay.
+fn reasoning_without_email() -> Vec<ReasoningPart> {
+    vec![
+        signature("sig-1"),
+        signature("sig-2"),
+        thought("read the file first"),
+    ]
+}
+
+fn with_email_reasoning(mut response: LlmResponse) -> LlmResponse {
+    response.reasoning = reasoning_with_email();
+    response
+}
+
+fn recorded_reasoning(transcript: &[OrnoChatMessage]) -> Vec<ReasoningPart> {
+    transcript
+        .iter()
+        .find_map(|m| match m {
+            OrnoChatMessage::ToolCalls { reasoning, .. } => Some(reasoning.clone()),
+            _ => None,
+        })
+        .expect("the transcript must record the tool-call turn")
+}
+
+#[rstest]
+#[case::redact(PrivacyAction::Redact)]
+#[case::block(PrivacyAction::Block)]
+#[tokio::test]
+async fn reasoning_changed_by_privacy_is_dropped_from_the_transcript(
+    #[case] action: PrivacyAction,
+) {
+    let transport = scripted(vec![
+        with_email_reasoning(tool_calls_response(&[echo("c1")])),
+        text_response("done"),
+    ]);
+    let agent = echo_agent(transport.clone(), Arc::new(InMemorySink::new()));
+    let mut req = echo_request(2, 1);
+    req.middleware = email_privacy(action);
+
+    let run = agent.run("run_test", "n", req).await;
+
+    run.result
+        .expect("reasoning the policy would change must not fail the run");
+    assert_eq!(
+        recorded_reasoning(&run.transcript),
+        reasoning_without_email()
+    );
+    // The provider gets its own reasoning back unaltered.
+    let second = &transport.messages_seen()[1];
+    assert!(
+        matches!(&second[0], OrnoChatMessage::ToolCalls { reasoning: sent, .. } if *sent == reasoning_with_email()),
+        "{second:?}",
+    );
+}
+
+#[tokio::test]
+async fn reasoning_changed_by_privacy_is_dropped_when_the_batch_is_interrupted() {
+    let transport = scripted(vec![with_email_reasoning(tool_calls_response(&[
+        echo("c1"),
+        echo("c2"),
+    ]))]);
+    let agent = echo_agent(transport, Arc::new(InMemorySink::new()));
+    let mut req = echo_request(2, 1);
+    req.middleware = email_privacy(PrivacyAction::Redact);
+
+    let run = agent.run("run_test", "n", req).await;
+
+    assert_tool_call_budget_exceeded(&run.result);
+    assert_eq!(turns(&run.transcript).last(), Some(&interrupted("c2")));
+    assert_eq!(
+        recorded_reasoning(&run.transcript),
+        reasoning_without_email()
+    );
+}
+
+#[tokio::test]
+async fn reasoning_changed_by_privacy_is_dropped_when_respond_finishes() {
+    let answer = json!({ "verdict": "ok" });
+    let transport = scripted(vec![with_email_reasoning(tool_calls_response(&[(
+        "c1",
+        "Respond",
+        answer.clone(),
+    )]))]);
+    let agent = echo_agent(transport, Arc::new(InMemorySink::new()));
+    let mut req = echo_request(2, 2);
+    req.output_schema = Some(verdict_schema());
+    req.middleware = email_privacy(PrivacyAction::Redact);
+
+    let run = agent.run("run_test", "n", req).await;
+
+    assert_eq!(
+        run.result
+            .expect("a valid Respond must finish the run")
+            .json,
+        Some(answer),
+    );
+    assert_eq!(
+        recorded_reasoning(&run.transcript),
+        reasoning_without_email()
+    );
+}
+
+#[tokio::test]
+async fn reasoning_left_unchanged_by_privacy_is_recorded_verbatim() {
+    let mut response = tool_calls_response(&[echo("c1")]);
+    response.reasoning = reasoning_without_email();
+    let transport = scripted(vec![response, text_response("done")]);
+    let agent = echo_agent(transport, Arc::new(InMemorySink::new()));
+    let mut req = echo_request(2, 1);
+    req.middleware = email_privacy(PrivacyAction::Redact);
+
+    let run = agent.run("run_test", "n", req).await;
+
+    run.result.expect("the run must finish");
+    assert_eq!(
+        recorded_reasoning(&run.transcript),
+        reasoning_without_email()
+    );
+}
+
+#[rstest]
+#[case::orphan_result(
+    vec![OrnoChatMessage::user("a"), OrnoChatMessage::tool_result("orphan-7", "r")],
+    "orphan-7"
+)]
+#[case::orphan_after_batch(
+    vec![
+        OrnoChatMessage::user("a"),
+        OrnoChatMessage::tool_calls(vec![echo_call("c1")], Vec::new()),
+        OrnoChatMessage::tool_result("c1", "r"),
+        OrnoChatMessage::tool_result("c9", "r"),
+    ],
+    "c9"
+)]
+#[case::open_batch_not_last(
+    vec![
+        OrnoChatMessage::user("a"),
+        OrnoChatMessage::tool_calls(vec![echo_call("c1"), echo_call("c2")], Vec::new()),
+        OrnoChatMessage::tool_result("c1", "r"),
+        OrnoChatMessage::tool_calls(vec![echo_call("c3")], Vec::new()),
+        OrnoChatMessage::tool_result("c3", "r"),
+    ],
+    "c2"
+)]
+#[tokio::test]
+async fn invalid_seeded_history_is_rejected(
+    #[case] history: Vec<OrnoChatMessage>,
+    #[case] offending_id: &str,
+) {
+    let transport = scripted(vec![text_response("done")]);
+    let agent = echo_agent(transport.clone(), Arc::new(InMemorySink::new()));
+
+    let run = agent.run("run_test", "n", seeded_request(history)).await;
+
+    assert!(
+        matches!(&run.result, Err(AgentError::InvalidPolicy(msg)) if msg.contains(offending_id)),
+        "{:?}",
+        run.result,
+    );
+    assert!(
+        transport.prompts_seen().is_empty(),
+        "an invalid history must not reach the model"
+    );
+    assert_eq!(turns(&run.transcript), ["user: say hi"]);
+}
+
+#[rstest]
+#[case::results_out_of_order_then_open_last_batch(
+    vec![
+        OrnoChatMessage::user("a"),
+        OrnoChatMessage::tool_calls(vec![echo_call("c1"), echo_call("c2")], Vec::new()),
+        OrnoChatMessage::tool_result("c2", "r2"),
+        OrnoChatMessage::tool_result("c1", "r1"),
+        OrnoChatMessage::tool_calls(vec![echo_call("c3")], Vec::new()),
+        OrnoChatMessage::tool_result("c3", "r3"),
+        OrnoChatMessage::tool_calls(vec![echo_call("c4")], Vec::new()),
+    ],
+    vec![
+        "user: a".to_string(),
+        "calls: c1=EchoTool, c2=EchoTool".to_string(),
+        "result c2: r2".to_string(),
+        "result c1: r1".to_string(),
+        "calls: c3=EchoTool".to_string(),
+        "result c3: r3".to_string(),
+        "calls: c4=EchoTool".to_string(),
+        interrupted("c4"),
+        "user: say hi".to_string(),
+    ],
+    vec![interrupted("c4"), "user: say hi".to_string(), "assistant: done".to_string()],
+)]
+// Orphan means no earlier call with that id, so a late result for a closed batch is valid.
+#[case::late_result_for_an_earlier_closed_batch(
+    vec![
+        OrnoChatMessage::user("a"),
+        OrnoChatMessage::tool_calls(vec![echo_call("c1")], Vec::new()),
+        OrnoChatMessage::tool_result("c1", "r1"),
+        OrnoChatMessage::tool_calls(vec![echo_call("c2")], Vec::new()),
+        OrnoChatMessage::tool_result("c2", "r2"),
+        OrnoChatMessage::tool_result("c1", "late"),
+    ],
+    vec![
+        "user: a".to_string(),
+        "calls: c1=EchoTool".to_string(),
+        "result c1: r1".to_string(),
+        "calls: c2=EchoTool".to_string(),
+        "result c2: r2".to_string(),
+        "result c1: late".to_string(),
+        "user: say hi".to_string(),
+    ],
+    vec!["user: say hi".to_string(), "assistant: done".to_string()],
+)]
+#[tokio::test]
+async fn valid_seeded_history_is_accepted(
+    #[case] history: Vec<OrnoChatMessage>,
+    #[case] first_request: Vec<String>,
+    #[case] transcript: Vec<String>,
+) {
+    let transport = scripted(vec![text_response("done")]);
+    let agent = echo_agent(transport.clone(), Arc::new(InMemorySink::new()));
+
+    let run = agent.run("run_test", "n", seeded_request(history)).await;
+
+    assert_eq!(
+        run.result.expect("a valid history must run").content,
+        "done"
+    );
+    // Only the open last batch gets a closure; answered calls are sent as they are.
+    assert_eq!(turns(&transport.messages_seen()[0]), first_request);
+    assert_eq!(turns(&run.transcript), transcript);
 }

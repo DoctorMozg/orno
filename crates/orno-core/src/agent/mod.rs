@@ -27,16 +27,18 @@ pub use budget::BudgetScope;
 pub use loop_agent::{LoopAgent, LoopAgentConfig};
 
 /// Result of a tool call that was open when its run ended: seeded calls a
-/// previous run never answered, and calls a failed run never finished.
+/// previous run never answered, and calls a failed run never finished. Also stands
+/// in for a call that ran but whose result was withheld (privacy block, terminal
+/// tool error); callers must not assume it had no side effect.
 pub const INTERRUPTED_TOOL_RESULT: &str = "interrupted: the tool call did not complete";
 
 /// Result recorded in the transcript for the `Respond` call that ended a run.
 pub const RESPOND_ACCEPTED_RESULT: &str = "accepted";
 
-/// Input to an [`Agent`] call. Structurally mirrors
-/// `crate::node::AgentNodeRequest` but is independent of `NodeRequest`
-/// so the seam is not coupled to node dispatch — a future embedder can
-/// drive `Agent` directly without constructing a `NodeRequest`.
+/// Input to an [`Agent`] call. Close to `crate::node::AgentNodeRequest`
+/// but independent of `NodeRequest` so the seam is not coupled to node
+/// dispatch — a future embedder can drive `Agent` directly without
+/// constructing a `NodeRequest`.
 ///
 /// Immutable string fields (`provider`, `model`, `system`,
 /// `initial_prompt`) are `Arc<str>` / `Option<Arc<str>>` so cloning the
@@ -145,9 +147,13 @@ pub struct AgentOutput {
 /// What an [`Agent`] call returns, on success and on failure. A call that
 /// fails before any model reply still records its prompt and resume results.
 #[derive(Debug)]
+#[must_use = "the transcript and result of an agent call"]
 pub struct AgentRun {
     /// Messages the call added to the conversation, so `history` followed by
-    /// `transcript` is a valid `history` for the next call.
+    /// `transcript` is a valid `history` for the next call. Same copies the model
+    /// saw, except reasoning text parts the privacy policy would change, which are
+    /// left out because an altered signed block cannot be replayed. Reasoning
+    /// `Block` parts are passed through unchecked.
     pub transcript: Vec<OrnoChatMessage>,
     /// The final answer, or why the call failed.
     pub result: Result<AgentOutput, AgentError>,
