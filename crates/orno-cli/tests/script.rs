@@ -1500,6 +1500,53 @@ export async function run() {
 }
 
 #[test]
+fn serialization_console_retries_the_legacy_string_fallback() {
+    let source = r#"
+export function plan() {
+    return { budget: { max_agent_calls: 1, timeout_secs: 30 }, middleware: { pii: false } };
+}
+export async function run() {
+    const original = String;
+    let attempts = 0;
+    let failure;
+    try {
+        globalThis.String = () => {
+            if (++attempts === 1) throw new Error("retry");
+            return "fallback recovered";
+        };
+        console.info("safe sibling", Symbol());
+        globalThis.String = () => { throw new Error("fallback failed"); };
+        console.info(Symbol());
+    } catch (error) {
+        failure = error.message;
+    } finally {
+        globalThis.String = original;
+    }
+    return { attempts, failure };
+}
+"#;
+    for pii in ["false", "{}"] {
+        let (_dir, path) = write_script(
+            "pipeline.js",
+            &source.replace("pii: false", &format!("pii: {pii}")),
+        );
+        let result = traced_script("run", &path).assert().success();
+        let events = envelopes(&result.get_output().stdout);
+        assert_eq!(
+            last_event(&events)["output"],
+            serde_json::json!({"attempts": 2, "failure": "fallback failed"})
+        );
+        let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+        if pii == "false" {
+            assert!(stderr.contains("safe sibling fallback recovered"));
+        } else {
+            assert!(stderr.contains("safe sibling [console argument omitted by privacy policy]"));
+            assert!(!stderr.contains("fallback recovered"));
+        }
+    }
+}
+
+#[test]
 fn serialization_custom_error_stack_is_opaque_under_privacy() {
     let source = r#"
 export function plan() {

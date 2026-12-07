@@ -84,13 +84,10 @@
       if (json !== undefined) {
         return { kind: inspectable ? "json" : "opaque", value: json };
       }
-    } catch {
-      // Preserve the legacy fallback for cyclic objects when privacy is off.
-    }
-    try {
       return { kind: "opaque", value: String(v) };
     } catch {
-      return { kind: "opaque", value: "[unprintable value]" };
+      // Legacy rendering retries conversion if the first String call threw.
+      return { kind: "opaque", value: String(v) };
     }
   };
 
@@ -375,16 +372,16 @@
             typeof message !== "string" || (stack != null && typeof stack !== "string"),
         };
       }
+      const { kind, value } = snapshot(error);
+      return {
+        message: `thrown non-error value: ${value}`,
+        stack: "",
+        thrown_json: kind === "json" ? value : undefined,
+        opaque_throw: kind === "opaque",
+      };
     } catch {
       return { message: "unprintable exception", stack: "", opaque_throw: true };
     }
-    const { kind, value } = snapshot(error);
-    return {
-      message: `thrown non-error value: ${value}`,
-      stack: "",
-      thrown_json: kind === "json" ? value : undefined,
-      opaque_throw: kind === "opaque",
-    };
   };
 
   const finish = (value) => {
