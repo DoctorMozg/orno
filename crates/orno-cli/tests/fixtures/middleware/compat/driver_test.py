@@ -5,6 +5,7 @@ import json
 import runpy
 import socket
 import subprocess
+import time
 import unittest
 from collections.abc import Iterator
 from contextlib import contextmanager, redirect_stdout
@@ -53,19 +54,31 @@ def tool_turn(dialect: str, call_id: str, content: object) -> str:
     return json.dumps(body)
 
 
-def framed_post(base_url: str, framing: str, body: bytes) -> int:
+def connect(base_url: str) -> socket.socket:
     port = int(base_url.rsplit(":", 1)[1])
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as connection:
-        connection.sendall(f"POST {OPENAI_ROUTE} HTTP/1.1\r\nHost: localhost\r\n{framing}\r\n\r\n".encode())
+    return socket.create_connection(("127.0.0.1", port), timeout=5)
+
+
+def request_head(framing: str) -> bytes:
+    return f"POST {OPENAI_ROUTE} HTTP/1.1\r\nHost: localhost\r\n{framing}\r\n\r\n".encode()
+
+
+def response_status(connection: socket.socket) -> int:
+    response = HTTPResponse(connection)
+    try:
+        response.begin()
+        response.read()
+        return response.status
+    finally:
+        response.close()
+
+
+def framed_post(base_url: str, framing: str, body: bytes) -> int:
+    with connect(base_url) as connection:
+        connection.sendall(request_head(framing))
         connection.sendall(body)
         connection.shutdown(socket.SHUT_WR)
-        response = HTTPResponse(connection)
-        try:
-            response.begin()
-            response.read()
-            return response.status
-        finally:
-            response.close()
+        return response_status(connection)
 
 
 class EvidenceTests(unittest.TestCase):
@@ -211,6 +224,20 @@ class EvidenceTests(unittest.TestCase):
                 oversized = f'{DRIVER["MAX_REQUEST_BYTES"] + 1:x}\r\n'.encode()
                 self.assertEqual(framed_post(server.url, "Transfer-Encoding: chunked", oversized), 400)
                 self.assertEqual(server.errors, ["unexpected_request_framing"] * 2 + ["unexpected_request_size"])
+                self.assertEqual(server.requests, [])
+
+    def test_a_body_sent_after_the_rejection_still_reads_it(self) -> None:
+        with TemporaryDirectory() as temporary:
+            with DRIVER["upstream"]("openai", Path(temporary) / "fixture.txt") as server:
+                ambiguous = "Content-Length: 2\r\nTransfer-Encoding: chunked"
+                with connect(server.url) as connection:
+                    connection.sendall(request_head(ambiguous))
+                    # Lets the server reject and close before the body arrives.
+                    time.sleep(0.2)
+                    connection.sendall(b"0\r\n\r\n")
+                    connection.shutdown(socket.SHUT_WR)
+                    self.assertEqual(response_status(connection), 400)
+                self.assertEqual(server.errors, ["unexpected_request_framing"])
                 self.assertEqual(server.requests, [])
 
     def test_json_null_is_rejected_without_consuming_a_turn(self) -> None:

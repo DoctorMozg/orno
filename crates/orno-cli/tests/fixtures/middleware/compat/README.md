@@ -53,7 +53,9 @@ rows marked `opt_in_required` indicate that execution was not attempted.
 HTTP evidence includes accepted upstream body sizes, the fixture's usage and
 Orno's reported usage. The fixture supports complete bodies framed by
 `Content-Length` or chunked transfer, up to 256 KiB of payload with a separate
-64 KiB limit for chunk size lines and trailers. A pass establishes route and
+64 KiB limit for chunk size lines and trailers. A rejected request drains any
+unread body before the fixture closes the connection, so the client reads the
+rejection instead of a reset. A pass establishes route and
 tool-round-trip compatibility. Pass-through requests can pass, and fixed token counters
 only verify usage propagation. Retrieval checks cover the advertised tool
 surface, request bodies, and traffic reaching the fixture listener.

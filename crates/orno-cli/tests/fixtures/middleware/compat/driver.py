@@ -27,6 +27,7 @@ CALL_ID = "call_fixture_read"
 EMAIL = "fixture-owner@example.invalid"
 WIRE_CANARIES = {"synthetic_email": EMAIL, "non_pii_control": "not-an-email"}
 MAX_REQUEST_BYTES = 262_144
+DRAIN_TIMEOUT_SECONDS = 5
 MAX_CHUNK_FRAMING_BYTES = 65_536
 PRESIDIO_EMAIL = "fixture-owner@example.com"
 EVIDENCE = "fixture-check-ID-17"
@@ -231,6 +232,29 @@ class SyntheticHandler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
         self.connection.settimeout(5)
+        self.body_complete = False
+
+    def finish(self) -> None:
+        super().finish()
+        if not self.body_complete:
+            self.drain_unread_body()
+
+    def drain_unread_body(self) -> None:
+        # Closing over unread body bytes makes the kernel send RST, which can
+        # drop the rejection before the client reads it; drain them first.
+        deadline = time.monotonic() + DRAIN_TIMEOUT_SECONDS
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+            drained = 0
+            while drained <= MAX_REQUEST_BYTES and (left := deadline - time.monotonic()) > 0:
+                self.connection.settimeout(left)
+                block = self.connection.recv(65_536)
+                if not block:
+                    return
+                drained += len(block)
+        except OSError:
+            # The client already left or stalled; there is nothing left to protect.
+            return
 
     def log_message(self, format: str, *args: object) -> None:
         pass
@@ -256,6 +280,7 @@ class SyntheticHandler(BaseHTTPRequestHandler):
             raise RequestBodyError(str(error), bytes(payload)) from error
         except OSError as error:
             raise RequestBodyError("incomplete_request_body", bytes(payload)) from error
+        self.body_complete = True
         return bytes(payload)
 
     def read_body_bytes(self, payload: bytearray, size: int) -> None:
