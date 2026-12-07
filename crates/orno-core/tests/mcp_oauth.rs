@@ -1,6 +1,7 @@
 //! `OAuth` client credentials for http MCP servers, end to end through
 //! `RmcpClient`: a fake identity provider and a fake streamable-HTTP MCP
 //! endpoint share one loopback wiremock server.
+#![cfg(feature = "mcp")]
 
 use std::collections::BTreeMap;
 use std::error::Error as _;

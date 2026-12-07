@@ -32,7 +32,9 @@ use crate::events::Redactor;
 use crate::execution::render_error_chain;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
-use crate::sandbox::{Bwrap, SandboxSpec};
+#[cfg(feature = "sandbox")]
+use crate::sandbox::Bwrap;
+use crate::sandbox::SandboxSpec;
 use net_guard::DomainRules;
 
 pub use bash::BashHandler;
@@ -115,16 +117,21 @@ pub fn builtin_effect(name: &str) -> Option<ToolEffect> {
 }
 
 /// One handler per [`BUILTIN_TOOLS`] entry. `bwrap` is what a sandboxed
-/// `Bash` call runs through. `SetState` shares the run-level
-/// redactor so secret leaves are scrubbed before state reaches the wire.
+/// `Bash` call runs through; without the `sandbox` feature such a call is
+/// denied. `SetState` shares the run-level redactor so secret leaves are
+/// scrubbed before state reaches the wire.
 #[must_use]
 pub fn builtin_handlers(
     redactor: &Arc<Redactor>,
     body_excerpt_max_bytes: usize,
-    bwrap: Option<Arc<Bwrap>>,
+    #[cfg(feature = "sandbox")] bwrap: Option<Arc<Bwrap>>,
 ) -> Vec<Arc<dyn ToolHandler>> {
+    #[cfg(feature = "sandbox")]
+    let bash = BashHandler::with_sandbox(bwrap);
+    #[cfg(not(feature = "sandbox"))]
+    let bash = BashHandler::default();
     vec![
-        Arc::new(BashHandler::with_sandbox(bwrap)),
+        Arc::new(bash),
         Arc::new(ReadHandler),
         Arc::new(WriteHandler),
         Arc::new(EditHandler),
@@ -421,7 +428,10 @@ mod builtin_table_tests {
     #[test]
     fn handlers_match_the_builtin_table() {
         let redactor = Arc::new(Redactor::new(&BTreeMap::new()));
+        #[cfg(feature = "sandbox")]
         let handlers = builtin_handlers(&redactor, 1024, None);
+        #[cfg(not(feature = "sandbox"))]
+        let handlers = builtin_handlers(&redactor, 1024);
         let actual: Vec<(&str, ToolEffect)> =
             handlers.iter().map(|h| (h.name(), h.effect())).collect();
         assert_eq!(actual, BUILTIN_TOOLS);

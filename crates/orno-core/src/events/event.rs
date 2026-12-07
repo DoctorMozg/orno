@@ -413,6 +413,7 @@ impl Event {
     }
 
     /// Mutable access to the field [`Event::node_id`] reads.
+    #[cfg(feature = "script")]
     pub(crate) fn node_id_mut(&mut self) -> Option<&mut String> {
         node_id_field!(self)
     }

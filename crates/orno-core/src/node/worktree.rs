@@ -8,6 +8,7 @@
 //! finds the worktrees an earlier attempt left there.
 
 use std::collections::HashSet;
+#[cfg(feature = "script")]
 use std::future::Future;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -38,6 +39,7 @@ struct IdentityPolicy {
 
 /// Bind the host's policy to this executor invocation without serializing it
 /// into the request. Parallel calls each poll with their own policy.
+#[cfg(feature = "script")]
 pub(crate) async fn with_worktree_privacy<T>(
     redactor: &Arc<Redactor>,
     policy: &ResolvedMiddleware,

@@ -8,6 +8,7 @@
 //!
 //! They exercise `RmcpClient` against the actual MCP protocol
 //! rather than the inline Python fake in `mcp_fake.rs`.
+#![cfg(feature = "mcp")]
 #![allow(clippy::print_stderr)] // skip-tracing in integration tests
 
 use orno_core::mcp::{McpClient, RmcpClient};

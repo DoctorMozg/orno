@@ -15,6 +15,15 @@ description = "Core library for orno, a CI-native runner for strict agentic loop
 [lints]
 workspace = true
 
+[features]
+default = ["script", "mcp", "sandbox"]
+# The JS pipeline VM (`script`, `execution::script_run`).
+script = ["dep:rquickjs"]
+# The rmcp-backed `RmcpClient`; the `McpClient` seam stays without it.
+mcp = ["dep:rmcp", "dep:process-wrap"]
+# Bubblewrap confinement; without it a configured sandbox is refused.
+sandbox = []
+
 [dependencies]
 thiserror = { workspace = true }
 serde = { workspace = true }
@@ -27,8 +36,8 @@ ulid = { workspace = true }
 genai = { workspace = true }
 blake3 = { workspace = true }
 reqwest = { workspace = true }
-rmcp = { workspace = true }
-process-wrap = { workspace = true }
+rmcp = { workspace = true, optional = true }
+process-wrap = { workspace = true, optional = true }
 aho-corasick = { workspace = true }
 base64 = { workspace = true }
 async-trait = { workspace = true }
@@ -36,7 +45,7 @@ regex = { workspace = true }
 globset = { workspace = true }
 ignore = { workspace = true }
 jsonschema = { workspace = true }
-rquickjs = { workspace = true }
+rquickjs = { workspace = true, optional = true }
 # `tempfile::NamedTempFile` is used by the `EditHandler` / `WriteHandler`
 # atomic-write path in production, so the dep stays in `[dependencies]`
 # rather than `[dev-dependencies]`.
