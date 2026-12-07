@@ -489,6 +489,37 @@ fn resume_continues_a_killed_run_with_the_same_id_and_no_new_model_call() {
 }
 
 #[test]
+fn resume_skips_an_unreferenced_mcp_server() {
+    let fixture = Fixture::from_source(
+        r#"
+export function plan() {
+  return {
+    budget: { max_agent_calls: 1, max_cmd_calls: 2, timeout_secs: 60 },
+    mcp_servers: { idle: { transport: "stdio", command: ["/nonexistent-mcp-server-xyz-12345"] } },
+    commands: { echo: { argv: ["echo"] } },
+  };
+}
+export async function run(ctx) { return (await ctx.cmd.echo(["hi"])).stdout.trim(); }
+"#,
+    );
+    let (original, rec) = recorded(&fixture, "run.ndjson");
+
+    let out = orno()
+        .args(["run", &fixture.script(), "--resume", &rec])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    assert_eq!(stream(&out), original);
+    assert!(
+        original.iter().all(|e| e["event"]["server"] != "idle"),
+        "{original:?}"
+    );
+}
+
+#[test]
 fn a_changed_prompt_runs_live_on_resume() {
     let fixture = Fixture::new(GREET_THEN_ECHO);
     let (_, rec) = recorded(&fixture, "run.ndjson");
@@ -583,7 +614,7 @@ for line in sys.stdin:
 "#;
 
     const ENV_PIPELINE: &str = r#"
-import { marker, server } from "./host.js";
+import { marker, probe, server } from "./host.js";
 import { inherited } from "./policy.js";
 
 export const env = ["CONTACT"];
@@ -596,6 +627,7 @@ export function plan(ctx) {
   return {
     budget: { max_agent_calls: 1, max_cmd_calls: 1, timeout_secs: 30 },
     middleware: configured ? inherited : {},
+    agents: { probe },
     mcp_servers: { tape_probe: server },
     commands: { mark: { argv: [...marker, email ? "email-plan" : "other-plan"] } },
   };
@@ -610,7 +642,7 @@ export async function run(ctx) {
 
     const POLICY_PIPELINE: &str = r#"
 import { secret } from "orno";
-import { marker, server } from "./host.js";
+import { marker, probe, server } from "./host.js";
 import { inherited, child } from "./policy.js";
 import { tail } from "./payload.js";
 
@@ -633,6 +665,7 @@ export function plan() {
       parent: agent(2, ["subagent.relay"]),
       relay: agent(1, ["subagent.child"]),
       child: agent(0, [], child),
+      probe,
     },
     middleware: inherited,
     mcp_servers: { tape_probe: server },
@@ -661,9 +694,20 @@ export async function run(ctx) {
             "printf '%s\\n' \"$@\" >> \"$0\"; printf '%s\\n' \"$@\"",
             fixture.file(EFFECTS),
         ]);
+        // An agent that lists the server's tools, so `orno run` starts it.
+        let probe = json!({
+            "model": "m", "provider": "openai", "allowed_tools": ["mcp.tape_probe.*"],
+            "price": { "input_usd_per_mtok": 1, "output_usd_per_mtok": 1 },
+            "policy": { "max_iterations": 1, "max_total_tokens": 1000, "max_tool_calls": 1,
+                "max_subagent_depth": 0, "allow_mutations": true, "allow_network": true,
+                "on_parse_error": "fail" },
+        });
         fs::write(
             fixture.file("host.js"),
-            format!("export const server = {server};\nexport const marker = {marker};\n"),
+            format!(
+                "export const server = {server};\nexport const marker = {marker};\n\
+                 export const probe = {probe};\n"
+            ),
         )
         .expect("write host fixture declarations");
         fixture

@@ -328,6 +328,7 @@ for line in sys.stdin:
         ],
         env: Default::default(),
         call_timeout_secs: Some(3),
+        startup_timeout_secs: None,
     };
     let mut client = RmcpClient::new_stdio("gate".into(), &config).unwrap();
     let tools = tokio::time::timeout(std::time::Duration::from_secs(5), client.initialize())

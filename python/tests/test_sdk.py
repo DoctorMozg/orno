@@ -462,6 +462,22 @@ def test_mcp_startup_error_preserves_failure_before_callback(tmp_path: Path) -> 
     def plan(_ctx: PlanContext) -> PlanSpec:
         return {
             "budget": {"max_agent_calls": 1, "timeout_secs": 5},
+            "agents": {
+                "user": {
+                    "model": "m",
+                    "provider": "openai",
+                    "allowed_tools": ["mcp.missing.*"],
+                    "policy": {
+                        "max_iterations": 1,
+                        "max_total_tokens": 1000,
+                        "max_tool_calls": 1,
+                        "max_subagent_depth": 0,
+                        "allow_network": True,
+                        "allow_mutations": True,
+                        "on_parse_error": "fail",
+                    },
+                }
+            },
             "mcp_servers": {
                 "missing": {
                     "transport": "stdio",

@@ -377,6 +377,8 @@ type McpServerConfig =
       command: string[];
       env?: Record<string, SecretString>;
       call_timeout_secs?: number | null;
+      /** Seconds the whole startup (spawn, then `tools/list`) may take. Default 30. */
+      startup_timeout_secs?: number | null;
     }
   | {
       transport: "http";
@@ -384,6 +386,8 @@ type McpServerConfig =
       headers?: Record<string, SecretString>;
       auth?: McpAuthConfig | null;
       call_timeout_secs?: number | null;
+      /** Seconds the whole startup (connect, then `tools/list`) may take. Default 30. */
+      startup_timeout_secs?: number | null;
     };
 
 interface SpecBudget {

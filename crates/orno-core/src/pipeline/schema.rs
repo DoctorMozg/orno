@@ -313,6 +313,10 @@ pub struct McpStdioConfig {
     /// Per-call `tools/call` timeout in seconds. Defaults to 30 when omitted.
     #[serde(default)]
     pub call_timeout_secs: Option<u64>,
+    /// Seconds the whole startup (spawn or connect, then `tools/list`) may
+    /// take. Defaults to 30 when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_timeout_secs: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
@@ -326,6 +330,10 @@ pub struct McpHttpConfig {
     /// Per-call `tools/call` timeout in seconds. Defaults to 30 when omitted.
     #[serde(default)]
     pub call_timeout_secs: Option<u64>,
+    /// Seconds the whole startup (spawn or connect, then `tools/list`) may
+    /// take. Defaults to 30 when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_timeout_secs: Option<u64>,
 }
 
 /// MCP HTTP authentication. `bearer` takes a single token; `basic`
@@ -351,6 +359,7 @@ impl fmt::Debug for McpStdioConfig {
             .field("command", &self.command)
             .field("env", &RedactedValues(&self.env))
             .field("call_timeout_secs", &self.call_timeout_secs)
+            .field("startup_timeout_secs", &self.startup_timeout_secs)
             .finish()
     }
 }
@@ -362,6 +371,7 @@ impl fmt::Debug for McpHttpConfig {
             .field("auth", &self.auth)
             .field("headers", &RedactedValues(&self.headers))
             .field("call_timeout_secs", &self.call_timeout_secs)
+            .field("startup_timeout_secs", &self.startup_timeout_secs)
             .finish()
     }
 }
@@ -397,11 +407,13 @@ mod credential_debug_tests {
             }),
             headers: BTreeMap::from([("Authorization".to_string(), "Bearer hdr-secret".into())]),
             call_timeout_secs: None,
+            startup_timeout_secs: None,
         };
         let stdio = McpStdioConfig {
             command: vec!["srv".to_string()],
             env: BTreeMap::from([("TOKEN".to_string(), "env-secret".into())]),
             call_timeout_secs: None,
+            startup_timeout_secs: None,
         };
         let bearer = McpAuthConfig::Bearer {
             token: "tok-secret".into(),

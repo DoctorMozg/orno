@@ -151,6 +151,7 @@ class McpStdioConfig(TypedDict):
     command: list[str]
     env: NotRequired[dict[str, SecretValue]]
     call_timeout_secs: NotRequired[int | None]
+    startup_timeout_secs: NotRequired[int | None]
 
 
 class McpHttpConfig(TypedDict):
@@ -159,6 +160,7 @@ class McpHttpConfig(TypedDict):
     headers: NotRequired[dict[str, SecretValue]]
     auth: NotRequired[McpBearerAuth | McpBasicAuth | McpNoAuth | None]
     call_timeout_secs: NotRequired[int | None]
+    startup_timeout_secs: NotRequired[int | None]
 
 
 class SpecBudget(TypedDict):

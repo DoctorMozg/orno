@@ -370,6 +370,7 @@ async fn run_overlapping_tape(
                     replay: replay
                         .map(|path| ReplayTape::load(path, OnMiss::Fail).expect("recording loads")),
                 },
+                started_at: Instant::now(),
             },
         )
         .await;
@@ -696,6 +697,7 @@ async fn run_tape_race(
         clock_ms: OVERLAP_CLOCK_MS,
         plan_value: script.spec.to_plan_value().expect("plan value"),
         tape,
+        started_at: Instant::now(),
     };
     let (outcome, spent) = drive_tape_race(&runner, &script.vm, &inputs, &agent, &published).await;
     if let Some(recorder) = &inputs.tape.recorder {

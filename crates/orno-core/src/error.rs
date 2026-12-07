@@ -437,6 +437,16 @@ pub enum McpError {
     },
 }
 
+/// The `HandshakeFailed` source when an MCP server's startup (spawn or
+/// connect, then `tools/list`) ran past its limit; `limit` names the setting.
+#[derive(Debug, Error)]
+#[error("MCP server `{server}` did not start within {limit_secs}s (`{limit}`)")]
+pub struct McpStartupTimeout {
+    pub server: String,
+    pub limit_secs: u64,
+    pub limit: &'static str,
+}
+
 /// Why a tool run failed in a way the model can act on. Matched on by
 /// the tape and by tests; the human-readable detail lives in the message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

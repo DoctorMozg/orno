@@ -8,7 +8,8 @@
 //! 1. Construct with [`new_stdio`][RmcpClient::new_stdio] or
 //!    [`new_http`][RmcpClient::new_http].
 //! 2. Call [`initialize`][super::McpClient::initialize] to spawn/connect and
-//!    cache tools; a repeat call returns the cached list.
+//!    cache tools, all within the server's `startup_timeout_secs`; a repeat
+//!    call returns the cached list.
 //! 3. Call [`call_tool`][super::McpClient::call_tool] any number of times.
 //! 4. Call [`shutdown`][super::McpClient::shutdown] at run end.
 
@@ -33,7 +34,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tracing::instrument;
 
-use crate::error::McpError;
+use crate::error::{McpError, McpStartupTimeout};
 use crate::events::Redactor;
 use crate::pipeline::schema::{McpAuthConfig, McpHttpConfig, McpStdioConfig};
 use crate::pipeline::secret::SecretString;
@@ -53,11 +54,12 @@ pub(crate) fn protocol_error<'a>(
     })
 }
 
-/// Maximum time a single MCP handshake step (transport `serve`,
-/// `list_all_tools`, shutdown `cancel`) may run before the client
-/// surfaces a timeout. A misbehaving stdio child or a slow HTTP
-/// endpoint must not be able to hang the whole pipeline indefinitely.
-const MCP_HANDSHAKE_TIMEOUT_SECS: u64 = 30;
+/// Default bound on a server's whole startup when the config sets no
+/// `startup_timeout_secs`.
+const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 30;
+/// How long the shutdown `cancel` may run, so a wedged rmcp task cannot
+/// hang the end of a run.
+const MCP_CANCEL_TIMEOUT_SECS: u64 = 30;
 /// Default `tools/call` timeout when the server config sets no
 /// `call_timeout_secs`.
 const DEFAULT_CALL_TIMEOUT_SECS: u64 = 30;
@@ -128,6 +130,7 @@ enum Config {
 pub struct RmcpClient {
     server: String,
     call_timeout: Duration,
+    startup_timeout: Duration,
     state: State,
 }
 
@@ -143,6 +146,7 @@ impl std::fmt::Debug for RmcpClient {
             .field("server", &self.server)
             .field("transport", &transport_label)
             .field("call_timeout", &self.call_timeout)
+            .field("startup_timeout", &self.startup_timeout)
             .field("connected", &connected)
             .finish()
     }
@@ -158,6 +162,10 @@ impl RmcpClient {
         Ok(Self {
             server,
             call_timeout: call_timeout(cfg.call_timeout_secs),
+            startup_timeout: Duration::from_secs(
+                cfg.startup_timeout_secs
+                    .unwrap_or(DEFAULT_STARTUP_TIMEOUT_SECS),
+            ),
             state: State::Pending(Config::Stdio(StdioConfig {
                 command: cfg.command.clone(),
                 env,
@@ -204,6 +212,10 @@ impl RmcpClient {
         Ok(Self {
             server,
             call_timeout: call_timeout(cfg.call_timeout_secs),
+            startup_timeout: Duration::from_secs(
+                cfg.startup_timeout_secs
+                    .unwrap_or(DEFAULT_STARTUP_TIMEOUT_SECS),
+            ),
             state: State::Pending(Config::Http(HttpConfig {
                 url: cfg.url.clone(),
                 bearer,
@@ -237,31 +249,20 @@ impl McpClient for RmcpClient {
             },
         };
 
-        let (service, process) = match config {
-            Config::Stdio(stdio) => {
-                let (service, process) = spawn_stdio_client(&self.server, stdio).await?;
-                (service, Some(process))
-            },
-            Config::Http(http) => (connect_http_client(&self.server, http).await?, None),
-        };
-
+        // Dropping the startup on timeout drops the half-started process,
+        // which kills its group.
+        let (service, process, tools) =
+            tokio::time::timeout(self.startup_timeout, start_server(&self.server, config))
+                .await
+                .map_err(|_| McpError::HandshakeFailed {
+                    server: self.server.clone(),
+                    source: Box::new(McpStartupTimeout {
+                        server: self.server.clone(),
+                        limit_secs: self.startup_timeout.as_secs(),
+                        limit: "startup_timeout_secs",
+                    }),
+                })??;
         let peer = service.peer().clone();
-        let tools = tokio::time::timeout(
-            Duration::from_secs(MCP_HANDSHAKE_TIMEOUT_SECS),
-            peer.list_all_tools(),
-        )
-        .await
-        .map_err(|_| McpError::HandshakeFailed {
-            server: self.server.clone(),
-            source: Box::new(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("list_tools timed out after {MCP_HANDSHAKE_TIMEOUT_SECS}s"),
-            )),
-        })?
-        .map_err(|e| McpError::HandshakeFailed {
-            server: self.server.clone(),
-            source: Box::new(e),
-        })?;
 
         let mcp_tools: Vec<McpTool> = tools
             .into_iter()
@@ -364,11 +365,8 @@ impl McpClient for RmcpClient {
             // panicked. Treat as a crash but don't propagate — shutdown
             // is best-effort. The bounded timeout protects against a
             // wedged child task that never returns from `cancel()`.
-            match tokio::time::timeout(
-                Duration::from_secs(MCP_HANDSHAKE_TIMEOUT_SECS),
-                svc.cancel(),
-            )
-            .await
+            match tokio::time::timeout(Duration::from_secs(MCP_CANCEL_TIMEOUT_SECS), svc.cancel())
+                .await
             {
                 Ok(Err(error)) => {
                     tracing::warn!(
@@ -380,7 +378,7 @@ impl McpClient for RmcpClient {
                 Err(_) => {
                     tracing::error!(
                         mcp.server = %self.server,
-                        timeout_secs = MCP_HANDSHAKE_TIMEOUT_SECS,
+                        timeout_secs = MCP_CANCEL_TIMEOUT_SECS,
                         "MCP shutdown timed out; stopping the server process",
                     );
                 },
@@ -485,6 +483,37 @@ fn terminate(child: &dyn ChildWrapper, server: &str) {
 #[cfg(not(unix))]
 fn terminate(_child: &dyn ChildWrapper, _server: &str) {}
 
+/// Spawn or connect, complete the handshake and list the tools. Unbounded:
+/// the caller times the whole startup.
+async fn start_server(
+    server_name: &str,
+    config: &Config,
+) -> Result<
+    (
+        RunningService<RoleClient, ()>,
+        Option<ServerProcess>,
+        Vec<rmcp::model::Tool>,
+    ),
+    McpError,
+> {
+    let (service, process) = match config {
+        Config::Stdio(stdio) => {
+            let (service, process) = spawn_stdio_client(server_name, stdio).await?;
+            (service, Some(process))
+        },
+        Config::Http(http) => (connect_http_client(server_name, http).await?, None),
+    };
+    let tools = service
+        .peer()
+        .list_all_tools()
+        .await
+        .map_err(|e| McpError::HandshakeFailed {
+            server: server_name.to_string(),
+            source: Box::new(e),
+        })?;
+    Ok((service, process, tools))
+}
+
 /// Spawn the server as a process-group leader and complete the handshake.
 /// On a handshake failure the returned process is dropped here, so the
 /// server and its helpers die with the error.
@@ -530,22 +559,13 @@ async fn spawn_stdio_client(
         });
     };
 
-    let service = tokio::time::timeout(
-        Duration::from_secs(MCP_HANDSHAKE_TIMEOUT_SECS),
-        ().serve((stdout, stdin)),
-    )
-    .await
-    .map_err(|_| McpError::HandshakeFailed {
-        server: server_name.to_string(),
-        source: Box::new(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("stdio handshake timed out after {MCP_HANDSHAKE_TIMEOUT_SECS}s"),
-        )),
-    })?
-    .map_err(|e| McpError::HandshakeFailed {
-        server: server_name.to_string(),
-        source: Box::new(e),
-    })?;
+    let service =
+        ().serve((stdout, stdin))
+            .await
+            .map_err(|e| McpError::HandshakeFailed {
+                server: server_name.to_string(),
+                source: Box::new(e),
+            })?;
 
     Ok((service, process))
 }
@@ -674,22 +694,12 @@ async fn connect_http_client(
 
     let transport = build_http_transport(transport_cfg);
 
-    tokio::time::timeout(
-        Duration::from_secs(MCP_HANDSHAKE_TIMEOUT_SECS),
-        ().serve(transport),
-    )
-    .await
-    .map_err(|_| McpError::HandshakeFailed {
-        server: server_name.to_string(),
-        source: Box::new(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("http handshake timed out after {MCP_HANDSHAKE_TIMEOUT_SECS}s"),
-        )),
-    })?
-    .map_err(|e| McpError::HandshakeFailed {
-        server: server_name.to_string(),
-        source: Box::new(e),
-    })
+    ().serve(transport)
+        .await
+        .map_err(|e| McpError::HandshakeFailed {
+            server: server_name.to_string(),
+            source: Box::new(e),
+        })
 }
 
 /// Convert the schema's `BTreeMap<String, String>` headers into rmcp's

@@ -25,8 +25,8 @@ pub mod tool;
 pub mod util;
 
 pub use error::{
-    AgentError, CoreError, LlmError, McpError, MergeError, NodeError, PipelineError,
-    RecoverableKind, SandboxError, ScriptError, TapeError, ToolError, WorktreeError,
+    AgentError, CoreError, LlmError, McpError, McpStartupTimeout, MergeError, NodeError,
+    PipelineError, RecoverableKind, SandboxError, ScriptError, TapeError, ToolError, WorktreeError,
 };
 
 /// Render the JSON Schema of the `PipelineSpec` a pipeline's `plan()` returns
