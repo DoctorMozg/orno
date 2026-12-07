@@ -10,6 +10,7 @@
 //! run orchestration in `orno-cli/src/commands/run/mod.rs`, NOT inside the
 //! client — the client's job is protocol, not observability.
 
+mod oauth;
 pub mod rmcp_client;
 
 use async_trait::async_trait;

@@ -390,9 +390,32 @@ interface CommandSpec {
   sandbox?: SandboxSpec | null;
 }
 
+type JwtAlgorithm = "RS256" | "RS384" | "RS512" | "ES256" | "ES384";
+
 type McpAuthConfig =
   | { kind: "bearer"; token: SecretString }
   | { kind: "basic"; user: string; password: SecretString }
+  | {
+      /** OAuth client credentials with a shared secret; the token endpoint is discovered. */
+      kind: "oauth_client_secret";
+      client_id: string;
+      client_secret: SecretString;
+      scopes?: string[];
+      /** Token audience; defaults to the server url. */
+      resource?: string | null;
+    }
+  | {
+      /** OAuth client credentials proven by a signed JWT (RFC 7523). */
+      kind: "oauth_private_key_jwt";
+      client_id: string;
+      /** PEM, RSA or EC; the key type must match `algorithm`. */
+      private_key: SecretString;
+      algorithm: JwtAlgorithm;
+      /** JWT `aud`; defaults to the issuer from the server's metadata. */
+      audience?: string | null;
+      scopes?: string[];
+      resource?: string | null;
+    }
   | { kind: "none" };
 
 type McpServerConfig =

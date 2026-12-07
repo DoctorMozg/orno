@@ -94,12 +94,87 @@ fn rejection(value: Value) -> String {
     }),
     "either `auth` or an `Authorization` header, not both"
 )]
+#[case::oauth_secret_and_authorization_header(
+    json!({
+        "transport": "http",
+        "url": "https://mcp.example",
+        "auth": { "kind": "oauth_client_secret", "client_id": "c", "client_secret": "s" },
+        "headers": { "authorization": "Bearer x" },
+    }),
+    "either `auth` or an `Authorization` header, not both"
+)]
+#[case::oauth_jwt_and_authorization_header(
+    json!({
+        "transport": "http",
+        "url": "https://mcp.example",
+        "auth": { "kind": "oauth_private_key_jwt", "client_id": "c",
+                  "private_key": "k", "algorithm": "ES256" },
+        "headers": { "Authorization": "Bearer x" },
+    }),
+    "either `auth` or an `Authorization` header, not both"
+)]
+#[case::oauth_empty_client_id(
+    json!({
+        "transport": "http",
+        "url": "https://mcp.example",
+        "auth": { "kind": "oauth_client_secret", "client_id": "", "client_secret": "s" },
+    }),
+    "`auth.client_id` must not be empty"
+)]
+#[case::oauth_scope_with_whitespace(
+    json!({
+        "transport": "http",
+        "url": "https://mcp.example",
+        "auth": { "kind": "oauth_client_secret", "client_id": "c", "client_secret": "s",
+                  "scopes": ["read write"] },
+    }),
+    "`auth.scopes` entries must be non-empty and contain no whitespace"
+)]
+#[case::oauth_relative_resource(
+    json!({
+        "transport": "http",
+        "url": "https://mcp.example",
+        "auth": { "kind": "oauth_client_secret", "client_id": "c", "client_secret": "s",
+                  "resource": "mcp/v1" },
+    }),
+    "`auth.resource` must be an absolute url without a fragment"
+)]
+#[case::oauth_resource_with_fragment(
+    json!({
+        "transport": "http",
+        "url": "https://mcp.example",
+        "auth": { "kind": "oauth_client_secret", "client_id": "c", "client_secret": "s",
+                  "resource": "https://mcp.example/mcp#x" },
+    }),
+    "`auth.resource` must be an absolute url without a fragment"
+)]
+#[case::oauth_empty_audience(
+    json!({
+        "transport": "http",
+        "url": "https://mcp.example",
+        "auth": { "kind": "oauth_private_key_jwt", "client_id": "c", "private_key": "k",
+                  "algorithm": "ES256", "audience": "" },
+    }),
+    "`auth.audience` must not be empty"
+)]
 fn bad_mcp_server_is_rejected_by_name(#[case] server: Value, #[case] needle: &str) {
     let err = rejection(spec(json!({}), json!({ "broken": server })));
     assert!(
         err.contains("mcp_servers.`broken`") && err.contains(needle),
         "{err}"
     );
+}
+
+#[test]
+fn unsupported_jwt_algorithm_is_rejected_by_the_schema() {
+    let server = json!({
+        "transport": "http",
+        "url": "https://mcp.example",
+        "auth": { "kind": "oauth_private_key_jwt", "client_id": "c", "private_key": "k",
+                  "algorithm": "PS256" },
+    });
+    let err = rejection(spec(json!({}), json!({ "broken": server })));
+    assert!(err.contains("PS256"), "{err}");
 }
 
 #[rstest]
@@ -112,6 +187,25 @@ fn acceptable_mcp_urls_pass(#[case] url: &str) {
         json!({ "ok": { "transport": "http", "url": url } }),
     ))
     .expect("url is acceptable");
+}
+
+#[rstest]
+#[case::client_secret(json!({
+    "kind": "oauth_client_secret", "client_id": "c",
+    "client_secret": { "$secret": "S" }, "scopes": ["read", "write"],
+    "resource": "https://mcp.example/mcp",
+}))]
+#[case::client_secret_minimal(json!({
+    "kind": "oauth_client_secret", "client_id": "c", "client_secret": { "$secret": "S" },
+}))]
+#[case::private_key_jwt(json!({
+    "kind": "oauth_private_key_jwt", "client_id": "c", "private_key": { "$secret": "S" },
+    "algorithm": "RS512", "audience": "https://idp.example",
+}))]
+fn oauth_auth_blocks_are_accepted(#[case] auth: Value) {
+    let server = json!({ "transport": "http", "url": "https://mcp.example/mcp", "auth": auth });
+    PipelineSpec::from_plan_value(spec(json!({}), json!({ "ok": server })), &["S".to_string()])
+        .expect("oauth auth is acceptable");
 }
 
 #[rstest]
@@ -631,6 +725,31 @@ mod literal_credentials {
         let mut found = credentials_of(servers, json!({}));
         found.sort();
         assert_eq!(found, ["bearer-literal", "header-literal"]);
+    }
+
+    #[test]
+    fn oauth_secret_and_private_key_literals_are_included() {
+        let servers = json!({
+            "a": { "transport": "http", "url": "https://mcp.example.test",
+                   "auth": { "kind": "oauth_client_secret", "client_id": "c",
+                             "client_secret": "secret-literal" } },
+            "b": { "transport": "http", "url": "https://mcp.example.test",
+                   "auth": { "kind": "oauth_private_key_jwt", "client_id": "c",
+                             "private_key": "key-literal", "algorithm": "ES256" } },
+        });
+        let mut found = credentials_of(servers, json!({}));
+        found.sort();
+        assert_eq!(found, ["key-literal", "secret-literal"]);
+    }
+
+    #[test]
+    fn oauth_secret_handles_contribute_no_literal() {
+        let servers = json!({ "a": {
+            "transport": "http", "url": "https://mcp.example.test",
+            "auth": { "kind": "oauth_client_secret", "client_id": "c",
+                      "client_secret": { "$secret": "GH" } }
+        }});
+        assert!(credentials_of(servers, json!({})).is_empty());
     }
 
     #[test]

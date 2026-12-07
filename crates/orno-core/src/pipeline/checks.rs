@@ -61,10 +61,7 @@ fn mcp_server_error(name: &str, server: &McpServerConfig) -> Option<String> {
                     "{prefix}: `startup_timeout_secs` must be greater than zero"
                 ));
             }
-            let auth_set = matches!(
-                http.auth,
-                Some(McpAuthConfig::Bearer { .. } | McpAuthConfig::Basic { .. })
-            );
+            let auth_set = !matches!(http.auth, None | Some(McpAuthConfig::None));
             if auth_set
                 && http
                     .headers
@@ -75,9 +72,52 @@ fn mcp_server_error(name: &str, server: &McpServerConfig) -> Option<String> {
                     "{prefix}: set either `auth` or an `Authorization` header, not both"
                 ));
             }
+            if let Some(msg) = http.auth.as_ref().and_then(oauth_error) {
+                return Some(format!("{prefix}: {msg}"));
+            }
             http_url_error(&http.url).map(|msg| format!("{prefix}: {msg}"))
         },
     }
+}
+
+/// Shape checks for the `oauth_*` kinds. Key and secret text is not
+/// inspected here: it may still be a handle, and messages must not echo it.
+fn oauth_error(auth: &McpAuthConfig) -> Option<String> {
+    let (client_id, scopes, resource, audience) = match auth {
+        McpAuthConfig::OauthClientSecret {
+            client_id,
+            scopes,
+            resource,
+            ..
+        } => (client_id, scopes, resource, None),
+        McpAuthConfig::OauthPrivateKeyJwt {
+            client_id,
+            scopes,
+            resource,
+            audience,
+            ..
+        } => (client_id, scopes, resource, audience.as_ref()),
+        _ => return None,
+    };
+    if client_id.is_empty() {
+        return Some("`auth.client_id` must not be empty".to_string());
+    }
+    if scopes
+        .iter()
+        .any(|s| s.is_empty() || s.chars().any(char::is_whitespace))
+    {
+        return Some(
+            "`auth.scopes` entries must be non-empty and contain no whitespace".to_string(),
+        );
+    }
+    if let Some(resource) = resource
+        && !reqwest::Url::parse(resource).is_ok_and(|u| u.fragment().is_none())
+    {
+        return Some("`auth.resource` must be an absolute url without a fragment".to_string());
+    }
+    audience
+        .filter(|a| a.is_empty())
+        .map(|_| "`auth.audience` must not be empty".to_string())
 }
 
 fn http_url_error(url: &str) -> Option<String> {

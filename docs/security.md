@@ -123,6 +123,8 @@ MCP servers are external processes (stdio) or external HTTP endpoints (streamabl
 
 **Mitigation.** Every MCP tool is classified as `MutationsAndNetwork` regardless of what the server advertises. To call any MCP tool, the operator must enable both `allow_mutations: true` and `allow_network: true`, which is an explicit acknowledgment of the worst case. MCP servers run outside `roots` and `allowed_domains`: only URLs in a tool's arguments are checked, and `orno validate` warns about the combination. A stdio server gets `PATH` plus its own `env`, and an http server is limited to `https` or loopback `http`. MCP server lifecycles are bounded by the run: servers are spawned at run start and shut down at run end. No MCP state persists across runs.
 
+With an `oauth_*` `auth` kind, the client secret or signed assertion goes to the token endpoint the server's own metadata names, over `https` (loopback `http` only when the server is loopback too). A server that publishes no metadata gets nothing, since rmcp's guessed `<origin>/token` is refused. Each token the exchange issues is added to the run's redactor, and so are the tokens it replaced.
+
 If you don't trust an MCP server, don't list it under `mcp_servers`. orno won't spawn it.
 
 ### Supply-chain attacks

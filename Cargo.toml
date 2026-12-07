@@ -91,6 +91,9 @@ rmcp = { version = "3.10", default-features = false, features = [
     # and `reqwest?/rustls`, matching the workspace `reqwest` policy
     # (rustls, no native-tls); no separate `reqwest` feature is needed.
     "transport-streamable-http-client-reqwest",
+    # OAuth client-credentials for http servers: secret and private_key_jwt.
+    "auth",
+    "auth-client-credentials-jwt",
     "macros",
 ] }
 
@@ -155,6 +158,10 @@ rstest = "0.29"
 # client at. Used to exercise the streamable-HTTP transport without a
 # live network dep.
 wiremock = "0.6"
+
+# Verifies the private_key_jwt assertions the fake identity provider receives.
+# Same crypto backend rmcp already selects, so no second one is linked.
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 
 [profile.release]
 lto = "fat"

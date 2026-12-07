@@ -379,8 +379,8 @@ pub struct McpHttpConfig {
 }
 
 /// MCP HTTP authentication. `bearer` takes a single token; `basic`
-/// takes `user`/`password`; `none` is the absence-of-auth sentinel and
-/// is equivalent to omitting the `auth` block.
+/// takes `user`/`password`; the `oauth_*` kinds fetch their own token;
+/// `none` is the absence-of-auth sentinel and equals omitting `auth`.
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
@@ -392,7 +392,44 @@ pub enum McpAuthConfig {
         user: String,
         password: SecretString,
     },
+    /// `OAuth` 2.0 client credentials with a shared secret. Orno discovers the
+    /// token endpoint, fetches a token at startup and renews it on expiry.
+    OauthClientSecret {
+        client_id: String,
+        client_secret: SecretString,
+        #[serde(default)]
+        scopes: Vec<String>,
+        /// Token audience; defaults to the server url.
+        #[serde(default)]
+        resource: Option<String>,
+    },
+    /// `OAuth` 2.0 client credentials proven by a signed JWT (RFC 7523).
+    OauthPrivateKeyJwt {
+        client_id: String,
+        /// PEM, RSA or EC; the key type must match `algorithm`.
+        private_key: SecretString,
+        algorithm: JwtAlgorithm,
+        /// JWT `aud`; defaults to the issuer from the server's metadata.
+        #[serde(default)]
+        audience: Option<String>,
+        #[serde(default)]
+        scopes: Vec<String>,
+        #[serde(default)]
+        resource: Option<String>,
+    },
     None,
+}
+
+/// Signing algorithms for `oauth_private_key_jwt`: the set the MCP client supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "UPPERCASE")]
+#[non_exhaustive]
+pub enum JwtAlgorithm {
+    Rs256,
+    Rs384,
+    Rs512,
+    Es256,
+    Es384,
 }
 
 impl fmt::Debug for McpStdioConfig {
@@ -429,6 +466,34 @@ impl fmt::Debug for McpAuthConfig {
                 .debug_struct("Basic")
                 .field("user", user)
                 .field("password", &"<redacted>")
+                .finish(),
+            Self::OauthClientSecret {
+                client_id,
+                scopes,
+                resource,
+                ..
+            } => f
+                .debug_struct("OauthClientSecret")
+                .field("client_id", client_id)
+                .field("client_secret", &"<redacted>")
+                .field("scopes", scopes)
+                .field("resource", resource)
+                .finish(),
+            Self::OauthPrivateKeyJwt {
+                client_id,
+                algorithm,
+                audience,
+                scopes,
+                resource,
+                ..
+            } => f
+                .debug_struct("OauthPrivateKeyJwt")
+                .field("client_id", client_id)
+                .field("private_key", &"<redacted>")
+                .field("algorithm", algorithm)
+                .field("audience", audience)
+                .field("scopes", scopes)
+                .field("resource", resource)
                 .finish(),
             Self::None => f.write_str("None"),
         }
@@ -485,6 +550,32 @@ mod credential_debug_tests {
         }
         assert!(out.contains("<redacted>"));
         assert!(out.contains("Authorization"));
+    }
+
+    #[test]
+    fn debug_hides_oauth_credentials_but_keeps_the_client_id() {
+        let secret = McpAuthConfig::OauthClientSecret {
+            client_id: "client-visible".to_string(),
+            client_secret: "oauth-secret".into(),
+            scopes: vec![],
+            resource: None,
+        };
+        let jwt = McpAuthConfig::OauthPrivateKeyJwt {
+            client_id: "jwt-client-visible".to_string(),
+            private_key: "pem-secret".into(),
+            algorithm: JwtAlgorithm::Es256,
+            audience: None,
+            scopes: vec![],
+            resource: None,
+        };
+        let out = format!("{secret:?} {jwt:?}");
+        assert!(
+            out.contains("client-visible") && out.contains("Es256"),
+            "{out}"
+        );
+        for leaked in ["oauth-secret", "pem-secret"] {
+            assert!(!out.contains(leaked), "{leaked} leaked: {out}");
+        }
     }
 }
 

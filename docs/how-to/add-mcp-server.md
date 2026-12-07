@@ -126,6 +126,32 @@ auth: { kind: "bearer", token: secret("SCANNER_TOKEN") },
 auth: { kind: "basic", user: "ci", password: secret("SCANNER_PASSWORD") },
 ```
 
+**OAuth client credentials on an http server:**
+
+```js
+auth: {
+  kind: "oauth_client_secret",
+  client_id: "orno-ci",
+  client_secret: secret("MCP_CLIENT_SECRET"),
+  scopes: ["tools.read"],
+},
+```
+
+When the identity provider wants a signed assertion instead of a shared secret:
+
+```js
+auth: {
+  kind: "oauth_private_key_jwt",
+  client_id: "orno-ci",
+  private_key: secret("MCP_SIGNING_KEY"),   // PEM text, RSA or EC
+  algorithm: "ES256",
+},
+```
+
+orno reads the token endpoint from the server's own OAuth metadata, fetches a token before the handshake, sends it as a `Bearer` header and fetches a new one before it expires. A server that publishes no OAuth metadata fails the startup, and no credential is sent. `resource` defaults to the server url, and `audience` (JWT only) to the issuer in the metadata.
+
+The key must match `algorithm`: `RS256`, `RS384` or `RS512` for an RSA key, `ES256` or `ES384` for an EC key. A PEM key has several lines, so supply it through the process environment. A `--secrets-file` line cannot hold it. The assertion header carries `alg` and `typ` but no `kid`, so an identity provider that looks keys up by `kid` or certificate thumbprint may reject it. Only the client-credentials grant exists here: no browser login and no per-user tokens.
+
 **A custom header on an http server:**
 
 ```js
@@ -142,7 +168,7 @@ env: { GITHUB_TOKEN: secret("GITHUB_TOKEN") },
 
 The child gets `PATH` and these entries and nothing else, so list every variable the server needs.
 
-Use `auth` and let orno build the `Bearer` or `Basic` value. Setting `auth` and an `Authorization` header together is a validation error.
+Use `auth` and let orno build the `Bearer`, `Basic` or OAuth value. Setting `auth` and an `Authorization` header together is a validation error.
 
 ### What gets redacted
 

@@ -14,6 +14,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use base64::Engine as _;
@@ -54,10 +55,36 @@ pub(crate) enum Keep {
 /// Aho-Corasick automaton whose overlapping matches are merged.
 #[derive(Default)]
 pub struct Redactor {
+    patterns: RwLock<Arc<Patterns>>,
+}
+
+/// The compiled pattern set. [`Redactor::register`] swaps in a new one, so
+/// a scan already running keeps the set it started with.
+#[derive(Default)]
+struct Patterns {
     /// Patterns registered with the automaton; `Debug` reports their count.
     values: Vec<String>,
     /// `None` when no secrets were registered so the no-op path costs nothing.
     ac: Option<AhoCorasick>,
+}
+
+impl Patterns {
+    fn compile(values: Vec<String>) -> Self {
+        let ac = if values.is_empty() {
+            None
+        } else {
+            // `Standard` is the only kind that reports overlapping matches.
+            // Build only fails on state-id exhaustion, far beyond a
+            // pipeline's handful of secrets.
+            Some(
+                AhoCorasick::builder()
+                    .match_kind(MatchKind::Standard)
+                    .build(&values)
+                    .expect("Redactor: Aho-Corasick build failed on valid UTF-8 secret values"),
+            )
+        };
+        Self { values, ac }
+    }
 }
 
 /// Lowercase hex of `bytes`, without a dependency for one call.
@@ -165,26 +192,37 @@ impl Redactor {
     }
 
     fn from_values(values: Vec<String>) -> Self {
-        let ac = if values.is_empty() {
-            None
-        } else {
-            // `Standard` is the only kind that reports overlapping matches.
-            // Build only fails on state-id exhaustion, far beyond a
-            // pipeline's handful of secrets.
-            Some(
-                AhoCorasick::builder()
-                    .match_kind(MatchKind::Standard)
-                    .build(&values)
-                    .expect("Redactor: Aho-Corasick build failed on valid UTF-8 secret values"),
-            )
-        };
-        Self { values, ac }
+        Self {
+            patterns: RwLock::new(Arc::new(Patterns::compile(values))),
+        }
+    }
+
+    fn current(&self) -> Arc<Patterns> {
+        Arc::clone(&self.patterns.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Add a secret that only exists after construction, such as an
+    /// `OAuth` access token. Secrets registered earlier stay covered, and an empty
+    /// one is ignored for the reason [`Self::new`] gives.
+    pub fn register(&self, secret: &str) {
+        if secret.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .patterns
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut values = guard.values.clone();
+        values.extend(Self::expand_encodings(&[secret]));
+        values.sort();
+        values.dedup();
+        *guard = Arc::new(Patterns::compile(values));
     }
 
     /// `true` when the redactor holds no secrets and can be skipped.
     #[must_use]
     pub fn is_noop(&self) -> bool {
-        self.values.is_empty()
+        self.current().values.is_empty()
     }
 
     /// Replace every occurrence of any known secret with `"***"` in a
@@ -209,7 +247,8 @@ impl Redactor {
     /// Byte ranges to redact, ascending. Overlapping matches merge into one
     /// range; adjacent ones stay separate so each secret keeps its marker.
     fn secret_spans(&self, s: &str) -> Vec<(usize, usize)> {
-        let Some(ac) = self.ac.as_ref() else {
+        let patterns = self.current();
+        let Some(ac) = patterns.ac.as_ref() else {
             return Vec::new();
         };
         let mut matches: Vec<(usize, usize)> = ac
@@ -242,7 +281,12 @@ impl Redactor {
     /// included; `0` for a no-op redactor.
     #[must_use]
     pub(crate) fn max_secret_len(&self) -> usize {
-        self.values.iter().map(String::len).max().unwrap_or(0)
+        self.current()
+            .values
+            .iter()
+            .map(String::len)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Redact `s` and bound the result to `cap` bytes, no marker. `s` may
@@ -277,7 +321,7 @@ impl Redactor {
     /// allocated when no secret matches. A redacted key that collides with
     /// a key already in the object gets a `#2`, `#3`, ... suffix.
     pub fn redact_json(&self, v: &mut Value) {
-        if self.ac.is_none() {
+        if self.is_noop() {
             return;
         }
         match v {
@@ -361,7 +405,7 @@ fn percent_encode(s: &str, lowercase_hex: bool) -> String {
 impl fmt::Debug for Redactor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Redactor")
-            .field("secret_count", &self.values.len())
+            .field("secret_count", &self.current().values.len())
             .finish_non_exhaustive()
     }
 }
@@ -388,6 +432,35 @@ mod tests {
         let result = r.redact("");
         assert!(matches!(result, Cow::Borrowed(_)));
         assert!(r.is_noop());
+    }
+
+    #[test]
+    fn secret_registered_later_is_redacted_alongside_the_first() {
+        let r = redactor_with(&[("a", "first-secret-value")]);
+        r.register("late-token-value");
+        assert_eq!(
+            r.redact("first-secret-value and late-token-value"),
+            "*** and ***"
+        );
+    }
+
+    #[test]
+    fn registering_on_a_noop_redactor_activates_it() {
+        let r = redactor_with(&[]);
+        assert!(r.is_noop());
+        r.register("late-token-value");
+        assert!(!r.is_noop());
+        assert_eq!(r.redact("x late-token-value y"), "x *** y");
+    }
+
+    #[test]
+    fn registered_secret_gets_its_encodings_and_empty_is_ignored() {
+        let r = redactor_with(&[]);
+        r.register("");
+        assert!(r.is_noop(), "an empty secret must not register");
+        r.register("late-token-value");
+        let encoded = STANDARD.encode("late-token-value");
+        assert_eq!(r.redact(&format!("auth {encoded}")), "auth ***");
     }
 
     #[test]

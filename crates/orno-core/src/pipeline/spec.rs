@@ -288,6 +288,12 @@ impl PipelineSpec {
                         Some(McpAuthConfig::Basic { password, .. }) => {
                             out.push((format!("{at}.auth.password"), password));
                         },
+                        Some(McpAuthConfig::OauthClientSecret { client_secret, .. }) => {
+                            out.push((format!("{at}.auth.client_secret"), client_secret));
+                        },
+                        Some(McpAuthConfig::OauthPrivateKeyJwt { private_key, .. }) => {
+                            out.push((format!("{at}.auth.private_key"), private_key));
+                        },
                         _ => {},
                     }
                 },
@@ -316,6 +322,12 @@ impl PipelineSpec {
                     match &mut http.auth {
                         Some(McpAuthConfig::Bearer { token }) => out.push(token),
                         Some(McpAuthConfig::Basic { password, .. }) => out.push(password),
+                        Some(McpAuthConfig::OauthClientSecret { client_secret, .. }) => {
+                            out.push(client_secret);
+                        },
+                        Some(McpAuthConfig::OauthPrivateKeyJwt { private_key, .. }) => {
+                            out.push(private_key);
+                        },
                         _ => {},
                     }
                 },
