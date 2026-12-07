@@ -31,6 +31,7 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - `context_budget` evicts old turns in a batch down to three quarters of the input budget. ([#52](https://github.com/DoctorMozg/orno/pull/52))
 - MCP `tools/call` timeout error names `call_timeout_secs` and its default. ([#53](https://github.com/DoctorMozg/orno/pull/53))
 - Docs: exact `tool_denied` reasons, `allowed_tools` default, `context_budget` eviction, cost without `price`, SDK timeouts and cancellation. ([#53](https://github.com/DoctorMozg/orno/pull/53))
+- Release workflow publishes `orno-core` and `orno` to crates.io through trusted publishing. ([#58](https://github.com/DoctorMozg/orno/pull/58))
 
 ### Changes
 
