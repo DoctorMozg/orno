@@ -325,7 +325,7 @@ interface MiddlewareConfig {
     window_tokens: number;
     /** Positive and smaller than window_tokens. */
     completion_reserve: number;
-    /** Names as written in allowed_tools. Omission keeps the authorized catalog. */
+    /** Subset of allowed_tools whose schemas the model sees. Omitted: all of allowed_tools; []: none. */
     tools?: string[];
   } | false;
   pii?: {
@@ -345,6 +345,7 @@ interface AgentConfig {
   /**
    * `Bash`, `Read`, `Edit`, `Write`, `Grep`, `Glob`, `WebFetch`, `SetState`,
    * `mcp.<server>.<tool>`, `mcp.<server>.*` and `subagent.<agent>`.
+   * Omitted equals `[]`: the model gets no tools, and any tool call ends the call.
    */
   allowed_tools?: string[];
   /** A JSON Schema object the final answer must satisfy. */

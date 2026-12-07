@@ -1,8 +1,10 @@
 """Compile-time checks for the public SDK without invoking the worker."""
 
-from typing import assert_type
+from typing import Literal, assert_type
 
 from orno import (
+    AgentConfig,
+    AgentEffort,
     CommandResult,
     EventEnvelope,
     MiddlewareConfig,
@@ -63,3 +65,8 @@ async def pipeline(ctx: RunContext) -> dict[str, str]:
 
 async def check_output() -> None:
     assert_type(await run(plan, pipeline), RunResult[dict[str, str]])
+
+
+def check_effort(agent: AgentConfig, effort: AgentEffort) -> None:
+    assert_type(effort, Literal["NONE", "LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"])
+    assert_type(agent.get("effort"), AgentEffort | None)
