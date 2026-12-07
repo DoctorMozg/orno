@@ -5,6 +5,22 @@ All notable changes to orno are recorded here. The format follows
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 once the first tagged release ships.
 
+## 2.2.1 - unreleased
+
+### Fixed
+
+- The Python and npm SDKs no longer wait forever on a hung worker. A new
+  `timeout` (Python) / `timeoutMs` (npm) option, defaulting to the budget's
+  `timeout_secs` plus 60 seconds, raises `OrnoError` with kind
+  `worker_timeout`; the session handshake has its own 30-second limit.
+- SDK shutdown escalates from closing stdin to `SIGTERM` (POSIX) and then
+  `SIGKILL`, and the worker runs in its own session so only the SDK signals it.
+  The npm SDK previously had no kill path at all.
+- Cancelling a Python run during shutdown, for example a second Ctrl-C, no
+  longer leaks the worker process.
+- Pending npm callback calls reject with an `AbortError` when the run ends, and
+  Python callbacks see a real task cancellation. Both READMEs now document this.
+
 ## 2.2.0 - unreleased
 
 ### Added
