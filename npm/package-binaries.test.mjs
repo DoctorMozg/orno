@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-test("packs the released binary, platform selectors, and license", (t) => {
+test("packs the released binary, platform selectors, license, and readme", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "orno-npm-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const tag = "v2.1.0-rc.1";
@@ -43,6 +43,8 @@ test("packs the released binary, platform selectors, and license", (t) => {
     assert.deepEqual(manifest.cpu, [cpu]);
     assert.equal(manifest.libc, undefined);
     assert.match(readEntry("LICENSE"), /GNU AFFERO GENERAL PUBLIC LICENSE/);
+    assert.match(readEntry("README.md"), new RegExp(`# @doctormozg/orno-${os}-${cpu}\\n`));
+    assert.match(readEntry("README.md"), /npm install @doctormozg\/orno/);
     assert.equal(readEntry(binary), os === "win32" ? "windows binary" : executable);
   }
 
