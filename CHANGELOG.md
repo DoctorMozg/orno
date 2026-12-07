@@ -18,6 +18,11 @@ once the first tagged release ships.
   the input price. The event shape is unchanged; cache reads stay visible
   through `cache_telemetry`.
 
+- Agents with `output_schema` keep their last iteration and last tool call for
+  `Respond`. Other tool calls on that turn are not run or charged, and the model
+  is told beforehand, so a long exploration ends with an answer instead of
+  `budget_exceeded`.
+
 ### Changed
 
 - `context_budget` scales its byte estimate by the input tokens the provider

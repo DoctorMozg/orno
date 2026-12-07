@@ -4,7 +4,8 @@ use rstest::rstest;
 use serde_json::{Value, json};
 
 use super::helpers::{
-    RecordingScriptedTransport, agent_with_tools, request, text_response, tool_calls_response,
+    EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
+    tool_calls_response,
 };
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::agent::{Agent, AgentOutput, AgentRequest};
@@ -12,7 +13,7 @@ use crate::error::{AgentError, LlmError};
 use crate::events::{BudgetKind, Event, EventSink, InMemorySink, Redactor};
 use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage, Usage};
 use crate::pipeline::AgentConfig;
-use crate::tool::{SubagentHandler, ToolHandler};
+use crate::tool::{SubagentHandler, ToolEffect, ToolHandler};
 
 fn schema() -> Value {
     json!({
@@ -352,4 +353,101 @@ async fn subagent_with_schema_hands_the_parent_the_json_string() {
         "the child is offered Respond, the parent is not",
     );
     assert!(!transport.tools_seen()[0].contains(&"Respond".to_string()));
+}
+
+const NOT_RUN: &str = "not run: only `Respond` can run now";
+const NOTICE: &str = "on your next turn only `Respond` will run";
+
+fn echo(call_id: &str) -> (&str, &'static str, Value) {
+    (call_id, "EchoTool", json!({}))
+}
+
+async fn run_with_echo(
+    script: Vec<LlmResponse>,
+    max_iterations: u32,
+    max_tool_calls: u32,
+) -> (
+    Result<AgentOutput, AgentError>,
+    Arc<RecordingScriptedTransport>,
+) {
+    let mut req = schema_request();
+    req.allowed_tools = vec!["EchoTool".to_string()];
+    req.policy.max_iterations = max_iterations;
+    req.policy.max_tool_calls = max_tool_calls;
+    let transport = Arc::new(RecordingScriptedTransport::new(script));
+    let tool: Arc<dyn ToolHandler> = Arc::new(EchoTool::new(ToolEffect::ReadOnly, "echoed"));
+    let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), vec![tool]);
+    (agent.run("run_test", "n", req).await, transport)
+}
+
+#[tokio::test]
+async fn the_last_tool_call_is_kept_for_respond() {
+    let script = vec![
+        tool_calls_response(&[echo("c1")]),
+        tool_calls_response(&[echo("c2"), echo("c3")]),
+        respond("c4", good()),
+    ];
+    let (result, transport) = run_with_echo(script, 6, 3).await;
+
+    assert_eq!(result.unwrap().json, Some(good()));
+    let seen = transport.messages_seen();
+    let texts = tool_result_texts(&seen[2]);
+    assert_eq!(texts[1], "echoed", "the second call still fits");
+    assert!(texts[2].starts_with(NOT_RUN), "{texts:?}");
+    assert!(
+        texts[2].contains(NOTICE),
+        "the notice rides on the last result"
+    );
+    assert!(!texts[1].contains(NOTICE));
+}
+
+#[tokio::test]
+async fn the_last_iteration_runs_only_respond() {
+    let script = vec![
+        tool_calls_response(&[echo("c1")]),
+        tool_calls_response(&[echo("c2"), ("c3", "Respond", good())]),
+    ];
+    let (result, transport) = run_with_echo(script, 2, 10).await;
+
+    assert_eq!(result.unwrap().json, Some(good()));
+    let seen = transport.messages_seen();
+    assert!(tool_result_texts(&seen[1])[0].contains(NOTICE));
+}
+
+#[tokio::test]
+async fn a_model_that_keeps_exploring_still_stops_at_the_iteration_limit() {
+    let script = vec![
+        tool_calls_response(&[echo("c1")]),
+        tool_calls_response(&[echo("c2")]),
+    ];
+    let (result, transport) = run_with_echo(script, 2, 10).await;
+
+    assert!(
+        matches!(result, Err(AgentError::IterationLimitExceeded { max: 2 })),
+        "{result:?}",
+    );
+    assert_eq!(transport.messages_seen().len(), 2);
+}
+
+#[tokio::test]
+async fn without_a_schema_every_call_runs_until_the_budget_fails() {
+    let mut req = request();
+    req.allowed_tools = vec!["EchoTool".to_string()];
+    req.policy.max_iterations = 6;
+    req.policy.max_tool_calls = 1;
+    let script = vec![tool_calls_response(&[echo("c1"), echo("c2")])];
+    let transport = Arc::new(RecordingScriptedTransport::new(script));
+    let tool: Arc<dyn ToolHandler> = Arc::new(EchoTool::new(ToolEffect::ReadOnly, "echoed"));
+    let agent = agent_with_tools(transport, Arc::new(InMemorySink::new()), vec![tool]);
+    let result = agent.run("run_test", "n", req).await;
+
+    assert!(
+        matches!(
+            result,
+            Err(AgentError::BudgetExceeded {
+                kind: BudgetKind::ToolCalls
+            })
+        ),
+        "{result:?}",
+    );
 }

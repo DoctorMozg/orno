@@ -219,7 +219,7 @@ Two warnings print to stderr and do not fail validation: domain lists with `allo
 
 #### output_schema
 
-A JSON Schema whose root has `"type": "object"`. The agent finishes by calling a synthetic `Respond` tool whose parameters are the schema, and the validated value comes back as `result.json`. An invalid `Respond` call or a plain-text finish gets corrective feedback, twice at most. The next failure ends the call with `output_schema_violation`. Remote `$ref`s are not resolved. Validation rejects a schema that does not compile and `max_tool_calls: 0`.
+A JSON Schema whose root has `"type": "object"`. The agent finishes by calling a synthetic `Respond` tool whose parameters are the schema, and the validated value comes back as `result.json`. An invalid `Respond` call or a plain-text finish gets corrective feedback, twice at most. The next failure ends the call with `output_schema_violation`. The last iteration and the last tool call are kept for `Respond`: on them any other tool call is answered with "not run" and is not charged, and the tool result before that turn tells the model so. An agent that explores too long still answers instead of failing with `budget_exceeded`. Provider-side `tool_choice` is not used, because several models reject a forced tool in thinking mode. Remote `$ref`s are not resolved. Validation rejects a schema that does not compile and `max_tool_calls: 0`.
 
 ```js
 output_schema: {

@@ -155,6 +155,22 @@ pub(crate) fn missing_respond_feedback() -> String {
     format!("Your answer was not delivered. Call the `{RESPOND_TOOL}` tool with your final answer.")
 }
 
+/// Tool-result text for a call refused because the last turn is kept for `Respond`.
+pub(crate) fn reserved_turn_feedback() -> String {
+    format!(
+        "not run: only `{RESPOND_TOOL}` can run now. Call `{RESPOND_TOOL}` with what you have \
+         and say what is left unfinished."
+    )
+}
+
+/// Appended to the last tool result before the turn where only `Respond` runs.
+pub(crate) fn final_turn_notice() -> String {
+    format!(
+        "Your tool budget is spent: on your next turn only `{RESPOND_TOOL}` will run. Call \
+         `{RESPOND_TOOL}` now with what you have and say what is left unfinished."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;

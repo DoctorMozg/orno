@@ -6,11 +6,11 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use tracing::{instrument, warn};
+use tracing::{info, instrument, warn};
 
 use crate::agent::output_schema::{
-    OutputContract, OutputSchema, RESPOND_TOOL, Verdict, invalid_args_feedback,
-    missing_respond_feedback,
+    OutputContract, OutputSchema, RESPOND_TOOL, Verdict, final_turn_notice, invalid_args_feedback,
+    missing_respond_feedback, reserved_turn_feedback,
 };
 use crate::agent::{Agent, AgentOutput, AgentRequest, BudgetScope};
 use crate::error::{AgentError, LlmError};
@@ -97,6 +97,8 @@ pub(super) struct RunState<'a> {
     parse_retry_spent: bool,
     /// `Some` when the request carries an `output_schema`.
     output: Option<OutputContract>,
+    /// Zero-based index of the iteration in progress.
+    iteration: u32,
 }
 
 impl RunState<'_> {
@@ -105,6 +107,14 @@ impl RunState<'_> {
             .policy
             .max_tool_output_bytes
             .unwrap_or(DEFAULT_MAX_TOOL_OUTPUT_BYTES)
+    }
+
+    /// Under `output_schema` the last iteration and the last tool call are
+    /// kept for `Respond`, so a run that explored too long still answers.
+    fn respond_only_at(&self, iteration: u32) -> bool {
+        self.output.is_some()
+            && (iteration.saturating_add(1) >= self.req.policy.max_iterations
+                || self.budget.tool_calls_remaining() == Some(1))
     }
 }
 
@@ -258,6 +268,7 @@ impl LoopAgent {
             ),
             parse_retry_spent: false,
             output,
+            iteration: 0,
         })
     }
 
@@ -300,6 +311,7 @@ impl LoopAgent {
         st: &mut RunState<'_>,
         iteration: u32,
     ) -> Result<Option<AgentOutput>, AgentError> {
+        st.iteration = iteration;
         self.config
             .sink
             .record(Event::AgentIterationStarted {
@@ -329,6 +341,12 @@ impl LoopAgent {
                     calls.push(feedback.call);
                 },
             }
+        }
+        if st.respond_only_at(iteration.saturating_add(1))
+            && let Some(OrnoChatMessage::ToolResult { content, .. }) = results.last_mut()
+        {
+            content.push_str("\n\n");
+            content.push_str(&final_turn_notice());
         }
         // Add the full paired turn before history compaction can inspect it.
         st.history.push(OrnoChatMessage::ToolCalls {
@@ -653,6 +671,21 @@ impl LoopAgent {
         st: &mut RunState<'_>,
         tool_call: &OrnoChatToolCall,
     ) -> Result<Dispatched, AgentError> {
+        let tool_name = st
+            .wire_to_declared
+            .get(&tool_call.fn_name)
+            .map_or(tool_call.fn_name.as_str(), String::as_str);
+        // Not charged, so the slot it would have taken stays free for `Respond`.
+        if st.respond_only_at(st.iteration) && st.req.allowed_tools.iter().any(|n| n == tool_name) {
+            info!(tool.name = %tool_name, "tool call not run: only `Respond` may run now");
+            let mut call = tool_call.clone();
+            self.protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
+            return Ok(Dispatched::Continue(ToolFeedback {
+                call,
+                content: reserved_turn_feedback(),
+            }));
+        }
+
         st.budget
             .charge_tool_call()
             .map_err(|kind| AgentError::BudgetExceeded { kind })?;
@@ -663,10 +696,6 @@ impl LoopAgent {
             return self.dispatch_respond(st, tool_call).await;
         }
 
-        let tool_name = st
-            .wire_to_declared
-            .get(&tool_call.fn_name)
-            .map_or(tool_call.fn_name.as_str(), String::as_str);
         // The fallback above lets an unallowed wire name through, and
         // `find_handler` searches every registered handler, so the
         // allowlist is enforced here.

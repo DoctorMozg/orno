@@ -190,6 +190,21 @@ impl BudgetScope {
         }
     }
 
+    /// Smallest tool-call allowance left anywhere on the chain, `None` when
+    /// no scope on it is bounded.
+    #[must_use]
+    pub fn tool_calls_remaining(&self) -> Option<u32> {
+        let own = (self.max_tool_calls > 0).then(|| {
+            self.max_tool_calls
+                .saturating_sub(self.tool_calls.load(Ordering::Relaxed))
+        });
+        let inherited = self.parent.as_deref().and_then(Self::tool_calls_remaining);
+        match (own, inherited) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// Count one tool call against this scope and all ancestors.
     ///
     /// Errors: [`BudgetKind::ToolCalls`] when any scope on the chain is over its limit.
@@ -232,6 +247,22 @@ mod tests {
             grandchild.charge_tokens(50),
             Err(BudgetKind::Tokens)
         ));
+    }
+
+    #[test]
+    fn tool_calls_remaining_is_the_tightest_on_the_chain() {
+        let root = BudgetScope::new(0, None, 3, None);
+        let child = BudgetScope::new(0, None, 10, Some(Arc::clone(&root)));
+        assert_eq!(
+            BudgetScope::new(0, None, 0, None).tool_calls_remaining(),
+            None
+        );
+
+        assert!(child.charge_tool_call().is_ok());
+        assert_eq!(child.tool_calls_remaining(), Some(2));
+        assert!(child.charge_tool_call().is_ok());
+        assert!(child.charge_tool_call().is_ok());
+        assert_eq!(child.tool_calls_remaining(), Some(0));
     }
 
     #[test]
