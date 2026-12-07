@@ -3994,7 +3994,7 @@ fn literal_git_commands_project_diff_and_status() {
 import sys
 with open("git-invocations", "a") as calls:
     calls.write(" ".join(sys.argv[1:]) + "\n")
-if sys.argv[1:] == ["diff"]:
+if sys.argv[1:] == ["diff", "--", "src/lib.rs"]:
     print("diff --git a/src/lib.rs b/src/lib.rs")
     print("index 7898192..6178079 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs")
     print("@@ -12,25 +12,25 @@ fn check()")
@@ -4009,7 +4009,7 @@ else:
     );
     for (command, marker, evidence) in [
         (
-            "git diff",
+            "git diff -- src/lib.rs",
             "24 context lines omitted",
             "-old_assertion();\n+new_assertion();",
         ),
@@ -4032,7 +4032,54 @@ else:
     }
     assert_eq!(
         std::fs::read_to_string(dir.path().join("git-invocations")).unwrap(),
-        "diff\ndiff\nstatus --short\nstatus --short\n"
+        "diff -- src/lib.rs\ndiff -- src/lib.rs\nstatus --short\nstatus --short\n"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn pytest_pack_projects_bash_feedback_without_changing_the_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let passing = "tests/test_long_passing_filename.py ........ [ 88%]";
+    let script = format!(
+        r#"#!/bin/sh
+test "$#" -eq 0 || exit 64
+printf 'ran\n' >> pytest-invocations
+printf '%s' '============================= test session starts =============================
+collected 9 items
+
+{passing}
+tests/test_failure.py F [100%]
+
+=================================== FAILURES ===================================
+E   AssertionError: expected sentinel
+tests/test_failure.py:3: AssertionError
+========================= 1 failed, 8 passed in 0.03s ==========================
+'
+exit 1
+"#,
+    );
+    write_bash_fixture_executable(dir.path(), "pytest", &script);
+    let disabled = bash_fixture(dir.path(), "pytest", 2_000, json!({}));
+    let enabled = bash_fixture(dir.path(), "pytest", 2_000, json!({"command_filter": {}}));
+    disabled.require_success();
+    enabled.require_success();
+    let original = tool_result(&disabled.requests[1], "cargo-check");
+    let projected = tool_result(&enabled.requests[1], "cargo-check");
+    assert!(original.contains(passing), "{original}");
+    assert!(!projected.contains(passing), "{projected}");
+    for evidence in [
+        "exit_code: 1",
+        "AssertionError: expected sentinel",
+        "tests/test_failure.py:3: AssertionError",
+        "1 failed, 8 passed",
+    ] {
+        assert!(projected.contains(evidence), "{projected}");
+    }
+    assert!(projected.len() < original.len());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("pytest-invocations")).unwrap(),
+        "ran\nran\n"
     );
 }
 

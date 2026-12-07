@@ -1,12 +1,19 @@
 //! Model-facing command projection settings.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::iter::Peekable;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+mod build;
+mod cargo;
+mod diagnostics;
+mod git;
+mod infrastructure;
+mod test;
+
+pub(crate) use cargo::is_compile_progress;
 
 /// Opt in to projection for supported commands.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -21,6 +28,21 @@ pub enum CommandIdentity {
     GitDiff,
     GitStatus,
     GitStatusShort,
+    Pytest,
+    Vitest,
+    Jest,
+    GoTest,
+    TestScript,
+    CargoCheck,
+    CargoClippy,
+    TypeScript,
+    Ruff,
+    Eslint,
+    DockerBuild,
+    Gradle,
+    Maven,
+    KubernetesEvents,
+    TerraformPlan,
 }
 
 impl CommandIdentity {
@@ -31,54 +53,17 @@ impl CommandIdentity {
         // terminate one simple command and introduce a second command.
         if !script
             .bytes()
-            .all(|b| literal_byte(b) || matches!(b, b' ' | b'\t' | b'='))
+            .all(|b| literal_byte(b) || matches!(b, b' ' | b'\t' | b'=' | b':'))
         {
             return None;
         }
-        let mut words = script.split_ascii_whitespace();
-        match (words.next()?, words.next()?) {
-            ("cargo", "test") => {
-                while let Some(arg) = words.next() {
-                    match arg {
-                        "--locked"
-                        | "--offline"
-                        | "--frozen"
-                        | "--workspace"
-                        | "--all-features"
-                        | "--no-default-features"
-                        | "--lib"
-                        | "--bins"
-                        | "--tests"
-                        | "--doc" => {},
-                        "-p" | "--package" | "--test" | "--bin" | "--features" => {
-                            let value = words.next()?;
-                            if value.starts_with('-') || !value.bytes().all(literal_byte) {
-                                return None;
-                            }
-                        },
-                        _ => return None,
-                    }
-                }
-                Some(Self::CargoTest)
-            },
-            ("git", "diff") => match words.next() {
-                None => Some(Self::GitDiff),
-                Some("--cached" | "--staged" | "--no-color") if words.next().is_none() => {
-                    Some(Self::GitDiff)
-                },
-                _ => None,
-            },
-            ("git", "status") => match words.next() {
-                None => Some(Self::GitStatus),
-                Some("--short" | "-s" | "--porcelain" | "--porcelain=v1")
-                    if words.next().is_none() =>
-                {
-                    Some(Self::GitStatusShort)
-                },
-                _ => None,
-            },
-            _ => None,
-        }
+        let words: Vec<_> = script.split_ascii_whitespace().collect();
+        cargo::identify(&words)
+            .or_else(|| git::identify(&words))
+            .or_else(|| test::identify(&words))
+            .or_else(|| diagnostics::identify(&words))
+            .or_else(|| build::identify(&words))
+            .or_else(|| infrastructure::identify(&words))
     }
 }
 
@@ -139,6 +124,7 @@ impl<'a> CapturedOutput<'a> {
             return Some(StreamLines {
                 head: text,
                 tail: "",
+                has_gap: false,
             });
         }
         if !tail.ends_with('\n') {
@@ -151,6 +137,7 @@ impl<'a> CapturedOutput<'a> {
         Some(StreamLines {
             head: Cow::Borrowed(head),
             tail,
+            has_gap: true,
         })
     }
 
@@ -168,6 +155,7 @@ impl<'a> CapturedOutput<'a> {
 struct StreamLines<'a> {
     head: Cow<'a, str>,
     tail: &'a str,
+    has_gap: bool,
 }
 
 impl StreamLines<'_> {
@@ -229,9 +217,6 @@ pub(crate) fn project_with_stderr_progress(
     rendered.push_str("stdout:\n");
 
     if command == CommandIdentity::CargoTest {
-        if !matches!(code, 0 | 101) {
-            return None;
-        }
         // The first complete tail row starts after the discarded boundary
         // fragment. The proof must cover that fragment as well as the gap.
         if !stderr.omitted.is_empty()
@@ -242,120 +227,59 @@ pub(crate) fn project_with_stderr_progress(
         {
             return None;
         }
-        project_cargo(
-            &stdout_lines,
-            code,
-            !stdout.omitted.is_empty(),
-            &mut rendered,
-        )?;
-        rendered.push_str("stderr:\n");
-        project_cargo_stderr(
-            &stderr_lines,
-            code,
-            !stderr.omitted.is_empty(),
-            &mut rendered,
-        )?;
+        cargo::project(&stdout_lines, &stderr_lines, code, &mut rendered)?;
     } else {
-        if code != 0 || stderr.observed_bytes != 0 || !stdout.omitted.is_empty() {
+        // The new packs only classify whole transcripts. Missing output can
+        // contain diagnostics even if the retained rows look like progress.
+        if !stdout.omitted.is_empty() || !stderr.omitted.is_empty() {
             return None;
         }
-        match command {
-            CommandIdentity::GitDiff => project_diff(stdout_lines.iter(), &mut rendered)?,
-            CommandIdentity::GitStatus => project_status(stdout_lines.iter(), &mut rendered)?,
-            CommandIdentity::GitStatusShort => {
-                project_short_status(stdout_lines.iter(), &mut rendered)?;
-            },
-            CommandIdentity::CargoTest => unreachable!(),
-        }
-        rendered.push_str("stderr:\n");
+        project_complete(
+            command,
+            &stdout_lines.head,
+            &stderr_lines.head,
+            code,
+            &mut rendered,
+        )?;
     }
     (rendered.len() <= model_cap && rendered.len() < baseline).then_some(rendered)
 }
 
-#[derive(Default)]
-struct CargoRun<'a> {
-    expected: usize,
-    passed: usize,
-    ignored: usize,
-    failed: BTreeSet<&'a str>,
-    locations: BTreeSet<&'a str>,
-    in_failures: bool,
+fn project_complete(
+    command: CommandIdentity,
+    stdout: &str,
+    stderr: &str,
+    exit_code: i32,
+    out: &mut String,
+) -> Option<()> {
+    let project = match command {
+        CommandIdentity::GitDiff | CommandIdentity::GitStatus | CommandIdentity::GitStatusShort => {
+            git::project
+        },
+        CommandIdentity::Pytest
+        | CommandIdentity::Vitest
+        | CommandIdentity::Jest
+        | CommandIdentity::GoTest
+        | CommandIdentity::TestScript => test::project,
+        CommandIdentity::CargoCheck
+        | CommandIdentity::CargoClippy
+        | CommandIdentity::TypeScript
+        | CommandIdentity::Ruff
+        | CommandIdentity::Eslint => diagnostics::project,
+        CommandIdentity::DockerBuild | CommandIdentity::Gradle | CommandIdentity::Maven => {
+            build::project
+        },
+        CommandIdentity::KubernetesEvents | CommandIdentity::TerraformPlan => {
+            infrastructure::project
+        },
+        CommandIdentity::CargoTest => unreachable!(),
+    };
+    project(command, stdout, stderr, exit_code, out)
 }
 
-impl<'a> CargoRun<'a> {
-    fn line(&mut self, line: &'a str, out: &mut String) -> Option<()> {
-        if line == "failures:" {
-            self.in_failures = true;
-        }
-        if self.in_failures {
-            // libtest prints assertion text on the same pipe as panic traces.
-            // Even a complete short trace can be part of an assertion.
-            if let Some(name) = panic_with_location(line) {
-                self.locations.insert(name);
-            }
-        } else {
-            let (test, outcome) = line.strip_prefix("test ")?.rsplit_once(" ... ")?;
-            if test.trim().is_empty() {
-                return None;
-            }
-            match outcome {
-                "ok" => {
-                    self.passed += 1;
-                    return Some(());
-                },
-                "ignored" => self.ignored += 1,
-                "FAILED" if self.failed.insert(test) => {},
-                _ => return None,
-            }
-        }
-        let _ = writeln!(out, "{line}");
-        Some(())
-    }
-
-    fn finish(&self, summary: &str, has_gap: bool) -> Option<usize> {
-        let (label, counts) = summary.split_once(". ")?;
-        let mut fields = counts.split("; ");
-        let passed = count(fields.next()?, " passed")?;
-        let failed = count(fields.next()?, " failed")?;
-        let ignored = count(fields.next()?, " ignored")?;
-        let measured = count(fields.next()?, " measured")?;
-        count(fields.next()?, " filtered out")?;
-        let remaining = fields
-            .next()?
-            .strip_prefix("finished in ")?
-            .strip_suffix('s')?;
-        let (seconds, fraction) = remaining.split_once('.')?;
-        number(seconds)?;
-        number(fraction)?;
-        if fields.next().is_some()
-            || label != if failed == 0 { "ok" } else { "FAILED" }
-            || passed
-                .checked_add(failed)?
-                .checked_add(ignored)?
-                .checked_add(measured)?
-                != self.expected
-            || failed != self.failed.len()
-            || measured != 0
-            || ignored != self.ignored
-            || if has_gap {
-                self.passed > passed
-            } else {
-                self.passed != passed
-            }
-            || (has_gap && !self.failed.is_subset(&self.locations))
-        {
-            return None;
-        }
-        Some(failed)
-    }
-}
-
-fn panic_with_location(line: &str) -> Option<&str> {
-    let (name, message) = line.strip_prefix("thread '")?.split_once('\'')?;
-    let (_, location) = message.split_once(" panicked at ")?;
-    let (path_and_line, column) = location.trim_end_matches(':').rsplit_once(':')?;
-    let (path, line) = path_and_line.rsplit_once(':')?;
-    (!path.is_empty() && number(line)? > 0 && number(column)? > 0).then_some(name)
+fn write_stderr(out: &mut String, stderr: &str) {
+    out.push_str("stderr:\n");
+    out.push_str(stderr);
 }
 
 fn number(text: &str) -> Option<usize> {
@@ -367,363 +291,6 @@ fn number(text: &str) -> Option<usize> {
 
 fn count(text: &str, suffix: &str) -> Option<usize> {
     number(text.strip_suffix(suffix)?)
-}
-
-fn project_cargo(
-    lines: &StreamLines<'_>,
-    exit_code: i32,
-    has_gap: bool,
-    out: &mut String,
-) -> Option<()> {
-    let mut run: Option<CargoRun<'_>> = None;
-    let mut suites = 0;
-    let mut omitted_rows = 0;
-    let mut failed = 0;
-    let head_lines = if has_gap {
-        lines.head.lines().count()
-    } else {
-        usize::MAX
-    };
-    if has_gap && lines.tail.is_empty() {
-        return None;
-    }
-    for (index, line) in lines.iter().enumerate() {
-        if index == head_lines
-            && !run.as_ref().is_some_and(|current| {
-                current.passed > 0 && current.failed.is_empty() && !current.in_failures
-            })
-        {
-            return None;
-        }
-        if line.is_empty() && !run.as_ref().is_some_and(|current| current.in_failures) {
-            continue;
-        }
-        if failed > 0 {
-            // Cargo exits after the failing test target in supported modes.
-            return None;
-        }
-        if let Some(summary) = line.strip_prefix("test result: ") {
-            let current = run.take()?;
-            failed = current.finish(summary, has_gap)?;
-            omitted_rows += current.passed;
-            suites += 1;
-            let _ = writeln!(out, "{line}");
-        } else if let Some(current) = &mut run {
-            current.line(line, out)?;
-        } else {
-            let expected = line
-                .strip_prefix("running ")?
-                .strip_suffix(" test")
-                .or_else(|| line.strip_prefix("running ")?.strip_suffix(" tests"))?;
-            run = Some(CargoRun {
-                expected: number(expected)?,
-                ..CargoRun::default()
-            });
-            let _ = writeln!(out, "{line}");
-        }
-    }
-    if run.is_some()
-        || suites == 0
-        || (has_gap && suites != 1)
-        || (failed > 0) != (exit_code == 101)
-    {
-        return None;
-    }
-    if omitted_rows > 0 {
-        let _ = writeln!(out, "[{omitted_rows} passing test rows omitted]");
-    }
-    Some(())
-}
-
-fn project_cargo_stderr(
-    lines: &StreamLines<'_>,
-    code: i32,
-    has_gap: bool,
-    out: &mut String,
-) -> Option<()> {
-    if has_gap
-        && (!lines.head.lines().all(is_compile_progress)
-            || !lines.tail.lines().any(|line| {
-                if code == 101 {
-                    line.starts_with("error: test failed")
-                } else {
-                    line.starts_with("    Finished ") || line.starts_with("     Running ")
-                }
-            }))
-    {
-        return None;
-    }
-    let mut in_compile_progress = has_gap || code == 0;
-    let mut omitted = 0;
-    for line in lines.iter() {
-        if in_compile_progress && is_compile_progress(line) {
-            omitted += 1;
-            continue;
-        }
-        in_compile_progress = false;
-        // Cargo and its test runner share stderr. Even the first Finished and
-        // Running rows may be test evidence and must count toward the cap.
-        let _ = writeln!(out, "{line}");
-    }
-    if omitted > 0 {
-        let _ = writeln!(out, "[{omitted} compilation progress rows omitted]");
-    }
-    Some(())
-}
-
-pub(crate) fn is_compile_progress(line: &str) -> bool {
-    line.strip_prefix("   Compiling ")
-        .and_then(|row| row.split_once(" v"))
-        .is_some_and(|(name, version)| {
-            !name.is_empty()
-                && name.bytes().all(literal_byte)
-                && version.starts_with(|ch: char| ch.is_ascii_digit())
-                && version.bytes().all(literal_byte)
-        })
-}
-
-fn project_short_status<'a>(lines: impl Iterator<Item = &'a str>, out: &mut String) -> Option<()> {
-    let mut previous = "";
-    let mut entries = 0;
-    for line in lines {
-        let status = line.get(..2)?;
-        let path = line.get(2..)?.strip_prefix(' ')?;
-        let known = status.bytes().all(|b| b" MTADRCU".contains(&b)) && status != "  ";
-        if path.is_empty() || (!known && !matches!(status, "??" | "!!")) {
-            return None;
-        }
-        if status != previous {
-            let _ = writeln!(out, "XY [{status}]");
-            previous = status;
-        }
-        let _ = writeln!(out, " {path}");
-        entries += 1;
-    }
-    let _ = writeln!(out, "[{entries} status entries]");
-    Some(())
-}
-
-fn project_status<'a>(mut lines: impl Iterator<Item = &'a str>, out: &mut String) -> Option<()> {
-    let branch = lines.next()?;
-    if !branch.starts_with("On branch ") && !branch.starts_with("HEAD detached ") {
-        return None;
-    }
-    let _ = writeln!(out, "{branch}");
-    let mut omitted = 0;
-    let mut recognized = false;
-    let mut untracked = false;
-    for line in lines {
-        match line {
-            "Changes to be committed:"
-            | "Changes not staged for commit:"
-            | "Unmerged paths:"
-            | "Untracked files:"
-            | "nothing to commit, working tree clean" => {
-                recognized = true;
-                untracked = line == "Untracked files:";
-            },
-            "" => continue,
-            _ if status_advice(line) => {
-                omitted += 1;
-                continue;
-            },
-            _ if line.starts_with("Your branch ")
-                || line.starts_with("and have ")
-                || line.starts_with("no changes added to commit")
-                || line.starts_with("nothing added to commit")
-                || (recognized && line.starts_with('\t') && (untracked || line.contains(':'))) => {
-            },
-            _ => return None,
-        }
-        let _ = writeln!(out, "{line}");
-    }
-    if !recognized {
-        return None;
-    }
-    if omitted > 0 {
-        let _ = writeln!(out, "[{omitted} status advice lines omitted]");
-    }
-    Some(())
-}
-
-fn status_advice(line: &str) -> bool {
-    line.starts_with("  (use \"git ")
-        && line.ends_with(')')
-        && [
-            " to unstage)",
-            " to update what will be committed)",
-            " to discard changes in working directory)",
-            " to include in what will be committed)",
-            " to publish your local commits)",
-        ]
-        .iter()
-        .any(|suffix| line.ends_with(suffix))
-}
-
-fn project_diff<'a>(lines: impl Iterator<Item = &'a str>, out: &mut String) -> Option<()> {
-    let mut lines = lines.peekable();
-    while let Some(file) = lines.next() {
-        file.strip_prefix("diff --git ")?.split_once(' ')?;
-        let _ = writeln!(out, "{file}");
-        let complete_without_hunks = project_diff_metadata(&mut lines, out)?;
-        if lines.peek().is_some_and(|line| line.starts_with("--- ")) {
-            let old = lines.next()?;
-            let new = lines.next()?.strip_prefix("+++ ")?;
-            if old == "--- "
-                || new.is_empty()
-                || !lines.peek().is_some_and(|line| line.starts_with("@@ "))
-            {
-                return None;
-            }
-            let _ = writeln!(out, "{old}\n+++ {new}");
-        } else {
-            if !complete_without_hunks {
-                return None;
-            }
-            continue;
-        }
-        while let Some(hunk) = lines.next_if(|line| line.starts_with("@@ ")) {
-            let _ = writeln!(out, "{hunk}");
-            project_hunk(hunk, &mut lines, out)?;
-        }
-    }
-    Some(())
-}
-
-fn project_diff_metadata<'a>(
-    lines: &mut Peekable<impl Iterator<Item = &'a str>>,
-    out: &mut String,
-) -> Option<bool> {
-    let old_mode = diff_header(lines, out, "old mode ");
-    let new_mode = diff_header(lines, out, "new mode ");
-    let added = diff_header(lines, out, "new file mode ");
-    let deleted = diff_header(lines, out, "deleted file mode ");
-    if old_mode.is_some() != new_mode.is_some()
-        || [old_mode, added, deleted].iter().flatten().count() > 1
-        || [old_mode, new_mode, added, deleted]
-            .iter()
-            .flatten()
-            .any(|mode| mode.len() != 6 || !mode.bytes().all(|b| matches!(b, b'0'..=b'7')))
-    {
-        return None;
-    }
-    let similarity = if let Some(similarity) = diff_header(lines, out, "similarity index ") {
-        let similarity = count(similarity, "%")?;
-        let from = diff_header(lines, out, "rename from ")?;
-        let to = diff_header(lines, out, "rename to ")?;
-        if similarity > 100
-            || from.is_empty()
-            || to.is_empty()
-            || added.is_some()
-            || deleted.is_some()
-        {
-            return None;
-        }
-        Some(similarity)
-    } else {
-        None
-    };
-    let index = if let Some(index) = diff_header(lines, out, "index ") {
-        let (old, new) = index.split_ascii_whitespace().next()?.split_once("..")?;
-        if [old, new]
-            .iter()
-            .any(|hash| hash.len() < 4 || !hash.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            return None;
-        }
-        Some((old, new))
-    } else {
-        None
-    };
-    // Without hunks, only mode changes, exact renames and empty
-    // additions/deletions describe complete file sections.
-    Some(match index {
-        None => similarity == Some(100) || (similarity.is_none() && old_mode.is_some()),
-        Some((old, new)) if added.is_some() => empty_file_change(old, new),
-        Some((old, new)) if deleted.is_some() => empty_file_change(new, old),
-        Some(_) => false,
-    })
-}
-
-fn diff_header<'a>(
-    lines: &mut Peekable<impl Iterator<Item = &'a str>>,
-    out: &mut String,
-    prefix: &str,
-) -> Option<&'a str> {
-    let line = lines.next_if(|line| line.starts_with(prefix))?;
-    let _ = writeln!(out, "{line}");
-    line.strip_prefix(prefix)
-}
-
-fn empty_file_change(missing: &str, blob: &str) -> bool {
-    missing.bytes().all(|b| b == b'0')
-        && [
-            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
-            "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813",
-        ]
-        .iter()
-        .any(|empty_blob| empty_blob.starts_with(blob))
-}
-
-fn project_hunk<'a>(
-    hunk: &str,
-    lines: &mut Peekable<impl Iterator<Item = &'a str>>,
-    out: &mut String,
-) -> Option<()> {
-    let (mut old, mut new) = hunk_counts(hunk)?;
-    let mut context = 0;
-    while old > 0 || new > 0 {
-        let line = lines.next()?;
-        match line.as_bytes().first()? {
-            b' ' => {
-                old = old.checked_sub(1)?;
-                new = new.checked_sub(1)?;
-                context += 1;
-            },
-            b'-' | b'+' => {
-                flush_context(out, &mut context);
-                if line.starts_with('-') {
-                    old = old.checked_sub(1)?;
-                } else {
-                    new = new.checked_sub(1)?;
-                }
-                let _ = writeln!(out, "{line}");
-            },
-            _ => return None,
-        }
-        if let Some(marker) = lines.next_if_eq(&"\\ No newline at end of file") {
-            flush_context(out, &mut context);
-            let _ = writeln!(out, "{marker}");
-        }
-    }
-    flush_context(out, &mut context);
-    Some(())
-}
-
-fn flush_context(out: &mut String, context: &mut usize) {
-    if *context > 0 {
-        let _ = writeln!(out, "[{context} context lines omitted]");
-        *context = 0;
-    }
-}
-
-fn hunk_counts(header: &str) -> Option<(usize, usize)> {
-    let (ranges, context) = header.strip_prefix("@@ -")?.split_once(" @@")?;
-    if !context.is_empty() && !context.starts_with(' ') {
-        return None;
-    }
-    let (old, new) = ranges.split_once(" +")?;
-    Some((hunk_count(old)?, hunk_count(new)?))
-}
-
-fn hunk_count(range: &str) -> Option<usize> {
-    if let Some((start, count)) = range.split_once(',') {
-        number(start)?;
-        number(count)
-    } else {
-        number(range)?;
-        Some(1)
-    }
 }
 
 #[cfg(test)]
@@ -744,6 +311,15 @@ mod tests {
     #[rstest]
     #[case("cargo test", CommandIdentity::CargoTest)]
     #[case("cargo\ttest --locked -p orno-core --lib", CommandIdentity::CargoTest)]
+    #[case(
+        "cargo test --locked -p orno-core middleware::command",
+        CommandIdentity::CargoTest
+    )]
+    #[case("git diff -- crates/orno-core/src/lib.rs", CommandIdentity::GitDiff)]
+    #[case(
+        "git diff --cached -- crates/orno-core/src/lib.rs",
+        CommandIdentity::GitDiff
+    )]
     #[case("git diff --cached", CommandIdentity::GitDiff)]
     #[case("git status", CommandIdentity::GitStatus)]
     #[case("git status --porcelain=v1", CommandIdentity::GitStatusShort)]
@@ -768,6 +344,88 @@ mod tests {
     #[case("echo hello")]
     fn declines_ambiguous_or_unsupported_forms(#[case] input: &str) {
         assert_eq!(CommandIdentity::identify(input), None);
+    }
+
+    #[test]
+    fn new_pack_needs_complete_output_and_copies_failure_evidence() {
+        let stdout = b"================= test session starts =================\ncollected 9 items\n\ntests/test_long_passing_filename.py ........ [ 88%]\ntests/test_failure.py F [100%]\n\n======================= FAILURES ======================\nE   AssertionError: keep full evidence\ntests/test_failure.py:3: AssertionError\n================= 1 failed, 8 passed in 0.03s =================\n";
+        let mut captured = complete(stdout);
+        let stderr = complete(b"warning: preserve stderr\n");
+        let projected = project(
+            CommandIdentity::Pytest,
+            &captured,
+            &stderr,
+            Termination::Exit(1),
+            2_000,
+        )
+        .expect("recognized complete pytest output");
+        assert!(projected.contains("tests/test_failure.py:3: AssertionError"));
+        assert!(projected.contains("warning: preserve stderr"));
+        assert!(projected.contains("1 failed, 8 passed"));
+        assert!(!projected.contains("tests/test_long_passing_filename.py"));
+
+        captured.reached_eof = false;
+        assert!(
+            project(
+                CommandIdentity::Pytest,
+                &captured,
+                &stderr,
+                Termination::Exit(1),
+                2_000
+            )
+            .is_none()
+        );
+        assert!(
+            project(
+                CommandIdentity::Pytest,
+                &complete(stdout),
+                &stderr,
+                Termination::Exit(1),
+                projected.len() - 1,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn cargo_failure_projects_proven_stderr_progress_with_complete_stdout() {
+        let stdout = complete(b"running 1 test\ntest suite::failure ... FAILED\n\nfailures:\n\n---- suite::failure stdout ----\nthread 'suite::failure' panicked at test.rs:12:3:\nassertion failed: keep this\n\nfailures:\n    suite::failure\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n");
+        let progress = "   Compiling dependency_with_a_long_name v0.1.0\n";
+        let head = progress.repeat(24);
+        let terminal = "error: test failed, to rerun pass `--lib`\n";
+        let tail = format!("fragment\n{}{terminal}", progress.repeat(8));
+        let gap = head.len()..head.len() + 100;
+        let stderr = CapturedOutput {
+            head: head.as_bytes(),
+            tail: tail.as_bytes(),
+            observed_bytes: gap.end + tail.len(),
+            omitted: gap,
+            reached_eof: true,
+        };
+        assert!(
+            project(
+                CommandIdentity::CargoTest,
+                &stdout,
+                &stderr,
+                Termination::Exit(101),
+                2_000
+            )
+            .is_none()
+        );
+        let projected = project_with_stderr_progress(
+            CommandIdentity::CargoTest,
+            &stdout,
+            ProjectionStderr {
+                capture: &stderr,
+                progress_end: Some(stderr.observed_bytes - terminal.len()),
+            },
+            Termination::Exit(101),
+            2_000,
+        )
+        .expect("capture-time proof applies to stderr independently");
+        assert!(projected.contains("assertion failed: keep this"));
+        assert!(projected.contains(terminal));
+        assert!(projected.contains("[32 compilation progress rows omitted]"));
     }
 
     #[test]
