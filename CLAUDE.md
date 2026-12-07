@@ -37,7 +37,7 @@ cargo machete                                       # unused-dep scan
 cargo nextest run --workspace --all-targets         # faster test runner (optional)
 ```
 
-CI (`.github/workflows/ci.yml`) runs 13 parallel jobs: `fmt`, `clippy`, `docs`, `deny`, `machete`, `typos`, `shellcheck`, `test`, `test-mcp-real`, `coverage`, `build-matrix`, `install-smoke`, and `dogfood`. First-party actions are tag-pinned (`actions/checkout@v6`); third-party actions are pinned to full commit SHAs. Jobs that compile Rust use `Swatinem/rust-cache`; `deny`, `machete`, `typos`, and `shellcheck` do not. Toolchain pinned by `rust-toolchain.toml` (1.95). The `docs` job enforces `RUSTDOCFLAGS="-D warnings"`.
+CI (`.github/workflows/ci.yml`) runs 15 parallel jobs: `fmt`, `clippy`, `docs`, `deny`, `machete`, `typos`, `shellcheck`, `test`, `test-mcp-real`, `test-npm`, `test-python`, `coverage`, `build-matrix`, `install-smoke`, and `dogfood`. First-party actions are tag-pinned (`actions/checkout@v6`); third-party actions are pinned to full commit SHAs. Jobs that compile Rust use `Swatinem/rust-cache`; `deny`, `machete`, `typos`, and `shellcheck` do not. Toolchain pinned by `rust-toolchain.toml` (1.95). The `docs` job enforces `RUSTDOCFLAGS="-D warnings"`.
 
 ## Verification after every change batch
 
