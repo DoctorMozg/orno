@@ -25,6 +25,11 @@ once the first tagged release ships.
 
 - npm Linux packages ship the static musl build and no longer require glibc.
 
+### Security
+
+- Upgrade `serde_json` to 1.0.157 for RUSTSEC-2026-0649 (stack overflow when
+  parsing untrusted input) and the `RawValue`-from-map validation advisory.
+
 ### Fixed
 
 - An agent no longer sends its whole remaining `max_total_tokens` budget as the
