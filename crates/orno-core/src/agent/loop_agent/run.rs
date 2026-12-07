@@ -32,6 +32,10 @@ use super::{LoopAgent, SUBAGENT_PREFIX, wire_name};
 /// sets none.
 const DEFAULT_MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
 
+/// Largest remaining token budget sent as `max_tokens`; providers reject caps
+/// above a model's output limit, which multi-million run budgets exceed.
+const MAX_BUDGET_DERIVED_CAP: u32 = 16_384;
+
 /// `None` for an empty buffer so pipelines that never call `SetState`
 /// keep the same result shape; a poisoned lock also reads as
 /// `None` because a partial buffer would be worse than none.
@@ -320,7 +324,10 @@ impl LoopAgent {
     }
 
     fn build_llm_request(st: &RunState<'_>) -> Result<LlmRequest, AgentError> {
-        let max_tokens = Self::completion_cap(st, None)?;
+        // A large budget is left to the provider's default output cap; it is
+        // still enforced after the response by `charge_usage`.
+        let max_tokens =
+            Self::completion_cap(st, None)?.filter(|cap| *cap <= MAX_BUDGET_DERIVED_CAP);
         Ok(LlmRequest {
             provider: Arc::clone(&st.req.provider),
             model: Arc::clone(&st.req.model),

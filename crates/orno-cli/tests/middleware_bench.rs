@@ -179,8 +179,9 @@ fn seeded_matrix_preserves_evidence_and_boundaries() {
             match mode {
                 Mode::Baseline => {
                     baseline_bytes = bytes;
+                    // A 200k token budget is too large to become the completion cap.
                     for run in &runs {
-                        assert_eq!(run.turns[1].body["max_completion_tokens"], 199_962);
+                        assert!(run.turns[1].body.get("max_completion_tokens").is_none());
                     }
                 },
                 Mode::CommandFilter | Mode::Combined => {

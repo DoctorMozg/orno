@@ -194,7 +194,7 @@ Required fields have no default. Defaults below are what `orno plan` prints.
 | Field                       | Required | Type / values               | Default      | Meaning                                                                 |
 | --------------------------- | -------- | --------------------------- | ------------ | ----------------------------------------------------------------------- |
 | `max_iterations`            | yes      | integer, at least 1         |              | Loop turns for this agent. Per loop, not shared with subagents.         |
-| `max_total_tokens`          | yes      | integer, at least 1         |              | Tokens for this agent and its subagent tree.                            |
+| `max_total_tokens`          | yes      | integer, at least 1         |              | Tokens for this agent and its subagent tree. Sent to the provider as the completion cap (`max_tokens`) only while 16,384 or fewer remain; above that the provider's default output limit applies and the budget is enforced on each response. |
 | `max_tool_calls`            | yes      | integer                     |              | Tool calls across the tree. Must be at least 1 with tools or `output_schema` (`Respond` counts). |
 | `max_subagent_depth`        | yes      | integer                     |              | Delegation levels left below this agent. A `subagent.*` call is allowed while it is at least 1. |
 | `allow_mutations`           | yes      | boolean                     |              | Permits tools with the mutation effect.                                 |
