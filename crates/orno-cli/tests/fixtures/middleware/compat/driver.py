@@ -27,7 +27,7 @@ CALL_ID = "call_fixture_read"
 EMAIL = "fixture-owner@example.invalid"
 WIRE_CANARIES = {"synthetic_email": EMAIL, "non_pii_control": "not-an-email"}
 MAX_REQUEST_BYTES = 262_144
-DRAIN_TIMEOUT_SECONDS = 1
+DRAIN_TIMEOUT_SECONDS = 5
 MAX_CHUNK_FRAMING_BYTES = 65_536
 PRESIDIO_EMAIL = "fixture-owner@example.com"
 EVIDENCE = "fixture-check-ID-17"
@@ -242,11 +242,15 @@ class SyntheticHandler(BaseHTTPRequestHandler):
     def drain_unread_body(self) -> None:
         # Closing over unread body bytes makes the kernel send RST, which can
         # drop the rejection before the client reads it; drain them first.
+        deadline = time.monotonic() + DRAIN_TIMEOUT_SECONDS
         try:
             self.connection.shutdown(socket.SHUT_WR)
-            self.connection.settimeout(DRAIN_TIMEOUT_SECONDS)
             drained = 0
-            while drained <= MAX_REQUEST_BYTES and (block := self.connection.recv(65_536)):
+            while drained <= MAX_REQUEST_BYTES and (left := deadline - time.monotonic()) > 0:
+                self.connection.settimeout(left)
+                block = self.connection.recv(65_536)
+                if not block:
+                    return
                 drained += len(block)
         except OSError:
             # The client already left or stalled; there is nothing left to protect.

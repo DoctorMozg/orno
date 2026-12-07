@@ -54,20 +54,31 @@ def tool_turn(dialect: str, call_id: str, content: object) -> str:
     return json.dumps(body)
 
 
-def framed_post(base_url: str, framing: str, body: bytes, body_delay: float = 0) -> int:
+def connect(base_url: str) -> socket.socket:
     port = int(base_url.rsplit(":", 1)[1])
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as connection:
-        connection.sendall(f"POST {OPENAI_ROUTE} HTTP/1.1\r\nHost: localhost\r\n{framing}\r\n\r\n".encode())
-        time.sleep(body_delay)
+    return socket.create_connection(("127.0.0.1", port), timeout=5)
+
+
+def request_head(framing: str) -> bytes:
+    return f"POST {OPENAI_ROUTE} HTTP/1.1\r\nHost: localhost\r\n{framing}\r\n\r\n".encode()
+
+
+def response_status(connection: socket.socket) -> int:
+    response = HTTPResponse(connection)
+    try:
+        response.begin()
+        response.read()
+        return response.status
+    finally:
+        response.close()
+
+
+def framed_post(base_url: str, framing: str, body: bytes) -> int:
+    with connect(base_url) as connection:
+        connection.sendall(request_head(framing))
         connection.sendall(body)
         connection.shutdown(socket.SHUT_WR)
-        response = HTTPResponse(connection)
-        try:
-            response.begin()
-            response.read()
-            return response.status
-        finally:
-            response.close()
+        return response_status(connection)
 
 
 class EvidenceTests(unittest.TestCase):
@@ -219,7 +230,13 @@ class EvidenceTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             with DRIVER["upstream"]("openai", Path(temporary) / "fixture.txt") as server:
                 ambiguous = "Content-Length: 2\r\nTransfer-Encoding: chunked"
-                self.assertEqual(framed_post(server.url, ambiguous, b"0\r\n\r\n", body_delay=0.2), 400)
+                with connect(server.url) as connection:
+                    connection.sendall(request_head(ambiguous))
+                    # Lets the server reject and close before the body arrives.
+                    time.sleep(0.2)
+                    connection.sendall(b"0\r\n\r\n")
+                    connection.shutdown(socket.SHUT_WR)
+                    self.assertEqual(response_status(connection), 400)
                 self.assertEqual(server.errors, ["unexpected_request_framing"])
                 self.assertEqual(server.requests, [])
 
