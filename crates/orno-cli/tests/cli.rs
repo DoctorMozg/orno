@@ -136,6 +136,7 @@ fn every_example_validates() {
                 ("CI_LOG_URL", "https://ci.example/log"),
                 ("PR_REPO", "/tmp/pr-head"),
                 ("PR_BASE_SHA", "abc123"),
+                ("PR_BODY_FILE", "/dev/null"),
                 ("GH_REPO", "acme/widgets"),
                 ("GOAL", "summarize open issues"),
                 ("REFERENCE", "docs/reference/pipeline-js.md"),
@@ -226,6 +227,7 @@ fn middleware_plan_shows_effective_policy_without_sensitive_rule_values() {
             "request_privacy",
             "context_budget",
             "final_egress",
+            "prompt_cache",
             "cache_telemetry"
         ])
     );
@@ -1201,6 +1203,7 @@ fn middleware_declarations_are_published_in_schema_and_types() {
             recognizers?: PiiRecognizer[];
           } | false;
           cache_telemetry?: Record<string, never> | false;
+          prompt_cache?: { ttl?: "5m" | "1h" } | false;
         }
     "#;
     assert_eq!(

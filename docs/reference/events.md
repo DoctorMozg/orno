@@ -216,7 +216,7 @@ Emitted immediately after a successful transport call.
 }
 ```
 
-`finish_reason` is the provider-normalized value (`stop`, `length`, `tool_calls`, etc.) or `null` when the provider did not return one. `usage` is `null` when the provider did not return token counts. `cost_usd` is the call's cost from the agent's [`price`](pipeline-js.md#agents). The key is absent when the agent has no price or `usage` is `null`.
+`finish_reason` is the provider-normalized value (`stop`, `length`, `tool_calls`, etc.) or `null` when the provider did not return one. `usage` is `null` when the provider did not return token counts. `cost_usd` is the call's cost from the agent's [`price`](pipeline-js.md#agents), with cache reads at `cache_read_usd_per_mtok` when that is set. The key is absent when the agent has no price or `usage` is `null`.
 
 With [`cache_telemetry`](middleware.md#controls) enabled, a supported response can add `reported_usage` to the version `7` envelope. Its fields are `input_tokens`, `output_tokens`, `cache_read_tokens`, and `cache_write_tokens`. An explicit zero is a provider observation. A null is unavailable. The observation is separate from `usage` and `cost_usd`.
 

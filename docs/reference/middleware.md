@@ -1,6 +1,6 @@
 # Middleware
 
-Orno has five built-in middleware controls. Each is off until a pipeline or an
+Orno has six built-in middleware controls. Each is off until a pipeline or an
 agent enables it. Configure them in the value returned by
 [`plan()`](pipeline-js.md#plan) or by the plan callback in either SDK.
 [Python and npm examples](../../examples/sdk-pipelines.md#configure-middleware).
@@ -78,9 +78,10 @@ reports rule counts and masks sensitive settings.
 | --- | --- | --- |
 | `command_filter` | `{}` | Projects recognized [Bash command output](#command-filter-packs) while keeping status and failure evidence. |
 | `compression` | `{}` | Shrinks eligible repeated log lines or repeated items in JSON arrays on the model-facing copy. It preserves unique evidence, call IDs and the event's original safe excerpt. |
-| `context_budget` | `{ window_tokens, completion_reserve, tools? }` | Optionally selects a subset of authorized schemas, reserves completion room, and evicts complete eligible turns. Protected input that cannot fit fails before transport. Token estimates use a byte proxy. |
+| `context_budget` | `{ window_tokens, completion_reserve, tools? }` | Optionally selects a subset of authorized schemas, reserves completion room, and evicts complete eligible turns. Protected input that cannot fit fails before transport. See [Context fitting](#context-fitting) for how tokens are estimated and turns evicted. |
 | `pii` | `{ fields?, recognizers? }` | Applies local redaction or blocking to matched values before disclosure or effects. Incomplete Bash streams are replaced with omission metadata. The complete sibling still follows its own privacy checks. |
 | `cache_telemetry` | `{}` | Includes optional provider cache observations on response events. Existing billing and budget counters keep using their normalized usage and configured prices. |
+| `prompt_cache` | `{ ttl? }` | Asks providers whose prompt cache is opt-in to cache each request's prefix. See [Prompt caching](#prompt-caching). |
 
 The model-visible selection intersects the allowlist. Dispatch still applies the
 agent's tool and effect authorization. Use a positive `completion_reserve`
@@ -106,6 +107,38 @@ For field rules, supply an ID, a JSON pointer, and `action: "redact"` or
 `"luhn"`, or `"regex"`. A regex rule also takes `pattern`. A policy can refuse
 an altered effect target, unsafe argument, or invalid transformed schema. Existing
 credential redaction applies alongside local rules.
+
+## Context fitting
+
+Orno estimates a request at four UTF-8 bytes per token over its
+provider-shaped JSON. Code and JSON often take more tokens than that, so after
+each reply Orno compares its estimate with the input tokens the provider
+reported and scales later estimates for that agent to match. The scale never
+drops below the byte estimate and is capped at four times it. A provider that
+omits usage leaves the byte estimate in place.
+
+When a turn would pass `window_tokens - completion_reserve`, Orno evicts the
+oldest complete turns until the input sits at three quarters of that budget,
+and later turns keep the same cut until they overflow again. Evicting in
+batches keeps the start of the conversation identical across turns, so a
+provider's prefix cache stays valid between evictions. A history summary or
+truncation from `max_message_history_bytes` resets the cut.
+
+## Prompt caching
+
+`prompt_cache: {}` adds a top-level `cache_control` to requests for Anthropic
+models, sent either to the `anthropic` provider or through `openrouter` with an
+`anthropic/` model. The provider places the cache breakpoint at the end of each
+request, so every turn of an agent loop reads the earlier turns from the cache.
+Set `ttl: "1h"` to keep an entry for an hour instead of five minutes. Anthropic
+bills a cache write above the normal input price (1.25 times for `5m` and twice
+that for `1h`), and a cache read at a small fraction of it. An agent that makes
+only one request pays the write without a later read, so turn the control off
+for single-shot agents.
+
+OpenAI and DeepSeek models cache repeated prefixes on their own, and Orno sends
+nothing extra for them or for Ollama. Enable `cache_telemetry` to see cache
+reads and writes on `llm_response_received` events.
 
 ## Command filter packs
 
@@ -135,7 +168,8 @@ also use a proven progress gap.
 Tool privacy precedes command projection. On each model send, Orno selects
 schemas, compresses eligible results, applies request privacy, fits context when
 configured, and checks final egress. Summary and repair sends use the same
-request boundary. Provider cache observations are attached after the response.
+request boundary. The prompt cache request is added to the provider call, and
+provider cache observations are attached after the response.
 
 ## Provider usage limits
 

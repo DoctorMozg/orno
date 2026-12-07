@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::llm::OrnoChatMessage;
+use crate::llm::{OrnoChatMessage, ReasoningPart};
 use crate::middleware::budget::evictable_history_units;
 
 /// Approximate byte cost of one message. Content strings dominate; the
@@ -10,10 +10,13 @@ use crate::middleware::budget::evictable_history_units;
 fn estimated_message_bytes(msg: &OrnoChatMessage) -> usize {
     match msg {
         OrnoChatMessage::User { content } | OrnoChatMessage::Assistant { content } => content.len(),
-        OrnoChatMessage::ToolCalls { calls } => calls
-            .iter()
-            .map(|c| c.fn_name.len() + c.fn_arguments.to_string().len())
-            .sum(),
+        OrnoChatMessage::ToolCalls { calls, reasoning } => {
+            calls
+                .iter()
+                .map(|c| c.fn_name.len() + c.fn_arguments.to_string().len())
+                .sum::<usize>()
+                + reasoning.iter().map(ReasoningPart::byte_len).sum::<usize>()
+        },
         OrnoChatMessage::ToolResult { call_id, content } => call_id.len() + content.len(),
     }
 }
@@ -96,6 +99,7 @@ mod tests {
                     fn_arguments: serde_json::json!({}),
                 })
                 .collect(),
+            reasoning: Vec::new(),
         }
     }
 

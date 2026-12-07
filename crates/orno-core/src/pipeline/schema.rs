@@ -147,22 +147,64 @@ impl fmt::Debug for AgentConfig {
     }
 }
 
-/// Model prices in USD per million tokens. Cache reads are reported inside
-/// the prompt token count, so they are charged at the input price.
+/// Model prices in USD per million tokens. Without a cache-read price,
+/// cached prompt tokens are charged at the input price.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Price {
     pub input_usd_per_mtok: f64,
     pub output_usd_per_mtok: f64,
+    /// Price of prompt tokens served from the provider cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_usd_per_mtok: Option<f64>,
 }
 
 impl Price {
     /// Cost of one call's reported usage.
     #[must_use]
     pub fn cost_usd(self, usage: &Usage) -> f64 {
-        (f64::from(usage.prompt_tokens) * self.input_usd_per_mtok
+        let cached = self.discounted_cache_reads(usage);
+        let fresh = usage.prompt_tokens - cached;
+        let cache_price = self
+            .cache_read_usd_per_mtok
+            .unwrap_or(self.input_usd_per_mtok);
+        (f64::from(fresh) * self.input_usd_per_mtok
+            + f64::from(cached) * cache_price
             + f64::from(usage.completion_tokens) * self.output_usd_per_mtok)
             / 1_000_000.0
+    }
+
+    /// Tokens one call charges against `max_total_tokens`: a cached prompt
+    /// token counts at the ratio of the cache-read price to the input price.
+    #[must_use]
+    pub fn budget_tokens(self, usage: &Usage) -> u64 {
+        let total = u64::from(usage.total_tokens);
+        let cached = self.discounted_cache_reads(usage);
+        let Some(cache_price) = self.cache_read_usd_per_mtok else {
+            return total;
+        };
+        if cached == 0 || self.input_usd_per_mtok <= 0.0 {
+            return total;
+        }
+        let ratio = (cache_price / self.input_usd_per_mtok).min(1.0);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "ratio is in [0, 1], so the product stays within the u32 cache count"
+        )]
+        let weighted = (f64::from(cached) * ratio).ceil() as u64;
+        total - u64::from(cached) + weighted
+    }
+
+    /// Cache reads that get the cache price, never more than the prompt.
+    fn discounted_cache_reads(self, usage: &Usage) -> u32 {
+        if self.cache_read_usd_per_mtok.is_none() {
+            return 0;
+        }
+        usage
+            .cache_read_tokens
+            .unwrap_or(0)
+            .min(usage.prompt_tokens)
     }
 }
 
@@ -490,5 +532,57 @@ mod unknown_field_tests {
             .expect_err("unknown mcp key must fail")
             .to_string();
         assert!(err.contains("cwd"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod price_tests {
+    use super::*;
+    use rstest::rstest;
+
+    const CACHED: Price = Price {
+        input_usd_per_mtok: 10.0,
+        output_usd_per_mtok: 20.0,
+        cache_read_usd_per_mtok: Some(1.0),
+    };
+    const UNCACHED: Price = Price {
+        cache_read_usd_per_mtok: None,
+        ..CACHED
+    };
+
+    /// 100k prompt tokens, 80k of them from cache, and 10k completion tokens.
+    fn usage(cache_read_tokens: Option<u32>) -> Usage {
+        Usage {
+            prompt_tokens: 100_000,
+            completion_tokens: 10_000,
+            total_tokens: 110_000,
+            cache_read_tokens,
+        }
+    }
+
+    #[rstest]
+    #[case::cache_priced(CACHED, Some(80_000), 0.2 + 0.08 + 0.2, 20_000 + 8_000 + 10_000)]
+    #[case::no_cache_price(UNCACHED, Some(80_000), 1.0 + 0.2, 110_000)]
+    #[case::no_cache_reported(CACHED, None, 1.0 + 0.2, 110_000)]
+    fn cache_reads_cost_and_count_at_the_cache_price(
+        #[case] price: Price,
+        #[case] cached: Option<u32>,
+        #[case] cost: f64,
+        #[case] tokens: u64,
+    ) {
+        let usage = usage(cached);
+        assert!(
+            (price.cost_usd(&usage) - cost).abs() < 1e-9,
+            "{}",
+            price.cost_usd(&usage)
+        );
+        assert_eq!(price.budget_tokens(&usage), tokens);
+    }
+
+    #[test]
+    fn a_cache_count_above_the_prompt_is_capped_at_the_prompt() {
+        let usage = usage(Some(500_000));
+        assert_eq!(CACHED.budget_tokens(&usage), 10_000 + 10_000);
+        assert!((CACHED.cost_usd(&usage) - (0.1 + 0.2)).abs() < 1e-9);
     }
 }

@@ -305,6 +305,8 @@ interface SandboxSpec {
 interface Price {
   input_usd_per_mtok: number;
   output_usd_per_mtok: number;
+  /** Price of prompt tokens read from the provider cache; omitted means the input price. */
+  cache_read_usd_per_mtok?: number;
 }
 
 interface AgentPolicy {
@@ -353,6 +355,8 @@ interface MiddlewareConfig {
     recognizers?: PiiRecognizer[];
   } | false;
   cache_telemetry?: Record<string, never> | false;
+  /** Asks Anthropic models to cache each request's prefix; other providers cache on their own. */
+  prompt_cache?: { ttl?: "5m" | "1h" } | false;
 }
 
 interface AgentConfig {

@@ -285,6 +285,7 @@ jobs:
           CI_LOG_URL: https://ci.example.com/log
           PR_REPO: /tmp/pr-head
           PR_BASE_SHA: 0000000000000000000000000000000000000000
+          PR_BODY_FILE: /dev/null
           GH_REPO: acme/widgets
           GOAL: summarize the open issues
           REFERENCE: docs/reference/pipeline-js.md

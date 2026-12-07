@@ -38,7 +38,7 @@ pub use convert::provider_api_key_env;
 use convert::{
     build_client, build_override_client, convert_reported_usage, convert_usage,
     is_transient_genai_error, map_genai_error, orno_msg_to_genai, orno_tool_to_genai,
-    request_headers,
+    reasoning_from_genai, request_headers,
 };
 use effort::EffortResolver;
 use routes::PreparedRoutes;
@@ -236,10 +236,46 @@ impl GenAiTransport {
                 }
             })
             .await;
+        let options = with_prompt_cache(&req, options);
         let target = prepared.map(|routes| routes.completion);
         let response = exec_chat_with_retry(client, &req, &options, target).await?;
         chat_response_to_llm_response(response)
     }
+}
+
+/// Anthropic models cache only when asked. A top-level `cache_control` lets
+/// the API (or `OpenRouter`) move the breakpoint to the end of each request,
+/// so every turn of an agent loop reads the turns before it from cache.
+/// `OpenAI` and `DeepSeek` cache prefixes on their own.
+fn with_prompt_cache(req: &LlmRequest, mut options: ChatOptions) -> ChatOptions {
+    let Some(settings) = req.prompt_cache else {
+        return options;
+    };
+    let model = req.model.trim_start_matches('~');
+    let explicit = match &*req.provider {
+        "anthropic" => true,
+        "openrouter" => model.starts_with("anthropic/"),
+        _ => false,
+    };
+    if !explicit {
+        tracing::debug!(
+            llm.provider = %req.provider,
+            "prompt cache left to the provider's automatic caching",
+        );
+        return options;
+    }
+    let mut cache_control = serde_json::json!({"type": "ephemeral"});
+    if let Some(ttl) = settings.ttl {
+        cache_control["ttl"] = ttl.as_str().into();
+    }
+    // Effort settings may already own the extra body; add to it, don't replace it.
+    match options.extra_body.as_mut() {
+        Some(serde_json::Value::Object(body)) => {
+            body.insert("cache_control".to_string(), cache_control);
+        },
+        _ => options = options.with_extra_body(serde_json::json!({"cache_control": cache_control})),
+    }
+    options
 }
 
 /// Convert a genai reply into orno's response. The tool-call branch keys
@@ -260,6 +296,7 @@ fn chat_response_to_llm_response(mut response: ChatResponse) -> Result<LlmRespon
     if !response.tool_calls().is_empty() {
         // Models often explain a tool call in prose; keep it.
         let content = response.first_text().unwrap_or_default().to_string();
+        let reasoning = reasoning_from_genai(&response);
         let tool_calls = response
             .into_tool_calls()
             .into_iter()
@@ -275,12 +312,13 @@ fn chat_response_to_llm_response(mut response: ChatResponse) -> Result<LlmRespon
             usage,
             reported_usage,
             tool_calls,
+            reasoning,
         });
     }
 
-    let content = response
-        .into_first_text()
-        .ok_or_else(|| LlmError::ParseError("provider returned no text content".to_string()))?;
+    // An empty reply is still billed, so it reaches the loop, which charges
+    // it before deciding whether to correct the model or fail.
+    let content = response.into_first_text().unwrap_or_default();
 
     Ok(LlmResponse {
         content,
@@ -288,6 +326,7 @@ fn chat_response_to_llm_response(mut response: ChatResponse) -> Result<LlmRespon
         usage,
         reported_usage,
         tool_calls: Vec::new(),
+        reasoning: Vec::new(),
     })
 }
 
@@ -676,22 +715,29 @@ mod tests {
     }
 
     #[test]
-    fn empty_response_is_parse_error() {
-        let err =
-            chat_response_to_llm_response(chat_response(genai::chat::MessageContent::default()))
-                .expect_err("no text and no tool calls is unusable");
-        assert!(matches!(err, LlmError::ParseError(_)), "got {err:?}");
+    fn empty_response_reaches_the_loop_with_its_usage() {
+        let mut response = chat_response(genai::chat::MessageContent::default());
+        response.usage.prompt_tokens = Some(40);
+        response.usage.completion_tokens = Some(900);
+        response.stop_reason = Some(StopReason::from("length".to_string()));
+
+        let out = chat_response_to_llm_response(response).expect("empty reply converts");
+
+        assert!(out.content.is_empty());
+        assert!(out.tool_calls.is_empty());
+        assert_eq!(out.finish_reason.as_deref(), Some("length"));
+        assert_eq!(out.usage.map(|u| u.completion_tokens), Some(900));
     }
 
     #[test]
-    fn tool_calls_finish_reason_without_calls_or_text_is_parse_error() {
+    fn tool_calls_finish_reason_without_calls_is_an_empty_reply() {
         // The branch keys off the calls, not `finish_reason`, so a
-        // `tool_calls` stop with nothing to run must not pass as an empty reply.
+        // `tool_calls` stop with nothing to run must not invent a call.
         let mut response = chat_response(genai::chat::MessageContent::default());
         response.stop_reason = Some(StopReason::from("tool_calls".to_string()));
-        let err = chat_response_to_llm_response(response)
-            .expect_err("tool_calls stop with no calls and no text is unusable");
-        assert!(matches!(err, LlmError::ParseError(_)), "got {err:?}");
+        let out = chat_response_to_llm_response(response).expect("empty reply converts");
+        assert!(out.content.is_empty());
+        assert!(out.tool_calls.is_empty());
     }
 
     #[rstest::rstest]
@@ -734,6 +780,7 @@ mod cache_usage_tests {
     const PRICE: Price = Price {
         input_usd_per_mtok: 10.0,
         output_usd_per_mtok: 20.0,
+        cache_read_usd_per_mtok: None,
     };
     const STANDARD_LEGACY: Option<LegacyCounts> = Some((50, 7, 57));
     const MAX_ADAPTER_TOKENS: u32 = 2_147_483_647;
@@ -1206,5 +1253,259 @@ mod cache_usage_tests {
             assert_canaries_absent(&format!("{error}\n{error:?}"), &canaries, "an error");
         }
         assert_usage_and_charge(success, Some((None, Some(7), Some(0), None)), None).await;
+    }
+}
+
+#[cfg(test)]
+mod prompt_cache_tests {
+    use super::*;
+    use crate::middleware::cache::{CacheTtl, PromptCacheSettings};
+    use rstest::rstest;
+    use serde_json::{Value, json};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn answer(provider: &str) -> Value {
+        if provider == "anthropic" {
+            json!({
+                "id": "msg_1", "type": "message", "role": "assistant", "model": "claude",
+                "content": [{"type": "text", "text": "hello"}], "stop_reason": "end_turn",
+                "usage": {"input_tokens": 5, "output_tokens": 2},
+            })
+        } else {
+            json!({
+                "model": "m",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+            })
+        }
+    }
+
+    async fn sent_body(provider: &str, model: &str, cache: Option<PromptCacheSettings>) -> Value {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer(provider)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let secrets = provider_api_key_env(provider)
+            .map(|key| (key.to_string(), "loopback-key".to_string()))
+            .into_iter()
+            .collect();
+        let transport = GenAiTransport::from_providers([provider], &secrets).unwrap();
+        let mut req = LlmRequest::from_prompt(provider, model, "hi");
+        req.prompt_cache = cache;
+        req.endpoint = Some(Arc::new(EndpointOverride {
+            base_url: Some(format!("{}/v1", server.uri())),
+            headers: BTreeMap::new(),
+        }));
+        transport.complete(req).await.expect("mock answers");
+        let seen = server.received_requests().await.unwrap();
+        serde_json::from_slice(&seen[0].body).unwrap()
+    }
+
+    const ON: Option<PromptCacheSettings> = Some(PromptCacheSettings { ttl: None });
+    const HOUR: Option<PromptCacheSettings> = Some(PromptCacheSettings {
+        ttl: Some(CacheTtl::OneHour),
+    });
+
+    #[rstest]
+    #[case::anthropic("anthropic", "claude-sonnet-4-6", ON, Some(json!({"type": "ephemeral"})))]
+    #[case::openrouter_claude("openrouter", "anthropic/claude-sonnet-4.6", HOUR, Some(json!({"type": "ephemeral", "ttl": "1h"})))]
+    #[case::openrouter_alias("openrouter", "~anthropic/claude-sonnet-latest", ON, Some(json!({"type": "ephemeral"})))]
+    #[case::openrouter_automatic("openrouter", "openai/gpt-5", ON, None)]
+    #[case::openai_automatic("openai", "gpt-5", ON, None)]
+    #[case::off("anthropic", "claude-sonnet-4-6", None, None)]
+    #[tokio::test]
+    async fn cache_control_is_sent_only_where_caching_is_opt_in(
+        #[case] provider: &str,
+        #[case] model: &str,
+        #[case] cache: Option<PromptCacheSettings>,
+        #[case] expected: Option<Value>,
+    ) {
+        let body = sent_body(provider, model, cache).await;
+        assert_eq!(body.get("cache_control"), expected.as_ref(), "{body}");
+    }
+
+    #[test]
+    fn cache_control_joins_an_existing_extra_body() {
+        let mut req = LlmRequest::from_prompt("openrouter", "anthropic/claude-opus-4.6", "hi");
+        req.prompt_cache = ON;
+        let options = ChatOptions::default().with_extra_body(json!({"reasoning_effort": "high"}));
+
+        let body = with_prompt_cache(&req, options).extra_body.unwrap();
+
+        assert_eq!(
+            body,
+            json!({"reasoning_effort": "high", "cache_control": {"type": "ephemeral"}})
+        );
+    }
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+    use crate::llm::{OrnoChatMessage, ReasoningPart};
+    use rstest::rstest;
+    use serde_json::{Value, json};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn openai_call(message: &Value) -> Value {
+        json!({
+            "model": "m",
+            "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+        })
+    }
+
+    fn openai_message(extra: &Value) -> Value {
+        let mut message = json!({
+            "role": "assistant", "content": null,
+            "tool_calls": [{"id": "c1", "type": "function",
+                "function": {"name": "Read", "arguments": "{\"path\":\"a\"}"}}],
+        });
+        message
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        message
+    }
+
+    fn anthropic_call() -> Value {
+        json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude",
+            "content": [
+                {"type": "thinking", "thinking": "read it first", "signature": "sig"},
+                {"type": "tool_use", "id": "c1", "name": "Read", "input": {"path": "a"}},
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 5, "output_tokens": 2},
+        })
+    }
+
+    fn plain(provider: &str) -> Value {
+        if provider == "anthropic" {
+            json!({
+                "id": "msg_2", "type": "message", "role": "assistant", "model": "claude",
+                "content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn",
+                "usage": {"input_tokens": 5, "output_tokens": 2},
+            })
+        } else {
+            openai_call(&json!({"role": "assistant", "content": "done"}))
+        }
+    }
+
+    /// Runs a tool-call turn and its follow-up; returns the follow-up's assistant message.
+    async fn replayed_assistant(provider: &str, model: &str, tool_turn: Value) -> Value {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(tool_turn))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(plain(provider)))
+            .mount(&server)
+            .await;
+        let secrets = provider_api_key_env(provider)
+            .map(|key| (key.to_string(), "loopback-key".to_string()))
+            .into_iter()
+            .collect();
+        let transport = GenAiTransport::from_providers([provider], &secrets).unwrap();
+        let mut req = LlmRequest::from_prompt(provider, model, "read a");
+        req.endpoint = Some(Arc::new(EndpointOverride {
+            base_url: Some(format!("{}/v1", server.uri())),
+            headers: BTreeMap::new(),
+        }));
+
+        let first = transport.complete(req.clone()).await.expect("mock answers");
+        req.messages = Arc::new(vec![
+            OrnoChatMessage::ToolCalls {
+                calls: first.tool_calls,
+                reasoning: first.reasoning,
+            },
+            OrnoChatMessage::ToolResult {
+                call_id: "c1".into(),
+                content: "file a".into(),
+            },
+        ]);
+        transport.complete(req).await.expect("mock answers");
+
+        let seen = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&seen[1].body).unwrap();
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .cloned()
+            .unwrap_or_else(|| panic!("no assistant message in {body}"))
+    }
+
+    #[rstest]
+    #[case::deepseek_reasoning_content(
+        "openai", "deepseek-v4",
+        openai_call(&openai_message(&json!({"reasoning_content": "read it first"}))),
+        "/reasoning_content", json!("read it first"),
+    )]
+    #[case::openrouter_reasoning_details(
+        "openrouter", "deepseek/deepseek-v4.1-flash",
+        openai_call(&openai_message(&json!({
+            "reasoning": "read it first",
+            "reasoning_details": [{"type": "reasoning.text", "text": "read it first", "index": 0}],
+        }))),
+        "/reasoning_details", json!([{"type": "reasoning.text", "text": "read it first", "index": 0}]),
+    )]
+    #[case::anthropic_signed_thinking(
+        "anthropic", "claude-sonnet-4-6", anthropic_call(),
+        "/content/0", json!({"type": "thinking", "thinking": "read it first", "signature": "sig"}),
+    )]
+    #[tokio::test]
+    async fn reasoning_goes_back_with_its_tool_calls(
+        #[case] provider: &str,
+        #[case] model: &str,
+        #[case] tool_turn: Value,
+        #[case] pointer: &str,
+        #[case] expected: Value,
+    ) {
+        let assistant = replayed_assistant(provider, model, tool_turn).await;
+        assert_eq!(assistant.pointer(pointer), Some(&expected), "{assistant}");
+    }
+
+    #[tokio::test]
+    async fn a_turn_without_reasoning_sends_none() {
+        let assistant =
+            replayed_assistant("openai", "gpt-5", openai_call(&openai_message(&json!({})))).await;
+        assert!(assistant.get("reasoning_content").is_none(), "{assistant}");
+        assert!(assistant.get("reasoning_details").is_none(), "{assistant}");
+    }
+
+    #[test]
+    fn a_signature_on_text_is_not_replayed_with_calls() {
+        let response = ChatResponse {
+            content: genai::chat::MessageContent::from_parts(vec![
+                genai::chat::ContentPart::ThoughtSignature("text-sig".into()),
+                genai::chat::ContentPart::Text("let me look".into()),
+                genai::chat::ContentPart::ThoughtSignature("call-sig".into()),
+            ]),
+            reasoning_content: None,
+            model_iden: genai::ModelIden::new(genai::adapter::AdapterKind::Gemini, "gemini"),
+            provider_model_iden: genai::ModelIden::new(
+                genai::adapter::AdapterKind::Gemini,
+                "gemini",
+            ),
+            stop_reason: None,
+            usage: genai::chat::Usage::default(),
+            captured_raw_body: None,
+            response_id: None,
+        };
+
+        assert_eq!(
+            reasoning_from_genai(&response),
+            vec![ReasoningPart::Signature {
+                signature: "call-sig".into()
+            }]
+        );
     }
 }

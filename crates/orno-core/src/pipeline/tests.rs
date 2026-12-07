@@ -392,6 +392,16 @@ mod cost {
         value["budget"]["max_cost_usd"] = json!(1.0);
         check(value).expect("priced");
     }
+
+    #[test]
+    fn a_negative_cache_read_price_is_rejected() {
+        let mut cfg = agent(&[]);
+        cfg["price"] = json!({
+            "input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0, "cache_read_usd_per_mtok": -0.1,
+        });
+        let err = rejection(spec(json!({ "a": cfg }), json!({})));
+        assert!(err.contains("cache_read_usd_per_mtok"), "{err}");
+    }
 }
 
 mod output_schema {

@@ -299,7 +299,7 @@ impl LoopAgent {
                 self.apply_privacy(middleware, Payload::Text(call_id), Boundary::Identity)?;
                 self.protect_text(middleware, content)?;
             },
-            OrnoChatMessage::ToolCalls { calls } => {
+            OrnoChatMessage::ToolCalls { calls, .. } => {
                 for call in calls {
                     for text in [&mut call.call_id, &mut call.fn_name] {
                         self.apply_privacy(middleware, Payload::Text(text), Boundary::Identity)?;

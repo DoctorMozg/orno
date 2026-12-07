@@ -10,13 +10,16 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use genai::adapter::AdapterKind;
-use genai::chat::{ChatMessage, Tool, ToolCall as GenAiToolCall, ToolName, ToolResponse};
+use genai::chat::{
+    ChatMessage, ChatResponse, ContentPart, MessageContent, Tool, ToolCall as GenAiToolCall,
+    ToolName, ToolResponse,
+};
 use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use genai::{Client, ModelIden, ServiceTarget};
 use serde_json::Value;
 
 use crate::error::LlmError;
-use crate::llm::{KNOWN_PROVIDERS, OrnoChatMessage, OrnoChatTool, Usage};
+use crate::llm::{KNOWN_PROVIDERS, OrnoChatMessage, OrnoChatTool, ReasoningPart, Usage};
 use crate::middleware::cache::ReportedUsage;
 
 /// Providers known in v0.1. Kept explicit so a typo in an agent config
@@ -459,10 +462,16 @@ pub(super) fn convert_usage(u: &genai::chat::Usage) -> Option<Usage> {
     if prompt == 0 && completion == 0 && total == 0 {
         return None;
     }
+    let cache_read = u
+        .prompt_tokens_details
+        .as_ref()
+        .map(|details| nonneg(details.cached_tokens))
+        .filter(|&cached| cached > 0);
     Some(Usage {
         prompt_tokens: prompt,
         completion_tokens: completion,
         total_tokens: total,
+        cache_read_tokens: cache_read,
     })
 }
 
@@ -517,26 +526,88 @@ pub(super) fn convert_reported_usage(adapter: AdapterKind, body: &Value) -> Opti
     (usage != ReportedUsage::default()).then_some(usage)
 }
 
+/// Reasoning a tool-call reply carries, in the order the provider sent it.
+pub(super) fn reasoning_from_genai(response: &ChatResponse) -> Vec<ReasoningPart> {
+    let parts = response.content.parts();
+    let mut reasoning = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        match part {
+            ContentPart::ReasoningContent(text) => {
+                reasoning.push(ReasoningPart::Text { text: text.clone() });
+            },
+            // A signature leading a text part signs that text, which a
+            // tool-call turn does not replay.
+            ContentPart::ThoughtSignature(signature)
+                if !matches!(parts.get(i + 1), Some(ContentPart::Text(_))) =>
+            {
+                reasoning.push(ReasoningPart::Signature {
+                    signature: signature.clone(),
+                });
+            },
+            ContentPart::Custom(custom) if is_reasoning_block(&custom.data) => {
+                reasoning.push(ReasoningPart::Block {
+                    data: custom.data.clone(),
+                });
+            },
+            _ => {},
+        }
+    }
+    // OpenAI-compatible providers return the plaintext beside the content.
+    let has_text = reasoning
+        .iter()
+        .any(|p| matches!(p, ReasoningPart::Text { .. }));
+    if let Some(text) = response
+        .reasoning_content
+        .as_ref()
+        .filter(|t| !has_text && !t.is_empty())
+    {
+        reasoning.push(ReasoningPart::Text { text: text.clone() });
+    }
+    reasoning
+}
+
+/// `reasoning_details` entries and `thinking` or `redacted_thinking`
+/// blocks, as genai keeps them in custom parts.
+fn is_reasoning_block(data: &Value) -> bool {
+    data.get("type").and_then(Value::as_str).is_some_and(|typ| {
+        typ.starts_with("reasoning.") || matches!(typ, "thinking" | "redacted_thinking")
+    })
+}
+
+fn reasoning_to_genai(part: &ReasoningPart) -> ContentPart {
+    match part {
+        ReasoningPart::Text { text } => ContentPart::ReasoningContent(text.clone()),
+        ReasoningPart::Signature { signature } => ContentPart::ThoughtSignature(signature.clone()),
+        ReasoningPart::Block { data } => ContentPart::from_custom(data.clone(), None),
+    }
+}
+
 /// Translate an orno-owned message variant into the genai counterpart.
 /// Kept private so `genai::ChatMessage` never appears in a public
-/// signature. `ToolCalls` collapses to a single assistant turn via
-/// `ChatMessage::from(Vec<ToolCall>)`; `ToolResult` becomes a `Tool`-role
+/// signature. `ToolCalls` collapses to a single assistant turn of its
+/// reasoning and calls; `ToolResult` becomes a `Tool`-role
 /// message carrying a `ToolResponse`.
 pub(super) fn orno_msg_to_genai(msg: &OrnoChatMessage) -> ChatMessage {
     match msg {
         OrnoChatMessage::User { content } => ChatMessage::user(content.clone()),
         OrnoChatMessage::Assistant { content } => ChatMessage::assistant(content.clone()),
-        OrnoChatMessage::ToolCalls { calls } => {
-            let genai_calls: Vec<GenAiToolCall> = calls
-                .iter()
-                .map(|c| GenAiToolCall {
+        OrnoChatMessage::ToolCalls { calls, reasoning } => {
+            let genai_calls = calls.iter().map(|c| {
+                ContentPart::ToolCall(GenAiToolCall {
                     call_id: c.call_id.clone(),
                     fn_name: c.fn_name.clone(),
                     fn_arguments: c.fn_arguments.clone(),
                     thought_signatures: None,
                 })
+            });
+            // Reasoning leads the calls, the order providers produced it in;
+            // each genai adapter drops what its provider does not accept.
+            let parts: Vec<ContentPart> = reasoning
+                .iter()
+                .map(reasoning_to_genai)
+                .chain(genai_calls)
                 .collect();
-            ChatMessage::from(genai_calls)
+            ChatMessage::assistant(MessageContent::from_parts(parts))
         },
         OrnoChatMessage::ToolResult { call_id, content } => {
             ChatMessage::from(ToolResponse::new(call_id.clone(), content.clone()))
@@ -877,6 +948,21 @@ mod tests {
         assert_eq!(out.prompt_tokens, 10);
         assert_eq!(out.completion_tokens, 0);
         assert_eq!(out.total_tokens, 0);
+    }
+
+    #[test]
+    fn convert_usage_carries_cached_prompt_tokens() {
+        let u = genai::chat::Usage {
+            prompt_tokens: Some(100),
+            completion_tokens: Some(5),
+            total_tokens: Some(105),
+            prompt_tokens_details: Some(genai::chat::PromptTokensDetails {
+                cached_tokens: Some(80),
+                ..Default::default()
+            }),
+            completion_tokens_details: None,
+        };
+        assert_eq!(convert_usage(&u).unwrap().cache_read_tokens, Some(80));
     }
 
     #[test]

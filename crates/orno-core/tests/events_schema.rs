@@ -171,6 +171,7 @@ fn events() -> Vec<Event> {
                 prompt_tokens: 1,
                 completion_tokens: 2,
                 total_tokens: 3,
+                cache_read_tokens: None,
             }),
             reported_usage: Some(ReportedUsage {
                 input_tokens: Some(1),

@@ -705,7 +705,8 @@ mod tests {
         let mut input = minimal();
         input["middleware"] = json!({
             "context_budget": { "window_tokens": 8192, "completion_reserve": 512, "tools": ["subagent.child"] },
-            "compression": {}, "cache_telemetry": {}, "command_filter": false
+            "compression": {}, "cache_telemetry": {}, "command_filter": false,
+            "prompt_cache": { "ttl": "1h" }
         });
         let mut parent = agent();
         parent["allowed_tools"] = json!(["subagent.child"]);
@@ -713,7 +714,7 @@ mod tests {
         parent["policy"]["max_subagent_depth"] = json!(1);
         parent["middleware"] = json!({
             "context_budget": { "window_tokens": 4096, "completion_reserve": 256 },
-            "compression": false, "command_filter": {}
+            "compression": false, "command_filter": {}, "prompt_cache": false
         });
         input["agents"] = json!({ "parent": parent, "child": agent() });
         let spec = parse(input).expect("valid");
@@ -722,6 +723,11 @@ mod tests {
         assert!(parent.command_filter.is_some() && child.command_filter.is_none());
         assert!(parent.compression.is_none() && child.compression.is_some());
         assert!(parent.cache_telemetry.is_some() && child.cache_telemetry.is_some());
+        assert!(parent.prompt_cache.is_none());
+        assert_eq!(
+            child.prompt_cache.and_then(|cache| cache.ttl),
+            Some(crate::middleware::cache::CacheTtl::OneHour)
+        );
         assert!(spec.resolved_middleware("missing").is_none());
         let parent_budget = parent.context_budget.unwrap();
         assert_eq!(parent_budget.window_tokens, 4096);
@@ -741,6 +747,8 @@ mod tests {
     #[case(json!({"unknown_plugin": {}}), "middleware")]
     #[case(json!({"cache_telemetry": true}), "middleware.cache_telemetry")]
     #[case(json!({"compression": null}), "middleware.compression")]
+    #[case(json!({"prompt_cache": {"ttl": "2h"}}), "middleware.prompt_cache")]
+    #[case(json!({"prompt_cache": {"ttl": null}}), "middleware.prompt_cache")]
     #[case(json!({"command_filter": {"unknown_option": true}}), "middleware.command_filter")]
     #[case(json!({"context_budget": {"window_tokens": 1024, "completion_reserve": 0}}), "completion_reserve")]
     #[case(json!({"context_budget": {"window_tokens": 1024, "completion_reserve": 1024}}), "completion_reserve")]
