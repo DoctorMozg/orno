@@ -28,8 +28,8 @@ export const secrets = ["OPENROUTER_API_KEY"];
 // strongest model under the price cap; the blind wave spans three families so
 // a single model's blind spots don't decide what counts as a blind spot.
 // Prices are OpenRouter list prices in USD per million tokens (input, output)
-// from its models API on 2026-12-07. orno 2.2.0 charges cache reads at the
-// input price, so reported cost errs high.
+// from its models API on 2026-12-07. No `cache_read_usd_per_mtok` is set, so
+// orno charges cache reads at the input price and reported cost errs high.
 const MODELS = {
   deepseek: { model: "deepseek/deepseek-v4.1-flash", price: [0.05, 0.48] },
   glm: { model: "z-ai/glm-5.4", price: [1.4, 4.4] },
@@ -40,7 +40,7 @@ const BLIND_MODELS = ["glm", "gemini", "deepseek"];
 // Gemini's MEDIUM wrote about 31k reasoning tokens per blind review.
 const BLIND_EFFORT = { gemini: "LOW" };
 // DeepSeek's thinking mode refuses a tool turn without its earlier reasoning.
-// orno sends it back from 2.3.0 on; the dogfood pin is still 2.2.0.
+// orno sends it back from 2.3.0 on, the pinned version; NONE stays until a run confirms it.
 const EXPLORER_EFFORT = { deepseek: "NONE" };
 const MAX_QUESTIONS = 8;
 // Agents that explore the repository. The prompts state a smaller budget than
@@ -48,8 +48,8 @@ const MAX_QUESTIONS = 8;
 // 30 stated five of six lenses ran into the cap before answering.
 const EXPLORE_TOOL_CALLS = 30;
 const STATED_TOOL_CALLS = 22;
-// Every turn re-sends the whole history and orno 2.2.0 counts cached tokens at
-// full weight, so ~25 turns of a ~130k-token prompt need room for ~3.5M.
+// Every turn re-sends the whole history and orno counts cached tokens at
+// full weight without a cache-read price, so ~25 turns of a ~130k-token prompt need room for ~3.5M.
 const EXPLORE_TOKENS = 4000000;
 // Diffs above this are cut so ten agents don't each pay for a huge prompt;
 // the lenses can still Read what the cut leaves out.
