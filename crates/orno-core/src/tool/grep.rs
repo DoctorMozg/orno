@@ -1,8 +1,10 @@
 //! `Grep` tool — regex search over file contents. Read-only effect.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::ops::ControlFlow;
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -10,13 +12,17 @@ use regex::bytes::{Regex, RegexBuilder};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::mpsc;
 use tracing::{debug, instrument};
 
 use super::fs_util::{MAX_FILE_BYTES, open_nofollow, run_blocking};
 use super::path_guard::jail_path;
 use super::search_util::{PathMatcher, canonical_primary_root, display_path, walk_files};
-use super::{ToolEffect, ToolHandler, ToolInvocation};
+use super::{ToolEffect, ToolHandler, ToolInvocation, protect_jail_diagnostic};
 use crate::error::ToolError;
+use crate::events::Redactor;
+use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 
 const DEFAULT_MAX_RESULTS: u32 = 200;
 const HARD_MAX_RESULTS: u32 = 2000;
@@ -83,20 +89,89 @@ impl ToolHandler for GrepHandler {
             .transpose()?;
         let limit = effective_limit(max_results)?;
 
-        let search_root = jail_path(inv.roots, path.as_deref().unwrap_or(".")).await?;
-        let primary_root = canonical_primary_root("Grep", inv.roots)?;
-        debug!(search.root = %search_root.display(), search.limit = limit, "grep started");
+        let pii = inv.pii_policy();
+        let safe_error = |error| {
+            if pii.is_some() {
+                protect_jail_diagnostic(&inv, error)
+            } else {
+                error
+            }
+        };
+        let search_root = jail_path(inv.roots, path.as_deref().unwrap_or("."))
+            .await
+            .map_err(safe_error)?;
+        let primary_root =
+            canonical_primary_root("Grep", inv.roots).map_err(|error| match error {
+                ToolError::Recoverable { name, kind, .. } if pii.is_some() => {
+                    ToolError::Recoverable {
+                        name,
+                        kind,
+                        message: "Grep could not resolve the primary search root".into(),
+                    }
+                },
+                other => safe_error(other),
+            })?;
+        let Some(middleware) = pii else {
+            debug!(search.root = %search_root.display(), search.limit = limit, "grep started");
+            return run_blocking("Grep", move || {
+                let mut out = String::new();
+                let truncated = search(
+                    &regex,
+                    matcher.as_ref(),
+                    [&search_root, &primary_root],
+                    limit,
+                    |path, line, bytes| {
+                        let text = clip_line(String::from_utf8_lossy(bytes));
+                        let _ = writeln!(out, "{path}:{line}:{text}");
+                        true
+                    },
+                );
+                Ok(finish_search(out, truncated, limit))
+            })
+            .await;
+        };
 
-        run_blocking("Grep", move || {
-            Ok(search(
-                &regex,
-                matcher.as_ref(),
-                &search_root,
-                &primary_root,
-                limit,
-            ))
-        })
-        .await
+        debug!(search.limit = limit, "grep started");
+        // Keep complete matches bounded in flight while the caller borrows the redactor.
+        let (matches, mut received) = mpsc::channel(1);
+        let scan = run_blocking("Grep", move || {
+            // The shared walker and no-follow opener can log unchecked paths.
+            let truncated = tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                search(
+                    &regex,
+                    matcher.as_ref(),
+                    [&search_root, &primary_root],
+                    limit,
+                    |path, line, bytes| {
+                        matches
+                            .blocking_send(SearchHit {
+                                path: path.to_owned(),
+                                line,
+                                text: String::from_utf8_lossy(bytes).into_owned(),
+                            })
+                            .is_ok()
+                    },
+                )
+            });
+            Ok(truncated)
+        });
+        let render = async {
+            let mut out = String::new();
+            while let Some(SearchHit {
+                mut path,
+                line,
+                mut text,
+            }) = received.recv().await
+            {
+                protect_match(&mut path, middleware, inv.redactor)?;
+                protect_match(&mut text, middleware, inv.redactor)?;
+                let text = clip_line(Cow::Owned(text));
+                let _ = writeln!(out, "{path}:{line}:{text}");
+            }
+            Ok(out)
+        };
+        let (truncated, out) = tokio::try_join!(scan, render)?;
+        Ok(finish_search(out, truncated, limit))
     }
 }
 
@@ -125,51 +200,80 @@ fn effective_limit(requested: Option<u32>) -> Result<usize, ToolError> {
     }
 }
 
+struct SearchHit {
+    path: String,
+    line: usize,
+    text: String,
+}
+
+fn protect_match(
+    text: &mut String,
+    middleware: &ResolvedMiddleware,
+    redactor: Option<&Redactor>,
+) -> Result<(), ToolError> {
+    let decision = privacy::apply(Payload::Text(text), Boundary::Content, middleware, redactor);
+    if matches!(decision.disposition, Disposition::Blocked(_)) {
+        return Err(ToolError::PrivacyBlocked { decision });
+    }
+    Ok(())
+}
+
 fn search(
     regex: &Regex,
     matcher: Option<&PathMatcher>,
-    search_root: &Path,
-    primary_root: &Path,
+    [search_root, primary_root]: [&Path; 2],
     limit: usize,
-) -> String {
-    let mut out = String::new();
-    let mut found = 0usize;
+    mut emit: impl FnMut(&str, usize, &[u8]) -> bool,
+) -> bool {
+    let mut found = 0;
 
     for file in walk_files(search_root) {
         if matcher.is_some_and(|m| !m.is_match(search_root, &file)) {
             continue;
         }
-        let shown = display_path(&file, primary_root);
-        // One match past the limit proves the output is truncated.
-        for (line_no, text) in matching_lines(regex, &file, limit + 1 - found) {
+        let mut path = None;
+        let on_match = |line, bytes: &[u8]| {
+            // One match past the limit proves the output is truncated.
             if found == limit {
-                let _ = writeln!(
-                    out,
-                    "[truncated: showing first {limit} matches; narrow `pattern`, `path` or `glob`]"
-                );
-                return out;
+                return ControlFlow::Break(true);
             }
-            let _ = writeln!(out, "{shown}:{line_no}:{text}");
+            let path = path.get_or_insert_with(|| display_path(&file, primary_root));
+            if !emit(path, line, bytes) {
+                return ControlFlow::Break(false);
+            }
             found += 1;
+            ControlFlow::Continue(())
+        };
+        if let ControlFlow::Break(truncated) = matching_lines(regex, &file, on_match) {
+            return truncated;
         }
     }
+    false
+}
 
-    if found == 0 {
-        return "No matches found.".to_string();
+fn finish_search(mut out: String, truncated: bool, limit: usize) -> String {
+    if truncated {
+        let _ = writeln!(
+            out,
+            "[truncated: showing first {limit} matches; narrow `pattern`, `path` or `glob`]"
+        );
+    } else if out.is_empty() {
+        out.push_str("No matches found.");
     }
     out
 }
 
-/// Up to `room` matching `(line_number, text)` pairs from one file; empty
-/// for unreadable, oversized or binary files.
-fn matching_lines(regex: &Regex, file: &Path, room: usize) -> Vec<(usize, String)> {
-    let mut hits = Vec::new();
+fn matching_lines(
+    regex: &Regex,
+    file: &Path,
+    mut on_match: impl FnMut(usize, &[u8]) -> ControlFlow<bool>,
+) -> ControlFlow<bool> {
     let Some(mut reader) = open_text_candidate(file) else {
-        return hits;
+        return ControlFlow::Continue(());
     };
     let mut buf = Vec::new();
     let mut line_no = 0usize;
-    while hits.len() < room {
+    loop {
         buf.clear();
         match reader.read_until(b'\n', &mut buf) {
             Ok(0) => break,
@@ -187,10 +291,10 @@ fn matching_lines(regex: &Regex, file: &Path, room: usize) -> Vec<(usize, String
         let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if regex.is_match(line) {
-            hits.push((line_no, clip_line(line)));
+            on_match(line_no, line)?;
         }
     }
-    hits
+    ControlFlow::Continue(())
 }
 
 /// Reader positioned at the start of a file worth scanning, or `None` when
@@ -227,16 +331,15 @@ fn open_text_candidate(file: &Path) -> Option<BufReader<File>> {
     }
 }
 
-fn clip_line(line: &[u8]) -> String {
-    let text = String::from_utf8_lossy(line);
+fn clip_line(text: Cow<'_, str>) -> Cow<'_, str> {
     if text.len() <= MAX_LINE_BYTES {
-        return text.into_owned();
+        return text;
     }
     let cut = (0..=MAX_LINE_BYTES)
         .rev()
         .find(|i| text.is_char_boundary(*i))
         .unwrap_or(0);
-    format!("{}... [line truncated]", &text[..cut])
+    Cow::Owned(format!("{}... [line truncated]", &text[..cut]))
 }
 
 #[cfg(test)]
@@ -248,6 +351,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::error::RecoverableKind;
+    use crate::middleware::MiddlewareConfig;
     use crate::tool::search_util::fixtures::{roots_of, sample_tree};
 
     #[fixture]
@@ -259,6 +364,27 @@ mod tests {
         GrepHandler
             .invoke(ToolInvocation::for_test_with_roots("call-1", roots), args)
             .await
+    }
+
+    #[tokio::test]
+    async fn missing_primary_root_uses_safe_metadata_under_privacy() {
+        let home = TempDir::new().unwrap();
+        let other = TempDir::new().unwrap();
+        let private = "missing-root@example.test";
+        let roots = [home.path().join(private), other.path().to_path_buf()];
+        let policy: MiddlewareConfig = serde_json::from_value(json!({"pii":{}})).unwrap();
+        let policy = policy.resolve(None);
+        for middleware in [None, Some(&policy)] {
+            let mut inv = ToolInvocation::for_test_with_roots("root-check", &roots);
+            inv.middleware = middleware;
+            let args = json!({"path": other.path(), "pattern": "needle"});
+            let error = GrepHandler.invoke(inv, args).await.unwrap_err();
+            let ToolError::Recoverable { kind, message, .. } = error else {
+                panic!("expected recoverable error: {error:?}");
+            };
+            assert_eq!(kind, RecoverableKind::NotFound);
+            assert_eq!(message.contains(private), middleware.is_none());
+        }
     }
 
     #[rstest]

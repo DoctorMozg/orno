@@ -622,21 +622,34 @@ impl LoopAgent {
             });
         };
         let middleware = &st.req.middleware;
-        let verdict = contract.judge(&tool_call.fn_arguments);
-        match verdict {
-            Verdict::Accepted => {
-                let mut call = tool_call.clone();
-                let mut decision = self.apply_privacy(
-                    middleware,
-                    Payload::Json(&mut call.fn_arguments),
-                    Boundary::Content,
-                )?;
+        let mut call = tool_call.clone();
+        let verdict = if let Some(settings) = &middleware.pii {
+            let mut decision = self.apply_privacy(
+                middleware,
+                Payload::Json(&mut call.fn_arguments),
+                Boundary::Content,
+            )?;
+            let original_valid = contract.is_valid(&tool_call.fn_arguments);
+            if original_valid {
                 if decision.disposition == Disposition::Redacted
-                    && contract.judge(&call.fn_arguments) != Verdict::Accepted
+                    && !contract.is_valid(&call.fn_arguments)
                 {
                     decision.disposition = Disposition::Blocked(BlockReason::Schema);
                     return Err(AgentError::PrivacyBlocked { decision });
                 }
+                Verdict::Accepted
+            } else if !settings.fields.is_empty() || decision.disposition == Disposition::Redacted {
+                // A rewrite can change which constraints fail. Diagnose the original
+                // submission using the schema's paths without formatting its values.
+                contract.reject_protected(&tool_call.fn_arguments)
+            } else {
+                contract.judge(&call.fn_arguments)
+            }
+        } else {
+            contract.judge(&call.fn_arguments)
+        };
+        match verdict {
+            Verdict::Accepted => {
                 self.record_tool_call(st, &call, &call.fn_arguments.to_string())
                     .await;
                 Ok(Dispatched::Responded(call.fn_arguments))
@@ -648,12 +661,6 @@ impl LoopAgent {
                 );
                 let mut feedback = invalid_args_feedback(&errors);
                 self.protect_text(middleware, &mut feedback)?;
-                let mut call = tool_call.clone();
-                self.apply_privacy(
-                    middleware,
-                    Payload::Json(&mut call.fn_arguments),
-                    Boundary::Content,
-                )?;
                 self.config.redactor.redact_json(&mut call.fn_arguments);
                 Ok(Dispatched::Continue(ToolFeedback {
                     call,

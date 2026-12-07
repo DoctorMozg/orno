@@ -22,7 +22,7 @@ use crate::error::{McpError, RecoverableKind, ToolError};
 use crate::events::redactor::Keep;
 use crate::events::{Event, EventSink, Redactor};
 use crate::execution::render_error_chain;
-use crate::mcp::{McpClient, McpToolCallResult, McpToolReply};
+use crate::mcp::{McpClient, McpToolCallResult, McpToolReply, protocol_error};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
 
@@ -209,7 +209,20 @@ impl McpToolHandler {
             } => {
                 protect(server);
                 protect(tool);
-                protect_source(source);
+                if let Some(rejection) = protocol_error(source.as_ref()) {
+                    let reply = McpToolReply {
+                        ok: false,
+                        text_blocks: vec![format!(
+                            "Mcp error: {}: {}",
+                            rejection.code, rejection.message
+                        )],
+                        structured_content: rejection.data.cloned(),
+                    };
+                    let diagnostic = self.protect_reply(reply, middleware)?.content;
+                    *source = Box::new(std::io::Error::other(diagnostic));
+                } else {
+                    protect_source(source);
+                }
             },
             McpError::ToolError {
                 server,

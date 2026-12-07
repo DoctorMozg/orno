@@ -27,11 +27,12 @@ use serde_json::{Value, json};
 use tracing::{debug, instrument, warn};
 
 use super::{ToolEffect, ToolHandler, ToolInvocation};
-use crate::agent::{Agent, AgentRequest, LoopAgent};
-use crate::error::ToolError;
+use crate::agent::output_schema::OutputSchema;
+use crate::agent::{Agent, AgentOutput, AgentRequest, LoopAgent};
+use crate::error::{AgentError, ToolError};
 use crate::events::{Event, EventSink};
 use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
+use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::pipeline::{AgentConfig, AgentPolicy};
 
 #[derive(Clone)]
@@ -121,6 +122,59 @@ impl SubagentHandler {
         self
     }
 
+    fn parent_feedback(
+        &self,
+        inv: &ToolInvocation<'_>,
+        output: AgentOutput,
+        model_cap: usize,
+    ) -> Result<String, ToolError> {
+        let (Some(middleware), Some(mut value)) = (inv.pii_policy(), output.json) else {
+            return Ok(output.content);
+        };
+        let mut decision = privacy::apply(
+            Payload::Json(&mut value),
+            Boundary::Content,
+            middleware,
+            inv.redactor,
+        );
+        if decision.disposition == Disposition::Redacted {
+            let valid = self
+                .child_config
+                .output_schema
+                .as_ref()
+                .and_then(|schema| OutputSchema::compile(schema).ok())
+                .is_some_and(|schema| schema.is_valid(&value));
+            if !valid {
+                decision.disposition = Disposition::Blocked(BlockReason::Schema);
+            }
+        }
+        if matches!(decision.disposition, Disposition::Blocked(_)) {
+            return Err(ToolError::PrivacyBlocked { decision });
+        }
+
+        let mut content = value.to_string();
+        // A recognizer can also match the serialized form. A text rewrite
+        // at this point could change the shape or invalidate the schema.
+        let decision = privacy::apply(
+            Payload::Text(&mut content),
+            Boundary::Identity,
+            middleware,
+            inv.redactor,
+        );
+        if matches!(decision.disposition, Disposition::Blocked(_)) {
+            return Err(ToolError::PrivacyBlocked { decision });
+        }
+        if content.len() > model_cap {
+            return Err(ToolError::PrivacyBlocked {
+                decision: Decision {
+                    disposition: Disposition::Blocked(BlockReason::Limit),
+                    rules: Vec::new(),
+                },
+            });
+        }
+        Ok(content)
+    }
+
     /// Refuse a child whose roots are not inside the calling parent's. Spec
     /// validation checks this too; this guards a spec built in code.
     fn check_child_roots(&self, inv: &ToolInvocation<'_>) -> Result<(), ToolError> {
@@ -181,7 +235,12 @@ impl ToolHandler for SubagentHandler {
         self.declared_effect
     }
 
+    async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
+        self.invoke_bounded(inv, args, usize::MAX).await
+    }
+
     #[instrument(
+        name = "invoke",
         skip(self, args),
         fields(
             tool.name = %self.tool_name,
@@ -190,7 +249,12 @@ impl ToolHandler for SubagentHandler {
             tool.call_id = %inv.call_id,
         ),
     )]
-    async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
+    async fn invoke_bounded(
+        &self,
+        inv: ToolInvocation<'_>,
+        args: Value,
+        model_cap: usize,
+    ) -> Result<String, ToolError> {
         let prompt = args
             .get("prompt")
             .and_then(Value::as_str)
@@ -263,10 +327,22 @@ impl ToolHandler for SubagentHandler {
                         total_tokens: output.total_tokens,
                     })
                     .await;
-                Ok(output.content)
+                self.parent_feedback(&inv, output, model_cap)
             },
             Err(err) => {
-                let mut rendered = format!("{err:#}");
+                let has_field_rules = inv
+                    .middleware
+                    .and_then(|policy| policy.pii.as_ref())
+                    .is_some_and(|settings| !settings.fields.is_empty());
+                let mut rendered = match &err {
+                    AgentError::OutputSchemaViolation { errors } if has_field_rules => {
+                        format!(
+                            "agent output did not match output_schema ({} reported violations)",
+                            errors.len()
+                        )
+                    },
+                    _ => format!("{err:#}"),
+                };
                 // This event belongs to the caller, including when the child opts out.
                 if let Some(middleware) = inv.middleware {
                     let decision = privacy::apply(

@@ -27,6 +27,11 @@ struct Upstream {
     listener: TcpListener,
 }
 
+struct UpstreamRequest {
+    body: String,
+    headers: BTreeMap<String, Vec<String>>,
+}
+
 impl Upstream {
     fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake upstream");
@@ -39,7 +44,11 @@ impl Upstream {
         }
     }
 
-    fn serve(self, replies: Vec<Value>, stop: &std::sync::mpsc::Receiver<()>) -> Vec<String> {
+    fn serve(
+        self,
+        replies: Vec<Value>,
+        stop: &std::sync::mpsc::Receiver<()>,
+    ) -> Vec<UpstreamRequest> {
         let mut replies = VecDeque::from(replies);
         let mut requests = Vec::new();
         loop {
@@ -62,7 +71,7 @@ impl Upstream {
     }
 }
 
-fn exchange(mut socket: TcpStream, reply: Option<&Value>) -> String {
+fn exchange(mut socket: TcpStream, reply: Option<&Value>) -> UpstreamRequest {
     socket.set_read_timeout(Some(SHORT_TIMEOUT)).unwrap();
     socket.set_write_timeout(Some(SHORT_TIMEOUT)).unwrap();
     let mut reader = BufReader::new(&mut socket);
@@ -70,7 +79,7 @@ fn exchange(mut socket: TcpStream, reply: Option<&Value>) -> String {
     reader.read_line(&mut first).unwrap();
     assert_eq!(first.trim_end(), "POST /v1/chat/completions HTTP/1.1");
 
-    let mut length = None;
+    let mut headers = BTreeMap::<String, Vec<String>>::new();
     loop {
         let mut header = String::new();
         assert_ne!(
@@ -81,13 +90,14 @@ fn exchange(mut socket: TcpStream, reply: Option<&Value>) -> String {
         if header == "\r\n" {
             break;
         }
-        if let Some((name, val)) = header.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
-            length = Some(val.trim().parse().unwrap());
+        if let Some((name, value)) = header.split_once(':') {
+            headers
+                .entry(name.to_ascii_lowercase())
+                .or_default()
+                .push(value.trim().to_owned());
         }
     }
-    let mut body = vec![0; length.expect("JSON request has a Content-Length")];
+    let mut body = vec![0; headers["content-length"][0].parse().unwrap()];
     reader.read_exact(&mut body).unwrap();
     let request = String::from_utf8(body).expect("provider request is UTF-8");
     let (status, response) = match reply {
@@ -104,7 +114,10 @@ fn exchange(mut socket: TcpStream, reply: Option<&Value>) -> String {
         response.len()
     )
     .unwrap();
-    request
+    UpstreamRequest {
+        body: request,
+        headers,
+    }
 }
 
 fn response(message: &Value, finish_reason: &str, input: u64, output: u64) -> Value {
@@ -179,9 +192,36 @@ struct Run {
     envelopes: Vec<Value>,
     requests: Vec<Value>,
     request_bodies: Vec<String>,
+    request_headers: Vec<BTreeMap<String, Vec<String>>>,
 }
 
 impl Run {
+    fn from_output(output: std::process::Output, captured: Vec<UpstreamRequest>) -> Self {
+        let (request_bodies, request_headers): (Vec<_>, Vec<_>) = captured
+            .into_iter()
+            .map(|request| (request.body, request.headers))
+            .unzip();
+        let requests = request_bodies
+            .iter()
+            .map(|body| serde_json::from_str(body).expect("provider request is JSON"))
+            .collect();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let envelopes = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("event stream is NDJSON"))
+            .collect();
+        Self {
+            status: output.status,
+            stdout,
+            stderr,
+            envelopes,
+            requests,
+            request_bodies,
+            request_headers,
+        }
+    }
+
     fn require_success(&self) {
         assert!(
             self.status.success(),
@@ -314,26 +354,10 @@ export async function run(ctx) {{
         .timeout(SHORT_TIMEOUT)
         .output();
     drop(stop);
-    let request_bodies = server.join().expect("fixture server completed");
-    let requests = request_bodies
-        .iter()
-        .map(|body| serde_json::from_str(body).expect("provider request is JSON"))
-        .collect();
-    let output = output.expect("execute CLI");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    let envelopes = stdout
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("event stream is NDJSON"))
-        .collect();
-    Run {
-        status: output.status,
-        stdout,
-        stderr,
-        envelopes,
-        requests,
-        request_bodies,
-    }
+    Run::from_output(
+        output.expect("execute CLI"),
+        server.join().expect("fixture server completed"),
+    )
 }
 
 fn model_input_tokens(request: &Value) -> u64 {
@@ -387,7 +411,7 @@ fn absent_cap_control() {
         String::from_utf8_lossy(&child.stderr),
     );
     assert_eq!(seen.len(), 1);
-    let request = serde_json::from_str(&seen[0]).expect("provider request is JSON");
+    let request = serde_json::from_str(&seen[0].body).expect("provider request is JSON");
     assert_provider_cap(&request, 31, 100);
 }
 
@@ -1724,8 +1748,10 @@ for line in sys.stdin:
         print("SHARED_MCP_STDERR_SENTINEL", file=sys.stderr, flush=True)
         if mode == "success":
             print("malformed-decoder-canary@example.test", flush=True)
-        if mode == "protocol_error":
+        if mode in ("protocol_error", "protocol_error_fields"):
             err = {"code":-32603,"message":"safe context for rpc-reject-canary@example.test before retry"}
+            if mode == "protocol_error_fields":
+                err["data"] = {"private_id":"RPC_SYNTHETIC_ID","label":"safe RPC sibling"}
             print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"error":err}), flush=True)
             continue
         if mode in ("repeat", "summary_repeat"):
@@ -5590,5 +5616,416 @@ fn assert_metadata_only_mcp_stderr(result: &Run) {
     for record in records {
         assert_eq!(record["fields"]["mcp.server"], "fake");
         assert!(record["fields"].get("line").is_none(), "{record}");
+    }
+}
+
+fn field_pii(pointer: &str, action: &str) -> Value {
+    json!({"fields":[{"id":"fixture_private_field","pointer":pointer,"action":action}]})
+}
+
+#[test]
+fn agent_boundary_respond_retries_and_exhaustion_protect_instance_fields() {
+    const PRIVATE: &str = "RESPOND_SYNTHETIC_ID";
+    for protect in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &[]);
+        plan["agents"]["a"]["output_schema"] = json!({
+            "type":"object","properties":{"answer":{"type":"integer"}}
+        });
+        if protect {
+            plan["agents"]["a"]["middleware"]["pii"] = field_pii("/answer/private_id", "redact");
+        }
+        let answer = json!({"answer":{"private_id":PRIVATE,"label":"safe answer sibling"}});
+        let replies = ["invalid-first", "invalid-second", "invalid-last"]
+            .map(|id| tool(id, "Respond", &answer));
+        let result = run(upstream, &plan, replies.into(), dir.path());
+        assert_eq!(result.requests.len(), 3);
+        let failure = &result.events("node_finished")[0]["failure"];
+        assert_eq!(failure["kind"], "output_schema_violation");
+        let feedback = tool_result(&result.requests[1], "invalid-first");
+        let args = result.requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|message| message["tool_calls"][0]["function"]["arguments"].as_str())
+            .expect("retry retains the original tool-call pairing");
+        let args: Value = serde_json::from_str(args).unwrap();
+        assert_eq!(args["answer"]["label"], "safe answer sibling");
+        assert_eq!(
+            args["answer"]["private_id"],
+            if protect { "[REDACTED:FIELD]" } else { PRIVATE }
+        );
+        assert!(feedback.contains("integer") || feedback.contains("/type"));
+        assert!(failure["errors"][0].as_str().unwrap().contains("type"));
+        if protect {
+            result.excludes(&[PRIVATE]);
+        } else {
+            assert!(feedback.contains(PRIVATE));
+            assert!(failure["errors"][0].as_str().unwrap().contains(PRIVATE));
+        }
+    }
+}
+
+#[test]
+fn agent_boundary_respond_diagnoses_the_original_schema_violation() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let mut plan = spec(&upstream.url, &[]);
+    plan["agents"]["a"]["middleware"]["pii"] = email_pii();
+    plan["agents"]["a"]["output_schema"] = json!({
+        "type":"object",
+        "properties":{"contact":{"type":"string","pattern":"@"},"count":{"type":"integer"}}
+    });
+    let args = json!({"contact":"respond-fixture@example.test","count":"invalid count"});
+    let result = run(
+        upstream,
+        &plan,
+        vec![
+            tool("invalid-answer", "Respond", &args),
+            tool(
+                "fixed-answer",
+                "Respond",
+                &json!({"contact":"safe@","count":2}),
+            ),
+        ],
+        dir.path(),
+    );
+    result.require_success();
+    let retry = tool_result(&result.requests[1], "invalid-answer");
+    assert!(retry.contains("#/properties/count/type"), "{retry}");
+    assert!(!retry.contains("contact"), "{retry}");
+    result.excludes(&["respond-fixture@example.test"]);
+}
+
+#[test]
+#[cfg(unix)]
+fn agent_boundary_mcp_protocol_error_protects_data_and_keeps_siblings() {
+    const PRIVATE: &str = "RPC_SYNTHETIC_ID";
+    for action in [None, Some("redact"), Some("block")] {
+        let policy = action.map(|action| field_pii("/private_id", action));
+        let (result, _) =
+            excerpted_mcp_run_with_cap("protocol_error_fields", None, policy, false, 512);
+        assert_eq!(result.requests.len(), 1);
+        let [completed]: [&Value; 1] = result.events("mcp_tool_call_completed").try_into().unwrap();
+        assert_eq!(completed["call_id"], "mcp-call");
+        assert_eq!(completed["ok"], false);
+        let excerpt = completed["output_excerpt"].as_str().unwrap();
+        if action == Some("block") {
+            result.require_privacy_failure();
+            assert_eq!(excerpt, "");
+            result.excludes(&[PRIVATE, "safe RPC sibling"]);
+        } else {
+            assert_eq!(
+                result.events("node_finished")[0]["failure"]["kind"],
+                "executor_error"
+            );
+            if action.is_some() {
+                assert!(excerpt.contains("-32603"), "{excerpt}");
+                assert!(excerpt.contains("safe RPC sibling"), "{excerpt}");
+                assert!(excerpt.contains("[REDACTED:FIELD]"), "{excerpt}");
+                result.excludes(&[PRIVATE]);
+            } else {
+                assert_eq!(excerpt, "MCP server `fake` tool call `echo` failed");
+                assert!(result.stderr.contains(PRIVATE));
+                assert!(result.stderr.contains("safe RPC sibling"));
+            }
+        }
+    }
+}
+
+fn run_typed_subagent_fixture(
+    protect: bool,
+    output_schema: Value,
+    output_cap: Option<u32>,
+    replies: Vec<Value>,
+) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start();
+    let mut plan = spec(&upstream.url, &["subagent.child"]);
+    let mut child = spec(&upstream.url, &[])["agents"]["a"].clone();
+    child["middleware"]["pii"] = json!(false);
+    child["output_schema"] = output_schema;
+    plan["agents"]["child"] = child;
+    plan["agents"]["a"]["policy"]["max_subagent_depth"] = json!(1);
+    if let Some(cap) = output_cap {
+        plan["agents"]["a"]["policy"]["max_tool_output_bytes"] = json!(cap);
+    }
+    if protect {
+        plan["agents"]["a"]["middleware"]["pii"] = field_pii("/private_id", "redact");
+    }
+    run(upstream, &plan, replies, dir.path())
+}
+
+fn assert_typed_child_feedback(result: &Run, private_id: &str, capped: bool) {
+    result.require_success();
+    assert_eq!(result.requests.len(), 3);
+    let feedback = tool_result(&result.requests[2], "parent-call");
+    let full = json!({"private_id":private_id,"label":"safe child sibling"}).to_string();
+    if capped {
+        assert_eq!(feedback, format!("{}…", &full[..27]));
+    } else {
+        assert_eq!(feedback, full);
+    }
+    assert!(
+        result
+            .events("tool_call_recorded")
+            .iter()
+            .any(|event| { event["call_id"] == "parent-call" && event["output_excerpt"] == full })
+    );
+}
+
+#[test]
+fn agent_boundary_subagent_output_uses_parent_fields_before_parent_feedback() {
+    const PRIVATE: &str = "CHILD_SYNTHETIC_ID";
+    for (protect, constrained, capped) in [
+        (false, true, false),
+        (false, false, true),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let mut schema = json!({
+            "type":"object","properties":{"private_id":{"type":"string"},"label":{"type":"string"}},
+            "required":["private_id","label"]
+        });
+        if constrained {
+            schema["properties"]["private_id"]["pattern"] = json!("^CHILD_");
+        }
+        let answer = json!({"private_id":PRIVATE,"label":"safe child sibling"});
+        let result = run_typed_subagent_fixture(
+            protect,
+            schema,
+            capped.then_some(30),
+            vec![
+                tool(
+                    "parent-call",
+                    "subagent_child",
+                    &json!({"prompt":"return fixture"}),
+                ),
+                tool("child-respond", "Respond", &answer),
+                text("parent done", 4, 2),
+            ],
+        );
+        let events = result.events("tool_call_recorded");
+        assert!(
+            events
+                .iter()
+                .any(|event| event["call_id"] == "child-respond")
+        );
+        if protect && (constrained || capped) {
+            result.require_privacy_failure();
+            assert_eq!(result.requests.len(), 2);
+            assert!(events.iter().all(|event| event["call_id"] != "parent-call"));
+            assert_eq!(result.events("subagent_completed").len(), 1);
+        } else {
+            let expected = if protect { "[REDACTED:FIELD]" } else { PRIVATE };
+            assert_typed_child_feedback(&result, expected, capped);
+        }
+        if protect {
+            assert!(
+                result
+                    .requests
+                    .iter()
+                    .all(|request| !request.to_string().contains(PRIVATE))
+            );
+        }
+    }
+}
+
+#[test]
+fn agent_boundary_subagent_schema_failure_uses_safe_parent_metadata() {
+    const PRIVATE: &str = "CHILD_INVALID_SYNTHETIC_ID";
+    for protect in [false, true] {
+        let schema = json!({
+            "type":"object","properties":{"private_id":{"type":"integer"}},
+            "required":["private_id"]
+        });
+        let args = json!({"private_id":PRIVATE});
+        let result = run_typed_subagent_fixture(
+            protect,
+            schema,
+            None,
+            vec![
+                tool(
+                    "child-invalid",
+                    "subagent_child",
+                    &json!({"prompt":"return fixture"}),
+                ),
+                tool("invalid-1", "Respond", &args),
+                tool("invalid-2", "Respond", &args),
+                tool("invalid-3", "Respond", &args),
+                text("parent done", 4, 2),
+            ],
+        );
+        result.require_success();
+        assert_eq!(result.requests.len(), 5);
+        assert!(tool_result(&result.requests[2], "invalid-1").contains(PRIVATE));
+        let failed = result.events("subagent_failed");
+        assert_eq!(failed.len(), 1);
+        let error = failed[0]["error"].as_str().unwrap();
+        let feedback = tool_result(&result.requests[4], "child-invalid");
+        assert!(feedback.contains(error));
+        assert_eq!(error.contains(PRIVATE), !protect);
+        assert!(error.contains("output_schema"));
+    }
+}
+
+#[test]
+fn agent_boundary_grep_protects_full_matching_line_before_clipping() {
+    const PATH_PART: &str = "synthetic-root@example.test";
+    const CHILD_DIR: &str = "subdirectory@example.test";
+    const OVERSIZED: &str = "oversized-fixture@example.test";
+    const LINE: &str = "split-search-canary@example.test";
+    let separator = std::path::MAIN_SEPARATOR;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join(PATH_PART);
+    std::fs::create_dir(&root).unwrap();
+    let prefix = format!("needle {}", "x".repeat(475));
+    std::fs::write(
+        root.join("fixture.txt"),
+        format!("{prefix} {LINE}\nneedle safe sibling\n"),
+    )
+    .unwrap();
+    std::fs::create_dir(root.join(CHILD_DIR)).unwrap();
+    std::fs::write(
+        root.join(CHILD_DIR).join("child.txt"),
+        "needle nested sibling\n",
+    )
+    .unwrap();
+    std::fs::File::create(root.join(OVERSIZED))
+        .unwrap()
+        .set_len(11 * 1024 * 1024)
+        .unwrap();
+
+    for protect in [false, true] {
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &["Grep"]);
+        plan["agents"]["a"]["policy"]["roots"] = json!([root]);
+        if protect {
+            plan["agents"]["a"]["middleware"]["pii"] = email_pii();
+        }
+        let result = run(
+            upstream,
+            &plan,
+            vec![
+                tool("grep-fixture", "Grep", &json!({"pattern":"needle"})),
+                text("done", 4, 2),
+            ],
+            dir.path(),
+        );
+        result.require_success();
+        let feedback = tool_result(&result.requests[1], "grep-fixture");
+        assert!(feedback.contains("fixture.txt:2:needle safe sibling"));
+        if protect {
+            assert!(feedback.starts_with(&format!("fixture.txt:1:{prefix} [REDACTED:EMAIL]")));
+            assert!(feedback.contains(&format!(
+                "[REDACTED:EMAIL]{separator}child.txt:1:needle nested sibling"
+            )));
+            result.excludes(&[PATH_PART, CHILD_DIR, OVERSIZED, "split-search-"]);
+        } else {
+            assert!(feedback.starts_with(&format!("fixture.txt:1:{prefix} split-search-")));
+            assert!(feedback.contains("[line truncated]"));
+            assert!(feedback.contains(&format!(
+                "{CHILD_DIR}{separator}child.txt:1:needle nested sibling"
+            )));
+            assert!(result.stderr.contains(PATH_PART));
+            assert!(result.stderr.contains(OVERSIZED));
+        }
+    }
+}
+
+#[test]
+fn agent_boundary_provider_checks_canonical_endpoint_before_starting_request() {
+    for pattern in [None, Some(r"^127\.0\.0\.1$"), Some(r"/v1/$")] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let noncanonical = upstream.url.replace("127.0.0.1", "127.1");
+        let mut plan = spec(&noncanonical, &[]);
+        if let Some(pattern) = pattern {
+            plan["agents"]["a"]["middleware"]["pii"] =
+                host_privacy("canonical_destination", pattern);
+        }
+        let result = run(upstream, &plan, vec![text("done", 4, 2)], dir.path());
+        if pattern.is_some() {
+            result.require_privacy_failure();
+            assert!(result.requests.is_empty());
+            assert!(result.llm_lifecycle().is_empty());
+        } else {
+            result.require_success();
+            assert_eq!(result.requests.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn agent_boundary_provider_protects_metadata_and_preserves_authentication() {
+    const PRIVATE: &str = "header-canary@example.test";
+    for pointer in [
+        None,
+        Some("/headers/x-fixture-field"),
+        Some("/headers/X-Fixture-Field"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &[]);
+        plan["agents"]["a"]["headers"] = json!({
+            "AuThOrIzAtIoN":"Bearer synthetic-auth@example.test",
+            "X-Fixture-Context":format!("before {PRIVATE} after"),
+            "X-Fixture-Field":"synthetic metadata ID",
+            "X-Fixture-Sibling":"keep synthetic sibling"
+        });
+        if let Some(pointer) = pointer {
+            let mut pii = email_pii();
+            pii["fields"] = field_pii(pointer, "redact")["fields"].clone();
+            plan["agents"]["a"]["middleware"]["pii"] = pii;
+        }
+        let result = run(upstream, &plan, vec![text("done", 4, 2)], dir.path());
+        result.require_success();
+        let [headers] = result.request_headers.as_slice() else {
+            panic!("exactly one request reaches loopback");
+        };
+        assert_eq!(
+            headers["authorization"],
+            ["Bearer synthetic-auth@example.test"]
+        );
+        assert_eq!(headers["x-fixture-sibling"], ["keep synthetic sibling"]);
+        let field = if pointer.is_some() {
+            "[REDACTED:FIELD]"
+        } else {
+            "synthetic metadata ID"
+        };
+        assert_eq!(headers["x-fixture-field"], [field]);
+        let context = if pointer.is_some() {
+            "[REDACTED:EMAIL]"
+        } else {
+            PRIVATE
+        };
+        assert_eq!(
+            headers["x-fixture-context"],
+            [format!("before {context} after")]
+        );
+    }
+}
+
+#[test]
+fn agent_boundary_provider_treats_host_header_as_destination_identity() {
+    for protect in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = Upstream::start();
+        let mut plan = spec(&upstream.url, &[]);
+        plan["agents"]["a"]["headers"]["HoSt"] = json!("loopback-fixture.test");
+        if protect {
+            plan["agents"]["a"]["middleware"]["pii"] = field_pii("/headers/host", "redact");
+        }
+        let result = run(upstream, &plan, vec![text("done", 4, 2)], dir.path());
+        if protect {
+            result.require_privacy_failure();
+            assert!(result.requests.is_empty());
+            assert!(result.llm_lifecycle().is_empty());
+        } else {
+            result.require_success();
+            assert_eq!(result.request_headers[0]["host"], ["loopback-fixture.test"]);
+        }
     }
 }

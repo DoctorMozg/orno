@@ -19,7 +19,11 @@ mod history;
 pub(crate) mod policy;
 mod run;
 
+use std::borrow::Cow;
 use std::sync::Arc;
+
+use reqwest::header::HeaderValue;
+use serde_json::{Value, json};
 
 use crate::error::{AgentError, LlmError};
 use crate::events::redactor::Keep;
@@ -123,6 +127,10 @@ impl LoopAgent {
         boundary: Boundary<'_>,
     ) -> Result<Decision, AgentError> {
         let decision = privacy::apply(payload, boundary, middleware, Some(&self.config.redactor));
+        Self::check_privacy_decision(decision)
+    }
+
+    fn check_privacy_decision(decision: Decision) -> Result<Decision, AgentError> {
         match decision.disposition {
             Disposition::Blocked(reason) => {
                 tracing::warn!(
@@ -170,6 +178,7 @@ impl LoopAgent {
         }
         self.protect_request_string(middleware, &mut request.provider, Boundary::Identity)?;
         self.protect_request_string(middleware, &mut request.model, Boundary::Identity)?;
+        self.protect_provider_endpoint(middleware, request)?;
         self.protect_request_string(middleware, &mut request.prompt, Boundary::Content)?;
         if let Some(system) = &mut request.system {
             self.protect_request_string(middleware, system, Boundary::Content)?;
@@ -188,6 +197,107 @@ impl LoopAgent {
             )?;
         }
         Ok(())
+    }
+
+    fn protect_provider_endpoint(
+        &self,
+        middleware: &ResolvedMiddleware,
+        request: &mut LlmRequest,
+    ) -> Result<(), AgentError> {
+        let Some(endpoint) = &mut request.endpoint else {
+            return Ok(());
+        };
+        if let Some(base_url) = &endpoint.base_url {
+            self.apply_privacy(
+                middleware,
+                Payload::Json(&mut json!({"base_url": base_url})),
+                Boundary::Identity,
+            )?;
+            let effective = canonical_override_base(&request.provider, base_url)?;
+            let declared = reqwest::Url::parse(base_url).ok();
+            let targets = [
+                Some(effective.as_str()),
+                effective.host_str(),
+                // The transport can log the host obtained from the declaration.
+                declared.as_ref().and_then(reqwest::Url::host_str),
+            ];
+            for (index, target) in targets.into_iter().enumerate() {
+                if let Some(target) = target
+                    && target != base_url
+                    && !targets[..index].contains(&Some(target))
+                {
+                    self.apply_privacy(
+                        middleware,
+                        Payload::Text(&mut target.to_owned()),
+                        Boundary::Identity,
+                    )?;
+                }
+            }
+        }
+
+        let header_policy = canonical_header_policy(middleware);
+        let mut rewritten = Vec::new();
+        for (name, value) in &endpoint.headers {
+            if is_provider_auth_header(&request.provider, name) {
+                continue;
+            }
+            if let Some(value) = self.protect_provider_header(&header_policy, name, value)? {
+                rewritten.push((name.clone(), value));
+            }
+        }
+        if !rewritten.is_empty() {
+            Arc::make_mut(endpoint).headers.extend(rewritten);
+        }
+        Ok(())
+    }
+
+    fn protect_provider_header(
+        &self,
+        middleware: &ResolvedMiddleware,
+        name: &str,
+        value: &str,
+    ) -> Result<Option<String>, AgentError> {
+        let wire_name = name.to_ascii_lowercase();
+        self.apply_privacy(
+            middleware,
+            Payload::Text(&mut wire_name.clone()),
+            Boundary::Identity,
+        )?;
+        if wire_name != name {
+            self.apply_privacy(
+                middleware,
+                Payload::Text(&mut name.to_owned()),
+                Boundary::Identity,
+            )?;
+        }
+        // Apply field pointers to canonical names without merging multiple
+        // declarations of the same header or changing their wire ordering.
+        let mut projection = json!({"headers": { (wire_name.as_str()): value }});
+        let is_valid = |candidate: &Value| {
+            candidate["headers"][&wire_name]
+                .as_str()
+                .is_some_and(|value| HeaderValue::from_str(value).is_ok())
+        };
+        let boundary = if wire_name == "host" {
+            Boundary::Identity
+        } else {
+            Boundary::Structured {
+                protected: &[],
+                is_valid: &is_valid,
+            }
+        };
+        // The diagnostic redactor registers all declared header literals.
+        // Only configured middleware rules rewrite wire header values.
+        let decision = Self::check_privacy_decision(privacy::apply(
+            Payload::Json(&mut projection),
+            boundary,
+            middleware,
+            None,
+        ))?;
+        let candidate = projection["headers"][&wire_name].as_str();
+        Ok(candidate
+            .filter(|_| decision.disposition == Disposition::Redacted)
+            .map(str::to_owned))
     }
 
     fn protect_request_string(
@@ -284,6 +394,55 @@ impl LoopAgent {
     }
 }
 
+fn is_provider_auth_header(provider: &str, name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || (provider == "anthropic" && name.eq_ignore_ascii_case("x-api-key"))
+}
+
+fn canonical_header_policy(middleware: &ResolvedMiddleware) -> Cow<'_, ResolvedMiddleware> {
+    const PREFIX: &str = "/headers/";
+    let mut normalized = Cow::Borrowed(middleware);
+    if let Some(settings) = &middleware.pii {
+        for (index, field) in settings.fields.iter().enumerate() {
+            let Some(suffix) = field.pointer.strip_prefix(PREFIX) else {
+                continue;
+            };
+            let name = suffix.split('/').next().unwrap_or_default();
+            if name.bytes().any(|byte| byte.is_ascii_uppercase())
+                && let Some(settings) = &mut normalized.to_mut().pii
+            {
+                let name_range = PREFIX.len()..PREFIX.len() + name.len();
+                settings.fields[index].pointer[name_range].make_ascii_lowercase();
+            }
+        }
+    }
+    normalized
+}
+
+fn canonical_override_base(provider: &str, declared: &str) -> Result<reqwest::Url, LlmError> {
+    let mut base = declared.trim_end_matches('/');
+    if provider == "ollama" {
+        // The explicit Ollama base uses its native route without the OpenAI
+        // compatibility suffix. Check the same base that the adapter uses.
+        base = declared
+            .trim()
+            .trim_matches(['"', '\''])
+            .trim_end_matches('/');
+        if !base.starts_with("http://") && !base.starts_with("https://") {
+            return Err(LlmError::ConfigError(
+                "Ollama endpoint override requires an HTTP or HTTPS URL".into(),
+            ));
+        }
+        base = base
+            .strip_suffix("/v1")
+            .unwrap_or(base)
+            .trim_end_matches('/');
+    }
+    reqwest::Url::parse(&format!("{base}/"))
+        .map_err(|_| LlmError::ConfigError("invalid provider endpoint URL".into()))
+}
+
 /// Translate a declared tool name (possibly containing dots, as
 /// in `subagent.contributor_vibes`) into the wire-safe form the LLM
 /// schema presents. Dotless names are returned unchanged; a new
@@ -317,7 +476,36 @@ mod tests {
     mod subagent;
     mod tool_errors;
 
-    use super::wire_name;
+    use super::{canonical_override_base, wire_name};
+    use crate::events::InMemorySink;
+    use crate::llm::{EndpointOverride, LlmRequest};
+    use crate::middleware::MiddlewareConfig;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[test]
+    fn ollama_override_normalizes_whitespace_and_compatibility_suffix() {
+        let endpoint = canonical_override_base("ollama", " http://127.0.0.1:11434/v1/ ").unwrap();
+        assert_eq!(endpoint.as_str(), "http://127.0.0.1:11434/");
+    }
+
+    #[test]
+    fn ollama_preflight_uses_the_normalized_url_for_a_direct_override() {
+        let agent = helpers::agent_with_tools(
+            Arc::new(helpers::FailingTransport::auth()),
+            Arc::new(InMemorySink::new()),
+            Vec::new(),
+        );
+        let config: MiddlewareConfig = serde_json::from_value(json!({"pii":{}})).unwrap();
+        let mut request = LlmRequest::from_prompt("ollama", "fixture", "fixture request");
+        request.endpoint = Some(Arc::new(EndpointOverride {
+            base_url: Some("\u{3000}'http://127.0.0.1:11434/v1/'\u{3000}".into()),
+            headers: Default::default(),
+        }));
+        agent
+            .protect_provider_request(&config.resolve(None), &mut request)
+            .unwrap();
+    }
 
     #[test]
     fn wire_name_replaces_dots_with_underscores() {
