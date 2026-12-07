@@ -24,6 +24,20 @@ once the first tagged release ships.
     events. Billing and budget accounting still use normalized provider usage.
 - JSON Schema helpers in the JavaScript `orno` module for building structured
   agent output schemas.
+- Per-agent [reasoning effort](docs/reference/pipeline-js.md#effort) on
+  supported provider and model combinations.
+- [`orno draft`](docs/reference/cli.md#orno-draft) generates and validates a
+  JavaScript pipeline before writing it.
+- `--progress` displays call lifecycle progress on stderr for run and replay.
+  JavaScript call phase and label metadata appears in progress, events, and
+  recordings.
+- [External tools guide](docs/how-to/use-external-tools.md) for tools exposed
+  through commands and MCP.
+
+### Changed
+
+- Refreshed Rust dependencies and GitHub Actions, including the HTTP client,
+  MCP SDK, and process management library.
 
 See the [provider usage limits](docs/reference/middleware.md#provider-usage-limits)
 for how GenAI 0.7.7 usage overflow can undercharge token and cost budgets. The
