@@ -3,12 +3,13 @@
 //! The enum is re-exported from the parent module as
 //! `crate::events::Event`.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{LlmFailure, NodeFailure, RunFailure, ToolDenialCode, Usage};
 
 /// Presentation metadata on a top-level pipeline call.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct CallMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
@@ -17,7 +18,7 @@ pub struct CallMetadata {
 }
 
 /// How one queued branch fared in a `ctx.merge` call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum MergeStatus {
@@ -30,13 +31,15 @@ pub enum MergeStatus {
 }
 
 /// Lifecycle events emitted by the script runner. Stays append-only.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Event {
     RunStarted {
         run_id: String,
     },
+    /// Emitted when a host call (`ctx.agent`, `ctx.cmd`, `ctx.worktree.create`,
+    /// `ctx.merge`) starts.
     NodeStarted {
         run_id: String,
         node_id: String,
@@ -46,6 +49,7 @@ pub enum Event {
         #[serde(flatten)]
         metadata: CallMetadata,
     },
+    /// Emitted when a host call settles, successfully or not.
     NodeFinished {
         run_id: String,
         node_id: String,

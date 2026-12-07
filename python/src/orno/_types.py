@@ -12,6 +12,8 @@ from typing import (
     TypeVar,
 )
 
+from ._events import MergeStatus, ReportedUsage
+
 JsonValue: TypeAlias = (
     "str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]"
 )
@@ -231,15 +233,6 @@ class TokenUsage:
     cost_usd: float | None
 
 
-class ReportedUsage(TypedDict):
-    """Token counts observed by the provider, separate from billed usage."""
-
-    input_tokens: int | None
-    output_tokens: int | None
-    cache_read_tokens: int | None
-    cache_write_tokens: int | None
-
-
 def is_reported_usage(value: object) -> TypeGuard[ReportedUsage]:
     """Narrow the optional reported_usage value of an LLM response event."""
     if not isinstance(value, dict):
@@ -269,9 +262,6 @@ class Worktree:
     branch: str
     base: str
     base_sha: str
-
-
-MergeStatus: TypeAlias = Literal["merged", "conflict", "verify_failed"]
 
 
 @dataclass(frozen=True, slots=True)

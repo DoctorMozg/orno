@@ -161,7 +161,11 @@ pub enum Command {
     },
 
     /// Print the JSON Schema of the spec `plan()` returns to stdout.
-    Schema,
+    Schema {
+        /// Print the schema of the event envelopes `orno run` writes instead.
+        #[arg(long)]
+        events: bool,
+    },
 
     /// Print the TypeScript declarations (`orno.d.ts`) for pipeline
     /// scripts to stdout.

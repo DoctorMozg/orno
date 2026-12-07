@@ -251,7 +251,7 @@ pub struct LlmResponse {
 }
 
 /// Token counts for one LLM call.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Usage {
     /// Tokens in the request.
     pub prompt_tokens: u32,

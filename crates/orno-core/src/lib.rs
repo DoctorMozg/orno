@@ -32,7 +32,16 @@ pub use error::{
 /// Render the JSON Schema of the `PipelineSpec` a pipeline's `plan()` returns
 /// as a pretty-printed string. Used by the `orno schema` subcommand.
 pub fn pipeline_json_schema_string() -> Result<String, serde_json::Error> {
-    let mut schema = schemars::schema_for!(pipeline::PipelineSpec);
+    sorted_pretty(schemars::schema_for!(pipeline::PipelineSpec))
+}
+
+/// Render the JSON Schema of the `EventEnvelope` lines `orno run` writes to
+/// stdout. Describes serialized output, so always-written fields are required.
+pub fn events_json_schema_string() -> Result<String, serde_json::Error> {
+    sorted_pretty(events::json_schema())
+}
+
+fn sorted_pretty(mut schema: schemars::Schema) -> Result<String, serde_json::Error> {
     // Keep the generated file stable when dependencies enable serde_json's preserve_order.
     let root = schema.ensure_object();
     root.sort_keys();

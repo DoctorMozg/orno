@@ -7,6 +7,7 @@
 //! lives next to `LlmFailure` so the variant set and its mapping from
 //! `LlmError` stay wired together.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::Redactor;
@@ -15,7 +16,7 @@ use super::redactor::Keep;
 /// Which budget dimension the agent exhausted. Carried on
 /// `NodeFailure::BudgetExceeded` so downstream alerting can distinguish
 /// a token-count breach from a tool-call-count breach.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum BudgetKind {
@@ -55,7 +56,7 @@ impl std::fmt::Display for BudgetKind {
 /// `reason`, these names are a stable API. For `EffectDisallowed` the
 /// `reason` names the flag exactly: `allow_mutations=false`,
 /// `allow_network=false` or `allow_context_writes=false`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ToolDenialCode {
@@ -114,7 +115,7 @@ impl ToolDenialCode {
 /// reconstructing it from stderr or `tracing` JSON. Agent strictness
 /// terminations (`IterationLimitExceeded`, `BudgetExceeded`, `ToolDenied`)
 /// get typed variants; every other agent error is an `ExecutorError`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum NodeFailure {
@@ -196,7 +197,7 @@ pub enum NodeFailure {
 /// Why a JS run finished with `ok: false`. Carried on `Event::RunFinished`
 /// so a reader of the last line sees the cause without the node events.
 /// Free-text fields are redacted and bounded.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RunFailure {
@@ -300,7 +301,7 @@ impl std::fmt::Display for RunFailure {
 /// `crate::error::LlmError`; new error kinds get matching variants
 /// here, with `Other` as the catch-all so non-matching inputs degrade
 /// to a string rather than disappearing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum LlmFailure {

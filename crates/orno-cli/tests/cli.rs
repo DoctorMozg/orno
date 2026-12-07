@@ -162,6 +162,20 @@ fn schema_matches_the_checked_in_copy() {
 }
 
 #[test]
+fn events_schema_matches_the_checked_in_copy() {
+    let assert = orno().args(["schema", "--events"]).assert().success();
+    let printed: Value = serde_json::from_slice(&assert.get_output().stdout).expect("valid JSON");
+    let checked_in =
+        std::fs::read_to_string("../../schemas/events.schema.json").expect("checked-in schema");
+    assert_eq!(
+        printed,
+        serde_json::from_str::<Value>(&checked_in).expect("valid JSON"),
+        "regenerate with `cargo run -p orno -- schema --events > schemas/events.schema.json`"
+    );
+    assert_eq!(printed["title"], "EventEnvelope");
+}
+
+#[test]
 fn types_prints_the_orno_module_declarations() {
     orno()
         .arg("types")

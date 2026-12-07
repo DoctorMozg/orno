@@ -19,6 +19,7 @@ pub mod redactor;
 pub mod sink;
 pub mod streaming_sink;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -34,7 +35,7 @@ pub use streaming_sink::StreamingSink;
 pub use crate::llm::Usage;
 
 /// Wire envelope for every event persisted or broadcast.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct EventEnvelope {
     pub schema_version: u32,
     pub seq: u64,
@@ -44,6 +45,7 @@ pub struct EventEnvelope {
     /// human-readable correlator that makes event streams legible in
     /// logs without a tool to decode them.
     #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "String")]
     pub timestamp: OffsetDateTime,
     pub event: Event,
 }
@@ -74,6 +76,16 @@ impl EventEnvelope {
             event,
         }
     }
+}
+
+/// JSON Schema of the serialized [`EventEnvelope`], as `orno schema --events`
+/// prints it.
+#[must_use]
+pub fn json_schema() -> schemars::Schema {
+    schemars::generate::SchemaSettings::draft2020_12()
+        .for_serialize()
+        .into_generator()
+        .into_root_schema_for::<EventEnvelope>()
 }
 
 /// Wire-format version, bumped on any change that breaks readers. Version 5

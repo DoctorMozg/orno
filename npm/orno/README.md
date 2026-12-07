@@ -128,6 +128,26 @@ await run(plan, () => ({ contact: "demo@example.test" }), {
 });
 ```
 
+### Typed events
+
+`onEvent` receives each envelope with an open `event`. `isEvent` narrows it to
+the generated type for one event, such as `RunFinishedEvent`; `KnownEvent` is
+the union of every type this SDK knows. Events from a newer engine still
+reach `onEvent` and fail every `isEvent` check except a plain `event.type`
+comparison.
+
+```ts
+import { isEvent } from "@doctormozg/orno";
+
+await run(plan, () => null, {
+  onEvent({ event }) {
+    if (isEvent(event, "node_finished") && event.failure?.kind === "tool_denied") {
+      console.log(event.node_id, event.failure.reason_code);
+    }
+  },
+});
+```
+
 Privacy policy applies to supported Orno model, tool, command, event, and
 settlement boundaries. The SDK keeps the local callback's original return
 value and type in `RunResult.output`. Use `run_finished.output` when logging

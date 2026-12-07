@@ -28,6 +28,10 @@ Middleware failures `privacy_blocked` and `context_overflow` use version `8` on 
 
 Version history: 5 added `run_finished.output` / `error`, the `cancelled` failure and the `<name>#<n>` node ids with kinds `agent` and `cmd`. 6 removed `node_skipped`, `run_finished.skipped_nodes` and the `template_render_failed` failure with the YAML pipeline format. 7 added `worktree_created`, `merge_step`, `run_finished.kept_worktrees`, the `worktrees` budget kind and the node kinds `worktree` and `merge`. 8 added the `privacy_blocked` and `context_overflow` failures. 9 added `reason_code` and `terminal` to `tool_denied`, `reason_code` to the `tool_denied` failure, and moved calls to a tool missing from `allowed_tools` from `executor_error` to `tool_denied`.
 
+### Schema and SDK types
+
+[`schemas/events.schema.json`](../../schemas/events.schema.json) is the JSON Schema of an envelope, generated from the Rust types; `orno schema --events` prints the same document. Fields that are always written are `required`, and a nullable field is written as `null`. A field the event may leave out is not required. The SDK event types are generated from this file, one per variant: `RunFinishedEvent` and the others in the Python and npm packages, plus a `KnownEvent` union. An envelope's `event` stays open, so events from a newer engine still type-check. Narrow one with `is_event(event, "run_finished")` in Python or `isEvent(event, "run_finished")` in TypeScript.
+
 ## Nodes
 
 Each `ctx.agent.<name>(...)` or `ctx.cmd.<name>(...)` call is a node with the id `<name>#<n>`, where `n` counts calls of that name from 1 in the order the script made them. A `ctx.worktree.create` call is `worktree#<n>` and a `ctx.merge` call `merge#<n>`. Ids are the same on every run of the same script and inputs. Nodes start in call order, and with `Promise.all` their later events interleave. If a command exits non-zero, it finishes `ok: false` with a `node_payload_failure`, although the script still receives its result. Calls the script never makes, and calls rejected before dispatch for an unknown name or bad argument, emit nothing.

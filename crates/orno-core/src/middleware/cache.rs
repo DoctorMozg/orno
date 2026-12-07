@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub struct CacheTelemetrySettings {}
 
 /// Provider-reported token counts for cache telemetry. An absent count is unknown.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReportedUsage {
     /// Logical input tokens, including cache reads and writes when reported separately.
     pub input_tokens: Option<u32>,
