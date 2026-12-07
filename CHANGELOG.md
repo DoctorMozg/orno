@@ -5,6 +5,25 @@ All notable changes to orno are recorded here. The format follows
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 once the first tagged release ships.
 
+## 2.2.1 - unreleased
+
+### Added
+
+- Python SDK exports `AgentEffort`, the type alias for `AgentConfig.effort`.
+
+### Documentation
+
+- `tool_denied` example now shows the real `allow_mutations=false` reason, and
+  the [events reference](docs/reference/events.md#tool_denied) lists every
+  reason string the policy gate emits.
+- [Tools reference](docs/reference/tools.md), `orno.d.ts` and the Python types
+  state that an omitted `allowed_tools` equals `[]`.
+- [Middleware reference](docs/reference/middleware.md) explains how
+  `context_budget` evicts turns, its byte-based token estimate, and why to leave
+  headroom below the real model window.
+- New [FAQ entry](docs/faq.md) on cost without `price`: `cost_usd` is omitted,
+  not zero, and `max_cost_usd` needs a price on every reachable agent.
+
 ## 2.2.0 - unreleased
 
 ### Added
