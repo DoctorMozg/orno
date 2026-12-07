@@ -5,6 +5,7 @@ import json
 import runpy
 import socket
 import subprocess
+import time
 import unittest
 from collections.abc import Iterator
 from contextlib import contextmanager, redirect_stdout
@@ -53,10 +54,11 @@ def tool_turn(dialect: str, call_id: str, content: object) -> str:
     return json.dumps(body)
 
 
-def framed_post(base_url: str, framing: str, body: bytes) -> int:
+def framed_post(base_url: str, framing: str, body: bytes, body_delay: float = 0) -> int:
     port = int(base_url.rsplit(":", 1)[1])
     with socket.create_connection(("127.0.0.1", port), timeout=5) as connection:
         connection.sendall(f"POST {OPENAI_ROUTE} HTTP/1.1\r\nHost: localhost\r\n{framing}\r\n\r\n".encode())
+        time.sleep(body_delay)
         connection.sendall(body)
         connection.shutdown(socket.SHUT_WR)
         response = HTTPResponse(connection)
@@ -212,6 +214,13 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual(framed_post(server.url, "Transfer-Encoding: chunked", oversized), 400)
                 self.assertEqual(server.errors, ["unexpected_request_framing"] * 2 + ["unexpected_request_size"])
                 self.assertEqual(server.requests, [])
+
+    def test_a_body_sent_after_the_rejection_still_reads_it(self) -> None:
+        with TemporaryDirectory() as temporary:
+            with DRIVER["upstream"]("openai", Path(temporary) / "fixture.txt") as server:
+                ambiguous = "Content-Length: 2\r\nTransfer-Encoding: chunked"
+                self.assertEqual(framed_post(server.url, ambiguous, b"0\r\n\r\n", body_delay=0.2), 400)
+                self.assertEqual(server.errors, ["unexpected_request_framing"])
 
     def test_json_null_is_rejected_without_consuming_a_turn(self) -> None:
         with TemporaryDirectory() as temporary:
