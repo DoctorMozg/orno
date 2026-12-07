@@ -32,6 +32,13 @@ once the first tagged release ships.
 - The `tool_denied` node failure and `OrnoError` carry `reason_code`.
 - Every call rejection a script sees carries `node_id`, so the results of
   `Promise.allSettled` map back to their nodes.
+- `orno schema --events` prints the JSON Schema of the event envelopes, also
+  checked in as `schemas/events.schema.json`.
+- Typed SDK events generated from that schema: a `TypedDict` or interface per
+  event (`RunFinishedEvent`, …) and per failure, a `KnownEvent` union, and the
+  narrowing guards `is_event(event, "run_finished")` in Python and
+  `isEvent(event, "run_finished")` in npm, which also exports `EVENT_TYPES`.
+  `EventEnvelope.event` stays open to event types from newer engines.
 
 ### Changed
 

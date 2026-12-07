@@ -129,6 +129,18 @@ def on_event(envelope: orno.EventEnvelope) -> None:
             print(usage["cache_read_tokens"])
 ```
 
+An envelope's `event` is an open mapping, so events from a newer engine still
+type-check. `is_event` narrows it to the generated `TypedDict` for one event,
+such as `RunFinishedEvent`, and `KnownEvent` is the union of every event this
+SDK knows:
+
+```python
+def on_event(envelope: orno.EventEnvelope) -> None:
+    event = envelope["event"]
+    if orno.is_event(event, "run_finished") and not event["ok"]:
+        print(event["failed_nodes"], event.get("error"))
+```
+
 Orno supports Python 3.11 and later. Wheels contain an Orno executable for
 Linux x64 and ARM64 (static, for glibc and musl distributions), macOS ARM64, or
 Windows x64. On other platforms pip installs a wheel without an executable,
