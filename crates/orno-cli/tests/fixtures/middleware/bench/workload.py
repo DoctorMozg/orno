@@ -3,7 +3,6 @@
 
 import json
 import os
-import shutil
 import sys
 from pathlib import Path
 
@@ -45,10 +44,7 @@ def git() -> None:
     assert sys.argv[1:] == ["diff"]
     with Path("command-count").open("a") as counter:
         counter.write("git diff\n")
-    _, _, search = os.environ["PATH"].partition(os.pathsep)
-    binary = shutil.which("git", path=search)
-    if binary is None:
-        raise RuntimeError("real git is required")
+    binary = Path(__file__).with_name("real-git").read_bytes()
     os.execv(binary, [binary, *sys.argv[1:]])
 
 

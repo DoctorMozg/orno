@@ -1,10 +1,12 @@
 //! Disposable CLI configuration and deterministic local tools.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::net::TcpListener;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::PathBuf;
+use std::path::{PathBuf, absolute};
 use std::process::Command;
 
 use serde_json::{Value, json};
@@ -79,9 +81,22 @@ impl Fixture {
     }
 
     fn prepare_git_diff(&self) {
+        let original = env::var_os("PATH").expect("fixture requires PATH with Git");
+        let git = env::split_paths(&original)
+            .map(|dir| dir.join("git"))
+            .find(|path| {
+                path.metadata().is_ok_and(|metadata| {
+                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                })
+            })
+            .expect("find real Git before installing fixture");
+        let git = absolute(git).expect("make real Git path absolute");
+        // An interpreter shim can reorder PATH after the fixture starts.
+        fs::write(self.path("real-git"), git.as_os_str().as_bytes())
+            .expect("record real Git for the fixture");
         let run = |args: &[&str]| {
             let output = self
-                .command("git", false)
+                .command(&git, false)
                 .args(args)
                 .output()
                 .expect("execute fixture Git");
@@ -106,7 +121,7 @@ impl Fixture {
         self.command(env!("CARGO_BIN_EXE_orno"), true)
     }
 
-    fn command(&self, program: &str, use_fixtures: bool) -> Command {
+    fn command(&self, program: impl AsRef<OsStr>, use_fixtures: bool) -> Command {
         let original = env::var_os("PATH").expect("fixture requires PATH with git and python3");
         let path = if use_fixtures {
             env::join_paths(
@@ -201,4 +216,38 @@ fn middleware(case: Case) -> Value {
         toggles["pii"] = json!({"recognizers":rules});
     }
     toggles
+}
+
+#[test]
+fn git_fixture_uses_the_original_executable_after_path_reordering() {
+    let fixture = Fixture::new(Case::matrix(Workload::Diff, Mode::Baseline));
+    let interpreter = tempfile::tempdir().expect("create interpreter directory");
+    let shadow = tempfile::tempdir().expect("create shadow directory");
+    let fake_git = shadow.path().join("git");
+    fs::write(&fake_git, "#!/bin/sh\necho unexpected-git\n").expect("write shadow Git");
+    fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o700)).expect("make Git executable");
+    let original = env::var_os("PATH").expect("fixture requires PATH");
+    let reordered = env::join_paths(
+        [
+            interpreter.path().to_path_buf(),
+            shadow.path().to_path_buf(),
+        ]
+        .into_iter()
+        .chain(env::split_paths(&original)),
+    )
+    .expect("make reordered search PATH");
+    let output = fixture
+        .command("python3", false)
+        .env("PATH", reordered)
+        .arg(fixture.path("git"))
+        .arg("diff")
+        .output()
+        .expect("run Git fixture after interpreter PATH changes");
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == HUNK)
+    );
+    assert_eq!(fixture.command_invocations(), 1);
 }
