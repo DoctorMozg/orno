@@ -496,6 +496,20 @@ impl LoopAgent {
                 failure,
             })
             .await;
+        // The body becomes the node failure message, and providers can echo
+        // request headers back in it.
+        let error = match error {
+            LlmError::ApiError {
+                provider,
+                status,
+                body,
+            } => LlmError::ApiError {
+                provider,
+                status,
+                body: self.config.redactor.redact(&body).into_owned(),
+            },
+            other => other,
+        };
         AgentError::from(error)
     }
 

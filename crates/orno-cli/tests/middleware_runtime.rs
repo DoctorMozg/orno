@@ -2298,7 +2298,10 @@ fn provider_rejection_pairs_with_sanitized_request_lifecycle() {
         assert_eq!(start["system_excerpt"], "Synthetic runtime fixture.");
         assert_eq!(
             failure["failure"],
-            json!({"kind":"api_error","status":400,"body_excerpt":""})
+            json!({
+                "kind":"api_error","status":400,
+                "body_excerpt":r#"{"error":{"message":"[REDACTED:EMAIL]"}}"#
+            })
         );
         result.excludes(&["safe@example.test", "provider-reply-canary@example.test"]);
     }

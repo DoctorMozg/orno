@@ -5,6 +5,18 @@ All notable changes to orno are recorded here. The format follows
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 once the first tagged release ships.
 
+## 2.2.1 - unreleased
+
+### Fixed
+
+- An agent no longer sends its whole remaining `max_total_tokens` budget as the
+  provider's `max_tokens`. The budget becomes the completion cap only while
+  16,384 or fewer tokens remain; above that the provider default applies, so a
+  multi-million budget no longer fails with HTTP 400.
+- Provider HTTP error bodies are kept again on `LlmError::ApiError` (first 512
+  bytes, with a truncation marker). Configured secrets in the body are masked
+  in the node failure message as well as in `llm_request_failed`.
+
 ## 2.2.0 - unreleased
 
 ### Added
