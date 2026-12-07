@@ -752,7 +752,7 @@ async fn drive_tape_race(
         );
         end
     } else {
-        driver.drive(vm, inputs).await
+        driver.drive(|params| vm.run(params), inputs).await
     };
     if inputs.tape.replay.is_none()
         && matches!(

@@ -13,6 +13,7 @@ pub(crate) mod agent;
 pub(crate) mod js;
 mod js_tape;
 mod mcp;
+mod sdk;
 pub(crate) mod secrets;
 pub(super) mod transport;
 
@@ -20,7 +21,7 @@ use std::path::PathBuf;
 
 use orno_core::execution::RunnerConfig;
 
-pub use js::run_script;
+pub use js::{run_script, run_sdk};
 use mcp::{ExcerptPolicy, drain_mcp_servers, spawn_mcp_servers};
 
 impl From<crate::cli::EnvArgs> for RunFlags {

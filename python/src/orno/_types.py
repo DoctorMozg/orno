@@ -1,0 +1,309 @@
+"""Public pipeline configuration and result types."""
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import (
+    Generic,
+    Literal,
+    NotRequired,
+    TypeAlias,
+    TypeGuard,
+    TypedDict,
+    TypeVar,
+)
+
+JsonValue: TypeAlias = (
+    "str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]"
+)
+# Mapping also admits TypedDict while preserving the callback's exact return type.
+OutputValue: TypeAlias = (
+    str | int | float | bool | None | Sequence[object] | Mapping[str, object]
+)
+OutputT = TypeVar("OutputT", bound=OutputValue)
+
+SecretRef = TypedDict("SecretRef", {"$secret": str, "prefix": NotRequired[str]})
+SecretValue: TypeAlias = str | SecretRef
+
+
+class SandboxSpec(TypedDict):
+    network: bool
+    ro: NotRequired[list[str]]
+    rw: NotRequired[list[str]]
+
+
+class AgentPolicy(TypedDict):
+    max_iterations: int
+    max_total_tokens: int
+    max_tool_calls: int
+    max_subagent_depth: int
+    allow_mutations: bool
+    allow_network: bool
+    on_parse_error: Literal["fail", "retry_once"]
+    max_cost_usd: NotRequired[float | None]
+    max_tool_output_bytes: NotRequired[int | None]
+    allow_context_writes: NotRequired[bool]
+    allowed_domains: NotRequired[list[str]]
+    blocked_domains: NotRequired[list[str]]
+    roots: NotRequired[list[str]]
+    max_message_history_bytes: NotRequired[int | None]
+    on_history_overflow: NotRequired[Literal["truncate", "summarize"]]
+    unconfined_shell: NotRequired[bool]
+    sandbox: NotRequired[SandboxSpec | None]
+
+
+class Price(TypedDict):
+    input_usd_per_mtok: float
+    output_usd_per_mtok: float
+
+
+class ToggleMiddlewareSettings(TypedDict):
+    """Enable a middleware control that takes no additional options."""
+
+
+class ContextBudgetSettings(TypedDict):
+    window_tokens: int
+    completion_reserve: int
+    tools: NotRequired[list[str]]
+
+
+PrivacyAction: TypeAlias = Literal["redact", "block"]
+
+
+class PiiFieldRule(TypedDict):
+    id: str
+    pointer: str
+    action: PrivacyAction
+
+
+class BuiltinPiiRecognizer(TypedDict):
+    id: str
+    kind: Literal["email", "luhn"]
+    action: PrivacyAction
+
+
+class RegexPiiRecognizer(TypedDict):
+    id: str
+    kind: Literal["regex"]
+    action: PrivacyAction
+    pattern: str
+
+
+PiiRecognizer: TypeAlias = BuiltinPiiRecognizer | RegexPiiRecognizer
+
+
+class PiiSettings(TypedDict, total=False):
+    fields: list[PiiFieldRule]
+    recognizers: list[PiiRecognizer]
+
+
+class MiddlewareConfig(TypedDict, total=False):
+    """Omission inherits defaults, an object enables a control, and False disables it."""
+
+    command_filter: ToggleMiddlewareSettings | Literal[False]
+    compression: ToggleMiddlewareSettings | Literal[False]
+    context_budget: ContextBudgetSettings | Literal[False]
+    pii: PiiSettings | Literal[False]
+    cache_telemetry: ToggleMiddlewareSettings | Literal[False]
+
+
+class AgentConfig(TypedDict):
+    model: str
+    provider: str
+    policy: AgentPolicy
+    effort: NotRequired[Literal["NONE", "LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"] | None]
+    system: NotRequired[str | None]
+    allowed_tools: NotRequired[list[str]]
+    output_schema: NotRequired[dict[str, JsonValue] | None]
+    base_url: NotRequired[str | None]
+    headers: NotRequired[dict[str, SecretValue]]
+    price: NotRequired[Price | None]
+    middleware: NotRequired[MiddlewareConfig]
+
+
+class CommandSpec(TypedDict):
+    argv: list[str]
+    env: NotRequired[dict[str, SecretValue]]
+    timeout_secs: NotRequired[int | None]
+    sandbox: NotRequired[SandboxSpec | None]
+
+
+class McpBearerAuth(TypedDict):
+    kind: Literal["bearer"]
+    token: SecretValue
+
+
+class McpBasicAuth(TypedDict):
+    kind: Literal["basic"]
+    user: str
+    password: SecretValue
+
+
+class McpNoAuth(TypedDict):
+    kind: Literal["none"]
+
+
+class McpStdioConfig(TypedDict):
+    transport: Literal["stdio"]
+    command: list[str]
+    env: NotRequired[dict[str, SecretValue]]
+    call_timeout_secs: NotRequired[int | None]
+
+
+class McpHttpConfig(TypedDict):
+    transport: Literal["http"]
+    url: str
+    headers: NotRequired[dict[str, SecretValue]]
+    auth: NotRequired[McpBearerAuth | McpBasicAuth | McpNoAuth | None]
+    call_timeout_secs: NotRequired[int | None]
+
+
+class SpecBudget(TypedDict):
+    max_agent_calls: int
+    timeout_secs: int
+    max_cmd_calls: NotRequired[int | None]
+    max_total_tokens: NotRequired[int | None]
+    max_cost_usd: NotRequired[float | None]
+
+
+class GitSpec(TypedDict):
+    repo: str
+    max_worktrees: int
+    merge_into: NotRequired[list[str]]
+
+
+class PlanSpec(TypedDict):
+    """Configuration returned by the synchronous plan callback."""
+
+    budget: SpecBudget
+    agents: NotRequired[dict[str, AgentConfig]]
+    commands: NotRequired[dict[str, CommandSpec]]
+    mcp_servers: NotRequired[dict[str, McpStdioConfig | McpHttpConfig]]
+    git: NotRequired[GitSpec | None]
+    middleware: NotRequired[MiddlewareConfig]
+
+
+class EventEnvelope(TypedDict):
+    """A structured event emitted by the Rust runner."""
+
+    schema_version: int
+    seq: int
+    timestamp: str
+    event: Mapping[str, JsonValue]
+
+
+@dataclass(frozen=True, slots=True)
+class RunInfo:
+    id: str
+
+
+@dataclass(frozen=True, slots=True)
+class PlanContext:
+    env: Mapping[str, str]
+    run: RunInfo
+
+
+@dataclass(frozen=True, slots=True)
+class RunResult(Generic[OutputT]):
+    run_id: str
+    output: OutputT
+
+
+@dataclass(frozen=True, slots=True)
+class CommandResult:
+    ok: bool
+    exit_code: int | None
+    signal: int | None
+    timed_out: bool
+    stdout: str
+    stderr: str
+
+
+@dataclass(frozen=True, slots=True)
+class TokenUsage:
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float | None
+
+
+class ReportedUsage(TypedDict):
+    """Token counts observed by the provider, separate from billed usage."""
+
+    input_tokens: int | None
+    output_tokens: int | None
+    cache_read_tokens: int | None
+    cache_write_tokens: int | None
+
+
+def is_reported_usage(value: object) -> TypeGuard[ReportedUsage]:
+    """Narrow the optional reported_usage value of an LLM response event."""
+    if not isinstance(value, dict):
+        return False
+    for key in ReportedUsage.__required_keys__:
+        if key not in value:
+            return False
+        count = value[key]
+        if count is not None and (type(count) is not int or not 0 <= count < (1 << 32)):
+            return False
+    return True
+
+
+@dataclass(frozen=True, slots=True)
+class AgentResult:
+    text: str
+    json: JsonValue
+    state: Mapping[str, JsonValue]
+    usage: TokenUsage
+    finish_reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Worktree:
+    name: str
+    path: str
+    branch: str
+    base: str
+    base_sha: str
+
+
+MergeStatus: TypeAlias = Literal["merged", "conflict", "verify_failed"]
+
+
+@dataclass(frozen=True, slots=True)
+class MergeBranchResult:
+    name: str
+    status: MergeStatus
+    sha: str | None
+    stderr_tail: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class MergeResult:
+    into: str
+    head_sha: str
+    results: tuple[MergeBranchResult, ...]
+
+
+class OrnoError(RuntimeError):
+    """The native runner rejected a run or a call."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str | None = None,
+        details: Mapping[str, JsonValue] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.details = details
+
+
+def secret(name: str, *, prefix: str | None = None) -> SecretRef:
+    """Reference an engine secret declared in the run options."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("secret() needs a nonempty name")
+    if prefix is None:
+        return {"$secret": name}
+    if not isinstance(prefix, str):
+        raise TypeError("secret() prefix must be a string")
+    return {"$secret": name, "prefix": prefix}

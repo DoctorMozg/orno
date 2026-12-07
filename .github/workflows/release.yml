@@ -56,13 +56,16 @@ jobs:
       # asset matrix: any platform failure aborts the rest, leaving the draft
       # in place for manual triage rather than auto-publishing later.
       matrix:
-        include:
+        include: &release-targets
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
+            archive: tar.gz
           - target: aarch64-apple-darwin
             os: macos-15
+            archive: tar.gz
           - target: x86_64-pc-windows-msvc
             os: windows-2022
+            archive: zip
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95
@@ -97,6 +100,282 @@ jobs:
           # Until this step runs, install.sh's "latest release" lookup will
           # not see the tag, so users cannot pull an incomplete release.
           gh release edit "$TAG" --draft=false --repo "$REPO"
+
+  package-npm:
+    name: Package npm artifacts
+    needs: publish-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Pack released binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          assets="$RUNNER_TEMP/release-assets"
+          gh release download "$TAG" --dir "$assets" \
+            --pattern "orno-$TAG-*.tar.gz" --pattern "orno-$TAG-*.zip" \
+            --pattern "orno-$TAG-*.sha256"
+          (cd "$assets" && sha256sum --strict --check -- *.sha256)
+          node --test npm/package-binaries.test.mjs
+          node npm/package-binaries.mjs "$TAG" "$assets" "$RUNNER_TEMP/npm"
+      - name: Build and pack the SDK
+        working-directory: npm/orno
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          jq -e --arg version "${TAG#v}" '
+            .version == $version
+            and .optionalDependencies == {
+              "@doctormozg/orno-linux-x64": $version,
+              "@doctormozg/orno-darwin-arm64": $version,
+              "@doctormozg/orno-win32-x64": $version
+            }
+          ' package.json
+          npm ci --omit=optional --ignore-scripts
+          npm test
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/npm"
+      - name: Install the tarballs and exercise the CLI and SDK
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          install_dir=$(mktemp -d)
+          cd "$install_dir"
+          npm install --offline --ignore-scripts --no-audit --no-fund \
+            "$RUNNER_TEMP/npm/doctormozg-orno-$version.tgz" \
+            "$RUNNER_TEMP/npm/doctormozg-orno-linux-x64-$version.tgz"
+          unset ORNO_BINARY
+          test "$(node_modules/.bin/orno --version)" = "orno $version"
+          node --input-type=module <<'JS'
+          import assert from "node:assert/strict";
+          import { run } from "@doctormozg/orno";
+
+          const { output } = await run(
+            () => ({
+              budget: { max_agent_calls: 1, timeout_secs: 30 },
+              middleware: {
+                pii: { recognizers: [{ id: "email", kind: "email", action: "redact" }] },
+              },
+              commands: {
+                echo: {
+                  argv: [process.execPath, "-p", "'Contact ' + ['sdk-smoke', 'example.test'].join('@')"],
+                },
+              },
+            }),
+            async (ctx) => {
+              const command = await ctx.cmd.echo();
+              assert.equal(command.ok, true, command.stderr);
+              return { message: command.stdout.trim() };
+            },
+          );
+          assert.deepEqual(output, { message: "Contact [REDACTED:EMAIL]" });
+          JS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm-tarballs
+          path: ${{ runner.temp }}/npm/*.tgz
+          compression-level: 0
+          if-no-files-found: error
+
+  publish-npm:
+    name: Publish npm packages
+    needs: package-npm
+    if: ${{ vars.NPM_PUBLISH_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-tarballs
+          path: ${{ runner.temp }}/npm
+      - name: Publish platform packages, then the SDK
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          dist_tag=latest
+          if [[ "$version" == *-* ]]; then
+            dist_tag=next
+          fi
+          lookup=$(mktemp)
+          cd "$RUNNER_TEMP/npm"
+          for suffix in -linux-x64 -darwin-arm64 -win32-x64 ''; do
+            package="@doctormozg/orno${suffix}@$version"
+            tarball="doctormozg-orno${suffix}-$version.tgz"
+            # A job retry can continue after a partial publish if the
+            # registry already has the same bytes for the earlier packages.
+            if npm view "$package" dist.integrity --json --prefer-online > "$lookup"; then
+              integrity=$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)
+              jq -e --arg integrity "sha512-$integrity" '. == $integrity' "$lookup"
+              continue
+            fi
+            jq -e '.error.code == "E404"' "$lookup" > /dev/null
+            npm publish "./$tarball" --access public --tag "$dist_tag" --ignore-scripts
+          done
+
+  package-pypi:
+    name: Package Python wheel (${{ matrix.target }})
+    needs: publish-release
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include: *release-targets
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install wheel build tools
+        run: |
+          python -m pip install 'build==1.6.1' 'twine==7.0.0'
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            python -m pip install 'auditwheel==6.8.2'
+          fi
+      - name: Verify the release archive and build the wheel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          ARCHIVE_EXTENSION: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          work_dir="$RUNNER_TEMP"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            work_dir=$(cygpath -u "$work_dir")
+          fi
+          assets="$work_dir/release-assets"
+          archive="orno-$TAG-$TARGET.$ARCHIVE_EXTENSION"
+          gh release download "$TAG" --dir "$assets" --pattern "$archive" --pattern "$archive.sha256"
+          python python/package_wheel.py "$TAG" "$TARGET" "$assets" "$work_dir/pypi"
+          python -m twine check --strict "$work_dir"/pypi/*.whl
+      - name: Install and exercise the wheel
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          work_dir="$RUNNER_TEMP"
+          bin_dir=bin
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            work_dir=$(cygpath -u "$work_dir")
+            bin_dir=Scripts
+          fi
+          python -m venv "$work_dir/pypi-smoke"
+          smoke_bin="$work_dir/pypi-smoke/$bin_dir"
+          "$smoke_bin/python" -m pip install --no-index --no-deps "$work_dir"/pypi/*.whl
+          unset ORNO_BINARY
+          test "$("$smoke_bin/orno" --version)" = "orno ${TAG#v}"
+          "$smoke_bin/python" - <<'PYTHON'
+          import asyncio
+          import sys
+
+          import orno
+
+          def plan(_ctx):
+              return {
+                  "budget": {"max_agent_calls": 1, "timeout_secs": 30},
+                  "middleware": {
+                      "pii": {"recognizers": [{"id": "email", "kind": "email", "action": "redact"}]},
+                  },
+                  "commands": {
+                      "greet": {
+                          "argv": [sys.executable, "-c", "print('Contact ' + '@'.join(('sdk-smoke', 'example.test')))"],
+                      },
+                  },
+              }
+
+          async def callback(ctx):
+              result = await ctx.cmd["greet"]()
+              assert result.ok, result.stderr
+              return {"message": result.stdout.strip()}
+
+          result = asyncio.run(orno.run(plan, callback))
+          assert result.output == {"message": "Contact [REDACTED:EMAIL]"}
+          PYTHON
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pypi-wheel-${{ matrix.target }}
+          path: ${{ runner.temp }}/pypi/*.whl
+          compression-level: 0
+          if-no-files-found: error
+
+  publish-pypi:
+    name: Publish Python wheels to PyPI
+    needs: package-pypi
+    if: ${{ vars.PYPI_PUBLISH_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: pypi-wheel-*
+          merge-multiple: true
+          path: dist
+      - name: Verify any wheels already on PyPI
+        id: pending
+        run: |
+          python - <<'PYTHON'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.parse import quote
+          from urllib.request import urlopen
+
+          wheels = sorted(Path("dist").glob("orno-*.whl"))
+          versions = {wheel.name.split("-")[1] for wheel in wheels}
+          if len(wheels) != 3 or len(versions) != 1:
+              raise SystemExit("expected three Orno wheels of the same version")
+          version = quote(versions.pop(), safe="")
+          try:
+              with urlopen(f"https://pypi.org/pypi/orno/{version}/json", timeout=30) as response:
+                  release = json.load(response)
+          except HTTPError as error:
+              if error.code != 404:
+                  raise
+              release = {"urls": []}
+          uploaded = {item["filename"]: item["digests"]["sha256"] for item in release["urls"]}
+          for wheel in wheels:
+              if wheel.name in uploaded:
+                  with wheel.open("rb") as stream:
+                      digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                  if digest != uploaded[wheel.name]:
+                      raise SystemExit(f"PyPI already has different bytes for {wheel.name}")
+                  wheel.rename(Path(wheel.name))
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              print(f"count={len(list(Path('dist').glob('*.whl')))}", file=output)
+          PYTHON
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        if: steps.pending.outputs.count != '0'
 
   update-major-tag:
     name: update major tag

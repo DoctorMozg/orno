@@ -1,0 +1,89 @@
+import type {
+  AgentCallOptions, CmdCallOptions, GitSpec, MergeOptions, PlanSpec,
+  RunContext as PipelineRunContext, Worktree, WorktreeCreateOptions,
+} from "./pipeline-types.js";
+import type { CallFrame } from "./protocol.js";
+
+type CommandNames<P> = P extends { commands: infer Commands }
+  ? Extract<keyof Commands, string> : "commands" extends keyof P ? string : never;
+type AgentNames<P> = P extends { agents: infer Agents }
+  ? Extract<keyof Agents, string> : "agents" extends keyof P ? string : never;
+type GitContext = Pick<PipelineRunContext, "worktree" | "merge">;
+type Calls<Names extends string, Call> = Readonly<Record<
+  Names, string extends Names ? Call | undefined : Call
+>>;
+
+export interface PlanContext {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly run: PipelineRunContext["run"];
+}
+
+export type RunContext<P extends PlanSpec = PlanSpec> = PlanContext & {
+  readonly agent: Calls<AgentNames<P>, PipelineRunContext["agent"][string]>;
+  readonly cmd: Calls<CommandNames<P>, PipelineRunContext["cmd"][string]>;
+} & (P extends { git: GitSpec } ? Required<GitContext>
+  : "git" extends keyof P ? GitContext
+    : { readonly worktree?: never; readonly merge?: never });
+
+type Dispatch = <Result>(call: Omit<CallFrame, "type" | "id">) => Promise<Result>;
+
+type ExecutionOptions = { phase?: string; label?: string };
+
+function metadata(options: ExecutionOptions): ExecutionOptions {
+  const { phase, label } = options;
+  return {
+    ...(phase === undefined ? {} : { phase }),
+    ...(label === undefined ? {} : { label }),
+  };
+}
+
+function workspace(tree: Worktree | undefined): Pick<Worktree, "name" | "path"> | undefined {
+  if (tree === undefined) return undefined;
+  return { name: tree.name, path: tree.path };
+}
+
+export function createRunContext<P extends PlanSpec>(
+  base: PlanContext, plan: P, dispatch: Dispatch,
+): RunContext<P> {
+  const agent = Object.freeze(Object.fromEntries(
+    Object.keys(plan.agents ?? {}).map((name) => [
+      name,
+      async (prompt: string, options: AgentCallOptions = {}) => dispatch({
+        kind: "agent", name, ...metadata(options),
+        payload: { prompt, input: options.input, timeout_secs: options.timeout_secs, workspace: workspace(options.workspace) },
+      }),
+    ]),
+  ));
+
+  const cmd = Object.freeze(Object.fromEntries(
+    Object.keys(plan.commands ?? {}).map((name) => [
+      name,
+      async (args: string[] = [], options: CmdCallOptions = {}) => dispatch({
+        kind: "cmd", name, ...metadata(options),
+        payload: { args, stdin: options.stdin, env: options.env, timeout_secs: options.timeout_secs, workspace: workspace(options.workspace) },
+      }),
+    ]),
+  ));
+
+  const git = plan.git ? {
+    worktree: Object.freeze({
+      create: async (options: WorktreeCreateOptions) => dispatch({
+        kind: "worktree", name: "worktree", ...metadata(options),
+        payload: { name: options.name, base: options.base ?? "HEAD" },
+      }),
+    }),
+    merge: async (options: MergeOptions) => dispatch({
+      kind: "merge", name: "merge", ...metadata(options),
+      payload: {
+        into: options.into,
+        branches: options.branches.map(({ name, path, base_sha }) => ({ name, path, base_sha })),
+        verify: options.verify,
+        message: options.message,
+      },
+    }),
+  } : {};
+
+  // The tables are built from this plan's own keys. TypeScript only sees the
+  // broad record that Object.fromEntries returns.
+  return Object.freeze({ ...base, agent, cmd, ...git }) as RunContext<P>;
+}

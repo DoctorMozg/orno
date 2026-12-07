@@ -140,8 +140,8 @@ fn dispatch_function<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Funct
                     seq,
                     payload,
                     metadata,
-                    agent_input,
                 },
+                agent_input,
             );
             Ok(())
         },

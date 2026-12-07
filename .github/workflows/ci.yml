@@ -144,6 +144,54 @@ jobs:
       # on the npx cache and one server can exit before the handshake.
       - run: cargo test -p orno-core --locked --test mcp_real -- --ignored --test-threads=1
 
+  test-npm:
+    name: test (npm SDK)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95
+        with:
+          toolchain: '1.95'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: cargo build --locked -p orno
+      - run: node --test npm/package-binaries.test.mjs
+      - working-directory: npm/orno
+        run: |
+          npm ci --omit=optional --ignore-scripts
+          npm test
+          npm run build:examples
+          ORNO_BINARY="$GITHUB_WORKSPACE/target/debug/orno" npm run test:middleware
+
+  test-python:
+    name: test (Python SDK)
+    runs-on: ubuntu-latest
+    env:
+      MYPYPATH: python/src
+      PYTHONPATH: python/src
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95
+        with:
+          toolchain: '1.95'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: python -m pip install pytest==9.0.3 mypy==1.20.2 ruff==0.15.10
+      - run: python -m ruff check python
+      - run: python -m ruff format --check python
+      - run: python -m mypy --strict --disallow-any-explicit python/src python/tests python/examples
+      - run: cargo build --locked -p orno
+      - run: ORNO_BINARY="$GITHUB_WORKSPACE/target/debug/orno" python -m pytest -q python/tests
+
   coverage:
     name: coverage
     runs-on: ubuntu-latest

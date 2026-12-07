@@ -80,12 +80,56 @@ impl AgentInput {
 }
 
 #[derive(Debug)]
-struct Replier {
-    id: u32,
-    requests: mpsc::Sender<Request>,
+enum Replier {
+    Vm {
+        id: u32,
+        requests: mpsc::Sender<Request>,
+    },
+    External {
+        id: u32,
+        replies: UnboundedSender<ExternalReply>,
+    },
+}
+
+/// The result sent back to an external callback client.
+#[derive(Debug)]
+pub struct ExternalReply {
+    pub id: u32,
+    pub ok: bool,
+    pub value: Value,
 }
 
 impl HostCall {
+    /// Create a host call from an external callback.
+    pub fn external(
+        id: u32,
+        mut request: CallRequest,
+        replies: UnboundedSender<ExternalReply>,
+    ) -> Result<Self, ScriptError> {
+        let agent_input = if request.kind == HostKind::Agent {
+            prepare_external_input(&mut request.payload)?
+        } else {
+            None
+        };
+        Ok(Self::new(
+            request,
+            agent_input,
+            Replier::External { id, replies },
+        ))
+    }
+
+    fn new(request: CallRequest, agent_input: Option<AgentInput>, reply: Replier) -> Self {
+        Self {
+            kind: request.kind,
+            name: request.name,
+            seq: request.seq,
+            payload: request.payload,
+            metadata: request.metadata,
+            agent_input,
+            reply,
+        }
+    }
+
     pub(crate) const IDENTITY_REFUSAL_PREFIX: &str = "privacy-refusal:";
 
     /// The node id on events: `<name>#<seq>`.
@@ -96,7 +140,7 @@ impl HostCall {
 
     /// A stable refusal ID outside the namespace of named calls.
     pub(crate) fn identity_refusal_id(&self) -> String {
-        format!("{}{}", Self::IDENTITY_REFUSAL_PREFIX, self.reply.id)
+        format!("{}{}", Self::IDENTITY_REFUSAL_PREFIX, self.reply.id())
     }
 
     /// Resolve the script's promise with `value`.
@@ -112,19 +156,61 @@ impl HostCall {
 }
 
 impl Replier {
+    const fn id(&self) -> u32 {
+        match self {
+            Self::Vm { id, .. } | Self::External { id, .. } => *id,
+        }
+    }
+
     fn send(self, ok: bool, value: &Value) {
-        let reply = Reply {
-            id: self.id,
-            ok,
-            json: value.to_string(),
+        let id = self.id();
+        let sent = match self {
+            Self::Vm { requests, .. } => requests
+                .send(Request::Reply(Reply {
+                    id,
+                    ok,
+                    json: value.to_string(),
+                }))
+                .is_ok(),
+            Self::External { replies, .. } => replies
+                .send(ExternalReply {
+                    id,
+                    ok,
+                    value: value.clone(),
+                })
+                .is_ok(),
         };
-        if self.requests.send(Request::Reply(reply)).is_err() {
+        if !sent {
             tracing::debug!(
-                call.id = self.id,
-                "the VM is gone; dropping a host-call answer"
+                call.id = id,
+                "the script runtime is gone; dropping a host-call answer"
             );
         }
     }
+}
+
+fn prepare_external_input(payload: &mut Value) -> Result<Option<AgentInput>, ScriptError> {
+    let params = payload
+        .as_object_mut()
+        .ok_or_else(|| ScriptError::Engine("SDK agent payload must be an object".to_string()))?;
+    let Some(input) = params.remove("input") else {
+        return Ok(None);
+    };
+    let prompt = params
+        .get_mut("prompt")
+        .ok_or_else(|| ScriptError::Engine("SDK agent call needs a prompt".to_string()))?;
+    let text = prompt
+        .as_str()
+        .ok_or_else(|| ScriptError::Engine("SDK agent prompt must be a string".to_string()))?;
+    let input = AgentInput {
+        prompt: text.to_string(),
+        json: input.to_string(),
+        inspectable: true,
+        tag: format!("untrusted-{}", crate::execution::new_run_id()),
+    };
+    // Keep the structured input for field rules and the rendered prompt for ordinary calls.
+    *prompt = Value::String(input.fence(&input.prompt, &input.json));
+    Ok(Some(input))
 }
 
 /// An answer on its way to the VM thread.
@@ -186,37 +272,24 @@ pub(crate) struct RunLink {
 }
 
 /// A call as the script made it, before the host owns its answer.
-pub(crate) struct CallRequest {
-    pub(crate) kind: HostKind,
-    pub(crate) name: String,
-    pub(crate) seq: u32,
-    pub(crate) payload: Value,
-    pub(crate) metadata: CallMetadata,
-    pub(crate) agent_input: Option<AgentInput>,
+pub struct CallRequest {
+    pub kind: HostKind,
+    pub name: String,
+    pub seq: u32,
+    pub payload: Value,
+    pub metadata: CallMetadata,
 }
 
 impl RunLink {
-    pub(crate) fn call(&self, id: u32, request: CallRequest) {
-        let CallRequest {
-            kind,
-            name,
-            seq,
-            payload,
-            metadata,
+    pub(crate) fn call(&self, id: u32, request: CallRequest, agent_input: Option<AgentInput>) {
+        let call = HostCall::new(
+            request,
             agent_input,
-        } = request;
-        let call = HostCall {
-            kind,
-            name,
-            seq,
-            payload,
-            metadata,
-            agent_input,
-            reply: Replier {
+            Replier::Vm {
                 id,
                 requests: self.requests.clone(),
             },
-        };
+        );
         let event = RunEvent {
             event: ScriptEvent::Call(call),
             thrown: None,
@@ -243,20 +316,58 @@ impl RunLink {
 
 /// A run in progress. Dropping it before `Finished` aborts the script.
 pub struct ScriptRun {
-    pub(crate) events: UnboundedReceiver<RunEvent>,
-    pub(crate) requests: mpsc::Sender<Request>,
-    pub(crate) cancel: Arc<AtomicBool>,
-    pub(crate) finished: bool,
+    source: RunSource,
+    finished: bool,
+}
+
+enum RunSource {
+    Vm {
+        events: UnboundedReceiver<RunEvent>,
+        requests: mpsc::Sender<Request>,
+        cancel: Arc<AtomicBool>,
+    },
+    External(UnboundedReceiver<ScriptEvent>),
 }
 
 impl ScriptRun {
+    pub(crate) const fn vm(
+        events: UnboundedReceiver<RunEvent>,
+        requests: mpsc::Sender<Request>,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            source: RunSource::Vm {
+                events,
+                requests,
+                cancel,
+            },
+            finished: false,
+        }
+    }
+
+    /// Receive host calls and completion from a callback outside the VM.
+    /// The owner closes its transport when the runner returns.
+    #[must_use]
+    pub const fn external(events: UnboundedReceiver<ScriptEvent>) -> Self {
+        Self {
+            source: RunSource::External(events),
+            finished: false,
+        }
+    }
+
     /// The next call or the final result; `None` once the VM has hung up.
     pub async fn next(&mut self) -> Option<ScriptEvent> {
         self.next_with_throw().await.map(|event| event.event)
     }
 
     pub(crate) async fn next_with_throw(&mut self) -> Option<RunEvent> {
-        let event = self.events.recv().await?;
+        let event = match &mut self.source {
+            RunSource::Vm { events, .. } => events.recv().await?,
+            RunSource::External(events) => RunEvent {
+                event: events.recv().await?,
+                thrown: None,
+            },
+        };
         if matches!(event.event, ScriptEvent::Finished(_)) {
             self.finished = true;
         }
@@ -266,9 +377,14 @@ impl ScriptRun {
     /// Stop the script at its next interrupt check, or at once when it is
     /// waiting for a call. `Finished(Err(Cancelled))` follows.
     pub fn abort(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
-        if self.requests.send(Request::Abort).is_err() {
-            tracing::debug!("the VM is already gone; nothing to abort");
+        if let RunSource::Vm {
+            requests, cancel, ..
+        } = &self.source
+        {
+            cancel.store(true, Ordering::Relaxed);
+            if requests.send(Request::Abort).is_err() {
+                tracing::debug!("the VM is already gone; nothing to abort");
+            }
         }
     }
 }

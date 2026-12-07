@@ -2,6 +2,7 @@
 //! executors, and hand `run()` to the `ScriptRunner`.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,10 +18,11 @@ use orno_core::execution::{
 use orno_core::node::merge::{MergeDeps, MergeExecutor};
 use orno_core::node::shell::ShellExecutor;
 use orno_core::node::worktree::WorktreeExecutor;
-use orno_core::pipeline::GitSpec;
 use orno_core::pipeline::checks::check_endpoint;
-use orno_core::pipeline::expand_agent_wildcards;
+use orno_core::pipeline::{GitSpec, PipelineSpec, expand_agent_wildcards};
 use orno_core::sandbox::Bwrap;
+use orno_core::script::ScriptVm;
+use tokio::task::JoinSet;
 use tracing::instrument::WithSubscriber;
 
 use super::agent::{
@@ -28,11 +30,12 @@ use super::agent::{
     prepare_sandboxes,
 };
 use super::js_tape::{HeaderInputs, open_resume, start_recording};
+use super::sdk;
 use super::transport::build_transport;
 use super::{
     ExcerptPolicy, RunFlags, drain_mcp_servers, runner_config, secrets, spawn_mcp_servers,
 };
-use crate::commands::{progress::with_progress, script::load_script_deferred};
+use crate::commands::{ShutdownSignals, progress::with_progress, script::load_script_deferred};
 
 fn clock_now_ms() -> f64 {
     let since_epoch = SystemTime::now()
@@ -44,18 +47,11 @@ fn clock_now_ms() -> f64 {
     ms
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "linear setup, run, cleanup sequence; splitting would only thread the same state through helpers"
-)]
 pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
-    let mut signals = crate::commands::ShutdownSignals::install();
-    let runner_config = runner_config(&flags);
-    let body_excerpt_max_bytes = runner_config.max_output_bytes;
-
-    // Loading and `plan()` block on the VM thread; signals queue meanwhile.
+    let signals = ShutdownSignals::install();
+    // Loading and plan() block on the VM thread; signals queue meanwhile.
     let loaded = tokio::task::block_in_place(|| load_script_deferred(path, &flags))?;
-    let mut spec = loaded
+    let spec = loaded
         .spec
         .resolve_secrets(&loaded.secrets)
         .with_context(|| format!("resolving secrets of `{}`", path.display()))?;
@@ -66,9 +62,102 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
     if flags.record.is_some() || flags.resume.is_some() {
         loaded.check_tape_env(&redactor)?;
     }
+    let prepared = Prepared {
+        plan: loaded.spec,
+        spec,
+        env: loaded.env,
+        secrets: loaded.secrets,
+        redactor,
+    };
+    run_prepared(
+        signals,
+        Runtime::File {
+            path,
+            vm: &loaded.vm,
+        },
+        prepared,
+        flags,
+    )
+    .await
+}
+
+pub async fn run_sdk() -> Result<()> {
+    let mut signals = ShutdownSignals::install();
+    let (session, request) = tokio::select! {
+        biased;
+        sig = signals.recv() => return Err(crate::commands::Interrupted(sig).into()),
+        result = sdk::Session::open() => result?,
+    };
+    ensure!(
+        request
+            .secrets
+            .iter()
+            .all(|name| !request.env.contains_key(name)),
+        "SDK pipeline secrets cannot also appear in env"
+    );
+    let plan = PipelineSpec::from_plan_value(request.plan, &request.secrets)
+        .context("validating the SDK pipeline plan")?;
+    let secrets = secrets::resolve_declared(&[], &request.secrets, &RunFlags::default())?.secrets;
+    let spec = plan
+        .resolve_secrets(&secrets)
+        .context("resolving secrets of the SDK pipeline")?;
+    let redactor = Arc::new(Redactor::new(&secrets::redaction_values(&spec, &secrets)));
+    let prepared = Prepared {
+        plan,
+        spec,
+        env: request.env,
+        secrets,
+        redactor,
+    };
+    let defaults = RunnerConfig::default();
+    let flags = RunFlags {
+        max_output_bytes: defaults.max_output_bytes,
+        max_node_output_bytes: defaults.max_node_output_bytes,
+        max_parallel_calls: defaults.max_parallel_calls,
+        ..RunFlags::default()
+    };
+    run_prepared(signals, Runtime::Sdk(session), prepared, flags).await
+}
+
+struct Prepared {
+    plan: PipelineSpec,
+    spec: PipelineSpec,
+    env: BTreeMap<String, String>,
+    secrets: BTreeMap<String, String>,
+    redactor: Arc<Redactor>,
+}
+
+enum Runtime<'a> {
+    File { path: &'a Path, vm: &'a ScriptVm },
+    Sdk(sdk::Session),
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear setup, run, cleanup sequence; splitting would only thread the same state through helpers"
+)]
+async fn run_prepared(
+    mut signals: ShutdownSignals,
+    mut runtime: Runtime<'_>,
+    prepared: Prepared,
+    flags: RunFlags,
+) -> Result<()> {
+    let Prepared {
+        plan,
+        mut spec,
+        env,
+        secrets,
+        redactor,
+    } = prepared;
+    let (path, vm) = match &runtime {
+        Runtime::File { path, vm } => (Some(*path), Some(*vm)),
+        Runtime::Sdk(_) => (None, None),
+    };
+    let runner_config = runner_config(&flags);
+    let body_excerpt_max_bytes = runner_config.max_output_bytes;
     let resume = open_resume(&flags)?;
     let policy_digest = if flags.record.is_some() || resume.is_some() {
-        TapeHeader::policy_digest(&loaded.spec)
+        TapeHeader::policy_digest(&plan)
     } else {
         None
     };
@@ -95,35 +184,45 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         .transpose()
         .context("the run needs a git repository it cannot find")?;
 
-    let plan_value = loaded
-        .spec
+    let plan_value = plan
         .to_plan_value()
         .context("serializing the spec for request hashes")?;
     // A resumed run keeps the recorded id and clock: they seed `Math.random`,
     // `Date` and the fence nonce, which the replayed prompts were hashed with.
-    let (run_id, clock_ms) = match &resume {
-        Some(tape) => (tape.header().run_id.clone(), tape.header().clock_ms),
-        None => (new_run_id(), clock_now_ms()),
+    let (run_id, clock_ms) = match (&runtime, &resume) {
+        (Runtime::Sdk(session), _) => (session.run_id.clone(), clock_now_ms()),
+        (_, Some(tape)) => (tape.header().run_id.clone(), tape.header().clock_ms),
+        (_, None) => (new_run_id(), clock_now_ms()),
     };
-    let streaming_sink = Arc::new(StreamingSink::stdout());
+    let streaming_sink = Arc::new(if path.is_some() {
+        StreamingSink::stdout()
+    } else {
+        sdk::event_sink()
+    });
     let event_sink = with_progress(streaming_sink.clone(), flags.progress);
-    let recorder = start_recording(
-        &flags,
-        &HeaderInputs {
-            script: path,
-            run_id: &run_id,
-            clock_ms,
-            env: &loaded.env,
-            policy_digest,
-        },
-        event_sink.clone(),
-    )?;
-    loaded.vm.admit_console(&loaded.spec, &redactor);
+    let recorder = if let Some(path) = path {
+        start_recording(
+            &flags,
+            &HeaderInputs {
+                script: path,
+                run_id: &run_id,
+                clock_ms,
+                env: &env,
+                policy_digest,
+            },
+            event_sink.clone(),
+        )?
+    } else {
+        None
+    };
+    if let Some(vm) = vm {
+        vm.admit_console(&plan, &redactor);
+    }
     let sink: Arc<dyn EventSink> = match &recorder {
         Some(recorder) => recorder.clone(),
         None => event_sink,
     };
-    let defaults = loaded.spec.middleware.resolve(None);
+    let defaults = plan.middleware.resolve(None);
     let private_git = defaults.pii.is_some() || !redactor.is_noop();
     let sink: Arc<dyn EventSink> = if git_setup.is_some() && private_git {
         Arc::new(GitEventSink::new(sink, defaults, Arc::clone(&redactor)))
@@ -137,7 +236,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         private: private_git,
     });
     let providers = spec.agents.values().map(|agent| agent.provider.as_str());
-    let transport = build_transport(providers, &loaded.secrets)?;
+    let transport = build_transport(providers, &secrets)?;
 
     // MCP connections are shared across agents, and their background diagnostics
     // do not have a calling policy to attribute them to.
@@ -161,6 +260,14 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
             metadata_only: mcp_metadata_only,
         },
     );
+    let disconnected = async {
+        match &mut runtime {
+            Runtime::Sdk(session) => {
+                let _ = (&mut session.disconnected).await;
+            },
+            Runtime::File { .. } => std::future::pending().await,
+        }
+    };
     let (mcp_clients, mcp_tools, server_tool_names) = tokio::select! {
         biased;
         sig = signals.recv() => {
@@ -168,6 +275,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
             crate::commands::emit_interrupted(&sink, &run_id, false, kept).await;
             return Err(crate::commands::Interrupted(sig).into());
         }
+        () = disconnected => bail!("SDK client disconnected before the callback started"),
         res = spawn => res?,
     };
 
@@ -192,7 +300,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
     let inputs = ScriptRunInputs {
         run_id: run_id.clone(),
         spec: Arc::new(spec),
-        env: loaded.env,
+        env,
         clock_ms,
         plan_value,
         tape: ScriptTape {
@@ -204,15 +312,29 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
     // `RunStarted`, which the interrupt path then owes.
     let runner_started = Cell::new(false);
     let run = async {
-        runner_started.set(true);
-        runner.run(&loaded.vm, inputs).await
+        match runtime {
+            Runtime::File { vm, .. } => {
+                runner_started.set(true);
+                Ok(runner.run(vm, inputs).await)
+            },
+            Runtime::Sdk(session) => {
+                let mut bridge = JoinSet::new();
+                let script = session.start(&mut bridge)?;
+                runner_started.set(true);
+                let outcome = runner.run_with(inputs, |_| Ok(script)).await;
+                bridge.shutdown().await;
+                Ok::<_, anyhow::Error>(outcome)
+            },
+        }
     };
     let outcome = tokio::select! {
         biased;
         sig = signals.recv() => {
             let kept = kept_worktrees(git.as_ref(), &run_id).await;
             crate::commands::emit_interrupted(&sink, &run_id, runner_started.get(), kept).await;
-            loaded.vm.cancel();
+            if let Some(vm) = vm {
+                vm.cancel();
+            }
             tokio::select! {
                 () = drain_mcp_servers(&sink, &run_id, &mcp_clients) => {},
                 second = signals.recv() => tracing::warn!(
@@ -232,6 +354,10 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
     }
     if let Some(recorder) = &recorder {
         recorder.finish().context("finishing the recording")?;
+    }
+    let outcome = outcome?;
+    if path.is_none() {
+        sdk::send_finished(&outcome)?;
     }
     finish_script_run(&streaming_sink, &outcome)
 }

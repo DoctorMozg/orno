@@ -33,7 +33,7 @@ use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 use crate::node::NodeRegistry;
 use crate::node::worktree::with_worktree_privacy;
 use crate::pipeline::PipelineSpec;
-use crate::script::{HostCall, HostKind, RunParams, ScriptEvent, ScriptVm, Thrown};
+use crate::script::{HostCall, HostKind, RunParams, ScriptEvent, ScriptRun, ScriptVm, Thrown};
 use call::{CallEnv, CallOutput};
 pub use tape::{
     CallEntry, CallResult, CallUsage, OnMiss, ReplayTape, ScriptRef, ScriptTape,
@@ -107,9 +107,18 @@ impl ScriptRunner {
     /// Always returns an outcome: a failure of the script, a budget breach
     /// or a VM fault is a failed run, not an `Err`. Dropping the future
     /// aborts the script and every call in flight.
-    #[instrument(skip(self, vm, inputs), fields(pipeline.run_id = %inputs.run_id))]
     pub async fn run(&self, vm: &ScriptVm, inputs: ScriptRunInputs) -> ScriptRunOutcome {
         vm.admit_console(&inputs.spec, &self.redactor);
+        self.run_with(inputs, |params| vm.run(params)).await
+    }
+
+    /// Drive an external callback with the same execution and privacy policies as the VM.
+    #[instrument(skip(self, inputs, start), fields(pipeline.run_id = %inputs.run_id))]
+    pub async fn run_with(
+        &self,
+        inputs: ScriptRunInputs,
+        start: impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
+    ) -> ScriptRunOutcome {
         self.sink
             .record(Event::RunStarted {
                 run_id: inputs.run_id.clone(),
@@ -117,7 +126,7 @@ impl ScriptRunner {
             .await;
 
         let mut driver = Driver::new(self, &inputs);
-        let end = driver.drive(vm, &inputs).await;
+        let end = driver.drive(start, &inputs).await;
         driver.cancel_in_flight(&end.reason()).await;
         if let Some(unused) = driver.replay.as_ref().map(ReplayTape::unused)
             && unused > 0
@@ -476,7 +485,11 @@ impl<'a> Driver<'a> {
         }
     }
 
-    async fn drive(&mut self, vm: &ScriptVm, inputs: &ScriptRunInputs) -> End {
+    async fn drive(
+        &mut self,
+        start: impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
+        inputs: &ScriptRunInputs,
+    ) -> End {
         let timeout = Duration::from_secs(inputs.spec.budget.timeout_secs);
         let params = RunParams {
             env: inputs.env.clone(),
@@ -487,7 +500,7 @@ impl<'a> Driver<'a> {
             commands: inputs.spec.commands.keys().cloned().collect(),
             worktrees: inputs.spec.git.is_some(),
         };
-        let mut script = match vm.run(params) {
+        let mut script = match start(params) {
             Ok(script) => script,
             Err(e) => return End::Internal(e.to_string()),
         };
@@ -513,7 +526,7 @@ impl<'a> Driver<'a> {
                 },
                 event = script.next_with_throw() => {
                     let Some(event) = event else {
-                        return End::Internal("the script VM stopped unexpectedly".to_string());
+                        return End::Internal("the script runtime stopped unexpectedly".to_string());
                     };
                     match event.event {
                         ScriptEvent::Call(call) => {

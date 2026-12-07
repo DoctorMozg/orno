@@ -1,6 +1,8 @@
 # Example pipelines
 
-Each subdirectory holds one runnable orno pipeline plus any artifacts (prompts, scripts, READMEs) that example needs. Pipelines are named `pipeline.js` so the path stays uniform: `examples/<name>/pipeline.js`.
+The [Python and npm SDK examples](sdk-pipelines.md) run pipelines from
+application callbacks. The CLI examples below use one `pipeline.js` per
+subdirectory.
 
 | Example                                              | Surface exercised                                                                                                            | LLM-key required to run live |
 | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |

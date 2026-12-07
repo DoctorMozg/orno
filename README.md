@@ -43,10 +43,10 @@ On top of the per-agent policy, the spec's `budget` caps the whole run: agent ca
 Grab the latest release binary for your platform:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/DoctorMozg/orno/v2.0.0/install.sh | bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/DoctorMozg/orno/v2.2.0/install.sh | bash
 ```
 
-The script pulls `orno` from GitHub Releases and drops it into `${CARGO_HOME:-$HOME/.cargo}/bin`. Override the destination with `ORNO_INSTALL_DIR=/path/to/bin`, or pin a version with `ORNO_VERSION=v2.0.0`.
+The script pulls `orno` from GitHub Releases and drops it into `${CARGO_HOME:-$HOME/.cargo}/bin`. Override the destination with `ORNO_INSTALL_DIR=/path/to/bin`, or pin a version with `ORNO_VERSION=v2.2.0`.
 
 Supported targets: `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc` (via Git Bash).
 
@@ -55,6 +55,12 @@ On any other platform, build it from crates.io with Rust 1.95 or newer:
 ```bash
 cargo install orno
 ```
+
+### Call Orno from Python or Node.js
+
+Install `orno` from PyPI or `@doctormozg/orno` from npm to use a plan and
+callback from application code. Both packages include a platform-specific
+worker and typed middleware settings. [Runnable SDK examples](examples/sdk-pipelines.md).
 
 ### Use as a GitHub Action
 

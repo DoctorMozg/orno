@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "test",
+    "types": [],
+    "lib": ["ES2022"],
+    "noUncheckedIndexedAccess": false,
+    "noEmit": true
+  },
+  "include": ["test/types.ts"]
+}

@@ -65,6 +65,7 @@ async fn main() -> ExitCode {
 
 async fn dispatch(args: Cli) -> Result<()> {
     match args.command {
+        Command::SdkRun => commands::run::run_sdk().await,
         Command::Run {
             pipeline,
             env,
