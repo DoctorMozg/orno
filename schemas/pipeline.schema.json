@@ -704,9 +704,17 @@
       ]
     },
     "Price": {
-      "description": "Model prices in USD per million tokens. Cache reads are reported inside\nthe prompt token count, so they are charged at the input price.",
+      "description": "Model prices in USD per million tokens. Without a cache-read price,\ncached prompt tokens are charged at the input price.",
       "type": "object",
       "properties": {
+        "cache_read_usd_per_mtok": {
+          "description": "Price of prompt tokens served from the provider cache.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
         "input_usd_per_mtok": {
           "type": "number",
           "format": "double"

@@ -285,6 +285,8 @@ interface SandboxSpec {
 interface Price {
   input_usd_per_mtok: number;
   output_usd_per_mtok: number;
+  /** Price of prompt tokens read from the provider cache; omitted means the input price. */
+  cache_read_usd_per_mtok?: number;
 }
 
 interface AgentPolicy {

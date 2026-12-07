@@ -444,10 +444,16 @@ pub(super) fn convert_usage(u: &genai::chat::Usage) -> Option<Usage> {
     if prompt == 0 && completion == 0 && total == 0 {
         return None;
     }
+    let cache_read = u
+        .prompt_tokens_details
+        .as_ref()
+        .map(|details| nonneg(details.cached_tokens))
+        .filter(|&cached| cached > 0);
     Some(Usage {
         prompt_tokens: prompt,
         completion_tokens: completion,
         total_tokens: total,
+        cache_read_tokens: cache_read,
     })
 }
 
@@ -888,6 +894,21 @@ mod tests {
         assert_eq!(out.prompt_tokens, 10);
         assert_eq!(out.completion_tokens, 0);
         assert_eq!(out.total_tokens, 0);
+    }
+
+    #[test]
+    fn convert_usage_carries_cached_prompt_tokens() {
+        let u = genai::chat::Usage {
+            prompt_tokens: Some(100),
+            completion_tokens: Some(5),
+            total_tokens: Some(105),
+            prompt_tokens_details: Some(genai::chat::PromptTokensDetails {
+                cached_tokens: Some(80),
+                ..Default::default()
+            }),
+            completion_tokens_details: None,
+        };
+        assert_eq!(convert_usage(&u).unwrap().cache_read_tokens, Some(80));
     }
 
     #[test]

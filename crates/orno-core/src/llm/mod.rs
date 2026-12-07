@@ -308,6 +308,11 @@ pub struct Usage {
     pub completion_tokens: u32,
     /// Sum charged against the token budget.
     pub total_tokens: u32,
+    /// Part of `prompt_tokens` served from the provider cache, when reported.
+    /// Priced, never emitted: cache observations reach events only through
+    /// opt-in `cache_telemetry`.
+    #[serde(default, skip_serializing)]
+    pub cache_read_tokens: Option<u32>,
 }
 
 /// Every LLM call goes through this trait; implementations wrap a

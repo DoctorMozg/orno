@@ -89,6 +89,7 @@ async fn transport_that_retains_arc_does_not_cause_deep_clone() {
             prompt_tokens: 1,
             completion_tokens: 1,
             total_tokens: 2,
+            cache_read_tokens: None,
         }),
         tool_calls: vec![OrnoChatToolCall {
             call_id: "c1".into(),
@@ -105,6 +106,7 @@ async fn transport_that_retains_arc_does_not_cause_deep_clone() {
             prompt_tokens: 1,
             completion_tokens: 1,
             total_tokens: 2,
+            cache_read_tokens: None,
         }),
         tool_calls: Vec::new(),
         reasoning: Vec::new(),

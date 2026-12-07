@@ -13,6 +13,11 @@ once the first tagged release ships.
   OpenRouter, to cache each request's prefix, with an optional `1h` TTL. See
   [Prompt caching](docs/reference/middleware.md#prompt-caching).
 
+- `price.cache_read_usd_per_mtok`. Cached prompt tokens are charged at that
+  price and count toward `max_total_tokens` at the ratio of the cache price to
+  the input price. The event shape is unchanged; cache reads stay visible
+  through `cache_telemetry`.
+
 ### Changed
 
 - `context_budget` scales its byte estimate by the input tokens the provider

@@ -780,6 +780,7 @@ mod cache_usage_tests {
     const PRICE: Price = Price {
         input_usd_per_mtok: 10.0,
         output_usd_per_mtok: 20.0,
+        cache_read_usd_per_mtok: None,
     };
     const STANDARD_LEGACY: Option<LegacyCounts> = Some((50, 7, 57));
     const MAX_ADAPTER_TOKENS: u32 = 2_147_483_647;

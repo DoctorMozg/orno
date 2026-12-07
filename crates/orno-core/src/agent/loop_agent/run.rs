@@ -577,7 +577,10 @@ impl LoopAgent {
                 u64::from(usage.prompt_tokens),
                 u64::from(usage.completion_tokens),
             );
-            let token_charge = st.budget.charge_tokens(u64::from(usage.total_tokens));
+            let charged = st.req.price.map_or(u64::from(usage.total_tokens), |price| {
+                price.budget_tokens(usage)
+            });
+            let token_charge = st.budget.charge_tokens(charged);
             let cost_charge =
                 Self::response_cost(st, response).map(|cost| st.budget.charge_cost(cost));
             if cost_charge.is_none()

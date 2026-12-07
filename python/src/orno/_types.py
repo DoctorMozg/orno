@@ -54,6 +54,7 @@ class AgentPolicy(TypedDict):
 class Price(TypedDict):
     input_usd_per_mtok: float
     output_usd_per_mtok: float
+    cache_read_usd_per_mtok: NotRequired[float]
 
 
 class ToggleMiddlewareSettings(TypedDict):

@@ -150,7 +150,7 @@ Run-level limits. A breach ends the run: see [Run budget](#run-budget).
 | `output_schema` | no       | JSON Schema object           | none    | [Structured final answer](#output_schema).                              |
 | `base_url`      | no       | string                       | none    | [Endpoint override](#base_url-and-headers).                             |
 | `headers`       | no       | map of name to string or secret | `{}` | Extra request headers.                                                  |
-| `price`         | no       | `{ input_usd_per_mtok, output_usd_per_mtok }` | none | USD per million tokens, each a finite number, 0 or more. No built-in table exists, so prices cannot go stale. Cache reads are charged at the input price. |
+| `price`         | no       | `{ input_usd_per_mtok, output_usd_per_mtok, cache_read_usd_per_mtok? }` | none | USD per million tokens, each a finite number, 0 or more. No built-in table exists, so prices cannot go stale. Cache reads are charged at `cache_read_usd_per_mtok` when it is set, otherwise at the input price. With it set, a cached prompt token also counts toward `max_total_tokens` at the ratio of the cache price to the input price, so a long cached conversation does not use up the token cap at full weight. |
 | `middleware`    | no       | object                       | inherits | [Per-agent overrides](middleware.md#policy-resolution). |
 | `policy`        | yes      | object                       |         | [policy](#policy).                                                      |
 

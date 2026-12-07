@@ -11,6 +11,7 @@ use std::sync::Arc;
 const PRICE: Price = Price {
     input_usd_per_mtok: 10.0,
     output_usd_per_mtok: 20.0,
+    cache_read_usd_per_mtok: None,
 };
 
 /// A call of 10k prompt and 5k completion tokens costs exactly 0.20 USD at `PRICE`.
@@ -19,6 +20,7 @@ fn billed(mut response: LlmResponse) -> LlmResponse {
         prompt_tokens: 10_000,
         completion_tokens: 5_000,
         total_tokens: 15_000,
+        cache_read_tokens: None,
     });
     response
 }
@@ -173,6 +175,45 @@ async fn unpriced_agent_reports_no_cost() {
 
     assert_eq!(out.total_cost_usd, None);
     assert_eq!(response_costs(&sink), vec![None]);
+}
+
+#[rstest::rstest]
+#[case::cache_priced(Some(1.0), true)]
+#[case::cache_unpriced(None, false)]
+#[tokio::test]
+async fn cached_prompt_tokens_count_at_the_cache_price(
+    #[case] cache_price: Option<f64>,
+    #[case] fits: bool,
+) {
+    // 15k tokens against a 10k cap; 9k of the prompt are cache reads at a tenth
+    // of the input price, so they count as 900 and the call charges 6.9k.
+    let mut reply = billed(text_response("hi"));
+    reply.usage.as_mut().unwrap().cache_read_tokens = Some(9_000);
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![reply]));
+    let agent = agent_with_subagents(transport, Arc::new(InMemorySink::new()), vec![], vec![]);
+    let mut req = request();
+    req.policy.max_total_tokens = 10_000;
+    req.price = Some(Price {
+        cache_read_usd_per_mtok: cache_price,
+        ..PRICE
+    });
+
+    let result = agent.run("run_test", "n", req).await;
+
+    if fits {
+        let out = result.expect("cache reads fit the cap at their price");
+        assert_eq!(out.total_tokens, 6_900);
+    } else {
+        assert!(
+            matches!(
+                result,
+                Err(AgentError::BudgetExceeded {
+                    kind: BudgetKind::Tokens
+                })
+            ),
+            "{result:?}"
+        );
+    }
 }
 
 #[tokio::test]
