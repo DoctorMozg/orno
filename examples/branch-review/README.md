@@ -131,9 +131,9 @@ PASS         otherwise
 
 The tiers deliberately do not follow the skill's Sonnet/Opus split. Lenses and answerer run on the cheapest model, and the questioner and grader on the strongest model under the price cap. This is a cost decision, not a claim that the cheaper models review as well. The blind wave uses all three families (`BLIND_MODELS`: glm, gemini, deepseek). If one model defines what a blind spot is, its own blind spots define it. Three families have to miss the same thing before a gap goes unreported.
 
-DeepSeek explorers run with effort `NONE`. Its thinking mode refuses a tool turn unless the earlier reasoning comes back with it. orno 2.3.0 sends that reasoning back, but the dogfood workflow is still pinned to 2.2.0, so `EXPLORER_EFFORT` stays until the pin moves.
+DeepSeek explorers run with effort `NONE`. Its thinking mode refuses a tool turn unless the earlier reasoning comes back with it. orno 2.3.0 sends that reasoning back and the dogfood workflow is pinned to it, but `EXPLORER_EFFORT` stays until a run confirms thinking mode works with tools.
 
-Prices are OpenRouter list prices from its models API on 2026-12-07, kept in `MODELS` in `pipeline.js`. Reported cost is computed from them. orno 2.2.0 charges cache reads at the full input price, so the reported cost errs high; orno 2.3.0 adds `price.cache_read_usd_per_mtok`, which the example adopts once the dogfood pin moves. Explorers get `max_total_tokens` of 4M (`EXPLORE_TOKENS`) for the same reason: every turn re-sends the whole history, and 2.2.0 counts the cached part at full weight. The run budget is `max_cost_usd: 5`, `max_agent_calls` equals the agent count (no retry headroom), `max_cmd_calls` is 9 and `timeout_secs` is 2700.
+Prices are OpenRouter list prices from its models API on 2026-12-07, kept in `MODELS` in `pipeline.js`. Reported cost is computed from them. Without `price.cache_read_usd_per_mtok` (added in orno 2.3.0, not yet set here) orno charges cache reads at the full input price, so the reported cost errs high. Explorers get `max_total_tokens` of 4M (`EXPLORE_TOKENS`) for the same reason: every turn re-sends the whole history, and without that price the cached part counts at full weight. The run budget is `max_cost_usd: 5`, `max_agent_calls` equals the agent count (no retry headroom), `max_cmd_calls` is 9 and `timeout_secs` is 2700.
 
 ## Middleware
 
@@ -178,14 +178,14 @@ For that workload the middleware was a guardrail, not a large saver: it bounds h
 ## Known limitations
 
 - **Lens coverage is guaranteed only under the size cap.** The lens task carries the full HEAD text of the changed files up to `MAX_SOURCE_BYTES` (120,000). Deleted files, `Cargo.lock`, `package-lock.json` and `*.ndjson` are skipped. Files the cap leaves out are named in the task, and a lens has to `Read` them. The report shows coverage per lens as `read N/M changed files`, computed from the `files_read` field each lens returns. It counts files reviewed from the task or opened with `Read`, so it records what the lens says it reviewed.
-- **An empty reply can still fail a reviewer on orno 2.2.0.** Some DeepSeek calls returned no text content because a long think used up the 8,000-token `completion_reserve`. The reserve is now 32,000, and orno 2.3.0 handles any remaining empty reply inside the agent loop. On the pinned 2.2.0 an empty reply fails that one reviewer, and it counts as not returned.
+- **An empty reply failed a reviewer on orno 2.2.0.** Some DeepSeek calls returned no text content because a long think used up the 8,000-token `completion_reserve`. The reserve is now 32,000, and orno 2.3.0, the pinned version, handles any remaining empty reply inside the agent loop.
 
 ## CI
 
 `.github/workflows/dogfood-self-review.yml` runs this pipeline on every non-fork pull request. The job id stays `self-review` so branch protection still matches it.
 
 - **Trusted checkout.** The pipeline, `lib/` and prompts come from a `master` checkout. The PR head is checked out separately and is only `PR_REPO`, so a PR cannot rewrite reviewer policy.
-- **Pinned binary.** `DoctorMozg/orno@v2.2.0` installs orno, and it is never built from the PR commit. The core fixes this README relies on (empty-reply billing, token-estimate calibration, batch eviction) reach CI only when the pin moves to 2.3.0.
+- **Pinned binary.** `DoctorMozg/orno@v2.3.0` installs orno, and it is never built from the PR commit. Core fixes reach CI only when the pin moves, so a new orno release needs a pin bump here.
 - **Parallelism.** `--max-parallel 16`, matching the 16 calls that start together.
 - **PR body via env, then file.** The description goes through an env var into `${RUNNER_TEMP}/pr-body.md` and reaches the pipeline as `PR_BODY_FILE`. It is never interpolated into a shell line.
 - **Secrets.** `OPENROUTER_API_KEY` goes in through `--secrets-file`. `GH_TOKEN` never enters orno: a separate step posts the saved report with `gh pr comment`.
