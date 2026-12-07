@@ -218,11 +218,11 @@ describe("a hung worker", { concurrency: true, skip: process.platform === "win32
         callError = caught;
         throw caught;
       }
-    }, { timeoutMs: 500 });
+    }, { timeoutSecs: 0.5 });
     assert.ok(error instanceof orno.OrnoError);
     assert.equal(error.kind, "worker_timeout");
-    assert.match(error.message, /500 ms/);
-    assert.deepEqual(error.details, { kind: "worker_timeout", timeout_ms: 500 });
+    assert.match(error.message, /0\.5 seconds/);
+    assert.deepEqual(error.details, { kind: "worker_timeout", timeout_secs: 0.5 });
     assert.equal(callError.name, "AbortError");
     assert.equal(callError.cause, error);
     // 0.5 s timeout, 10 s stdin grace, 3 s SIGTERM grace, then SIGKILL.
@@ -248,8 +248,8 @@ describe("a hung worker", { concurrency: true, skip: process.platform === "win32
   });
 });
 
-test("rejects an invalid timeoutMs", async () => {
-  await assert.rejects(run(() => ({ budget }), () => {}, { timeoutMs: 0 }), RangeError);
+test("rejects an invalid timeoutSecs", async () => {
+  await assert.rejects(run(() => ({ budget }), () => {}, { timeoutSecs: 0 }), RangeError);
 });
 
 test("calls pending when the run ends reject with AbortError", async () => {

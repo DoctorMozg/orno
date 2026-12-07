@@ -68,7 +68,7 @@ the plan and applies the configured policies and budgets to calls made through
 The optional third argument accepts `cwd` for the worker's directory,
 `env` for pipeline data available through `ctx.env`, `secrets` for declared
 secret names, `signal` to cancel the run, `onEvent` for structured events,
-and `timeoutMs`.
+and `timeoutSecs`.
 
 When a run ends, by abort, failure, or the callback returning, any `ctx` call
 still pending in a callback rejects with an error named `AbortError`; its
@@ -76,7 +76,7 @@ still pending in a callback rejects with an error named `AbortError`; its
 error. Don't swallow it. See the `cancelled` row of
 [`NodeFailure`](https://github.com/DoctorMozg/orno/blob/master/docs/reference/events.md#nodefailure) for the worker's side.
 
-`timeoutMs` is a backstop against a hung worker. It defaults to the plan's
+`timeoutSecs` is a backstop against a hung worker. It defaults to the plan's
 `budget.timeout_secs` plus 60 seconds, since the worker enforces the budget
 itself after MCP setup. When it expires the SDK throws an `OrnoError` with kind
 `worker_timeout`. The worker must also open the SDK session within 30 seconds.

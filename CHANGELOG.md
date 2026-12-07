@@ -14,7 +14,7 @@ once the first tagged release ships.
 ### Fixed
 
 - The Python and npm SDKs no longer wait forever on a hung worker. A new
-  `timeout` (Python) / `timeoutMs` (npm) option, defaulting to the budget's
+  `timeout_secs` (Python) / `timeoutSecs` (npm) option, defaulting to the budget's
   `timeout_secs` plus 60 seconds, raises `OrnoError` with kind
   `worker_timeout`; the session handshake has its own 30-second limit.
 - SDK shutdown escalates from closing stdin to `SIGTERM` (POSIX) and then

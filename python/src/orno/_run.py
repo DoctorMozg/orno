@@ -163,7 +163,7 @@ class _Options:
     env: Mapping[str, str]
     secrets: Sequence[str]
     on_event: EventCallback | None
-    timeout: float | None
+    timeout_secs: float | None
 
 
 def _worker_timeout(seconds: float, stage: str) -> OrnoError:
@@ -279,7 +279,7 @@ class _Session:
             }
         )
         context = create_run_context(base, spec, self._dispatch)
-        return context, _run_timeout(spec, options.timeout)
+        return context, _run_timeout(spec, options.timeout_secs)
 
     async def run(
         self, plan: Plan, callback: RunCallback[OutputT], options: _Options
@@ -361,29 +361,29 @@ async def run(
     worker_env: Mapping[str, str] | None = None,
     secrets: Sequence[str] = (),
     on_event: EventCallback | None = None,
-    timeout: float | None = None,
+    timeout_secs: float | None = None,
 ) -> RunResult[OutputT]:
     """Validate a plan and execute a Python callback with the native Orno engine.
 
     A supplied worker_env replaces the worker's inherited process environment.
-    The env mapping remains the pipeline data exposed in ctx.env. The timeout in
-    seconds bounds a hung worker and defaults to the budget's timeout_secs + 60.
+    The env mapping remains the pipeline data exposed in ctx.env. timeout_secs
+    bounds a hung worker and defaults to the budget's timeout_secs + 60.
     """
     if not callable(plan) or not callable(callback):
         raise TypeError("orno.run() requires plan and run callbacks")
     if isinstance(secrets, str):
         raise TypeError("secrets must be a sequence of names")
-    if timeout is not None and (
-        isinstance(timeout, bool)
-        or not isinstance(timeout, int | float)
-        or not math.isfinite(timeout)
-        or timeout <= 0
+    if timeout_secs is not None and (
+        isinstance(timeout_secs, bool)
+        or not isinstance(timeout_secs, int | float)
+        or not math.isfinite(timeout_secs)
+        or timeout_secs <= 0
     ):
         raise ValueError(
-            f"timeout must be a positive number of seconds, got {timeout!r}"
+            f"timeout_secs must be a positive number of seconds, got {timeout_secs!r}"
         )
     options = _Options(
-        MappingProxyType(dict(env or {})), tuple(secrets), on_event, timeout
+        MappingProxyType(dict(env or {})), tuple(secrets), on_event, timeout_secs
     )
     worker = await _Worker.start(cwd, worker_env)
     try:

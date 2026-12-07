@@ -348,7 +348,7 @@ class TestHungWorker:
                 await run(
                     lambda _: {"budget": {"max_agent_calls": 1, "timeout_secs": 5}},
                     never_called,
-                    timeout=0.5,
+                    timeout_secs=0.5,
                 )
             assert time.monotonic() - began < 4
             assert failure.value.kind == "worker_timeout"
@@ -404,8 +404,8 @@ class TestHungWorker:
         asyncio.run(scenario())
 
     def test_rejects_an_invalid_timeout(self) -> None:
-        with pytest.raises(ValueError, match="timeout"):
-            asyncio.run(run(lambda _: command_plan(), never_called, timeout=0))
+        with pytest.raises(ValueError, match="timeout_secs"):
+            asyncio.run(run(lambda _: command_plan(), never_called, timeout_secs=0))
 
 
 def test_invalid_plan_leaves_callback_unstarted() -> None:

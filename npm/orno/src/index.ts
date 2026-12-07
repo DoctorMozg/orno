@@ -37,7 +37,7 @@ export interface RunOptions {
   signal?: RunSignal;
   onEvent?: (event: EventEnvelope) => void;
   /** Bounds a hung worker. Defaults to the plan's `budget.timeout_secs` plus 60 seconds. */
-  timeoutMs?: number;
+  timeoutSecs?: number;
 }
 
 export interface RunResult<Result> {
@@ -100,14 +100,15 @@ function abortError(message = "Orno run aborted", cause?: unknown): Error {
 }
 
 function workerTimeout(ms: number, stage: string): OrnoError {
-  return new OrnoError(`The Orno worker did not ${stage} within ${ms} ms`, {
+  const seconds = ms / 1000;
+  return new OrnoError(`The Orno worker did not ${stage} within ${seconds} seconds`, {
     kind: "worker_timeout",
-    timeout_ms: ms,
+    timeout_secs: seconds,
   });
 }
 
-function runTimeoutMs(plan: Record<string, unknown>, requested: number | undefined): number {
-  if (requested !== undefined) return requested;
+function runTimeoutMs(plan: Record<string, unknown>, requestedSecs: number | undefined): number {
+  if (requestedSecs !== undefined) return requestedSecs * 1000;
   const budget = plan.budget;
   const seconds = isRecord(budget) ? budget.timeout_secs : undefined;
   // The worker rejects an invalid budget before the run starts.
@@ -159,14 +160,16 @@ export function run<P extends PlanSpec, Result>(
 export async function run<P extends PlanSpec>(
   plan: Plan<P>, callback: RunCallback<NoInfer<P>, unknown>, options: RunOptions = {},
 ): Promise<RunResult<unknown>> {
-  const { signal, timeoutMs } = options;
+  const { signal, timeoutSecs } = options;
   if (signal?.aborted) throw abortError();
   if (typeof plan !== "function" || typeof callback !== "function") {
     throw new TypeError("orno.run() requires plan and run callbacks");
   }
-  if (timeoutMs !== undefined
-    && (typeof timeoutMs !== "number" || !(timeoutMs > 0) || timeoutMs > MAX_TIMER_MS)) {
-    throw new RangeError(`timeoutMs must be a positive number up to ${MAX_TIMER_MS}, got ${String(timeoutMs)}`);
+  if (timeoutSecs !== undefined
+    && (typeof timeoutSecs !== "number" || !(timeoutSecs > 0) || timeoutSecs * 1000 > MAX_TIMER_MS)) {
+    throw new RangeError(
+      `timeoutSecs must be a positive number up to ${MAX_TIMER_MS / 1000}, got ${String(timeoutSecs)}`,
+    );
   }
   const env = Object.freeze({ ...options.env });
   const secrets = [...(options.secrets ?? [])];
@@ -261,7 +264,7 @@ export async function run<P extends PlanSpec>(
           }
           handshake = { ctx: createRunContext<P>(base, value, dispatch), runId: frame.runId };
           engine.send({ type: "start", plan: value, env, secrets });
-          arm(runTimeoutMs(value, timeoutMs), "finish the run");
+          arm(runTimeoutMs(value, timeoutSecs), "finish the run");
           break;
         }
         case "started":

@@ -66,7 +66,7 @@ propagate: swallowing it keeps a cancelled task running. See the `cancelled`
 row of [`NodeFailure`](https://github.com/DoctorMozg/orno/blob/master/docs/reference/events.md#nodefailure) for the
 worker's side.
 
-The `timeout` keyword argument, in seconds, is a backstop against a hung
+The `timeout_secs` keyword argument is a backstop against a hung
 worker. It defaults to the plan's `budget.timeout_secs` plus 60 seconds, since
 the worker enforces the budget itself after MCP setup. When it expires the SDK
 raises `OrnoError` with kind `worker_timeout`. The worker must also open the
