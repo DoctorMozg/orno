@@ -24,7 +24,10 @@ use crate::middleware::ResolvedMiddleware;
 use crate::pipeline::schema::{AgentPolicy, Price};
 
 pub use budget::BudgetScope;
-pub use loop_agent::{LoopAgent, LoopAgentConfig};
+pub use loop_agent::{
+    AssistantTurn, HookAbort, HookContext, LlmCallKind, LoopAgent, LoopAgentConfig, LoopHooks,
+    NoopHooks,
+};
 
 /// Result of a tool call that was open when its run ended: seeded calls a
 /// previous run never answered, and calls a failed run never finished. Also stands

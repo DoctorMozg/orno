@@ -154,11 +154,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_unregistered_tool_stays_an_executor_error() {
+    #[rstest::rstest]
+    #[case::unregistered_tool(AgentError::UnregisteredTool { name: "X".into() })]
+    #[case::hook_aborted(AgentError::HookAborted {
+        hook: "before_dispatch".into(),
+        reason: "ledger refused the turn".into(),
+    })]
+    fn untyped_agent_errors_stay_executor_errors(#[case] error: AgentError) {
         let err = NodeError::Execution {
             id: "n".to_string(),
-            source: Box::new(AgentError::UnregisteredTool { name: "X".into() }),
+            source: Box::new(error),
         };
         assert!(typed_agent_failure(&err, &Redactor::new(&Default::default()), 100).is_none());
     }

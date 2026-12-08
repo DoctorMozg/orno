@@ -28,6 +28,7 @@ use crate::tool::net_guard::DomainRules;
 use crate::tool::{StateHandle, ToolInvocation};
 
 use super::history::History;
+use super::hooks::{AssistantTurn, HookAbort, HookContext, LlmCallKind};
 use super::policy::{Denial, ToolCall, ToolFeedback};
 use super::turns::{OpenBatch, check_seeded_history, opening_turns};
 use super::{LoopAgent, SUBAGENT_PREFIX, wire_name};
@@ -87,6 +88,42 @@ impl RequestKind {
             }
         )
     }
+
+    fn call_kind(self) -> LlmCallKind {
+        match self {
+            Self::Turn { .. } => LlmCallKind::Turn,
+            Self::Summary => LlmCallKind::Summary,
+        }
+    }
+}
+
+/// Tells the model its next turn is the last, so it answers through `Respond`.
+fn append_final_turn_notice(result: &mut OrnoChatMessage) {
+    if let OrnoChatMessage::ToolResult { content, .. } = result {
+        content.push_str("\n\n");
+        content.push_str(&final_turn_notice());
+    }
+}
+
+/// Turns a hook's refusal into the run's terminal error.
+fn hook_outcome(
+    st: &RunState<'_>,
+    hook: &'static str,
+    outcome: Result<(), HookAbort>,
+) -> Result<(), AgentError> {
+    outcome.map_err(|abort| {
+        warn!(
+            node.id = %st.node_id,
+            agent.depth = st.req.depth,
+            hook.name = hook,
+            hook.reason = %abort.reason,
+            "embedder hook aborted the agent run",
+        );
+        AgentError::HookAborted {
+            hook: hook.to_owned(),
+            reason: abort.reason,
+        }
+    })
 }
 
 /// Inputs fixed for the whole `run` plus the history that grows with it.
@@ -112,6 +149,16 @@ pub(super) struct RunState<'a> {
 }
 
 impl RunState<'_> {
+    fn hook_context(&self) -> HookContext<'_> {
+        HookContext {
+            run_id: self.run_id,
+            node_id: self.node_id,
+            agent_name: &self.req.agent_name,
+            depth: self.req.depth,
+            iteration: self.iteration,
+        }
+    }
+
     fn model_output_cap(&self) -> usize {
         self.req
             .policy
@@ -387,8 +434,18 @@ impl LoopAgent {
         let reasoning = std::mem::take(&mut response.reasoning);
         let transcript_reasoning =
             self.transcript_reasoning(&st.req.middleware, st.node_id, &reasoning)?;
+        let turn = AssistantTurn {
+            content: &response.content,
+            calls: &response.tool_calls,
+            reasoning: &reasoning,
+        };
+        let hooked = self.hook_before_dispatch(st, &turn).await;
         let mut batch = OpenBatch::new(reasoning, transcript_reasoning, response.tool_calls.len());
-        match self.run_batch(st, &response.tool_calls, &mut batch).await {
+        let outcome = match hooked {
+            Ok(()) => self.run_batch(st, &response.tool_calls, &mut batch).await,
+            Err(err) => Err(err),
+        };
+        match outcome {
             Err(err) => {
                 self.close_interrupted(st, batch, &response.tool_calls);
                 return Err(err);
@@ -398,12 +455,6 @@ impl LoopAgent {
                 return Ok(Some(Self::finish(st, response, iteration, Some(answer))));
             },
             Ok(None) => {},
-        }
-        if st.respond_only_at(iteration.saturating_add(1))
-            && let Some(OrnoChatMessage::ToolResult { content, .. }) = batch.results.last_mut()
-        {
-            content.push_str("\n\n");
-            content.push_str(&final_turn_notice());
         }
         // Add the full paired turn before history compaction can inspect it.
         st.push_batch(batch);
@@ -419,23 +470,68 @@ impl LoopAgent {
         tool_calls: &[OrnoChatToolCall],
         batch: &mut OpenBatch,
     ) -> Result<Option<Value>, AgentError> {
-        for tool_call in tool_calls {
-            match self.dispatch_tool(st, tool_call).await? {
+        let last = tool_calls.len().saturating_sub(1);
+        for (index, tool_call) in tool_calls.iter().enumerate() {
+            let (call, result, answer) = match self.dispatch_tool(st, tool_call).await? {
                 Dispatched::Responded(answer) => {
                     let mut call = tool_call.clone();
                     call.fn_arguments = answer.clone();
                     let accepted =
                         OrnoChatMessage::tool_result(call.call_id.clone(), RESPOND_ACCEPTED_RESULT);
-                    batch.push(call, accepted);
-                    return Ok(Some(answer));
+                    (call, accepted, Some(answer))
                 },
                 Dispatched::Continue(feedback) => {
-                    let result = self.record_tool_feedback(st, &feedback).await?;
-                    batch.push(feedback.call, result);
+                    let mut result = self.record_tool_feedback(st, &feedback).await?;
+                    // Applied here so `after_result` sees the message history receives.
+                    if index == last && st.respond_only_at(st.iteration.saturating_add(1)) {
+                        append_final_turn_notice(&mut result);
+                    }
+                    (feedback.call, result, None)
                 },
+            };
+            let hooked = self.hook_after_result(st, &call, &result).await;
+            // Kept on abort too: the call already ran, so its result is not interrupted.
+            batch.push(call, result);
+            hooked?;
+            if answer.is_some() {
+                return Ok(answer);
             }
         }
         Ok(None)
+    }
+
+    async fn hook_before_llm_call(
+        &self,
+        st: &RunState<'_>,
+        kind: RequestKind,
+    ) -> Result<(), AgentError> {
+        let outcome = self
+            .hooks
+            .before_llm_call(&st.hook_context(), kind.call_kind())
+            .await;
+        hook_outcome(st, "before_llm_call", outcome)
+    }
+
+    async fn hook_before_dispatch(
+        &self,
+        st: &RunState<'_>,
+        turn: &AssistantTurn<'_>,
+    ) -> Result<(), AgentError> {
+        let outcome = self.hooks.before_dispatch(&st.hook_context(), turn).await;
+        hook_outcome(st, "before_dispatch", outcome)
+    }
+
+    async fn hook_after_result(
+        &self,
+        st: &RunState<'_>,
+        call: &OrnoChatToolCall,
+        result: &OrnoChatMessage,
+    ) -> Result<(), AgentError> {
+        let outcome = self
+            .hooks
+            .after_result(&st.hook_context(), call, result)
+            .await;
+        hook_outcome(st, "after_result", outcome)
     }
 
     /// Completion cap for the next call: what is left on the tightest limit
@@ -592,6 +688,7 @@ impl LoopAgent {
     ) -> Result<LlmResponse, AgentError> {
         let req = st.req;
         let (llm_req, estimated_input_tokens) = self.prepare_llm_request(st, llm_req, kind)?;
+        self.hook_before_llm_call(st, kind).await?;
         let prompt_excerpt = self.prompt_excerpt(req, &llm_req)?;
         let system_excerpt = llm_req.system.as_deref().map(|s| self.excerpt_for_wire(s));
         let transport = &self.config.transport;
