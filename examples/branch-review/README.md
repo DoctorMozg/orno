@@ -38,6 +38,8 @@ export OPENROUTER_API_KEY=sk-or-...        # or put it in a dotenv file, see bel
 PR_REPO=/path/to/checkout \
 PR_BASE_SHA=$(git -C /path/to/checkout merge-base origin/master HEAD) \
 PR_BODY_FILE=/dev/null \
+REVIEW_MODE=openrouter \
+ANTHROPIC_REVIEW_MAX_COST_USD=5 \
 orno run examples/branch-review/pipeline.js \
   --max-parallel 16 --progress --record review.ndjson
 ```
@@ -47,10 +49,12 @@ orno run examples/branch-review/pipeline.js \
 | `PR_REPO` | env | Absolute path to the checkout under review. `HEAD` is reviewed, and the lenses and question agents can read only inside this path. |
 | `PR_BASE_SHA` | env | The base. The diff is `PR_BASE_SHA...HEAD`. |
 | `PR_BODY_FILE` | env | File holding the PR description. Use `/dev/null` for none. |
+| `REVIEW_MODE` | env | `openrouter`, `anthropic`, or `mixed`. |
+| `ANTHROPIC_REVIEW_MAX_COST_USD` | env | Positive run-cost cap for `anthropic` and `mixed`. Use `5` to match CI's default. OpenRouter mode always caps runs at $5. |
 | `ANTHROPIC_API_KEY` | secret | Read from the process environment or from `--secrets-file`. |
 | `OPENROUTER_API_KEY` | secret | Read from the process environment or from `--secrets-file`. |
 
-The local default in `review-mode.txt` is `openrouter`. Set it to `anthropic` for a run with only the Anthropic key or to `mixed` for a run with both keys. Use a mode-600 dotenv file with `--secrets-file <path>` to supply keys without exporting them. You can bind the three non-secret env names with `-e KEY=VAL`.
+Set `REVIEW_MODE` to `anthropic` for a run with only the Anthropic key or to `mixed` for a run with both keys. Use a mode-600 dotenv file with `--secrets-file <path>` to supply keys without exporting them. You can bind non-secret inputs with `-e KEY=VAL`.
 
 `--max-parallel 16` matters: the default is 4, which serializes the first wave. `--record` fails if the file already exists.
 
@@ -65,11 +69,10 @@ The report's last line is always `VERDICT: PASS`, `VERDICT: FAIL` or `VERDICT: I
 ### Replay
 
 ```bash
-PR_REPO=/path/to/checkout PR_BASE_SHA=<base> PR_BODY_FILE=/dev/null \
-  orno replay review.ndjson --progress
+orno replay review.ndjson --progress
 ```
 
-Replay needs no model, no network and no commands: every call is served from the recording. `orno replay` has no `-e` flag, so the three env names must be set in the environment. Use the same review mode, prompts and schemas as the original run to match its recorded requests.
+Replay reads the mode and budget from the recording and serves every call from that recording. Use the same pipeline, prompts and schemas as the original run to match its recorded requests.
 
 ## How it maps to the skill
 
@@ -136,7 +139,7 @@ With an OpenRouter key, the blind wave uses GLM, Gemini and DeepSeek for each ro
 
 DeepSeek explorers run with effort `NONE`. Its thinking mode refuses a tool turn unless the earlier reasoning comes back with it. orno 2.3.0 sends that reasoning back and the dogfood workflow is pinned to it, but `EXPLORER_EFFORT` stays until a run confirms thinking mode works with tools.
 
-The list prices in `MODELS` drive Orno's cost estimate. OpenRouter cache reads count at the full input rate. Each explorer gets `max_total_tokens: 4000000`. The $5 run cap applies in every mode, with one call per agent, up to nine command calls and a 2,700-second timeout. A run that runs out of budget before completing the required reviews yields `INCOMPLETE` unless a Critical finding already makes it `FAIL`.
+The list prices in `MODELS` drive Orno's cost estimate. OpenRouter cache reads count at the full input rate. Each explorer gets `max_total_tokens: 4000000`, and there is one call per agent, up to nine command calls and a 2,700-second timeout. Claude routes can reach $5 on large reviews. If the run hits its overall cost cap, Orno can stop before writing a report. A missing required review yields `INCOMPLETE` when consolidation can finish and there are no Critical findings.
 
 ## Middleware
 
@@ -156,7 +159,7 @@ policy: { max_tool_output_bytes: 65536 }
 
 `context_budget` evicts old turns once a request would pass about 128k tokens (window minus reserve). The diff, the changed files and the instructions are protected and always stay. The reserve leaves reasoning models room to think: at 8k, a long think used it up and the reply came back empty. Orno calibrates its token estimate from provider-reported usage and evicts in batches down to three quarters of the input budget, keeping the cut so the provider's cached prefix survives. Details are in the [context fitting](../../docs/reference/middleware.md#context-fitting) section. `pii` redacts email addresses, which diffs often carry, before three providers see them. See [`docs/reference/middleware.md`](../../docs/reference/middleware.md) for each control.
 
-Anthropic and mixed modes enable `prompt_cache: {}` for the Claude lenses, questioner and answerer, whose tool turns can reuse the cache. See [prompt caching](../../docs/reference/middleware.md#prompt-caching).
+Anthropic and mixed modes enable `prompt_cache: {}` for the Claude lenses and design agents, whose tool turns can reuse the cache. See [prompt caching](../../docs/reference/middleware.md#prompt-caching).
 
 ### Measured
 
@@ -193,7 +196,8 @@ For that workload the middleware was a guardrail, not a large saver: it bounds h
 - **PR body via env, then file.** The description goes through an env var into `${RUNNER_TEMP}/pr-body.md` and reaches the pipeline as `PR_BODY_FILE`. It is never interpolated into a shell line.
 - **Provider selection.** With both GitHub secrets, CI selects mixed mode. With only `ANTHROPIC_API_KEY` it selects Anthropic mode, and with only `OPENROUTER_API_KEY` it selects OpenRouter mode. With neither, setup fails.
 - **Data sent to providers.** Setting `ANTHROPIC_API_KEY` enables direct requests to `api.anthropic.com`. Context-aware reviewers can receive the diff, changed-file text, PR description and repository snippets. Blind reviewers receive only the diff. OpenRouter requests go to `openrouter.ai`.
-- **Secrets.** The setup step writes the selected credentials to a mode-600 file in the runner temp directory. Orno gets the file through `--secrets-file` and the workflow removes it after the run. The trusted checkout receives only the mode name. A separate step uses `GH_TOKEN` to post the saved report.
+- **Secrets.** The setup step writes the selected credentials to a mode-600 file in the runner temp directory. Orno gets the file through `--secrets-file` and the workflow removes it immediately after the run. The workflow passes the mode as a non-secret env value. A separate step uses `GH_TOKEN` to post the saved report.
+- **Claude cost cap.** Set the GitHub repository variable `ANTHROPIC_REVIEW_MAX_COST_USD` to change the $5 default for Anthropic and mixed runs.
 - **Verdict gate.** A final step reads the report's last line. `PASS` passes. `FAIL`, `INCOMPLETE` and a malformed line fail the check. Re-run the job on `INCOMPLETE`.
 - **Skips.** The job skips with a notice when the pipeline is not on `master` yet (the bootstrap PR that introduces it), and when the PR has no diff against its base.
 
@@ -202,7 +206,7 @@ For that workload the middleware was a guardrail, not a large saver: it bounds h
 | To change | Edit |
 | --- | --- |
 | Models and prices | `MODELS` in `pipeline.js` |
-| Which families run the blind wave | `BLIND_MODELS` in `pipeline.js` |
+| Which families run the blind wave | `ROUTES` in `pipeline.js` |
 | Critical confidence (80), low-confidence cutoff (60), line slack (3), blind-to-lens mapping | Constants and `BLIND_CORROBORATES` at the top of `lib/consolidate.js` |
 | Diff size cap (80,000 bytes) | `MAX_DIFF_BYTES` in `pipeline.js` |
 | Changed-file text cap for lenses (120,000 bytes) | `MAX_SOURCE_BYTES` in `pipeline.js` |

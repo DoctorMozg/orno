@@ -13,14 +13,15 @@
 //   PR_REPO       absolute path to the checkout under review (HEAD is reviewed)
 //   PR_BASE_SHA   the base; the diff is `PR_BASE_SHA...HEAD`
 //   PR_BODY_FILE  file holding the pull-request description (`/dev/null` for none)
-// Credentials are resolved by the transport. review-mode.txt holds only the route.
-import { fence, file } from "orno";
+//   REVIEW_MODE  openrouter, anthropic, or mixed
+//   ANTHROPIC_REVIEW_MAX_COST_USD  run cap for anthropic and mixed
+import { fence } from "orno";
 import { render, system } from "./lib/template.js";
 import * as schemas from "./lib/schemas.js";
 import { BLIND_CORROBORATES, LENSES, consolidate, parseAnchor } from "./lib/consolidate.js";
 import { renderReport } from "./lib/report.js";
 
-export const env = ["PR_REPO", "PR_BASE_SHA", "PR_BODY_FILE"];
+export const env = ["PR_REPO", "PR_BASE_SHA", "PR_BODY_FILE", "REVIEW_MODE", "ANTHROPIC_REVIEW_MAX_COST_USD"];
 export const secrets = ["ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"];
 
 // Direct Anthropic and OpenRouter list prices on 2026-12-08
@@ -32,7 +33,6 @@ const MODELS = {
   haiku: { provider: "anthropic", model: "claude-haiku-4-5-20251001", price: [1, 5, 0.10] },
   sonnet: { provider: "anthropic", model: "claude-sonnet-4-6", price: [3, 15, 0.30] },
 };
-const REVIEW_MODE = file("review-mode.txt").trim();
 const OPENROUTER_BLIND = ["glm", "gemini", "deepseek"];
 const CLAUDE_TIERS = { lens: "haiku", answerer: "haiku", questioner: "sonnet" };
 const ROUTES = {
@@ -40,15 +40,11 @@ const ROUTES = {
   anthropic: { tiers: CLAUDE_TIERS, blind: ["sonnet"] },
   mixed: { tiers: CLAUDE_TIERS, blind: OPENROUTER_BLIND },
 };
-if (!Object.hasOwn(ROUTES, REVIEW_MODE)) {
-  throw new Error("Invalid branch review mode. Use openrouter, anthropic, or mixed.");
-}
-const { tiers: TIERS, blind: BLIND_MODELS } = ROUTES[REVIEW_MODE];
 // Gemini's MEDIUM wrote about 31k reasoning tokens per blind review.
 const BLIND_EFFORT = { gemini: "LOW" };
 // DeepSeek keeps the existing no-thinking setting for repository tool turns.
 // Haiku handles wide exploratory prompts without a thinking-token budget.
-const EXPLORER_EFFORT = { deepseek: "NONE", haiku: "NONE" };
+const EXPLORER_EFFORT = "NONE";
 const MAX_QUESTIONS = 8;
 // Agents that explore the repository. The prompts state a smaller budget than
 // the hard cap: models miscount their calls and batch several per turn, and at
@@ -142,7 +138,15 @@ const lensKey = (lens) => `lens_${lens.replace("-", "_")}`;
 const blindKey = (role, tier) => `blind_${role}_${tier}`;
 
 export function plan(ctx) {
-  const { PR_REPO } = ctx.env;
+  const { PR_REPO, REVIEW_MODE, ANTHROPIC_REVIEW_MAX_COST_USD } = ctx.env;
+  if (!Object.hasOwn(ROUTES, REVIEW_MODE)) {
+    throw new Error("Invalid branch review mode. Use openrouter, anthropic, or mixed.");
+  }
+  const { tiers, blind } = ROUTES[REVIEW_MODE];
+  const maxCost = REVIEW_MODE === "openrouter" ? 5 : Number(ANTHROPIC_REVIEW_MAX_COST_USD);
+  if (!Number.isFinite(maxCost) || maxCost <= 0) {
+    throw new Error("ANTHROPIC_REVIEW_MAX_COST_USD must be a positive finite number.");
+  }
   const agents = {};
   const explorer = {
     roots: [PR_REPO],
@@ -153,8 +157,8 @@ export function plan(ctx) {
   const exploreVars = { REPO: PR_REPO, MAX_TOOL_CALLS: STATED_TOOL_CALLS };
 
   for (const lens of LENSES) {
-    agents[lensKey(lens)] = agent(TIERS.lens, {
-      effort: EXPLORER_EFFORT[TIERS.lens] ?? "MEDIUM",
+    agents[lensKey(lens)] = agent(tiers.lens, {
+      effort: EXPLORER_EFFORT,
       systemPrompt: system(`prompts/lens/${lens}.md`, "prompts/lens/shared.md", exploreVars),
       schema: schemas.LENS,
       tools: READ_TOOLS,
@@ -164,7 +168,7 @@ export function plan(ctx) {
   }
   // Blind reviewers get no tools, so the diff is all they can ever see.
   for (const role of Object.keys(BLIND_CORROBORATES))
-    for (const tier of BLIND_MODELS)
+    for (const tier of blind)
       agents[blindKey(role, tier)] = agent(tier, {
         effort: BLIND_EFFORT[tier] ?? "MEDIUM",
         systemPrompt: render("prompts/blind/shared.md"),
@@ -175,15 +179,16 @@ export function plan(ctx) {
   // Ask and grade share one role and prompt, as in the skill. The grader is a
   // fresh context that only knows its rubric through the grading request.
   const questioner = {
-    effort: EXPLORER_EFFORT[TIERS.questioner] ?? "HIGH",
+    effort: "HIGH",
     systemPrompt: render("prompts/questions/questioner.md", { ...exploreVars, MAX_QUESTIONS }),
     tools: READ_TOOLS,
     policy: explorer,
+    cache: true,
   };
-  agents.questioner = agent(TIERS.questioner, { ...questioner, schema: schemas.QUESTIONS, cache: true });
-  agents.grader = agent(TIERS.questioner, { ...questioner, schema: schemas.GRADES });
-  agents.answerer = agent(TIERS.answerer, {
-    effort: EXPLORER_EFFORT[TIERS.answerer] ?? "MEDIUM",
+  agents.questioner = agent(tiers.questioner, { ...questioner, schema: schemas.QUESTIONS });
+  agents.grader = agent(tiers.questioner, { ...questioner, schema: schemas.GRADES });
+  agents.answerer = agent(tiers.answerer, {
+    effort: EXPLORER_EFFORT,
     systemPrompt: render("prompts/questions/answerer.md", exploreVars),
     schema: schemas.ANSWERS,
     tools: READ_TOOLS,
@@ -196,8 +201,7 @@ export function plan(ctx) {
       max_agent_calls: Object.keys(agents).length,
       max_cmd_calls: 9,
       timeout_secs: 2700,
-      // Keep the same run cap across providers.
-      max_cost_usd: 5,
+      max_cost_usd: maxCost,
     },
     // Every token-saving control orno ships. Read output is not a recognized
     // command transcript, so command_filter only matters if a lens ever gets
@@ -248,10 +252,10 @@ async function attempt(name, tier, call) {
   }
 }
 
-async function questionReview(ctx, { DIFF, TASK, BASE, REPO }) {
+async function questionReview(ctx, { DIFF, TASK, BASE, REPO }, tiers) {
   const asked = await attempt(
     "questioner (ask)",
-    TIERS.questioner,
+    tiers.questioner,
     () => ctx.agent.questioner(render("prompts/questions/ask.md", { DIFF, TASK, BASE, MAX_QUESTIONS }), {
       phase: "Design questions",
       label: "ask",
@@ -276,7 +280,7 @@ async function questionReview(ctx, { DIFF, TASK, BASE, REPO }) {
   const asking = questions.map(({ rubric, ...q }) => q);
   const answered = await attempt(
     "answerer",
-    TIERS.answerer,
+    tiers.answerer,
     () => ctx.agent.answerer(
       render("prompts/questions/answer.md", {
         QUESTIONS: fence(JSON.stringify(asking, null, 2)),
@@ -295,7 +299,7 @@ async function questionReview(ctx, { DIFF, TASK, BASE, REPO }) {
   const grading = questions.map((q) => ({ ...q, answer: answers.find((a) => a.id === q.id) ?? null }));
   const graded = await attempt(
     "questioner (grade)",
-    TIERS.questioner,
+    tiers.questioner,
     () => ctx.agent.grader(
       render("prompts/questions/grade.md", { GRADING: fence(JSON.stringify(grading, null, 2)) }),
       { phase: "Design questions", label: "grade" },
@@ -351,7 +355,8 @@ function capReport(report, verdict) {
 }
 
 export async function run(ctx) {
-  const { PR_REPO: REPO, PR_BASE_SHA: BASE, PR_BODY_FILE } = ctx.env;
+  const { PR_REPO: REPO, PR_BASE_SHA: BASE, PR_BODY_FILE, REVIEW_MODE } = ctx.env;
+  const { tiers, blind } = ROUTES[REVIEW_MODE];
   const collect = { phase: "Collect" };
   const [diffStep, filesStep, metaStep, taskStep] = await Promise.all([
     ctx.cmd.collect_diff([REPO, BASE, MAX_DIFF_BYTES], { ...collect, label: "diff" }),
@@ -384,11 +389,11 @@ export async function run(ctx) {
 
   const lensTask = render("prompts/lens/task.md", vars);
   const lensCalls = LENSES.map((lens) =>
-    attempt(lensKey(lens), TIERS.lens, () => ctx.agent[lensKey(lens)](lensTask, { phase: "Wave A", label: lens })),
+    attempt(lensKey(lens), tiers.lens, () => ctx.agent[lensKey(lens)](lensTask, { phase: "Wave A", label: lens })),
   );
   const blindCalls = Object.keys(BLIND_CORROBORATES).flatMap((role) => {
     const prompt = render(`prompts/blind/${role}.md`, vars);
-    return BLIND_MODELS.map((tier) =>
+    return blind.map((tier) =>
       attempt(blindKey(role, tier), tier, () => ctx.agent[blindKey(role, tier)](prompt, {
         phase: "Wave B",
         label: `${role}@${tier}`,
@@ -398,7 +403,7 @@ export async function run(ctx) {
   const [lensDone, blindDone, qr] = await Promise.all([
     Promise.all(lensCalls),
     Promise.all(blindCalls),
-    questionReview(ctx, vars),
+    questionReview(ctx, vars, tiers),
   ]);
 
   const lensResults = lensDone.map((r, i) => ({
