@@ -192,6 +192,60 @@ responses and is separate from normalized billing and budget usage.
 See the [middleware reference](https://github.com/DoctorMozg/orno/blob/master/docs/reference/middleware.md)
 for all controls and their boundaries.
 
+## Testing offline
+
+`@doctormozg/orno/testing` exports `FakeLlm`, a local stand-in for the
+Anthropic Messages API, so a test can run a pipeline's agents without a model
+or network access. Point an `anthropic` agent's `base_url` at `fake.baseUrl`,
+queue replies with `fake.reply()`, and check what the agent sent through
+`fake.requests`:
+
+```js
+import assert from "node:assert/strict";
+import { run } from "@doctormozg/orno";
+import { FakeLlm } from "@doctormozg/orno/testing";
+
+const fake = await FakeLlm.start();
+try {
+  fake.reply({ text: "hello from fake" });
+  const { output } = await run(
+    () => ({
+      budget: { max_agent_calls: 1, timeout_secs: 30 },
+      agents: {
+        helper: {
+          provider: "anthropic",
+          model: "claude-test",
+          base_url: fake.baseUrl,
+          policy: {
+            max_iterations: 2,
+            max_total_tokens: 10_000,
+            max_tool_calls: 0,
+            max_subagent_depth: 0,
+            allow_network: false,
+            allow_mutations: false,
+            on_parse_error: "fail",
+          },
+        },
+      },
+    }),
+    async (ctx) => (await ctx.agent.helper("Say hello.")).text,
+  );
+  assert.equal(output, "hello from fake");
+  assert.equal(fake.requests[0]?.model, "claude-test");
+  console.log(fake.requests[0]?.messages);
+} finally {
+  await fake.close();
+}
+```
+
+No API key is needed while `base_url` is set. Replies are served in order. To
+script a tool call, queue `fake.reply({ toolCalls: [{ name: "Read", input:
+{ path: "notes.txt" } }] })` and then the text reply that follows it; `usage`
+sets the token counts the agent reports. When the queue runs out, the fake
+answers with HTTP 500 and a message naming `FakeLlm`. Orno retries a 500 a few
+times, then the agent call rejects with an `OrnoError`. Streaming calls are not
+supported.
+
 The CLI continues to run standalone pipeline files. Recording and replay of
 those files are available through the CLI.
 

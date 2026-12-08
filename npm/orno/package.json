@@ -18,6 +18,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js"
     }
   },
   "engines": {
@@ -26,7 +30,7 @@
   "scripts": {
     "build": "node scripts/generate-types.mjs && tsc --project tsconfig.json",
     "build:examples": "npm run build && tsc --project examples/tsconfig.json",
-    "test": "npm run build && npm run typecheck && node --test test/run.test.mjs",
+    "test": "npm run build && npm run typecheck && node --test test/run.test.mjs test/testing.test.mjs",
     "test:middleware": "node --test test/middleware.test.mjs",
     "typecheck": "tsc --project tsconfig.test.json"
   },
