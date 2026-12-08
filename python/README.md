@@ -190,6 +190,63 @@ def on_event(envelope: orno.EventEnvelope) -> None:
         print(event["failed_nodes"], event.get("error"))
 ```
 
+## Testing offline
+
+`orno.testing.FakeLlm` is a local stand-in for the Anthropic Messages API, so
+a test can run a pipeline's agents without a model or network access. Point an
+`anthropic` agent's `base_url` at `fake.base_url`, queue replies with
+`fake.reply()`, and check what the agent sent through `fake.requests`:
+
+```python
+import asyncio
+
+import orno
+from orno.testing import FakeLlm
+
+
+async def main() -> None:
+    async with FakeLlm() as fake:
+        fake.reply(text="hello from fake")
+        plan: orno.PlanSpec = {
+            "budget": {"max_agent_calls": 1, "timeout_secs": 30},
+            "agents": {
+                "helper": {
+                    "provider": "anthropic",
+                    "model": "claude-test",
+                    "base_url": fake.base_url,
+                    "policy": {
+                        "max_iterations": 2,
+                        "max_total_tokens": 10_000,
+                        "max_tool_calls": 0,
+                        "max_subagent_depth": 0,
+                        "allow_network": False,
+                        "allow_mutations": False,
+                        "on_parse_error": "fail",
+                    },
+                },
+            },
+        }
+
+        async def pipeline(ctx: orno.RunContext) -> str:
+            return (await ctx.agent["helper"]("Say hello.")).text
+
+        result = await orno.run(lambda _: plan, pipeline)
+        assert result.output == "hello from fake"
+        assert fake.requests[0]["model"] == "claude-test"
+        print(fake.requests[0]["messages"])
+
+
+asyncio.run(main())
+```
+
+No API key is needed while `base_url` is set. Replies are served in order. To
+script a tool call, queue `fake.reply(tool_calls=[{"name": "Read", "input":
+{"path": "notes.txt"}}])` and then the text reply that follows it; `usage`
+sets the token counts the agent reports. When the queue runs out, the fake
+answers with HTTP 500 and a message naming `FakeLlm`. Orno retries a 500 a few
+times, then the agent call raises `OrnoError`. Streaming calls are not
+supported.
+
 Orno supports Python 3.11 and later. Wheels contain an Orno executable for
 Linux x64 and ARM64 (static, for glibc and musl distributions), macOS ARM64, or
 Windows x64. On other platforms pip installs a wheel without an executable,
