@@ -11,6 +11,7 @@ use super::helpers::{
     EchoTool, FailingTransport, LongOutputTool, RecordingScriptedTransport, agent_with_tools,
     request, text_response, tool_calls_response,
 };
+use crate::agent::loop_agent::turns::check_seeded_history;
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::agent::output_schema::missing_respond_feedback;
 use crate::agent::{Agent, AgentRequest, INTERRUPTED_TOOL_RESULT, RESPOND_ACCEPTED_RESULT};
@@ -32,6 +33,7 @@ const OUTPUT_LEN: usize = 600;
 const OVER_CAP_SEED_LEN: usize = 600;
 const BUDGET_SEED_LEN: usize = 16_000;
 const BUDGET_TASK_LEN: usize = 24_000;
+const PAIRED_RESULT_LEN: usize = 300;
 
 /// One line per message, so whole conversations compare with `assert_eq!`.
 fn turns(messages: &[OrnoChatMessage]) -> Vec<String> {
@@ -1030,6 +1032,102 @@ async fn reasoning_left_unchanged_by_privacy_is_recorded_verbatim() {
     );
 }
 
+fn block(data: Value) -> ReasoningPart {
+    ReasoningPart::Block { data }
+}
+
+/// A `reasoning.text` detail as `OpenRouter` sends it, with readable text.
+fn openrouter_text(text: &str) -> ReasoningPart {
+    block(json!({
+        "type": "reasoning.text",
+        "text": text,
+        "signature": null,
+        "id": "rs_1",
+        "format": "openai-responses-v1",
+        "index": 0,
+    }))
+}
+
+/// Blocks holding only encrypted data, with no text a policy could check.
+fn opaque_blocks() -> Vec<ReasoningPart> {
+    vec![
+        block(json!({"type": "redacted_thinking", "data": "EuYBCkQYAiJA"})),
+        block(json!({"type": "reasoning.encrypted", "data": "gAAAAABo", "id": "rs_3", "index": 1})),
+    ]
+}
+
+#[rstest]
+#[case::openrouter_text_with_email(
+    PrivacyAction::Redact,
+    vec![openrouter_text("mail bob@example.com"), thought("mail bob@example.com")],
+    Vec::new(),
+)]
+#[case::openrouter_text_blocked(
+    PrivacyAction::Block,
+    vec![openrouter_text("mail bob@example.com"), thought("mail bob@example.com")],
+    Vec::new(),
+)]
+#[case::thinking_block_with_email(
+    PrivacyAction::Redact,
+    vec![block(json!({"type": "thinking", "thinking": "mail bob@example.com", "signature": "sig-1"}))],
+    Vec::new(),
+)]
+#[case::summary_block_with_email(
+    PrivacyAction::Redact,
+    vec![block(json!({"type": "reasoning.summary", "summary": "mail bob@example.com", "id": "rs_2", "index": 0}))],
+    Vec::new(),
+)]
+#[case::text_under_an_unknown_key(
+    PrivacyAction::Redact,
+    vec![block(json!({"type": "reasoning.note", "content": "mail bob@example.com", "id": "rs_9", "index": 0}))],
+    Vec::new(),
+)]
+// The block alone is clean, but it repeats reasoning whose text twin the policy changed.
+#[case::clean_text_block_goes_with_changed_text(
+    PrivacyAction::Redact,
+    vec![
+        openrouter_text("read the file first"),
+        thought("read the file first; mail bob@example.com"),
+    ],
+    Vec::new(),
+)]
+#[case::opaque_blocks_are_kept(
+    PrivacyAction::Redact,
+    [opaque_blocks(), vec![thought("mail bob@example.com")]].concat(),
+    opaque_blocks(),
+)]
+#[case::unchanged_reasoning_is_kept_verbatim(
+    PrivacyAction::Redact,
+    vec![openrouter_text("read the file first"), thought("read the file first")],
+    vec![openrouter_text("read the file first"), thought("read the file first")],
+)]
+#[tokio::test]
+async fn reasoning_blocks_follow_the_privacy_check(
+    #[case] action: PrivacyAction,
+    #[case] reasoning: Vec<ReasoningPart>,
+    #[case] expected: Vec<ReasoningPart>,
+) {
+    let mut response = tool_calls_response(&[echo("c1")]);
+    response.reasoning = reasoning.clone();
+    let transport = scripted(vec![response, text_response("done")]);
+    let agent = echo_agent(transport.clone(), Arc::new(InMemorySink::new()));
+    let mut req = echo_request(2, 1);
+    req.middleware = email_privacy(action);
+
+    let run = agent.run("run_test", "n", req).await;
+
+    run.result
+        .expect("reasoning the policy would change must not fail the run");
+    assert_eq!(recorded_reasoning(&run.transcript), expected);
+    let serialized = serde_json::to_string(&run.transcript).expect("serialize the transcript");
+    assert!(!serialized.contains("bob@example.com"), "{serialized}");
+    let second = &transport.messages_seen()[1];
+    assert!(
+        matches!(&second[0], OrnoChatMessage::ToolCalls { reasoning: sent, .. } if *sent == reasoning),
+        "the provider must get its reasoning back unaltered: {second:?}",
+    );
+}
+
 #[rstest]
 #[case::orphan_result(
     vec![OrnoChatMessage::user("a"), OrnoChatMessage::tool_result("orphan-7", "r")],
@@ -1053,6 +1151,54 @@ async fn reasoning_left_unchanged_by_privacy_is_recorded_verbatim() {
         OrnoChatMessage::tool_result("c3", "r"),
     ],
     "c2"
+)]
+#[case::late_result_for_an_earlier_closed_batch(
+    vec![
+        OrnoChatMessage::user("a"),
+        OrnoChatMessage::tool_calls(vec![echo_call("c1")], Vec::new()),
+        OrnoChatMessage::tool_result("c1", "r1"),
+        OrnoChatMessage::tool_calls(vec![echo_call("c2")], Vec::new()),
+        OrnoChatMessage::tool_result("c2", "r2"),
+        OrnoChatMessage::tool_result("c1", "late"),
+    ],
+    "c1"
+)]
+#[case::duplicate_result_in_a_batch(
+    vec![
+        OrnoChatMessage::user("a"),
+        OrnoChatMessage::tool_calls(vec![echo_call("c1"), echo_call("c2")], Vec::new()),
+        OrnoChatMessage::tool_result("c1", "r1"),
+        OrnoChatMessage::tool_result("c1", "again"),
+        OrnoChatMessage::tool_result("c2", "r2"),
+    ],
+    "c1"
+)]
+#[case::result_after_a_message(
+    vec![
+        OrnoChatMessage::user("a"),
+        OrnoChatMessage::tool_calls(vec![echo_call("c1")], Vec::new()),
+        OrnoChatMessage::tool_result("c1", "r1"),
+        OrnoChatMessage::user("b"),
+        OrnoChatMessage::tool_result("c1", "late"),
+    ],
+    "c1"
+)]
+#[case::user_after_open_batch(
+    vec![
+        OrnoChatMessage::user("a"),
+        OrnoChatMessage::tool_calls(vec![echo_call("c1"), echo_call("c2")], Vec::new()),
+        OrnoChatMessage::tool_result("c1", "r1"),
+        OrnoChatMessage::user("x"),
+    ],
+    "c2"
+)]
+#[case::assistant_after_open_batch(
+    vec![
+        OrnoChatMessage::user("a"),
+        OrnoChatMessage::tool_calls(vec![echo_call("c1")], Vec::new()),
+        OrnoChatMessage::assistant("b"),
+    ],
+    "c1"
 )]
 #[tokio::test]
 async fn invalid_seeded_history_is_rejected(
@@ -1100,23 +1246,24 @@ async fn invalid_seeded_history_is_rejected(
     ],
     vec![interrupted("c4"), "user: say hi".to_string(), "assistant: done".to_string()],
 )]
-// Orphan means no earlier call with that id, so a late result for a closed batch is valid.
-#[case::late_result_for_an_earlier_closed_batch(
+#[case::messages_between_closed_batches(
     vec![
         OrnoChatMessage::user("a"),
         OrnoChatMessage::tool_calls(vec![echo_call("c1")], Vec::new()),
         OrnoChatMessage::tool_result("c1", "r1"),
+        OrnoChatMessage::assistant("b"),
+        OrnoChatMessage::user("c"),
         OrnoChatMessage::tool_calls(vec![echo_call("c2")], Vec::new()),
         OrnoChatMessage::tool_result("c2", "r2"),
-        OrnoChatMessage::tool_result("c1", "late"),
     ],
     vec![
         "user: a".to_string(),
         "calls: c1=EchoTool".to_string(),
         "result c1: r1".to_string(),
+        "assistant: b".to_string(),
+        "user: c".to_string(),
         "calls: c2=EchoTool".to_string(),
         "result c2: r2".to_string(),
-        "result c1: late".to_string(),
         "user: say hi".to_string(),
     ],
     vec!["user: say hi".to_string(), "assistant: done".to_string()],
@@ -1139,4 +1286,73 @@ async fn valid_seeded_history_is_accepted(
     // Only the open last batch gets a closure; answered calls are sent as they are.
     assert_eq!(turns(&transport.messages_seen()[0]), first_request);
     assert_eq!(turns(&run.transcript), transcript);
+}
+
+#[tokio::test]
+async fn truncation_keeps_seeded_tool_pairs() {
+    let transport = scripted(vec![text_response("done")]);
+    let agent = echo_agent(transport.clone(), Arc::new(InMemorySink::new()));
+    let result = "r".repeat(PAIRED_RESULT_LEN);
+    // 100 + 20 + 302 + 302 + 100 + 10 + 302 bytes, plus the 6-byte task: 1142.
+    let mut req = seeded_request(vec![
+        OrnoChatMessage::user("a".repeat(SEED_LEN)),
+        OrnoChatMessage::tool_calls(vec![echo_call("s1"), echo_call("s2")], Vec::new()),
+        OrnoChatMessage::tool_result("s2", result.as_str()),
+        OrnoChatMessage::tool_result("s1", result.as_str()),
+        OrnoChatMessage::assistant("b".repeat(SEED_LEN)),
+        OrnoChatMessage::tool_calls(vec![echo_call("s3")], Vec::new()),
+        OrnoChatMessage::tool_result("s3", result.as_str()),
+    ]);
+    req.policy.max_message_history_bytes = Some(HISTORY_CAP);
+    req.policy.on_history_overflow = OnHistoryOverflow::Truncate;
+
+    let run = agent.run("run_test", "n", req).await;
+
+    run.result.expect("the run must finish");
+    let first = &transport.messages_seen()[0];
+    // Evicting the user seed leaves 1042 bytes; a cut after `s2`'s result would orphan `s1`'s.
+    assert_eq!(
+        turns(first),
+        [
+            format!("assistant: {}", "b".repeat(SEED_LEN)),
+            "calls: s3=EchoTool".to_string(),
+            format!("result s3: {result}"),
+            "user: say hi".to_string(),
+        ],
+    );
+    assert!(check_seeded_history(first).is_ok(), "{:?}", turns(first));
+}
+
+#[tokio::test]
+async fn context_budget_fitting_keeps_seeded_tool_pairs() {
+    // In tokens: task 6000 + seed 5400 fit the 12_000 input budget, and the 1600-token
+    // turn overflows it. Dropping the calls and `s2`'s 4600 alone would reach the 9000
+    // low watermark, so only unit grouping takes `s1`'s 800 along.
+    const S2_RESULT: usize = 18_400;
+    const S1_RESULT: usize = 3_200;
+    const OUTPUT: usize = 6_400;
+    let transport = scripted(vec![long_call("c1"), text_response("done")]);
+    let agent = long_output_agent(transport.clone(), OUTPUT);
+    let mut req = budgeted_pinned_task_request();
+    req.history = vec![
+        OrnoChatMessage::tool_calls(vec![echo_call("s1"), echo_call("s2")], Vec::new()),
+        OrnoChatMessage::tool_result("s2", "r".repeat(S2_RESULT)),
+        OrnoChatMessage::tool_result("s1", "r".repeat(S1_RESULT)),
+    ];
+
+    let run = agent.run("run_test", "n", req).await;
+
+    run.result.expect("the run must finish");
+    let seen = transport.messages_seen();
+    for (at, messages) in seen.iter().enumerate() {
+        assert!(
+            check_seeded_history(messages).is_ok(),
+            "request {at} breaks a tool pair: {:?}",
+            turns(messages),
+        );
+    }
+    assert_eq!(
+        turns(&seen[1]),
+        pinned_task_then_turn(&"p".repeat(BUDGET_TASK_LEN), &"a".repeat(OUTPUT)),
+    );
 }

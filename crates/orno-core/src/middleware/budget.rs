@@ -219,6 +219,8 @@ impl ContextFit {
     /// input is at three quarters of its budget, and later turns keep that cut.
     /// The `pinned` message is protected like the task and sent first once older turns are cut.
     /// `pinned` indexes a single `User` message in `request.messages`: the seeded run's task.
+    /// Eviction groups by position, so each `ToolCalls` message must be followed directly by its
+    /// results.
     #[expect(
         clippy::too_many_arguments,
         reason = "pinned is per turn; allowed/require_respond are shared with fit and fit_once"
@@ -1108,6 +1110,88 @@ mod tests {
         assert!(starts_with_task(&next), "{:?}", next.messages);
         assert_eq!(call_id_after_task(&next), head);
         assert_eq!(next.messages.len(), first.messages.len() + 2);
+    }
+
+    /// A seeded conversation (results out of call order), the task at index 7, then a new turn.
+    fn seeded_paired_messages(seed: &str, result: &str) -> Vec<OrnoChatMessage> {
+        [
+            vec![OrnoChatMessage::user(seed)],
+            turn(&["s1", "s2"], result),
+            vec![OrnoChatMessage::assistant("noted")],
+            turn(&["s3"], result),
+            vec![OrnoChatMessage::user("task")],
+            turn(&["c1"], result),
+        ]
+        .concat()
+    }
+
+    /// Whether every `ToolCalls` is followed directly by exactly its own results, and no
+    /// result stands anywhere else.
+    fn tool_pairs_intact(messages: &[OrnoChatMessage]) -> bool {
+        let mut open: Vec<&str> = Vec::new();
+        for message in messages {
+            match message {
+                OrnoChatMessage::ToolCalls { calls, .. } => {
+                    if !open.is_empty() {
+                        return false;
+                    }
+                    open = calls.iter().map(|call| call.call_id.as_str()).collect();
+                },
+                OrnoChatMessage::ToolResult { call_id, .. } => {
+                    let Some(at) = open.iter().position(|id| id == call_id) else {
+                        return false;
+                    };
+                    open.remove(at);
+                },
+                _ if !open.is_empty() => return false,
+                _ => {},
+            }
+        }
+        open.is_empty()
+    }
+
+    #[test]
+    fn units_keep_seeded_results_with_their_batch() {
+        let messages = seeded_paired_messages("seed", "x");
+
+        let units: Vec<(usize, usize)> = evictable_history_units(&messages, Some(7))
+            .map(|(start, unit)| (start, unit.len()))
+            .collect();
+
+        assert_eq!(units, [(0, 1), (1, 3), (4, 1), (5, 2)]);
+    }
+
+    #[test]
+    fn fit_turn_never_orphans_a_seeded_result() {
+        let mut request = LlmRequest::from_prompt("openai", "fake-model", "");
+        request.messages = Arc::new(seeded_paired_messages(
+            &"seed ".repeat(50),
+            &"r".repeat(200),
+        ));
+        assert!(tool_pairs_intact(&request.messages));
+        assert!(
+            !tool_pairs_intact(&request.messages[3..]),
+            "a cut inside the s1/s2 batch must count as broken"
+        );
+        let mut protected = request.clone();
+        protected.messages = Arc::new(request.messages[7..].to_vec());
+        let lowest = estimate_input_tokens(&protected) + 16;
+        let highest = estimate_input_tokens(&request) + 16;
+        let mut evicted_any = false;
+
+        for window in lowest..=highest {
+            let fitted = ContextFit::default()
+                .fit_turn(&request, &settings(window), &[], false, Some(7))
+                .unwrap_or_else(|err| panic!("window {window}: {err:?}"));
+
+            assert!(
+                tool_pairs_intact(&fitted.messages),
+                "window {window}: {:?}",
+                fitted.messages
+            );
+            evicted_any |= fitted.messages.len() < request.messages.len();
+        }
+        assert!(evicted_any, "some window must evict seeded units");
     }
 
     #[test]
