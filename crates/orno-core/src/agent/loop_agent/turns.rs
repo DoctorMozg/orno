@@ -247,41 +247,89 @@ const BLOCK_OPAQUE_KEYS: [&str; 7] = [
     "encrypted_content",
 ];
 
-/// A raw block can answer a server tool call, and that call's id is an identifier, not text.
-const RAW_BLOCK_OPAQUE_KEYS: [&str; 1] = ["tool_use_id"];
+/// Raw-block keys beyond [`BLOCK_OPAQUE_KEYS`]: a server tool call's id, and signed or encrypted
+/// fields that must round-trip byte-identical.
+const RAW_BLOCK_OPAQUE_KEYS: [&str; 3] = ["tool_use_id", "thoughtSignature", "encrypted_index"];
 
 /// The key a raw block's readable entries sit under in [`raw_block_text`].
-pub(super) const RAW_BLOCK_NAMESPACE: &str = "raw_block";
+const RAW_BLOCK_NAMESPACE: &str = "raw_block";
 
-/// A block's non-opaque, non-empty entries nested under `namespace`, or `None` for an opaque or
-/// non-object block. The namespace keeps field rules written for tool arguments off blocks.
-fn block_projection(data: &Value, namespace: &str, extra_opaque: &[&str]) -> Option<Value> {
+/// A reasoning block's non-opaque, non-empty entries nested under `reasoning`, or `None` for an
+/// opaque or non-object block. The namespace keeps field rules written for tool arguments off it.
+fn block_text(data: &Value) -> Option<Value> {
     let fields = data.as_object()?;
     let projection: Map<String, Value> = fields
         .iter()
-        .filter(|(key, value)| {
-            !BLOCK_OPAQUE_KEYS.contains(&key.as_str())
-                && !extra_opaque.contains(&key.as_str())
-                && !value.is_null()
-                && value.as_str() != Some("")
-        })
+        .filter(|(key, value)| !BLOCK_OPAQUE_KEYS.contains(&key.as_str()) && !is_empty_value(value))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    (!projection.is_empty()).then(|| {
-        let mut wrapper = Map::new();
-        wrapper.insert(namespace.to_owned(), Value::Object(projection));
-        Value::Object(wrapper)
-    })
+    (!projection.is_empty()).then(|| namespaced("reasoning", Value::Object(projection)))
 }
 
-/// A reasoning block's readable entries nested under `reasoning`.
-fn block_text(data: &Value) -> Option<Value> {
-    block_projection(data, "reasoning", &[])
-}
-
-/// A raw block's readable entries nested under [`RAW_BLOCK_NAMESPACE`].
+/// A raw block's readable entries nested under [`RAW_BLOCK_NAMESPACE`], or `None` for an object
+/// block holding no readable entry. Non-object data is scanned whole.
 pub(super) fn raw_block_text(data: &Value) -> Option<Value> {
-    block_projection(data, RAW_BLOCK_NAMESPACE, &RAW_BLOCK_OPAQUE_KEYS)
+    let projection = raw_projection(data);
+    if projection.as_object().is_some_and(Map::is_empty) {
+        return None;
+    }
+    Some(namespaced(RAW_BLOCK_NAMESPACE, projection))
+}
+
+/// Writes the strings of a redacted [`raw_block_text`] projection back to their paths in `data`.
+pub(super) fn write_raw_block_text(data: &mut Value, mut redacted: Value) {
+    write_strings(data, redacted[RAW_BLOCK_NAMESPACE].take());
+}
+
+// Opaque keys are dropped at every depth, as providers sign nested payloads too; arrays keep
+// every slot so a redacted projection maps back onto `data` positionally.
+fn raw_projection(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .filter(|(key, value)| !is_raw_opaque(key) && !is_empty_value(value))
+                .map(|(key, value)| (key.clone(), raw_projection(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(raw_projection).collect()),
+        scalar => scalar.clone(),
+    }
+}
+
+// Redaction only rewrites strings, so walking the projection's own keys and slots reaches every
+// change while the opaque values it left out stay untouched.
+fn write_strings(target: &mut Value, redacted: Value) {
+    match (target, redacted) {
+        (Value::Object(fields), Value::Object(redacted)) => {
+            for (key, value) in redacted {
+                if let Some(slot) = fields.get_mut(&key) {
+                    write_strings(slot, value);
+                }
+            }
+        },
+        (Value::Array(items), Value::Array(redacted)) => {
+            for (slot, value) in items.iter_mut().zip(redacted) {
+                write_strings(slot, value);
+            }
+        },
+        (slot @ Value::String(_), value @ Value::String(_)) => *slot = value,
+        _ => {},
+    }
+}
+
+fn is_raw_opaque(key: &str) -> bool {
+    BLOCK_OPAQUE_KEYS.contains(&key) || RAW_BLOCK_OPAQUE_KEYS.contains(&key)
+}
+
+fn is_empty_value(value: &Value) -> bool {
+    value.is_null() || value.as_str() == Some("")
+}
+
+fn namespaced(namespace: &str, projection: Value) -> Value {
+    let mut wrapper = Map::new();
+    wrapper.insert(namespace.to_owned(), projection);
+    Value::Object(wrapper)
 }
 
 fn is_text_block(part: &ReasoningPart) -> bool {
