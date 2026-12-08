@@ -286,7 +286,7 @@ Emitted exactly once for every refused tool call: by the policy gate (effect fla
 | `not_listed` | yes | The model called a tool missing from `allowed_tools` | `tool is not listed in allowed_tools` |
 | `effect_disallowed` | no | The tool's effect needs a flag that is off | `allow_mutations=false`, `allow_network=false`, `allow_context_writes=false` |
 | `scheme_not_permitted` | no, yes from `WebFetch` | URL scheme other than http/https | `` scheme `<scheme>` not permitted; only http and https are allowed `` |
-| `blocked_address` | no, yes from `WebFetch` | Literal IP, or a host resolving to one, that is not public | `` IP `<ip>` is not a routable public address ``, `` host `<host>` resolved to blocked IP `<ip>` `` |
+| `blocked_address` | no, yes from `WebFetch` | Literal IP, or a host resolving to one, that is not public; `WebFetch` also reports connect-time DNS refusals (redirect hops, rebinding) this way | `` IP `<ip>` is not a routable public address ``, `` host `<host>` resolved to blocked IP `<ip>` `` |
 | `domain_blocked` | no, yes from `WebFetch` | Host matches `blocked_domains` | `` blocked_domains contains `<host>` `` |
 | `domain_not_allowed` | no, yes from `WebFetch` | Host missing from a non-empty `allowed_domains` | `` allowed_domains does not contain `<host>` `` |
 | `dns_failed` | no | DNS lookup failed for a host that is not allowlisted | `` DNS resolution failed for host `<host>`: <error> `` |

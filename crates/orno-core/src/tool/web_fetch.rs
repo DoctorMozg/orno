@@ -11,7 +11,8 @@ use serde_json::Value;
 use tracing::instrument;
 
 use super::net_guard::{
-    DomainRules, DomainVerdict, GuardedDns, SystemResolver, is_blocked_ip, literal_ip,
+    BlockedResolution, DomainRules, DomainVerdict, GuardedDns, SystemResolver, is_blocked_ip,
+    literal_ip,
 };
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::{RecoverableKind, ToolError};
@@ -378,13 +379,22 @@ impl ToolHandler for WebFetchHandler {
 }
 
 /// A request timeout is something the model can retry with a longer
-/// `timeout_secs`; every other transport failure stays terminal.
+/// `timeout_secs`; a connect-time DNS refusal is a policy denial, and
+/// every other transport failure stays terminal.
 fn request_failure(err: reqwest::Error) -> ToolError {
     if err.is_timeout() {
         return ToolError::Recoverable {
             name: "WebFetch".to_string(),
             kind: RecoverableKind::Timeout,
             message: format!("request timed out: {err}"),
+        };
+    }
+    let blocked = std::iter::successors(std::error::Error::source(&err), |e| e.source())
+        .find_map(|e| e.downcast_ref::<BlockedResolution>());
+    if let Some(blocked) = blocked {
+        return ToolError::Denied {
+            code: ToolDenialCode::BlockedAddress,
+            reason: blocked.to_string(),
         };
     }
     ToolError::Invocation {
@@ -1162,6 +1172,7 @@ mod tests {
         assert_eq!(requests.len(), MAX_REDIRECTS + 1);
     }
 
+    /// A connect-time DNS refusal is a `BlockedAddress` denial naming host and IP.
     #[tokio::test]
     async fn default_resolver_refuses_loopback_hostnames() {
         // `localhost` passes check_url as a name; only the connect-time
@@ -1173,18 +1184,95 @@ mod tests {
             )
             .await
             .expect_err("loopback hostname must not connect");
-        let ToolError::Invocation { source, .. } = err else {
-            panic!("expected Invocation");
+        let ToolError::Denied { code, reason } = err else {
+            panic!("expected Denied, got {err:?}");
         };
-        let mut chain = source.to_string();
-        let mut cause = source.source();
-        while let Some(c) = cause {
-            chain = format!("{chain} | {c}");
-            cause = c.source();
-        }
+        assert_eq!(code, ToolDenialCode::BlockedAddress, "reason: {reason}");
+        let ip = reason
+            .strip_prefix("host `localhost` resolved to blocked IP `")
+            .and_then(|rest| rest.strip_suffix('`'))
+            .unwrap_or_else(|| panic!("reason must name host and IP, got: {reason}"));
+        let ip: IpAddr = ip.parse().expect("reason must carry a parseable IP");
         assert!(
-            chain.contains("resolves only to blocked addresses"),
-            "got: {chain}"
+            ip.is_loopback(),
+            "localhost must resolve to loopback, got {ip}"
+        );
+    }
+
+    /// Maps each listed hostname to its address; unknown names fail like NXDOMAIN.
+    #[derive(Debug)]
+    struct MapResolver(Vec<(&'static str, IpAddr)>);
+
+    #[async_trait]
+    impl HostResolver for MapResolver {
+        async fn resolve(&self, host: &str) -> std::io::Result<Vec<IpAddr>> {
+            self.0
+                .iter()
+                .find(|(name, _)| *name == host)
+                .map(|(_, ip)| vec![*ip])
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, host.to_string()))
+        }
+    }
+
+    /// A redirect hop to a name resolving to a blocked IP is a `BlockedAddress` denial.
+    #[tokio::test]
+    async fn redirect_to_name_resolving_to_blocked_ip_is_denied_as_blocked_address() {
+        // Only wiremock's 127.0.0.1 is dialable, so the first hop connects and
+        // the redirect target (127.0.0.2) is refused by the guard, not check_url.
+        fn only_wiremock_allowed(ip: IpAddr) -> bool {
+            ip != IpAddr::from([127, 0, 0, 1])
+        }
+        let resolver = MapResolver(vec![
+            ("start.test", IpAddr::from([127, 0, 0, 1])),
+            ("internal.test", IpAddr::from([127, 0, 0, 2])),
+        ]);
+        let handler = WebFetchHandler::build(
+            None,
+            GuardedDns::with_filter(Arc::new(resolver), only_wiremock_allowed),
+        );
+        let server = server_redirecting_to("http://internal.test:{port}/secret").await;
+        let url = format!("http://start.test:{}/start", server.address().port());
+
+        let err = handler
+            .invoke(
+                ToolInvocation::for_test("call-rebind"),
+                json!({ "url": url }),
+            )
+            .await
+            .expect_err("redirect to a blocked-resolving name must not connect");
+
+        let ToolError::Denied { code, reason } = err else {
+            panic!("expected Denied, got {err:?}");
+        };
+        assert_eq!(code, ToolDenialCode::BlockedAddress, "reason: {reason}");
+        assert_eq!(
+            reason,
+            "host `internal.test` resolved to blocked IP `127.0.0.2`"
+        );
+        let requests = server.received_requests().await.expect("recording is on");
+        assert_eq!(requests.len(), 1, "only the first hop may reach the server");
+    }
+
+    /// A refused connection to an allowed host stays an `Invocation` failure.
+    #[tokio::test]
+    async fn connection_refused_to_allowed_host_stays_invocation() {
+        // Bind then drop to get a loopback port with no listener.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("bind ephemeral port")
+            .port();
+
+        let err = loopback_handler()
+            .invoke(
+                ToolInvocation::for_test("call-refused"),
+                json!({ "url": format!("http://closed.test:{port}/") }),
+            )
+            .await
+            .expect_err("closed port must fail");
+
+        assert!(
+            matches!(&err, ToolError::Invocation { name, .. } if name == "WebFetch"),
+            "connection refused must stay Invocation, got {err:?}"
         );
     }
 }
