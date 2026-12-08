@@ -1700,6 +1700,178 @@ async fn reasoning_the_policy_would_change_is_dropped_from_history(
     assert_free_of_canaries(&history.to_string());
 }
 
+const PII_TAG: &str = "pii-tag-7";
+
+fn regex_pii(pattern: &str) -> Value {
+    json!({ "recognizers": [
+        { "kind": "regex", "id": "tag", "action": "redact", "pattern": pattern }
+    ] })
+}
+
+const MALFORMED_TRANSCRIPT_JS: &str = "try { await ctx.agent.lens(\"go\"); return \"returned\"; } \
+     catch (e) { return [e.kind, e.message]; }";
+
+/// Rewrites only the executor's fixed `visible answer` text.
+fn redact_answer_text(spec: &mut Value) {
+    // Agent level, so the run output that `outcome_of` protects is left alone.
+    spec["agents"]["lens"]["middleware"]["pii"] = regex_pii("visible");
+}
+
+#[rstest::rstest]
+#[case::string(json!("foo"), None, false, "`transcript`")]
+#[case::null(Value::Null, None, false, "`transcript`")]
+#[case::string_unrelated_redaction(json!("foo"), None, true, "`transcript`")]
+#[case::null_unrelated_redaction(Value::Null, None, true, "`transcript`")]
+#[case::string_with_secret(
+    json!(format!("foo {SECRET}")),
+    Some(Guard::Redactor),
+    false,
+    "`transcript`"
+)]
+#[case::bad_message(
+    json!([{ "role": "user", "content": "go" }, { "role": "wizard", "content": "foo" }]),
+    None,
+    false,
+    "`transcript[1]`"
+)]
+#[tokio::test]
+async fn a_transcript_that_is_not_a_message_list_is_an_executor_error(
+    #[case] transcript: Value,
+    #[case] guard: Option<Guard>,
+    #[case] redact_text: bool,
+    #[case] names: &str,
+) {
+    let mut spec = spec_json(&budget(4, 30));
+    let mut setup = TapeSetup::default();
+    if let Some(guard) = guard {
+        guard.install(&mut spec, &mut setup);
+    }
+    if redact_text {
+        redact_answer_text(&mut spec);
+    }
+    let s = script(&spec, MALFORMED_TRANSCRIPT_JS);
+    let recording = s.dir.path().join("run.ndjson");
+    setup.record_to = Some(recording.clone());
+    let agent = CapturingAgent::answering(transcript);
+
+    let done = run_with_agent(&s, &agent, setup).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome.error);
+    let output = done.outcome.output.clone().expect("script output");
+    assert_eq!(output[0], "executor_error", "{output}");
+    let message = output[1].as_str().expect("error message");
+    assert!(message.contains(names), "{message}");
+    for content in ["foo", "wizard", SECRET] {
+        assert!(!message.contains(content), "{content} echoed in {message}");
+    }
+    assert_eq!(dispatched(&agent), 1);
+    assert_no_leak(&done, &recording);
+}
+
+#[tokio::test]
+async fn an_absent_transcript_with_an_unrelated_redaction_still_returns() {
+    let mut spec = spec_json(&budget(4, 30));
+    redact_answer_text(&mut spec);
+    let s = script(&spec, MALFORMED_TRANSCRIPT_JS);
+    let agent = Arc::new(CapturingAgent::default());
+
+    let done = run_with_agent(&s, &agent, TapeSetup::default()).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome.error);
+    assert_eq!(done.outcome.output, Some(json!("returned")));
+}
+
+#[rstest::rstest]
+#[case::tag_in_signature(
+    vec![text_part("check the file"), sig_part(PII_TAG)],
+    Some(vec![text_part("check the file"), sig_part(PII_TAG)])
+)]
+#[case::tag_in_opaque_block(
+    vec![
+        block_part(&json!({
+            "type": "reasoning.encrypted",
+            "data": PII_TAG,
+            "encrypted_content": PII_TAG,
+            "signature": PII_TAG,
+        })),
+        text_part("check the file"),
+    ],
+    Some(vec![
+        block_part(&json!({
+            "type": "reasoning.encrypted",
+            "data": PII_TAG,
+            "encrypted_content": PII_TAG,
+            "signature": PII_TAG,
+        })),
+        text_part("check the file"),
+    ])
+)]
+#[case::tag_in_non_object_block_data(
+    vec![block_part(&json!(PII_TAG)), text_part("check the file")],
+    Some(vec![block_part(&json!(PII_TAG)), text_part("check the file")])
+)]
+#[case::tag_beside_empty_readable_field(
+    vec![
+        block_part(&json!({ "type": "reasoning.summary", "summary": "", "data": PII_TAG })),
+        text_part("check the file"),
+    ],
+    Some(vec![
+        block_part(&json!({ "type": "reasoning.summary", "summary": "", "data": PII_TAG })),
+        text_part("check the file"),
+    ])
+)]
+#[case::tag_in_readable_block_field(
+    vec![
+        block_part(&json!({ "type": "reasoning.summary", "summary": PII_TAG, "signature": "s" })),
+        text_part("check the file"),
+        sig_part("sig-a"),
+    ],
+    Some(vec![text_part("check the file"), sig_part("sig-a")])
+)]
+#[case::tag_in_text(
+    vec![text_part(&format!("plan {PII_TAG}")), sig_part("sig-a")],
+    None
+)]
+#[case::secret_in_signature_under_pii(
+    vec![text_part("check the file"), sig_part(SECRET)],
+    None
+)]
+#[case::secret_in_opaque_block_under_pii(
+    vec![
+        block_part(&json!({ "type": "reasoning.encrypted", "data": SECRET })),
+        text_part("check the file"),
+        sig_part("sig-a"),
+    ],
+    Some(vec![text_part("check the file"), sig_part("sig-a")])
+)]
+#[tokio::test]
+async fn pii_rules_skip_opaque_reasoning_but_secrets_do_not(
+    #[case] reasoning: Vec<Value>,
+    #[case] expected: Option<Vec<Value>>,
+) {
+    let mut spec = spec_json(&budget(4, 30));
+    let mut setup = TapeSetup::default();
+    Guard::Redactor.install(&mut spec, &mut setup);
+    // Agent level: a pipeline-level rule would also redact kept tags in the run output.
+    spec["agents"]["lens"]["middleware"]["pii"] = regex_pii("pii-tag-[0-9]+");
+    let s = script(&spec, "return (await ctx.agent.lens(\"go\")).transcript;");
+    let sent = tool_turn(&reasoning, "done");
+    let agent = CapturingAgent::answering(sent.clone());
+
+    let done = run_with_agent(&s, &agent, setup).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome.error);
+    let transcript = done.outcome.output.clone().expect("transcript");
+    assert_eq!(
+        transcript[1].get("reasoning"),
+        expected.map(Value::Array).as_ref(),
+        "PII rules see readable reasoning only; secrets are caught everywhere"
+    );
+    assert_eq!(transcript[1]["calls"], sent[1]["calls"]);
+    let events = json!(done.events).to_string();
+    assert!(!events.contains(SECRET), "secret leaked into events");
+}
+
 #[rstest::rstest]
 #[case::call_id("/transcript/1/calls/0/call_id")]
 #[case::fn_name("/transcript/1/calls/0/fn_name")]
