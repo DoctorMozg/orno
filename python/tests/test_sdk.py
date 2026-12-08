@@ -1,13 +1,18 @@
 import asyncio
+import importlib.metadata
 import json
+import logging
 import os
+import re
 import sys
 import threading
 import time
-from collections.abc import Iterator, Sequence
+import warnings
+from collections.abc import Iterator, Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING, Unpack, assert_type
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Unpack, assert_type, cast
 
 import pytest
 
@@ -80,12 +85,21 @@ def test_reads_a_large_command_response() -> None:
     assert asyncio.run(run(lambda _: plan, callback)).output == size
 
 
+@pytest.fixture
+def isolated_worker_env() -> dict[str, str]:
+    """An explicit worker environment holding only what the OS needs to start it."""
+    required_env: dict[str, str] = {}
+    if os.name == "nt":
+        required_env["SystemRoot"] = os.environ["SystemRoot"]
+    return required_env
+
+
 def test_worker_environment_is_explicit_and_separate_from_pipeline_env(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, isolated_worker_env: dict[str, str]
 ) -> None:
     name = "ORNO_TEST_WORKER_TOKEN"
     inherited = "inherited-token"
-    overridden = "explicit-worker-token"
+    supplied = "explicit-worker-token"
     monkeypatch.setenv(name, inherited)
     events: list[EventEnvelope] = []
 
@@ -99,44 +113,44 @@ def test_worker_environment_is_explicit_and_separate_from_pipeline_env(
         assert ctx.env == {"INPUT": "pipeline value"}
         result = await ctx.cmd["python"]()
         assert result.ok
-        return int(result.stdout), overridden
+        return int(result.stdout), supplied
 
-    required_env: dict[str, str] = {}
-    if os.name == "nt":
-        required_env["SystemRoot"] = os.environ["SystemRoot"]
-
+    # Secrets arrive by value: the worker never reads the inherited variable.
     assert asyncio.run(
-        run(plan, callback, env={"INPUT": "pipeline value"}, secrets=[name])
-    ).output[0] == len(inherited)
+        run(plan, callback, env={"INPUT": "pipeline value"}, secrets={name: supplied})
+    ).output == (len(supplied), supplied)
     assert asyncio.run(
         run(
             plan,
             callback,
             env={"INPUT": "pipeline value"},
-            secrets=[name],
-            worker_env={**required_env, name: overridden},
+            secrets={name: supplied},
+            worker_env=isolated_worker_env,
             on_event=events.append,
         )
-    ).output == (len(overridden), overridden)
-    assert events[-1]["event"]["output"] == [len(overridden), "***"]
-    assert overridden not in str(events)
+    ).output == (len(supplied), supplied)
+    assert events[-1]["event"]["output"] == [len(supplied), "***"]
+    assert supplied not in str(events)
     assert os.environ[name] == inherited
 
-    # An empty mapping is still an explicit environment. A host credential
-    # cannot leak in just because the allowlist contains other variables.
-    for worker_env in (required_env, {**required_env, "INPUT": "worker value"}):
-        with pytest.raises(OrnoError, match=f"secret `{name}` has no value") as failure:
+    # A referenced secret missing from the map is refused, even when the
+    # worker environment holds a variable of the same name.
+    for worker_env in (
+        isolated_worker_env,
+        {**isolated_worker_env, name: inherited, "INPUT": "worker value"},
+    ):
+        with pytest.raises(OrnoError, match=name) as failure:
             asyncio.run(
                 run(
                     plan,
                     callback,
                     env={"INPUT": "pipeline value"},
-                    secrets=[name],
                     worker_env=worker_env,
                 )
             )
         assert failure.value.kind is None
         assert failure.value.details is None
+        assert inherited not in str(failure.value)
 
 
 def test_invalid_command_options_do_not_dispatch_a_call() -> None:
@@ -154,19 +168,16 @@ def test_invalid_command_options_do_not_dispatch_a_call() -> None:
     assert asyncio.run(run(lambda _: plan, callback)).output == "hello"
 
 
-def test_outputs_keep_callback_shape_and_redact_events(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_outputs_keep_callback_shape_and_redact_events() -> None:
     credential = "sdk-secret-test-value-123456"
-    secret_names: Sequence[str] = ("SDK_SECRET",)
-    monkeypatch.setenv("SDK_SECRET", credential)
+    secrets: Mapping[str, str] = MappingProxyType({"SDK_SECRET": credential})
     events: list[EventEnvelope] = []
 
     result = asyncio.run(
         run(
             lambda _: {"budget": {"max_agent_calls": 1, "timeout_secs": 5}},
             lambda _: {credential: credential},
-            secrets=secret_names,
+            secrets=secrets,
             on_event=events.append,
         )
     )
@@ -343,6 +354,312 @@ def test_call_error_carries_node_id_and_reason_code(
     assert result.output == ["tool_denied", "review#1", "not_listed", "Nope"]
 
 
+class _RecordingServer(ThreadingHTTPServer):
+    """A loopback OpenAI-style provider that keeps every Authorization header."""
+
+    def __init__(self) -> None:
+        self.authorizations: list[str] = []
+        super().__init__(("127.0.0.1", 0), _TextProvider)
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server_address[1]}/v1"
+
+
+class _TextProvider(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers["Content-Length"]))
+        server = cast(_RecordingServer, self.server)
+        server.authorizations.append(self.headers.get("Authorization", ""))
+        message = {"role": "assistant", "content": "authenticated"}
+        body = json.dumps(
+            {
+                "id": "fixture",
+                "object": "chat.completion",
+                "model": "gpt-4o-mini",
+                "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": 4,
+                    "completion_tokens": 2,
+                    "total_tokens": 6,
+                },
+            }
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def recording_provider() -> Iterator[_RecordingServer]:
+    server = _RecordingServer()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+def review_plan(base_url: str) -> PlanSpec:
+    return {
+        "budget": {"max_agent_calls": 1, "timeout_secs": 10},
+        "agents": {
+            "review": {
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+                "base_url": base_url,
+                "policy": {
+                    "max_iterations": 1,
+                    "max_total_tokens": 1000,
+                    "max_tool_calls": 0,
+                    "max_subagent_depth": 0,
+                    "allow_network": False,
+                    "allow_mutations": False,
+                    "on_parse_error": "fail",
+                },
+            }
+        },
+    }
+
+
+def test_provider_key_comes_from_the_secrets_map(
+    tmp_path: Path,
+    recording_provider: _RecordingServer,
+    isolated_worker_env: dict[str, str],
+) -> None:
+    key = "sk-sdk-secrets-map-fixture-0042"
+    events: list[EventEnvelope] = []
+
+    async def callback(ctx: RunContext) -> str:
+        return (await ctx.agent["review"]("Say hello.")).text
+
+    result = asyncio.run(
+        run(
+            lambda _: review_plan(recording_provider.url),
+            callback,
+            cwd=tmp_path,
+            secrets={"OPENAI_API_KEY": key},
+            worker_env=isolated_worker_env,
+            on_event=events.append,
+        )
+    )
+
+    assert result.output == "authenticated"
+    assert recording_provider.authorizations == [f"Bearer {key}"]
+    assert key not in str(events)
+
+
+@pytest.fixture
+def no_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Point ORNO_BINARY at nothing, so reaching the worker fails with OrnoError."""
+    monkeypatch.setenv("ORNO_BINARY", str(tmp_path / "no-such-orno"))
+
+
+def budget_plan(_ctx: PlanContext) -> PlanSpec:
+    return {"budget": {"max_agent_calls": 1, "timeout_secs": 5}}
+
+
+@pytest.mark.usefixtures("no_worker")
+class TestRunEntryValidation:
+    @pytest.mark.parametrize(
+        ("secrets", "named"),
+        [
+            pytest.param({"": "canary-empty"}, "empty", id="empty-name"),
+            pytest.param({"API=TOKEN": "canary-equals"}, "API=TOKEN", id="equals"),
+            pytest.param({"API_TOKEN": 271828182845}, "API_TOKEN", id="number-value"),
+            pytest.param({"API_TOKEN": None}, "API_TOKEN", id="none-value"),
+            pytest.param(["API_TOKEN"], None, id="names-list"),
+            pytest.param("API_TOKEN", None, id="plain-string"),
+        ],
+    )
+    def test_malformed_secrets_are_rejected(
+        self, secrets: object, named: str | None
+    ) -> None:
+        with pytest.raises((TypeError, ValueError)) as failure:
+            asyncio.run(
+                run(budget_plan, never_called, secrets=secrets)  # type: ignore[arg-type]
+            )
+        message = str(failure.value)
+        if named is not None:
+            assert named in message
+        for value in ("canary-empty", "canary-equals", "271828182845"):
+            assert value not in message
+
+    def test_an_async_on_event_is_rejected(self) -> None:
+        async def on_event(_envelope: EventEnvelope) -> None:
+            pass
+
+        with pytest.raises(TypeError, match="on_event"):
+            asyncio.run(
+                run(budget_plan, never_called, on_event=on_event)  # type: ignore[arg-type]
+            )
+
+    def test_an_unknown_on_event_error_is_rejected(self) -> None:
+        with pytest.raises((TypeError, ValueError)) as failure:
+            asyncio.run(
+                run(budget_plan, never_called, on_event_error="ignore")  # type: ignore[arg-type]
+            )
+        message = str(failure.value)
+        assert "on_event_error" in message
+        assert "ignore" in message
+
+
+def test_an_out_of_range_run_option_is_refused() -> None:
+    with pytest.raises((OrnoError, ValueError), match="max_parallel"):
+        asyncio.run(run(budget_plan, never_called, max_parallel=0))
+
+
+def test_callback_exception_is_the_cause_and_reports_a_stack_tail() -> None:
+    def explode(_ctx: RunContext) -> None:
+        raise ValueError("bad input")
+
+    with pytest.raises(OrnoError, match="bad input") as failure:
+        asyncio.run(run(budget_plan, explode))
+
+    assert isinstance(failure.value.__cause__, ValueError)
+    assert failure.value.kind == "exception"
+    stack_tail = (failure.value.details or {}).get("stack_tail")
+    assert isinstance(stack_tail, str)
+    assert "explode" in stack_tail
+
+
+class _EventHandlerBroke(Exception):
+    pass
+
+
+def raising_on_event(envelope: EventEnvelope) -> None:
+    raise _EventHandlerBroke(f"cannot handle {envelope['event']['type']}")
+
+
+def test_a_raising_on_event_is_logged_and_the_run_finishes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+
+    result = asyncio.run(
+        run(budget_plan, lambda _: "finished", on_event=raising_on_event)
+    )
+
+    assert result.output == "finished"
+    logged = [
+        record
+        for record in caplog.records
+        if (record.exc_info and isinstance(record.exc_info[1], _EventHandlerBroke))
+        or "cannot handle" in record.getMessage()
+    ]
+    assert logged
+
+
+def test_on_event_error_raise_aborts_the_run() -> None:
+    with pytest.raises((_EventHandlerBroke, OrnoError)) as failure:
+        asyncio.run(
+            run(
+                budget_plan,
+                lambda _: "finished",
+                on_event=raising_on_event,
+                on_event_error="raise",
+            )
+        )
+    error = failure.value
+    assert isinstance(error, _EventHandlerBroke) or isinstance(
+        error.__cause__, _EventHandlerBroke
+    )
+
+
+STUB_WORKER = """\
+import json, os, sys
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\\n")
+    sys.stdout.flush()
+send({"type": "ready", "run_id": "run_stub", "version": "0.0.0", "protocol": 1})
+start = json.loads(sys.stdin.readline())
+with open(os.environ["ORNO_TEST_START_FILE"], "w") as record:
+    json.dump(start, record)
+send({"type": "started"})
+for line in sys.stdin:
+    if json.loads(line)["type"] in ("finish", "fail"):
+        send({"type": "finished", "ok": True})
+        break
+"""
+
+
+@pytest.fixture
+def start_frame(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Point ORNO_BINARY at a stub worker that saves the start frame to the returned path."""
+    script = tmp_path / "stub-worker"
+    script.write_text(f"#!{sys.executable}\n{STUB_WORKER}")
+    script.chmod(0o700)
+    frame = tmp_path / "start.json"
+    monkeypatch.setenv("ORNO_BINARY", str(script))
+    monkeypatch.setenv("ORNO_TEST_START_FILE", str(frame))
+    return frame
+
+
+def read_frame(path: Path) -> dict[str, JsonValue]:
+    frame: JsonValue = json.loads(path.read_text())
+    assert isinstance(frame, dict)
+    return frame
+
+
+@pytest.mark.skipif(os.name == "nt", reason="shebang stub worker")
+class TestStartFrame:
+    def test_run_options_are_forwarded(self, start_frame: Path) -> None:
+        asyncio.run(
+            run(
+                budget_plan,
+                lambda _: None,
+                max_parallel=2,
+                excerpt_bytes=8192,
+                max_node_output_bytes=1_000_000,
+            )
+        )
+        frame = read_frame(start_frame)
+        assert frame["max_parallel"] == 2
+        assert frame["excerpt_bytes"] == 8192
+        assert frame["max_node_output_bytes"] == 1_000_000
+
+    def test_secrets_are_sent_as_a_name_to_value_map(self, start_frame: Path) -> None:
+        asyncio.run(run(budget_plan, lambda _: None, secrets={"API_TOKEN": "value"}))
+        assert read_frame(start_frame)["secrets"] == {"API_TOKEN": "value"}
+
+    # The stub worker announces version 0.0.0.
+    @pytest.mark.parametrize(
+        ("sdk", "warned"),
+        [
+            pytest.param("3.0.0", True, id="other-major-minor"),
+            pytest.param("0.0.9", False, id="same-major-minor"),
+            pytest.param(None, False, id="not-installed"),
+        ],
+    )
+    @pytest.mark.usefixtures("start_frame")
+    def test_run_warns_once_when_the_worker_major_minor_differs(
+        self, monkeypatch: pytest.MonkeyPatch, sdk: str | None, warned: bool
+    ) -> None:
+        real = importlib.metadata.version
+
+        def version_of(name: str) -> str:
+            if name != "orno":
+                return real(name)
+            if sdk is None:
+                raise importlib.metadata.PackageNotFoundError(name)
+            return sdk
+
+        monkeypatch.setattr(importlib.metadata, "version", version_of)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            asyncio.run(run(budget_plan, lambda _: None))
+
+        about_version = [str(w.message) for w in caught if "version" in str(w.message)]
+        assert len(about_version) == (1 if warned else 0), about_version
+        if warned:
+            assert "0.0.0" in about_version[0]
+
+
 def test_reported_usage_distinguishes_zero_from_unknown() -> None:
     usage = {
         "input_tokens": 20,
@@ -393,8 +710,10 @@ import json, os, signal, sys, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 with open(os.environ["ORNO_TEST_PID_FILE"], "w") as pid_file:
     pid_file.write(str(os.getpid()))
+time.sleep(float(os.environ.get("ORNO_TEST_READY_DELAY", "0")))
 if os.environ.get("ORNO_TEST_SILENT") != "1":
-    sys.stdout.write(json.dumps({"type": "ready", "run_id": "run_hung"}) + "\\n")
+    ready = {"type": "ready", "run_id": "run_hung", "version": "0.0.0", "protocol": 1}
+    sys.stdout.write(json.dumps(ready) + "\\n")
     sys.stdout.flush()
 while True:
     time.sleep(1)
@@ -427,6 +746,12 @@ async def assert_process_gone(pid_file: Path) -> None:
     pytest.fail(f"Orno worker PID {pid} is still running")
 
 
+def names_total_deadline(message: str, *, low: float, high: float) -> bool:
+    """Whether the message states some number of seconds within [low, high]."""
+    numbers = re.findall(r"\d+(?:\.\d+)?", message)
+    return any(low <= float(number) <= high for number in numbers)
+
+
 def never_called(_ctx: RunContext) -> None:
     pytest.fail("the hung worker never starts the callback")
 
@@ -434,22 +759,33 @@ def never_called(_ctx: RunContext) -> None:
 @pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
 class TestHungWorker:
     def test_run_timeout_raises_worker_timeout_and_kills_worker(
-        self, hung_worker: Path
+        self, hung_worker: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # A slow handshake makes the total since spawn differ from the run timer.
+        monkeypatch.setenv("ORNO_TEST_READY_DELAY", "1")
+
         async def scenario() -> None:
             began = time.monotonic()
-            with pytest.raises(OrnoError, match=r"0\.5") as failure:
+            with pytest.raises(OrnoError) as failure:
                 await run(
                     lambda _: {"budget": {"max_agent_calls": 1, "timeout_secs": 5}},
                     never_called,
                     timeout_secs=0.5,
                 )
-            assert time.monotonic() - began < 4
+            assert time.monotonic() - began < 5
             assert failure.value.kind == "worker_timeout"
-            assert failure.value.details == {
+            details = dict(failure.value.details or {})
+            elapsed = details.pop("elapsed_secs", None)
+            assert details == {
                 "kind": "worker_timeout",
+                "phase": "run",
                 "timeout_secs": 0.5,
+                "budget_secs": 5,
+                "margin_secs": 60,
             }
+            assert isinstance(elapsed, int | float)
+            assert 1.4 <= elapsed < 4.5
+            assert names_total_deadline(str(failure.value), low=1.4, high=4.5)
             await assert_process_gone(hung_worker)
 
         asyncio.run(scenario())
@@ -467,6 +803,16 @@ class TestHungWorker:
                     never_called,
                 )
             assert failure.value.kind == "worker_timeout"
+            details = dict(failure.value.details or {})
+            elapsed = details.pop("elapsed_secs", None)
+            assert details == {
+                "kind": "worker_timeout",
+                "phase": "handshake",
+                "timeout_secs": 0.5,
+            }
+            assert isinstance(elapsed, int | float)
+            assert 0.4 <= elapsed < 3
+            assert names_total_deadline(str(failure.value), low=0.5, high=0.5)
             await assert_process_gone(hung_worker)
 
         asyncio.run(scenario())
@@ -756,3 +1102,40 @@ class TestAgentHistory:
         engine.reply(transcript=transcript)
         with pytest.raises(OrnoError, match="transcript"):
             _ask_review(ctx, "hello")
+
+
+class TestUnknownCallNames:
+    @pytest.fixture
+    def ctx(self) -> RunContext:
+        agent = review_plan("http://127.0.0.1:9/v1")["agents"]["review"]
+        plan: PlanSpec = {
+            "budget": {"max_agent_calls": 1, "timeout_secs": 5},
+            "agents": {"a": agent, "b": agent},
+            "commands": {
+                "build": {"argv": ["make"]},
+                "test": {"argv": ["make", "test"]},
+            },
+        }
+        base = PlanContext(env={}, run=RunInfo(id="run_names"))
+        return create_run_context(base, plan, _FakeEngine())
+
+    def test_an_unknown_agent_lists_the_declared_ones(self, ctx: RunContext) -> None:
+        with pytest.raises(KeyError) as failure:
+            ctx.agent["x"]
+        assert failure.value.args == ("unknown agent 'x'; declared: a, b",)
+
+    def test_an_unknown_command_lists_the_declared_ones(self, ctx: RunContext) -> None:
+        with pytest.raises(KeyError) as failure:
+            ctx.cmd["deploy"]
+        assert failure.value.args == (
+            "unknown command 'deploy'; declared: build, test",
+        )
+
+    def test_the_tables_stay_read_only_mappings(self, ctx: RunContext) -> None:
+        assert list(ctx.agent) == ["a", "b"]
+        assert "build" in ctx.cmd
+        assert "x" not in ctx.agent
+        assert ctx.agent.get("x") is None
+        assert callable(ctx.cmd["test"])
+        with pytest.raises(TypeError):
+            ctx.agent["x"] = ctx.agent["a"]  # type: ignore[index]

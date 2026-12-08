@@ -90,9 +90,7 @@ async fn dispatch(args: Cli) -> Result<()> {
                 }),
                 max_node_output_bytes: max_node_output_bytes
                     .unwrap_or(RunnerConfig::default().max_node_output_bytes),
-                max_parallel_calls: max_parallel.map_or(DEFAULT_MAX_PARALLEL_CALLS, |n| {
-                    usize::try_from(n).unwrap_or(usize::MAX)
-                }),
+                max_parallel_calls: max_parallel.unwrap_or(DEFAULT_MAX_PARALLEL_CALLS),
                 record,
                 resume,
                 progress,

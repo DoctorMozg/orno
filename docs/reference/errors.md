@@ -178,6 +178,21 @@ The MCP client returns these.
 | `CallFailed`           | `server: String`, `tool: String`, `#[source] Box<dyn Error + Send + Sync>` | A `tools/call` request failed at the transport level: connection drop, or no reply within `call_timeout_secs`. |
 | `ToolError`            | `server: String`, `tool: String`, `message: String`                 | The server reported `isError: true`. The agent loop surfaces it to the model as `RecoverableKind::ToolReported`.       |
 
+## SDK `worker_timeout`
+
+The Python and npm SDKs raise an `OrnoError` with kind `worker_timeout` when the `orno sdk-run` worker stops answering. Its `details` (`WorkerTimeoutDetails` in both SDKs) say which timer fired:
+
+| Field          | Phase            | Meaning                                                                                                   |
+| -------------- | ---------------- | --------------------------------------------------------------------------------------------------------- |
+| `kind`         | both             | Always `worker_timeout`.                                                                                  |
+| `phase`        | both             | `handshake`: the worker did not send its `ready` frame. `run`: the run did not finish after `start`.     |
+| `elapsed_secs` | both             | Seconds from the worker's spawn to the timeout, including the handshake.                                 |
+| `timeout_secs` | both             | The timer that fired: 30 for the handshake; for the run, `budget_secs + margin_secs`, or the SDK's `timeout_secs` / `timeoutSecs` when given. |
+| `budget_secs`  | `run` only       | The plan's `budget.timeout_secs`. Present even when `timeout_secs` overrides the deadline.                |
+| `margin_secs`  | `run` only       | The 60 seconds the SDK adds to the budget to cover MCP server startup and drain.                          |
+
+The run timer starts when the SDK sends `start`, so the message states the total deadline counted from spawn: the handshake time plus the run `timeout_secs`. The SDK then stops the worker as on any shutdown: stdin EOF, `SIGTERM` (POSIX), then a kill.
+
 ## See also
 
 - [Events](events.md): `NodeFailure`, `RunFailure` and `LlmFailure` mirror this surface on the wire.

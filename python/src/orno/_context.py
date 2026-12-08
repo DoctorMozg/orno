@@ -1,9 +1,9 @@
 """Typed call factories for an Orno run."""
 
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Protocol, Unpack, cast
+from typing import Protocol, TypeVar, Unpack, cast
 
 from ._protocol import (
     CallMetadata,
@@ -276,6 +276,34 @@ class _Calls:
         )
 
 
+CallT = TypeVar("CallT")
+
+
+class _CallTable(Mapping[str, CallT]):
+    """Read-only calls by name; a miss names the declared ones in plan order."""
+
+    __slots__ = ("_calls", "_kind")
+
+    def __init__(self, kind: str, calls: dict[str, CallT]) -> None:
+        self._kind = kind
+        self._calls = calls
+
+    def __getitem__(self, name: str) -> CallT:
+        try:
+            return self._calls[name]
+        except KeyError:
+            declared = ", ".join(self._calls) or "none"
+            raise KeyError(
+                f"unknown {self._kind} {name!r}; declared: {declared}"
+            ) from None
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._calls)
+
+    def __len__(self) -> int:
+        return len(self._calls)
+
+
 def create_run_context(
     base: PlanContext,
     plan: PlanSpec,
@@ -286,11 +314,11 @@ def create_run_context(
     return RunContext(
         env=base.env,
         run=base.run,
-        cmd=MappingProxyType(
-            {name: calls.command(name) for name in plan.get("commands", {})}
+        cmd=_CallTable(
+            "command", {name: calls.command(name) for name in plan.get("commands", {})}
         ),
-        agent=MappingProxyType(
-            {name: calls.agent(name) for name in plan.get("agents", {})}
+        agent=_CallTable(
+            "agent", {name: calls.agent(name) for name in plan.get("agents", {})}
         ),
         worktree=WorktreeContext(calls.worktree) if git else None,
         merge=calls.merge if git else None,

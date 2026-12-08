@@ -1,9 +1,12 @@
+import importlib.metadata
 import os
 import stat
+import subprocess
 from pathlib import Path
 
 import pytest
 
+import orno
 from orno import _binary
 
 NAME = "orno.exe" if os.name == "nt" else "orno"
@@ -99,3 +102,99 @@ class TestBinaryPath:
         assert "platform wheel" in message
         assert "cargo install orno" in message
         assert "ORNO_BINARY" in message
+
+
+def fake_worker(version: str) -> bytes:
+    """Answers `--version`; any other call leaves a marker using only shell builtins (PATH is empty)."""
+    return f"""#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo "orno {version}"
+    exit 0
+fi
+: > "$0.session"
+exit 3
+""".encode()
+
+
+def expected_sdk_version() -> str:
+    try:
+        return importlib.metadata.version("orno")
+    except importlib.metadata.PackageNotFoundError:
+        return "0+unknown"
+
+
+def patch_sdk_version(monkeypatch: pytest.MonkeyPatch, version: str) -> None:
+    """Make the installed `orno` distribution report `version`."""
+    real = importlib.metadata.version
+
+    def version_of(name: str) -> str:
+        return version if name == "orno" else real(name)
+
+    monkeypatch.setattr(importlib.metadata, "version", version_of)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="shell-script fake worker")
+class TestWorkerInfo:
+    def test_fake_worker_marks_a_session_under_an_empty_path(
+        self, scripts_dir: Path, tmp_path: Path
+    ) -> None:
+        worker = write_executable(tmp_path / "sanity", fake_worker("9.9.0"))
+        finished = subprocess.run([worker, "sdk-run"], env={"PATH": ""}, check=False)
+        assert finished.returncode == 3
+        assert worker.with_name(f"{NAME}.session").exists()
+
+    @pytest.mark.parametrize("source", ["env", "bundled", "path"])
+    def test_reports_an_incompatible_worker_without_starting_a_session(
+        self,
+        scripts_dir: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        source: str,
+    ) -> None:
+        worker = write_executable(tmp_path / source, fake_worker("9.9.0"))
+        if source == "env":
+            monkeypatch.setenv("ORNO_BINARY", str(worker))
+        elif source == "bundled":
+            monkeypatch.setattr(_binary, "_BUNDLED", worker)
+        else:
+            set_path(monkeypatch, worker.parent)
+
+        info = orno.worker_info()
+
+        assert Path(info.path) == worker
+        assert info.source == source
+        assert info.version == "9.9.0"
+        assert info.sdk_version == orno.__version__
+        assert info.compatible is False
+        assert not worker.with_name(f"{NAME}.session").exists()
+
+    @pytest.mark.parametrize(
+        ("sdk", "worker_version", "compatible"),
+        [
+            ("3.0.2", "3.0.2", True),
+            ("3.0.2", "3.0.7", True),
+            ("3.0.2", "3.1.0", False),
+            ("3.0.2", "4.0.2", False),
+        ],
+    )
+    def test_compatible_compares_major_and_minor(
+        self,
+        scripts_dir: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        sdk: str,
+        worker_version: str,
+        compatible: bool,
+    ) -> None:
+        patch_sdk_version(monkeypatch, sdk)
+        worker = write_executable(tmp_path / "env", fake_worker(worker_version))
+        monkeypatch.setenv("ORNO_BINARY", str(worker))
+
+        info = orno.worker_info()
+
+        assert info.sdk_version == sdk
+        assert info.version == worker_version
+        assert info.compatible is compatible
+
+    def test_sdk_version_comes_from_the_installed_distribution(self) -> None:
+        assert orno.__version__ == expected_sdk_version()

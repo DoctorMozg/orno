@@ -57,8 +57,24 @@ through `ctx`. `RunResult.output` contains the original callback value.
 `run_finished` events carry Orno's redacted copy.
 
 Use the `cwd`, `env`, `secrets`, and `on_event` keyword arguments to set the
-worker directory, pass pipeline data to `ctx.env`, declare secret names, or
-receive structured events. To cancel a run, cancel the asyncio task awaiting it.
+worker directory, pass pipeline data to `ctx.env`, supply secrets, or receive
+structured events. To cancel a run, cancel the asyncio task awaiting it.
+
+`secrets` maps each secret name to its value, for example
+`secrets={"OPENAI_API_KEY": key}`. Its keys are the names the plan may
+reference with `orno.secret(name)`, and a provider key such as
+`OPENAI_API_KEY` in the map authenticates that provider. The SDK sends the
+values to the worker over its stdin pipe, so the worker does not read them from
+its environment. Orno redacts every secret value: it never appears in events,
+recordings, logs, error messages or `OrnoError.details`. Names must be
+non-empty and must not contain `=`, and values must be strings. A list of names
+is rejected with `TypeError`.
+
+`max_parallel`, `excerpt_bytes`, and `max_node_output_bytes` set the run limits
+of `orno run --max-parallel`, `--stderr-tail-bytes`, and
+`--max-node-output-bytes`. The worker checks them the same way, so an
+out-of-range value such as `max_parallel=0` fails the run with an `OrnoError`
+that names the option.
 
 When a run ends, by cancellation, failure, or the callback returning, any
 `ctx` call still pending in a callback raises `asyncio.CancelledError`. Let it
@@ -70,16 +86,19 @@ The `timeout_secs` keyword argument is a backstop against a hung
 worker. It defaults to the plan's `budget.timeout_secs` plus 60 seconds, since
 the worker enforces the budget itself after MCP setup. When it expires the SDK
 raises `OrnoError` with kind `worker_timeout`. The worker must also open the
-SDK session within 30 seconds. On shutdown the SDK closes the worker's stdin,
+SDK session within 30 seconds. The error's `details` follow
+`orno.WorkerTimeoutDetails`: `phase` is `handshake` or `run`, and
+`elapsed_secs` counts from the worker's spawn (see the
+[error reference](https://github.com/DoctorMozg/orno/blob/master/docs/reference/errors.md#sdk-worker_timeout)).
+On shutdown the SDK closes the worker's stdin,
 waits 10 seconds, sends `SIGTERM` (POSIX only), waits 3 more seconds, then
 kills it. The worker runs in its own session, so terminal signals reach it only
 through the SDK.
 
 Use `worker_env` to give the worker a specific process environment. When
 provided, it replaces the inherited environment, including when you pass
-`{}`. Include variables the worker needs, such as `PATH` for commands,
-`SystemRoot` on Windows, and credentials for the selected provider.
-Orno resolves `orno.secret(name)` against the worker environment. Your
+`{}`. Include variables the worker needs, such as `PATH` for commands and
+`SystemRoot` on Windows. Pass credentials through `secrets` instead. Your
 Python callbacks use the application's environment.
 
 When Orno reports a structured run failure, the SDK raises an `OrnoError`
@@ -87,7 +106,37 @@ with `kind` and `details`. A run that exceeds its wall-clock budget has kind
 `budget_exceeded` and a `budget_kind` of `wall_clock` in its details.
 A failed `ctx.agent` or `ctx.cmd` call raises one too: its details hold the
 call's `node_id` (`review#1`) and the node failure's fields, such as
-`tool_name` and `reason_code` for kind `tool_denied`.
+`tool_name` and `reason_code` for kind `tool_denied`. When the run callback
+raises, the `OrnoError` has kind `exception`, its `__cause__` is your
+exception, and `details["stack_tail"]` holds the last lines of its traceback,
+redacted like any other diagnostic.
+
+`orno.worker_info()` reports the worker `run()` would start without opening a
+session: its `path`, its `source` (`env` for `ORNO_BINARY`, `bundled`, or
+`path`), its `version`, the SDK's `sdk_version` (`orno.__version__`), and
+whether the two are `compatible`, which means the same major.minor. `run()`
+issues a `RuntimeWarning` when they differ. A source checkout without an
+installed distribution reports `0+unknown`, which is never compatible, and
+`run()` skips the warning.
+
+## Python differences
+
+The SDK follows the JavaScript pipeline API with a few Python idioms:
+
+- `ctx.agent` and `ctx.cmd` are read-only mappings. An unknown name raises
+  `KeyError("unknown agent 'x'; declared: a, b")` (or `unknown command`), where
+  the JavaScript API throws a `TypeError`. `in`, `.get()`, and iteration work as
+  on any mapping.
+- The run callback may be a regular function or a coroutine function. A
+  coroutine is awaited, and `ctx` calls are coroutines, so fan out with
+  `asyncio.gather`. The plan callback must return its `PlanSpec` synchronously.
+- When a run ends with calls still pending, or the task awaiting `run()` is
+  cancelled, those calls raise `asyncio.CancelledError`. Let it propagate.
+- `on_event` runs synchronously in the SDK's read loop, so it must be a regular
+  function: a coroutine function raises `TypeError` before the worker starts.
+  If it raises, the SDK logs the exception on the `orno._run` logger and the run
+  continues. Pass `on_event_error="raise"` to abort the run with the exception
+  instead.
 
 ## Middleware
 

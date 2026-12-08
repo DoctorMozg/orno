@@ -92,13 +92,16 @@ pub async fn run_sdk() -> Result<()> {
     ensure!(
         request
             .secrets
-            .iter()
+            .keys()
             .all(|name| !request.env.contains_key(name)),
         "SDK pipeline secrets cannot also appear in env"
     );
-    let plan = PipelineSpec::from_plan_value(request.plan, &request.secrets)
+    let flags = request.run_flags()?;
+    // The SDK sends values, so the worker never reads secrets from its environment.
+    let secrets = request.secrets;
+    let declared: Vec<String> = secrets.keys().cloned().collect();
+    let plan = PipelineSpec::from_plan_value(request.plan, &declared)
         .context("validating the SDK pipeline plan")?;
-    let secrets = secrets::resolve_declared(&[], &request.secrets, &RunFlags::default())?.secrets;
     let spec = plan
         .resolve_secrets(&secrets)
         .context("resolving secrets of the SDK pipeline")?;
@@ -109,13 +112,6 @@ pub async fn run_sdk() -> Result<()> {
         env: request.env,
         secrets,
         redactor,
-    };
-    let defaults = RunnerConfig::default();
-    let flags = RunFlags {
-        max_output_bytes: defaults.max_output_bytes,
-        max_node_output_bytes: defaults.max_node_output_bytes,
-        max_parallel_calls: defaults.max_parallel_calls,
-        ..RunFlags::default()
     };
     run_prepared(signals, Runtime::Sdk(session), prepared, flags).await
 }

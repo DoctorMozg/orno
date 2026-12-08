@@ -58,6 +58,16 @@ pub struct RunFlags {
     pub progress: bool,
 }
 
+/// Checks a parallel-call limit against the range `--max-parallel` and the
+/// SDK `max_parallel` option share, so both refuse the same values.
+pub(crate) fn max_parallel_calls(value: u64) -> Result<usize, String> {
+    let max = u64::from(u32::MAX);
+    if !(1..=max).contains(&value) {
+        return Err(format!("must be from 1 to {max}, got {value}"));
+    }
+    usize::try_from(value).map_err(|_| format!("{value} does not fit this platform"))
+}
+
 fn runner_config(flags: &RunFlags) -> RunnerConfig {
     RunnerConfig {
         max_output_bytes: flags.max_output_bytes,

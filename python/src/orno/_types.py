@@ -322,6 +322,17 @@ class MergeResult:
     results: tuple[MergeBranchResult, ...]
 
 
+class WorkerTimeoutDetails(TypedDict):
+    """``OrnoError.details`` of kind ``worker_timeout``; seconds count from spawn."""
+
+    kind: Literal["worker_timeout"]
+    phase: Literal["handshake", "run"]
+    elapsed_secs: float
+    timeout_secs: float
+    budget_secs: NotRequired[float]
+    margin_secs: NotRequired[float]
+
+
 class OrnoError(RuntimeError):
     """The native runner rejected a run or a call.
 
