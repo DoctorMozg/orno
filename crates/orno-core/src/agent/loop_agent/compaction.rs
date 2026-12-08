@@ -4,12 +4,13 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use serde_json::Value;
 use tracing::{info, warn};
 
 use crate::error::AgentError;
 use crate::events::Event;
 use crate::events::redactor::Keep;
-use crate::llm::{LlmRequest, OrnoChatMessage};
+use crate::llm::{LlmRequest, OrnoChatMessage, RawBlock};
 use crate::middleware::compress;
 use crate::pipeline::OnHistoryOverflow;
 
@@ -168,10 +169,12 @@ fn summary_prompt(task: &str, evicted: &[OrnoChatMessage]) -> String {
             OrnoChatMessage::User { content } => {
                 let _ = writeln!(out, "USER:\n{content}\n");
             },
-            OrnoChatMessage::Assistant { content } => {
+            OrnoChatMessage::Assistant { content, raw } => {
+                write_raw_blocks(&mut out, raw);
                 let _ = writeln!(out, "ASSISTANT:\n{content}\n");
             },
-            OrnoChatMessage::ToolCalls { calls, .. } => {
+            OrnoChatMessage::ToolCalls { calls, raw, .. } => {
+                write_raw_blocks(&mut out, raw);
                 for c in calls {
                     let _ = writeln!(
                         out,
@@ -187,4 +190,65 @@ fn summary_prompt(task: &str, evicted: &[OrnoChatMessage]) -> String {
     }
     out.push_str("</turns>\n\nWrite the summary of these turns.");
     out
+}
+
+/// Names each raw block by type only; its payload is opaque provider data.
+fn write_raw_blocks(out: &mut String, raw: &[RawBlock]) {
+    for block in raw {
+        let kind = block
+            .data
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("untyped");
+        let _ = writeln!(out, "RAW BLOCK {kind}\n");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::summary_prompt;
+    use crate::llm::{OrnoChatMessage, OrnoChatToolCall, RawBlock};
+
+    fn raw(data: Value) -> RawBlock {
+        RawBlock {
+            provider: "anthropic".into(),
+            model: "claude-sonnet-4-6".into(),
+            data,
+        }
+    }
+
+    #[test]
+    fn summary_prompt_names_each_raw_block() {
+        let evicted = vec![
+            OrnoChatMessage::ToolCalls {
+                calls: vec![OrnoChatToolCall {
+                    call_id: "c1".into(),
+                    fn_name: "Read".into(),
+                    fn_arguments: json!({"path": "a"}),
+                }],
+                reasoning: Vec::new(),
+                raw: vec![raw(json!({"type": "server_tool_use", "id": "srvtoolu_1"}))],
+            },
+            OrnoChatMessage::tool_result("c1", "file a"),
+            OrnoChatMessage::Assistant {
+                content: "Found it.".into(),
+                raw: vec![raw(
+                    json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1"}),
+                )],
+            },
+        ];
+
+        let prompt = summary_prompt("search for q", &evicted);
+
+        for line in [
+            "RAW BLOCK server_tool_use",
+            "RAW BLOCK web_search_tool_result",
+            "TOOL CALL c1 Read",
+            "ASSISTANT:\nFound it.",
+        ] {
+            assert!(prompt.contains(line), "missing {line:?} in {prompt}");
+        }
+    }
 }

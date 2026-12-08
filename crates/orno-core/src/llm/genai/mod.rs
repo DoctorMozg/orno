@@ -42,7 +42,7 @@ pub use convert::provider_api_key_env;
 use convert::{
     build_client, build_override_client, convert_reported_usage, convert_usage,
     is_transient_genai_error, map_genai_error, orno_msg_to_genai, orno_tool_to_genai,
-    reasoning_from_genai, request_headers,
+    raw_from_genai, reasoning_from_genai, request_headers,
 };
 use effort::EffortResolver;
 use routes::PreparedRoutes;
@@ -241,7 +241,7 @@ impl GenAiTransport {
             .with_capture_raw_body(true);
         let target = prepared.map(|routes| routes.completion);
         let response = exec_chat_with_retry(client, &req, &options, target).await?;
-        chat_response_to_llm_response(response)
+        chat_response_to_llm_response(response, &req)
     }
 
     /// The request settings shared by `complete` and `stream`, so both send the same body.
@@ -316,8 +316,12 @@ fn with_prompt_cache(req: &LlmRequest, mut options: ChatOptions) -> ChatOptions 
 
 /// Convert a genai reply into orno's response. The tool-call branch keys
 /// off the calls themselves, not `stop_reason`: Ollama reports
-/// `done_reason: "stop"` on tool-call turns too.
-fn chat_response_to_llm_response(mut response: ChatResponse) -> Result<LlmResponse, LlmError> {
+/// `done_reason: "stop"` on tool-call turns too. Raw blocks carry `req`'s
+/// provider and model, not the reply's, since echoing matches on the request.
+fn chat_response_to_llm_response(
+    mut response: ChatResponse,
+    req: &LlmRequest,
+) -> Result<LlmResponse, LlmError> {
     let reported_usage = response
         .captured_raw_body
         .take()
@@ -331,6 +335,7 @@ fn chat_response_to_llm_response(mut response: ChatResponse) -> Result<LlmRespon
         finish_reason,
         usage: convert_usage(&response.usage),
         reported_usage,
+        raw_blocks: raw_from_genai(&response, &req.provider, &req.model),
         ..LlmResponse::default()
     };
 
@@ -395,7 +400,7 @@ fn build_chat(req: &LlmRequest) -> ChatRequest {
         chat = chat.with_system(&**system);
     }
     for msg in req.messages.iter() {
-        chat = chat.append_message(orno_msg_to_genai(msg));
+        chat = chat.append_message(orno_msg_to_genai(msg, &req.provider));
     }
     if !req.tools.is_empty() {
         let mut tools: Vec<Tool> = req.tools.iter().map(orno_tool_to_genai).collect();
@@ -620,6 +625,10 @@ mod tests {
         }
     }
 
+    fn ollama_request() -> LlmRequest {
+        LlmRequest::from_prompt("ollama", "llama3", "hi")
+    }
+
     #[tokio::test]
     async fn ollama_native_tool_call_with_stop_reason_is_kept() {
         // Ollama reports `done_reason: "stop"` even when the turn is a tool
@@ -663,7 +672,8 @@ mod tests {
             )
             .await
             .expect("native /api/chat is served");
-        let out = chat_response_to_llm_response(response).expect("tool call converts");
+        let out =
+            chat_response_to_llm_response(response, &ollama_request()).expect("tool call converts");
 
         assert_eq!(out.tool_calls.len(), 1);
         assert_eq!(out.tool_calls[0].fn_name, "Read");
@@ -774,9 +784,10 @@ mod tests {
 
     #[test]
     fn text_only_response_converts() {
-        let out = chat_response_to_llm_response(chat_response(
-            genai::chat::MessageContent::from_text("hi"),
-        ))
+        let out = chat_response_to_llm_response(
+            chat_response(genai::chat::MessageContent::from_text("hi")),
+            &ollama_request(),
+        )
         .expect("text reply converts");
         assert_eq!(out.content, "hi");
         assert!(out.tool_calls.is_empty());
@@ -790,7 +801,8 @@ mod tests {
         response.usage.completion_tokens = Some(900);
         response.stop_reason = Some(StopReason::from("length".to_string()));
 
-        let out = chat_response_to_llm_response(response).expect("empty reply converts");
+        let out = chat_response_to_llm_response(response, &ollama_request())
+            .expect("empty reply converts");
 
         assert!(out.content.is_empty());
         assert!(out.tool_calls.is_empty());
@@ -804,7 +816,8 @@ mod tests {
         // `tool_calls` stop with nothing to run must not invent a call.
         let mut response = chat_response(genai::chat::MessageContent::default());
         response.stop_reason = Some(StopReason::from("tool_calls".to_string()));
-        let out = chat_response_to_llm_response(response).expect("empty reply converts");
+        let out = chat_response_to_llm_response(response, &ollama_request())
+            .expect("empty reply converts");
         assert!(out.content.is_empty());
         assert!(out.tool_calls.is_empty());
     }
@@ -1632,7 +1645,7 @@ mod prompt_cache_tests {
 #[cfg(test)]
 mod reasoning_tests {
     use super::*;
-    use crate::llm::{OrnoChatMessage, ReasoningPart};
+    use crate::llm::{OrnoChatMessage, OrnoChatToolCall, RawBlock, ReasoningPart};
     use rstest::rstest;
     use serde_json::{Value, json};
     use wiremock::matchers::method;
@@ -1695,6 +1708,23 @@ mod reasoning_tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(plain(provider)))
             .mount(&server)
             .await;
+        let (transport, mut req) = transport_and_request(&server, provider, model);
+
+        let first = transport.complete(req.clone()).await.expect("mock answers");
+        req.messages = Arc::new(vec![
+            OrnoChatMessage::tool_calls(first.tool_calls, first.reasoning),
+            OrnoChatMessage::tool_result("c1", "file a"),
+        ]);
+        transport.complete(req).await.expect("mock answers");
+
+        assistant_in_request(&server, 1).await
+    }
+
+    fn transport_and_request(
+        server: &MockServer,
+        provider: &str,
+        model: &str,
+    ) -> (GenAiTransport, LlmRequest) {
         let secrets = provider_api_key_env(provider)
             .map(|key| (key.to_string(), "loopback-key".to_string()))
             .into_iter()
@@ -1705,16 +1735,13 @@ mod reasoning_tests {
             base_url: Some(format!("{}/v1", server.uri())),
             headers: BTreeMap::new(),
         }));
+        (transport, req)
+    }
 
-        let first = transport.complete(req.clone()).await.expect("mock answers");
-        req.messages = Arc::new(vec![
-            OrnoChatMessage::tool_calls(first.tool_calls, first.reasoning),
-            OrnoChatMessage::tool_result("c1", "file a"),
-        ]);
-        transport.complete(req).await.expect("mock answers");
-
+    /// The first assistant message in the body of the `index`-th request the server saw.
+    async fn assistant_in_request(server: &MockServer, index: usize) -> Value {
         let seen = server.received_requests().await.unwrap();
-        let body: Value = serde_json::from_slice(&seen[1].body).unwrap();
+        let body: Value = serde_json::from_slice(&seen[index].body).unwrap();
         body["messages"]
             .as_array()
             .unwrap()
@@ -1787,6 +1814,314 @@ mod reasoning_tests {
             vec![ReasoningPart::Signature {
                 signature: "call-sig".into()
             }]
+        );
+    }
+
+    const MODEL: &str = "claude-sonnet-4-6";
+
+    fn server_tool_use() -> Value {
+        json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "q"}})
+    }
+
+    fn search_result() -> Value {
+        json!({
+            "type": "web_search_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": [{"type": "web_search_result", "url": "https://example.com/q",
+                "title": "Q", "encrypted_content": "EqgfCioIARgB"}],
+        })
+    }
+
+    fn read_call_block() -> Value {
+        json!({"type": "tool_use", "id": "c1", "name": "Read", "input": {"path": "a"}})
+    }
+
+    fn tagged(provider: &str, model: &str, data: Value) -> RawBlock {
+        RawBlock {
+            provider: provider.into(),
+            model: model.into(),
+            data,
+        }
+    }
+
+    fn raw(data: Value) -> RawBlock {
+        tagged("anthropic", MODEL, data)
+    }
+
+    /// Names a dated model, so a tag taken from the reply differs from one taken from the request.
+    fn anthropic_reply(content: &Value, stop_reason: &str) -> Value {
+        json!({
+            "id": "msg_1", "type": "message", "role": "assistant",
+            "model": "claude-sonnet-4-6-20260101",
+            "content": content, "stop_reason": stop_reason,
+            "usage": {"input_tokens": 5, "output_tokens": 2},
+        })
+    }
+
+    async fn server_answering(reply: Value) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn anthropic_response(content: &Value, stop_reason: &str) -> LlmResponse {
+        let server = server_answering(anthropic_reply(content, stop_reason)).await;
+        let (transport, req) = transport_and_request(&server, "anthropic", MODEL);
+        transport.complete(req).await.expect("mock answers")
+    }
+
+    /// Sends `history` to `provider` and returns the request body's first assistant message.
+    async fn sent_assistant(provider: &str, model: &str, history: Vec<OrnoChatMessage>) -> Value {
+        let server = server_answering(plain(provider)).await;
+        let (transport, mut req) = transport_and_request(&server, provider, model);
+        req.messages = Arc::new(history);
+        transport.complete(req).await.expect("mock answers");
+        assistant_in_request(&server, 0).await
+    }
+
+    fn searched_history(raw: Vec<RawBlock>) -> Vec<OrnoChatMessage> {
+        vec![
+            OrnoChatMessage::user("search for q"),
+            OrnoChatMessage::Assistant {
+                content: "Found it.".into(),
+                raw,
+            },
+            OrnoChatMessage::user("thanks"),
+        ]
+    }
+
+    fn anthropic_search() -> Vec<RawBlock> {
+        vec![raw(server_tool_use()), raw(search_result())]
+    }
+
+    fn searched_tool_call_history(
+        reasoning: Vec<ReasoningPart>,
+        raw: Vec<RawBlock>,
+    ) -> Vec<OrnoChatMessage> {
+        vec![
+            OrnoChatMessage::ToolCalls {
+                calls: vec![OrnoChatToolCall {
+                    call_id: "c1".into(),
+                    fn_name: "Read".into(),
+                    fn_arguments: json!({"path": "a"}),
+                }],
+                reasoning,
+                raw,
+            },
+            OrnoChatMessage::tool_result("c1", "file a"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn unknown_anthropic_blocks_are_kept_verbatim() {
+        let response = anthropic_response(
+            &json!([server_tool_use(), search_result(), {"type": "text", "text": "Found it."}]),
+            "end_turn",
+        )
+        .await;
+
+        assert_eq!(response.content, "Found it.");
+        assert_eq!(
+            response.raw_blocks,
+            [raw(server_tool_use()), raw(search_result())]
+        );
+    }
+
+    #[tokio::test]
+    async fn reasoning_blocks_stay_out_of_raw_blocks_on_a_tool_call_turn() {
+        let redacted = json!({"type": "redacted_thinking", "data": "EuYBCkQYAiJA"});
+        let response = anthropic_response(
+            &json!([
+                {"type": "thinking", "thinking": "search first", "signature": "sig"},
+                redacted.clone(),
+                server_tool_use(),
+                {"type": "tool_use", "id": "c1", "name": "Read", "input": {"path": "a"}},
+            ]),
+            "tool_use",
+        )
+        .await;
+
+        assert_eq!(response.tool_calls.len(), 1, "{response:?}");
+        assert_eq!(response.raw_blocks, [raw(server_tool_use())]);
+        assert!(
+            response.reasoning.contains(&ReasoningPart::Text {
+                text: "search first".into()
+            }),
+            "thinking text missing from {:?}",
+            response.reasoning,
+        );
+        assert!(
+            response
+                .reasoning
+                .contains(&ReasoningPart::Block { data: redacted }),
+            "redacted block missing from {:?}",
+            response.reasoning,
+        );
+    }
+
+    // A final answer skips the tool-call reasoning path, so thinking needs its own case here.
+    #[rstest]
+    #[case::text_only(json!([{"type": "text", "text": "plain"}]))]
+    #[case::extended_thinking(json!([
+        {"type": "thinking", "thinking": "answer directly", "signature": "sig"},
+        {"type": "redacted_thinking", "data": "EuYBCkQYAiJA"},
+        {"type": "text", "text": "plain"},
+    ]))]
+    #[tokio::test]
+    async fn a_reply_without_unknown_blocks_has_no_raw_blocks(#[case] content: Value) {
+        let response = anthropic_response(&content, "end_turn").await;
+
+        assert_eq!(response.content, "plain");
+        assert!(response.raw_blocks.is_empty(), "{response:?}");
+    }
+
+    fn openrouter_details() -> Value {
+        json!([
+            {"type": "reasoning.text", "text": "read it first", "index": 0},
+            {"type": "reasoning.encrypted", "data": "gAAAAB", "index": 1},
+        ])
+    }
+
+    // genai keeps `reasoning_details` entries as custom parts, the same way it keeps unknown blocks.
+    #[rstest]
+    #[case::tool_call_turn(
+        openai_message(&json!({"reasoning_details": openrouter_details()})),
+        openrouter_details(),
+    )]
+    #[case::final_turn(
+        json!({"role": "assistant", "content": "plain", "reasoning_details": openrouter_details()}),
+        json!([]),
+    )]
+    #[tokio::test]
+    async fn openrouter_reasoning_details_stay_out_of_raw_blocks(
+        #[case] message: Value,
+        #[case] reasoning_blocks: Value,
+    ) {
+        let server = server_answering(openai_call(&message)).await;
+        let (transport, req) =
+            transport_and_request(&server, "openrouter", "deepseek/deepseek-v4.1-flash");
+
+        let response = transport.complete(req).await.expect("mock answers");
+
+        assert!(response.raw_blocks.is_empty(), "{response:?}");
+        let kept: Vec<Value> = response
+            .reasoning
+            .iter()
+            .filter_map(|part| match part {
+                ReasoningPart::Block { data } => Some(data.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(Value::Array(kept), reasoning_blocks);
+    }
+
+    #[tokio::test]
+    async fn raw_blocks_go_back_to_their_own_provider_before_the_text() {
+        let assistant =
+            sent_assistant("anthropic", MODEL, searched_history(anthropic_search())).await;
+
+        assert_eq!(
+            assistant["content"],
+            json!([server_tool_use(), search_result(), {"type": "text", "text": "Found it."}]),
+        );
+    }
+
+    // genai's Anthropic wire echoes every custom part, so only Orno's provider filter
+    // decides here. A lone text part goes out as a plain string.
+    #[rstest]
+    #[case::assistant_from_openai(
+        searched_history(vec![tagged("openai", "gpt-5", server_tool_use())]),
+        json!("Found it."),
+    )]
+    #[case::assistant_from_bedrock(
+        searched_history(vec![
+            tagged("bedrock", "anthropic.claude-sonnet-4-6", server_tool_use()),
+            tagged("bedrock", "anthropic.claude-sonnet-4-6", search_result()),
+        ]),
+        json!("Found it."),
+    )]
+    #[case::tool_calls_from_openai(
+        searched_tool_call_history(Vec::new(), vec![tagged("openai", "gpt-5", server_tool_use())]),
+        json!([read_call_block()]),
+    )]
+    #[case::tool_calls_from_bedrock(
+        searched_tool_call_history(
+            Vec::new(),
+            vec![tagged("bedrock", "anthropic.claude-sonnet-4-6", server_tool_use())],
+        ),
+        json!([read_call_block()]),
+    )]
+    #[case::mixed_providers(
+        searched_history(vec![
+            raw(server_tool_use()),
+            tagged("bedrock", "anthropic.claude-sonnet-4-6", search_result()),
+        ]),
+        json!([server_tool_use(), {"type": "text", "text": "Found it."}]),
+    )]
+    #[case::same_provider_other_model(
+        searched_history(vec![
+            tagged("anthropic", "claude-opus-4-1", server_tool_use()),
+            tagged("anthropic", "claude-opus-4-1", search_result()),
+        ]),
+        json!([server_tool_use(), search_result(), {"type": "text", "text": "Found it."}]),
+    )]
+    #[tokio::test]
+    async fn anthropic_gets_only_blocks_tagged_anthropic(
+        #[case] history: Vec<OrnoChatMessage>,
+        #[case] content: Value,
+    ) {
+        let assistant = sent_assistant("anthropic", MODEL, history).await;
+
+        assert_eq!(assistant["content"], content);
+    }
+
+    // genai's OpenAI wire drops non-reasoning custom parts on its own, so this is a smoke check.
+    #[rstest]
+    #[case::assistant(searched_history(anthropic_search()), "Found it.")]
+    #[case::tool_calls(
+        searched_tool_call_history(Vec::new(), vec![raw(server_tool_use())]),
+        "Read"
+    )]
+    #[tokio::test]
+    async fn raw_blocks_never_reach_another_provider(
+        #[case] history: Vec<OrnoChatMessage>,
+        #[case] kept: &str,
+    ) {
+        let assistant = sent_assistant("openai", "gpt-5", history).await;
+
+        let sent = assistant.to_string();
+        assert!(sent.contains(kept), "{kept} missing from {sent}");
+        for trace in ["srvtoolu_1", "server_tool_use", "web_search_tool_result"] {
+            assert!(!sent.contains(trace), "{trace} leaked into {sent}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_call_turn_sends_reasoning_then_raw_blocks_then_calls() {
+        let history = searched_tool_call_history(
+            vec![
+                ReasoningPart::Signature {
+                    signature: "sig".into(),
+                },
+                ReasoningPart::Text {
+                    text: "search first".into(),
+                },
+            ],
+            vec![raw(server_tool_use())],
+        );
+
+        let assistant = sent_assistant("anthropic", MODEL, history).await;
+
+        assert_eq!(
+            assistant["content"],
+            json!([
+                {"type": "thinking", "thinking": "search first", "signature": "sig"},
+                server_tool_use(),
+                read_call_block(),
+            ]),
         );
     }
 }

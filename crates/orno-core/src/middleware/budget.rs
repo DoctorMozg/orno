@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::agent::loop_agent::wire_name;
 use crate::agent::output_schema::RESPOND_TOOL;
-use crate::llm::{LlmRequest, OrnoChatMessage, OrnoChatTool, ReasoningPart};
+use crate::llm::{LlmRequest, OrnoChatMessage, OrnoChatTool, RawBlock, ReasoningPart};
 use crate::pipeline::checks::mcp_tool_parts;
 
 /// A per-request context window and the capacity reserved for completion.
@@ -500,9 +500,17 @@ fn text_message_bytes(role: &str, content: &str) -> usize {
 fn message_bytes(message: &OrnoChatMessage, anthropic: bool) -> usize {
     match message {
         OrnoChatMessage::User { content } => text_message_bytes("user", content),
-        OrnoChatMessage::Assistant { content } => text_message_bytes("assistant", content),
-        OrnoChatMessage::ToolCalls { calls, reasoning } => {
-            let reasoning: usize = reasoning.iter().map(ReasoningPart::byte_len).sum();
+        OrnoChatMessage::Assistant { content, raw } => {
+            text_message_bytes("assistant", content)
+                + raw.iter().map(RawBlock::byte_len).sum::<usize>()
+        },
+        OrnoChatMessage::ToolCalls {
+            calls,
+            reasoning,
+            raw,
+        } => {
+            let opaque = reasoning.iter().map(ReasoningPart::byte_len).sum::<usize>()
+                + raw.iter().map(RawBlock::byte_len).sum::<usize>();
             let calls: Vec<_> = calls.iter().map(|call| {
                 if anthropic {
                     let input = if call.fn_arguments.is_null() { json!({}) } else { call.fn_arguments.clone() };
@@ -513,7 +521,7 @@ fn message_bytes(message: &OrnoChatMessage, anthropic: bool) -> usize {
                     }})
                 }
             }).collect();
-            reasoning
+            opaque
                 + if anthropic {
                     json_bytes(&json!({"role": "assistant", "content": calls}))
                 } else {
@@ -607,7 +615,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::llm::{LlmRequest, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall};
+    use crate::llm::{LlmRequest, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall, RawBlock};
 
     fn settings(window_tokens: u32) -> ContextBudgetSettings {
         ContextBudgetSettings {
@@ -1214,6 +1222,42 @@ mod tests {
                 window_tokens: 4096,
                 completion_reserve: 0
             },
+        );
+    }
+
+    fn search_block() -> RawBlock {
+        RawBlock {
+            provider: "anthropic".into(),
+            model: "fake-model".into(),
+            data: json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1",
+                "content": [{"type": "web_search_result", "url": "https://example.com/q"}]}),
+        }
+    }
+
+    fn read_calls() -> OrnoChatMessage {
+        let call = OrnoChatToolCall {
+            call_id: "c1".into(),
+            fn_name: "Read".into(),
+            fn_arguments: json!({"path": "a"}),
+        };
+        OrnoChatMessage::tool_calls(vec![call], Vec::new())
+    }
+
+    #[rstest]
+    #[case::assistant(OrnoChatMessage::assistant("Found it."))]
+    #[case::tool_calls(read_calls())]
+    fn estimator_counts_raw_blocks(#[case] plain: OrnoChatMessage) {
+        let mut with_raw = plain.clone();
+        match &mut with_raw {
+            OrnoChatMessage::Assistant { raw, .. } | OrnoChatMessage::ToolCalls { raw, .. } => {
+                raw.push(search_block());
+            },
+            other => panic!("no raw blocks on {other:?}"),
+        }
+
+        assert_eq!(
+            message_bytes(&with_raw, true),
+            message_bytes(&plain, true) + search_block().data.to_string().len(),
         );
     }
 }

@@ -418,12 +418,15 @@ impl LoopAgent {
     async fn finish_without_calls(
         &self,
         st: &mut RunState<'_>,
-        response: LlmResponse,
+        mut response: LlmResponse,
         iteration: u32,
     ) -> Result<Option<AgentOutput>, AgentError> {
+        let raw = std::mem::take(&mut response.raw_blocks);
         let Some(contract) = st.output.as_mut() else {
-            st.transcript
-                .push(OrnoChatMessage::assistant(response.content.clone()));
+            st.transcript.push(OrnoChatMessage::Assistant {
+                content: response.content.clone(),
+                raw,
+            });
             return Ok(Some(Self::finish(st, response, iteration, None)));
         };
         match contract.missing_respond() {
@@ -433,8 +436,12 @@ impl LoopAgent {
                     empty = response.content.is_empty(),
                     "agent finished without calling `Respond`, which output_schema requires",
                 );
-                if !response.content.is_empty() {
-                    st.push_turn(OrnoChatMessage::assistant(response.content));
+                // Raw blocks alone still make a turn: the provider expects them back.
+                if !response.content.is_empty() || !raw.is_empty() {
+                    st.push_turn(OrnoChatMessage::Assistant {
+                        content: response.content,
+                        raw,
+                    });
                 }
                 let mut content = missing_respond_feedback();
                 self.protect_text(&st.req.middleware, &mut content)?;
@@ -472,15 +479,22 @@ impl LoopAgent {
         }
 
         let reasoning = std::mem::take(&mut response.reasoning);
+        let raw = std::mem::take(&mut response.raw_blocks);
         let transcript_reasoning =
             self.transcript_reasoning(&st.req.middleware, st.node_id, &reasoning)?;
         let turn = AssistantTurn {
             content: &response.content,
             calls: &response.tool_calls,
             reasoning: &reasoning,
+            raw: &raw,
         };
         let hooked = self.hook_before_dispatch(st, &turn).await;
-        let mut batch = OpenBatch::new(reasoning, transcript_reasoning, response.tool_calls.len());
+        let mut batch = OpenBatch::new(
+            reasoning,
+            transcript_reasoning,
+            raw,
+            response.tool_calls.len(),
+        );
         let outcome = match hooked {
             Ok(()) => self.run_batch(st, &response.tool_calls, &mut batch).await,
             Err(err) => Err(err),
@@ -715,7 +729,8 @@ impl LoopAgent {
                 Boundary::Identity,
             )?;
         }
-        Ok(())
+        // Raw blocks reach history and the transcript verbatim, so they are protected here once.
+        self.protect_raw_blocks(middleware, &mut response.raw_blocks)
     }
 
     /// Prepares the provider copy, pairs started requests with a terminal event,

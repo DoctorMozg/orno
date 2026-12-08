@@ -19,7 +19,7 @@ use genai::{Client, ModelIden, ServiceTarget};
 use serde_json::Value;
 
 use crate::error::LlmError;
-use crate::llm::{KNOWN_PROVIDERS, OrnoChatMessage, OrnoChatTool, ReasoningPart, Usage};
+use crate::llm::{KNOWN_PROVIDERS, OrnoChatMessage, OrnoChatTool, RawBlock, ReasoningPart, Usage};
 use crate::middleware::cache::ReportedUsage;
 
 /// Providers known in v0.1. Kept explicit so a typo in an agent config
@@ -566,6 +566,28 @@ pub(super) fn reasoning_from_genai(response: &ChatResponse) -> Vec<ReasoningPart
     reasoning
 }
 
+/// Provider blocks genai keeps as custom parts that are not reasoning, tagged
+/// with the request's provider and model so they only go back to that provider.
+pub(super) fn raw_from_genai(
+    response: &ChatResponse,
+    provider: &str,
+    model: &str,
+) -> Vec<RawBlock> {
+    response
+        .content
+        .parts()
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Custom(custom) if !is_reasoning_block(&custom.data) => Some(RawBlock {
+                provider: provider.to_string(),
+                model: model.to_string(),
+                data: custom.data.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 /// `reasoning_details` entries and `thinking` or `redacted_thinking`
 /// blocks, as genai keeps them in custom parts.
 fn is_reasoning_block(data: &Value) -> bool {
@@ -582,16 +604,49 @@ fn reasoning_to_genai(part: &ReasoningPart) -> ContentPart {
     }
 }
 
-/// Translate an orno-owned message variant into the genai counterpart.
-/// Kept private so `genai::ChatMessage` never appears in a public
-/// signature. `ToolCalls` collapses to a single assistant turn of its
-/// reasoning and calls; `ToolResult` becomes a `Tool`-role
-/// message carrying a `ToolResponse`.
-pub(super) fn orno_msg_to_genai(msg: &OrnoChatMessage) -> ChatMessage {
+/// The raw blocks `target_provider` produced, as custom parts; blocks from
+/// any other provider would be foreign content there, so they stay behind.
+fn raw_to_genai(raw: &[RawBlock], target_provider: &str) -> Vec<ContentPart> {
+    let parts: Vec<ContentPart> = raw
+        .iter()
+        .filter(|block| block.provider == target_provider)
+        .map(|block| ContentPart::from_custom(block.data.clone(), None))
+        .collect();
+    let skipped = raw.len() - parts.len();
+    if skipped > 0 {
+        tracing::debug!(
+            llm.provider = %target_provider,
+            skipped,
+            "raw blocks from another provider left out of the request",
+        );
+    }
+    parts
+}
+
+/// Translate an orno-owned message variant into the genai counterpart for
+/// a request to `target_provider`. Kept private so `genai::ChatMessage` never
+/// appears in a public signature. `ToolCalls` collapses to a single assistant
+/// turn of its reasoning, raw blocks and calls; `ToolResult` becomes a
+/// `Tool`-role message carrying a `ToolResponse`.
+pub(super) fn orno_msg_to_genai(msg: &OrnoChatMessage, target_provider: &str) -> ChatMessage {
     match msg {
         OrnoChatMessage::User { content } => ChatMessage::user(content.clone()),
-        OrnoChatMessage::Assistant { content } => ChatMessage::assistant(content.clone()),
-        OrnoChatMessage::ToolCalls { calls, reasoning } => {
+        OrnoChatMessage::Assistant { content, raw } => {
+            let mut parts = raw_to_genai(raw, target_provider);
+            if parts.is_empty() {
+                return ChatMessage::assistant(content.clone());
+            }
+            // Anthropic rejects an empty text block inside a content array.
+            if !content.is_empty() {
+                parts.push(ContentPart::Text(content.clone()));
+            }
+            ChatMessage::assistant(MessageContent::from_parts(parts))
+        },
+        OrnoChatMessage::ToolCalls {
+            calls,
+            reasoning,
+            raw,
+        } => {
             let genai_calls = calls.iter().map(|c| {
                 ContentPart::ToolCall(GenAiToolCall {
                     call_id: c.call_id.clone(),
@@ -605,6 +660,7 @@ pub(super) fn orno_msg_to_genai(msg: &OrnoChatMessage) -> ChatMessage {
             let parts: Vec<ContentPart> = reasoning
                 .iter()
                 .map(reasoning_to_genai)
+                .chain(raw_to_genai(raw, target_provider))
                 .chain(genai_calls)
                 .collect();
             ChatMessage::assistant(MessageContent::from_parts(parts))
@@ -987,7 +1043,7 @@ mod tests {
     #[test]
     fn test_orno_msg_user_converts_to_genai() {
         let msg = OrnoChatMessage::user("hi there");
-        let genai_msg = orno_msg_to_genai(&msg);
+        let genai_msg = orno_msg_to_genai(&msg, "openai");
         assert_eq!(genai_msg.role, genai::chat::ChatRole::User);
     }
 

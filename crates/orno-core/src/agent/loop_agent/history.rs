@@ -2,20 +2,28 @@
 
 use std::sync::Arc;
 
-use crate::llm::{OrnoChatMessage, ReasoningPart};
+use crate::llm::{OrnoChatMessage, RawBlock, ReasoningPart};
 use crate::middleware::budget::evictable_history_units;
 
 /// Approximate byte cost of one message. Content strings dominate; the
 /// fixed per-variant overhead is ignored to keep the estimate cheap.
 fn estimated_message_bytes(msg: &OrnoChatMessage) -> usize {
     match msg {
-        OrnoChatMessage::User { content } | OrnoChatMessage::Assistant { content } => content.len(),
-        OrnoChatMessage::ToolCalls { calls, reasoning } => {
+        OrnoChatMessage::User { content } => content.len(),
+        OrnoChatMessage::Assistant { content, raw } => {
+            content.len() + raw.iter().map(RawBlock::byte_len).sum::<usize>()
+        },
+        OrnoChatMessage::ToolCalls {
+            calls,
+            reasoning,
+            raw,
+        } => {
             calls
                 .iter()
                 .map(|c| c.fn_name.len() + c.fn_arguments.to_string().len())
                 .sum::<usize>()
                 + reasoning.iter().map(ReasoningPart::byte_len).sum::<usize>()
+                + raw.iter().map(RawBlock::byte_len).sum::<usize>()
         },
         OrnoChatMessage::ToolResult { call_id, content } => call_id.len() + content.len(),
     }
@@ -115,7 +123,7 @@ impl History {
 mod tests {
     use super::super::turns::check_seeded_history;
     use super::*;
-    use crate::llm::OrnoChatToolCall;
+    use crate::llm::{OrnoChatToolCall, RawBlock};
     use rstest::rstest;
 
     fn calls(ids: &[&str]) -> OrnoChatMessage {
@@ -314,5 +322,37 @@ mod tests {
             reached_newest_turn,
             "some target must evict every seeded unit"
         );
+    }
+
+    fn search_block() -> RawBlock {
+        RawBlock {
+            provider: "anthropic".into(),
+            model: "claude-sonnet-4-6".into(),
+            data: serde_json::json!({"type": "server_tool_use", "id": "srvtoolu_1",
+                "name": "web_search", "input": {"query": "q"}}),
+        }
+    }
+
+    fn with_raw(mut message: OrnoChatMessage) -> OrnoChatMessage {
+        match &mut message {
+            OrnoChatMessage::Assistant { raw, .. } | OrnoChatMessage::ToolCalls { raw, .. } => {
+                raw.push(search_block());
+            },
+            other => panic!("no raw blocks on {other:?}"),
+        }
+        message
+    }
+
+    #[rstest]
+    #[case::assistant(OrnoChatMessage::assistant("Found it."))]
+    #[case::tool_calls(calls(&["c1"]))]
+    fn raw_blocks_count_toward_the_history_estimate(#[case] plain: OrnoChatMessage) {
+        let block_bytes = search_block().data.to_string().len();
+        let mut without = History::new();
+        without.push(plain.clone());
+        let mut with = History::new();
+        with.push(with_raw(plain));
+
+        assert_eq!(with.bytes(), without.bytes() + block_bytes);
     }
 }

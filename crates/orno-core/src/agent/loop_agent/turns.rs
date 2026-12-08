@@ -8,7 +8,7 @@ use tracing::{debug, info};
 
 use crate::agent::{AgentRequest, INTERRUPTED_TOOL_RESULT};
 use crate::error::AgentError;
-use crate::llm::{OrnoChatMessage, OrnoChatToolCall, ReasoningPart};
+use crate::llm::{OrnoChatMessage, OrnoChatToolCall, RawBlock, ReasoningPart};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{Boundary, Disposition, Payload};
 
@@ -23,6 +23,8 @@ pub(super) struct OpenBatch {
     /// The transcript copy, without reasoning the privacy policy would change; see
     /// `LoopAgent::transcript_reasoning`.
     transcript_reasoning: Vec<ReasoningPart>,
+    /// Provider blocks orno does not model, already protected, so history and transcript share them.
+    raw: Vec<RawBlock>,
     calls: Vec<OrnoChatToolCall>,
     pub(super) results: Vec<OrnoChatMessage>,
 }
@@ -31,11 +33,13 @@ impl OpenBatch {
     pub(super) fn new(
         reasoning: Vec<ReasoningPart>,
         transcript_reasoning: Vec<ReasoningPart>,
+        raw: Vec<RawBlock>,
         capacity: usize,
     ) -> Self {
         Self {
             reasoning,
             transcript_reasoning,
+            raw,
             calls: Vec::with_capacity(capacity),
             results: Vec::with_capacity(capacity),
         }
@@ -49,10 +53,11 @@ impl OpenBatch {
 
     /// The transcript's `ToolCalls` message followed by its results.
     pub(super) fn into_transcript(self) -> impl Iterator<Item = OrnoChatMessage> {
-        std::iter::once(OrnoChatMessage::tool_calls(
-            self.calls,
-            self.transcript_reasoning,
-        ))
+        std::iter::once(OrnoChatMessage::ToolCalls {
+            calls: self.calls,
+            reasoning: self.transcript_reasoning,
+            raw: self.raw,
+        })
         .chain(self.results)
     }
 }
@@ -71,15 +76,20 @@ impl RunState<'_> {
         let OpenBatch {
             reasoning,
             transcript_reasoning,
+            raw,
             calls,
             results,
         } = batch;
-        self.transcript.push(OrnoChatMessage::tool_calls(
-            calls.clone(),
-            transcript_reasoning,
-        ));
-        self.history
-            .push(OrnoChatMessage::tool_calls(calls, reasoning));
+        self.transcript.push(OrnoChatMessage::ToolCalls {
+            calls: calls.clone(),
+            reasoning: transcript_reasoning,
+            raw: raw.clone(),
+        });
+        self.history.push(OrnoChatMessage::ToolCalls {
+            calls,
+            reasoning,
+            raw,
+        });
         for result in results {
             self.push_turn(result);
         }

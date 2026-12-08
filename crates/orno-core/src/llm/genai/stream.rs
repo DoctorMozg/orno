@@ -54,7 +54,7 @@ pub(super) async fn exec_chat_stream_with_retry(
         let call = stream_once(client, req, &options, observer, &mut forwarded);
         let err = match within(LLM_REQUEST_TIMEOUT, call).await? {
             Ok((model_iden, end, raw_usage)) => {
-                return stream_end_to_llm_response(model_iden, end, raw_usage);
+                return stream_end_to_llm_response(req, model_iden, end, raw_usage);
             },
             Err(err) => unbox_stream_error(err),
         };
@@ -136,6 +136,7 @@ async fn stream_once(
 /// tool calls, reasoning and usage come out identical. The stream's wire usage
 /// stands in for the raw body, so `reported_usage` comes from the same converter.
 fn stream_end_to_llm_response(
+    req: &LlmRequest,
     model_iden: ModelIden,
     end: StreamEnd,
     raw_usage: Option<Value>,
@@ -150,7 +151,10 @@ fn stream_end_to_llm_response(
         captured_raw_body: raw_usage,
         response_id: end.captured_response_id,
     };
-    chat_response_to_llm_response(response)
+    let mut reply = chat_response_to_llm_response(response, req)?;
+    // Raw blocks are a non-stream contract: streamers keep no unknown block whole enough to echo.
+    reply.raw_blocks.clear();
+    Ok(reply)
 }
 
 /// Wire usage from a stream's frames, merged into the body shape
@@ -768,6 +772,36 @@ mod tests {
             tool_calls_json(&stream_reply),
             tool_calls_json(&complete_reply)
         );
+    }
+
+    // genai's streamer drops server-tool blocks, so a streamed turn has nothing to keep or echo.
+    #[tokio::test]
+    async fn streamed_server_tool_blocks_leave_raw_blocks_empty() {
+        let mut frames = vec![message_start(
+            json!({"input_tokens": 5, "output_tokens": 1}),
+        )];
+        frames.push(block_start(
+            0,
+            json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}),
+        ));
+        frames.push(block_delta(
+            0,
+            json!({"type": "input_json_delta", "partial_json": "{\"query\": \"q\"}"}),
+        ));
+        frames.push(block_stop(0));
+        frames.push(block_start(
+            1,
+            json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []}),
+        ));
+        frames.push(block_stop(1));
+        frames.extend(text_block(2, &["Found ", "it."]));
+        frames.extend(message_end("end_turn", json!({"output_tokens": 4})));
+
+        let (response, texts) = streamed(sse(&frames)).await;
+
+        assert_eq!(texts, ["Found ", "it."]);
+        assert_eq!(response.content, "Found it.");
+        assert!(response.raw_blocks.is_empty(), "{:?}", response.raw_blocks);
     }
 
     // Explicit zeros and an absent write are the shapes genai's normalized stream usage gets wrong.
