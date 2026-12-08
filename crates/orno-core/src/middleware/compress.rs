@@ -44,7 +44,10 @@ pub fn apply(
         .collect();
     let mut changed = 0;
     for index in protected_prefix_len..request.messages.len() {
-        let OrnoChatMessage::ToolResult { call_id, content } = &request.messages[index] else {
+        let OrnoChatMessage::ToolResult {
+            call_id, content, ..
+        } = &request.messages[index]
+        else {
             continue;
         };
         if file_reads.contains(call_id) {

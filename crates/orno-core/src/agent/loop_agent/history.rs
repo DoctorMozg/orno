@@ -2,14 +2,14 @@
 
 use std::sync::Arc;
 
-use crate::llm::{OrnoChatMessage, RawBlock, ReasoningPart};
+use crate::llm::{ImagePart, OrnoChatMessage, RawBlock, ReasoningPart};
 use crate::middleware::budget::evictable_history_units;
 
 /// Approximate byte cost of one message. Content strings dominate; the
 /// fixed per-variant overhead is ignored to keep the estimate cheap.
 fn estimated_message_bytes(msg: &OrnoChatMessage) -> usize {
     match msg {
-        OrnoChatMessage::User { content } => content.len(),
+        OrnoChatMessage::User { content, images } => content.len() + images_bytes(images),
         OrnoChatMessage::Assistant { content, raw } => {
             content.len() + raw.iter().map(RawBlock::byte_len).sum::<usize>()
         },
@@ -25,8 +25,16 @@ fn estimated_message_bytes(msg: &OrnoChatMessage) -> usize {
                 + reasoning.iter().map(ReasoningPart::byte_len).sum::<usize>()
                 + raw.iter().map(RawBlock::byte_len).sum::<usize>()
         },
-        OrnoChatMessage::ToolResult { call_id, content } => call_id.len() + content.len(),
+        OrnoChatMessage::ToolResult {
+            call_id,
+            content,
+            images,
+        } => call_id.len() + content.len() + images_bytes(images),
     }
+}
+
+fn images_bytes(images: &[ImagePart]) -> usize {
+    images.iter().map(ImagePart::byte_len).sum()
 }
 
 /// Messages sent with each LLM request. Behind an `Arc` so a request
