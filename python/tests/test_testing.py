@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from orno import AgentResult, OrnoError, PlanSpec, RunContext, run
-from orno.testing import FakeLlm
+from orno.testing import FakeLlm, FakeUsage
 
 MODEL = "claude-test"
 
@@ -146,6 +146,20 @@ def test_fake_llm_usage_reaches_the_agent_result(tmp_path: Path) -> None:
 
     usage = asyncio.run(scenario()).usage
     assert (usage.input_tokens, usage.output_tokens) == (11, 7)
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        {"input_tokens": True, "output_tokens": 1},
+        {"input_tokens": 1, "output_tokens": False},
+    ],
+    ids=["input_tokens_true", "output_tokens_false"],
+)
+def test_fake_llm_reply_rejects_bool_usage_counts(usage: FakeUsage) -> None:
+    # bool subclasses int, so only an explicit check keeps True from serializing as a count.
+    with pytest.raises(TypeError, match="usage"):
+        FakeLlm().reply(text="x", usage=usage)
 
 
 def test_fake_llm_exhausted_queue_fails_the_call_naming_the_fake(

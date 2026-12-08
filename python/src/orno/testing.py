@@ -143,7 +143,8 @@ class FakeLlm:
             return {"input_tokens": 0, "output_tokens": 0}
         for key in ("input_tokens", "output_tokens"):
             count = usage.get(key)
-            if not isinstance(count, int) or count < 0:
+            # bool subclasses int, and True would serialize as a JSON boolean.
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
                 raise TypeError(f"FakeLlm usage `{key}` must be a non-negative int")
         return cast(dict[str, JsonValue], dict(usage))
 
