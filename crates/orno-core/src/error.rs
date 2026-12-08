@@ -291,6 +291,7 @@ pub enum MergeError {
 /// `BudgetExceeded`, `OutputSchemaViolation`, and `ParseFailed`.
 /// `HookAborted` is raised when an embedder's [`crate::agent::LoopHooks`] stops the run,
 /// whether the hook fired in this agent or in a subagent at any depth.
+/// `Cancelled` is raised when the embedder cancels through `AgentRequest.cancel`.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum AgentError {
@@ -362,6 +363,10 @@ pub enum AgentError {
     /// `before_llm_call`, `before_dispatch` or `after_result`.
     #[error("hook `{hook}` aborted the agent run: {reason}")]
     HookAborted { hook: String, reason: String },
+
+    /// The embedder cancelled the call through its [`crate::agent::CancelHandle`].
+    #[error("agent call cancelled by the embedder")]
+    Cancelled,
 }
 
 #[derive(Debug, Error)]

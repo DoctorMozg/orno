@@ -420,6 +420,7 @@ pub fn wire_name(tool_name: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     mod arc_invariant;
+    mod cancel;
     mod cost_budget;
     mod events;
     pub(crate) mod helpers;

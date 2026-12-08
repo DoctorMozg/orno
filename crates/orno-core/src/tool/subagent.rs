@@ -313,6 +313,8 @@ impl ToolHandler for SubagentHandler {
             output_schema: self.child_config.output_schema.clone(),
             endpoint,
             price: self.child_config.price,
+            // Cancelled by the parent dropping this future, not by a signal of its own.
+            cancel: None,
         };
 
         debug!(
