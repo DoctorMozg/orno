@@ -332,18 +332,31 @@ impl LoopAgent {
         Ok(())
     }
 
-    /// Raw blocks are provider content of any shape, so they get the tool-argument rules.
+    /// Only a raw block's readable entries are scanned, namespaced so tool-argument field rules
+    /// miss them; opaque keys hold signed or encrypted payloads that must round-trip unchanged.
     fn protect_raw_blocks(
         &self,
         middleware: &ResolvedMiddleware,
         raw: &mut [RawBlock],
     ) -> Result<(), AgentError> {
         for block in raw {
-            self.apply_privacy(
+            let Some(mut projection) = turns::raw_block_text(&block.data) else {
+                continue;
+            };
+            let decision = self.apply_privacy(
                 middleware,
-                Payload::Json(&mut block.data),
+                Payload::Json(&mut projection),
                 Boundary::Content,
             )?;
+            if decision.disposition != Disposition::Redacted {
+                continue;
+            }
+            if let (Value::Object(fields), Value::Object(redacted)) = (
+                &mut block.data,
+                projection[turns::RAW_BLOCK_NAMESPACE].take(),
+            ) {
+                fields.extend(redacted);
+            }
         }
         Ok(())
     }

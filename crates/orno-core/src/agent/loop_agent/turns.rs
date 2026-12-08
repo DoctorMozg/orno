@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use tracing::{debug, info};
 
 use crate::agent::{AgentRequest, INTERRUPTED_TOOL_RESULT};
@@ -235,7 +235,7 @@ impl LoopAgent {
     }
 }
 
-/// Reasoning-block keys that hold metadata or opaque payloads, never readable text. A denylist,
+/// Provider-block keys that hold metadata or opaque payloads, never readable text. A denylist,
 /// so text under a key no provider used before is still checked.
 const BLOCK_OPAQUE_KEYS: [&str; 7] = [
     "type",
@@ -247,20 +247,41 @@ const BLOCK_OPAQUE_KEYS: [&str; 7] = [
     "encrypted_content",
 ];
 
-/// A block's non-opaque, non-empty entries nested under `reasoning`, or `None` for an opaque
-/// block. The namespace keeps field rules written for tool arguments off reasoning.
-fn block_text(data: &Value) -> Option<Value> {
+/// A raw block can answer a server tool call, and that call's id is an identifier, not text.
+const RAW_BLOCK_OPAQUE_KEYS: [&str; 1] = ["tool_use_id"];
+
+/// The key a raw block's readable entries sit under in [`raw_block_text`].
+pub(super) const RAW_BLOCK_NAMESPACE: &str = "raw_block";
+
+/// A block's non-opaque, non-empty entries nested under `namespace`, or `None` for an opaque or
+/// non-object block. The namespace keeps field rules written for tool arguments off blocks.
+fn block_projection(data: &Value, namespace: &str, extra_opaque: &[&str]) -> Option<Value> {
     let fields = data.as_object()?;
     let projection: Map<String, Value> = fields
         .iter()
         .filter(|(key, value)| {
             !BLOCK_OPAQUE_KEYS.contains(&key.as_str())
+                && !extra_opaque.contains(&key.as_str())
                 && !value.is_null()
                 && value.as_str() != Some("")
         })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    (!projection.is_empty()).then(|| json!({ "reasoning": projection }))
+    (!projection.is_empty()).then(|| {
+        let mut wrapper = Map::new();
+        wrapper.insert(namespace.to_owned(), Value::Object(projection));
+        Value::Object(wrapper)
+    })
+}
+
+/// A reasoning block's readable entries nested under `reasoning`.
+fn block_text(data: &Value) -> Option<Value> {
+    block_projection(data, "reasoning", &[])
+}
+
+/// A raw block's readable entries nested under [`RAW_BLOCK_NAMESPACE`].
+pub(super) fn raw_block_text(data: &Value) -> Option<Value> {
+    block_projection(data, RAW_BLOCK_NAMESPACE, &RAW_BLOCK_OPAQUE_KEYS)
 }
 
 fn is_text_block(part: &ReasoningPart) -> bool {
