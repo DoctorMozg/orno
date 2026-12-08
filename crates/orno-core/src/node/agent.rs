@@ -129,6 +129,8 @@ impl NodeExecutor for AgentExecutor {
             output_schema: output_schema.map(|schema| *schema),
             endpoint,
             price,
+            // Script runs keep SIGINT and per-call timeouts; only embedders cancel this way.
+            cancel: None,
         };
 
         let run = self.agent.run(run_id, node_id, agent_req).await;

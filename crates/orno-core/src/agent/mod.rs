@@ -10,6 +10,7 @@
 //! [`AgentOutput`] back into `NodeResponse` JSON.
 
 pub mod budget;
+mod cancel;
 pub mod loop_agent;
 pub(crate) mod output_schema;
 
@@ -24,6 +25,7 @@ use crate::middleware::ResolvedMiddleware;
 use crate::pipeline::schema::{AgentPolicy, Price};
 
 pub use budget::BudgetScope;
+pub use cancel::{CancelHandle, CancelSignal, cancel_pair};
 pub use loop_agent::{
     AssistantTurn, HookAbort, HookContext, LlmCallKind, LoopAgent, LoopAgentConfig, LoopHooks,
     NoopHooks,
@@ -104,6 +106,10 @@ pub struct AgentRequest {
     /// Model price; `None` leaves this agent's calls without a cost.
     #[serde(default)]
     pub price: Option<Price>,
+    /// Embedder cancellation; a cancelled call closes its open calls as interrupted and fails
+    /// with [`AgentError::Cancelled`]. A runtime handle, so it is never serialized.
+    #[serde(skip)]
+    pub cancel: Option<CancelSignal>,
 }
 
 /// Successful agent-loop output. Returns the LLM's terminal text

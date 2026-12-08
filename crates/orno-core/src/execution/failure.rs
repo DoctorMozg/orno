@@ -52,6 +52,9 @@ pub(crate) fn typed_agent_failure(
                 .map(|e| redactor.redact_bounded(e, max, Keep::Head))
                 .collect(),
         }),
+        AgentError::Cancelled => Some(NodeFailure::Cancelled {
+            reason: "cancelled by the embedder".to_string(),
+        }),
         _ => None,
     }
 }
@@ -115,6 +118,21 @@ mod tests {
                 budget_kind: BudgetKind::ToolCalls
             })
         ));
+    }
+
+    #[test]
+    fn an_embedder_cancel_maps_to_cancelled() {
+        let err = NodeError::Execution {
+            id: "n".to_string(),
+            source: Box::new(AgentError::Cancelled),
+        };
+        let failure = typed_agent_failure(&err, &Redactor::new(&Default::default()), 100);
+        match failure {
+            Some(NodeFailure::Cancelled { reason }) => {
+                assert_eq!(reason, "cancelled by the embedder");
+            },
+            other => panic!("expected cancelled, got {other:?}"),
+        }
     }
 
     #[rstest::rstest]

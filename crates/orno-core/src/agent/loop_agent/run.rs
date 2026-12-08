@@ -2,18 +2,20 @@
 //! tool dispatch and final-answer assembly.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
 use tracing::{info, instrument, warn};
 
+use crate::agent::cancel::unless_cancelled;
 use crate::agent::output_schema::{
     OutputContract, OutputSchema, RESPOND_TOOL, Verdict, final_turn_notice, invalid_args_feedback,
     missing_respond_feedback, reserved_turn_feedback,
 };
 use crate::agent::{
-    Agent, AgentOutput, AgentRequest, AgentRun, BudgetScope, RESPOND_ACCEPTED_RESULT,
+    Agent, AgentOutput, AgentRequest, AgentRun, BudgetScope, CancelSignal, RESPOND_ACCEPTED_RESULT,
 };
 use crate::error::{AgentError, LlmError, ToolError};
 use crate::events::failure::NOT_LISTED_REASON;
@@ -170,6 +172,28 @@ impl RunState<'_> {
         }
     }
 
+    /// Every checkpoint returns this error at once, so the cancel is logged once per call.
+    fn cancelled(&self) -> AgentError {
+        info!(
+            node.id = %self.node_id,
+            agent.iteration = self.iteration,
+            "agent call cancelled by the embedder",
+        );
+        AgentError::Cancelled
+    }
+
+    fn check_cancel(&self) -> Result<(), AgentError> {
+        if self
+            .req
+            .cancel
+            .as_ref()
+            .is_some_and(CancelSignal::is_cancelled)
+        {
+            return Err(self.cancelled());
+        }
+        Ok(())
+    }
+
     fn model_output_cap(&self) -> usize {
         self.req
             .policy
@@ -241,6 +265,8 @@ impl Agent for LoopAgent {
 
 impl LoopAgent {
     async fn drive(&self, st: &mut RunState<'_>) -> Result<AgentOutput, AgentError> {
+        // Before seeded-history compaction, which could otherwise reach the model.
+        st.check_cancel()?;
         if st.output.is_some() {
             st.budget.reserve_tool_call();
         }
@@ -425,6 +451,7 @@ impl LoopAgent {
         iteration: u32,
     ) -> Result<Option<AgentOutput>, AgentError> {
         st.iteration = iteration;
+        st.check_cancel()?;
         self.config
             .sink
             .record(Event::AgentIterationStarted {
@@ -722,10 +749,7 @@ impl LoopAgent {
             })
             .await;
 
-        let mut response = match completion.await {
-            Ok(resp) => resp,
-            Err(err) => return Err(self.report_llm_error(st, err).await),
-        };
+        let mut response = self.await_completion(st, completion).await?;
 
         if let (Some(estimated), Some(usage)) = (estimated_input_tokens, &response.usage) {
             st.context.observe(estimated, usage.prompt_tokens);
@@ -772,6 +796,36 @@ impl LoopAgent {
         let mut prompt = req.initial_prompt.to_string();
         self.protect_text(&req.middleware, &mut prompt)?;
         Ok(self.excerpt_for_wire(&prompt))
+    }
+
+    /// Every exit but a reply pairs the started request with `LlmRequestFailed`.
+    async fn await_completion(
+        &self,
+        st: &RunState<'_>,
+        completion: impl Future<Output = Result<LlmResponse, LlmError>> + Send,
+    ) -> Result<LlmResponse, AgentError> {
+        match unless_cancelled(st.req.cancel.as_ref(), completion).await {
+            Some(Ok(response)) => Ok(response),
+            Some(Err(err)) => Err(self.report_llm_error(st, err).await),
+            None => Err(self.report_llm_cancel(st).await),
+        }
+    }
+
+    /// Pairs the started request with a failure, since its completion was dropped.
+    async fn report_llm_cancel(&self, st: &RunState<'_>) -> AgentError {
+        self.config
+            .sink
+            .record(Event::LlmRequestFailed {
+                run_id: st.run_id.to_string(),
+                node_id: st.node_id.to_string(),
+                provider: st.req.provider.to_string(),
+                model: st.req.model.to_string(),
+                failure: LlmFailure::Other {
+                    message: "cancelled".to_owned(),
+                },
+            })
+            .await;
+        st.cancelled()
     }
 
     async fn report_llm_error(&self, st: &RunState<'_>, error: LlmError) -> AgentError {
@@ -973,10 +1027,16 @@ impl LoopAgent {
         } else {
             // Copied out because `invoke_tool` already borrows `st`.
             let mut parse_retry_spent = st.parse_retry_spent;
-            let content = self
-                .invoke_tool(st, tool_name, tool_call, &mut parse_retry_spent)
-                .await;
+            // Dropping the handler future cancels the tool, a subagent's whole loop included.
+            let content = unless_cancelled(
+                st.req.cancel.as_ref(),
+                self.invoke_tool(st, tool_name, tool_call, &mut parse_retry_spent),
+            )
+            .await;
             st.parse_retry_spent = parse_retry_spent;
+            let Some(content) = content else {
+                return Err(st.cancelled());
+            };
             content.map_err(surface_hook_abort)?
         };
 
