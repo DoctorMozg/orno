@@ -12,6 +12,7 @@ use super::helpers::{
     EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
     tool_calls_response,
 };
+use crate::agent::loop_agent::policy::{MAX_TOOL_IMAGE_BYTES, MAX_TOOL_IMAGES};
 use crate::agent::{Agent, AgentRequest, AgentRun, HookAbort, HookContext, LoopHooks};
 use crate::error::{AgentError, ToolError};
 use crate::events::{Event, InMemorySink};
@@ -27,6 +28,16 @@ const SHOT: &str = "screenshot taken";
 
 fn png() -> ImagePart {
     ImagePart::base64("image/png", PNG).expect("a 1x1 png is a valid image")
+}
+
+/// A png whose base64 data is `len` bytes; `validate` checks only the media type and emptiness.
+fn png_of_len(len: usize) -> ImagePart {
+    ImagePart::base64("image/png", "A".repeat(len)).expect("non-empty png data is valid")
+}
+
+/// Lengths only, so a failing comparison never prints megabytes of base64.
+fn data_lens(images: &[ImagePart]) -> Vec<usize> {
+    images.iter().map(ImagePart::byte_len).collect()
 }
 
 /// Returns its text from `invoke` and the same text plus `images` (one PNG by default) from
@@ -312,5 +323,85 @@ async fn invalid_tool_image_becomes_a_tool_error_and_the_run_continues(
         let (other_content, other_images) = c1_result(&messages);
         assert_eq!(other_content, content);
         assert!(other_images.is_empty(), "{other_images:?}");
+    }
+}
+
+#[rstest]
+#[case::image_of_max_bytes(vec![png(), png_of_len(MAX_TOOL_IMAGE_BYTES)])]
+#[case::max_images(vec![png(); MAX_TOOL_IMAGES])]
+#[tokio::test]
+async fn tool_images_at_the_bound_are_accepted(#[case] returned: Vec<ImagePart>) {
+    let tool = ImageTool {
+        images: returned.clone(),
+        ..ImageTool::new(SHOT)
+    };
+    let out = run_tool(Arc::new(tool), |_| {}).await;
+
+    let output = out.run.result.as_ref().expect("the run must finish");
+    assert_eq!(output.content, "done");
+    let seen = out.transport.messages_seen();
+    assert_eq!(seen.len(), 2, "one request before the call, one after");
+    for messages in [
+        seen[1].clone(),
+        out.run.transcript.clone(),
+        out.hooks.results(),
+    ] {
+        let (content, images) = c1_result(&messages);
+        assert_eq!(content, SHOT);
+        assert_eq!(data_lens(&images), data_lens(&returned));
+        assert!(images == returned, "images changed on the way to the model");
+    }
+}
+
+// The valid PNG at index 0 of the size case shows the whole call is refused, not just one image.
+#[rstest]
+#[case::image_over_max_bytes(
+    vec![png(), png_of_len(MAX_TOOL_IMAGE_BYTES + 1)],
+    vec!["index 1".to_owned(), MAX_TOOL_IMAGE_BYTES.to_string()]
+)]
+#[case::over_max_images(
+    vec![png(); MAX_TOOL_IMAGES + 1],
+    vec![(MAX_TOOL_IMAGES + 1).to_string(), MAX_TOOL_IMAGES.to_string()]
+)]
+#[tokio::test]
+async fn tool_images_over_the_bound_become_a_tool_error_and_the_run_continues(
+    #[case] returned: Vec<ImagePart>,
+    #[case] markers: Vec<String>,
+) {
+    let tool = ImageTool {
+        images: returned,
+        ..ImageTool::new(SHOT)
+    };
+    let out = run_tool(Arc::new(tool), |_| {}).await;
+
+    let output = out.run.result.as_ref().expect("the run must continue");
+    assert_eq!(output.content, "done");
+    let seen = out.transport.messages_seen();
+    assert_eq!(seen.len(), 2, "one request before the call, one after");
+    let (content, images) = c1_result(&seen[1]);
+    assert!(content.starts_with("error: "), "{content:?}");
+    assert!(content.contains("ImageTool"), "{content:?}");
+    for marker in &markers {
+        assert!(
+            content.contains(marker.as_str()),
+            "no {marker:?} in {content:?}"
+        );
+    }
+    assert!(
+        !content.contains(SHOT),
+        "the call must not succeed: {content:?}"
+    );
+    // The oversize image alone is 5 MiB, and `PNG` covers a leak in the count case.
+    assert!(
+        content.len() < 1024,
+        "image data leaked: {} bytes",
+        content.len()
+    );
+    assert!(!content.contains(PNG), "image data leaked into {content:?}");
+    assert!(images.is_empty(), "{:?}", data_lens(&images));
+    for messages in [out.run.transcript.clone(), out.hooks.results()] {
+        let (other_content, other_images) = c1_result(&messages);
+        assert_eq!(other_content, content);
+        assert!(other_images.is_empty(), "{:?}", data_lens(&other_images));
     }
 }

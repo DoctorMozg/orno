@@ -26,6 +26,13 @@ use super::{LoopAgent, SUBAGENT_PREFIX};
 const URL_KEYS: [&str; 5] = ["url", "endpoint", "uri", "target", "link"];
 const TOOL_ERROR_PREFIX: &str = "error: ";
 
+// Anthropic allows 5 MB of base64 per image on Bedrock (10 MB on the Claude API) and
+// tightens per-image limits above 20 images per request, so these bounds hold on both.
+/// Largest base64 payload, in bytes, one tool-returned image may carry.
+pub(super) const MAX_TOOL_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Most images one tool call may return.
+pub(super) const MAX_TOOL_IMAGES: usize = 20;
+
 /// Every http(s) URL in a tool call's arguments, at any nesting depth,
 /// so a tool that hides its destination under an unexpected key or
 /// inside an array still goes through the gate. `Url::parse` lowercases
@@ -178,28 +185,50 @@ fn effect_denial(effect: ToolEffect, policy: &AgentPolicy) -> Option<&'static st
     }
 }
 
+/// Why `tool`'s images cannot reach the model, or `None` when all of them may.
+/// The reason names counts and indexes only, never image data.
+fn image_refusal(tool: &str, images: &[ImagePart]) -> Option<String> {
+    let count = images.len();
+    if count > MAX_TOOL_IMAGES {
+        tracing::warn!(tool.name = %tool, image.count = count, image.max_count = MAX_TOOL_IMAGES, "tool returned too many images");
+        return Some(format!(
+            "tool `{tool}` returned {count} images; at most {MAX_TOOL_IMAGES} are allowed per call"
+        ));
+    }
+    images.iter().enumerate().find_map(|(index, image)| {
+        if let Err(reason) = image.validate() {
+            tracing::warn!(tool.name = %tool, image.index = index, "tool returned an invalid image");
+            return Some(format!(
+                "tool `{tool}` returned an invalid image at index {index}: {reason}"
+            ));
+        }
+        let len = image.byte_len();
+        (len > MAX_TOOL_IMAGE_BYTES).then(|| {
+            tracing::warn!(tool.name = %tool, image.index = index, image.bytes = len, image.max_bytes = MAX_TOOL_IMAGE_BYTES, "tool returned an oversized image");
+            format!(
+                "tool `{tool}` returned an image at index {index} of {len} bytes; \
+                 at most {MAX_TOOL_IMAGE_BYTES} base64 bytes are allowed"
+            )
+        })
+    })
+}
+
 impl LoopAgent {
-    /// One invalid image fails the whole call as a recoverable error, so a partial
-    /// image set never reaches the model.
+    /// One refused image, or too many, fails the whole call as a recoverable error,
+    /// so a partial image set never reaches the model.
     fn validate_images(
         &self,
         call: &ToolCall<'_>,
         output: ToolOutput,
     ) -> Result<ToolOutput, AgentError> {
-        let Some((index, reason)) = output
-            .images
-            .iter()
-            .enumerate()
-            .find_map(|(index, image)| image.validate().err().map(|reason| (index, reason)))
-        else {
+        let tool = call.handler.name();
+        let Some(message) = image_refusal(tool, &output.images) else {
             return Ok(output);
         };
-        let tool = call.handler.name();
-        tracing::warn!(tool.name = %tool, image.index = index, "tool returned an invalid image");
         let err = ToolError::Recoverable {
             name: tool.to_owned(),
             kind: RecoverableKind::InvalidData,
-            message: format!("tool `{tool}` returned an invalid image at index {index}: {reason}"),
+            message,
         };
         self.recoverable_feedback(call, &err).map(ToolOutput::from)
     }
