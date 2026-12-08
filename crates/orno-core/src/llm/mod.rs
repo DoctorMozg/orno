@@ -386,10 +386,11 @@ pub trait LlmTransport: Send + Sync {
     /// Send one request, hand reply text to `observer` as it arrives, and
     /// return the reply [`complete`](Self::complete) would have returned.
     ///
-    /// Every delta reaches `observer` before this returns, and the deltas
-    /// concatenate to the reply's `content`. A streamed reply never carries
-    /// provider blocks the transport does not know, since the stream parser
-    /// skips them. The default calls `complete` and emits no deltas.
+    /// A transport that streams hands every delta to `observer` before this
+    /// returns, and its deltas concatenate to the reply's `content`. The
+    /// default calls `complete` and emits none, so the returned reply, not the
+    /// deltas, is authoritative. A streamed reply never carries provider
+    /// blocks the transport does not know, since the stream parser skips them.
     ///
     /// # Errors
     ///

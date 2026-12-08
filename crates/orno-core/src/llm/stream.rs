@@ -10,7 +10,8 @@
 pub enum StreamDelta {
     /// Visible reply text, in the order the provider sent it.
     Text {
-        /// The new text; concatenating every delta yields the reply's content.
+        /// The new text; from a transport that streams, the deltas joined give
+        /// the reply's content.
         text: String,
     },
 }

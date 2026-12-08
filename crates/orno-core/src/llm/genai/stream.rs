@@ -1,14 +1,16 @@
-//! Streaming counterpart of `exec_chat_with_retry`: the same request and retry
-//! policy, with reply text forwarded to a [`StreamObserver`] as it arrives.
+//! Streaming counterpart of `exec_chat_with_retry`: the same request, retry
+//! policy and reply conversion, with reply text forwarded as it arrives.
 
-use std::fmt;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_core::Stream;
-use genai::chat::{ChatOptions, ChatResponse, ChatStreamEvent, StreamEnd, Usage};
+use genai::chat::{
+    ChatFrameSink, ChatOptions, ChatResponse, ChatStreamEvent, FrameCtx, RawFrameRef, StreamEnd,
+};
 use genai::{Client, ModelIden};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tracing::Dispatch;
 use tracing::instrument::WithSubscriber;
 
@@ -19,10 +21,13 @@ use super::{
 };
 use crate::error::LlmError;
 use crate::llm::{LlmRequest, LlmResponse, StreamDelta, StreamObserver};
-use crate::middleware::cache::ReportedUsage;
 
-/// Cap on the provider error text an [`ErrorEvent`] keeps.
-const MAX_ERROR_EVENT_BYTES: usize = 512;
+/// Ollama reports usage as top-level fields of its final `done` line.
+const OLLAMA_USAGE_KEYS: [&str; 3] = [
+    "prompt_eval_count",
+    "eval_count",
+    "prompt_eval_cached_count",
+];
 
 /// Stream `req` with `options`, retrying transient failures only until the
 /// first delta reaches `observer`; after that a retry would repeat text.
@@ -48,7 +53,9 @@ pub(super) async fn exec_chat_stream_with_retry(
         let mut forwarded = false;
         let call = stream_once(client, req, &options, observer, &mut forwarded);
         let err = match within(LLM_REQUEST_TIMEOUT, call).await? {
-            Ok((model_iden, end)) => return stream_end_to_llm_response(model_iden, end),
+            Ok((model_iden, end, raw_usage)) => {
+                return stream_end_to_llm_response(model_iden, end, raw_usage);
+            },
             Err(err) => unbox_stream_error(err),
         };
         if forwarded {
@@ -78,21 +85,26 @@ pub(super) async fn exec_chat_stream_with_retry(
     }
 }
 
-/// One streamed attempt, up to its end event. `forwarded` turns true once the
-/// observer has seen a delta.
+/// One streamed attempt, up to its end event, with the wire usage it carried.
+/// `forwarded` turns true once the observer has seen a delta. Each attempt gets
+/// its own usage sink, so a failed attempt's usage never reaches the reply.
 async fn stream_once(
     client: &Client,
     req: &LlmRequest,
     options: &ChatOptions,
     observer: &dyn StreamObserver,
     forwarded: &mut bool,
-) -> Result<(ModelIden, StreamEnd), genai::Error> {
+) -> Result<(ModelIden, StreamEnd, Option<Value>), genai::Error> {
     // genai's streamers log raw SSE payloads, error bodies included, so every
     // SDK call and poll runs without a subscriber.
     let quiet = Dispatch::none();
     let (model, _) = chat_model(req);
+    let usage = Arc::new(UsageFrames::default());
+    let options = options
+        .clone()
+        .with_raw_frame_sink_arc(Arc::clone(&usage) as Arc<dyn ChatFrameSink>);
     let response = client
-        .exec_chat_stream(model, build_chat(req), Some(options))
+        .exec_chat_stream(model, build_chat(req), Some(&options))
         .with_subscriber(quiet.clone())
         .await?;
     let model_iden = response.model_iden;
@@ -110,7 +122,9 @@ async fn stream_once(
                     text: chunk.content,
                 });
             },
-            Some(Ok(ChatStreamEvent::End(end))) => return Ok((model_iden, end)),
+            Some(Ok(ChatStreamEvent::End(end))) => {
+                return Ok((model_iden, end, usage.take_body()));
+            },
             Some(Ok(_)) => {},
             Some(Err(err)) => return Err(err),
             None => return Err(genai::Error::NoChatResponse { model_iden }),
@@ -119,12 +133,13 @@ async fn stream_once(
 }
 
 /// Build the reply through the same conversion `complete` uses, so text,
-/// tool calls, reasoning and usage come out identical.
+/// tool calls, reasoning and usage come out identical. The stream's wire usage
+/// stands in for the raw body, so `reported_usage` comes from the same converter.
 fn stream_end_to_llm_response(
     model_iden: ModelIden,
     end: StreamEnd,
+    raw_usage: Option<Value>,
 ) -> Result<LlmResponse, LlmError> {
-    let reported_usage = end.captured_usage.as_ref().and_then(reported_usage);
     let response = ChatResponse {
         content: end.captured_content.unwrap_or_default(),
         reasoning_content: end.captured_reasoning_content,
@@ -132,26 +147,70 @@ fn stream_end_to_llm_response(
         model_iden,
         stop_reason: end.captured_stop_reason,
         usage: end.captured_usage.unwrap_or_default(),
-        captured_raw_body: None,
+        captured_raw_body: raw_usage,
         response_id: end.captured_response_id,
     };
-    let mut reply = chat_response_to_llm_response(response)?;
-    reply.reported_usage = reported_usage;
-    Ok(reply)
+    chat_response_to_llm_response(response)
 }
 
-/// Streams have no raw body, so cache counts come from genai's captured usage,
-/// whose `prompt_tokens` already includes cache reads and writes.
-fn reported_usage(usage: &Usage) -> Option<ReportedUsage> {
-    let count = |value: Option<i32>| value.and_then(|n| u32::try_from(n).ok());
-    let details = usage.prompt_tokens_details.as_ref();
-    let reported = ReportedUsage {
-        input_tokens: count(usage.prompt_tokens),
-        output_tokens: count(usage.completion_tokens),
-        cache_read_tokens: count(details.and_then(|d| d.cached_tokens)),
-        cache_write_tokens: count(details.and_then(|d| d.cache_creation_tokens)),
-    };
-    (reported != ReportedUsage::default()).then_some(reported)
+/// Wire usage from a stream's frames, merged into the body shape
+/// `convert_reported_usage` reads from a non-stream reply.
+#[derive(Default)]
+struct UsageFrames {
+    body: Mutex<Map<String, Value>>,
+}
+
+impl UsageFrames {
+    fn record(&self, frame: &Value) {
+        let usage = frame
+            .pointer("/message/usage")
+            .or_else(|| frame.get("usage"))
+            .and_then(Value::as_object);
+        let mut body = self
+            .body
+            .lock()
+            .expect("usage sink lock is never held across a panic");
+        // Gateways send `null` for fields they did not count; a null must not erase a count.
+        if let Some(usage) = usage {
+            let merged = body
+                .entry("usage")
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Value::Object(merged) = merged {
+                for (key, value) in usage.iter().filter(|(_, value)| !value.is_null()) {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        for key in OLLAMA_USAGE_KEYS {
+            if let Some(value) = frame.get(key).filter(|value| !value.is_null()) {
+                body.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+
+    fn take_body(&self) -> Option<Value> {
+        let body = std::mem::take(
+            &mut *self
+                .body
+                .lock()
+                .expect("usage sink lock is never held across a panic"),
+        );
+        (!body.is_empty()).then_some(Value::Object(body))
+    }
+}
+
+impl ChatFrameSink for UsageFrames {
+    fn on_frame(&self, _ctx: &FrameCtx, frame: RawFrameRef<'_>) {
+        // Frames without a usage key skip the JSON parse; OpenAI chunks that carry
+        // `"usage": null` still pass the check and are parsed.
+        if !(frame.data.contains("usage") || frame.data.contains("eval_count")) {
+            return;
+        }
+        // A frame that is not JSON surfaces as a stream error on genai's side.
+        if let Some(value) = frame.json() {
+            self.record(&value);
+        }
+    }
 }
 
 /// genai boxes a failed status of a stream request inside `WebStream`; take
@@ -176,63 +235,92 @@ fn unbox_stream_error(err: genai::Error) -> genai::Error {
 
 fn is_transient(err: &genai::Error) -> bool {
     match err {
-        // Unlike the shared classifier, any 5xx counts, Anthropic's 529 "overloaded" included.
-        genai::Error::HttpError { status, .. } => {
-            matches!(status.as_u16(), 408 | 425 | 429 | 500..=599)
+        genai::Error::HttpError { status, .. } => is_transient_status(status.as_u16()),
+        genai::Error::ChatResponse { body, .. } => {
+            error_event_status(body).is_some_and(is_transient_status)
         },
-        genai::Error::ChatResponse { body, .. } => is_transient_error_event(body),
         other => is_transient_genai_error(other),
     }
 }
 
-/// Anthropic error events whose HTTP form (429, 500, 504, 529) would be retried.
-fn is_transient_error_event(body: &Value) -> bool {
-    matches!(
-        body.pointer("/error/type").and_then(Value::as_str),
-        Some("rate_limit_error" | "api_error" | "timeout_error" | "overloaded_error")
-    )
+/// Retry policy for an HTTP-equivalent status. Unlike the shared classifier,
+/// any 5xx counts, Anthropic's 529 "overloaded" included.
+fn is_transient_status(status: u16) -> bool {
+    matches!(status, 408 | 425 | 429 | 500..=599)
+}
+
+/// HTTP status an error event stands for. Reads Anthropic's whole frame and
+/// the `OpenAI` dialect's inner error object (openai, openrouter).
+fn error_event_status(body: &Value) -> Option<u16> {
+    let error = body.get("error").filter(|e| e.is_object()).unwrap_or(body);
+    let code = error.get("code");
+    // OpenAI puts the specific reason in `code` (`rate_limit_exceeded` under type `requests`).
+    code.and_then(numeric_status)
+        .or_else(|| code.and_then(Value::as_str).and_then(status_for_error_name))
+        .or_else(|| {
+            error
+                .get("type")
+                .and_then(Value::as_str)
+                .and_then(status_for_error_name)
+        })
+}
+
+/// `OpenRouter`'s numeric `code`, as a number or a numeric string.
+fn numeric_status(code: &Value) -> Option<u16> {
+    let status = match code {
+        Value::Number(number) => u16::try_from(number.as_u64()?).ok()?,
+        Value::String(text) => text.parse().ok()?,
+        _ => return None,
+    };
+    (100..=599).contains(&status).then_some(status)
+}
+
+/// HTTP status of the error names Anthropic, `OpenAI` and `OpenRouter` document.
+fn status_for_error_name(name: &str) -> Option<u16> {
+    let status = match name {
+        "invalid_request_error" => 400,
+        "authentication_error" | "invalid_api_key" => 401,
+        "insufficient_quota" | "credit_balance_exhausted" | "billing_error" => 402,
+        "permission_error" => 403,
+        "not_found_error" => 404,
+        "request_too_large" => 413,
+        "rate_limit_error" | "rate_limit_exceeded" | "slow_down" => 429,
+        "api_error" | "server_error" => 500,
+        "server_is_overloaded" => 503,
+        "timeout_error" => 504,
+        "overloaded_error" => 529,
+        _ => return None,
+    };
+    Some(status)
 }
 
 fn map_stream_error(provider: &str, model: &str, err: genai::Error) -> LlmError {
     match err {
+        // Events map like their HTTP status, so a script sees the kind `complete` gives, except
+        // quota (402 here, never retried; 429 there) and `slow_down` (429 here; OpenAI sends 503).
         genai::Error::ChatResponse { body, .. } => {
-            LlmError::Transport(Box::new(ErrorEvent::new(&body)))
+            map_genai_error(provider, model, error_event_as_http(body))
         },
         other => map_genai_error(provider, model, other),
     }
 }
 
-/// An `error` event the provider sent mid-stream. Keeps a bounded excerpt of
-/// its body, since the error type there is the diagnosis.
-#[derive(Debug)]
-struct ErrorEvent {
-    excerpt: String,
-}
-
-impl ErrorEvent {
-    fn new(body: &Value) -> Self {
-        let text = body.to_string();
-        let mut end = text.len().min(MAX_ERROR_EVENT_BYTES);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        Self {
-            excerpt: text[..end].to_string(),
-        }
+/// The HTTP error an in-band error event stands for, so the shared mapper
+/// applies its typed variants and body truncation.
+fn error_event_as_http(body: Value) -> genai::Error {
+    // An unknown event keeps the response's real 200, which is neither retried nor typed.
+    let status = error_event_status(&body).unwrap_or(200);
+    let body = match body {
+        Value::String(text) => text,
+        other => other.to_string(),
+    };
+    genai::Error::HttpError {
+        status: reqwest::StatusCode::from_u16(status).expect("event statuses lie in 100..=599"),
+        canonical_reason: String::new(),
+        body,
+        headers: Box::default(),
     }
 }
-
-impl fmt::Display for ErrorEvent {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "provider sent an error event mid-stream: {}",
-            self.excerpt
-        )
-    }
-}
-
-impl std::error::Error for ErrorEvent {}
 
 #[cfg(test)]
 mod tests {
@@ -251,28 +339,42 @@ mod tests {
         Effort, EndpointOverride, GenAiTransport, LlmRequest, LlmResponse, LlmTransport,
         OrnoChatTool, ReasoningPart, provider_api_key_env,
     };
-    use crate::middleware::cache::PromptCacheSettings;
+    use crate::middleware::cache::{PromptCacheSettings, ReportedUsage};
 
     const MODEL: &str = "claude-sonnet-4-6";
     const ENDPOINT_HEADER: (&str, &str) = ("x-orno-team", "qa");
+    const OPENAI_MODEL: &str = "gpt-5";
+    const ANTHROPIC_ROUTE: &str = "/v1/messages";
+    const OPENAI_ROUTE: &str = "/v1/chat/completions";
+    // Over the shared 512-byte API-error cap with room for the marker, so a cut body is shorter.
+    const LONG_MESSAGE_BYTES: usize = 600;
 
     type UsageCounts = (u32, u32, u32, Option<u32>);
+    type ReportedCounts = (Option<u32>, Option<u32>, Option<u32>, Option<u32>);
 
-    fn transport() -> GenAiTransport {
-        let secrets = provider_api_key_env("anthropic")
+    fn provider_transport(provider: &str) -> GenAiTransport {
+        let secrets = provider_api_key_env(provider)
             .map(|key| (key.to_string(), "loopback-key".to_string()))
             .into_iter()
             .collect();
-        GenAiTransport::from_providers(["anthropic"], &secrets).unwrap()
+        GenAiTransport::from_providers([provider], &secrets).unwrap()
     }
 
-    fn request(server: &MockServer) -> LlmRequest {
-        let mut request = LlmRequest::from_prompt("anthropic", MODEL, "hi");
+    fn transport() -> GenAiTransport {
+        provider_transport("anthropic")
+    }
+
+    fn provider_request(server: &MockServer, provider: &str, model: &str) -> LlmRequest {
+        let mut request = LlmRequest::from_prompt(provider, model, "hi");
         request.endpoint = Some(Arc::new(EndpointOverride {
             base_url: Some(format!("{}/v1", server.uri())),
             headers: BTreeMap::new(),
         }));
         request
+    }
+
+    fn request(server: &MockServer) -> LlmRequest {
+        provider_request(server, "anthropic", MODEL)
     }
 
     fn sse(frames: &[(&str, Value)]) -> String {
@@ -369,9 +471,51 @@ mod tests {
         )
     }
 
-    fn overloaded_frame() -> (&'static str, Value) {
-        let error = json!({"type": "overloaded_error", "message": "Overloaded"});
+    fn error_frame(error_type: &str, message: &str) -> (&'static str, Value) {
+        let error = json!({"type": error_type, "message": message});
         ("error", json!({"type": "error", "error": error}))
+    }
+
+    fn long_message() -> String {
+        "x".repeat(LONG_MESSAGE_BYTES)
+    }
+
+    fn openai_sse(frames: &[Value]) -> String {
+        frames.iter().fold(String::new(), |mut body, frame| {
+            writeln!(body, "data: {frame}\n").unwrap();
+            body
+        })
+    }
+
+    fn openai_chunk(delta: Value, finish_reason: Option<&str>) -> Value {
+        let mut chunk = json!({
+            "id": "c1", "object": "chat.completion.chunk", "model": OPENAI_MODEL,
+            "choices": [{"index": 0, "finish_reason": finish_reason}],
+        });
+        chunk["choices"][0]["delta"] = delta;
+        chunk
+    }
+
+    fn openai_text_stream(chunks: &[&str], usage: Option<Value>) -> String {
+        let mut frames = vec![openai_chunk(
+            json!({"role": "assistant", "content": ""}),
+            None,
+        )];
+        frames.extend(
+            chunks
+                .iter()
+                .map(|chunk| openai_chunk(json!({"content": chunk}), None)),
+        );
+        frames.push(openai_chunk(json!({}), Some("stop")));
+        if let Some(usage) = usage {
+            frames.push(json!({
+                "id": "c1", "object": "chat.completion.chunk", "model": OPENAI_MODEL,
+                "choices": [], "usage": usage,
+            }));
+        }
+        let mut body = openai_sse(&frames);
+        body.push_str("data: [DONE]\n\n");
+        body
     }
 
     fn sse_reply(body: String) -> ResponseTemplate {
@@ -379,14 +523,25 @@ mod tests {
     }
 
     // Matching `stream: true` proves the request went out on the streaming endpoint.
-    async fn mount_stream(server: &MockServer, body: String, count: u64) {
-        Mock::given(method("POST"))
-            .and(path("/v1/messages"))
+    async fn mount_stream_at(
+        server: &MockServer,
+        route: &str,
+        body: String,
+        limit: Option<u64>,
+        count: u64,
+    ) {
+        let mut mock = Mock::given(method("POST"))
+            .and(path(route))
             .and(body_partial_json(json!({"stream": true})))
-            .respond_with(sse_reply(body))
-            .expect(count)
-            .mount(server)
-            .await;
+            .respond_with(sse_reply(body));
+        if let Some(limit) = limit {
+            mock = mock.up_to_n_times(limit);
+        }
+        mock.expect(count).mount(server).await;
+    }
+
+    async fn mount_stream(server: &MockServer, body: String, count: u64) {
+        mount_stream_at(server, ANTHROPIC_ROUTE, body, None, count).await;
     }
 
     async fn mount_status(
@@ -398,7 +553,7 @@ mod tests {
     ) {
         let error = json!({"type": "error", "error": {"type": error_type, "message": "try later"}});
         let mut mock = Mock::given(method("POST"))
-            .and(path("/v1/messages"))
+            .and(path(ANTHROPIC_ROUTE))
             .respond_with(ResponseTemplate::new(status).set_body_json(error));
         if let Some(limit) = limit {
             mock = mock.up_to_n_times(limit);
@@ -406,10 +561,20 @@ mod tests {
         mock.expect(count).mount(server).await;
     }
 
-    async fn stream_from(server: &MockServer) -> (Result<LlmResponse, LlmError>, Vec<String>) {
+    async fn stream_with(
+        server: &MockServer,
+        provider: &str,
+        model: &str,
+    ) -> (Result<LlmResponse, LlmError>, Vec<String>) {
         let observer = RecordingObserver::default();
-        let result = transport().stream(request(server), &observer).await;
+        let result = provider_transport(provider)
+            .stream(provider_request(server, provider, model), &observer)
+            .await;
         (result, observer.texts())
+    }
+
+    async fn stream_from(server: &MockServer) -> (Result<LlmResponse, LlmError>, Vec<String>) {
+        stream_with(server, "anthropic", MODEL).await
     }
 
     async fn streamed(body: String) -> (LlmResponse, Vec<String>) {
@@ -419,18 +584,43 @@ mod tests {
         (result.expect("the mock streams a full message"), texts)
     }
 
-    async fn completed(body: Value) -> LlmResponse {
+    async fn completed_with(provider: &str, model: &str, route: &str, body: Value) -> LlmResponse {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/v1/messages"))
+            .and(path(route))
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
             .expect(1)
             .mount(&server)
             .await;
-        transport()
-            .complete(request(&server))
+        provider_transport(provider)
+            .complete(provider_request(&server, provider, model))
             .await
             .expect("the mock answers")
+    }
+
+    async fn completed(body: Value) -> LlmResponse {
+        completed_with("anthropic", MODEL, ANTHROPIC_ROUTE, body).await
+    }
+
+    async fn openai_completed(usage: Value) -> LlmResponse {
+        let body = json!({
+            "model": OPENAI_MODEL,
+            "choices": [{
+                "index": 0, "message": {"role": "assistant", "content": "goodbye"},
+                "finish_reason": "stop",
+            }],
+            "usage": usage,
+        });
+        completed_with("openai", OPENAI_MODEL, OPENAI_ROUTE, body).await
+    }
+
+    fn reported_counts(usage: &ReportedUsage) -> ReportedCounts {
+        (
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+        )
     }
 
     fn usage_counts(response: &LlmResponse) -> Option<UsageCounts> {
@@ -580,17 +770,19 @@ mod tests {
         );
     }
 
-    // Only cache shapes the stream can tell apart: genai's stream usage folds an
-    // explicit zero-and-zero cache into "absent" and an absent write into zero.
+    // Explicit zeros and an absent write are the shapes genai's normalized stream usage gets wrong.
     #[rstest]
-    #[case::warm(json!({"cache_read_input_tokens": 30, "cache_creation_input_tokens": 10}), false)]
-    #[case::warm_repeated_in_delta(json!({"cache_read_input_tokens": 30, "cache_creation_input_tokens": 10}), true)]
-    #[case::read_without_write(json!({"cache_read_input_tokens": 30, "cache_creation_input_tokens": 0}), false)]
-    #[case::uncached(json!({}), false)]
+    #[case::warm(json!({"cache_read_input_tokens": 30, "cache_creation_input_tokens": 10}), false, (Some(30), Some(10)))]
+    #[case::warm_repeated_in_delta(json!({"cache_read_input_tokens": 30, "cache_creation_input_tokens": 10}), true, (Some(30), Some(10)))]
+    #[case::read_without_write(json!({"cache_read_input_tokens": 30, "cache_creation_input_tokens": 0}), false, (Some(30), Some(0)))]
+    #[case::uncached(json!({}), false, (None, None))]
+    #[case::both_zero(json!({"cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}), false, (Some(0), Some(0)))]
+    #[case::omitted_write(json!({"cache_read_input_tokens": 30}), false, (Some(30), None))]
     #[tokio::test]
     async fn streamed_cache_usage_matches_the_complete_path(
         #[case] cache: Value,
         #[case] repeat_in_delta: bool,
+        #[case] expected_cache: (Option<u32>, Option<u32>),
     ) {
         let with_cache = |mut usage: Value| {
             usage
@@ -618,8 +810,82 @@ mod tests {
 
         assert!(complete_reply.reported_usage.is_some());
         assert_eq!(stream_reply.reported_usage, complete_reply.reported_usage);
+        // Guards against both paths agreeing on the wrong cache counts.
+        assert_eq!(
+            stream_reply
+                .reported_usage
+                .as_ref()
+                .map(reported_counts)
+                .map(|(_, _, read, write)| (read, write)),
+            Some(expected_cache)
+        );
         assert_eq!(usage_counts(&stream_reply), usage_counts(&complete_reply));
         assert_eq!(stream_reply.content, "goodbye");
+    }
+
+    #[rstest]
+    #[case::cached_zero(
+        json!({"prompt_tokens": 20, "completion_tokens": 7, "total_tokens": 27, "prompt_tokens_details": {"cached_tokens": 0}}),
+        (Some(20), Some(7), Some(0), None),
+    )]
+    #[case::cached_with_write(
+        json!({"prompt_tokens": 20, "completion_tokens": 7, "total_tokens": 27, "prompt_tokens_details": {"cached_tokens": 12, "cache_write_tokens": 5}}),
+        (Some(20), Some(7), Some(12), Some(5)),
+    )]
+    #[case::no_details(
+        json!({"prompt_tokens": 20, "completion_tokens": 7, "total_tokens": 27}),
+        (Some(20), Some(7), None, None),
+    )]
+    #[tokio::test]
+    async fn openai_streamed_usage_matches_the_complete_path(
+        #[case] usage: Value,
+        #[case] expected: ReportedCounts,
+    ) {
+        let server = MockServer::start().await;
+        let body = openai_text_stream(&["good", "bye"], Some(usage.clone()));
+        mount_stream_at(&server, OPENAI_ROUTE, body, None, 1).await;
+
+        let (result, texts) = stream_with(&server, "openai", OPENAI_MODEL).await;
+        let stream_reply = result.expect("the mock streams a full message");
+        let complete_reply = openai_completed(usage).await;
+
+        assert_eq!(stream_reply.reported_usage, complete_reply.reported_usage);
+        assert_eq!(
+            stream_reply.reported_usage.as_ref().map(reported_counts),
+            Some(expected)
+        );
+        assert_eq!(usage_counts(&stream_reply), usage_counts(&complete_reply));
+        assert_eq!(stream_reply.content, "goodbye");
+        assert_eq!(texts, ["good", "bye"]);
+    }
+
+    #[tokio::test]
+    async fn usage_from_a_failed_attempt_stays_out_of_the_retried_reply() {
+        let server = MockServer::start().await;
+        let broken = sse(&[
+            message_start(json!({
+                "input_tokens": 4, "output_tokens": 1,
+                "cache_read_input_tokens": 99, "cache_creation_input_tokens": 5,
+            })),
+            error_frame("overloaded_error", "Overloaded"),
+        ]);
+        mount_stream_at(&server, ANTHROPIC_ROUTE, broken, Some(1), 1).await;
+        mount_stream(&server, hello_stream(), 1).await;
+
+        let (result, _) = stream_from(&server).await;
+
+        let response = result.expect("the retry reaches the good stream");
+        assert_eq!(
+            response.reported_usage,
+            Some(ReportedUsage {
+                input_tokens: Some(4),
+                output_tokens: Some(2),
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+            })
+        );
+        assert_eq!(response.content, "Goodbye");
+        server.verify().await;
     }
 
     #[rstest]
@@ -674,16 +940,9 @@ mod tests {
         let server = MockServer::start().await;
         let broken = sse(&[
             message_start(json!({"input_tokens": 4, "output_tokens": 1})),
-            overloaded_frame(),
+            error_frame("overloaded_error", "Overloaded"),
         ]);
-        Mock::given(method("POST"))
-            .and(path("/v1/messages"))
-            .and(body_partial_json(json!({"stream": true})))
-            .respond_with(sse_reply(broken))
-            .up_to_n_times(1)
-            .expect(1)
-            .mount(&server)
-            .await;
+        mount_stream_at(&server, ANTHROPIC_ROUTE, broken, Some(1), 1).await;
         mount_stream(&server, hello_stream(), 1).await;
 
         let (result, texts) = stream_from(&server).await;
@@ -694,22 +953,207 @@ mod tests {
         server.verify().await;
     }
 
+    #[rstest]
+    #[case::openai_server_error(
+        "openai",
+        OPENAI_MODEL,
+        json!({"error": {"message": "The server had an error", "type": "server_error", "param": null, "code": null}}),
+    )]
+    #[case::openrouter_upstream_502(
+        "openrouter",
+        "openai/gpt-5",
+        json!({
+            "error": {"code": 502, "message": "Provider disconnected unexpectedly"},
+            "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "error"}],
+        }),
+    )]
     #[tokio::test]
-    async fn an_error_after_the_first_delta_is_returned_without_a_retry() {
+    async fn an_openai_dialect_error_before_any_delta_is_retried(
+        #[case] provider: &str,
+        #[case] model: &str,
+        #[case] error: Value,
+    ) {
+        let server = MockServer::start().await;
+        // The empty role chunk carries no text, so the retry window stays open.
+        let role = openai_chunk(json!({"role": "assistant", "content": ""}), None);
+        let broken = openai_sse(&[role, error]);
+        mount_stream_at(&server, OPENAI_ROUTE, broken, Some(1), 1).await;
+        let good = openai_text_stream(&["good", "bye"], None);
+        mount_stream_at(&server, OPENAI_ROUTE, good, None, 1).await;
+
+        let (result, texts) = stream_with(&server, provider, model).await;
+
+        let response = result.expect("the retry reaches the good stream");
+        assert_eq!(response.content, "goodbye");
+        assert_eq!(texts, ["good", "bye"]);
+        server.verify().await;
+    }
+
+    // 4 requests are the first try plus 3 retries, as for an HTTP 429.
+    #[rstest]
+    #[case::anthropic(
+        "anthropic",
+        MODEL,
+        ANTHROPIC_ROUTE,
+        sse(&[
+            message_start(json!({"input_tokens": 4, "output_tokens": 1})),
+            error_frame("rate_limit_error", "slow down"),
+        ]),
+    )]
+    #[case::openai(
+        "openai",
+        OPENAI_MODEL,
+        OPENAI_ROUTE,
+        openai_sse(&[json!({"error": {
+            "message": "Rate limit reached", "type": "requests", "param": null,
+            "code": "rate_limit_exceeded",
+        }})]),
+    )]
+    #[tokio::test]
+    async fn a_rate_limit_event_is_rate_limited_once_retries_run_out(
+        #[case] provider: &str,
+        #[case] model: &str,
+        #[case] route: &str,
+        #[case] body: String,
+    ) {
+        let server = MockServer::start().await;
+        mount_stream_at(&server, route, body, None, 4).await;
+
+        let (result, texts) = stream_with(&server, provider, model).await;
+
+        let err = result.expect_err("every attempt is rate-limited");
+        assert!(
+            matches!(&err, LlmError::RateLimited { provider: got } if got == provider),
+            "{err:?}"
+        );
+        assert!(texts.is_empty(), "{texts:?}");
+        server.verify().await;
+    }
+
+    // `expected` is the status and the error type the truncated body must still name.
+    #[rstest]
+    #[case::openai_quota(
+        "openai",
+        OPENAI_MODEL,
+        OPENAI_ROUTE,
+        openai_sse(&[json!({"error": {
+            "type": "insufficient_quota", "code": "insufficient_quota", "message": long_message(),
+        }})]),
+        (402, "insufficient_quota"),
+    )]
+    #[case::anthropic_invalid_request(
+        "anthropic",
+        MODEL,
+        ANTHROPIC_ROUTE,
+        sse(&[
+            message_start(json!({"input_tokens": 4, "output_tokens": 1})),
+            error_frame("invalid_request_error", &long_message()),
+        ]),
+        (400, "invalid_request_error"),
+    )]
+    // An unknown type keeps the response's real 200: neither retried nor typed.
+    #[case::unknown_type(
+        "anthropic",
+        MODEL,
+        ANTHROPIC_ROUTE,
+        sse(&[
+            message_start(json!({"input_tokens": 4, "output_tokens": 1})),
+            error_frame("mystery_error", &long_message()),
+        ]),
+        (200, "mystery_error"),
+    )]
+    #[tokio::test]
+    async fn a_permanent_error_event_is_returned_after_one_attempt(
+        #[case] provider: &str,
+        #[case] model: &str,
+        #[case] route: &str,
+        #[case] body: String,
+        #[case] expected: (u16, &str),
+    ) {
+        let (status, error_type) = expected;
+        let server = MockServer::start().await;
+        mount_stream_at(&server, route, body, None, 1).await;
+
+        let (result, texts) = stream_with(&server, provider, model).await;
+
+        let err = result.expect_err("the event is permanent");
+        assert!(
+            matches!(&err, LlmError::ApiError { status: got, body, .. }
+                if *got == status
+                    && body.contains(error_type)
+                    && body.contains("bytes truncated]")
+                    && body.len() < LONG_MESSAGE_BYTES),
+            "{err:?}"
+        );
+        assert!(texts.is_empty(), "{texts:?}");
+        server.verify().await;
+    }
+
+    // Transient types are retried before output; after a delta a retry would duplicate text.
+    fn partial_then_error_stream(error_type: &str) -> String {
         let mut frames = vec![message_start(
             json!({"input_tokens": 4, "output_tokens": 1}),
         )];
         frames.extend(text_block(0, &["partial "]));
-        // Overloaded is transient before output; after a delta a retry would duplicate text.
-        frames.push(overloaded_frame());
+        frames.push(error_frame(error_type, "stream interrupted"));
+        sse(&frames)
+    }
+
+    #[rstest]
+    #[case::anthropic_overloaded(
+        "anthropic",
+        MODEL,
+        ANTHROPIC_ROUTE,
+        partial_then_error_stream("overloaded_error"),
+        (529, "overloaded_error"),
+    )]
+    #[case::openai_server_error(
+        "openai",
+        OPENAI_MODEL,
+        OPENAI_ROUTE,
+        openai_sse(&[
+            openai_chunk(json!({"role": "assistant", "content": "partial "}), None),
+            json!({"error": {"type": "server_error", "message": "boom"}}),
+        ]),
+        (500, "server_error"),
+    )]
+    #[tokio::test]
+    async fn an_error_after_the_first_delta_is_returned_without_a_retry(
+        #[case] provider: &str,
+        #[case] model: &str,
+        #[case] route: &str,
+        #[case] body: String,
+        #[case] expected: (u16, &str),
+    ) {
+        let (status, error_type) = expected;
         let server = MockServer::start().await;
-        mount_stream(&server, sse(&frames), 1).await;
+        mount_stream_at(&server, route, body, None, 1).await;
+
+        let (result, texts) = stream_with(&server, provider, model).await;
+
+        let err = result.expect_err("the stream broke after a delta");
+        // The provider's error type is the diagnosis; "invalid response" alone would hide it.
+        assert!(error_chain(&err).contains(error_type), "{err:?}");
+        assert!(
+            matches!(&err, LlmError::ApiError { status: got, .. } if *got == status),
+            "{err:?}"
+        );
+        assert_eq!(texts, ["partial "]);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_event_after_the_first_delta_is_rate_limited_without_a_retry() {
+        let server = MockServer::start().await;
+        mount_stream(&server, partial_then_error_stream("rate_limit_error"), 1).await;
 
         let (result, texts) = stream_from(&server).await;
 
         let err = result.expect_err("the stream broke after a delta");
-        // The provider's error type is the diagnosis; "invalid response" alone would hide it.
-        assert!(error_chain(&err).contains("overloaded_error"), "{err:?}");
+        assert!(
+            matches!(&err, LlmError::RateLimited { provider } if provider == "anthropic"),
+            "{err:?}"
+        );
         assert_eq!(texts, ["partial "]);
         server.verify().await;
     }
@@ -767,7 +1211,7 @@ mod tests {
         let seen = server.received_requests().await.unwrap();
         let mut posts = seen
             .into_iter()
-            .filter(|seen| seen.url.path() == "/v1/messages");
+            .filter(|seen| seen.url.path() == ANTHROPIC_ROUTE);
         let request = posts.next().expect("one completion request");
         assert!(posts.next().is_none(), "more than one completion request");
         request
@@ -795,7 +1239,7 @@ mod tests {
         let complete_server = MockServer::start().await;
         mount_effort_probe(&complete_server).await;
         Mock::given(method("POST"))
-            .and(path("/v1/messages"))
+            .and(path(ANTHROPIC_ROUTE))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "id": "msg_1", "type": "message", "role": "assistant", "model": "claude",
                 "content": [{"type": "text", "text": "Hello"}], "stop_reason": "end_turn",
@@ -837,6 +1281,205 @@ mod tests {
                 .get(ENDPOINT_HEADER.0)
                 .map(|value| value.to_str().unwrap());
             assert_eq!(header, Some(ENDPOINT_HEADER.1), "{}", sent.url);
+        }
+    }
+
+    mod event_status_and_usage_frames {
+        use genai::ModelIden;
+        use genai::adapter::AdapterKind;
+        use rstest::rstest;
+        use serde_json::{Value, json};
+
+        use super::super::{
+            UsageFrames, error_event_status, is_transient, is_transient_status, map_stream_error,
+        };
+        use super::{MODEL, OPENAI_MODEL, ReportedCounts, error_frame, reported_counts};
+        use crate::error::LlmError;
+        use crate::llm::genai::convert::convert_reported_usage;
+
+        fn anthropic_event(error_type: &str) -> Value {
+            json!({"type": "error", "error": {"type": error_type, "message": "Overloaded"}})
+        }
+
+        // Classification reads the body shape only, so the adapter here is irrelevant.
+        fn event_error(body: Value) -> genai::Error {
+            genai::Error::ChatResponse {
+                model_iden: ModelIden::new(AdapterKind::OpenAI, OPENAI_MODEL),
+                body,
+            }
+        }
+
+        #[rstest]
+        #[case::anthropic_overloaded(anthropic_event("overloaded_error"), Some(529), true)]
+        #[case::anthropic_rate_limit(anthropic_event("rate_limit_error"), Some(429), true)]
+        #[case::anthropic_api_error(anthropic_event("api_error"), Some(500), true)]
+        #[case::anthropic_timeout(anthropic_event("timeout_error"), Some(504), true)]
+        #[case::anthropic_invalid_request(
+            anthropic_event("invalid_request_error"),
+            Some(400),
+            false
+        )]
+        #[case::anthropic_billing(anthropic_event("billing_error"), Some(402), false)]
+        #[case::anthropic_auth(anthropic_event("authentication_error"), Some(401), false)]
+        #[case::anthropic_permission(anthropic_event("permission_error"), Some(403), false)]
+        #[case::anthropic_not_found(anthropic_event("not_found_error"), Some(404), false)]
+        #[case::anthropic_too_large(anthropic_event("request_too_large"), Some(413), false)]
+        #[case::openai_invalid_api_key(json!({"code": "invalid_api_key"}), Some(401), false)]
+        #[case::openai_credit_exhausted(json!({"code": "credit_balance_exhausted"}), Some(402), false)]
+        #[case::openai_server_error(json!({"type": "server_error", "code": null, "message": "m"}), Some(500), true)]
+        #[case::openai_rate_limit_code_wins(json!({"type": "requests", "code": "rate_limit_exceeded"}), Some(429), true)]
+        #[case::openai_overloaded_code(json!({"type": null, "code": "server_is_overloaded"}), Some(503), true)]
+        #[case::openai_slow_down(json!({"code": "slow_down"}), Some(429), true)]
+        #[case::openai_quota(json!({"type": "insufficient_quota", "code": "insufficient_quota"}), Some(402), false)]
+        #[case::openai_unknown_code_falls_back_to_type(json!({"type": "invalid_request_error", "code": "context_length_exceeded"}), Some(400), false)]
+        #[case::openrouter_numeric(json!({"code": 502, "message": "Provider disconnected"}), Some(502), true)]
+        #[case::openrouter_numeric_string(json!({"code": "429"}), Some(429), true)]
+        #[case::openrouter_wrapped(json!({"error": {"code": 408, "message": "t"}, "choices": []}), Some(408), true)]
+        #[case::code_out_of_range_falls_back_to_type(json!({"code": 42, "type": "server_error"}), Some(500), true)]
+        #[case::unknown_type(json!({"type": "error", "error": {"type": "mystery_error"}}), None, false)]
+        #[case::non_json_frame(Value::String("upstream exploded".into()), None, false)]
+        #[case::empty(json!({}), None, false)]
+        fn error_event_status_reads_both_body_shapes(
+            #[case] body: Value,
+            #[case] status: Option<u16>,
+            #[case] transient: bool,
+        ) {
+            assert_eq!(error_event_status(&body), status);
+            assert_eq!(is_transient(&event_error(body)), transient);
+        }
+
+        #[rstest]
+        #[case(408, true)]
+        #[case(425, true)]
+        #[case(429, true)]
+        #[case(500, true)]
+        #[case(503, true)]
+        #[case(529, true)]
+        #[case(599, true)]
+        #[case(200, false)]
+        #[case(400, false)]
+        #[case(401, false)]
+        #[case(402, false)]
+        #[case(404, false)]
+        #[case(413, false)]
+        #[case(407, false)]
+        #[case(409, false)]
+        #[case(499, false)]
+        #[case(600, false)]
+        fn is_transient_status_matches_the_retry_policy(
+            #[case] status: u16,
+            #[case] transient: bool,
+        ) {
+            assert_eq!(is_transient_status(status), transient);
+        }
+
+        #[test]
+        fn a_non_json_error_event_keeps_its_text_verbatim() {
+            let err = map_stream_error(
+                "anthropic",
+                MODEL,
+                event_error(Value::String("upstream exploded".into())),
+            );
+
+            assert!(
+                matches!(&err, LlmError::ApiError { status: 200, body, .. } if body == "upstream exploded"),
+                "{err:?}"
+            );
+        }
+
+        // Same typed errors `complete` gives for the HTTP 401/403/404-model statuses.
+        #[rstest]
+        #[case::model_not_found(
+            "not_found_error",
+            "model: claude-x not found",
+            LlmError::ModelNotFound { provider: "anthropic".into(), model: MODEL.into() },
+        )]
+        #[case::authentication(
+            "authentication_error",
+            "invalid x-api-key",
+            LlmError::AuthFailed { provider: "anthropic".into() },
+        )]
+        #[case::permission(
+            "permission_error",
+            "key lacks access",
+            LlmError::AuthFailed { provider: "anthropic".into() },
+        )]
+        fn an_error_event_maps_to_the_typed_error_complete_returns(
+            #[case] error_type: &str,
+            #[case] message: &str,
+            #[case] expected: LlmError,
+        ) {
+            let (_, frame) = error_frame(error_type, message);
+
+            let err = map_stream_error("anthropic", MODEL, event_error(frame));
+
+            assert_eq!(format!("{err:?}"), format!("{expected:?}"));
+        }
+
+        #[rstest]
+        #[case::anthropic_delta_overrides_start(
+            AdapterKind::Anthropic,
+            vec![
+                json!({"type": "message_start", "message": {"usage": {"input_tokens": 20, "output_tokens": 1, "cache_read_input_tokens": 30}}}),
+                json!({"type": "message_delta", "usage": {"output_tokens": 7}}),
+            ],
+            Some((Some(50), Some(7), Some(30), None)),
+        )]
+        #[case::nulls_do_not_erase(
+            AdapterKind::Anthropic,
+            vec![
+                json!({"type": "message_start", "message": {"usage": {"input_tokens": 20, "output_tokens": 1, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}}),
+                json!({"type": "message_delta", "usage": {"output_tokens": 7, "input_tokens": null, "cache_read_input_tokens": null}}),
+            ],
+            Some((Some(20), Some(7), Some(0), Some(0))),
+        )]
+        #[case::openai_nested_details_replaced(
+            AdapterKind::OpenAI,
+            vec![
+                json!({"usage": {"prompt_tokens": 20, "prompt_tokens_details": {"cached_tokens": 5, "cache_write_tokens": 3}}}),
+                json!({"choices": [], "usage": {"prompt_tokens": 20, "completion_tokens": 7, "prompt_tokens_details": {"cached_tokens": 0}}}),
+            ],
+            Some((Some(20), Some(7), Some(0), None)),
+        )]
+        #[case::openai_null_usage_chunks_ignored(
+            AdapterKind::OpenAI,
+            vec![json!({"choices": [{"delta": {"content": "hi"}}], "usage": null})],
+            None,
+        )]
+        #[case::ollama_done_line(
+            AdapterKind::Ollama,
+            vec![
+                json!({"message": {"content": "hi"}, "done": false}),
+                json!({"done": true, "prompt_eval_count": 20, "eval_count": 7, "prompt_eval_cached_count": 0}),
+            ],
+            Some((Some(20), Some(7), Some(0), None)),
+        )]
+        #[case::no_usage_frames(AdapterKind::Anthropic, vec![json!({"type": "ping"})], None)]
+        fn usage_frames_merge_like_one_raw_body(
+            #[case] adapter: AdapterKind,
+            #[case] frames: Vec<Value>,
+            #[case] expected: Option<ReportedCounts>,
+        ) {
+            let sink = UsageFrames::default();
+            for frame in &frames {
+                sink.record(frame);
+            }
+
+            let reported = sink
+                .take_body()
+                .and_then(|body| convert_reported_usage(adapter, &body))
+                .as_ref()
+                .map(reported_counts);
+            assert_eq!(reported, expected);
+        }
+
+        #[test]
+        fn usage_frames_take_body_leaves_the_sink_empty() {
+            let sink = UsageFrames::default();
+            sink.record(&json!({"usage": {"prompt_tokens": 20, "completion_tokens": 7}}));
+
+            assert!(sink.take_body().is_some());
+            assert!(sink.take_body().is_none());
         }
     }
 }
