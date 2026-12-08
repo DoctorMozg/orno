@@ -434,8 +434,8 @@ pub trait ToolHandler: Send + Sync {
 
     /// The entry point the agent loop calls; the default is [`Self::invoke`]'s text alone. Override it
     /// to return images, bounding the text to `model_cap`; the loop validates every returned image.
-    /// At most 20 images per call, each at most 5 MiB of base64; over either bound, or on an invalid
-    /// image, the loop turns the whole call into a tool error.
+    /// Per call: at most 20 images, each at most 5 MiB of base64, at most 20 MiB in total; over any
+    /// bound, or on an invalid image, the loop turns the whole call into a tool error.
     async fn invoke_output(
         &self,
         inv: ToolInvocation<'_>,

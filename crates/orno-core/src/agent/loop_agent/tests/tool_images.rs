@@ -12,7 +12,9 @@ use super::helpers::{
     EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
     tool_calls_response,
 };
-use crate::agent::loop_agent::policy::{MAX_TOOL_IMAGE_BYTES, MAX_TOOL_IMAGES};
+use crate::agent::loop_agent::policy::{
+    MAX_TOOL_IMAGE_BYTES, MAX_TOOL_IMAGES, MAX_TOOL_IMAGES_TOTAL_BYTES,
+};
 use crate::agent::{Agent, AgentRequest, AgentRun, HookAbort, HookContext, LoopHooks};
 use crate::error::{AgentError, ToolError};
 use crate::events::{Event, InMemorySink};
@@ -33,6 +35,21 @@ fn png() -> ImagePart {
 /// A png whose base64 data is `len` bytes; `validate` checks only the media type and emptiness.
 fn png_of_len(len: usize) -> ImagePart {
     ImagePart::base64("image/png", "A".repeat(len)).expect("non-empty png data is valid")
+}
+
+/// Five of these fill the per-call total exactly while each stays under the per-image bound.
+const FIFTH_OF_TOTAL: usize = MAX_TOOL_IMAGES_TOTAL_BYTES / 5;
+const _: () = assert!(
+    FIFTH_OF_TOTAL * 5 == MAX_TOOL_IMAGES_TOTAL_BYTES
+        && FIFTH_OF_TOTAL < MAX_TOOL_IMAGE_BYTES
+        && 5 < MAX_TOOL_IMAGES
+);
+
+/// Four `FIFTH_OF_TOTAL` images followed by one of `last_len` bytes.
+fn four_fifths_and(last_len: usize) -> Vec<ImagePart> {
+    let mut images = vec![png_of_len(FIFTH_OF_TOTAL); 4];
+    images.push(png_of_len(last_len));
+    images
 }
 
 /// Lengths only, so a failing comparison never prints megabytes of base64.
@@ -329,6 +346,7 @@ async fn invalid_tool_image_becomes_a_tool_error_and_the_run_continues(
 #[rstest]
 #[case::image_of_max_bytes(vec![png(), png_of_len(MAX_TOOL_IMAGE_BYTES)])]
 #[case::max_images(vec![png(); MAX_TOOL_IMAGES])]
+#[case::max_total_bytes(four_fifths_and(FIFTH_OF_TOTAL))]
 #[tokio::test]
 async fn tool_images_at_the_bound_are_accepted(#[case] returned: Vec<ImagePart>) {
     let tool = ImageTool {
@@ -362,6 +380,18 @@ async fn tool_images_at_the_bound_are_accepted(#[case] returned: Vec<ImagePart>)
 #[case::over_max_images(
     vec![png(); MAX_TOOL_IMAGES + 1],
     vec![(MAX_TOOL_IMAGES + 1).to_string(), MAX_TOOL_IMAGES.to_string()]
+)]
+#[case::over_max_total_bytes(
+    four_fifths_and(FIFTH_OF_TOTAL + 1),
+    vec![(MAX_TOOL_IMAGES_TOTAL_BYTES + 1).to_string(), MAX_TOOL_IMAGES_TOTAL_BYTES.to_string()]
+)]
+// The last image is also over the per-image bound; naming the total shows it is checked first.
+#[case::over_max_total_bytes_before_image_size(
+    four_fifths_and(MAX_TOOL_IMAGE_BYTES + 1),
+    vec![
+        (4 * FIFTH_OF_TOTAL + MAX_TOOL_IMAGE_BYTES + 1).to_string(),
+        MAX_TOOL_IMAGES_TOTAL_BYTES.to_string(),
+    ]
 )]
 #[tokio::test]
 async fn tool_images_over_the_bound_become_a_tool_error_and_the_run_continues(
