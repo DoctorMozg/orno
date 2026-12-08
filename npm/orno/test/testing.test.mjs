@@ -17,6 +17,8 @@ if (!process.env.ORNO_BINARY && existsSync(builtBinary)) process.env.ORNO_BINARY
 const skip = process.env.ORNO_BINARY ? false : "build target/debug/orno first or set ORNO_BINARY";
 
 const MODEL = "claude-test";
+// genai reads Anthropic usage counts as i32, so larger values turn into 0.
+const INT32_MAX = 2 ** 31 - 1;
 // The fake needs no API key; keep any key in the developer's shell away from the worker.
 const workerEnv = { ...process.env };
 delete workerEnv.ANTHROPIC_API_KEY;
@@ -127,6 +129,93 @@ test("fake LLM usage reaches the agent result", { skip }, async (t) => {
   const { usage } = await ask(fakePlan(fake.baseUrl), "Count.", tempDir(t));
 
   assert.deepEqual([usage.input_tokens, usage.output_tokens], [11, 7]);
+});
+
+// A valid usage block with one field, or one `cache_creation.<key>`, set to `value`.
+function usageWith(field, value) {
+  const [parent, child] = field.split(".");
+  return { input_tokens: 1, output_tokens: 1, [parent]: child === undefined ? value : { [child]: value } };
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// A bare `cache_creation` must not match a message naming only `cache_creation_input_tokens`.
+function fieldPattern(field) {
+  return field === "cache_creation" ? /cache_creation(?!_)/ : new RegExp(escapeRegExp(field));
+}
+
+// JSON.stringify(NaN) is "null", which would make test names ambiguous.
+function describeValue(value) {
+  return Number.isNaN(value) ? "NaN" : JSON.stringify(value);
+}
+
+const badUsageCases = [
+  ["cache_read_input_tokens", true],
+  ["cache_read_input_tokens", "5"],
+  ["cache_read_input_tokens", -1],
+  ["cache_read_input_tokens", 1.5],
+  ["cache_read_input_tokens", Number.NaN],
+  ["cache_read_input_tokens", INT32_MAX + 1],
+  ["cache_creation_input_tokens", true],
+  ["cache_creation_input_tokens", INT32_MAX + 1],
+  ["cache_creation.ephemeral_5m_input_tokens", true],
+  ["cache_creation.ephemeral_5m_input_tokens", "5"],
+  ["cache_creation.ephemeral_5m_input_tokens", -1],
+  ["cache_creation.ephemeral_5m_input_tokens", 1.5],
+  ["cache_creation.ephemeral_5m_input_tokens", INT32_MAX + 1],
+  ["cache_creation.ephemeral_1h_input_tokens", -1],
+  ["cache_creation.ephemeral_1h_input_tokens", INT32_MAX + 1],
+  ["cache_creation", [1]],
+  ["cache_creation", 5],
+  ["input_tokens", INT32_MAX + 1],
+  ["output_tokens", INT32_MAX + 1],
+];
+
+for (const [field, value] of badUsageCases) {
+  test(`fake LLM reply rejects usage ${field} = ${describeValue(value)} naming the field`, async (t) => {
+    const fake = await withFake(t);
+    assert.throws(() => fake.reply({ text: "x", usage: usageWith(field, value) }), {
+      name: "TypeError",
+      message: fieldPattern(field),
+    });
+  });
+}
+
+test("fake LLM reply accepts usage counts at the int32 bounds", async (t) => {
+  const fake = await withFake(t);
+  for (const count of [0, INT32_MAX]) {
+    fake.reply({
+      text: "x",
+      usage: {
+        input_tokens: count,
+        output_tokens: count,
+        cache_creation_input_tokens: count,
+        cache_read_input_tokens: count,
+        cache_creation: { ephemeral_5m_input_tokens: count, ephemeral_1h_input_tokens: count },
+      },
+    });
+  }
+});
+
+test("fake LLM full usage block reaches the agent result", { skip }, async (t) => {
+  const fake = await withFake(t);
+  fake.reply({
+    text: "counted",
+    usage: {
+      input_tokens: 11,
+      output_tokens: 7,
+      cache_creation_input_tokens: 3,
+      cache_read_input_tokens: 2,
+      cache_creation: { ephemeral_5m_input_tokens: 1, ephemeral_1h_input_tokens: 2 },
+    },
+  });
+
+  const { usage } = await ask(fakePlan(fake.baseUrl), "Count.", tempDir(t));
+
+  // genai folds both cache counts into the prompt side: 11 + 3 + 2.
+  assert.deepEqual([usage.input_tokens, usage.output_tokens], [16, 7]);
 });
 
 test("fake LLM exhausted queue fails the call naming the fake", { skip }, async (t) => {

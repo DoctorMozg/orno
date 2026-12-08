@@ -27,6 +27,11 @@ export interface FakeReply {
 }
 
 const MESSAGES_PATH = "/v1/messages";
+// genai reads usage counts as i32 and turns larger values into 0.
+const INT32_MAX = 2 ** 31 - 1;
+const REQUIRED_COUNTS = ["input_tokens", "output_tokens"] as const;
+const OPTIONAL_COUNTS = ["cache_creation_input_tokens", "cache_read_input_tokens"] as const;
+const CACHE_CREATION_COUNTS = ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"] as const;
 
 function apiError(type: string, message: string): JsonObject {
   return { type: "error", error: { type, message } };
@@ -34,6 +39,17 @@ function apiError(type: string, message: string): JsonObject {
 
 function isObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// JSON alone would print NaN as null and hide what the caller passed.
+function describe(value: unknown): string {
+  return typeof value === "number" ? String(value) : String(JSON.stringify(value));
+}
+
+function checkCount(name: string, count: unknown): void {
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0 || count > INT32_MAX) {
+    throw new TypeError(`FakeLlm usage ${name} must be an integer in 0..${INT32_MAX}, got ${describe(count)}`);
+  }
 }
 
 /**
@@ -125,10 +141,17 @@ export class FakeLlm {
 
   static #usage(usage: FakeUsage | undefined): JsonObject {
     if (usage === undefined) return { input_tokens: 0, output_tokens: 0 };
-    for (const key of ["input_tokens", "output_tokens"] as const) {
-      const count = usage[key];
-      if (!Number.isSafeInteger(count) || count < 0) {
-        throw new TypeError(`FakeLlm usage ${key} must be a non-negative integer, got ${count}`);
+    for (const key of REQUIRED_COUNTS) checkCount(key, usage[key]);
+    for (const key of OPTIONAL_COUNTS) {
+      if (usage[key] !== undefined) checkCount(key, usage[key]);
+    }
+    const cacheCreation = usage.cache_creation;
+    if (cacheCreation !== undefined) {
+      if (!isObject(cacheCreation)) {
+        throw new TypeError(`FakeLlm usage cache_creation must be an object, got ${describe(cacheCreation)}`);
+      }
+      for (const key of CACHE_CREATION_COUNTS) {
+        if (cacheCreation[key] !== undefined) checkCount(`cache_creation.${key}`, cacheCreation[key]);
       }
     }
     return { ...usage };

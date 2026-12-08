@@ -1,4 +1,5 @@
 import asyncio
+import re
 import socket
 from pathlib import Path
 from typing import cast
@@ -10,6 +11,8 @@ from orno import AgentResult, OrnoError, PlanSpec, RunContext, run
 from orno.testing import FakeLlm, FakeUsage
 
 MODEL = "claude-test"
+# genai reads Anthropic usage counts as i32, so larger values turn into 0.
+INT32_MAX = 2**31 - 1
 
 
 def fake_plan(base_url: str, *, max_agent_calls: int = 1) -> PlanSpec:
@@ -160,6 +163,131 @@ def test_fake_llm_reply_rejects_bool_usage_counts(usage: FakeUsage) -> None:
     # bool subclasses int, so only an explicit check keeps True from serializing as a count.
     with pytest.raises(TypeError, match="usage"):
         FakeLlm().reply(text="x", usage=usage)
+
+
+def usage_with(field: str, value: object) -> FakeUsage:
+    """A valid usage block with one field, or one `cache_creation.<key>`, set to `value`."""
+    usage: dict[str, object] = {"input_tokens": 1, "output_tokens": 1}
+    parent, _, child = field.partition(".")
+    usage[parent] = {child: value} if child else value
+    return cast(FakeUsage, usage)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param("cache_read_input_tokens", True, id="cache_read_bool"),
+        pytest.param("cache_read_input_tokens", "5", id="cache_read_string"),
+        pytest.param("cache_read_input_tokens", -1, id="cache_read_negative"),
+        pytest.param("cache_read_input_tokens", 1.5, id="cache_read_float"),
+        pytest.param(
+            "cache_read_input_tokens", INT32_MAX + 1, id="cache_read_too_large"
+        ),
+        pytest.param(
+            "cache_creation_input_tokens", True, id="cache_creation_count_bool"
+        ),
+        pytest.param(
+            "cache_creation_input_tokens",
+            INT32_MAX + 1,
+            id="cache_creation_count_too_large",
+        ),
+        pytest.param(
+            "cache_creation.ephemeral_5m_input_tokens", True, id="ephemeral_5m_bool"
+        ),
+        pytest.param(
+            "cache_creation.ephemeral_5m_input_tokens", "5", id="ephemeral_5m_string"
+        ),
+        pytest.param(
+            "cache_creation.ephemeral_5m_input_tokens", -1, id="ephemeral_5m_negative"
+        ),
+        pytest.param(
+            "cache_creation.ephemeral_5m_input_tokens", 1.5, id="ephemeral_5m_float"
+        ),
+        pytest.param(
+            "cache_creation.ephemeral_5m_input_tokens",
+            INT32_MAX + 1,
+            id="ephemeral_5m_too_large",
+        ),
+        pytest.param(
+            "cache_creation.ephemeral_1h_input_tokens", -1, id="ephemeral_1h_negative"
+        ),
+        pytest.param(
+            "cache_creation.ephemeral_1h_input_tokens",
+            INT32_MAX + 1,
+            id="ephemeral_1h_too_large",
+        ),
+        pytest.param("cache_creation", [1], id="cache_creation_list"),
+        pytest.param("cache_creation", 5, id="cache_creation_int"),
+        pytest.param("input_tokens", INT32_MAX + 1, id="input_tokens_too_large"),
+        pytest.param("output_tokens", INT32_MAX + 1, id="output_tokens_too_large"),
+    ],
+)
+def test_fake_llm_reply_rejects_bad_usage_naming_the_field(
+    field: str, value: object
+) -> None:
+    # A bare `cache_creation` must not match a message naming only `cache_creation_input_tokens`.
+    pattern = "cache_creation(?!_)" if field == "cache_creation" else re.escape(field)
+    with pytest.raises(TypeError, match=pattern):
+        FakeLlm().reply(text="x", usage=usage_with(field, value))
+
+
+def test_fake_llm_reply_accepts_usage_counts_at_the_int32_bounds() -> None:
+    fake = FakeLlm()
+    for count in (0, INT32_MAX):
+        fake.reply(
+            text="x",
+            usage={
+                "input_tokens": count,
+                "output_tokens": count,
+                "cache_creation_input_tokens": count,
+                "cache_read_input_tokens": count,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": count,
+                    "ephemeral_1h_input_tokens": count,
+                },
+            },
+        )
+
+
+def test_fake_llm_full_usage_block_reaches_the_agent_result(tmp_path: Path) -> None:
+    async def scenario() -> AgentResult:
+        async with FakeLlm() as fake:
+            fake.reply(
+                text="counted",
+                usage={
+                    "input_tokens": 11,
+                    "output_tokens": 7,
+                    "cache_creation_input_tokens": 3,
+                    "cache_read_input_tokens": 2,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": 1,
+                        "ephemeral_1h_input_tokens": 2,
+                    },
+                },
+            )
+            return await ask(fake_plan(fake.base_url), "Count.", tmp_path)
+
+    usage = asyncio.run(scenario()).usage
+    # genai folds both cache counts into the prompt side: 11 + 3 + 2.
+    assert (usage.input_tokens, usage.output_tokens) == (16, 7)
+
+
+def test_fake_llm_reentering_an_open_fake_raises_and_keeps_the_first_server() -> None:
+    async def scenario() -> int:
+        async with FakeLlm() as fake:
+            base_url = fake.base_url
+            with pytest.raises(RuntimeError):
+                await fake.__aenter__()
+            assert fake.base_url == base_url
+            port = urlsplit(base_url).port
+            assert port
+            with socket.create_connection(("127.0.0.1", port), timeout=2):
+                pass
+            return port
+
+    port = asyncio.run(scenario())
+    with pytest.raises(OSError):
+        socket.create_connection(("127.0.0.1", port), timeout=2).close()
 
 
 def test_fake_llm_exhausted_queue_fails_the_call_naming_the_fake(
