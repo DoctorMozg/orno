@@ -1,0 +1,269 @@
+//! Images a handler returns from `invoke_output`: they reach the next request, the transcript
+//! and `after_result` whole, stay out of events, and are refused under `pii`.
+
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use rstest::rstest;
+use serde_json::{Value, json};
+
+use super::helpers::{
+    EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
+    tool_calls_response,
+};
+use crate::agent::{Agent, AgentRequest, AgentRun, HookAbort, HookContext, LoopHooks};
+use crate::error::{AgentError, ToolError};
+use crate::events::{Event, InMemorySink};
+use crate::llm::{ImagePart, OrnoChatMessage, OrnoChatToolCall};
+use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy::{Disposition, PiiSettings, PrivacyAction, Recognizer};
+use crate::tool::{ToolEffect, ToolHandler, ToolInvocation, ToolOutput};
+
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+const SHOT: &str = "screenshot taken";
+
+fn png() -> ImagePart {
+    ImagePart::base64("image/png", PNG).expect("a 1x1 png is a valid image")
+}
+
+/// Returns its text from `invoke` and the same text plus one PNG from `invoke_output`.
+struct ImageTool {
+    text: String,
+    effect: ToolEffect,
+}
+
+impl ImageTool {
+    fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            effect: ToolEffect::ReadOnly,
+        }
+    }
+}
+
+#[async_trait]
+impl ToolHandler for ImageTool {
+    fn name(&self) -> &str {
+        "ImageTool"
+    }
+    fn description(&self) -> &str {
+        "Takes a screenshot."
+    }
+    fn schema(&self) -> Value {
+        json!({})
+    }
+    fn effect(&self) -> ToolEffect {
+        self.effect
+    }
+    async fn invoke(&self, _inv: ToolInvocation<'_>, _args: Value) -> Result<String, ToolError> {
+        Ok(self.text.clone())
+    }
+    async fn invoke_output(
+        &self,
+        _inv: ToolInvocation<'_>,
+        _args: Value,
+        _model_cap: usize,
+    ) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput {
+            text: self.text.clone(),
+            images: vec![png()],
+        })
+    }
+}
+
+/// Keeps every `ToolResult` handed to `after_result`.
+#[derive(Default)]
+struct ResultLog(Mutex<Vec<OrnoChatMessage>>);
+
+impl ResultLog {
+    fn results(&self) -> Vec<OrnoChatMessage> {
+        self.0.lock().expect("ResultLog mutex poisoned").clone()
+    }
+}
+
+#[async_trait]
+impl LoopHooks for ResultLog {
+    async fn after_result(
+        &self,
+        _ctx: &HookContext<'_>,
+        _call: &OrnoChatToolCall,
+        result: &OrnoChatMessage,
+    ) -> Result<(), HookAbort> {
+        self.0
+            .lock()
+            .expect("ResultLog mutex poisoned")
+            .push(result.clone());
+        Ok(())
+    }
+}
+
+struct Outcome {
+    run: AgentRun,
+    transport: Arc<RecordingScriptedTransport>,
+    sink: Arc<InMemorySink>,
+    hooks: Arc<ResultLog>,
+}
+
+/// One call of `tool` as `c1`, then a final answer; `tune` adjusts the request.
+async fn run_tool(tool: Arc<dyn ToolHandler>, tune: impl FnOnce(&mut AgentRequest)) -> Outcome {
+    let name = tool.name().to_owned();
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_calls_response(&[("c1", name.as_str(), json!({}))]),
+        text_response("done"),
+    ]));
+    let sink = Arc::new(InMemorySink::new());
+    let hooks = Arc::new(ResultLog::default());
+    let agent =
+        agent_with_tools(transport.clone(), sink.clone(), vec![tool]).with_hooks(hooks.clone());
+    let mut req = request();
+    req.policy.max_iterations = 2;
+    req.policy.max_tool_calls = 1;
+    req.allowed_tools = vec![name];
+    tune(&mut req);
+    let run = agent.run("run_test", "n", req).await;
+    Outcome {
+        run,
+        transport,
+        sink,
+        hooks,
+    }
+}
+
+/// Content and images of the `c1` result in `messages`.
+fn c1_result(messages: &[OrnoChatMessage]) -> (String, Vec<ImagePart>) {
+    messages
+        .iter()
+        .find_map(|m| match m {
+            OrnoChatMessage::ToolResult {
+                call_id,
+                content,
+                images,
+            } if call_id == "c1" => Some((content.clone(), images.clone())),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no c1 tool result in {messages:?}"))
+}
+
+fn email_privacy() -> Arc<ResolvedMiddleware> {
+    Arc::new(ResolvedMiddleware {
+        pii: Some(PiiSettings {
+            recognizers: vec![Recognizer::Email {
+                id: "email".into(),
+                action: PrivacyAction::Redact,
+            }],
+            ..PiiSettings::default()
+        }),
+        ..ResolvedMiddleware::default()
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Observer {
+    NextRequest,
+    Transcript,
+    AfterResult,
+}
+
+#[rstest]
+#[case::next_request(Observer::NextRequest)]
+#[case::transcript(Observer::Transcript)]
+#[case::after_result(Observer::AfterResult)]
+#[tokio::test]
+async fn tool_image_reaches_every_observer_unchanged(#[case] observer: Observer) {
+    let out = run_tool(Arc::new(ImageTool::new(SHOT)), |_| {}).await;
+
+    out.run.result.as_ref().expect("the run must finish");
+    let messages = match observer {
+        Observer::NextRequest => {
+            let seen = out.transport.messages_seen();
+            assert_eq!(seen.len(), 2, "{seen:?}");
+            seen[1].clone()
+        },
+        Observer::Transcript => out.run.transcript.clone(),
+        Observer::AfterResult => out.hooks.results(),
+    };
+    assert_eq!(c1_result(&messages), (SHOT.to_owned(), vec![png()]));
+}
+
+// 96 bytes of base64 overflow a 10-byte cap, so a cap applied to images would cut them.
+#[tokio::test]
+async fn text_cap_truncates_the_text_but_not_the_image() {
+    let out = run_tool(Arc::new(ImageTool::new("a".repeat(1_000))), |req| {
+        req.policy.max_tool_output_bytes = Some(10);
+    })
+    .await;
+
+    out.run.result.as_ref().expect("the run must finish");
+    let (content, images) = c1_result(&out.transport.messages_seen()[1]);
+    assert_eq!(content, format!("{}…", "a".repeat(7)));
+    assert_eq!(images, [png()]);
+}
+
+// Images cannot be scanned, so `pii` refuses the request the tool result would join.
+#[tokio::test]
+async fn tool_image_under_pii_blocks_the_run_before_it_is_sent() {
+    let out = run_tool(Arc::new(ImageTool::new(SHOT)), |req| {
+        req.middleware = email_privacy();
+    })
+    .await;
+
+    match &out.run.result {
+        Err(AgentError::PrivacyBlocked { decision }) => assert!(
+            matches!(decision.disposition, Disposition::Blocked(_)),
+            "{decision:?}"
+        ),
+        other => panic!("expected PrivacyBlocked, got {other:?}"),
+    }
+    let seen = out.transport.messages_seen();
+    assert_eq!(
+        seen.len(),
+        1,
+        "only the request before the tool call may go out"
+    );
+    assert!(
+        seen.iter().flatten().all(|m| !matches!(
+            m,
+            OrnoChatMessage::User { images, .. } | OrnoChatMessage::ToolResult { images, .. }
+                if !images.is_empty()
+        )),
+        "no request may carry the image: {seen:?}"
+    );
+}
+
+// A text-only handler and a denied image handler both feed back text alone.
+#[rstest]
+#[case::text_only_handler(Arc::new(EchoTool::new(ToolEffect::ReadOnly, "echoed")), "echoed")]
+#[case::denied_image_handler(
+    Arc::new(ImageTool { text: SHOT.into(), effect: ToolEffect::Network }),
+    "allow_network=false"
+)]
+#[tokio::test]
+async fn result_without_a_returned_image_has_no_images(
+    #[case] tool: Arc<dyn ToolHandler>,
+    #[case] expected_text: &str,
+) {
+    let out = run_tool(tool, |_| {}).await;
+
+    out.run.result.as_ref().expect("the run must finish");
+    let (content, images) = c1_result(&out.transport.messages_seen()[1]);
+    assert!(content.contains(expected_text), "{content:?}");
+    assert!(images.is_empty(), "{images:?}");
+}
+
+#[tokio::test]
+async fn tool_call_event_carries_the_text_but_not_the_image() {
+    let out = run_tool(Arc::new(ImageTool::new(SHOT)), |_| {}).await;
+
+    out.run.result.as_ref().expect("the run must finish");
+    let excerpt = out
+        .sink
+        .snapshot()
+        .into_iter()
+        .find_map(|e| match e.event {
+            Event::ToolCallRecorded { output_excerpt, .. } => Some(output_excerpt),
+            _ => None,
+        })
+        .expect("the image tool call must be recorded");
+    assert!(excerpt.contains(SHOT), "{excerpt:?}");
+    assert!(!excerpt.contains(PNG), "image data leaked into {excerpt:?}");
+}

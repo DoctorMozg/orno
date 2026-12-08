@@ -535,12 +535,12 @@ impl LoopAgent {
                     (call, accepted, Some(answer))
                 },
                 Dispatched::Continue(feedback) => {
-                    let mut result = self.record_tool_feedback(st, &feedback).await?;
+                    let (call, mut result) = self.record_tool_feedback(st, feedback).await?;
                     // Applied here so `after_result` sees the message history receives.
                     if index == last && st.respond_only_at(st.iteration.saturating_add(1)) {
                         append_final_turn_notice(&mut result);
                     }
-                    (feedback.call, result, None)
+                    (call, result, None)
                 },
             };
             let hooked = self.hook_after_result(st, &call, &result).await;
@@ -1025,6 +1025,7 @@ impl LoopAgent {
             return Ok(Dispatched::Continue(ToolFeedback {
                 call,
                 content: reserved_turn_feedback(st.output.is_some()),
+                images: Vec::new(),
             }));
         }
         // A retried `Respond` may spend this loop's hold but never an ancestor's.
@@ -1057,7 +1058,11 @@ impl LoopAgent {
         let mut feedback = if let Some(content) = self.subagent_depth_denial(st, tool_name).await {
             let mut call = tool_call.clone();
             self.protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
-            ToolFeedback { call, content }
+            ToolFeedback {
+                call,
+                content,
+                images: Vec::new(),
+            }
         } else {
             // Copied out because `invoke_tool` already borrows `st`.
             let mut parse_retry_spent = st.parse_retry_spent;
@@ -1135,6 +1140,7 @@ impl LoopAgent {
                 Ok(Dispatched::Continue(ToolFeedback {
                     call,
                     content: feedback,
+                    images: Vec::new(),
                 }))
             },
             Verdict::Exhausted(errors) => Err(self.schema_violation(middleware, errors)),
@@ -1144,8 +1150,8 @@ impl LoopAgent {
     async fn record_tool_feedback(
         &self,
         st: &RunState<'_>,
-        feedback: &ToolFeedback,
-    ) -> Result<OrnoChatMessage, AgentError> {
+        feedback: ToolFeedback,
+    ) -> Result<(OrnoChatToolCall, OrnoChatMessage), AgentError> {
         let cap = st.model_output_cap();
         let tool_name = st
             .wire_to_declared
@@ -1161,10 +1167,16 @@ impl LoopAgent {
         };
         self.record_tool_call(st, &feedback.call, &feedback.content)
             .await;
-        Ok(OrnoChatMessage::tool_result(
-            feedback.call.call_id.clone(),
+        if !feedback.images.is_empty() {
+            debug!(tool.name = %tool_name, tool.images = feedback.images.len(), "tool result carries images");
+        }
+        // The cap and redaction bound the text only: an image cut short is no image.
+        let result = OrnoChatMessage::ToolResult {
+            call_id: feedback.call.call_id.clone(),
             content,
-        ))
+            images: feedback.images,
+        };
+        Ok((feedback.call, result))
     }
 
     pub(super) fn bound_mcp_feedback(

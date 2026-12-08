@@ -487,6 +487,7 @@ pub(crate) mod tests {
     mod subagent;
     mod tool_denials;
     mod tool_errors;
+    mod tool_images;
     mod transcript;
 
     use super::wire_name;
