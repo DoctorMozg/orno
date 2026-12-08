@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tracing::instrument::WithSubscriber;
 
@@ -14,7 +15,7 @@ use crate::error::NodeError;
 use crate::events::{
     CallMetadata, Event, EventSink, NodeFailure, Redactor, truncate_excerpt, truncate_tail,
 };
-use crate::llm::Effort;
+use crate::llm::{Effort, OrnoChatMessage};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::Boundary;
 use crate::node::worktree::{CreateError, with_worktree_privacy};
@@ -74,6 +75,14 @@ impl CallOutput {
             ..Self::rejected(NodeFailure::PrivacyBlocked)
         }
     }
+}
+
+/// An agent call's input once privacy admitted it.
+pub(super) struct AdmittedInput {
+    /// The prompt the agent receives.
+    pub(super) prompt: String,
+    /// The `history` option, not yet parsed; `null` when the call gave none.
+    pub(super) history: Value,
 }
 
 /// Everything a call needs that outlives it.
@@ -140,7 +149,7 @@ impl CallEnv {
     pub(super) fn request_hash(
         &self,
         call: &HostCall,
-        prepared_prompt: Option<&Result<String, NodeFailure>>,
+        prepared_input: Option<&Result<AdmittedInput, NodeFailure>>,
     ) -> String {
         // A worktree call is bound to the repository, not to a budget the
         // user may raise to resume a run that ran out of worktrees.
@@ -167,8 +176,8 @@ impl CallEnv {
             ]),
         };
         let mut payload = portable_payload(&call.payload);
-        match prepared_prompt {
-            Some(Ok(prompt)) => payload["prompt"] = json!(prompt),
+        match prepared_input {
+            Some(Ok(input)) => payload["prompt"] = json!(input.prompt),
             // A refusal cannot reuse a recording made before structured admission.
             Some(Err(_)) => payload["input_refused"] = json!(true),
             None => {},
@@ -262,7 +271,7 @@ impl CallEnv {
         &self,
         call: &HostCall,
         policy: &ResolvedMiddleware,
-        prepared_prompt: Option<Result<String, NodeFailure>>,
+        prepared_input: Option<Result<AdmittedInput, NodeFailure>>,
         call_budget: Option<Arc<BudgetScope>>,
     ) -> CallOutput {
         let node_id = call.node_id();
@@ -283,8 +292,8 @@ impl CallEnv {
         let dispatch = async {
             match call.kind {
                 HostKind::Agent => {
-                    match prepared_prompt.unwrap_or_else(|| self.admit_prompt(call, policy)) {
-                        Ok(prompt) => self.run_agent(call, &exec, prompt, call_budget).await,
+                    match prepared_input.unwrap_or_else(|| self.admit_input(call, policy)) {
+                        Ok(input) => self.run_agent(call, &exec, input, call_budget).await,
                         Err(failure) => CallOutput::rejected(failure),
                     }
                 },
@@ -402,6 +411,10 @@ impl CallEnv {
     fn valid_agent_result(&self, name: &str, value: &Value) -> bool {
         value.get("text").is_some()
             && value.get("state").is_some()
+            // Recordings made before transcripts existed have none.
+            && value
+                .get("transcript")
+                .is_none_or(|transcript| parse_history(transcript).is_ok())
             && self.spec.agents[name]
                 .output_schema
                 .as_ref()
@@ -515,15 +528,22 @@ impl CallEnv {
         &self,
         call: &HostCall,
         exec: &Arc<dyn NodeExecutor>,
-        prompt: String,
+        input: AdmittedInput,
         call_budget: Option<Arc<BudgetScope>>,
     ) -> CallOutput {
         let Some(cfg) = self.spec.agents.get(&call.name) else {
             return CallOutput::rejected(unknown("agent", &call.name));
         };
+        let history = match parse_history(&input.history) {
+            Ok(history) => history,
+            Err(error) => {
+                tracing::debug!(node.id = %call.node_id(), "agent call has a malformed history");
+                return CallOutput::rejected(NodeFailure::ExecutorError { error });
+            },
+        };
         let mut request =
-            match AgentNodeRequest::for_call(&call.name, prompt, cfg, call_budget.clone()) {
-                Ok(request) => request,
+            match AgentNodeRequest::for_call(&call.name, input.prompt, cfg, call_budget.clone()) {
+                Ok(request) => request.with_history(history),
                 Err(err) => {
                     return CallOutput::rejected(NodeFailure::ExecutorError {
                         error: err.to_string(),
@@ -571,7 +591,7 @@ impl CallEnv {
         &self,
         call: &HostCall,
         policy: &ResolvedMiddleware,
-    ) -> Option<Result<String, NodeFailure>> {
+    ) -> Option<Result<AdmittedInput, NodeFailure>> {
         let input = call.agent_input.as_ref()?;
         policy.pii.as_ref()?;
         Some((|| {
@@ -594,18 +614,24 @@ impl CallEnv {
             // A rule on the legacy /prompt field still covers the whole rendered prompt.
             let mut rendered = json!({ "prompt": prompt });
             self.admit_agent_payload(&mut rendered, policy)?;
-            Ok(rendered["prompt"].as_str().unwrap_or_default().to_string())
+            Ok(AdmittedInput {
+                prompt: rendered["prompt"].as_str().unwrap_or_default().to_string(),
+                history: payload["history"].take(),
+            })
         })())
     }
 
-    fn admit_prompt(
+    fn admit_input(
         &self,
         call: &HostCall,
         policy: &ResolvedMiddleware,
-    ) -> Result<String, NodeFailure> {
+    ) -> Result<AdmittedInput, NodeFailure> {
         let mut payload = call.payload.clone();
         self.admit_agent_payload(&mut payload, policy)?;
-        Ok(payload["prompt"].as_str().unwrap_or_default().to_string())
+        Ok(AdmittedInput {
+            prompt: payload["prompt"].as_str().unwrap_or_default().to_string(),
+            history: payload["history"].take(),
+        })
     }
 
     fn admit_agent_payload(
@@ -615,7 +641,10 @@ impl CallEnv {
     ) -> Result<(), NodeFailure> {
         let boundary = Boundary::Structured {
             protected: &["/workspace", "/timeout_secs"],
-            is_valid: &|value| value["prompt"].is_string(),
+            // History text stays redactable, but a rewrite must leave valid messages.
+            is_valid: &|value| {
+                value["prompt"].is_string() && parse_history(&value["history"]).is_ok()
+            },
         };
         if self.redactor.protect_json(payload, policy, boundary) {
             Ok(())
@@ -840,6 +869,9 @@ impl CallEnv {
         );
         result.insert("usage".to_string(), Value::Object(usage));
         result.insert("finish_reason".to_string(), output["finish_reason"].clone());
+        if let Some(transcript) = output.get("transcript") {
+            result.insert("transcript".to_string(), transcript.clone());
+        }
         Value::Object(result)
     }
 
@@ -911,6 +943,25 @@ fn portable_payload(payload: &Value) -> Value {
         }
     }
     payload
+}
+
+/// The `history` option as chat messages; `null` is an empty history. The
+/// error names the first message that does not parse.
+fn parse_history(value: &Value) -> Result<Vec<OrnoChatMessage>, String> {
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(items) = value.as_array() else {
+        return Err("`history` must be an array of chat messages".to_string());
+    };
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            OrnoChatMessage::deserialize(item)
+                .map_err(|err| format!("`history[{index}]` is not a chat message: {err}"))
+        })
+        .collect()
 }
 
 fn timeout_of(payload: &Value) -> Option<Duration> {

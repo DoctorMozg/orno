@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::BudgetScope;
 use crate::error::{NodeError, PipelineError};
-use crate::llm::{Effort, EndpointOverride};
+use crate::llm::{Effort, EndpointOverride, OrnoChatMessage};
 use crate::pipeline::schema::{AgentConfig, AgentPolicy, Price};
 use crate::sandbox::SandboxSpec;
 
@@ -47,6 +47,9 @@ pub struct AgentNodeRequest {
     pub agent: String,
     /// First user message sent to the agent loop.
     pub initial_prompt: String,
+    /// Prior conversation the call continues; empty for a fresh one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<OrnoChatMessage>,
     /// System prompt. `None` when the agent config omits `system`.
     #[serde(default)]
     pub system: Option<String>,
@@ -96,6 +99,7 @@ impl AgentNodeRequest {
         Ok(Self {
             agent: name.to_string(),
             initial_prompt: prompt,
+            history: Vec::new(),
             system: cfg.system.clone(),
             provider: cfg.provider.clone(),
             model: cfg.model.clone(),
@@ -107,6 +111,13 @@ impl AgentNodeRequest {
             price: cfg.price,
             parent_budget,
         })
+    }
+
+    /// The same request continuing the conversation `history`.
+    #[must_use]
+    pub fn with_history(mut self, history: Vec<OrnoChatMessage>) -> Self {
+        self.history = history;
+        self
     }
 
     /// Point the call at a worktree: it becomes the working root and, when

@@ -468,6 +468,7 @@ mod tests {
         let req = NodeRequest::Agent(Box::new(AgentNodeRequest {
             agent: "x".to_string(),
             initial_prompt: String::new(),
+            history: Vec::new(),
             system: None,
             provider: "openai".into(),
             model: "gpt-5".into(),

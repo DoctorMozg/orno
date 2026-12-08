@@ -92,7 +92,24 @@ interface AgentCallOptions extends CallMetadata {
   timeout_secs?: number;
   /** Run in this worktree: its path becomes the agent's working root (and `Bash` directory). Needs a `git` block. */
   workspace?: Worktree;
+  /** Earlier conversation this call continues, such as a previous result's `transcript`. With history, `prompt` may be `""`. */
+  history?: ChatMessage[];
 }
+
+interface ChatToolCall {
+  /** Pairs the call with its `tool_result`. */
+  call_id: string;
+  fn_name: string;
+  fn_arguments: unknown;
+}
+
+/** One message of an agent conversation. */
+type ChatMessage =
+  | { role: "user"; content: string }
+  | { role: "assistant"; content: string }
+  /** Each call needs its `tool_result` right after; `reasoning` is the provider's, sent back as is. */
+  | { role: "tool_calls"; calls: ChatToolCall[]; reasoning?: unknown[] }
+  | { role: "tool_result"; call_id: string; content: string };
 
 interface CmdCallOptions extends CallMetadata {
   stdin?: string;
@@ -177,6 +194,8 @@ interface AgentResult {
   state: Record<string, unknown>;
   usage: TokenUsage;
   finish_reason: string | null;
+  /** The messages this call added, starting with its prompt; pass it as `history` to continue. */
+  transcript: ChatMessage[];
 }
 
 /**

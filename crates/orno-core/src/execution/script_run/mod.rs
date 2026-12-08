@@ -35,7 +35,7 @@ use crate::node::NodeRegistry;
 use crate::node::worktree::with_worktree_privacy;
 use crate::pipeline::PipelineSpec;
 use crate::script::{HostCall, HostKind, RunParams, ScriptEvent, ScriptRun, ScriptVm, Thrown};
-use call::{CallEnv, CallOutput};
+use call::{AdmittedInput, CallEnv, CallOutput};
 pub use tape::{
     CallEntry, CallResult, CallUsage, OnMiss, ReplayTape, ScriptRef, ScriptTape,
     TAPE_FORMAT_VERSION, TapeHeader, TapePhase, TapeRecorder, digest_of, masked_secrets,
@@ -414,7 +414,7 @@ struct CallStart {
     running: Running,
     decision: Decision,
     policy: ResolvedMiddleware,
-    prepared_prompt: Option<Result<String, NodeFailure>>,
+    prepared_input: Option<Result<AdmittedInput, NodeFailure>>,
     identity_blocked: bool,
 }
 
@@ -588,7 +588,7 @@ impl<'a> Driver<'a> {
                 running,
                 decision,
                 policy,
-                prepared_prompt,
+                prepared_input,
                 identity_blocked,
             } = match self.prepare_call(&call, None) {
                 Ok(start) => start,
@@ -622,7 +622,7 @@ impl<'a> Driver<'a> {
                 let output = if identity_blocked {
                     CallOutput::rejected(NodeFailure::PrivacyBlocked)
                 } else {
-                    env.execute(&call, &policy, prepared_prompt, call_budget)
+                    env.execute(&call, &policy, prepared_input, call_budget)
                         .await
                 };
                 if let Some(recording) = legacy_recording {
@@ -643,13 +643,13 @@ impl<'a> Driver<'a> {
         let policy = self.env.policy(call);
         let mut node_id = call.node_id();
         let identity_blocked = self.identity_blocked(call, &node_id, &policy, ordered_node);
-        let prepared_prompt = if identity_blocked {
+        let prepared_input = if identity_blocked {
             node_id = call.identity_refusal_id();
             None
         } else {
             self.env.prepare_agent_input(call, &policy)
         };
-        let mut request_hash = self.env.request_hash(call, prepared_prompt.as_ref());
+        let mut request_hash = self.env.request_hash(call, prepared_input.as_ref());
         if identity_blocked {
             // A refusal must never match an older recording of a live dispatch.
             request_hash = blake3::Hasher::new_derive_key("orno host identity refusal v1")
@@ -696,7 +696,7 @@ impl<'a> Driver<'a> {
             running,
             decision,
             policy,
-            prepared_prompt,
+            prepared_input,
             identity_blocked,
         })
     }
