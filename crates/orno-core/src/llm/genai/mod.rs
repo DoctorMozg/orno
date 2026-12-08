@@ -11,6 +11,7 @@ mod effort;
 #[cfg(test)]
 mod effort_tests;
 mod routes;
+mod stream;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -35,6 +36,7 @@ use crate::pipeline::AgentConfig;
 
 use super::{
     EndpointOverride, LlmRequest, LlmResponse, LlmTransport, OrnoChatToolCall, PreparedCompletion,
+    StreamObserver,
 };
 pub use convert::provider_api_key_env;
 use convert::{
@@ -193,6 +195,24 @@ impl LlmTransport for GenAiTransport {
         self.complete_using(&client, req, None).await
     }
 
+    // Privacy-protected calls go through `prepare_protected` and never stream.
+    #[instrument(
+        skip(self, req, observer),
+        fields(
+            llm.provider = %req.provider,
+            llm.model = %req.model,
+        ),
+    )]
+    async fn stream(
+        &self,
+        req: LlmRequest,
+        observer: &dyn StreamObserver,
+    ) -> Result<LlmResponse, LlmError> {
+        let client = self.client_for(&req)?;
+        let options = self.chat_options(&client, &req, None).await;
+        stream::exec_chat_stream_with_retry(&client, &req, options, observer).await
+    }
+
     async fn prepare_protected(
         &self,
         req: LlmRequest,
@@ -215,7 +235,23 @@ impl GenAiTransport {
         prepared: Option<PreparedRoutes>,
     ) -> Result<LlmResponse, LlmError> {
         // The adapter can normalize explicit zero and omission to the same value.
-        let mut options = ChatOptions::default().with_capture_raw_body(true);
+        let options = self
+            .chat_options(client, &req, prepared.as_ref())
+            .await
+            .with_capture_raw_body(true);
+        let target = prepared.map(|routes| routes.completion);
+        let response = exec_chat_with_retry(client, &req, &options, target).await?;
+        chat_response_to_llm_response(response)
+    }
+
+    /// The request settings shared by `complete` and `stream`, so both send the same body.
+    async fn chat_options(
+        &self,
+        client: &Client,
+        req: &LlmRequest,
+        prepared: Option<&PreparedRoutes>,
+    ) -> ChatOptions {
+        let mut options = ChatOptions::default();
         if prepared.is_none()
             && let Some(EndpointOverride { headers, .. }) = req.endpoint.as_deref()
             && !headers.is_empty()
@@ -231,17 +267,14 @@ impl GenAiTransport {
 
         let options = self
             .effort
-            .apply(&req, options, async {
-                match &prepared {
-                    Some(routes) => routes.probe.as_ref()?.discover(&req).await,
-                    None => effort::discover(client, &req).await,
+            .apply(req, options, async {
+                match prepared {
+                    Some(routes) => routes.probe.as_ref()?.discover(req).await,
+                    None => effort::discover(client, req).await,
                 }
             })
             .await;
-        let options = with_prompt_cache(&req, options);
-        let target = prepared.map(|routes| routes.completion);
-        let response = exec_chat_with_retry(client, &req, &options, target).await?;
-        chat_response_to_llm_response(response)
+        with_prompt_cache(req, options)
     }
 }
 
@@ -417,15 +450,7 @@ async fn exec_chat_with_retry(
                 if attempt < LLM_RETRY_MAX_ATTEMPTS && transient {
                     let status = err.status().map(|status| status.as_u16());
                     drop(err);
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "the low 64 random bits are the intended jitter source"
-                    )]
-                    let random = ulid::Ulid::generate().random() as u64;
-                    let delay_ms = jittered_delay_ms(
-                        RETRY_BASE_DELAY_MS.saturating_mul(1u64 << attempt),
-                        random,
-                    );
+                    let delay_ms = retry_delay_ms(attempt);
                     tracing::warn!(
                         llm.provider = %provider,
                         llm.model = %model,
@@ -443,6 +468,16 @@ async fn exec_chat_with_retry(
             },
         }
     }
+}
+
+/// Backoff before retry number `attempt + 1`: the doubled base delay, jittered.
+fn retry_delay_ms(attempt: u32) -> u64 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the low 64 random bits are the intended jitter source"
+    )]
+    let random = ulid::Ulid::generate().random() as u64;
+    jittered_delay_ms(RETRY_BASE_DELAY_MS.saturating_mul(1u64 << attempt), random)
 }
 
 /// Spread a nominal backoff `base_ms` over `[base_ms/2, base_ms]` using

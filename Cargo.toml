@@ -35,6 +35,8 @@ tokio = { version = "1", default-features = false, features = [
     "signal",
     "process",
 ] }
+# `Stream::poll_next` for genai's chat stream; already in the graph through genai.
+futures-core = { version = "0.3", default-features = false }
 
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
