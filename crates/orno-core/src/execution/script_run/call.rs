@@ -625,6 +625,7 @@ impl CallEnv {
         let input = call.agent_input.as_ref()?;
         policy.pii.as_ref()?;
         Some((|| {
+            check_history_shape(call)?;
             if !input.inspectable {
                 return Err(NodeFailure::PrivacyBlocked);
             }
@@ -656,6 +657,7 @@ impl CallEnv {
         call: &HostCall,
         policy: &ResolvedMiddleware,
     ) -> Result<AdmittedInput, NodeFailure> {
+        check_history_shape(call)?;
         let mut payload = call.payload.clone();
         self.admit_agent_payload(call, &mut payload, policy)?;
         Ok(AdmittedInput {
@@ -664,6 +666,8 @@ impl CallEnv {
         })
     }
 
+    /// Callers run `check_history_shape` first, so a malformed history never
+    /// reaches the privacy steps here.
     fn admit_agent_payload(
         &self,
         call: &HostCall,
@@ -987,7 +991,7 @@ fn portable_payload(payload: &Value) -> Value {
 }
 
 /// The `history` option as chat messages; `null` is an empty history. The
-/// error names the first message that does not parse.
+/// error names the first bad message, never its content.
 fn parse_history(value: &Value) -> Result<Vec<OrnoChatMessage>, String> {
     if value.is_null() {
         return Ok(Vec::new());
@@ -995,14 +999,30 @@ fn parse_history(value: &Value) -> Result<Vec<OrnoChatMessage>, String> {
     let Some(items) = value.as_array() else {
         return Err("`history` must be an array of chat messages".to_string());
     };
+    chat_messages(items)
+        .collect::<Result<_, _>>()
+        .map_err(|index| format!("`history[{index}]` is not a chat message"))
+}
+
+/// Each item parsed lazily as a chat message; `Err` is the item's index alone,
+/// since serde's text quotes the offending content.
+fn chat_messages(items: &[Value]) -> impl Iterator<Item = Result<OrnoChatMessage, usize>> {
     items
         .iter()
         .enumerate()
-        .map(|(index, item)| {
-            OrnoChatMessage::deserialize(item)
-                .map_err(|err| format!("`history[{index}]` is not a chat message: {err}"))
-        })
-        .collect()
+        .map(|(index, item)| OrnoChatMessage::deserialize(item).map_err(|_| index))
+}
+
+/// Runs before any privacy step, so neither a rewrite nor a refused input can
+/// mask a malformed `history` as `privacy_blocked`.
+fn check_history_shape(call: &HostCall) -> Result<(), NodeFailure> {
+    let Some(history) = call.payload.get("history") else {
+        return Ok(());
+    };
+    parse_history(history).map(drop).map_err(|error| {
+        tracing::debug!(node.id = %call.node_id(), "agent call has a malformed history");
+        NodeFailure::ExecutorError { error }
+    })
 }
 
 /// Rejects a `transcript` that is not a list of chat messages. The error never echoes
@@ -1015,15 +1035,11 @@ fn check_transcript(value: &Value) -> Result<(), NodeFailure> {
                     .to_string(),
         });
     };
-    match items
-        .iter()
-        .position(|item| OrnoChatMessage::deserialize(item).is_err())
-    {
-        Some(index) => Err(NodeFailure::ExecutorError {
+    chat_messages(items)
+        .try_for_each(|message| message.map(drop))
+        .map_err(|index| NodeFailure::ExecutorError {
             error: format!("`transcript[{index}]` from the agent executor is not a chat message"),
-        }),
-        None => Ok(()),
-    }
+        })
 }
 
 /// Remove `key` from an object when it holds an array; any other value stays put.
