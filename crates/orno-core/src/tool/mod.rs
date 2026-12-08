@@ -432,8 +432,8 @@ pub trait ToolHandler: Send + Sync {
         self.invoke(inv, args).await
     }
 
-    /// The entry point the agent loop calls. Override it to return images
-    /// with the text; the default returns `invoke_bounded`'s text alone.
+    /// The entry point the agent loop calls; the default is [`Self::invoke`]'s text alone. Override it
+    /// to return images, bounding the text to `model_cap`; the loop validates every returned image.
     async fn invoke_output(
         &self,
         inv: ToolInvocation<'_>,

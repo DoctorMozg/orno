@@ -179,6 +179,31 @@ fn effect_denial(effect: ToolEffect, policy: &AgentPolicy) -> Option<&'static st
 }
 
 impl LoopAgent {
+    /// One invalid image fails the whole call as a recoverable error, so a partial
+    /// image set never reaches the model.
+    fn validate_images(
+        &self,
+        call: &ToolCall<'_>,
+        output: ToolOutput,
+    ) -> Result<ToolOutput, AgentError> {
+        let Some((index, reason)) = output
+            .images
+            .iter()
+            .enumerate()
+            .find_map(|(index, image)| image.validate().err().map(|reason| (index, reason)))
+        else {
+            return Ok(output);
+        };
+        let tool = call.handler.name();
+        tracing::warn!(tool.name = %tool, image.index = index, "tool returned an invalid image");
+        let err = ToolError::Recoverable {
+            name: tool.to_owned(),
+            kind: RecoverableKind::InvalidData,
+            message: format!("tool `{tool}` returned an invalid image at index {index}: {reason}"),
+        };
+        self.recoverable_feedback(call, &err).map(ToolOutput::from)
+    }
+
     fn recoverable_feedback(
         &self,
         call: &ToolCall<'_>,
@@ -509,7 +534,7 @@ impl LoopAgent {
             .invoke_output(inv, args.clone(), call.model_cap)
             .await
         {
-            Ok(output) => Ok(output),
+            Ok(output) => self.validate_images(call, output),
             Err(ToolError::PrivacyBlocked { decision }) => {
                 Err(AgentError::PrivacyBlocked { decision })
             },

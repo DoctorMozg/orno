@@ -1,5 +1,6 @@
 //! Images a handler returns from `invoke_output`: they reach the next request, the transcript
-//! and `after_result` whole, stay out of events, and are refused under `pii`.
+//! and `after_result` whole, stay out of events, and are refused under `pii`; invalid ones
+//! turn the call into a tool error.
 
 use std::sync::{Arc, Mutex};
 
@@ -16,7 +17,9 @@ use crate::error::{AgentError, ToolError};
 use crate::events::{Event, InMemorySink};
 use crate::llm::{ImagePart, OrnoChatMessage, OrnoChatToolCall};
 use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::{Disposition, PiiSettings, PrivacyAction, Recognizer};
+use crate::middleware::privacy::{
+    BlockReason, Disposition, PiiSettings, PrivacyAction, Recognizer,
+};
 use crate::tool::{ToolEffect, ToolHandler, ToolInvocation, ToolOutput};
 
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
@@ -26,10 +29,12 @@ fn png() -> ImagePart {
     ImagePart::base64("image/png", PNG).expect("a 1x1 png is a valid image")
 }
 
-/// Returns its text from `invoke` and the same text plus one PNG from `invoke_output`.
+/// Returns its text from `invoke` and the same text plus `images` (one PNG by default) from
+/// `invoke_output`.
 struct ImageTool {
     text: String,
     effect: ToolEffect,
+    images: Vec<ImagePart>,
 }
 
 impl ImageTool {
@@ -37,6 +42,7 @@ impl ImageTool {
         Self {
             text: text.into(),
             effect: ToolEffect::ReadOnly,
+            images: vec![png()],
         }
     }
 }
@@ -66,7 +72,7 @@ impl ToolHandler for ImageTool {
     ) -> Result<ToolOutput, ToolError> {
         Ok(ToolOutput {
             text: self.text.clone(),
-            images: vec![png()],
+            images: self.images.clone(),
         })
     }
 }
@@ -209,7 +215,10 @@ async fn tool_image_under_pii_blocks_the_run_before_it_is_sent() {
 
     match &out.run.result {
         Err(AgentError::PrivacyBlocked { decision }) => assert!(
-            matches!(decision.disposition, Disposition::Blocked(_)),
+            matches!(
+                decision.disposition,
+                Disposition::Blocked(BlockReason::RequiredType)
+            ),
             "{decision:?}"
         ),
         other => panic!("expected PrivacyBlocked, got {other:?}"),
@@ -234,7 +243,7 @@ async fn tool_image_under_pii_blocks_the_run_before_it_is_sent() {
 #[rstest]
 #[case::text_only_handler(Arc::new(EchoTool::new(ToolEffect::ReadOnly, "echoed")), "echoed")]
 #[case::denied_image_handler(
-    Arc::new(ImageTool { text: SHOT.into(), effect: ToolEffect::Network }),
+    Arc::new(ImageTool { effect: ToolEffect::Network, ..ImageTool::new(SHOT) }),
     "allow_network=false"
 )]
 #[tokio::test]
@@ -266,4 +275,42 @@ async fn tool_call_event_carries_the_text_but_not_the_image() {
         .expect("the image tool call must be recorded");
     assert!(excerpt.contains(SHOT), "{excerpt:?}");
     assert!(!excerpt.contains(PNG), "image data leaked into {excerpt:?}");
+}
+
+// Struct literals, since `ImagePart::base64` refuses both; the valid PNG at index 0 shows the
+// whole call is refused, not just the bad image.
+#[rstest]
+#[case::bmp_media_type(ImagePart { media_type: "image/bmp".into(), data: PNG.into() }, "image/bmp")]
+#[case::empty_data(ImagePart { media_type: "image/png".into(), data: String::new() }, "empty data")]
+#[tokio::test]
+async fn invalid_tool_image_becomes_a_tool_error_and_the_run_continues(
+    #[case] invalid: ImagePart,
+    #[case] reason: &str,
+) {
+    let tool = ImageTool {
+        images: vec![png(), invalid],
+        ..ImageTool::new(SHOT)
+    };
+    let out = run_tool(Arc::new(tool), |_| {}).await;
+
+    let output = out.run.result.as_ref().expect("the run must continue");
+    assert_eq!(output.content, "done");
+    let seen = out.transport.messages_seen();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    let (content, images) = c1_result(&seen[1]);
+    assert!(content.starts_with("error: "), "{content:?}");
+    assert!(content.contains("ImageTool"), "{content:?}");
+    assert!(content.contains("index 1"), "{content:?}");
+    assert!(content.contains(reason), "{content:?}");
+    assert!(
+        !content.contains(SHOT),
+        "the call must not succeed: {content:?}"
+    );
+    assert!(!content.contains(PNG), "image data leaked into {content:?}");
+    assert!(images.is_empty(), "{images:?}");
+    for messages in [out.run.transcript.clone(), out.hooks.results()] {
+        let (other_content, other_images) = c1_result(&messages);
+        assert_eq!(other_content, content);
+        assert!(other_images.is_empty(), "{other_images:?}");
+    }
 }
