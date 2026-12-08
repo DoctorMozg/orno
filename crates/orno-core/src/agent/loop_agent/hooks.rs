@@ -1,16 +1,16 @@
 //! Awaited hooks an embedder attaches to a [`super::LoopAgent`] to see each
 //! model call, assistant turn and tool result before the loop moves on.
 //!
-//! Unlike `EventSink` excerpts, hooks get the whole messages the loop
-//! records, and any hook can stop the run.
+//! `before_dispatch` sees tool arguments as the model sent them and reasoning
+//! verbatim; `after_result` sees each result as the loop records it. Any hook
+//! at any depth can stop the whole run.
 
 use async_trait::async_trait;
 
 use crate::llm::{OrnoChatMessage, OrnoChatToolCall, ReasoningPart};
 
-/// Embedder callbacks awaited inside the agent loop, for the root agent and
-/// every subagent alike. A hook runs without a timeout; returning
-/// [`HookAbort`] ends the run with `AgentError::HookAborted`.
+/// Embedder callbacks awaited without a timeout, for the root agent and every subagent.
+/// A [`HookAbort`] at any depth ends the root run with that hook's `AgentError::HookAborted`.
 #[async_trait]
 pub trait LoopHooks: Send + Sync {
     /// Runs before every paid model request, once its provider copy is ready
@@ -23,8 +23,8 @@ pub trait LoopHooks: Send + Sync {
         Ok(())
     }
 
-    /// Runs once per tool-call turn, before any of its calls runs. An abort
-    /// runs none of them; the transcript closes them as interrupted.
+    /// Runs before a turn's calls, with arguments as the model sent them and reasoning verbatim;
+    /// the transcript records protected arguments and filtered reasoning. An abort runs no call.
     async fn before_dispatch(
         &self,
         _ctx: &HookContext<'_>,
@@ -74,11 +74,13 @@ pub enum LlmCallKind {
 /// An assistant turn that called tools, as the loop received it.
 #[derive(Debug, Clone, Copy)]
 pub struct AssistantTurn<'a> {
-    /// Text the model sent alongside its tool calls.
+    /// Text sent alongside the tool calls, after the response privacy check; history and the
+    /// transcript do not record it.
     pub content: &'a str,
-    /// Every tool call of the turn, in call order.
+    /// Every tool call of the turn, in call order, with arguments as the model sent them; call
+    /// names and ids pass the same privacy check.
     pub calls: &'a [OrnoChatToolCall],
-    /// Provider reasoning, as it is sent back to the model.
+    /// Provider reasoning verbatim, as it is sent back to the model.
     pub reasoning: &'a [ReasoningPart],
 }
 

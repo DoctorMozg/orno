@@ -22,7 +22,7 @@ use crate::agent::{
 use crate::error::{AgentError, ToolError};
 use crate::events::{Event, EventSink, InMemorySink};
 use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall, ReasoningPart};
-use crate::pipeline::OnHistoryOverflow;
+use crate::pipeline::{AgentConfig, OnHistoryOverflow};
 use crate::tool::{SubagentHandler, ToolEffect, ToolHandler, ToolInvocation};
 
 const ABORT_REASON: &str = "spend ledger refused";
@@ -469,18 +469,13 @@ async fn subagent_hooks_carry_depth() {
         text_response("all done"),
     ]);
     let hooks = Arc::new(RecordingHooks::default());
-    let event_sink: Arc<dyn EventSink> = sink;
-    let transport_dyn: Arc<dyn LlmTransport> = transport;
-    let agent: Arc<LoopAgent> = Arc::new_cyclic(|weak: &Weak<LoopAgent>| {
-        let subagent: Arc<dyn ToolHandler> = Arc::new(SubagentHandler::new(
-            "subagent.child".into(),
-            "child".into(),
-            child_agent_config(),
-            weak.clone(),
-            event_sink.clone(),
-        ));
-        agent_with_tools(transport_dyn, event_sink, vec![subagent]).with_hooks(hooks.clone())
-    });
+    let agent = hooked_subagents(
+        transport,
+        sink,
+        hooks.clone(),
+        vec![("child", child_agent_config())],
+        Vec::new(),
+    );
     let mut req = request();
     req.policy.max_iterations = 3;
     req.policy.max_tool_calls = 3;
@@ -505,6 +500,126 @@ async fn subagent_hooks_carry_depth() {
             at(Hook::AfterResult, "greeter", 0),
             at(Hook::BeforeLlmCall, "greeter", 0),
         ],
+    );
+}
+
+/// Parent loop with `hooks` and one `SubagentHandler` per child; the children
+/// run on this same loop, so they share the hooks.
+fn hooked_subagents(
+    transport: Arc<dyn LlmTransport>,
+    sink: Arc<dyn EventSink>,
+    hooks: Arc<RecordingHooks>,
+    children: Vec<(&'static str, AgentConfig)>,
+    extra: Vec<Arc<dyn ToolHandler>>,
+) -> Arc<LoopAgent> {
+    Arc::new_cyclic(|weak: &Weak<LoopAgent>| {
+        let mut tools = extra;
+        for (name, config) in children {
+            tools.push(Arc::new(SubagentHandler::new(
+                format!("subagent.{name}"),
+                name.into(),
+                config,
+                weak.clone(),
+                sink.clone(),
+            )));
+        }
+        agent_with_tools(transport, sink, tools).with_hooks(hooks)
+    })
+}
+
+#[rstest]
+#[case::child(1)]
+#[case::grandchild(2)]
+#[tokio::test]
+async fn subagent_hook_abort_ends_the_root_run(#[case] depth: u32) {
+    // The nth count is shared across depths, so nth == depth aborts the
+    // first model call made at `depth`.
+    let hooks = Arc::new(RecordingHooks::aborting_at(
+        Hook::BeforeLlmCall,
+        depth as usize,
+    ));
+    let mut child = child_agent_config();
+    let mut children = Vec::new();
+    let mut script = vec![tool_calls_response(&[
+        ("c1", "subagent_child", json!({"prompt": "go"})),
+        counted("c2"),
+    ])];
+    if depth == 2 {
+        child.allowed_tools = vec!["subagent.grandchild".into()];
+        child.policy.max_subagent_depth = 1;
+        children.push(("grandchild", child_agent_config()));
+        script.push(tool_calls_response(&[(
+            "g1",
+            "subagent_grandchild",
+            json!({"prompt": "deeper"}),
+        )]));
+    }
+    children.push(("child", child));
+    script.push(text_response("never requested"));
+    let transport = scripted(script);
+    let sink = Arc::new(InMemorySink::new());
+    let counting = Arc::new(CountingTool::default());
+    let agent = hooked_subagents(
+        transport.clone(),
+        sink.clone(),
+        hooks.clone(),
+        children,
+        vec![counting.clone()],
+    );
+    let mut req = request();
+    req.policy.max_iterations = 3;
+    req.policy.max_tool_calls = 3;
+    req.policy.max_subagent_depth = depth;
+    req.allowed_tools = vec!["subagent.child".into(), "CountingTool".into()];
+
+    let run = agent.run("run_test", "n", req).await;
+
+    assert_aborted_by(&run.result, Hook::BeforeLlmCall);
+    assert_eq!(
+        turns(&run.transcript),
+        [
+            "user: say hi".to_string(),
+            "calls: c1, c2".to_string(),
+            format!("result c1: {INTERRUPTED_TOOL_RESULT}"),
+            format!("result c2: {INTERRUPTED_TOOL_RESULT}"),
+        ],
+    );
+    assert_eq!(counting.calls(), 0, "c2 must never run");
+    assert_eq!(
+        transport.prompts_seen().len(),
+        depth as usize,
+        "no model call may follow the abort",
+    );
+    let observed: Vec<(Hook, u32)> = hooks
+        .log()
+        .into_iter()
+        .map(|e| (e.seen.hook(), e.depth))
+        .collect();
+    let (llm, dispatch) = (Hook::BeforeLlmCall, Hook::BeforeDispatch);
+    let expected: &[(Hook, u32)] = match depth {
+        1 => &[(llm, 0), (dispatch, 0), (llm, 1)],
+        2 => &[(llm, 0), (dispatch, 0), (llm, 1), (dispatch, 1), (llm, 2)],
+        _ => unreachable!("no case for depth {depth}"),
+    };
+    assert_eq!(observed, expected);
+    let events = sink.snapshot();
+    let failures: Vec<&str> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            Event::SubagentFailed { error, .. } => Some(error.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), depth as usize, "{failures:?}");
+    assert!(
+        failures.iter().all(|e| e.contains("before_llm_call")),
+        "{failures:?}",
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|env| matches!(env.event, Event::SubagentCompleted { .. })),
+        "no subagent may complete",
     );
 }
 

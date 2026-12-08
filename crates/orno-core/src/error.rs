@@ -289,7 +289,8 @@ pub enum MergeError {
 /// the variants enforced by the strictness contract: `InvalidPolicy`,
 /// `IterationLimitExceeded`, `UnknownToolCalled`, `UnregisteredTool`,
 /// `BudgetExceeded`, `OutputSchemaViolation`, and `ParseFailed`.
-/// `HookAborted` is raised when an embedder's [`crate::agent::LoopHooks`] stops the run.
+/// `HookAborted` is raised when an embedder's [`crate::agent::LoopHooks`] stops the run,
+/// whether the hook fired in this agent or in a subagent at any depth.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum AgentError {
@@ -565,6 +566,12 @@ pub enum ToolError {
         code: crate::events::ToolDenialCode,
         reason: String,
     },
+
+    /// Raised only by `SubagentHandler` when a subagent's hook stopped its run;
+    /// the parent loop re-raises it as [`AgentError::HookAborted`].
+    #[error("hook `{hook}` aborted the agent run: {reason}")]
+    #[non_exhaustive]
+    HookAborted { hook: String, reason: String },
 }
 
 impl ToolError {
