@@ -109,9 +109,10 @@ jobs:
           # umask 077 ensures the files are created with mode 600 — the
           # secrets file is process-private to orno on this runner.
           umask 077
-          # Older master ignores REVIEW_MODE and only accepts the OpenRouter key.
+          # The trusted checkout must advertise provider routing before it can
+          # receive an Anthropic key. Older master only accepts OpenRouter.
           if [[ -n "$ANTHROPIC_API_KEY" ]] &&
-            grep -q '^export const env = .*"REVIEW_MODE"' trusted-master/examples/branch-review/pipeline.js; then
+            grep -Fxq '// orno-self-review-capability: anthropic-routing-v1' trusted-master/examples/branch-review/pipeline.js; then
             if [[ -n "$OPENROUTER_API_KEY" ]]; then
               mode=mixed
             else
@@ -125,12 +126,21 @@ jobs:
           fi
           printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
           echo "Self-review mode: $mode"
+          write_key() {
+            case "$2" in
+              *$'\r'*|*$'\n'*)
+                echo "::error::$1 must contain a single line." >&2
+                return 1
+                ;;
+            esac
+            printf '%s=%s\n' "$1" "$2"
+          }
           {
             if [[ "$mode" != openrouter ]]; then
-              printf 'ANTHROPIC_API_KEY=%s\n' "$ANTHROPIC_API_KEY"
+              write_key ANTHROPIC_API_KEY "$ANTHROPIC_API_KEY"
             fi
             if [[ "$mode" != anthropic ]]; then
-              printf 'OPENROUTER_API_KEY=%s\n' "$OPENROUTER_API_KEY"
+              write_key OPENROUTER_API_KEY "$OPENROUTER_API_KEY"
             fi
           } > "${RUNNER_TEMP}/orno-secrets.env"
           printf '%s\n' "$PR_BODY" > "${RUNNER_TEMP}/pr-body.md"
@@ -159,6 +169,7 @@ jobs:
           args: --max-parallel 16
 
       - name: Cleanup secrets file
+        # The remaining steps read the saved report in pr-head.
         if: always() && steps.bootstrap.outputs.skip != 'true' && steps.empty.outputs.skip != 'true'
         run: rm -f "${RUNNER_TEMP}/orno-secrets.env" "${RUNNER_TEMP}/pr-body.md"
 

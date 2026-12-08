@@ -24,6 +24,7 @@ import { renderReport } from "./lib/report.js";
 export const env = ["PR_REPO", "PR_BASE_SHA", "PR_BODY_FILE", "REVIEW_MODE", "ANTHROPIC_REVIEW_MAX_COST_USD"];
 export const secrets = ["ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"];
 
+// orno-self-review-capability: anthropic-routing-v1
 // Direct Anthropic and OpenRouter list prices on 2026-12-08
 // in USD per million tokens: input, output, and cache reads where set.
 const MODELS = {
@@ -51,8 +52,8 @@ const MAX_QUESTIONS = 8;
 // 30 stated five of six lenses ran into the cap before answering.
 const EXPLORE_TOOL_CALLS = 30;
 const STATED_TOOL_CALLS = 22;
-// Every turn re-sends the whole history and orno counts cached tokens at
-// full weight without a cache-read price, so ~25 turns of a ~130k-token prompt need room for ~3.5M.
+// OpenRouter tiers omit a cache-read price, so cached tokens count at full
+// weight. Claude tiers use the cache-read to input price ratio.
 const EXPLORE_TOKENS = 4000000;
 // Diffs above this are cut so ten agents don't each pay for a huge prompt;
 // the lenses can still Read what the cut leaves out.
@@ -137,12 +138,16 @@ const READ_TOOLS = ["Read", "Grep", "Glob"];
 const lensKey = (lens) => `lens_${lens.replace("-", "_")}`;
 const blindKey = (role, tier) => `blind_${role}_${tier}`;
 
-export function plan(ctx) {
-  const { PR_REPO, REVIEW_MODE, ANTHROPIC_REVIEW_MAX_COST_USD } = ctx.env;
-  if (!Object.hasOwn(ROUTES, REVIEW_MODE)) {
+function reviewRoute(mode) {
+  if (!Object.hasOwn(ROUTES, mode)) {
     throw new Error("Invalid branch review mode. Use openrouter, anthropic, or mixed.");
   }
-  const { tiers, blind } = ROUTES[REVIEW_MODE];
+  return ROUTES[mode];
+}
+
+export function plan(ctx) {
+  const { PR_REPO, REVIEW_MODE, ANTHROPIC_REVIEW_MAX_COST_USD } = ctx.env;
+  const { tiers, blind } = reviewRoute(REVIEW_MODE);
   const maxCost = REVIEW_MODE === "openrouter" ? 5 : Number(ANTHROPIC_REVIEW_MAX_COST_USD);
   if (!Number.isFinite(maxCost) || maxCost <= 0) {
     throw new Error("ANTHROPIC_REVIEW_MAX_COST_USD must be a positive finite number.");
@@ -356,7 +361,7 @@ function capReport(report, verdict) {
 
 export async function run(ctx) {
   const { PR_REPO: REPO, PR_BASE_SHA: BASE, PR_BODY_FILE, REVIEW_MODE } = ctx.env;
-  const { tiers, blind } = ROUTES[REVIEW_MODE];
+  const { tiers, blind } = reviewRoute(REVIEW_MODE);
   const collect = { phase: "Collect" };
   const [diffStep, filesStep, metaStep, taskStep] = await Promise.all([
     ctx.cmd.collect_diff([REPO, BASE, MAX_DIFF_BYTES], { ...collect, label: "diff" }),
@@ -442,7 +447,7 @@ export async function run(ctx) {
   const summary = architecture.ok ? architecture.result.json.summary : lensDone.find((r) => r.ok)?.result.json.summary;
 
   const report = capReport(
-    renderReport({ meta, result, sources, summary, statuses, questionReview: qr, usage }),
+    renderReport({ meta, result, sources, summary, statuses, questionReview: qr, usage, reviewMode: REVIEW_MODE, blindModels: blind }),
     result.verdict,
   );
   const reportPath = `${REPO}/${REPORT_FILE}`;

@@ -135,9 +135,9 @@ PASS         otherwise
 | `haiku` | `claude-haiku-4-5-20251001` | Six lenses and answerer in Anthropic and mixed modes | NONE | 1 / 5 / 0.10 |
 | `sonnet` | `claude-sonnet-4-6` | Questioner and grader in Anthropic and mixed modes, all three blind roles in Anthropic-only mode | HIGH for questioner and grader, MEDIUM for blind reviewers | 3 / 15 / 0.30 |
 
-With an OpenRouter key, the blind wave uses GLM, Gemini and DeepSeek for each role. Anthropic-only mode runs a separate Sonnet session for each blind role, giving all three roles coverage with one model family. If any of those three sessions fails, the verdict becomes `INCOMPLETE` unless a Critical finding already makes it `FAIL`.
+With an OpenRouter key, the blind wave uses GLM, Gemini and DeepSeek for each role. Anthropic-only mode runs a separate Sonnet session for each blind role, giving all three roles coverage with one model family. The report labels the configured blind-review coverage so readers can account for the reduced diversity. If any of those three sessions fails, the verdict becomes `INCOMPLETE` unless a Critical finding already makes it `FAIL`.
 
-DeepSeek explorers run with effort `NONE`. Its thinking mode refuses a tool turn unless the earlier reasoning comes back with it. orno 2.3.0 sends that reasoning back and the dogfood workflow is pinned to it, but `EXPLORER_EFFORT` stays until a run confirms thinking mode works with tools.
+The six lenses and answerer use effort `NONE` in each mode. This keeps DeepSeek's existing tool-turn settings and reserves Claude's thinking budget for the Sonnet design and blind roles.
 
 The list prices in `MODELS` drive Orno's cost estimate. OpenRouter cache reads count at the full input rate. Each explorer gets `max_total_tokens: 4000000`, and there is one call per agent, up to nine command calls and a 2,700-second timeout. Claude routes can reach $5 on large reviews. If the run hits its overall cost cap, Orno can stop before writing a report. A missing required review yields `INCOMPLETE` when consolidation can finish and there are no Critical findings.
 
@@ -196,7 +196,7 @@ For that workload the middleware was a guardrail, not a large saver: it bounds h
 - **PR body via env, then file.** The description goes through an env var into `${RUNNER_TEMP}/pr-body.md` and reaches the pipeline as `PR_BODY_FILE`. It is never interpolated into a shell line.
 - **Provider selection.** With both GitHub secrets, CI selects mixed mode. With only `ANTHROPIC_API_KEY` it selects Anthropic mode, and with only `OPENROUTER_API_KEY` it selects OpenRouter mode. With neither, setup fails.
 - **Data sent to providers.** Setting `ANTHROPIC_API_KEY` enables direct requests to `api.anthropic.com`. Context-aware reviewers can receive the diff, changed-file text, PR description and repository snippets. Blind reviewers receive only the diff. OpenRouter requests go to `openrouter.ai`.
-- **Secrets.** The setup step writes the selected credentials to a mode-600 file in the runner temp directory. Orno gets the file through `--secrets-file` and the workflow removes it immediately after the run. The workflow passes the mode as a non-secret env value. A separate step uses `GH_TOKEN` to post the saved report.
+- **Secrets.** The setup step writes the selected credentials to a mode-600 file in the runner temp directory. Orno gets the file through `--secrets-file` and the workflow removes it immediately after the run. The workflow passes the mode as a non-secret env value. A separate step uses `GH_TOKEN` to post the saved report. This setup assumes people allowed to modify and run workflows in the repository are trusted with access to repository Actions secrets.
 - **Claude cost cap.** Set the GitHub repository variable `ANTHROPIC_REVIEW_MAX_COST_USD` to change the $5 default for Anthropic and mixed runs.
 - **Verdict gate.** A final step reads the report's last line. `PASS` passes. `FAIL`, `INCOMPLETE` and a malformed line fail the check. Re-run the job on `INCOMPLETE`.
 - **Skips.** The job skips with a notice when the pipeline is not on `master` yet (the bootstrap PR that introduces it), and when the PR has no diff against its base.

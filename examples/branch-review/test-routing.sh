@@ -25,7 +25,9 @@ plan mixed | jq -e '
   .budget.max_cost_usd == 5 and
   all(.agents | to_entries[]; if (.key | startswith("blind_"))
     then .value.provider == "openrouter" and (.value.middleware | has("prompt_cache") | not)
-    else .value.provider == "anthropic" and .value.middleware.prompt_cache == {} end)
+    else .value.provider == "anthropic" and .value.middleware.prompt_cache == {} end) and
+  all(.agents | to_entries[] | select(.key | startswith("lens_") or . == "answerer");
+    .value.effort == "NONE")
 ' > /dev/null
 
 # Claude-only mode covers each blind role with one session.
