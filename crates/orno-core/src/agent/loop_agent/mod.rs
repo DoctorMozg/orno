@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use crate::error::{AgentError, LlmError};
 use crate::events::redactor::Keep;
 use crate::events::{EventSink, Redactor};
-use crate::llm::{LlmRequest, LlmTransport, OrnoChatMessage, is_provider_auth_header};
+use crate::llm::{LlmRequest, LlmTransport, OrnoChatMessage, RawBlock, is_provider_auth_header};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, Boundary, Decision, Disposition, Payload};
 use crate::tool::ToolHandler;
@@ -306,14 +306,17 @@ impl LoopAgent {
         message: &mut OrnoChatMessage,
     ) -> Result<(), AgentError> {
         match message {
-            OrnoChatMessage::User { content } | OrnoChatMessage::Assistant { content } => {
+            OrnoChatMessage::User { content } => self.protect_text(middleware, content)?,
+            OrnoChatMessage::Assistant { content, raw } => {
                 self.protect_text(middleware, content)?;
+                self.protect_raw_blocks(middleware, raw)?;
             },
             OrnoChatMessage::ToolResult { call_id, content } => {
                 self.apply_privacy(middleware, Payload::Text(call_id), Boundary::Identity)?;
                 self.protect_text(middleware, content)?;
             },
-            OrnoChatMessage::ToolCalls { calls, .. } => {
+            OrnoChatMessage::ToolCalls { calls, raw, .. } => {
+                self.protect_raw_blocks(middleware, raw)?;
                 for call in calls {
                     for text in [&mut call.call_id, &mut call.fn_name] {
                         self.apply_privacy(middleware, Payload::Text(text), Boundary::Identity)?;
@@ -325,6 +328,22 @@ impl LoopAgent {
                     )?;
                 }
             },
+        }
+        Ok(())
+    }
+
+    /// Raw blocks are provider content of any shape, so they get the tool-argument rules.
+    fn protect_raw_blocks(
+        &self,
+        middleware: &ResolvedMiddleware,
+        raw: &mut [RawBlock],
+    ) -> Result<(), AgentError> {
+        for block in raw {
+            self.apply_privacy(
+                middleware,
+                Payload::Json(&mut block.data),
+                Boundary::Content,
+            )?;
         }
         Ok(())
     }
@@ -428,6 +447,7 @@ pub(crate) mod tests {
     mod hooks;
     mod output_schema;
     mod parse_retry;
+    mod raw_blocks;
     mod streaming;
     mod strictness_effects;
     mod strictness_iteration;

@@ -7,7 +7,7 @@
 
 use async_trait::async_trait;
 
-use crate::llm::{OrnoChatMessage, OrnoChatToolCall, ReasoningPart};
+use crate::llm::{OrnoChatMessage, OrnoChatToolCall, RawBlock, ReasoningPart};
 
 /// Embedder callbacks awaited without a timeout, for the root agent and every subagent.
 /// A [`HookAbort`] at any depth ends the root run with that hook's `AgentError::HookAborted`.
@@ -82,6 +82,9 @@ pub struct AssistantTurn<'a> {
     pub calls: &'a [OrnoChatToolCall],
     /// Provider reasoning verbatim, as it is sent back to the model.
     pub reasoning: &'a [ReasoningPart],
+    /// Provider blocks orno does not model, after the response privacy check, as history and
+    /// the transcript record them.
+    pub raw: &'a [RawBlock],
 }
 
 /// A hook's refusal to let the run go on.

@@ -233,6 +233,30 @@ impl ReasoningPart {
     }
 }
 
+/// A provider content block orno does not model, kept verbatim so the
+/// provider that produced it gets it back on the next turn.
+///
+/// Echo order within an assistant turn is reasoning, raw blocks, text, then
+/// tool calls; the original interleaving is not preserved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawBlock {
+    /// `LlmRequest.provider` of the request that produced the block; only
+    /// requests to this provider carry it back.
+    pub provider: String,
+    /// `LlmRequest.model` of the request that produced the block.
+    pub model: String,
+    /// The block exactly as the provider sent it.
+    pub data: serde_json::Value,
+}
+
+impl RawBlock {
+    /// Bytes this block adds to a request, for context budgeting.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.data.to_string().len()
+    }
+}
+
 /// A tool available for the model to call on this request.
 /// Orno-owned — `genai::Tool` stays behind `GenAiTransport`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,6 +286,9 @@ pub enum OrnoChatMessage {
     Assistant {
         /// The assistant's message text.
         content: String,
+        /// Provider blocks orno does not model that came with this turn.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        raw: Vec<RawBlock>,
     },
     /// An assistant turn whose entire content is tool calls (no text).
     ToolCalls {
@@ -270,6 +297,9 @@ pub enum OrnoChatMessage {
         /// Reasoning the provider returned with these calls, sent back with them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reasoning: Vec<ReasoningPart>,
+        /// Provider blocks orno does not model that came with these calls.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        raw: Vec<RawBlock>,
     },
     /// A tool-execution result sent back to the model.
     ToolResult {
@@ -294,6 +324,7 @@ impl OrnoChatMessage {
     pub fn assistant(content: impl Into<String>) -> Self {
         Self::Assistant {
             content: content.into(),
+            raw: Vec::new(),
         }
     }
 
@@ -309,7 +340,11 @@ impl OrnoChatMessage {
     /// An assistant turn made only of tool calls, with the reasoning that came with them.
     #[must_use]
     pub fn tool_calls(calls: Vec<OrnoChatToolCall>, reasoning: Vec<ReasoningPart>) -> Self {
-        Self::ToolCalls { calls, reasoning }
+        Self::ToolCalls {
+            calls,
+            reasoning,
+            raw: Vec::new(),
+        }
     }
 }
 
@@ -333,6 +368,10 @@ pub struct LlmResponse {
     /// Reasoning that came with `tool_calls`, to send back with them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning: Vec<ReasoningPart>,
+    /// Provider blocks orno does not model, in reply order. Streamed turns
+    /// carry none, since the stream parser skips such blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_blocks: Vec<RawBlock>,
 }
 
 impl LlmResponse {
@@ -551,5 +590,127 @@ mod tests {
         );
         let user = serde_json::to_value(OrnoChatMessage::user("u")).expect("serializes");
         assert_eq!(user, serde_json::json!({"role": "user", "content": "u"}));
+    }
+
+    fn server_tool_use() -> RawBlock {
+        RawBlock {
+            provider: "anthropic".into(),
+            model: "claude-sonnet-4-6".into(),
+            data: serde_json::json!({"type": "server_tool_use", "id": "srvtoolu_1",
+                "name": "web_search", "input": {"query": "q"}}),
+        }
+    }
+
+    fn read_call() -> OrnoChatToolCall {
+        OrnoChatToolCall {
+            call_id: "c1".into(),
+            fn_name: "Read".into(),
+            fn_arguments: serde_json::json!({"path": "a"}),
+        }
+    }
+
+    #[test]
+    fn constructors_without_raw_blocks_keep_the_wire_shape() {
+        let assistant = serde_json::to_value(OrnoChatMessage::assistant("x")).expect("serializes");
+        assert_eq!(
+            assistant,
+            serde_json::json!({"role": "assistant", "content": "x"})
+        );
+        let calls =
+            serde_json::to_value(OrnoChatMessage::tool_calls(vec![read_call()], Vec::new()))
+                .expect("serializes");
+        assert_eq!(
+            calls,
+            serde_json::json!({"role": "tool_calls", "calls": [
+                {"call_id": "c1", "fn_name": "Read", "fn_arguments": {"path": "a"}}
+            ]})
+        );
+    }
+
+    #[test]
+    fn constructors_leave_raw_blocks_empty() {
+        assert!(
+            matches!(OrnoChatMessage::assistant("x"), OrnoChatMessage::Assistant { raw, .. } if raw.is_empty()),
+            "assistant"
+        );
+        assert!(
+            matches!(
+                OrnoChatMessage::tool_calls(vec![read_call()], Vec::new()),
+                OrnoChatMessage::ToolCalls { raw, .. } if raw.is_empty()
+            ),
+            "tool_calls"
+        );
+        assert!(
+            LlmResponse::text("x").raw_blocks.is_empty(),
+            "LlmResponse::text"
+        );
+        assert!(
+            LlmResponse::tool_calls(vec![read_call()])
+                .raw_blocks
+                .is_empty(),
+            "LlmResponse::tool_calls"
+        );
+    }
+
+    #[test]
+    fn history_json_without_raw_parses_with_no_raw_blocks() {
+        let message: OrnoChatMessage =
+            serde_json::from_value(serde_json::json!({"role": "assistant", "content": "x"}))
+                .expect("deserializes");
+
+        assert!(
+            matches!(&message, OrnoChatMessage::Assistant { content, raw } if content == "x" && raw.is_empty()),
+            "{message:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::assistant(serde_json::json!({
+        "role": "assistant", "content": "Found it.",
+        "raw": [serde_json::to_value(server_tool_use()).unwrap()],
+    }))]
+    #[case::tool_calls(serde_json::json!({
+        "role": "tool_calls",
+        "calls": [{"call_id": "c1", "fn_name": "Read", "fn_arguments": {"path": "a"}}],
+        "raw": [serde_json::to_value(server_tool_use()).unwrap()],
+    }))]
+    fn raw_blocks_round_trip(#[case] wire: serde_json::Value) {
+        let message: OrnoChatMessage = serde_json::from_value(wire.clone()).expect("deserializes");
+
+        let raw = match &message {
+            OrnoChatMessage::Assistant { raw, .. } | OrnoChatMessage::ToolCalls { raw, .. } => raw,
+            other => panic!("unexpected variant {other:?}"),
+        };
+        assert_eq!(raw.as_slice(), [server_tool_use()]);
+        assert_eq!(serde_json::to_value(&message).expect("serializes"), wire);
+    }
+
+    #[test]
+    fn raw_block_serializes_its_tag_and_data_verbatim() {
+        assert_eq!(
+            serde_json::to_value(server_tool_use()).expect("serializes"),
+            serde_json::json!({
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-6",
+                "data": {"type": "server_tool_use", "id": "srvtoolu_1",
+                    "name": "web_search", "input": {"query": "q"}},
+            })
+        );
+    }
+
+    #[test]
+    fn response_serializes_raw_blocks_only_when_present() {
+        let plain = serde_json::to_value(LlmResponse::text("x")).expect("serializes");
+        assert!(plain.get("raw_blocks").is_none(), "{plain}");
+
+        let mut response = LlmResponse::text("x");
+        response.raw_blocks = vec![server_tool_use()];
+        let wire = serde_json::to_value(&response).expect("serializes");
+        assert_eq!(
+            wire["raw_blocks"],
+            serde_json::json!([serde_json::to_value(server_tool_use()).unwrap()])
+        );
+        let back: LlmResponse = serde_json::from_value(wire).expect("deserializes");
+        assert_eq!(back.raw_blocks, [server_tool_use()]);
     }
 }
