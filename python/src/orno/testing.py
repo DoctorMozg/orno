@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
 from types import TracebackType
@@ -16,6 +16,11 @@ __all__ = ["FakeLlm", "FakeToolCall", "FakeUsage"]
 
 _LOG = logging.getLogger(__name__)
 _MESSAGES_PATH = "/v1/messages"
+# genai reads usage counts as i32 and turns larger values into 0.
+_INT32_MAX = 2**31 - 1
+_REQUIRED_COUNTS = ("input_tokens", "output_tokens")
+_OPTIONAL_COUNTS = ("cache_creation_input_tokens", "cache_read_input_tokens")
+_CACHE_CREATION_COUNTS = ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")
 
 
 class FakeToolCall(TypedDict):
@@ -102,6 +107,10 @@ class FakeLlm:
         )
 
     async def __aenter__(self) -> Self:
+        if self._server is not None:
+            raise RuntimeError(
+                "FakeLlm is already running; exit its `async with` before entering again"
+            )
         self._server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
         self._port = cast(int, self._server.sockets[0].getsockname()[1])
         _LOG.debug("FakeLlm listening on port %d", self._port)
@@ -141,11 +150,22 @@ class FakeLlm:
     def _usage(usage: FakeUsage | None) -> dict[str, JsonValue]:
         if usage is None:
             return {"input_tokens": 0, "output_tokens": 0}
-        for key in ("input_tokens", "output_tokens"):
-            count = usage.get(key)
-            # bool subclasses int, and True would serialize as a JSON boolean.
-            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-                raise TypeError(f"FakeLlm usage `{key}` must be a non-negative int")
+        fields: Mapping[str, object] = usage
+        for key in _REQUIRED_COUNTS:
+            _check_count(key, fields.get(key))
+        for key in _OPTIONAL_COUNTS:
+            if key in fields:
+                _check_count(key, fields[key])
+        if "cache_creation" in fields:
+            cache_creation = fields["cache_creation"]
+            if not isinstance(cache_creation, dict):
+                raise TypeError(
+                    "FakeLlm usage `cache_creation` must be a dict, "
+                    f"got {cache_creation!r}"
+                )
+            for key in _CACHE_CREATION_COUNTS:
+                if key in cache_creation:
+                    _check_count(f"cache_creation.{key}", cache_creation[key])
         return cast(dict[str, JsonValue], dict(usage))
 
     async def _serve(
@@ -213,6 +233,18 @@ class FakeLlm:
             **reply,
             "stop_sequence": None,
         }
+
+
+def _check_count(name: str, count: object) -> None:
+    # bool subclasses int, and True would serialize as a JSON boolean.
+    if (
+        isinstance(count, bool)
+        or not isinstance(count, int)
+        or not 0 <= count <= _INT32_MAX
+    ):
+        raise TypeError(
+            f"FakeLlm usage `{name}` must be an int in 0..{_INT32_MAX}, got {count!r}"
+        )
 
 
 def _error(kind: str, message: str) -> dict[str, JsonValue]:
