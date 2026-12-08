@@ -375,10 +375,11 @@ impl ToolHandler for SubagentHandler {
                         error: rendered.clone(),
                     })
                     .await;
-                // Effect-based denials are non-terminal: a subagent
-                // failure is fed back to the parent LLM as a
-                // tool-result string. The parent decides whether to
-                // retry, adapt, or give up — orno does not pre-decide.
+                // A hook abort is the embedder stopping the whole run, so it propagates;
+                // any other child failure goes back to the parent model to react to.
+                if let AgentError::HookAborted { hook, reason } = err {
+                    return Err(ToolError::HookAborted { hook, reason });
+                }
                 Ok(format!(
                     "error: subagent `{}` failed: {rendered}",
                     self.child_agent_name,

@@ -15,7 +15,7 @@ use crate::agent::output_schema::{
 use crate::agent::{
     Agent, AgentOutput, AgentRequest, AgentRun, BudgetScope, RESPOND_ACCEPTED_RESULT,
 };
-use crate::error::{AgentError, LlmError};
+use crate::error::{AgentError, LlmError, ToolError};
 use crate::events::failure::NOT_LISTED_REASON;
 use crate::events::redactor::Keep;
 use crate::events::{BudgetKind, Event, LlmFailure, ToolDenialCode};
@@ -124,6 +124,17 @@ fn hook_outcome(
             reason: abort.reason,
         }
     })
+}
+
+/// A subagent's hook abort ends this loop too, keeping the child's hook and reason.
+fn surface_hook_abort(err: AgentError) -> AgentError {
+    match err {
+        AgentError::Tool {
+            source: ToolError::HookAborted { hook, reason },
+            ..
+        } => AgentError::HookAborted { hook, reason },
+        other => other,
+    }
 }
 
 /// Inputs fixed for the whole `run` plus the history that grows with it.
@@ -966,7 +977,7 @@ impl LoopAgent {
                 .invoke_tool(st, tool_name, tool_call, &mut parse_retry_spent)
                 .await;
             st.parse_retry_spent = parse_retry_spent;
-            content?
+            content.map_err(surface_hook_abort)?
         };
 
         self.protect_text(&st.req.middleware, &mut feedback.content)?;
