@@ -23,7 +23,8 @@ import { renderReport } from "./lib/report.js";
 export const env = ["PR_REPO", "PR_BASE_SHA", "PR_BODY_FILE"];
 export const secrets = ["ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"];
 
-// List prices in USD per million tokens: input, output, and cache reads where set.
+// Direct Anthropic and OpenRouter list prices on 2026-12-08
+// in USD per million tokens: input, output, and cache reads where set.
 const MODELS = {
   deepseek: { provider: "openrouter", model: "deepseek/deepseek-v4.1-flash", price: [0.05, 0.48] },
   glm: { provider: "openrouter", model: "z-ai/glm-5.4", price: [1.4, 4.4] },
@@ -32,15 +33,21 @@ const MODELS = {
   sonnet: { provider: "anthropic", model: "claude-sonnet-4-6", price: [3, 15, 0.30] },
 };
 const REVIEW_MODE = file("review-mode.txt").trim();
-const USE_ANTHROPIC = REVIEW_MODE !== "openrouter";
-const TIERS = USE_ANTHROPIC
-  ? { lens: "haiku", answerer: "haiku", questioner: "sonnet" }
-  : { lens: "deepseek", answerer: "deepseek", questioner: "glm" };
-const BLIND_MODELS = REVIEW_MODE === "anthropic" ? ["sonnet"] : ["glm", "gemini", "deepseek"];
+const OPENROUTER_BLIND = ["glm", "gemini", "deepseek"];
+const CLAUDE_TIERS = { lens: "haiku", answerer: "haiku", questioner: "sonnet" };
+const ROUTES = {
+  openrouter: { tiers: { lens: "deepseek", answerer: "deepseek", questioner: "glm" }, blind: OPENROUTER_BLIND },
+  anthropic: { tiers: CLAUDE_TIERS, blind: ["sonnet"] },
+  mixed: { tiers: CLAUDE_TIERS, blind: OPENROUTER_BLIND },
+};
+if (!Object.hasOwn(ROUTES, REVIEW_MODE)) {
+  throw new Error("Invalid branch review mode. Use openrouter, anthropic, or mixed.");
+}
+const { tiers: TIERS, blind: BLIND_MODELS } = ROUTES[REVIEW_MODE];
 // Gemini's MEDIUM wrote about 31k reasoning tokens per blind review.
 const BLIND_EFFORT = { gemini: "LOW" };
-// DeepSeek's thinking mode refuses a tool turn without its earlier reasoning.
-// orno sends it back from 2.3.0 on, the pinned version; NONE stays until a run confirms it.
+// DeepSeek keeps the existing no-thinking setting for repository tool turns.
+// Haiku handles wide exploratory prompts without a thinking-token budget.
 const EXPLORER_EFFORT = { deepseek: "NONE", haiku: "NONE" };
 const MAX_QUESTIONS = 8;
 // Agents that explore the repository. The prompts state a smaller budget than
@@ -103,7 +110,7 @@ for a; do
   echo
 done`;
 
-function agent(tier, { effort, systemPrompt, schema, tools, policy }) {
+function agent(tier, { effort, systemPrompt, schema, tools, policy, cache = false }) {
   const { provider, model, price: [input, output, cacheRead] } = MODELS[tier];
   return {
     provider,
@@ -112,6 +119,7 @@ function agent(tier, { effort, systemPrompt, schema, tools, policy }) {
     system: systemPrompt,
     allowed_tools: tools,
     output_schema: schema,
+    ...(cache && provider === "anthropic" && { middleware: { prompt_cache: {} } }),
     price: {
       input_usd_per_mtok: input,
       output_usd_per_mtok: output,
@@ -134,9 +142,6 @@ const lensKey = (lens) => `lens_${lens.replace("-", "_")}`;
 const blindKey = (role, tier) => `blind_${role}_${tier}`;
 
 export function plan(ctx) {
-  if (!["openrouter", "anthropic", "mixed"].includes(REVIEW_MODE)) {
-    throw new Error("Invalid branch review mode. Use openrouter, anthropic, or mixed.");
-  }
   const { PR_REPO } = ctx.env;
   const agents = {};
   const explorer = {
@@ -154,6 +159,7 @@ export function plan(ctx) {
       schema: schemas.LENS,
       tools: READ_TOOLS,
       policy: explorer,
+      cache: true,
     });
   }
   // Blind reviewers get no tools, so the diff is all they can ever see.
@@ -174,7 +180,7 @@ export function plan(ctx) {
     tools: READ_TOOLS,
     policy: explorer,
   };
-  agents.questioner = agent(TIERS.questioner, { ...questioner, schema: schemas.QUESTIONS });
+  agents.questioner = agent(TIERS.questioner, { ...questioner, schema: schemas.QUESTIONS, cache: true });
   agents.grader = agent(TIERS.questioner, { ...questioner, schema: schemas.GRADES });
   agents.answerer = agent(TIERS.answerer, {
     effort: EXPLORER_EFFORT[TIERS.answerer] ?? "MEDIUM",
@@ -182,6 +188,7 @@ export function plan(ctx) {
     schema: schemas.ANSWERS,
     tools: READ_TOOLS,
     policy: explorer,
+    cache: true,
   });
 
   return {
@@ -205,7 +212,6 @@ export function plan(ctx) {
       // think used it all up and came back empty.
       context_budget: { window_tokens: 160000, completion_reserve: 32000 },
       cache_telemetry: {},
-      ...(USE_ANTHROPIC && { prompt_cache: {} }),
       // Reviewers don't need author email addresses from diffs.
       pii: { recognizers: [{ id: "email", kind: "email", action: "redact" }] },
     },

@@ -124,19 +124,19 @@ PASS         otherwise
 
 ## Models and cost
 
-| Tier | Model | Used for | Effort | Price in / out, USD per Mtok |
+| Tier | Model | Used for | Effort | Price in / out / cache read, USD per Mtok |
 | --- | --- | --- | --- | --- |
-| `deepseek` | `deepseek/deepseek-v4.1-flash` | Six lenses, answerer, one blind family | `NONE` for lenses and answerer, MEDIUM for blind reviewers | 0.05 / 0.48 |
-| `glm` | `z-ai/glm-5.4` | Questioner, grader, one blind family | HIGH for questioner and grader, MEDIUM for blind reviewers | 1.4 / 4.4 |
-| `gemini` | `google/gemini-3.8-flash` | Blind reviewers only | LOW (MEDIUM wrote about 31k reasoning tokens per review) | 0.825 / 4.125 |
-| `haiku` | `claude-haiku-4-5-20251001` | Six lenses and answerer in Anthropic and mixed modes | NONE | 1 / 5 |
-| `sonnet` | `claude-sonnet-4-6` | Questioner and grader in Anthropic and mixed modes, all three blind roles in Anthropic-only mode | HIGH for questioner and grader, MEDIUM for blind reviewers | 3 / 15 |
+| `deepseek` | `deepseek/deepseek-v4.1-flash` | Six lenses, answerer, one blind family | `NONE` for lenses and answerer, MEDIUM for blind reviewers | 0.05 / 0.48 / 0.05 |
+| `glm` | `z-ai/glm-5.4` | Questioner, grader, one blind family | HIGH for questioner and grader, MEDIUM for blind reviewers | 1.4 / 4.4 / 1.4 |
+| `gemini` | `google/gemini-3.8-flash` | Blind reviewers only | LOW (MEDIUM wrote about 31k reasoning tokens per review) | 0.825 / 4.125 / 0.825 |
+| `haiku` | `claude-haiku-4-5-20251001` | Six lenses and answerer in Anthropic and mixed modes | NONE | 1 / 5 / 0.10 |
+| `sonnet` | `claude-sonnet-4-6` | Questioner and grader in Anthropic and mixed modes, all three blind roles in Anthropic-only mode | HIGH for questioner and grader, MEDIUM for blind reviewers | 3 / 15 / 0.30 |
 
-With an OpenRouter key, the blind wave uses GLM, Gemini and DeepSeek for each role. Anthropic-only mode runs a separate Sonnet session for each blind role, giving all three roles coverage with one model family.
+With an OpenRouter key, the blind wave uses GLM, Gemini and DeepSeek for each role. Anthropic-only mode runs a separate Sonnet session for each blind role, giving all three roles coverage with one model family. If any of those three sessions fails, the verdict becomes `INCOMPLETE` unless a Critical finding already makes it `FAIL`.
 
 DeepSeek explorers run with effort `NONE`. Its thinking mode refuses a tool turn unless the earlier reasoning comes back with it. orno 2.3.0 sends that reasoning back and the dogfood workflow is pinned to it, but `EXPLORER_EFFORT` stays until a run confirms thinking mode works with tools.
 
-The list prices in `MODELS` drive Orno's cost estimate. Anthropic cache reads are priced at $0.10 per million tokens for Haiku and $0.30 for Sonnet. OpenRouter cache reads count at the full input rate. Each explorer gets `max_total_tokens: 4000000`. The run cap is $5, with one call per agent, up to nine command calls and a 2,700-second timeout.
+The list prices in `MODELS` drive Orno's cost estimate. OpenRouter cache reads count at the full input rate. Each explorer gets `max_total_tokens: 4000000`. The $5 run cap applies in every mode, with one call per agent, up to nine command calls and a 2,700-second timeout. A run that runs out of budget before completing the required reviews yields `INCOMPLETE` unless a Critical finding already makes it `FAIL`.
 
 ## Middleware
 
@@ -156,7 +156,7 @@ policy: { max_tool_output_bytes: 65536 }
 
 `context_budget` evicts old turns once a request would pass about 128k tokens (window minus reserve). The diff, the changed files and the instructions are protected and always stay. The reserve leaves reasoning models room to think: at 8k, a long think used it up and the reply came back empty. Orno calibrates its token estimate from provider-reported usage and evicts in batches down to three quarters of the input budget, keeping the cut so the provider's cached prefix survives. Details are in the [context fitting](../../docs/reference/middleware.md#context-fitting) section. `pii` redacts email addresses, which diffs often carry, before three providers see them. See [`docs/reference/middleware.md`](../../docs/reference/middleware.md) for each control.
 
-Anthropic and mixed modes also enable `prompt_cache: {}` for Claude's repeated context. See [prompt caching](../../docs/reference/middleware.md#prompt-caching).
+Anthropic and mixed modes enable `prompt_cache: {}` for the Claude lenses, questioner and answerer, whose tool turns can reuse the cache. See [prompt caching](../../docs/reference/middleware.md#prompt-caching).
 
 ### Measured
 
@@ -192,6 +192,7 @@ For that workload the middleware was a guardrail, not a large saver: it bounds h
 - **Parallelism.** `--max-parallel 16`, matching the busiest mode.
 - **PR body via env, then file.** The description goes through an env var into `${RUNNER_TEMP}/pr-body.md` and reaches the pipeline as `PR_BODY_FILE`. It is never interpolated into a shell line.
 - **Provider selection.** With both GitHub secrets, CI selects mixed mode. With only `ANTHROPIC_API_KEY` it selects Anthropic mode, and with only `OPENROUTER_API_KEY` it selects OpenRouter mode. With neither, setup fails.
+- **Data sent to providers.** Setting `ANTHROPIC_API_KEY` enables direct requests to `api.anthropic.com`. Context-aware reviewers can receive the diff, changed-file text, PR description and repository snippets. Blind reviewers receive only the diff. OpenRouter requests go to `openrouter.ai`.
 - **Secrets.** The setup step writes the selected credentials to a mode-600 file in the runner temp directory. Orno gets the file through `--secrets-file` and the workflow removes it after the run. The trusted checkout receives only the mode name. A separate step uses `GH_TOKEN` to post the saved report.
 - **Verdict gate.** A final step reads the report's last line. `PASS` passes. `FAIL`, `INCOMPLETE` and a malformed line fail the check. Re-run the job on `INCOMPLETE`.
 - **Skips.** The job skips with a notice when the pipeline is not on `master` yet (the bootstrap PR that introduces it), and when the PR has no diff against its base.
@@ -208,7 +209,7 @@ For that workload the middleware was a guardrail, not a large saver: it bounds h
 | Question count (8), tool calls per explorer (30 hard cap, 22 stated in the prompts) | `MAX_QUESTIONS`, `EXPLORE_TOOL_CALLS`, `STATED_TOOL_CALLS` in `pipeline.js` |
 | What a reviewer is told | Files under `prompts/` |
 
-Check the three provider plans offline with `bash examples/branch-review/test-routing.sh /path/to/orno`.
+CI checks all three provider plans offline. Run the same check locally with `bash examples/branch-review/test-routing.sh /path/to/orno`.
 
 Prompts are Markdown with `${name}` placeholders, filled by `lib/template.js`. A placeholder with no value throws, so a typo fails the run instead of sending the text `undefined`. Inserted values are not scanned again, so a diff that contains `${...}` reaches the model unchanged. Changing a prompt invalidates existing recordings.
 

@@ -298,6 +298,8 @@ jobs:
           done
       - name: Smoke-test plan
         run: ./target/release/orno plan examples/hello/pipeline.js
+      - name: Verify branch review routing
+        run: bash examples/branch-review/test-routing.sh "$PWD/target/release/orno"
 
   dogfood:
     name: dogfood

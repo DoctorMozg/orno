@@ -24,6 +24,9 @@ name: dogfood-self-review
 #      reviewed checkout. A separate step uses `GH_TOKEN` to post the report.
 #   6. The PR description reaches the pipeline as a file written from an env
 #      var, never interpolated into a shell line.
+#   7. The diff, changed-file text, and PR description can reach
+#      openrouter.ai or api.anthropic.com, according to the selected mode.
+#      Blind reviewers receive only the diff.
 
 on:
   pull_request:
@@ -121,6 +124,7 @@ jobs:
           if [[ -f "$mode_file" ]]; then
             printf '%s\n' "$mode" > "$mode_file"
           fi
+          echo "Self-review mode: $mode"
           # The file's presence also distinguishes master before this change.
           # That version only accepts the OpenRouter key in its secrets file.
           {
@@ -153,6 +157,10 @@ jobs:
           secrets-file: ${{ runner.temp }}/orno-secrets.env
           # Up to 16 calls start together when OpenRouter covers the blind wave.
           args: --max-parallel 16
+
+      - name: Cleanup secrets file
+        if: always() && steps.bootstrap.outputs.skip != 'true' && steps.empty.outputs.skip != 'true'
+        run: rm -f "${RUNNER_TEMP}/orno-secrets.env" "${RUNNER_TEMP}/pr-body.md"
 
       - name: Post review comment
         if: always() && steps.review.outcome != 'skipped' && hashFiles('pr-head/.orno-branch-review.md') != ''
@@ -192,7 +200,3 @@ jobs:
               exit 1
               ;;
           esac
-
-      - name: Cleanup secrets file
-        if: always() && steps.bootstrap.outputs.skip != 'true' && steps.empty.outputs.skip != 'true'
-        run: rm -f "${RUNNER_TEMP}/orno-secrets.env" "${RUNNER_TEMP}/pr-body.md"
