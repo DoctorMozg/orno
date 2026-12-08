@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AgentError;
-use crate::llm::{Effort, EndpointOverride, OrnoChatMessage, Usage};
+use crate::llm::{Effort, EndpointOverride, OrnoChatMessage, StreamObserver, Usage};
 use crate::middleware::ResolvedMiddleware;
 use crate::pipeline::schema::{AgentPolicy, Price};
 
@@ -49,7 +49,7 @@ pub const RESPOND_ACCEPTED_RESULT: &str = "accepted";
 /// `initial_prompt`) are `Arc<str>` / `Option<Arc<str>>` so cloning the
 /// struct per-iteration inside `LoopAgent::run` is a pointer bump rather
 /// than a heap allocation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AgentRequest {
     /// Named reference from the pipeline's `agents:` map. Kept for
     /// diagnostics and subagent-event correlation.
@@ -110,6 +110,35 @@ pub struct AgentRequest {
     /// with [`AgentError::Cancelled`]. A runtime handle, so it is never serialized.
     #[serde(skip)]
     pub cancel: Option<CancelSignal>,
+    /// Receives the raw model text deltas of conversation turns, as trusted as
+    /// [`AgentOutput::content`] and not redacted. Summaries and calls under `pii` never stream.
+    #[serde(skip)]
+    pub stream: Option<Arc<dyn StreamObserver>>,
+}
+
+// Manual so the observer trait needs no `Debug`; it prints as present or absent.
+impl std::fmt::Debug for AgentRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentRequest")
+            .field("agent_name", &self.agent_name)
+            .field("initial_prompt", &self.initial_prompt)
+            .field("history", &self.history)
+            .field("system", &self.system)
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .field("policy", &self.policy)
+            .field("middleware", &self.middleware)
+            .field("allowed_tools", &self.allowed_tools)
+            .field("depth", &self.depth)
+            .field("parent_budget", &self.parent_budget)
+            .field("output_schema", &self.output_schema)
+            .field("endpoint", &self.endpoint)
+            .field("price", &self.price)
+            .field("cancel", &self.cancel)
+            .field("stream", &self.stream.is_some())
+            .finish()
+    }
 }
 
 /// Successful agent-loop output. Returns the LLM's terminal text

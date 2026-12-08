@@ -131,6 +131,8 @@ impl NodeExecutor for AgentExecutor {
             price,
             // Script runs keep SIGINT and per-call timeouts; only embedders cancel this way.
             cancel: None,
+            // Scripts get the finished result; only embedders stream.
+            stream: None,
         };
 
         let run = self.agent.run(run_id, node_id, agent_req).await;

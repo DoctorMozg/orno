@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use tracing::{info, instrument, warn};
+use tracing::{debug, info, instrument, warn};
 
 use crate::agent::cancel::unless_cancelled;
 use crate::agent::output_schema::{
@@ -21,7 +21,9 @@ use crate::error::{AgentError, LlmError, ToolError};
 use crate::events::failure::NOT_LISTED_REASON;
 use crate::events::redactor::Keep;
 use crate::events::{BudgetKind, Event, LlmFailure, ToolDenialCode};
-use crate::llm::{LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall};
+use crate::llm::{
+    LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall, PreparedCompletion,
+};
 use crate::middleware::budget::{self, ContextBudgetError, ContextFit};
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::middleware::{ResolvedMiddleware, compress};
@@ -729,14 +731,7 @@ impl LoopAgent {
         self.hook_before_llm_call(st, kind).await?;
         let prompt_excerpt = self.prompt_excerpt(req, &llm_req)?;
         let system_excerpt = llm_req.system.as_deref().map(|s| self.excerpt_for_wire(s));
-        let transport = &self.config.transport;
-        let completion = if req.middleware.pii.is_some() {
-            transport
-                .prepare_protected(llm_req, &req.middleware)
-                .await?
-        } else {
-            transport.complete(llm_req)
-        };
+        let completion = self.prepare_completion(st, llm_req, kind).await?;
         self.config
             .sink
             .record(Event::LlmRequestStarted {
@@ -781,6 +776,30 @@ impl LoopAgent {
         charged?;
         reject_empty_reply(kind, &response)?;
         Ok(response)
+    }
+
+    /// Starts the model call; a turn streams to the request's observer unless `pii` is set.
+    async fn prepare_completion<'a>(
+        &'a self,
+        st: &'a RunState<'_>,
+        llm_req: LlmRequest,
+        kind: RequestKind,
+    ) -> Result<PreparedCompletion<'a>, AgentError> {
+        let req = st.req;
+        let transport = &self.config.transport;
+        if req.middleware.pii.is_some() {
+            if req.stream.is_some() && matches!(kind, RequestKind::Turn { .. }) {
+                // Redaction works on whole replies, so it cannot span stream chunks.
+                debug!(node.id = %st.node_id, "pii middleware set, not streaming the turn");
+            }
+            return transport.prepare_protected(llm_req, &req.middleware).await;
+        }
+        Ok(match (&req.stream, kind) {
+            (Some(observer), RequestKind::Turn { .. }) => {
+                transport.stream(llm_req, observer.as_ref())
+            },
+            _ => transport.complete(llm_req),
+        })
     }
 
     /// A seeded run sends its prompt inside `messages`; the excerpt still
