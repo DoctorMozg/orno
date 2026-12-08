@@ -107,7 +107,7 @@ interface ChatToolCall {
 type ChatMessage =
   | { role: "user"; content: string }
   | { role: "assistant"; content: string }
-  /** Each call needs its `tool_result` right after; `reasoning` is the provider's, sent back as is. */
+  /** Each call needs its `tool_result` right after; `reasoning` is the provider's, and the parts privacy rules and secret redaction keep go back as is. */
   | { role: "tool_calls"; calls: ChatToolCall[]; reasoning?: unknown[] }
   | { role: "tool_result"; call_id: string; content: string };
 
@@ -194,8 +194,11 @@ interface AgentResult {
   state: Record<string, unknown>;
   usage: TokenUsage;
   finish_reason: string | null;
-  /** The messages this call added, starting with its prompt; pass it as `history` to continue. */
-  transcript: ChatMessage[];
+  /**
+   * The messages this call added, starting with its prompt; pass it as `history` to continue.
+   * Absent from custom executors and from recordings made before transcripts existed.
+   */
+  transcript?: ChatMessage[];
 }
 
 /**
