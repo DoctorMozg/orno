@@ -252,6 +252,41 @@ def is_reported_usage(value: object) -> TypeGuard[ReportedUsage]:
     return True
 
 
+class UserMessage(TypedDict):
+    role: Literal["user"]
+    content: str
+
+
+class AssistantMessage(TypedDict):
+    role: Literal["assistant"]
+    content: str
+
+
+class ChatToolCall(TypedDict):
+    call_id: str
+    fn_name: str
+    fn_arguments: JsonValue
+
+
+class ToolCallsMessage(TypedDict):
+    """Each call needs its tool_result right after; reasoning is the provider's."""
+
+    role: Literal["tool_calls"]
+    calls: list[ChatToolCall]
+    reasoning: NotRequired[list[JsonValue]]
+
+
+class ToolResultMessage(TypedDict):
+    role: Literal["tool_result"]
+    call_id: str
+    content: str
+
+
+ChatMessage: TypeAlias = (
+    UserMessage | AssistantMessage | ToolCallsMessage | ToolResultMessage
+)
+
+
 @dataclass(frozen=True, slots=True)
 class AgentResult:
     text: str
@@ -259,6 +294,8 @@ class AgentResult:
     state: Mapping[str, JsonValue]
     usage: TokenUsage
     finish_reason: str | None
+    # The messages this call added; empty when the executor or recording has none.
+    transcript: tuple[ChatMessage, ...]
 
 
 @dataclass(frozen=True, slots=True)

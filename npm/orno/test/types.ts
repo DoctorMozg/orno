@@ -1,7 +1,7 @@
 import {
-  EVENT_TYPES, isEvent, isReportedUsage, OrnoError, run, type BudgetKind, type EventEnvelope,
-  type EventType, type KnownEvent, type MiddlewareConfig, type ReportedUsage, type ToolDenialCode,
-  type Plan, type PlanContext, type PlanSpec, type RunContext,
+  EVENT_TYPES, isEvent, isReportedUsage, OrnoError, run, type BudgetKind, type ChatMessage,
+  type EventEnvelope, type EventType, type KnownEvent, type MiddlewareConfig, type ReportedUsage,
+  type ToolDenialCode, type Plan, type PlanContext, type PlanSpec, type RunContext,
 } from "@doctormozg/orno";
 
 const result = await run(
@@ -98,6 +98,27 @@ const middlewarePlan = () => ({
     },
   },
 }) satisfies PlanSpec;
+
+void run(middlewarePlan, async (ctx) => {
+  const first = await ctx.agent.review("Read notes.txt");
+  const second = await ctx.agent.review("", { history: first.transcript ?? [] });
+  const history: ChatMessage[] = [
+    { role: "user", content: "Read notes.txt" },
+    {
+      role: "tool_calls",
+      calls: [{ call_id: "c1", fn_name: "Read", fn_arguments: { path: "notes.txt" } }],
+      reasoning: [{ type: "thinking" }],
+    },
+    { role: "tool_result", call_id: "c1", content: "ship on Friday" },
+    { role: "assistant", content: second.text },
+  ];
+  const third = await ctx.agent.review("and then?", {
+    history: [...history, ...(second.transcript ?? [])],
+  });
+  // @ts-expect-error A chat message role is user, assistant, tool_calls or tool_result.
+  await ctx.agent.review("x", { history: [{ role: "system", content: "x" }] });
+  return third.text;
+});
 
 void run(middlewarePlan, async (ctx) => {
   const review = await ctx.agent.review("Summarize findings", { input: { title: "Example" } });
