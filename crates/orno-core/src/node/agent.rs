@@ -16,7 +16,7 @@ use tracing::instrument;
 use crate::agent::{Agent, AgentOutput, AgentRequest, LoopAgent, LoopAgentConfig};
 use crate::error::{AgentError, NodeError};
 use crate::events::EventSink;
-use crate::llm::LlmTransport;
+use crate::llm::{LlmTransport, OrnoChatMessage};
 use crate::middleware::ResolvedMiddleware;
 
 use super::{AgentNodeRequest, NodeExecutor, NodeRequest, NodeResponse};
@@ -95,6 +95,7 @@ impl NodeExecutor for AgentExecutor {
         let AgentNodeRequest {
             agent,
             initial_prompt,
+            history,
             system,
             provider,
             model,
@@ -111,7 +112,7 @@ impl NodeExecutor for AgentExecutor {
             middleware: self.middleware.get(&agent).cloned().unwrap_or_default(),
             agent_name: agent,
             initial_prompt: Arc::from(initial_prompt),
-            history: Vec::new(),
+            history,
             system: system.map(Arc::from),
             provider: Arc::from(provider),
             model: Arc::from(model),
@@ -130,16 +131,14 @@ impl NodeExecutor for AgentExecutor {
             price,
         };
 
-        let output = self
-            .agent
-            .run(run_id, node_id, agent_req)
-            .await
+        let run = self.agent.run(run_id, node_id, agent_req).await;
+        let output = run
             .result
             .map_err(|err| agent_error_to_node(node_id, err))?;
 
         Ok(NodeResponse {
             node_id: node_id.to_string(),
-            output: agent_output_to_json(&output),
+            output: agent_output_to_json(&output, &run.transcript),
         })
     }
 }
@@ -158,8 +157,8 @@ fn agent_error_to_node(id: &str, err: AgentError) -> NodeError {
 /// validated `output_schema` answer. `state` and `json` are only present
 /// when the agent produced them so other pipelines see no shape change.
 /// `usage` is the last turn's; `total_usage` is the whole call including
-/// subagents.
-fn agent_output_to_json(out: &AgentOutput) -> serde_json::Value {
+/// subagents. `transcript` is always present so a script can chain it.
+fn agent_output_to_json(out: &AgentOutput, transcript: &[OrnoChatMessage]) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
     obj.insert("output".to_string(), json!(out.content));
     if let Some(state) = &out.state {
@@ -177,6 +176,7 @@ fn agent_output_to_json(out: &AgentOutput) -> serde_json::Value {
     if let Some(cost) = out.total_cost_usd {
         obj.insert("cost_usd".to_string(), json!(cost));
     }
+    obj.insert("transcript".to_string(), json!(transcript));
     serde_json::Value::Object(obj)
 }
 
@@ -186,7 +186,7 @@ mod tests {
     use crate::agent::{Agent, AgentOutput, AgentRequest, AgentRun};
     use crate::error::AgentError;
     use crate::events::InMemorySink;
-    use crate::llm::{DummyTransport, Usage};
+    use crate::llm::{DummyTransport, OrnoChatMessage, OrnoChatToolCall, Usage};
     use crate::pipeline::{AgentPolicy, OnHistoryOverflow, OnParseError};
 
     /// Hand-rolled fake `Agent` for adapter tests. Returns a preset
@@ -194,35 +194,70 @@ mod tests {
     /// branches without pulling in a transport.
     struct FakeAgent {
         result: std::sync::Mutex<Option<Result<AgentOutput, AgentError>>>,
+        transcript: Vec<OrnoChatMessage>,
+        /// The `history` of the request it was run with.
+        seen_history: std::sync::Mutex<Option<Vec<OrnoChatMessage>>>,
     }
 
     impl FakeAgent {
         fn ok(out: AgentOutput) -> Arc<Self> {
+            Self::with_transcript(out, Vec::new())
+        }
+
+        fn with_transcript(out: AgentOutput, transcript: Vec<OrnoChatMessage>) -> Arc<Self> {
             Arc::new(Self {
                 result: std::sync::Mutex::new(Some(Ok(out))),
+                transcript,
+                seen_history: std::sync::Mutex::new(None),
             })
         }
 
         fn err(err: AgentError) -> Arc<Self> {
             Arc::new(Self {
                 result: std::sync::Mutex::new(Some(Err(err))),
+                transcript: Vec::new(),
+                seen_history: std::sync::Mutex::new(None),
             })
         }
     }
 
     #[async_trait]
     impl Agent for FakeAgent {
-        async fn run(&self, _run_id: &str, _node_id: &str, _req: AgentRequest) -> AgentRun {
+        async fn run(&self, _run_id: &str, _node_id: &str, req: AgentRequest) -> AgentRun {
             let result = self
                 .result
                 .lock()
                 .unwrap()
                 .take()
                 .expect("FakeAgent called more than once");
+            *self.seen_history.lock().unwrap() = Some(req.history);
             AgentRun {
-                transcript: Vec::new(),
+                transcript: self.transcript.clone(),
                 result,
             }
+        }
+    }
+
+    fn text_output(content: &str) -> AgentOutput {
+        AgentOutput {
+            content: content.into(),
+            finish_reason: Some("stop".into()),
+            usage: None,
+            iterations: 0,
+            total_tokens: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            total_cost_usd: None,
+            state: None,
+            json: None,
+        }
+    }
+
+    fn read_call(call_id: &str) -> OrnoChatToolCall {
+        OrnoChatToolCall {
+            call_id: call_id.into(),
+            fn_name: "Read".into(),
+            fn_arguments: json!({ "path": "a.txt" }),
         }
     }
 
@@ -252,6 +287,7 @@ mod tests {
         NodeRequest::Agent(Box::new(AgentNodeRequest {
             agent: "greeter".into(),
             initial_prompt: "say hi".into(),
+            history: Vec::new(),
             system: None,
             provider: "openai".into(),
             model: "gpt-5".into(),
@@ -361,6 +397,69 @@ mod tests {
         assert_eq!(resp.output["json"], answer);
         assert_eq!(resp.output["json"]["score"], 3);
         assert_eq!(resp.output["output"], answer.to_string());
+    }
+
+    #[rstest::rstest]
+    #[case::empty(Vec::new(), serde_json::Value::Null)]
+    #[case::tool_turn(
+        vec![
+            OrnoChatMessage::user("say hi"),
+            OrnoChatMessage::tool_calls(vec![read_call("c1")], Vec::new()),
+            OrnoChatMessage::tool_result("c1", "file text"),
+            OrnoChatMessage::assistant("hello"),
+        ],
+        json!({ "role": "user", "content": "say hi" }),
+    )]
+    #[tokio::test]
+    async fn wraps_the_transcript_as_role_tagged_messages(
+        #[case] transcript: Vec<OrnoChatMessage>,
+        #[case] head: serde_json::Value,
+    ) {
+        let expected = serde_json::to_value(&transcript).expect("transcript serializes");
+        let exec =
+            AgentExecutor::from_agent(FakeAgent::with_transcript(text_output("hello"), transcript));
+
+        let resp = exec
+            .execute("run_test", "n", agent_node_request())
+            .await
+            .expect("adapter must forward the transcript");
+
+        // Present on every success, empty or not, so scripts can always chain it.
+        assert_eq!(resp.output["transcript"], expected);
+        assert_eq!(resp.output["transcript"][0], head);
+    }
+
+    #[tokio::test]
+    async fn passes_history_through_to_the_agent_request() {
+        let history = vec![
+            OrnoChatMessage::user("earlier"),
+            OrnoChatMessage::tool_calls(vec![read_call("c1")], Vec::new()),
+            OrnoChatMessage::tool_result("c1", "file text"),
+            OrnoChatMessage::assistant("noted"),
+        ];
+        let expected = serde_json::to_value(&history).expect("history serializes");
+        let fake = FakeAgent::ok(text_output("hello"));
+        let exec = AgentExecutor::from_agent(fake.clone());
+        let NodeRequest::Agent(node) = agent_node_request() else {
+            unreachable!("agent_node_request builds an agent request");
+        };
+        let node = *node;
+        let req = NodeRequest::Agent(Box::new(node.with_history(history)));
+
+        exec.execute("run_test", "n", req)
+            .await
+            .expect("adapter must run the agent");
+
+        let seen = fake
+            .seen_history
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the agent ran");
+        assert_eq!(
+            serde_json::to_value(&seen).expect("history serializes"),
+            expected
+        );
     }
 
     #[tokio::test]

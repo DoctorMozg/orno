@@ -384,6 +384,137 @@ fn secret_values_are_redacted_from_the_output() {
     assert!(stdout.contains("***"), "{stdout}");
 }
 
+/// `orno` answering LLM calls from `replies`, a JSON array of `LlmResponse`s
+/// served in order; the file is written into `dir`.
+fn orno_with_scripted_transport(dir: &std::path::Path, replies: &Value) -> Command {
+    require_test_transport();
+    let tape = dir.join("responses.json");
+    std::fs::write(&tape, replies.to_string()).expect("write scripted replies");
+    let mut cmd = orno();
+    cmd.env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+        .env("ORNO_TEST_SCRIPTED_TAPE", tape);
+    cmd
+}
+
+/// A script with one agent `greeter` that may `Read` inside `dir`, written
+/// to `dir/pipeline.js`.
+fn reader_script(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+    let root = Value::from(dir.to_str().expect("utf8 dir")).to_string();
+    let source = format!(
+        r#"
+export const secrets = ["TOKEN"];
+import {{ secret }} from "orno";
+export function plan() {{
+  return {{
+    budget: {{ max_agent_calls: 4, max_cmd_calls: 8, timeout_secs: 60 }},
+    agents: {{ greeter: {{
+      model: "m", provider: "openai", allowed_tools: ["Read"],
+      policy: {{ max_iterations: 2, max_total_tokens: 1000, max_tool_calls: 1,
+        max_subagent_depth: 0, allow_mutations: false, allow_network: false,
+        on_parse_error: "fail", roots: [{root}] }},
+    }} }},
+    commands: {{ show: {{ argv: ["true"], env: {{ TOKEN: secret("TOKEN") }} }} }},
+  }};
+}}
+export async function run(ctx) {{ {body} }}
+"#
+    );
+    let path = dir.join("pipeline.js");
+    std::fs::write(&path, source).expect("write script");
+    path
+}
+
+#[test]
+fn a_second_call_continues_the_first_through_its_transcript() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = reader_script(
+        dir.path(),
+        "const r1 = await ctx.agent.greeter(\"hello\");\n\
+         const r2 = await ctx.agent.greeter(\"and then?\", { history: r1.transcript });\n\
+         return { first: r1.text, second: r2.text, head: r1.transcript[0] };",
+    );
+    let replies = serde_json::json!([
+        { "content": "first", "finish_reason": "stop" },
+        { "content": "second", "finish_reason": "stop" },
+    ]);
+
+    let output = orno_with_scripted_transport(dir.path(), &replies)
+        .args(["run", path.to_str().expect("utf8 path")])
+        .env("TOKEN", "placeholder-token")
+        .output()
+        .expect("run");
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(output.status.success(), "{stdout}");
+    let events = envelopes(&output.stdout);
+    let second = events
+        .iter()
+        .map(|e| &e["event"])
+        .find(|e| e["type"] == "node_finished" && e["node_id"] == "greeter#2")
+        .expect("greeter#2 finished");
+    assert_eq!(second["ok"], true, "{second}");
+    let end = last_event(&events);
+    assert_eq!(end["ok"], true, "{end}");
+    assert_eq!(end["output"]["first"], "first");
+    assert_eq!(end["output"]["second"], "second");
+    assert_eq!(
+        end["output"]["head"],
+        serde_json::json!({ "role": "user", "content": "hello" })
+    );
+}
+
+#[test]
+fn a_secret_read_by_a_tool_is_redacted_in_the_transcript() {
+    let secret = "hunter2-hunter2";
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("note.txt"), format!("token={secret}\n")).expect("write note");
+    let path = reader_script(
+        dir.path(),
+        // Checked inside the script: the run output is redacted again at run end.
+        "const { transcript } = await ctx.agent.greeter(\"read note.txt\");\n\
+         const leaked = transcript.some(m => JSON.stringify(m).includes(\"hunter2-hunter2\"));\n\
+         return { transcript, leaked };",
+    );
+    let replies = serde_json::json!([
+        { "content": "", "finish_reason": "tool_calls", "tool_calls": [
+            { "call_id": "c1", "fn_name": "Read", "fn_arguments": { "path": "note.txt" } },
+        ] },
+        { "content": "done", "finish_reason": "stop" },
+    ]);
+
+    let output = orno_with_scripted_transport(dir.path(), &replies)
+        .args(["run", path.to_str().expect("utf8 path")])
+        .env("TOKEN", secret)
+        .output()
+        .expect("run");
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(output.status.success(), "{stdout}");
+    let events = envelopes(&output.stdout);
+    let end = last_event(&events);
+    assert_eq!(end["ok"], true, "{end}");
+    assert_eq!(
+        end["output"]["leaked"], false,
+        "the script saw the raw secret in the transcript"
+    );
+    let transcript = end["output"]["transcript"]
+        .as_array()
+        .expect("the transcript is a list");
+    assert!(
+        transcript.iter().all(|m| !m.to_string().contains(secret)),
+        "{transcript:?}"
+    );
+    let result = transcript
+        .iter()
+        .find(|m| m["role"] == "tool_result" && m["call_id"] == "c1")
+        .expect("the Read result is in the transcript");
+    let content = result["content"].as_str().expect("content");
+    assert!(
+        !content.contains(secret) && content.contains("***"),
+        "{content}"
+    );
+}
+
 #[test]
 fn fanned_out_commands_overlap_unless_max_parallel_is_one() {
     let (_dir, path) = script_file(

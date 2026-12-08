@@ -11,7 +11,7 @@ use crate::llm::{LlmRequest, LlmResponse, LlmTransport, Usage};
 use crate::node::agent::AgentExecutor;
 use crate::node::shell::ShellExecutor;
 use crate::node::{NodeExecutor, NodeRequest, NodeResponse};
-use crate::script::ScriptLimits;
+use crate::script::{CallRequest, ExternalReply, ScriptLimits};
 use crate::tool::SubagentHandler;
 use crate::util::read_tape;
 
@@ -41,6 +41,12 @@ impl FakeTransport {
     pub(super) fn prompts(&self) -> Vec<String> {
         let seen = self.seen.lock().expect("lock");
         seen.iter().map(|r| r.prompt.to_string()).collect()
+    }
+
+    /// The `messages` of every request, as JSON.
+    pub(super) fn messages(&self) -> Vec<Value> {
+        let seen = self.seen.lock().expect("lock");
+        seen.iter().map(|r| json!(r.messages.as_slice())).collect()
     }
 
     fn systems(&self) -> Vec<Option<String>> {
@@ -982,4 +988,360 @@ async fn shared_exception_uses_pipeline_policy_or_metadata_only() {
         assert!(!rendered.contains(FIELD_CANARY), "{rendered}");
         assert!(!rendered.contains("privateContact"), "{rendered}");
     }
+}
+
+const HISTORY_JS: &str =
+    r#"[{ role: "user", content: "earlier" }, { role: "assistant", content: "noted" }]"#;
+
+/// Keeps every agent request it is handed and answers `visible answer`.
+#[derive(Default)]
+struct CapturingAgent {
+    requests: Mutex<Vec<crate::node::AgentNodeRequest>>,
+}
+
+#[async_trait::async_trait]
+impl NodeExecutor for CapturingAgent {
+    async fn execute(
+        &self,
+        _run_id: &str,
+        id: &str,
+        req: NodeRequest,
+    ) -> Result<NodeResponse, NodeError> {
+        let NodeRequest::Agent(request) = req else {
+            panic!("expected an agent request");
+        };
+        self.requests.lock().expect("lock").push(*request);
+        Ok(NodeResponse {
+            node_id: id.to_string(),
+            output: json!({
+                "output": "visible answer",
+                "finish_reason": "stop",
+                "total_usage": { "input_tokens": 0, "output_tokens": 0 },
+            }),
+        })
+    }
+}
+
+#[tokio::test]
+async fn history_from_the_script_reaches_the_agent_executor() {
+    let s = script(
+        &spec_json(&budget(4, 30)),
+        &format!(
+            "await ctx.agent.lens(\"go on\", {{ history: {HISTORY_JS} }});\n\
+             await ctx.agent.lens(\"fresh\");\n\
+             return 1;"
+        ),
+    );
+    let agent = Arc::new(CapturingAgent::default());
+    let setup = TapeSetup {
+        agent_executor: Some(agent.clone()),
+        ..TapeSetup::default()
+    };
+
+    let done = run_script_with(&s, FakeTransport::echo(), 1, setup).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    let requests = agent.requests.lock().expect("lock");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].initial_prompt, "go on");
+    assert_eq!(
+        json!(requests[0].history),
+        json!([
+            { "role": "user", "content": "earlier" },
+            { "role": "assistant", "content": "noted" },
+        ])
+    );
+    assert!(requests[1].history.is_empty(), "{:?}", requests[1].history);
+}
+
+#[tokio::test]
+async fn history_text_is_redacted_before_the_agent_executor() {
+    let mut spec = spec_json(&budget(1, 30));
+    spec["middleware"]["pii"] = email_pii("redact");
+    let s = script(
+        &spec,
+        r#"return (await ctx.agent.lens("go on", { history: [
+            { role: "user", content: "mail a@b.com" },
+            { role: "assistant", content: "ok" },
+        ] })).text;"#,
+    );
+    let agent = Arc::new(CapturingAgent::default());
+    let setup = TapeSetup {
+        agent_executor: Some(agent.clone()),
+        ..TapeSetup::default()
+    };
+
+    let done = run_script_with(&s, FakeTransport::echo(), 1, setup).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    let requests = agent.requests.lock().expect("lock");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        json!(requests[0].history),
+        json!([
+            { "role": "user", "content": "mail [REDACTED:EMAIL]" },
+            { "role": "assistant", "content": "ok" },
+        ])
+    );
+    assert!(!json!(done.events).to_string().contains("a@b.com"));
+}
+
+#[tokio::test]
+async fn a_field_rule_that_breaks_history_shape_blocks_the_call() {
+    let mut spec = spec_json(&budget(1, 30));
+    spec["agents"]["lens"]["middleware"]["pii"]["fields"] = json!([
+        { "id": "history-role", "pointer": "/history/0/role", "action": "redact" }
+    ]);
+    let s = script(
+        &spec,
+        &format!(
+            "try {{\n\
+                 await ctx.agent.lens(\"go on\", {{ history: {HISTORY_JS} }});\n\
+                 return \"dispatched\";\n\
+             }} catch (error) {{\n\
+                 return [error.name, error.kind];\n\
+             }}"
+        ),
+    );
+    let agent = Arc::new(CapturingAgent::default());
+    let setup = TapeSetup {
+        agent_executor: Some(agent.clone()),
+        ..TapeSetup::default()
+    };
+
+    let done = run_script_with(&s, FakeTransport::echo(), 1, setup).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    assert_eq!(
+        done.outcome.output,
+        Some(json!(["OrnoError", "privacy_blocked"]))
+    );
+    assert!(
+        agent.requests.lock().expect("lock").is_empty(),
+        "a history with a redacted role reached the executor"
+    );
+}
+
+async fn recorded_request_hash(body: &str) -> String {
+    let s = script(&spec_json(&budget(1, 30)), body);
+    let recording = s.dir.path().join("hash.ndjson");
+    let setup = TapeSetup {
+        record_to: Some(recording.clone()),
+        ..TapeSetup::default()
+    };
+    let done = run_script_with(&s, FakeTransport::echo(), 1, setup).await;
+    assert!(done.outcome.ok, "{body}: {:?}", done.outcome);
+    let entry = read_tape::<Value>(&recording)
+        .expect("read recording")
+        .into_iter()
+        .find(|line| line["type"] == "call")
+        .expect("recorded agent call");
+    entry["request_hash"]
+        .as_str()
+        .expect("request hash")
+        .to_string()
+}
+
+#[tokio::test]
+async fn history_is_part_of_the_request_hash() {
+    let plain = recorded_request_hash("return (await ctx.agent.lens(\"go on\")).text;").await;
+    let seeded = recorded_request_hash(&format!(
+        "return (await ctx.agent.lens(\"go on\", {{ history: {HISTORY_JS} }})).text;"
+    ))
+    .await;
+    let other = recorded_request_hash(&format!(
+        "return (await ctx.agent.lens(\"go on\", {{ history: {} }})).text;",
+        HISTORY_JS.replace("noted", "changed")
+    ))
+    .await;
+
+    assert_ne!(plain, seeded, "history must change the request hash");
+    assert_ne!(seeded, other, "a changed history is a different request");
+}
+
+/// Send one agent call the way the SDK bridge does, skipping the prelude,
+/// and return the reply the caller gets.
+async fn sdk_agent_call(s: &Script, agent: Arc<CapturingAgent>, payload: Value) -> ExternalReply {
+    let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
+    let setup = TapeSetup {
+        agent_executor: Some(agent),
+        ..TapeSetup::default()
+    };
+    let registry = test_registry(FakeTransport::echo(), &sink, &setup, &s.spec);
+    let runner = ScriptRunner::new(
+        sink,
+        Arc::new(registry),
+        Arc::new(Redactor::default()),
+        RunnerConfig::default(),
+    );
+    let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (replies, mut reply) = tokio::sync::mpsc::unbounded_channel::<ExternalReply>();
+    let call = HostCall::external(
+        1,
+        CallRequest {
+            kind: HostKind::Agent,
+            name: "lens".to_string(),
+            seq: 1,
+            payload,
+            metadata: CallMetadata::default(),
+        },
+        replies,
+    )
+    .expect("an SDK call");
+    events.send(ScriptEvent::Call(call)).expect("send call");
+    let caller = tokio::spawn(async move {
+        let answer = reply.recv().await.expect("the call is answered");
+        events
+            .send(ScriptEvent::Finished(Ok(None)))
+            .expect("send finish");
+        answer
+    });
+
+    let outcome = runner
+        .run_with(
+            ScriptRunInputs {
+                run_id: "run_test".to_string(),
+                spec: Arc::new(s.spec.clone()),
+                env: BTreeMap::new(),
+                clock_ms: 1_700_000_000_000.0,
+                plan_value: s.spec.to_plan_value().expect("spec serializes"),
+                tape: ScriptTape::default(),
+                started_at: Instant::now(),
+            },
+            |_| Ok(ScriptRun::external(receiver)),
+        )
+        .await;
+    assert!(outcome.ok, "{outcome:?}");
+    caller.await.expect("caller task")
+}
+
+#[rstest::rstest]
+#[case::not_an_array(json!(5), None)]
+#[case::bogus_role(json!([{ "role": "user", "content": "hi" }, { "role": "bogus" }]), Some(1))]
+#[case::tool_result_without_call_id(json!([{ "role": "tool_result", "content": "x" }]), Some(0))]
+#[tokio::test]
+async fn sdk_history_that_is_not_chat_messages_is_rejected_before_dispatch(
+    #[case] history: Value,
+    #[case] bad_index: Option<usize>,
+) {
+    let s = script(&spec_json(&budget(4, 30)), "return 1;");
+    let agent = Arc::new(CapturingAgent::default());
+
+    let reply = sdk_agent_call(
+        &s,
+        agent.clone(),
+        json!({ "prompt": "go on", "history": history }),
+    )
+    .await;
+
+    assert!(!reply.ok, "{:?}", reply.value);
+    assert_eq!(reply.value["kind"], "executor_error", "{:?}", reply.value);
+    let message = reply.value["message"].as_str().expect("message");
+    assert!(message.contains("history"), "{message}");
+    if let Some(index) = bad_index {
+        let item = format!("history[{index}]");
+        assert!(
+            message.contains(&item),
+            "the message must name {item}: {message}"
+        );
+    }
+    assert!(
+        agent.requests.lock().expect("lock").is_empty(),
+        "a malformed history reached the executor"
+    );
+}
+
+#[tokio::test]
+async fn a_successful_agent_call_returns_its_transcript_and_a_failed_one_does_not() {
+    let s = script(
+        &spec_json(&budget(4, 30)),
+        "const r = await ctx.agent.lens(\"hello\");\n\
+         let failed;\n\
+         try { await ctx.agent.lens(\"boom\"); } catch (e) { failed = \"transcript\" in e; }\n\
+         return { transcript: r.transcript, failed };",
+    );
+    let transport = FakeTransport::new(|req| {
+        if req.prompt.contains("boom") {
+            Err(LlmError::Rejected("nope".to_string()))
+        } else {
+            Ok(text_reply(&format!("echo: {}", req.prompt)))
+        }
+    });
+
+    let done = run_script(&s, transport, 1).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    let output = done.outcome.output.expect("output");
+    assert_eq!(
+        output["transcript"],
+        json!([
+            { "role": "user", "content": "hello" },
+            { "role": "assistant", "content": "echo: hello" },
+        ])
+    );
+    assert_eq!(output["failed"], false, "failure transcripts stay in Rust");
+}
+
+#[tokio::test]
+async fn a_secret_in_a_tool_result_is_redacted_in_the_transcript_and_the_recording() {
+    let secret = "hunter2-hunter2";
+    let root = TempDir::new().expect("tempdir");
+    std::fs::write(root.path().join("note.txt"), format!("token={secret}\n")).expect("write note");
+    let mut spec = spec_json(&budget(4, 30));
+    let lens = &mut spec["agents"]["lens"];
+    lens["allowed_tools"] = json!(["Read"]);
+    lens["policy"]["max_iterations"] = json!(2);
+    lens["policy"]["max_tool_calls"] = json!(1);
+    lens["policy"]["roots"] = json!([root.path()]);
+    let s = script(
+        &spec,
+        "return (await ctx.agent.lens(\"read it\")).transcript;",
+    );
+    let transport = FakeTransport::new(|req| {
+        if !req.messages.is_empty() {
+            return Ok(text_reply("done"));
+        }
+        let mut reply = text_reply("");
+        reply.finish_reason = Some("tool_calls".to_string());
+        reply.tool_calls = vec![crate::llm::OrnoChatToolCall {
+            call_id: "c1".to_string(),
+            fn_name: "Read".to_string(),
+            fn_arguments: json!({ "path": "note.txt" }),
+        }];
+        Ok(reply)
+    });
+    let recording = s.dir.path().join("run.ndjson");
+    let setup = TapeSetup {
+        record_to: Some(recording.clone()),
+        redactor: Some(Arc::new(Redactor::new(&BTreeMap::from([(
+            "TOKEN".to_string(),
+            secret.to_string(),
+        )])))),
+        builtin_tools: true,
+        ..TapeSetup::default()
+    };
+
+    let done = run_script_with(&s, transport, 1, setup).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    let transcript = done.outcome.output.expect("transcript");
+    let result = transcript
+        .as_array()
+        .expect("transcript is a list")
+        .iter()
+        .find(|m| m["role"] == "tool_result" && m["call_id"] == "c1")
+        .expect("the Read result is in the transcript");
+    let content = result["content"].as_str().expect("content");
+    assert!(
+        !content.contains(secret) && content.contains("***"),
+        "{content}"
+    );
+    let entry = read_tape::<Value>(&recording)
+        .expect("read recording")
+        .into_iter()
+        .find(|line| line["type"] == "call")
+        .expect("recorded agent call");
+    let recorded = &entry["result"]["resolved"]["transcript"];
+    assert_eq!(recorded, &transcript);
+    assert!(!recorded.to_string().contains(secret), "{recorded}");
 }

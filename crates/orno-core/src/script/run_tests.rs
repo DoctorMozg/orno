@@ -147,6 +147,58 @@ async fn bad_arguments_reject_before_anything_is_dispatched() {
     );
 }
 
+#[rstest::rstest]
+#[case::number("5")]
+#[case::bogus_role("[{ role: \"bogus\" }]")]
+#[case::null_item("[null]")]
+#[tokio::test]
+async fn history_that_is_not_a_list_of_chat_messages_is_a_type_error_naming_history(
+    #[case] history: &str,
+) {
+    let (_dir, vm) = vm_for(&format!(
+        "try {{ await ctx.agent.triage(\"x\", {{ history: {history} }}); return \"no throw\"; }} \
+         catch (e) {{ return [e.name, e.message]; }}"
+    ));
+    let mut run = start(&vm);
+
+    let result = finished(&mut run).await.expect("run ok").expect("a value");
+    assert_eq!(result[0], "TypeError", "{result}");
+    let message = result[1].as_str().expect("message");
+    // The option is known; the rejection is about its value.
+    assert!(
+        message.contains("history") && !message.contains("unknown option"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn history_reaches_the_host_verbatim_and_is_absent_when_not_given() {
+    let history = json!([
+        { "role": "user", "content": "hi" },
+        { "role": "tool_calls", "calls": [{ "call_id": "c1", "fn_name": "Read", "fn_arguments": { "path": "a" } }] },
+        { "role": "tool_result", "call_id": "c1", "content": "text" },
+        { "role": "assistant", "content": "done" },
+    ]);
+    let (_dir, vm) = vm_for(&format!(
+        "await ctx.agent.triage(\"again\", {{ history: {history} }}); await ctx.agent.triage(\"plain\");"
+    ));
+    let mut run = start(&vm);
+
+    let with = next_call(&mut run).await;
+    assert_eq!(with.payload["prompt"], "again");
+    assert_eq!(with.payload["history"], history);
+    with.resolve(&json!({ "text": "ok" }));
+    let without = next_call(&mut run).await;
+    assert!(
+        without.payload.get("history").is_none(),
+        "a call without history must hash as before: {}",
+        without.payload
+    );
+    without.resolve(&json!({ "text": "ok" }));
+
+    assert_eq!(finished(&mut run).await.expect("run ok"), None);
+}
+
 #[tokio::test]
 async fn input_is_appended_to_the_prompt_inside_a_fence() {
     let (_dir, vm) = vm_for("await ctx.agent.triage(\"look\", { input: { a: [1, \"</x>\"] } });");
