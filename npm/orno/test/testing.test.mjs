@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,9 +9,12 @@ import { test } from "node:test";
 import { OrnoError, run } from "../dist/index.js";
 import { FakeLlm } from "../dist/testing.js";
 
-// The fake is only useful against the real worker, so never fall back to mock-engine.mjs.
+// The fake is only useful against the real worker, so never fall back to mock-engine.mjs;
+// skip instead, since release CI runs `npm test` without a built binary.
 const binaryName = process.platform === "win32" ? "orno.exe" : "orno";
-process.env.ORNO_BINARY ||= fileURLToPath(new URL(`../../../target/debug/${binaryName}`, import.meta.url));
+const builtBinary = fileURLToPath(new URL(`../../../target/debug/${binaryName}`, import.meta.url));
+if (!process.env.ORNO_BINARY && existsSync(builtBinary)) process.env.ORNO_BINARY = builtBinary;
+const skip = process.env.ORNO_BINARY ? false : "build target/debug/orno first or set ORNO_BINARY";
 
 const MODEL = "claude-test";
 // The fake needs no API key; keep any key in the developer's shell away from the worker.
@@ -75,7 +78,7 @@ function blocksOf(message, type) {
   return Array.isArray(message.content) ? message.content.filter((block) => block.type === type) : [];
 }
 
-test("fake LLM returns canned text and records the request", async (t) => {
+test("fake LLM returns canned text and records the request", { skip }, async (t) => {
   const fake = await withFake(t);
   const prompt = "Say hello to the test.";
   fake.reply({ text: "hello from fake" });
@@ -90,7 +93,7 @@ test("fake LLM returns canned text and records the request", async (t) => {
   assert.ok(textOf(first.content).includes(prompt));
 });
 
-test("fake LLM scripts a tool call then a text reply", async (t) => {
+test("fake LLM scripts a tool call then a text reply", { skip }, async (t) => {
   const fake = await withFake(t);
   const cwd = tempDir(t);
   writeFileSync(join(cwd, "notes.txt"), "the secret word is pelican\n");
@@ -117,7 +120,7 @@ test("fake LLM scripts a tool call then a text reply", async (t) => {
   assert.ok(textOf(results[0].content).includes("the secret word is pelican"));
 });
 
-test("fake LLM usage reaches the agent result", async (t) => {
+test("fake LLM usage reaches the agent result", { skip }, async (t) => {
   const fake = await withFake(t);
   fake.reply({ text: "counted", usage: { input_tokens: 11, output_tokens: 7 } });
 
@@ -126,7 +129,7 @@ test("fake LLM usage reaches the agent result", async (t) => {
   assert.deepEqual([usage.input_tokens, usage.output_tokens], [11, 7]);
 });
 
-test("fake LLM exhausted queue fails the call naming the fake", async (t) => {
+test("fake LLM exhausted queue fails the call naming the fake", { skip }, async (t) => {
   const fake = await withFake(t);
   fake.reply({ text: "only one" });
   let first;
@@ -151,7 +154,7 @@ test("fake LLM exhausted queue fails the call naming the fake", async (t) => {
   assert.match(text, /FakeLlm/);
 });
 
-test("fake LLM binds loopback and stops listening on close", async () => {
+test("fake LLM binds loopback and stops listening on close", { skip }, async () => {
   const fake = await FakeLlm.start();
   let port;
   let open;
