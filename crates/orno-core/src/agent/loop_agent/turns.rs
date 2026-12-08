@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use serde_json::{Map, Value, json};
 use tracing::{debug, info};
 
 use crate::agent::{AgentRequest, INTERRUPTED_TOOL_RESULT};
@@ -19,7 +20,8 @@ use super::run::RunState;
 pub(super) struct OpenBatch {
     /// The provider's reasoning, sent back verbatim through the history.
     reasoning: Vec<ReasoningPart>,
-    /// The privacy-checked copy the transcript records.
+    /// The transcript copy, without reasoning the privacy policy would change; see
+    /// `LoopAgent::transcript_reasoning`.
     transcript_reasoning: Vec<ReasoningPart>,
     calls: Vec<OrnoChatToolCall>,
     pub(super) results: Vec<OrnoChatMessage>,
@@ -116,7 +118,9 @@ impl RunState<'_> {
 /// What a call adds before any model reply: interrupted results for the
 /// seeded calls left open, then the new prompt when it is non-empty.
 pub(super) fn opening_turns(req: &AgentRequest) -> Vec<OrnoChatMessage> {
-    let mut turns: Vec<OrnoChatMessage> = unanswered_calls(&req.history)
+    // An invalid history fails the call; no closure could follow it validly.
+    let mut turns: Vec<OrnoChatMessage> = check_seeded_history(&req.history)
+        .unwrap_or_default()
         .into_iter()
         .map(|call_id| OrnoChatMessage::tool_result(call_id, INTERRUPTED_TOOL_RESULT))
         .collect();
@@ -154,8 +158,8 @@ impl LoopAgent {
         st.transcript.extend(batch.into_transcript());
     }
 
-    /// Reasoning for the transcript: text parts the privacy policy would change
-    /// are dropped, since an altered signed block cannot be replayed.
+    /// Reasoning for the transcript: text parts and text-bearing blocks the privacy policy would
+    /// change are dropped, and a dropped text part takes the message's text-bearing blocks with it.
     pub(super) fn transcript_reasoning(
         &self,
         middleware: &ResolvedMiddleware,
@@ -165,20 +169,36 @@ impl LoopAgent {
         if middleware.pii.is_none() {
             return Ok(reasoning.to_vec());
         }
-        let mut kept = Vec::with_capacity(reasoning.len());
+        let mut unchanged = Vec::with_capacity(reasoning.len());
+        let mut text_dropped = false;
         for part in reasoning {
-            if let ReasoningPart::Text { text } = part {
-                let mut copy = text.clone();
-                match self.apply_privacy(middleware, Payload::Text(&mut copy), Boundary::Content) {
-                    Ok(decision) if decision.disposition == Disposition::Unchanged => {},
-                    // The provider already saw this text; a block only keeps it out
-                    // of the transcript.
-                    Ok(_) | Err(AgentError::PrivacyBlocked { .. }) => continue,
-                    Err(err) => return Err(err),
-                }
-            }
-            kept.push(part.clone());
+            let part_unchanged = match part {
+                ReasoningPart::Text { text } => {
+                    let text_unchanged =
+                        self.unchanged_by_privacy(middleware, Payload::Text(&mut text.clone()))?;
+                    text_dropped |= !text_unchanged;
+                    text_unchanged
+                },
+                // Opaque keys are skipped: encrypted data and signatures would trip false
+                // positives and the scanner's size caps.
+                ReasoningPart::Block { data } => match block_text(data) {
+                    Some(mut projection) => {
+                        self.unchanged_by_privacy(middleware, Payload::Json(&mut projection))?
+                    },
+                    None => true,
+                },
+                ReasoningPart::Signature { .. } => true,
+            };
+            unchanged.push(part_unchanged);
         }
+        // A text-bearing block can repeat a text part's thinking in another shape, so a
+        // changed text part takes those blocks along even when they pass on their own.
+        let kept: Vec<ReasoningPart> = reasoning
+            .iter()
+            .zip(unchanged)
+            .filter(|(part, unchanged)| *unchanged && !(text_dropped && is_text_block(part)))
+            .map(|(part, _)| part.clone())
+            .collect();
         let dropped_parts = reasoning.len() - kept.len();
         if dropped_parts > 0 {
             info!(
@@ -189,62 +209,91 @@ impl LoopAgent {
         }
         Ok(kept)
     }
+
+    /// Whether the privacy policy leaves `payload` as it is; a block counts as a change.
+    fn unchanged_by_privacy(
+        &self,
+        middleware: &ResolvedMiddleware,
+        payload: Payload<'_>,
+    ) -> Result<bool, AgentError> {
+        match self.apply_privacy(middleware, payload, Boundary::Content) {
+            Ok(decision) => Ok(decision.disposition == Disposition::Unchanged),
+            // The provider already saw this text; a block only keeps it out of the transcript.
+            Err(AgentError::PrivacyBlocked { .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
 }
 
-/// Rejects a seeded history with a tool result naming no earlier call, or an
-/// open tool-call batch that is not the last tool-call turn; returns the reason.
-pub(super) fn check_seeded_history(history: &[OrnoChatMessage]) -> Result<(), String> {
-    let mut known: HashSet<&str> = HashSet::new();
+/// Reasoning-block keys that hold metadata or opaque payloads, never readable text. A denylist,
+/// so text under a key no provider used before is still checked.
+const BLOCK_OPAQUE_KEYS: [&str; 7] = [
+    "type",
+    "id",
+    "index",
+    "format",
+    "signature",
+    "data",
+    "encrypted_content",
+];
+
+/// A block's non-opaque, non-empty entries nested under `reasoning`, or `None` for an opaque
+/// block. The namespace keeps field rules written for tool arguments off reasoning.
+fn block_text(data: &Value) -> Option<Value> {
+    let fields = data.as_object()?;
+    let projection: Map<String, Value> = fields
+        .iter()
+        .filter(|(key, value)| {
+            !BLOCK_OPAQUE_KEYS.contains(&key.as_str())
+                && !value.is_null()
+                && value.as_str() != Some("")
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    (!projection.is_empty()).then(|| json!({ "reasoning": projection }))
+}
+
+fn is_text_block(part: &ReasoningPart) -> bool {
+    matches!(part, ReasoningPart::Block { data } if block_text(data).is_some())
+}
+
+/// Checks that every tool batch is answered directly and at most once per id, with only the
+/// last turn left open; returns that turn's unanswered ids in call order, or the reason.
+pub(super) fn check_seeded_history(history: &[OrnoChatMessage]) -> Result<Vec<&str>, String> {
+    let mut declared: HashSet<&str> = HashSet::new();
     let mut open: Vec<&str> = Vec::new();
     for msg in history {
         match msg {
             OrnoChatMessage::ToolCalls { calls, .. } => {
                 if let Some(id) = open.first() {
                     return Err(format!(
-                        "history tool call `{id}` has no result, but only the last tool-call turn may be left open"
+                        "history tool call `{id}` has no result before the next tool-call turn; only the last turn may be left open"
                     ));
                 }
                 open = calls.iter().map(|call| call.call_id.as_str()).collect();
-                known.extend(open.iter().copied());
+                declared.extend(open.iter().copied());
             },
             OrnoChatMessage::ToolResult { call_id, .. } => {
-                if !known.contains(call_id.as_str()) {
+                if let Some(at) = open.iter().position(|id| *id == call_id) {
+                    open.remove(at);
+                } else if declared.contains(call_id.as_str()) {
+                    return Err(format!(
+                        "history tool result `{call_id}` does not directly follow its tool-call turn, or answers it twice"
+                    ));
+                } else {
                     return Err(format!(
                         "history tool result `{call_id}` answers no earlier tool call"
                     ));
                 }
-                open.retain(|id| *id != call_id);
             },
-            _ => {},
+            _ => {
+                if let Some(id) = open.first() {
+                    return Err(format!(
+                        "history tool call `{id}` has no result before the next message; only the last turn may be left open"
+                    ));
+                }
+            },
         }
     }
-    Ok(())
-}
-
-/// Ids of the last `ToolCalls` message's calls that no later `ToolResult`
-/// answers, in call order.
-fn unanswered_calls(history: &[OrnoChatMessage]) -> Vec<String> {
-    let last_calls = history
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(at, msg)| match msg {
-            OrnoChatMessage::ToolCalls { calls, .. } => Some((at, calls)),
-            _ => None,
-        });
-    let Some((at, calls)) = last_calls else {
-        return Vec::new();
-    };
-    let answered: HashSet<&str> = history[at + 1..]
-        .iter()
-        .filter_map(|msg| match msg {
-            OrnoChatMessage::ToolResult { call_id, .. } => Some(call_id.as_str()),
-            _ => None,
-        })
-        .collect();
-    calls
-        .iter()
-        .filter(|call| !answered.contains(call.call_id.as_str()))
-        .map(|call| call.call_id.clone())
-        .collect()
+    Ok(open)
 }

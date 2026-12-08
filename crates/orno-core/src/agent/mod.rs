@@ -52,8 +52,9 @@ pub struct AgentRequest {
     /// New user message, already rendered. May be empty only when
     /// `history` is not, to continue a conversation without a new turn.
     pub initial_prompt: Arc<str>,
-    /// Prior conversation the call continues, oldest first. Tool calls left
-    /// open at its end are closed with [`INTERRUPTED_TOOL_RESULT`].
+    /// Prior conversation the call continues, oldest first. Each `ToolCalls` message is followed
+    /// directly by one result per call; only the last turn may stay open, and its missing results
+    /// are closed with [`INTERRUPTED_TOOL_RESULT`]. Any other shape fails with `InvalidPolicy`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<OrnoChatMessage>,
     /// System prompt, already rendered. `None` when the agent config
@@ -149,11 +150,9 @@ pub struct AgentOutput {
 #[derive(Debug)]
 #[must_use = "the transcript and result of an agent call"]
 pub struct AgentRun {
-    /// Messages the call added to the conversation, so `history` followed by
-    /// `transcript` is a valid `history` for the next call. Same copies the model
-    /// saw, except reasoning text parts the privacy policy would change, which are
-    /// left out because an altered signed block cannot be replayed. Reasoning
-    /// `Block` parts are passed through unchecked.
+    /// Messages the call added, so `history` followed by `transcript` is a valid next `history`.
+    /// Same copies the model saw, minus reasoning privacy would change (altered signed blocks fail
+    /// replay): text parts, text-bearing `Block`s, and all such blocks once a text part is dropped.
     pub transcript: Vec<OrnoChatMessage>,
     /// The final answer, or why the call failed.
     pub result: Result<AgentOutput, AgentError>,

@@ -113,6 +113,7 @@ impl History {
 
 #[cfg(test)]
 mod tests {
+    use super::super::turns::check_seeded_history;
     use super::*;
     use crate::llm::OrnoChatToolCall;
     use rstest::rstest;
@@ -268,5 +269,50 @@ mod tests {
             ],
         );
         assert_eq!(history.pinned(), Some(1));
+    }
+
+    /// A seeded conversation with results out of call order, then the pinned task and a new turn.
+    fn seeded_paired_history() -> History {
+        let mut history = History::new();
+        history.push(OrnoChatMessage::user("s".repeat(50)));
+        history.push(calls(&["s1", "s2"]));
+        history.push(result("s2", 100));
+        history.push(result("s1", 100));
+        history.push(OrnoChatMessage::assistant("noted"));
+        history.push(calls(&["s3"]));
+        history.push(result("s3", 100));
+        history.push(OrnoChatMessage::user("task"));
+        history.pin_newest();
+        history.push(calls(&["c1"]));
+        history.push(result("c1", 100));
+        history
+    }
+
+    #[test]
+    fn eviction_never_splits_a_seeded_tool_pair() {
+        let total = seeded_paired_history().bytes();
+        let mut reached_newest_turn = false;
+        for target in 0..=total {
+            let mut history = seeded_paired_history();
+
+            let evicted = history.evict_to(target);
+
+            let kept = history.snapshot();
+            assert!(
+                check_seeded_history(&kept).is_ok(),
+                "target {target} keeps {:?}",
+                lines(&kept)
+            );
+            assert!(
+                check_seeded_history(&evicted).is_ok(),
+                "target {target} evicts {:?}",
+                lines(&evicted)
+            );
+            reached_newest_turn |= lines(&kept) == ["user: task", "calls: c1", "result: c1"];
+        }
+        assert!(
+            reached_newest_turn,
+            "some target must evict every seeded unit"
+        );
     }
 }
