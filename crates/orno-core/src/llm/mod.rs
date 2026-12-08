@@ -6,6 +6,7 @@
 
 pub mod dummy;
 pub mod genai;
+pub mod stream;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -24,6 +25,7 @@ use crate::middleware::cache::{PromptCacheSettings, ReportedUsage};
 pub use dummy::DummyTransport;
 pub use dummy::ScriptedTransport;
 pub use genai::{GenAiTransport, provider_api_key_env};
+pub use stream::{StreamDelta, StreamObserver};
 
 /// Every `provider` value an agent may name.
 pub const KNOWN_PROVIDERS: &[&str] = &["openai", "anthropic", "ollama", "openrouter"];
@@ -380,6 +382,26 @@ pub trait LlmTransport: Send + Sync {
     /// Returns an [`LlmError`] when the provider call, configuration or
     /// response parsing fails.
     async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError>;
+
+    /// Send one request, hand reply text to `observer` as it arrives, and
+    /// return the reply [`complete`](Self::complete) would have returned.
+    ///
+    /// Every delta reaches `observer` before this returns, and the deltas
+    /// concatenate to the reply's `content`. A streamed reply never carries
+    /// provider blocks the transport does not know, since the stream parser
+    /// skips them. The default calls `complete` and emits no deltas.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`LlmError`] when the provider call, configuration or
+    /// response parsing fails, including after some deltas were delivered.
+    async fn stream(
+        &self,
+        req: LlmRequest,
+        _observer: &dyn StreamObserver,
+    ) -> Result<LlmResponse, LlmError> {
+        self.complete(req).await
+    }
 
     /// Prepare any outbound destinations before the agent records a request start.
     /// The returned future sends the prepared request when polled.
