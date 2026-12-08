@@ -289,6 +289,7 @@ pub enum MergeError {
 /// the variants enforced by the strictness contract: `InvalidPolicy`,
 /// `IterationLimitExceeded`, `UnknownToolCalled`, `UnregisteredTool`,
 /// `BudgetExceeded`, `OutputSchemaViolation`, and `ParseFailed`.
+/// `HookAborted` is raised when an embedder's [`crate::agent::LoopHooks`] stops the run.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum AgentError {
@@ -355,6 +356,11 @@ pub enum AgentError {
     /// underlying `LlmError` for classification.
     #[error(transparent)]
     Llm(#[from] LlmError),
+
+    /// An embedder hook refused to let the run go on. `hook` is
+    /// `before_llm_call`, `before_dispatch` or `after_result`.
+    #[error("hook `{hook}` aborted the agent run: {reason}")]
+    HookAborted { hook: String, reason: String },
 }
 
 #[derive(Debug, Error)]

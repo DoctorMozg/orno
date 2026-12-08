@@ -12,13 +12,17 @@
 //! `function.name`, and are mapped back when routing a tool call.
 //!
 //! `mod.rs` owns the struct and tests, `policy.rs` the effect gate and
-//! parse retry, `run.rs` the loop, `turns.rs` the seeded history and transcript.
+//! parse retry, `run.rs` the loop, `turns.rs` the seeded history and transcript,
+//! `hooks.rs` the embedder hooks.
 
 mod compaction;
 mod history;
+mod hooks;
 pub(crate) mod policy;
 mod run;
 mod turns;
+
+pub use hooks::{AssistantTurn, HookAbort, HookContext, LlmCallKind, LoopHooks, NoopHooks};
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -75,6 +79,7 @@ pub struct LoopAgentConfig {
 pub struct LoopAgent {
     config: LoopAgentConfig,
     resolver: Arc<dyn HostResolver>,
+    hooks: Arc<dyn LoopHooks>,
 }
 
 impl LoopAgent {
@@ -83,7 +88,15 @@ impl LoopAgent {
         Self {
             config,
             resolver: Arc::new(SystemResolver),
+            hooks: Arc::new(NoopHooks),
         }
+    }
+
+    /// Attach embedder hooks; subagent loops driven by this agent share them.
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: Arc<dyn LoopHooks>) -> Self {
+        self.hooks = hooks;
+        self
     }
 
     /// Swap the DNS used by the network policy gate for a fake.
@@ -411,6 +424,7 @@ pub(crate) mod tests {
     mod events;
     pub(crate) mod helpers;
     mod history_compaction;
+    mod hooks;
     mod output_schema;
     mod parse_retry;
     mod strictness_effects;
