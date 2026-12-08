@@ -28,7 +28,7 @@ JS consolidation (dedup, two-signal gate, blind cross-reference)
    -> VERDICT: PASS | FAIL | INCOMPLETE
 ```
 
-Wave A, Wave B and the questioner start together, so a run has 16 calls in flight at once.
+The diagram shows OpenRouter mode. Wave A, Wave B and the questioner start together, with up to 16 calls in flight. Anthropic-only mode starts 10.
 
 ## Run it locally
 
@@ -38,6 +38,8 @@ export OPENROUTER_API_KEY=sk-or-...        # or put it in a dotenv file, see bel
 PR_REPO=/path/to/checkout \
 PR_BASE_SHA=$(git -C /path/to/checkout merge-base origin/master HEAD) \
 PR_BODY_FILE=/dev/null \
+REVIEW_MODE=openrouter \
+ANTHROPIC_REVIEW_MAX_COST_USD=5 \
 orno run examples/branch-review/pipeline.js \
   --max-parallel 16 --progress --record review.ndjson
 ```
@@ -47,9 +49,12 @@ orno run examples/branch-review/pipeline.js \
 | `PR_REPO` | env | Absolute path to the checkout under review. `HEAD` is reviewed, and the lenses and question agents can read only inside this path. |
 | `PR_BASE_SHA` | env | The base. The diff is `PR_BASE_SHA...HEAD`. |
 | `PR_BODY_FILE` | env | File holding the PR description. Use `/dev/null` for none. |
+| `REVIEW_MODE` | env | `openrouter`, `anthropic`, or `mixed`. |
+| `ANTHROPIC_REVIEW_MAX_COST_USD` | env | Positive run-cost cap for `anthropic` and `mixed`. Use `5` to match CI's default. OpenRouter mode always caps runs at $5. |
+| `ANTHROPIC_API_KEY` | secret | Read from the process environment or from `--secrets-file`. |
 | `OPENROUTER_API_KEY` | secret | Read from the process environment or from `--secrets-file`. |
 
-To keep the key out of the environment, put `OPENROUTER_API_KEY=...` in a mode-600 dotenv file and pass `--secrets-file <path>`. You can also bind the three env names with `-e KEY=VAL` on `orno run`.
+Set `REVIEW_MODE` to `anthropic` for a run with only the Anthropic key or to `mixed` for a run with both keys. Use a mode-600 dotenv file with `--secrets-file <path>` to supply keys without exporting them. You can bind non-secret inputs with `-e KEY=VAL`.
 
 `--max-parallel 16` matters: the default is 4, which serializes the first wave. `--record` fails if the file already exists.
 
@@ -64,20 +69,19 @@ The report's last line is always `VERDICT: PASS`, `VERDICT: FAIL` or `VERDICT: I
 ### Replay
 
 ```bash
-PR_REPO=/path/to/checkout PR_BASE_SHA=<base> PR_BODY_FILE=/dev/null \
-  orno replay review.ndjson --progress
+orno replay review.ndjson --progress
 ```
 
-Replay needs no model, no network and no commands: every call is served from the recording. `orno replay` has no `-e` flag, so the three env names must be set in the environment. Editing a prompt or a schema changes the request hashes of the calls that use it, and those calls then fail with `replay_miss`. Replay a recording with the prompts it was recorded with.
+Replay reads the mode and budget from the recording and serves every call from that recording. Use the same pipeline, prompts and schemas as the original run to match its recorded requests.
 
 ## How it maps to the skill
 
 | Skill (`branch-reviewer`) | Pipeline | Enforced by |
 | --- | --- | --- |
 | `branch-info-collector` (Haiku) | `collect_meta`, `collect_diff`, `git diff --name-status`, `read_task`, `show_files` commands | No model involved |
-| Six `code-lens-*` agents | `lens_bugs` to `lens_over_engineering`, DeepSeek v4.1 flash, `Read`/`Grep`/`Glob` | `roots: [PR_REPO]`, `allow_mutations: false`, 30 tool calls |
+| Six `code-lens-*` agents | `lens_bugs` to `lens_over_engineering`, with `Read`/`Grep`/`Glob` | `roots: [PR_REPO]`, `allow_mutations: false`, 30 tool calls |
 | Five-field rule (file, severity, tldr, description, suggested_fix) | `LENS` schema in `lib/schemas.js` | `output_schema`: a finding missing a field fails validation |
-| Three `pipeline-blind-reviewer` agents, raw diff only | `blind_<role>_<family>`, nine agents | `allowed_tools: []`, so the diff is all they can see |
+| Three `pipeline-blind-reviewer` agents, raw diff only | `blind_<role>_<tier>`, one or three agents per role | `allowed_tools: []`, so the diff is all they can see |
 | Questioner asks blind, and the answerer never sees `rubric.md` or `grades.md` | `questioner`, `answerer` | `rubric` is stripped in JS before the answerer prompt is built |
 | Grading is a fresh questioner dispatch | `grader`, a separate agent with its own history | Separate `ctx.agent` call |
 | Two-signal Critical gate, dedup, contested flag | `consolidate()` in `lib/consolidate.js` | Deterministic JS: same inputs, same verdict |
@@ -96,7 +100,7 @@ Replay needs no model, no network and no commands: every call is served from the
 - **`contested` means one thing here.** Maintainability and over-engineering both flagged the row. The skill's "different category on the same line" rule does not apply.
 - **Question-review Critical is not verified by opening the alternative.** A `not optimal` grade is Critical when `better_alternative` contains a `path:line`, `cost` is non-empty and the anchor sits on a changed hunk. The pipeline does not open that `path:line` to check it.
 - **Waves overlap.** Wave B and the design questions run concurrently with Wave A, not after it.
-- **The blind wave is nine calls.** A role counts as returned when at least one of its three models returned.
+- **The blind wave has three or nine calls.** A role counts as returned when any of its configured models returns.
 - **No retries in the pipeline.** `attempt()` runs each call once and records a failure as not returned. The transport already retries transient HTTP errors. From orno 2.3.0 the agent loop also charges an empty reply and sends the usual "call Respond" correction. Anything else (no credits, HTTP 402, budget, schema) would fail the same way again. The agent policy also sets `on_parse_error: "retry_once"`.
 
 ## Severity and verdict
@@ -123,21 +127,23 @@ PASS         otherwise
 
 ## Models and cost
 
-| Tier | Model | Used for | Effort | Price in / out, USD per Mtok |
+| Tier | Model | Used for | Effort | Price in / out / cache read, USD per Mtok |
 | --- | --- | --- | --- | --- |
-| `deepseek` | `deepseek/deepseek-v4.1-flash` | Six lenses, answerer, one blind family | `NONE` for lenses and answerer, MEDIUM for blind reviewers | 0.05 / 0.48 |
-| `glm` | `z-ai/glm-5.4` | Questioner, grader, one blind family | HIGH for questioner and grader, MEDIUM for blind reviewers | 1.4 / 4.4 |
-| `gemini` | `google/gemini-3.8-flash` | Blind reviewers only | LOW (MEDIUM wrote about 31k reasoning tokens per review) | 0.825 / 4.125 |
+| `deepseek` | `deepseek/deepseek-v4.1-flash` | Six lenses, answerer, one blind family | `NONE` for lenses and answerer, MEDIUM for blind reviewers | 0.05 / 0.48 / 0.05 |
+| `glm` | `z-ai/glm-5.4` | Questioner, grader, one blind family | HIGH for questioner and grader, MEDIUM for blind reviewers | 1.4 / 4.4 / 1.4 |
+| `gemini` | `google/gemini-3.8-flash` | Blind reviewers only | LOW (MEDIUM wrote about 31k reasoning tokens per review) | 0.825 / 4.125 / 0.825 |
+| `haiku` | `claude-haiku-4-5-20251001` | Six lenses and answerer in Anthropic and mixed modes | NONE | 1 / 5 / 0.10 |
+| `sonnet` | `claude-sonnet-4-6` | Questioner and grader in Anthropic and mixed modes, all three blind roles in Anthropic-only mode | HIGH for questioner and grader, MEDIUM for blind reviewers | 3 / 15 / 0.30 |
 
-The tiers deliberately do not follow the skill's Sonnet/Opus split. Lenses and answerer run on the cheapest model, and the questioner and grader on the strongest model under the price cap. This is a cost decision, not a claim that the cheaper models review as well. The blind wave uses all three families (`BLIND_MODELS`: glm, gemini, deepseek). If one model defines what a blind spot is, its own blind spots define it. Three families have to miss the same thing before a gap goes unreported.
+With an OpenRouter key, the blind wave uses GLM, Gemini and DeepSeek for each role. Anthropic-only mode runs a separate Sonnet session for each blind role, giving all three roles coverage with one model family. The report labels the configured blind-review coverage so readers can account for the reduced diversity. If any of those three sessions fails, the verdict becomes `INCOMPLETE` unless a Critical finding already makes it `FAIL`.
 
-DeepSeek explorers run with effort `NONE`. Its thinking mode refuses a tool turn unless the earlier reasoning comes back with it. orno 2.3.0 sends that reasoning back and the dogfood workflow is pinned to it, but `EXPLORER_EFFORT` stays until a run confirms thinking mode works with tools.
+The six lenses and answerer use effort `NONE` in each mode. This keeps DeepSeek's existing tool-turn settings and reserves Claude's thinking budget for the Sonnet design and blind roles.
 
-Prices are OpenRouter list prices from its models API on 2026-12-07, kept in `MODELS` in `pipeline.js`. Reported cost is computed from them. Without `price.cache_read_usd_per_mtok` (added in orno 2.3.0, not yet set here) orno charges cache reads at the full input price, so the reported cost errs high. Explorers get `max_total_tokens` of 4M (`EXPLORE_TOKENS`) for the same reason: every turn re-sends the whole history, and without that price the cached part counts at full weight. The run budget is `max_cost_usd: 5`, `max_agent_calls` equals the agent count (no retry headroom), `max_cmd_calls` is 9 and `timeout_secs` is 2700.
+The list prices in `MODELS` drive Orno's cost estimate. OpenRouter cache reads count at the full input rate. Each explorer gets `max_total_tokens: 4000000`, and there is one call per agent, up to nine command calls and a 2,700-second timeout. Claude routes can reach $5 on large reviews. If the run hits its overall cost cap, Orno can stop before writing a report. A missing required review yields `INCOMPLETE` when consolidation can finish and there are no Critical findings.
 
 ## Middleware
 
-All five controls are on at pipeline level, plus a per-agent output cap:
+The pipeline sets these defaults and a per-agent output cap:
 
 ```js
 middleware: {
@@ -153,7 +159,7 @@ policy: { max_tool_output_bytes: 65536 }
 
 `context_budget` evicts old turns once a request would pass about 128k tokens (window minus reserve). The diff, the changed files and the instructions are protected and always stay. The reserve leaves reasoning models room to think: at 8k, a long think used it up and the reply came back empty. Orno calibrates its token estimate from provider-reported usage and evicts in batches down to three quarters of the input budget, keeping the cut so the provider's cached prefix survives. Details are in the [context fitting](../../docs/reference/middleware.md#context-fitting) section. `pii` redacts email addresses, which diffs often carry, before three providers see them. See [`docs/reference/middleware.md`](../../docs/reference/middleware.md) for each control.
 
-No `prompt_cache` is configured: none of the three models is an Anthropic model, and the three are expected to cache prompt prefixes automatically on OpenRouter. If you switch back to Claude, add `prompt_cache: {}` (orno 2.3.0 and later, see [prompt caching](../../docs/reference/middleware.md#prompt-caching)).
+Anthropic and mixed modes enable `prompt_cache: {}` for the Claude lenses and design agents, whose tool turns can reuse the cache. See [prompt caching](../../docs/reference/middleware.md#prompt-caching).
 
 ### Measured
 
@@ -186,9 +192,12 @@ For that workload the middleware was a guardrail, not a large saver: it bounds h
 
 - **Trusted checkout.** The pipeline, `lib/` and prompts come from a `master` checkout. The PR head is checked out separately and is only `PR_REPO`, so a PR cannot rewrite reviewer policy.
 - **Pinned binary.** `DoctorMozg/orno@v2.3.0` installs orno, and it is never built from the PR commit. Core fixes reach CI only when the pin moves, so a new orno release needs a pin bump here.
-- **Parallelism.** `--max-parallel 16`, matching the 16 calls that start together.
+- **Parallelism.** `--max-parallel 16`, matching the busiest mode.
 - **PR body via env, then file.** The description goes through an env var into `${RUNNER_TEMP}/pr-body.md` and reaches the pipeline as `PR_BODY_FILE`. It is never interpolated into a shell line.
-- **Secrets.** `OPENROUTER_API_KEY` goes in through `--secrets-file`. `GH_TOKEN` never enters orno: a separate step posts the saved report with `gh pr comment`.
+- **Provider selection.** With both GitHub secrets, CI selects mixed mode. With only `ANTHROPIC_API_KEY` it selects Anthropic mode, and with only `OPENROUTER_API_KEY` it selects OpenRouter mode. With neither, setup fails.
+- **Data sent to providers.** Setting `ANTHROPIC_API_KEY` enables direct requests to `api.anthropic.com`. Context-aware reviewers can receive the diff, changed-file text, PR description and repository snippets. Blind reviewers receive only the diff. OpenRouter requests go to `openrouter.ai`.
+- **Secrets.** The setup step writes the selected credentials to a mode-600 file in the runner temp directory. Orno gets the file through `--secrets-file` and the workflow removes it immediately after the run. The workflow passes the mode as a non-secret env value. A separate step uses `GH_TOKEN` to post the saved report. This setup assumes people allowed to modify and run workflows in the repository are trusted with access to repository Actions secrets.
+- **Claude cost cap.** Set the GitHub repository variable `ANTHROPIC_REVIEW_MAX_COST_USD` to change the $5 default for Anthropic and mixed runs.
 - **Verdict gate.** A final step reads the report's last line. `PASS` passes. `FAIL`, `INCOMPLETE` and a malformed line fail the check. Re-run the job on `INCOMPLETE`.
 - **Skips.** The job skips with a notice when the pipeline is not on `master` yet (the bootstrap PR that introduces it), and when the PR has no diff against its base.
 
@@ -197,12 +206,14 @@ For that workload the middleware was a guardrail, not a large saver: it bounds h
 | To change | Edit |
 | --- | --- |
 | Models and prices | `MODELS` in `pipeline.js` |
-| Which families run the blind wave | `BLIND_MODELS` in `pipeline.js` |
+| Which families run the blind wave | `ROUTES` in `pipeline.js` |
 | Critical confidence (80), low-confidence cutoff (60), line slack (3), blind-to-lens mapping | Constants and `BLIND_CORROBORATES` at the top of `lib/consolidate.js` |
 | Diff size cap (80,000 bytes) | `MAX_DIFF_BYTES` in `pipeline.js` |
 | Changed-file text cap for lenses (120,000 bytes) | `MAX_SOURCE_BYTES` in `pipeline.js` |
 | Question count (8), tool calls per explorer (30 hard cap, 22 stated in the prompts) | `MAX_QUESTIONS`, `EXPLORE_TOOL_CALLS`, `STATED_TOOL_CALLS` in `pipeline.js` |
 | What a reviewer is told | Files under `prompts/` |
+
+CI checks all three provider plans offline. Run the same check locally with `bash examples/branch-review/test-routing.sh /path/to/orno`.
 
 Prompts are Markdown with `${name}` placeholders, filled by `lib/template.js`. A placeholder with no value throws, so a typo fails the run instead of sending the text `undefined`. Inserted values are not scanned again, so a diff that contains `${...}` reaches the model unchanged. Changing a prompt invalidates existing recordings.
 

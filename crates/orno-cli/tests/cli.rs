@@ -137,6 +137,8 @@ fn every_example_validates() {
                 ("PR_REPO", "/tmp/pr-head"),
                 ("PR_BASE_SHA", "abc123"),
                 ("PR_BODY_FILE", "/dev/null"),
+                ("REVIEW_MODE", "openrouter"),
+                ("ANTHROPIC_REVIEW_MAX_COST_USD", "5"),
                 ("GH_REPO", "acme/widgets"),
                 ("GOAL", "summarize open issues"),
                 ("REFERENCE", "docs/reference/pipeline-js.md"),
