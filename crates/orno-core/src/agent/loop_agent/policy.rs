@@ -8,13 +8,15 @@ use serde_json::Value;
 use crate::error::{AgentError, RecoverableKind, ToolError};
 use crate::events::redactor::Keep;
 use crate::events::{Event, ToolDenialCode};
-use crate::llm::OrnoChatToolCall;
+use crate::llm::{ImagePart, OrnoChatToolCall};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::pipeline::{AgentPolicy, OnParseError};
 use crate::tool::mcp_handler::{check_json_cap, check_rendered_json};
 use crate::tool::net_guard::{DomainRules, DomainVerdict, is_blocked_ip, literal_ip};
-use crate::tool::{JAILED_BUILTINS, ToolEffect, ToolHandler, ToolInvocation, WebFetchHandler};
+use crate::tool::{
+    JAILED_BUILTINS, ToolEffect, ToolHandler, ToolInvocation, ToolOutput, WebFetchHandler,
+};
 
 use super::{LoopAgent, SUBAGENT_PREFIX};
 
@@ -75,6 +77,8 @@ pub(super) struct Denial<'a> {
 pub(super) struct ToolFeedback {
     pub(super) call: OrnoChatToolCall,
     pub(super) content: String,
+    /// Only a handler's own output carries images; loop-written feedback has none.
+    pub(super) images: Vec<ImagePart>,
 }
 
 fn protected_arguments(handler: &dyn ToolHandler, args: &Value) -> Vec<String> {
@@ -472,13 +476,14 @@ impl LoopAgent {
         call: &ToolCall<'_>,
         inv: ToolInvocation<'_>,
         args: &mut Value,
-    ) -> Result<String, AgentError> {
+    ) -> Result<ToolOutput, AgentError> {
         let name = call.handler.name();
         if let Some(reason) = effect_denial(call.handler.effect(), call.policy) {
             self.protect_denied_arguments(call.middleware, args);
             return Ok(self
                 .deny(&inv, name, ToolDenialCode::EffectDisallowed, reason)
-                .await);
+                .await
+                .into());
         }
         if name == "WebFetch"
             && let Some(url) = args.get("url").and_then(Value::as_str)
@@ -495,20 +500,22 @@ impl LoopAgent {
             } else {
                 &safe
             };
-            return Ok(self.deny(&inv, name, code, reason).await);
+            return Ok(self.deny(&inv, name, code, reason).await.into());
         }
 
         let (run_id, node_id) = (inv.run_id, inv.node_id);
         match call
             .handler
-            .invoke_bounded(inv, args.clone(), call.model_cap)
+            .invoke_output(inv, args.clone(), call.model_cap)
             .await
         {
             Ok(output) => Ok(output),
             Err(ToolError::PrivacyBlocked { decision }) => {
                 Err(AgentError::PrivacyBlocked { decision })
             },
-            Err(err) if err.is_recoverable() => self.recoverable_feedback(call, &err),
+            Err(err) if err.is_recoverable() => {
+                self.recoverable_feedback(call, &err).map(ToolOutput::from)
+            },
             Err(ToolError::Denied { code, reason }) => {
                 let reason = self.safe_diagnostic(call.middleware, &reason);
                 self.record_denial(Denial {
@@ -542,8 +549,8 @@ impl LoopAgent {
     ) -> Result<ToolFeedback, AgentError> {
         let mut recorded = call.tool_call.clone();
         let args = &mut recorded.fn_arguments;
-        let content = match self.check_policy_and_invoke(call, inv, args).await {
-            Ok(content) => content,
+        let output = match self.check_policy_and_invoke(call, inv, args).await {
+            Ok(output) => output,
             Err(AgentError::Tool {
                 name,
                 source: ToolError::InvalidArgs { message, .. },
@@ -561,14 +568,15 @@ impl LoopAgent {
                 }
                 *parse_retry_spent = true;
                 self.protect_denied_arguments(call.middleware, args);
-                format!("tool args invalid: {error}")
+                ToolOutput::from(format!("tool args invalid: {error}"))
             },
             Err(e) => return Err(e),
         };
         self.config.redactor.redact_json(args);
         Ok(ToolFeedback {
             call: recorded,
-            content,
+            content: output.text,
+            images: output.images,
         })
     }
 }

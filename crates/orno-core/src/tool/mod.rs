@@ -30,6 +30,7 @@ use crate::agent::BudgetScope;
 use crate::error::ToolError;
 use crate::events::Redactor;
 use crate::execution::render_error_chain;
+use crate::llm::ImagePart;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::sandbox::{Bwrap, SandboxSpec};
@@ -348,6 +349,25 @@ impl<'a> ToolInvocation<'a> {
     }
 }
 
+/// What a handler hands back to the loop: the text result plus any images
+/// sent alongside it in the `ToolResult`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ToolOutput {
+    /// The text result, capped and redacted by the loop like a plain `invoke` result.
+    pub text: String,
+    /// Images sent after the text, passed to the model whole.
+    pub images: Vec<ImagePart>,
+}
+
+impl From<String> for ToolOutput {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            images: Vec::new(),
+        }
+    }
+}
+
 /// Every agent-callable tool implements this trait. The trait is object-safe
 /// and used as `Arc<dyn ToolHandler>` in the executor's dispatch table.
 ///
@@ -410,6 +430,19 @@ pub trait ToolHandler: Send + Sync {
         _model_cap: usize,
     ) -> Result<String, ToolError> {
         self.invoke(inv, args).await
+    }
+
+    /// The entry point the agent loop calls. Override it to return images
+    /// with the text; the default returns `invoke_bounded`'s text alone.
+    async fn invoke_output(
+        &self,
+        inv: ToolInvocation<'_>,
+        args: Value,
+        model_cap: usize,
+    ) -> Result<ToolOutput, ToolError> {
+        self.invoke_bounded(inv, args, model_cap)
+            .await
+            .map(ToolOutput::from)
     }
 }
 
