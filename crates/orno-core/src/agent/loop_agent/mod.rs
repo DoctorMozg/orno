@@ -428,6 +428,7 @@ pub(crate) mod tests {
     mod hooks;
     mod output_schema;
     mod parse_retry;
+    mod streaming;
     mod strictness_effects;
     mod strictness_iteration;
     mod strictness_resources;

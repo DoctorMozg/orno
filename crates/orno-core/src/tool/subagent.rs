@@ -315,6 +315,8 @@ impl ToolHandler for SubagentHandler {
             price: self.child_config.price,
             // Cancelled by the parent dropping this future, not by a signal of its own.
             cancel: None,
+            // The parent receives the child's answer as a tool result, never its deltas.
+            stream: None,
         };
 
         debug!(

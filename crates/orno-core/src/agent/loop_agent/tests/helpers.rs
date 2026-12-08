@@ -95,6 +95,7 @@ pub(crate) fn request() -> AgentRequest {
         endpoint: None,
         price: None,
         cancel: None,
+        stream: None,
     }
 }
 
