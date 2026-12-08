@@ -373,6 +373,29 @@ jobs:
           python-version: '3.11'
       - name: Install wheel build tools
         run: python -m pip install 'build==1.6.1' 'twine==7.0.0'
+      - name: Build the sdist when the tag supports it
+        id: sdist
+        if: matrix.target == 'any'
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          # A recovery run builds an older tag's python/ tree, which may predate sdist support.
+          state=$(python - <<'PYTHON'
+          import tomllib
+
+          with open("python/pyproject.toml", "rb") as stream:
+              hatch = tomllib.load(stream).get("tool", {}).get("hatch", {})
+          targets = hatch.get("build", {}).get("targets", {})
+          print("built" if "sdist" in targets else "unsupported")
+          PYTHON
+          )
+          if [[ "$state" == built ]]; then
+            python -m build --sdist --outdir "$RUNNER_TEMP/pypi" python
+          else
+            echo "$TAG: python/pyproject.toml declares no [tool.hatch.build.targets.sdist]; skipping the sdist"
+          fi
+          echo "state=$state" >> "$GITHUB_OUTPUT"
       - name: Verify the release archive and build the wheels
         env:
           GH_TOKEN: ${{ github.token }}
@@ -393,7 +416,6 @@ jobs:
           mv "$assets/$base.sha256" "$assets/$archive.sha256"
           if [[ "$TARGET" == any ]]; then
             python python/package_wheel.py "$TAG" any "$work_dir/pypi"
-            python -m build --sdist --outdir "$work_dir/pypi" python
             expected=$(awk '{print $1}' "$assets/$archive.sha256")
             test "$(sha256sum "$assets/$archive" | awk '{print $1}')" = "$expected"
             mkdir "$work_dir/native-bin"
@@ -402,6 +424,71 @@ jobs:
             python python/package_wheel.py "$TAG" "$TARGET" "$work_dir/pypi" --assets "$assets"
           fi
           python -m twine check --strict "$work_dir"/pypi/*
+      - name: Build a wheel from the sdist
+        if: matrix.target == 'any' && steps.sdist.outputs.state == 'built'
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          sdists=("$RUNNER_TEMP"/pypi/orno-*.tar.gz)
+          if (( ${#sdists[@]} != 1 )); then
+            echo "error: expected one sdist, found ${#sdists[@]}" >&2
+            exit 1
+          fi
+          VERSION=$(python -c 'import os; from packaging.version import Version; print(Version(os.environ["TAG"].removeprefix("v")))')
+          export VERSION
+          # Users build this wheel without the release variables, so the check must too.
+          env -u ORNO_WHEEL_PLATFORM -u ORNO_WHEEL_BINARY \
+            python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/sdist-wheel" "${sdists[0]}"
+          CHECK_DIR="$RUNNER_TEMP/sdist-wheel" python - <<'PYTHON'
+          import os
+          import zipfile
+          from email.parser import HeaderParser
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          wheels = sorted(Path(os.environ["CHECK_DIR"]).glob("*.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"expected one wheel from the sdist, found {[w.name for w in wheels]}")
+          wheel = wheels[0]
+
+
+          def header(archive, suffix):
+              names = [name for name in archive.namelist() if name.endswith(suffix)]
+              if len(names) != 1:
+                  raise SystemExit(f"{wheel.name} has {len(names)} {suffix} files, expected one")
+              return HeaderParser().parsestr(archive.read(names[0]).decode("utf-8"))
+
+
+          with zipfile.ZipFile(wheel) as archive:
+              tags = header(archive, ".dist-info/WHEEL").get_all("Tag")
+              found = header(archive, ".dist-info/METADATA")["Version"]
+              members = archive.namelist()
+          if tags != ["py3-none-any"]:
+              raise SystemExit(f"{wheel.name} has tags {tags}, expected py3-none-any")
+          if "orno/_version.py" not in members:
+              raise SystemExit(f"{wheel.name} has no orno/_version.py")
+          if found != version:
+              raise SystemExit(f"{wheel.name} has version {found}, expected {version}")
+          print(f"{wheel.name} built from the sdist with version {version}")
+          PYTHON
+          # A module dropped from the sdist passes the zip checks, so install and import it.
+          python -m venv "$RUNNER_TEMP/sdist-smoke"
+          smoke_python="$RUNNER_TEMP/sdist-smoke/bin/python"
+          "$smoke_python" -m pip install --no-index --no-deps "$RUNNER_TEMP"/sdist-wheel/*.whl
+          "$smoke_python" - <<'PYTHON'
+          import os
+
+          import orno
+          import orno._cli
+          import orno._version
+
+          expected = os.environ["VERSION"]
+          if orno._version.VERSION != expected:
+              raise SystemExit(f"installed orno has version {orno._version.VERSION}, expected {expected}")
+          print(f"{orno.__name__} {expected} imports from the sdist-built wheel")
+          PYTHON
       - name: Install and exercise the wheel
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
@@ -466,12 +553,25 @@ jobs:
             pip install --quiet --no-index --no-deps --find-links /wheels orno
             test "$(orno --version)" = "orno $1"
           ' sh "${TAG#v}"
+      - name: Record whether the tag has an sdist
+        if: matrix.target == 'any'
+        env:
+          SDIST_STATE: ${{ steps.sdist.outputs.state }}
+        run: |
+          set -euo pipefail
+          case "$SDIST_STATE" in
+            built | unsupported) ;;
+            *) echo "error: unexpected sdist state '$SDIST_STATE'" >&2; exit 1 ;;
+          esac
+          # The publish job must not infer an unsupported tag from a missing sdist.
+          printf '%s\n' "$SDIST_STATE" > "$RUNNER_TEMP/pypi/sdist-state.txt"
       - uses: actions/upload-artifact@v7
         with:
           name: pypi-wheel-${{ matrix.target }}
           path: |
             ${{ runner.temp }}/pypi/*.whl
             ${{ runner.temp }}/pypi/*.tar.gz
+            ${{ runner.temp }}/pypi/sdist-state.txt
           compression-level: 0
           if-no-files-found: error
 
@@ -505,11 +605,23 @@ jobs:
           dist = Path("dist")
           wheels = sorted(dist.glob("orno-*.whl"))
           sdists = sorted(dist.glob("orno-*.tar.gz"))
+          marker = dist / "sdist-state.txt"
+          if not marker.is_file():
+              raise SystemExit(f"{marker} is missing; the any job records whether it built an sdist")
+          state = marker.read_text(encoding="utf-8").strip()
+          expected_sdists = {"built": 1, "unsupported": 0}.get(state)
+          if expected_sdists is None:
+              raise SystemExit(f"{marker} holds {state!r}, expected 'built' or 'unsupported'")
           versions = {wheel.name.split("-")[1] for wheel in wheels}
           versions |= {sdist.name.removeprefix("orno-").removesuffix(".tar.gz") for sdist in sdists}
           # Two tags for each of two Linux musl builds, macOS, Windows, and any.
-          if len(wheels) != 7 or len(sdists) != 1 or len(versions) != 1:
-              raise SystemExit("expected seven Orno wheels and one sdist of the same version")
+          if len(wheels) != 7 or len(sdists) != expected_sdists or len(versions) != 1:
+              raise SystemExit(
+                  f"expected seven Orno wheels and {expected_sdists} sdist of one version, "
+                  f"got {len(wheels)} wheels, {len(sdists)} sdists, versions {sorted(versions)}"
+              )
+          # The publish action uploads every file left in dist/.
+          marker.unlink()
           version = quote(versions.pop(), safe="")
           try:
               with urlopen(f"https://pypi.org/pypi/orno/{version}/json", timeout=30) as response:
