@@ -20,7 +20,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use genai::chat::{
-    ChatMessage, ChatOptions, ChatRequest, ChatResponse, ReasoningEffort, StopReason,
+    CacheControl, ChatMessage, ChatOptions, ChatRequest, ChatResponse, ReasoningEffort, StopReason,
+    Tool,
 };
 use genai::{Client, ModelSpec, ServiceTarget};
 use tracing::instrument::WithSubscriber;
@@ -29,6 +30,7 @@ use tracing::{Dispatch, instrument};
 use crate::error::{AgentError, LlmError};
 use crate::llm::KNOWN_PROVIDERS;
 use crate::middleware::ResolvedMiddleware;
+use crate::middleware::cache::CacheTtl;
 use crate::pipeline::AgentConfig;
 
 use super::{
@@ -246,6 +248,7 @@ impl GenAiTransport {
 /// Anthropic models cache only when asked. A top-level `cache_control` lets
 /// the API (or `OpenRouter`) move the breakpoint to the end of each request,
 /// so every turn of an agent loop reads the turns before it from cache.
+/// Direct Anthropic calls also pin the tools and system prompt, see [`build_chat`].
 /// `OpenAI` and `DeepSeek` cache prefixes on their own.
 fn with_prompt_cache(req: &LlmRequest, mut options: ChatOptions) -> ChatOptions {
     let Some(settings) = req.prompt_cache else {
@@ -320,22 +323,48 @@ fn chat_response_to_llm_response(mut response: ChatResponse) -> Result<LlmRespon
     Ok(reply)
 }
 
+/// The breakpoint for the tools and system prompt of a direct Anthropic call.
+/// It shares the top-level TTL, so a longer TTL never follows a shorter one.
+fn anthropic_breakpoint(req: &LlmRequest) -> Option<CacheControl> {
+    let settings = req.prompt_cache?;
+    if &*req.provider != "anthropic" {
+        return None;
+    }
+    Some(match settings.ttl {
+        None => CacheControl::Ephemeral,
+        Some(CacheTtl::FiveMinutes) => CacheControl::Ephemeral5m,
+        Some(CacheTtl::OneHour) => CacheControl::Ephemeral1h,
+    })
+}
+
 fn build_chat(req: &LlmRequest) -> ChatRequest {
+    let breakpoint = anthropic_breakpoint(req);
+    let mut opening = Vec::new();
+    // genai leaves `ChatRequest::system` uncached; a System-role message carries the breakpoint.
+    if let (Some(system), Some(cc)) = (&req.system, &breakpoint) {
+        opening.push(ChatMessage::system(&**system).with_options(cc.clone()));
+    }
     // An empty prompt means the conversation, new turn included, is all in `messages`.
-    let opening = if req.prompt.is_empty() {
-        Vec::new()
-    } else {
-        vec![ChatMessage::user(&*req.prompt)]
-    };
+    if !req.prompt.is_empty() {
+        opening.push(ChatMessage::user(&*req.prompt));
+    }
     let mut chat = ChatRequest::new(opening);
-    if let Some(system) = &req.system {
+    if let Some(system) = &req.system
+        && breakpoint.is_none()
+    {
         chat = chat.with_system(&**system);
     }
     for msg in req.messages.iter() {
         chat = chat.append_message(orno_msg_to_genai(msg));
     }
     if !req.tools.is_empty() {
-        chat = chat.with_tools(req.tools.iter().map(orno_tool_to_genai));
+        let mut tools: Vec<Tool> = req.tools.iter().map(orno_tool_to_genai).collect();
+        if let Some(cc) = breakpoint
+            && let Some(last) = tools.pop()
+        {
+            tools.push(last.with_cache_control(cc));
+        }
+        chat = chat.with_tools(tools);
     }
     chat
 }
@@ -1290,6 +1319,7 @@ mod cache_usage_tests {
 #[cfg(test)]
 mod prompt_cache_tests {
     use super::*;
+    use crate::llm::OrnoChatTool;
     use crate::middleware::cache::{CacheTtl, PromptCacheSettings};
     use rstest::rstest;
     use serde_json::{Value, json};
@@ -1312,20 +1342,56 @@ mod prompt_cache_tests {
         }
     }
 
-    async fn sent_body(provider: &str, model: &str, cache: Option<PromptCacheSettings>) -> Value {
+    fn request(provider: &str, model: &str, cache: Option<PromptCacheSettings>) -> LlmRequest {
+        let mut req = LlmRequest::from_prompt(provider, model, "hi");
+        req.prompt_cache = cache;
+        req
+    }
+
+    fn tool(name: &str) -> OrnoChatTool {
+        OrnoChatTool {
+            name: name.to_string(),
+            description: format!("{name} a file"),
+            schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        }
+    }
+
+    fn agent_request(
+        provider: &str,
+        model: &str,
+        cache: Option<PromptCacheSettings>,
+        system: Option<&str>,
+        tools: &[&str],
+    ) -> LlmRequest {
+        let mut req = request(provider, model, cache);
+        req.system = system.map(Arc::from);
+        req.tools = Arc::new(tools.iter().copied().map(tool).collect());
+        req
+    }
+
+    fn has_cache_control(value: &Value) -> bool {
+        match value {
+            Value::Object(map) => {
+                map.contains_key("cache_control") || map.values().any(has_cache_control)
+            },
+            Value::Array(items) => items.iter().any(has_cache_control),
+            _ => false,
+        }
+    }
+
+    async fn sent_body(mut req: LlmRequest) -> Value {
+        let provider = req.provider.clone();
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(answer(provider)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer(&provider)))
             .expect(1)
             .mount(&server)
             .await;
-        let secrets = provider_api_key_env(provider)
+        let secrets = provider_api_key_env(&provider)
             .map(|key| (key.to_string(), "loopback-key".to_string()))
             .into_iter()
             .collect();
-        let transport = GenAiTransport::from_providers([provider], &secrets).unwrap();
-        let mut req = LlmRequest::from_prompt(provider, model, "hi");
-        req.prompt_cache = cache;
+        let transport = GenAiTransport::from_providers([&*provider], &secrets).unwrap();
         req.endpoint = Some(Arc::new(EndpointOverride {
             base_url: Some(format!("{}/v1", server.uri())),
             headers: BTreeMap::new(),
@@ -1354,8 +1420,131 @@ mod prompt_cache_tests {
         #[case] cache: Option<PromptCacheSettings>,
         #[case] expected: Option<Value>,
     ) {
-        let body = sent_body(provider, model, cache).await;
+        let body = sent_body(request(provider, model, cache)).await;
         assert_eq!(body.get("cache_control"), expected.as_ref(), "{body}");
+    }
+
+    const FIVE_MINUTES: Option<PromptCacheSettings> = Some(PromptCacheSettings {
+        ttl: Some(CacheTtl::FiveMinutes),
+    });
+
+    // Anthropic caches tools and system as separate prefixes, so each gets its own breakpoint.
+    #[rstest]
+    #[case::default_ttl(ON, json!({"type": "ephemeral"}))]
+    #[case::one_hour(HOUR, json!({"type": "ephemeral", "ttl": "1h"}))]
+    #[case::five_minutes(FIVE_MINUTES, json!({"type": "ephemeral", "ttl": "5m"}))]
+    #[tokio::test]
+    async fn anthropic_marks_the_system_prompt_and_the_last_tool(
+        #[case] cache: Option<PromptCacheSettings>,
+        #[case] expected: Value,
+    ) {
+        let req = agent_request(
+            "anthropic",
+            "claude-sonnet-4-6",
+            cache,
+            Some("be brief"),
+            &["Read", "Edit"],
+        );
+
+        let body = sent_body(req).await;
+
+        assert_eq!(body["system"][0]["text"], "be brief", "{body}");
+        assert_eq!(
+            body["system"][0].get("cache_control"),
+            Some(&expected),
+            "{body}"
+        );
+        assert_eq!(body["tools"][1]["name"], "Edit", "{body}");
+        assert_eq!(
+            body["tools"][1].get("cache_control"),
+            Some(&expected),
+            "{body}"
+        );
+        assert!(body["tools"][0].get("cache_control").is_none(), "{body}");
+        assert_eq!(body.get("cache_control"), Some(&expected), "{body}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_without_a_system_prompt_marks_only_the_last_tool() {
+        let req = agent_request(
+            "anthropic",
+            "claude-sonnet-4-6",
+            ON,
+            None,
+            &["Read", "Edit"],
+        );
+
+        let body = sent_body(req).await;
+
+        let expected = json!({"type": "ephemeral"});
+        assert!(body.get("system").is_none(), "{body}");
+        assert_eq!(
+            body["tools"][1].get("cache_control"),
+            Some(&expected),
+            "{body}"
+        );
+        assert!(body["tools"][0].get("cache_control").is_none(), "{body}");
+        assert_eq!(body.get("cache_control"), Some(&expected), "{body}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_without_tools_marks_only_the_system_prompt() {
+        let req = agent_request("anthropic", "claude-sonnet-4-6", ON, Some("be brief"), &[]);
+
+        let body = sent_body(req).await;
+
+        let expected = json!({"type": "ephemeral"});
+        assert_eq!(body["system"][0]["text"], "be brief", "{body}");
+        assert_eq!(
+            body["system"][0].get("cache_control"),
+            Some(&expected),
+            "{body}"
+        );
+        assert!(body.get("tools").is_none(), "{body}");
+        assert_eq!(body.get("cache_control"), Some(&expected), "{body}");
+    }
+
+    #[tokio::test]
+    async fn openrouter_claude_keeps_only_the_top_level_breakpoint() {
+        let req = agent_request(
+            "openrouter",
+            "anthropic/claude-sonnet-4.6",
+            ON,
+            Some("be brief"),
+            &["Read", "Edit"],
+        );
+
+        let mut body = sent_body(req).await;
+
+        let top_level = body.as_object_mut().unwrap().remove("cache_control");
+        assert_eq!(top_level, Some(json!({"type": "ephemeral"})), "{body}");
+        assert!(!has_cache_control(&body), "{body}");
+        assert_eq!(body["tools"].as_array().map(Vec::len), Some(2), "{body}");
+        assert!(
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "system"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn caching_off_sends_no_breakpoints_and_a_plain_system_string() {
+        let req = agent_request(
+            "anthropic",
+            "claude-sonnet-4-6",
+            None,
+            Some("be brief"),
+            &["Read", "Edit"],
+        );
+
+        let body = sent_body(req).await;
+
+        assert!(!has_cache_control(&body), "{body}");
+        assert_eq!(body["system"], "be brief", "{body}");
+        assert_eq!(body["tools"].as_array().map(Vec::len), Some(2), "{body}");
     }
 
     #[test]

@@ -136,6 +136,13 @@ that for `1h`), and a cache read at a small fraction of it. An agent that makes
 only one request pays the write without a later read, so turn the control off
 for single-shot agents.
 
+With the `anthropic` provider, `prompt_cache` also marks two explicit
+breakpoints: one after the tool definitions and one after the system prompt.
+The tools and system prefix stays cached while the conversation tail changes.
+Both use the same `ttl` as the top-level control, so a longer-lived entry never
+follows a shorter one, as Anthropic requires. `openrouter` with an `anthropic/`
+model gets only the top-level control.
+
 OpenAI and DeepSeek models cache repeated prefixes on their own, and Orno sends
 nothing extra for them or for Ollama. Enable `cache_telemetry` to see cache
 reads and writes on `llm_response_received` events.
