@@ -485,3 +485,163 @@ async fn pii_in_opaque_raw_block_keys_is_left_byte_identical(
 
     assert_eq!(stored, block);
 }
+
+const TOKEN: &str = "tok_7f3a9c21";
+
+fn token_privacy(action: PrivacyAction) -> Arc<ResolvedMiddleware> {
+    Arc::new(ResolvedMiddleware {
+        pii: Some(PiiSettings {
+            recognizers: vec![Recognizer::Regex {
+                id: "token".into(),
+                action,
+                pattern: r"tok_[0-9a-f]{8}".into(),
+            }],
+            ..PiiSettings::default()
+        }),
+        ..ResolvedMiddleware::default()
+    })
+}
+
+fn item_with(title: &str, key: &str, value: &str) -> RawBlock {
+    let mut block = search_result(title);
+    block.data["content"][0][key] = json!(value);
+    block
+}
+
+fn source_block(kind: &str, media_type: &str, data: &str) -> RawBlock {
+    raw(json!({
+        "type": kind,
+        "source": {"type": "base64", "media_type": media_type, "data": data},
+    }))
+}
+
+type Privacy = fn(PrivacyAction) -> Arc<ResolvedMiddleware>;
+
+// Opaque keys stay opaque at any depth; a provider signs nested payloads too.
+#[rstest]
+#[case::email_in_encrypted_content(
+    email_privacy,
+    item_with("Q", "encrypted_content", "Ek4bob@example.com")
+)]
+#[case::regex_in_encrypted_content(token_privacy, item_with("Q", "encrypted_content", TOKEN))]
+#[case::email_in_thought_signature(
+    email_privacy,
+    item_with("Q", "thoughtSignature", "sig-bob@example.com")
+)]
+#[case::email_in_encrypted_index(
+    email_privacy,
+    item_with("Q", "encrypted_index", "idx-bob@example.com")
+)]
+#[case::email_in_image_source_data(
+    email_privacy,
+    source_block("image", "image/png", "iVBORbob@example.com")
+)]
+#[case::regex_in_image_source_data(token_privacy, source_block("image", "image/png", TOKEN))]
+#[case::email_in_document_source_data(
+    email_privacy,
+    source_block("document", "application/pdf", "JVBERbob@example.com")
+)]
+#[case::top_level_thought_signature(
+    email_privacy,
+    result_with("thoughtSignature", "sig-bob@example.com")
+)]
+#[case::top_level_encrypted_index(
+    email_privacy,
+    result_with("encrypted_index", "idx-bob@example.com")
+)]
+#[tokio::test]
+async fn pii_in_nested_opaque_raw_block_values_is_left_byte_identical(
+    #[case] privacy: Privacy,
+    #[case] block: RawBlock,
+    #[values(PrivacyAction::Redact, PrivacyAction::Block)] action: PrivacyAction,
+    #[values(Route::Response, Route::Seeded)] route: Route,
+) {
+    let stored = protect_one(route, block.clone(), privacy(action))
+        .await
+        .expect("an opaque value must not fail the run");
+
+    assert_eq!(stored, block);
+}
+
+#[rstest]
+#[case::email_title(
+    email_privacy,
+    item_with(EMAIL, "encrypted_content", "Ek4bob@example.com"),
+    item_with("[REDACTED:EMAIL]", "encrypted_content", "Ek4bob@example.com")
+)]
+#[case::regex_title(
+    token_privacy,
+    item_with(TOKEN, "encrypted_content", TOKEN),
+    item_with("[REDACTED:REGEX]", "encrypted_content", TOKEN)
+)]
+#[case::email_url(
+    email_privacy,
+    raw(json!({"type": "web_search_tool_result", "content": [
+        {"type": "web_search_result", "url": "mailto:bob@example.com", "encrypted_content": "Ek4bob@example.com"},
+    ]})),
+    raw(json!({"type": "web_search_tool_result", "content": [
+        {"type": "web_search_result", "url": "mailto:[REDACTED:EMAIL]", "encrypted_content": "Ek4bob@example.com"},
+    ]})),
+)]
+// An item holding only opaque keys must keep its slot, or the title lands on the wrong item.
+#[case::after_an_opaque_only_item(
+    email_privacy,
+    raw(json!({"type": "web_search_tool_result", "content": [
+        {"type": "web_search_result", "encrypted_content": "Ek4alice@example.com"},
+        {"type": "web_search_result", "title": EMAIL, "encrypted_content": "Ek4bob@example.com"},
+    ]})),
+    raw(json!({"type": "web_search_tool_result", "content": [
+        {"type": "web_search_result", "encrypted_content": "Ek4alice@example.com"},
+        {"type": "web_search_result", "title": "[REDACTED:EMAIL]", "encrypted_content": "Ek4bob@example.com"},
+    ]})),
+)]
+#[tokio::test]
+async fn readable_nested_fields_are_redacted_beside_untouched_opaque_values(
+    #[case] privacy: Privacy,
+    #[case] block: RawBlock,
+    #[case] expected: RawBlock,
+    #[values(Route::Response, Route::Seeded)] route: Route,
+) {
+    let stored = protect_one(route, block, privacy(PrivacyAction::Redact))
+        .await
+        .expect("a redacted block must not fail the run");
+
+    assert_eq!(stored, expected);
+}
+
+// Providers only parse object blocks, so a non-object one comes from seeded history alone.
+#[rstest]
+#[case::string(json!("mail bob@example.com"), json!("mail [REDACTED:EMAIL]"))]
+#[case::array(json!(["bob@example.com", "keep"]), json!(["[REDACTED:EMAIL]", "keep"]))]
+#[case::clean_string(json!("Q"), json!("Q"))]
+#[tokio::test]
+async fn seeded_non_object_raw_block_data_is_redacted_in_its_shape(
+    #[case] data: Value,
+    #[case] expected: Value,
+) {
+    let stored = protect_one(
+        Route::Seeded,
+        raw(data),
+        email_privacy(PrivacyAction::Redact),
+    )
+    .await
+    .expect("a redacted block must not fail the run");
+
+    assert_eq!(stored, raw(expected));
+}
+
+#[rstest]
+#[case::string(json!("mail bob@example.com"))]
+#[case::array(json!(["bob@example.com", "keep"]))]
+#[tokio::test]
+async fn seeded_non_object_raw_block_matching_a_block_rule_is_never_sent(#[case] data: Value) {
+    let transport = scripted(vec![text_response("done")]);
+    let agent = echo_agent(transport.clone());
+    let mut req = seeded_request(raw(data));
+    req.middleware = email_privacy(PrivacyAction::Block);
+
+    let run = agent.run("run_test", "n", req).await;
+
+    assert_privacy_blocked(&run.result);
+    assert!(transport.messages_seen().is_empty());
+}

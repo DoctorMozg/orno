@@ -332,8 +332,8 @@ impl LoopAgent {
         Ok(())
     }
 
-    /// Only a raw block's readable entries are scanned, namespaced so tool-argument field rules
-    /// miss them; opaque keys hold signed or encrypted payloads that must round-trip unchanged.
+    /// Scans a raw block's readable strings under `raw_block`, opaque keys skipped at any depth,
+    /// and writes redactions back in place; non-object data is scanned whole.
     fn protect_raw_blocks(
         &self,
         middleware: &ResolvedMiddleware,
@@ -348,14 +348,8 @@ impl LoopAgent {
                 Payload::Json(&mut projection),
                 Boundary::Content,
             )?;
-            if decision.disposition != Disposition::Redacted {
-                continue;
-            }
-            if let (Value::Object(fields), Value::Object(redacted)) = (
-                &mut block.data,
-                projection[turns::RAW_BLOCK_NAMESPACE].take(),
-            ) {
-                fields.extend(redacted);
+            if decision.disposition == Disposition::Redacted {
+                turns::write_raw_block_text(&mut block.data, projection);
             }
         }
         Ok(())
