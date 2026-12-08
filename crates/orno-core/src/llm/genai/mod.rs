@@ -339,10 +339,17 @@ fn anthropic_breakpoint(req: &LlmRequest) -> Option<CacheControl> {
 
 fn build_chat(req: &LlmRequest) -> ChatRequest {
     let breakpoint = anthropic_breakpoint(req);
+    // Anthropic rejects an empty text block, so an empty system prompt stays on the
+    // plain `with_system` path.
+    let cached_system = req
+        .system
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .zip(breakpoint.as_ref());
     let mut opening = Vec::new();
     // genai leaves `ChatRequest::system` uncached; a System-role message carries the breakpoint.
-    if let (Some(system), Some(cc)) = (&req.system, &breakpoint) {
-        opening.push(ChatMessage::system(&**system).with_options(cc.clone()));
+    if let Some((system, cc)) = cached_system {
+        opening.push(ChatMessage::system(system).with_options(cc.clone()));
     }
     // An empty prompt means the conversation, new turn included, is all in `messages`.
     if !req.prompt.is_empty() {
@@ -350,7 +357,7 @@ fn build_chat(req: &LlmRequest) -> ChatRequest {
     }
     let mut chat = ChatRequest::new(opening);
     if let Some(system) = &req.system
-        && breakpoint.is_none()
+        && cached_system.is_none()
     {
         chat = chat.with_system(&**system);
     }
@@ -1428,7 +1435,8 @@ mod prompt_cache_tests {
         ttl: Some(CacheTtl::FiveMinutes),
     });
 
-    // Anthropic caches tools and system as separate prefixes, so each gets its own breakpoint.
+    // Anthropic prefixes are cumulative (tools, then system); the tool breakpoint keeps a
+    // shorter prefix reusable when the system prompt differs.
     #[rstest]
     #[case::default_ttl(ON, json!({"type": "ephemeral"}))]
     #[case::one_hour(HOUR, json!({"type": "ephemeral", "ttl": "1h"}))]
@@ -1455,6 +1463,30 @@ mod prompt_cache_tests {
             "{body}"
         );
         assert_eq!(body["tools"][1]["name"], "Edit", "{body}");
+        assert_eq!(
+            body["tools"][1].get("cache_control"),
+            Some(&expected),
+            "{body}"
+        );
+        assert!(body["tools"][0].get("cache_control").is_none(), "{body}");
+        assert_eq!(body.get("cache_control"), Some(&expected), "{body}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_with_an_empty_system_prompt_marks_only_the_last_tool() {
+        let req = agent_request(
+            "anthropic",
+            "claude-sonnet-4-6",
+            ON,
+            Some(""),
+            &["Read", "Edit"],
+        );
+
+        let body = sent_body(req).await;
+
+        let expected = json!({"type": "ephemeral"});
+        assert_eq!(body["system"], "", "{body}");
+        assert!(!has_cache_control(&body["system"]), "{body}");
         assert_eq!(
             body["tools"][1].get("cache_control"),
             Some(&expected),
