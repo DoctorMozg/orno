@@ -15,12 +15,22 @@ _VERSION_FILE = _PROJECT / "src" / "orno" / "_version.py"
 
 
 def _cargo_version() -> str:
-    with (_ROOT / "Cargo.toml").open("rb") as manifest:
-        version = tomllib.load(manifest)["workspace"]["package"]["version"]
+    manifest_path = _ROOT / "Cargo.toml"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"{manifest_path} not found: build from an orno checkout or an sdist"
+        )
+    with manifest_path.open("rb") as manifest:
+        package = tomllib.load(manifest).get("workspace", {}).get("package", {})
+    version = package.get("version")
+    if not isinstance(version, str):
+        raise ValueError(f"{manifest_path} has no [workspace.package] version")
     return str(Version(version))
 
 
 def _recorded_version() -> str:
+    if not _VERSION_FILE.is_file():
+        raise FileNotFoundError(f"{_VERSION_FILE} is missing from the sdist")
     text = _VERSION_FILE.read_text(encoding="utf-8")
     match = re.fullmatch(r'VERSION = "([^"]+)"\n', text)
     if match is None:
@@ -28,13 +38,23 @@ def _recorded_version() -> str:
     return match.group(1)
 
 
+def _check_recorded_version(expected: str) -> None:
+    recorded = _recorded_version()
+    if recorded != expected:
+        raise ValueError(
+            f"{_VERSION_FILE} records {recorded}, but PKG-INFO has {expected}"
+        )
+
+
 def project_version() -> str:
-    """Return the Cargo version on a checkout and the recorded one in an sdist."""
-    if not (_ROOT / "Cargo.toml").is_file():
+    """Return the sdist's recorded version, or the Cargo version on a checkout."""
+    # Hatchling takes an sdist's version from PKG-INFO and skips this function;
+    # the branch keeps direct calls and other frontends off a foreign ../Cargo.toml.
+    if (_PROJECT / "PKG-INFO").is_file():
         return _recorded_version()
     version = _cargo_version()
-    # Hatchling resolves the version before it globs license files, so a
-    # build hook would be too late to provide these sdist and wheel inputs.
+    # Hatchling resolves the version, then globs license-files, before any build hook,
+    # so LICENSE is copied here; _version.py is written here to keep one version site.
     _VERSION_FILE.write_text(f'VERSION = "{version}"\n', encoding="utf-8")
     shutil.copyfile(_ROOT / "LICENSE", _PROJECT / "LICENSE")
     return version
@@ -44,6 +64,10 @@ class CustomBuildHook(BuildHookInterface):
     def initialize(self, version: str, build_data: dict[str, object]) -> None:
         if version == "editable":
             return
+        if (_PROJECT / "PKG-INFO").is_file():
+            # project_version() never runs for an sdist, so check its _version.py here.
+            self.app.display_debug(f"checking {_VERSION_FILE} against PKG-INFO")
+            _check_recorded_version(self.metadata.version)
         platform_tag = os.environ.get("ORNO_WHEEL_PLATFORM", "any")
         if platform_tag == "any":
             # The fallback wheel finds a native binary at run time instead.

@@ -49,15 +49,18 @@ The `package-pypi` jobs verify each GitHub Release archive and build a wheel con
 
 PyPI publishes through the Trusted Publisher for the project `orno` (owner `DoctorMozg`, repository `orno`, workflow `release.yml`, environment `pypi`) and runs only when the repository variable `PYPI_PUBLISH_ENABLED` is `true`. A new project needs a pending publisher before its first upload. [PyPI pending publishers](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
 
-The `any` job also builds the source distribution, `orno-<X.Y.Z>.tar.gz`, and runs `twine check --strict` on it along with its wheel. `pip install orno-<X.Y.Z>.tar.gz` builds the binary-less `py3-none-any` wheel, so the sdist works on any platform that has `orno` on `PATH`.
+When the tag's `python/pyproject.toml` declares `[tool.hatch.build.targets.sdist]`, the `any` job also builds the source distribution, `orno-<X.Y.Z>.tar.gz`, and runs `twine check --strict` on it along with its wheel. It then builds a wheel from the sdist with `ORNO_WHEEL_PLATFORM` and `ORNO_WHEEL_BINARY` unset, as a user's install would. That build fails if the sdist's `_version.py` is missing, malformed or disagrees with its PKG-INFO, and the job stops before uploading anything unless the resulting wheel is `py3-none-any`, contains `orno/_version.py` and carries the release version. Last, it installs that wheel in a fresh virtual environment and imports it, so a module missing from the sdist also stops the job before uploading. `pip install orno-<X.Y.Z>.tar.gz` builds the binary-less `py3-none-any` wheel, so the sdist works on any platform that has `orno` on `PATH`.
 
-The `publish-pypi` job collects the seven wheels and the sdist after all five smoke tests pass. If the upload stops midway, rerun the publish job. It checks the checksums of files already on PyPI before uploading the missing ones. A release with publishing disabled still produces the wheel and sdist artifacts.
+The `any` job records whether it built an sdist in `sdist-state.txt`, as `built` or `unsupported`. The `publish-pypi` job collects the seven wheels, the sdist when there is one, and that file after all five smoke tests pass. It stops unless the file is present and the set is seven wheels and one sdist, or seven wheels alone when the file says `unsupported`, all of one version. It removes the file before uploading. If the upload stops midway, rerun the publish job. It checks the checksums of files already on PyPI before uploading the missing ones. A release with publishing disabled still produces the wheel and sdist artifacts.
 
 To rebuild wheels for a published release after a workflow fix, run the release
 workflow from `master` with the existing tag. It uses the source and native
 archives from that tag and publishes wheels once they pass the native tests.
 The tag needs the musl archives and a dated CHANGELOG heading, so this works
-for v2.3.0 and later.
+for v2.3.0 and later. Only a tag whose `python/pyproject.toml` declares
+`[tool.hatch.build.targets.sdist]` (v3.0.0 and later) gets an sdist. For an
+older tag the `any` job logs that it skips the sdist and records `unsupported`
+in `sdist-state.txt`, so the rebuild publishes only the missing wheels.
 
 ```bash
 gh workflow run release.yml --ref master -f tag=v<X.Y.Z>
