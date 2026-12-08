@@ -413,7 +413,7 @@ impl CallEnv {
         value: &mut Value,
         policy: &ResolvedMiddleware,
     ) -> bool {
-        // Custom executors may return no transcript; replayed results never reach this check.
+        // Custom executors may return no transcript.
         let transcript = take_array(value, "transcript");
         let boundary = Boundary::Structured {
             protected: &["/usage", "/finish_reason"],
@@ -440,10 +440,6 @@ impl CallEnv {
     fn valid_agent_result(&self, name: &str, value: &Value) -> bool {
         value.get("text").is_some()
             && value.get("state").is_some()
-            // Only a non-array transcript (custom executors) can remain here; arrays go per message.
-            && value
-                .get("transcript")
-                .is_none_or(|transcript| parse_history(transcript).is_ok())
             && self.spec.agents[name]
                 .output_schema
                 .as_ref()
@@ -601,18 +597,23 @@ impl CallEnv {
                 return output;
             },
         };
-        match result {
-            Ok(resp) => CallOutput {
-                failure: None,
-                js: Ok(Self::agent_result(resp)),
-                usage,
+        let failure = match result.map(Self::agent_result) {
+            Ok(Ok(js)) => {
+                return CallOutput {
+                    failure: None,
+                    js: Ok(js),
+                    usage,
+                };
             },
-            Err(err) => {
-                let mut output = CallOutput::rejected(Self::executor_failure(&err));
-                output.usage = usage;
-                output
+            Ok(Err(failure)) => {
+                tracing::debug!(node.id = %call.node_id(), "agent executor returned a malformed transcript");
+                failure
             },
-        }
+            Err(err) => Self::executor_failure(&err),
+        };
+        let mut output = CallOutput::rejected(failure);
+        output.usage = usage;
+        output
     }
 
     /// Admit active, structured input before a tape hit can settle the call.
@@ -888,7 +889,7 @@ impl CallEnv {
     }
 
     /// Shape the executor's payload as the script's `AgentResult`.
-    fn agent_result(resp: NodeResponse) -> Value {
+    fn agent_result(resp: NodeResponse) -> Result<Value, NodeFailure> {
         let output = resp.output;
         let total = &output["total_usage"];
         let mut usage = Map::new();
@@ -909,9 +910,10 @@ impl CallEnv {
         result.insert("usage".to_string(), Value::Object(usage));
         result.insert("finish_reason".to_string(), output["finish_reason"].clone());
         if let Some(transcript) = output.get("transcript") {
+            check_transcript(transcript)?;
             result.insert("transcript".to_string(), transcript.clone());
         }
-        Value::Object(result)
+        Ok(Value::Object(result))
     }
 
     fn executor_failure(err: &NodeError) -> NodeFailure {
@@ -1001,6 +1003,27 @@ fn parse_history(value: &Value) -> Result<Vec<OrnoChatMessage>, String> {
                 .map_err(|err| format!("`history[{index}]` is not a chat message: {err}"))
         })
         .collect()
+}
+
+/// Rejects a `transcript` that is not a list of chat messages. The error never echoes
+/// serde's text, which quotes the offending content.
+fn check_transcript(value: &Value) -> Result<(), NodeFailure> {
+    let Some(items) = value.as_array() else {
+        return Err(NodeFailure::ExecutorError {
+            error:
+                "the agent executor returned a `transcript` that is not an array of chat messages"
+                    .to_string(),
+        });
+    };
+    match items
+        .iter()
+        .position(|item| OrnoChatMessage::deserialize(item).is_err())
+    {
+        Some(index) => Err(NodeFailure::ExecutorError {
+            error: format!("`transcript[{index}]` from the agent executor is not a chat message"),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Remove `key` from an object when it holds an array; any other value stays put.
@@ -1177,7 +1200,8 @@ impl MessageGuard<'_> {
         Some((message, dropped))
     }
 
-    /// Reasoning parts `policy` leaves unchanged; a changed text or signature drops them all.
+    /// PII rules see only readable reasoning; secrets are checked everywhere.
+    /// A changed text or signature drops all.
     fn kept_reasoning(
         &self,
         field: &str,
@@ -1186,13 +1210,12 @@ impl MessageGuard<'_> {
     ) -> Vec<Value> {
         let mut kept = Vec::with_capacity(parts.len());
         for (k, part) in parts.into_iter().enumerate() {
-            let mut holder = vec![Value::Null; k];
-            holder.push(part.clone());
-            let mut wrapper = in_slot(field, json!({ "reasoning": holder }));
-            let unchanged = self
-                .redactor
-                .protect_json(&mut wrapper, policy, Boundary::Content)
-                && wrapper.pointer(&format!("/{field}/0/reasoning/{k}")) == Some(&part);
+            let mut redacted = part.clone();
+            self.redactor.redact_json(&mut redacted);
+            let unchanged = redacted == part
+                && (policy.pii.is_none()
+                    || readable_reasoning(&part)
+                        .is_none_or(|readable| self.unchanged_at(field, k, &readable, policy)));
             if unchanged {
                 kept.push(part);
             } else if matches!(part["type"].as_str(), Some("text" | "signature")) {
@@ -1201,6 +1224,55 @@ impl MessageGuard<'_> {
             }
         }
         kept
+    }
+
+    /// Whether `policy` leaves `part` as is at `/<field>/0/reasoning/<k>`.
+    fn unchanged_at(
+        &self,
+        field: &str,
+        k: usize,
+        part: &Value,
+        policy: &ResolvedMiddleware,
+    ) -> bool {
+        let mut holder = vec![Value::Null; k];
+        holder.push(part.clone());
+        let mut wrapper = in_slot(field, json!({ "reasoning": holder }));
+        self.redactor
+            .protect_json(&mut wrapper, policy, Boundary::Content)
+            && wrapper.pointer(&format!("/{field}/0/reasoning/{k}")) == Some(part)
+    }
+}
+
+// Same denylist as `BLOCK_OPAQUE_KEYS` in `agent/loop_agent/turns.rs`.
+const REASONING_OPAQUE_KEYS: [&str; 7] = [
+    "type",
+    "id",
+    "index",
+    "format",
+    "signature",
+    "data",
+    "encrypted_content",
+];
+
+/// The part PII rules may scan: none for a signature or an opaque block, a block's
+/// readable entries in its own shape, any other part as is.
+fn readable_reasoning(part: &Value) -> Option<Value> {
+    match part["type"].as_str() {
+        Some("signature") => None,
+        Some("block") => {
+            let projection: Map<String, Value> = part["data"]
+                .as_object()?
+                .iter()
+                .filter(|(key, value)| {
+                    !REASONING_OPAQUE_KEYS.contains(&key.as_str())
+                        && !value.is_null()
+                        && value.as_str() != Some("")
+                })
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            (!projection.is_empty()).then(|| json!({ "type": "block", "data": projection }))
+        },
+        _ => Some(part.clone()),
     }
 }
 
