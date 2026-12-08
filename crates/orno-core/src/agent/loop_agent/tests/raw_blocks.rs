@@ -18,7 +18,7 @@ use crate::events::InMemorySink;
 use crate::llm::stream::tests::RecordingObserver;
 use crate::llm::{LlmResponse, OrnoChatMessage, RawBlock};
 use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
+use crate::middleware::privacy::{FieldRule, PiiSettings, PrivacyAction, Recognizer};
 use crate::tool::{ToolEffect, ToolHandler};
 
 const PROVIDER: &str = "anthropic";
@@ -374,4 +374,114 @@ async fn seeded_tool_call_raw_block_is_protected_on_the_provider_copy(
             assert!(transport.messages_seen().is_empty());
         },
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Route {
+    Response,
+    Seeded,
+}
+
+/// Runs one raw block through `pii`; returns it as the transcript or the provider copy holds it.
+async fn protect_one(
+    route: Route,
+    block: RawBlock,
+    middleware: Arc<ResolvedMiddleware>,
+) -> Result<RawBlock, AgentError> {
+    let (script, mut req) = match route {
+        Route::Response => (with_raw(text_response("done"), vec![block]), echo_request()),
+        Route::Seeded => (text_response("done"), seeded_request(block)),
+    };
+    let transport = scripted(vec![script]);
+    let agent = echo_agent(transport.clone());
+    req.middleware = middleware;
+
+    let run = agent.run("run_test", "n", req).await;
+
+    run.result?;
+    let stored = match route {
+        Route::Response => assistant_raw(&run.transcript, "done"),
+        Route::Seeded => assistant_raw(&transport.messages_seen()[0], "Found it."),
+    };
+    let [block] = <[RawBlock; 1]>::try_from(stored).expect("exactly one raw block");
+    Ok(block)
+}
+
+fn field_privacy(pointer: &str, action: PrivacyAction) -> Arc<ResolvedMiddleware> {
+    Arc::new(ResolvedMiddleware {
+        pii: Some(PiiSettings {
+            fields: vec![FieldRule {
+                id: "field".into(),
+                pointer: pointer.into(),
+                action,
+            }],
+            ..PiiSettings::default()
+        }),
+        ..ResolvedMiddleware::default()
+    })
+}
+
+// Field rules target tool arguments; a raw block's own shape must never line up with them.
+#[rstest]
+#[case::content_array_block("/content", search_result("Q"), PrivacyAction::Block)]
+#[case::content_array_redact("/content", search_result("Q"), PrivacyAction::Redact)]
+#[case::input_query_block("/input/query", search_call(), PrivacyAction::Block)]
+#[case::input_query_redact("/input/query", search_call(), PrivacyAction::Redact)]
+#[tokio::test]
+async fn tool_argument_field_rules_leave_raw_blocks_untouched(
+    #[case] pointer: &str,
+    #[case] block: RawBlock,
+    #[case] action: PrivacyAction,
+    #[values(Route::Response, Route::Seeded)] route: Route,
+) {
+    let stored = protect_one(route, block.clone(), field_privacy(pointer, action))
+        .await
+        .expect("a field rule must not fail the run on a raw block");
+
+    assert_eq!(stored, block);
+}
+
+#[rstest]
+#[case::nested_title(search_result(EMAIL), search_result("[REDACTED:EMAIL]"))]
+#[case::top_level_text(
+    raw(json!({"type": "citation_block", "id": "blk_1", "text": "mail bob@example.com"})),
+    raw(json!({"type": "citation_block", "id": "blk_1", "text": "mail [REDACTED:EMAIL]"})),
+)]
+#[tokio::test]
+async fn pii_in_raw_block_content_is_redacted_in_place(
+    #[case] block: RawBlock,
+    #[case] expected: RawBlock,
+    #[values(Route::Response, Route::Seeded)] route: Route,
+) {
+    let stored = protect_one(route, block, email_privacy(PrivacyAction::Redact))
+        .await
+        .expect("a redacted block must not fail the run");
+
+    assert_eq!(stored, expected);
+}
+
+fn result_with(key: &str, value: &str) -> RawBlock {
+    let mut block = search_result("Q");
+    block.data[key] = json!(value);
+    block
+}
+
+// Opaque keys carry signed or encrypted provider payloads that must round-trip unchanged.
+#[rstest]
+#[case::encrypted_content(result_with("encrypted_content", "Ek4bob@example.com"))]
+#[case::signature(result_with("signature", "sig-bob@example.com"))]
+#[case::data(result_with("data", "bob@example.com"))]
+#[case::tool_use_id(result_with("tool_use_id", "bob@example.com"))]
+#[case::only_opaque(raw(json!({"type": "compaction", "encrypted_content": "Ek4bob@example.com"})))]
+#[tokio::test]
+async fn pii_in_opaque_raw_block_keys_is_left_byte_identical(
+    #[case] block: RawBlock,
+    #[values(PrivacyAction::Redact, PrivacyAction::Block)] action: PrivacyAction,
+    #[values(Route::Response, Route::Seeded)] route: Route,
+) {
+    let stored = protect_one(route, block.clone(), email_privacy(action))
+        .await
+        .expect("an opaque value must not fail the run");
+
+    assert_eq!(stored, block);
 }
