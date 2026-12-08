@@ -68,19 +68,23 @@ function initRepository(cwd: string, env: Record<string, string>): void {
   git("commit", "--quiet", "--allow-empty", "-m", "Initialize example");
 }
 
-function makeWorkerEnv(agent: AgentOptions | undefined): Record<string, string> {
+function makeWorkerEnv(): Record<string, string> {
   const env: Record<string, string> = { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: devNull };
   for (const name of ["PATH", "HOME", "USERPROFILE", "SystemRoot", "TMPDIR", "TEMP", "TMP"]) {
     const value = process.env[name];
     if (value !== undefined) env[name] = value;
   }
-  env[tokenName] = demoToken;
+  return env;
+}
+
+function makeSecrets(agent: AgentOptions | undefined): Record<string, string> {
+  const secrets: Record<string, string> = { [tokenName]: demoToken };
   if (agent) {
     const key = process.env.OPENROUTER_API_KEY;
     if (!key) throw new Error("--agent requires OPENROUTER_API_KEY");
-    env.OPENROUTER_API_KEY = key;
+    secrets.OPENROUTER_API_KEY = key;
   }
-  return env;
+  return secrets;
 }
 
 function configureAgent(options: AgentOptions): AgentConfig {
@@ -123,6 +127,7 @@ function checkedStdout(result: CmdResult, operation: string): string {
 async function runExample(
   cwd: string,
   agent: AgentOptions | undefined,
+  secrets: Record<string, string>,
   options: RunOptions,
 ): Promise<void> {
   const agents: Record<string, AgentConfig> = agent ? { summarize: configureAgent(agent) } : {};
@@ -191,6 +196,8 @@ async function runExample(
       branch: merge.into, commit: merge.head_sha, files, merged: merge.results,
       secretRedacted: true, piiRedacted: true,
     };
+    // Reading an undeclared agent throws, so check the declared names first.
+    if (!("summarize" in ctx.agent)) return output;
     const summarize = ctx.agent.summarize;
     if (!summarize) return output;
 
@@ -210,7 +217,7 @@ async function runExample(
     ...options,
     cwd,
     env: { GREETING: greeting },
-    secrets: agent ? [tokenName, "OPENROUTER_API_KEY"] : [tokenName],
+    secrets,
   });
   console.log(JSON.stringify(result, null, 2));
 }
@@ -271,7 +278,8 @@ async function main(): Promise<void> {
     ...(baseUrl === undefined ? {} : { baseUrl }),
     ...(mcpUrl === undefined ? {} : { mcp: { url: mcpUrl, tool: mcpTool ?? "search_docs" } }),
   } : undefined;
-  const workerEnv = makeWorkerEnv(agent);
+  const workerEnv = makeWorkerEnv();
+  const secrets = makeSecrets(agent);
   const eventsFile = values.events === undefined ? undefined : openSync(values.events, "wx", 0o600);
   try {
     const options: RunOptions = {
@@ -287,7 +295,7 @@ async function main(): Promise<void> {
     const cwd = await mkdtemp(join(tmpdir(), "orno-npm-example-"));
     try {
       initRepository(cwd, workerEnv);
-      await runExample(cwd, agent, options);
+      await runExample(cwd, agent, secrets, options);
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }

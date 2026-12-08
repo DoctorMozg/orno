@@ -66,9 +66,34 @@ the plan and applies the configured policies and budgets to calls made through
 `run_finished` event contains Orno's redacted copy.
 
 The optional third argument accepts `cwd` for the worker's directory,
-`env` for pipeline data available through `ctx.env`, `secrets` for declared
-secret names, `signal` to cancel the run, `onEvent` for structured events,
-and `timeoutSecs`.
+`env` for pipeline data available through `ctx.env`, `secrets` for secret
+values, `signal` to cancel the run, `onEvent` and `onEventError` for
+structured events, `timeoutSecs`, and the run limits `maxParallel`,
+`excerptBytes`, and `maxNodeOutputBytes`.
+
+`secrets` maps each secret name to its value, for example
+`{ OPENAI_API_KEY: key }`. Its keys are the names the plan may reference with
+`orno.secret(name)`, and a provider key such as `OPENAI_API_KEY` in the map
+authenticates that provider. The SDK sends the values to the worker over its
+stdin pipe, so the worker does not read them from its environment. Orno
+redacts every secret value: it never appears in events, recordings, logs,
+error messages or `OrnoError.details`. Names must be non-empty and must not
+contain `=`, and values must be strings. An array of names throws a
+`TypeError`.
+
+`maxParallel`, `excerptBytes`, and `maxNodeOutputBytes` set the limits of
+`orno run --max-parallel`, `--stderr-tail-bytes`, and
+`--max-node-output-bytes`. The worker checks them the same way, so
+`maxParallel: 0` fails the run with an error that names the option.
+
+`onEvent` runs synchronously for each event, so an `async` function throws a
+`TypeError` at entry. When it throws, the SDK emits a process warning and the
+run continues; set `onEventError: "raise"` to abort the run with the error
+instead.
+
+`ctx.agent` and `ctx.cmd` throw a `TypeError` such as
+`unknown agent 'x'; declared: a, b` when code reads a name the plan does not
+declare.
 
 When a run ends, by abort, failure, or the callback returning, any `ctx` call
 still pending in a callback rejects with an error named `AbortError`; its
@@ -80,6 +105,9 @@ error. Don't swallow it. See the `cancelled` row of
 `budget.timeout_secs` plus 60 seconds, since the worker enforces the budget
 itself after MCP setup. When it expires the SDK throws an `OrnoError` with kind
 `worker_timeout`. The worker must also open the SDK session within 30 seconds.
+The error's `details` follow `WorkerTimeoutDetails`: `phase` is `handshake` or
+`run`, and `elapsed_secs` counts from the worker's spawn (see the
+[error reference](https://github.com/DoctorMozg/orno/blob/master/docs/reference/errors.md#sdk-worker_timeout)).
 On shutdown the SDK closes the worker's stdin, waits 10 seconds, sends
 `SIGTERM` (POSIX only), waits 3 more seconds, then kills it. On POSIX the
 worker runs in its own process group, so terminal signals reach it only
@@ -87,17 +115,25 @@ through the SDK.
 
 Use `workerEnv` to give the worker a specific process environment. Pass
 `{}` to start without inherited application variables. Include variables
-the worker needs, such as `PATH` for commands or credentials for the
-selected provider. On Windows, Node may supply OS variables such as
-`SystemRoot`. Orno resolves `orno.secret(name)` against the worker
-environment. Your Node callbacks use the application's environment.
+the worker needs, such as `PATH` for commands. Pass credentials through
+`secrets` instead. On Windows, Node may supply OS variables such as
+`SystemRoot`. Your Node callbacks use the application's environment.
 
 When Orno reports a structured run failure, the SDK throws an `OrnoError`
 with `kind` and `details`. A run that exceeds its wall-clock budget has kind
 `budget_exceeded` and `details.budget_kind` of `wall_clock`.
 A failed `ctx.agent` or `ctx.cmd` call rejects with one too: it carries the
 call's `node_id` (`review#1`) and the node failure's fields, such as
-`tool_name` and `reason_code` for kind `tool_denied`.
+`tool_name` and `reason_code` for kind `tool_denied`. When the run callback
+throws, the `OrnoError` has kind `exception`, its `cause` is the thrown value,
+and `stack_tail` holds the top frames of its stack, redacted like any other
+diagnostic.
+
+`orno.workerInfo()` resolves to the worker `run()` would start, without
+opening a session: its `path`, its `source` (`env` for `ORNO_BINARY`, or
+`bundled`), its `version`, the SDK's `sdkVersion` (`orno.version`), and
+whether the two are `compatible`, which means the same major.minor. `run()`
+emits a process warning when they differ.
 
 ## Middleware
 

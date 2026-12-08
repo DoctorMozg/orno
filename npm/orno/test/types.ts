@@ -1,7 +1,8 @@
 import {
-  EVENT_TYPES, isEvent, isReportedUsage, OrnoError, run, type BudgetKind, type ChatMessage,
-  type EventEnvelope, type EventType, type KnownEvent, type MiddlewareConfig, type ReportedUsage,
-  type ToolDenialCode, type Plan, type PlanContext, type PlanSpec, type RunContext,
+  EVENT_TYPES, isEvent, isReportedUsage, OrnoError, run, version, workerInfo, type BudgetKind,
+  type ChatMessage, type EventEnvelope, type EventType, type KnownEvent, type MiddlewareConfig,
+  type ReportedUsage, type ToolDenialCode, type Plan, type PlanContext, type PlanSpec, type RunContext,
+  type WorkerTimeoutDetails,
 } from "@doctormozg/orno";
 
 const result = await run(
@@ -178,3 +179,49 @@ function narrowEvents({ event }: EventEnvelope): void {
   void future, known, types;
 }
 void narrowEvents;
+
+const secretMap: Record<string, string> = { API_TOKEN: "value" };
+void run(broadPlan, () => undefined, {
+  secrets: secretMap,
+  maxParallel: 2,
+  excerptBytes: 8192,
+  maxNodeOutputBytes: 1_000_000,
+  onEventError: "raise",
+});
+void run(broadPlan, () => undefined, { secrets: { API_TOKEN: "value" }, onEventError: "log" });
+// @ts-expect-error Secrets map names to values; a names list is the 2.x shape.
+void run(broadPlan, () => undefined, { secrets: ["API_TOKEN"] });
+// @ts-expect-error Secret values are strings.
+void run(broadPlan, () => undefined, { secrets: { API_TOKEN: 1 } });
+// @ts-expect-error onEventError is "log" or "raise".
+void run(broadPlan, () => undefined, { onEventError: "ignore" });
+
+const info = await workerInfo();
+const compatible: boolean = info.compatible;
+const workerVersion: string = info.version;
+const source: "env" | "bundled" | "path" = info.source;
+const sdkVersion: string = version;
+void compatible, workerVersion, source, sdkVersion;
+
+function timeoutPhase(details: WorkerTimeoutDetails): "handshake" | "run" {
+  const elapsed: number = details.elapsed_secs;
+  const timer: number = details.timeout_secs;
+  if (details.phase === "run") {
+    const budget: number | undefined = details.budget_secs;
+    const margin: number | undefined = details.margin_secs;
+    void budget, margin;
+  }
+  // @ts-expect-error A handshake timeout carries no budget_secs.
+  const unnarrowed: number = details.budget_secs;
+  void elapsed, timer, unnarrowed;
+  return details.phase;
+}
+void timeoutPhase;
+
+const handshakeTimeout: WorkerTimeoutDetails = {
+  kind: "worker_timeout", phase: "handshake", timeout_secs: 30, elapsed_secs: 30.01,
+};
+const runTimeout: WorkerTimeoutDetails = {
+  kind: "worker_timeout", phase: "run", timeout_secs: 0.5, elapsed_secs: 1.6, budget_secs: 30, margin_secs: 60,
+};
+void handshakeTimeout, runTimeout;

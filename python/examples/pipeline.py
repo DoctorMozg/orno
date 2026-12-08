@@ -324,11 +324,10 @@ async def run_example(options: Options, events: TextIO | None) -> Output:
         if name in os.environ
     }
     env = {"PROJECT": "Orno SDK demo"}
-    worker_env = {**runtime_env, TOKEN_NAME: DEMO_TOKEN}
-    secrets = [TOKEN_NAME]
+    worker_env = dict(runtime_env)
+    secrets = {TOKEN_NAME: DEMO_TOKEN}
     if options.agent:
-        worker_env["OPENROUTER_API_KEY"] = os.environ["OPENROUTER_API_KEY"]
-        secrets.append("OPENROUTER_API_KEY")
+        secrets["OPENROUTER_API_KEY"] = os.environ["OPENROUTER_API_KEY"]
 
     with TemporaryDirectory(prefix="orno-python-") as directory:
         # Git inherits HOME from the worker; use a throwaway home for both Git invocations.

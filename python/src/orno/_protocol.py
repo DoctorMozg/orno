@@ -24,6 +24,7 @@ class CallRequest(CallMetadata):
 class Ready(TypedDict):
     type: Literal["ready"]
     run_id: str
+    version: str
 
 
 class Started(TypedDict):
@@ -84,7 +85,11 @@ def decode_frame(line: bytes) -> EngineFrame:
     value = json_object(decoded, "SDK message")
     match value.get("type"):
         case "ready":
-            return {"type": "ready", "run_id": field(value, "run_id", str)}
+            return {
+                "type": "ready",
+                "run_id": field(value, "run_id", str),
+                "version": field(value, "version", str),
+            }
         case "started":
             return {"type": "started"}
         case "event":

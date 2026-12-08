@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -47,6 +48,11 @@ after(() => {
 
 const budget = { max_agent_calls: 1, timeout_secs: 30 };
 const command = { argv: ["echo"] };
+
+// Whether the message states some number of seconds within [low, high].
+function namesTotalDeadline(message, low, high) {
+  return (message.match(/\d+(?:\.\d+)?/g) ?? []).map(Number).some((n) => n >= low && n <= high);
+}
 
 test("runs closures with typed context semantics and correlates out-of-order calls", async () => {
   const captured = "hello";
@@ -278,14 +284,15 @@ describe("agent call payloads", () => {
 });
 
 describe("a hung worker", { concurrency: true, skip: process.platform === "win32" }, () => {
-  const hangingRun = async (callback, options) => {
+  // `timeout_secs: 3` puts the mock into hang mode; `env` can override it.
+  const hangingRun = async (callback, options, { env = {}, timeoutSecs = 3 } = {}) => {
     const temp = mkdtempSync(join(tmpdir(), "orno-hung-"));
     const pidFile = join(temp, "worker.pid");
     try {
       const outcome = await run(
-        () => ({ budget: { ...budget, timeout_secs: 3 }, commands: { never: command } }),
+        () => ({ budget: { ...budget, timeout_secs: timeoutSecs }, commands: { never: command } }),
         callback,
-        { ...options, workerEnv: { ...process.env, ORNO_TEST_PID_FILE: pidFile } },
+        { ...options, workerEnv: { ...process.env, ...env, ORNO_TEST_PID_FILE: pidFile } },
       ).then(() => assert.fail("the hung run resolved"), (error) => error);
       return { error: outcome, pid: Number(readFileSync(pidFile, "utf8")) };
     } finally {
@@ -299,6 +306,7 @@ describe("a hung worker", { concurrency: true, skip: process.platform === "win32
   test("times out with worker_timeout, aborts pending calls, and kills the worker", async () => {
     let callError;
     const started = Date.now();
+    // A slow handshake makes the total since spawn differ from the run timer.
     const { error, pid } = await hangingRun(async (ctx) => {
       try {
         await ctx.cmd.never();
@@ -306,11 +314,15 @@ describe("a hung worker", { concurrency: true, skip: process.platform === "win32
         callError = caught;
         throw caught;
       }
-    }, { timeoutSecs: 0.5 });
+    }, { timeoutSecs: 0.5 }, { env: { ORNO_TEST_HANG: "1", ORNO_TEST_READY_DELAY_MS: "1000" }, timeoutSecs: 30 });
     assert.ok(error instanceof orno.OrnoError);
     assert.equal(error.kind, "worker_timeout");
-    assert.match(error.message, /0\.5 seconds/);
-    assert.deepEqual(error.details, { kind: "worker_timeout", timeout_secs: 0.5 });
+    const { elapsed_secs: elapsed, ...details } = error.details;
+    assert.deepEqual(details, {
+      kind: "worker_timeout", phase: "run", timeout_secs: 0.5, budget_secs: 30, margin_secs: 60,
+    });
+    assert.ok(elapsed >= 1.4 && elapsed < 10, `elapsed_secs ${elapsed}`);
+    assert.ok(namesTotalDeadline(error.message, 1.4, 10), error.message);
     assert.equal(callError.name, "AbortError");
     assert.equal(callError.cause, error);
     // 0.5 s timeout, 10 s stdin grace, 3 s SIGTERM grace, then SIGKILL.
@@ -332,6 +344,22 @@ describe("a hung worker", { concurrency: true, skip: process.platform === "win32
     }, { signal: controller.signal });
     assert.equal(error.name, "AbortError");
     assert.equal(callError.name, "AbortError");
+    assertGone(pid);
+  });
+
+  // The handshake timer is a fixed 30 s with no test hook, so this waits it out.
+  test("a worker that never opens the session times out in the handshake phase", async () => {
+    const { error, pid } = await hangingRun(
+      () => assert.fail("the silent worker never starts the callback"),
+      {},
+      { env: { ORNO_TEST_SILENT: "1" } },
+    );
+    assert.ok(error instanceof orno.OrnoError);
+    assert.equal(error.kind, "worker_timeout");
+    const { elapsed_secs: elapsed, ...details } = error.details;
+    assert.deepEqual(details, { kind: "worker_timeout", phase: "handshake", timeout_secs: 30 });
+    assert.ok(elapsed >= 29.5 && elapsed < 45, `elapsed_secs ${elapsed}`);
+    assert.ok(namesTotalDeadline(error.message, 30, 30), error.message);
     assertGone(pid);
   });
 });
@@ -386,4 +414,252 @@ test("a terminal interrupt reaches the engine once", { skip: process.platform ==
     lines.close();
     await closed;
   }
+});
+
+async function sentStartFrame(options) {
+  const { output } = await run(
+    () => ({ budget, commands: { start_frame: command } }),
+    async (ctx) => JSON.parse((await ctx.cmd.start_frame()).stdout),
+    options,
+  );
+  return output;
+}
+
+async function withBinary(path, body) {
+  const previous = process.env.ORNO_BINARY;
+  process.env.ORNO_BINARY = path;
+  try {
+    return await body();
+  } finally {
+    if (previous === undefined) delete process.env.ORNO_BINARY;
+    else process.env.ORNO_BINARY = previous;
+  }
+}
+
+describe("run options", () => {
+  test("run options are forwarded in the start frame", async () => {
+    const frame = await sentStartFrame({ maxParallel: 2, excerptBytes: 8192, maxNodeOutputBytes: 1_000_000 });
+    assert.equal(frame.max_parallel, 2);
+    assert.equal(frame.excerpt_bytes, 8192);
+    assert.equal(frame.max_node_output_bytes, 1_000_000);
+  });
+
+  test("secrets are sent as a name to value map", async () => {
+    const frame = await sentStartFrame({ secrets: { API_TOKEN: "value" } });
+    assert.deepEqual(frame.secrets, { API_TOKEN: "value" });
+  });
+
+  for (const [label, secrets, named] of [
+    ["an empty name", { "": "canary-empty" }, /empty/i],
+    ["a name containing =", { "API=TOKEN": "canary-equals" }, /API=TOKEN/],
+    ["a non-string value", { API_TOKEN: 271828182845 }, /API_TOKEN/],
+    ["a names list", ["API_TOKEN"], /secrets/],
+    ["a plain string", "API_TOKEN", /secrets/],
+  ]) {
+    test(`secrets with ${label} are rejected at entry`, async () => {
+      await assert.rejects(
+        orno.run(() => ({ budget }), () => assert.fail("callback started"), { secrets }),
+        (error) => {
+          assert.ok(error instanceof TypeError, `${error}`);
+          assert.match(error.message, named);
+          for (const value of ["canary-empty", "canary-equals", "271828182845"]) {
+            assert.ok(!error.message.includes(value), error.message);
+          }
+          return true;
+        },
+      );
+    });
+  }
+});
+
+describe("callback and onEvent failures", () => {
+  test("a callback exception becomes the cause and reports a stack tail", async () => {
+    class BadInput extends Error {}
+    let thrown;
+    function explode() {
+      thrown = new BadInput("bad input");
+      throw thrown;
+    }
+    await assert.rejects(run(() => ({ budget }), explode), (error) => {
+      assert.ok(error instanceof orno.OrnoError);
+      assert.equal(error.kind, "exception");
+      assert.equal(error.cause, thrown);
+      assert.match(error.stack_tail, /explode/);
+      return true;
+    });
+  });
+
+  const throwingOnEvent = ({ event }) => {
+    throw new Error(`cannot handle ${event.type}`);
+  };
+
+  test("a throwing onEvent does not stop the run", async () => {
+    const { output } = await run(() => ({ budget }), () => ({ done: true }), { onEvent: throwingOnEvent });
+    assert.deepEqual(output, { done: true });
+  });
+
+  test("onEventError raise aborts the run", async () => {
+    await assert.rejects(
+      run(() => ({ budget }), () => ({ done: true }), { onEvent: throwingOnEvent, onEventError: "raise" }),
+      (error) => /cannot handle/.test(`${error.message} ${error.cause?.message ?? ""}`),
+    );
+  });
+
+  test("an async onEvent is rejected at entry", async () => {
+    await assert.rejects(
+      orno.run(() => ({ budget }), () => assert.fail("callback started"), { onEvent: async () => {} }),
+      TypeError,
+    );
+  });
+
+  test("an unknown onEventError value is rejected at entry", async () => {
+    await assert.rejects(
+      orno.run(() => ({ budget }), () => assert.fail("callback started"), { onEventError: "ignore" }),
+      { name: "TypeError", message: /onEventError/ },
+    );
+  });
+});
+
+describe("unknown call names", () => {
+  const ctx = createRunContext(
+    { env: {}, run: { id: "run_sdk_test" } },
+    { budget, agents: { a: {}, b: {} }, commands: { build: command, test: command } },
+    async () => assert.fail("an unknown name dispatched a call"),
+  );
+
+  test("an unknown agent lists the declared agents", () => {
+    assert.throws(() => ctx.agent.x("hello"), {
+      name: "TypeError", message: "unknown agent 'x'; declared: a, b",
+    });
+  });
+
+  test("an unknown command lists the declared commands", () => {
+    assert.throws(() => ctx.cmd.deploy(), {
+      name: "TypeError", message: "unknown command 'deploy'; declared: build, test",
+    });
+  });
+
+  test("declared names stay enumerable", () => {
+    assert.deepEqual(Object.keys(ctx.agent), ["a", "b"]);
+    assert.equal(typeof ctx.cmd.build, "function");
+  });
+});
+
+describe("worker version", { skip: process.platform === "win32" }, () => {
+  const packageVersion = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+
+  test("version is the package version", () => {
+    assert.equal(orno.version, packageVersion);
+  });
+
+  const [major, minor, patch] = packageVersion.match(/^(\d+)\.(\d+)\.(\d+)/).slice(1).map(Number);
+
+  // Answers `--version` with the given version; any other call leaves a marker file.
+  async function withFakeWorker(workerVersion, body) {
+    const temp = mkdtempSync(join(tmpdir(), "orno-info-"));
+    const fake = join(temp, "orno");
+    writeFileSync(fake, [
+      `#!${process.execPath}`,
+      "const fs = require('node:fs');",
+      `if (process.argv[2] === '--version') { process.stdout.write('orno ${workerVersion}\\n'); process.exit(0); }`,
+      "fs.writeFileSync(__filename + '.session', '');",
+      "process.exit(3);",
+    ].join("\n"), { mode: 0o700 });
+    try {
+      await body(await withBinary(fake, () => orno.workerInfo()), fake);
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  }
+
+  test("workerInfo reports an incompatible worker without starting a session", async () => {
+    await withFakeWorker("9.9.0", (info, fake) => {
+      assert.equal(info.path, fake);
+      assert.equal(info.source, "env");
+      assert.equal(info.version, "9.9.0");
+      assert.equal(info.compatible, false);
+      assert.equal(existsSync(`${fake}.session`), false);
+    });
+  });
+
+  for (const [label, workerVersion, compatible] of [
+    ["the package version", packageVersion, true],
+    ["the same major.minor and another patch", `${major}.${minor}.${patch + 1}`, true],
+    ["another minor", `${major}.${minor + 1}.${patch}`, false],
+  ]) {
+    test(`workerInfo with ${label} reports compatible ${compatible}`, async () => {
+      await withFakeWorker(workerVersion, (info) => {
+        assert.equal(info.version, workerVersion);
+        assert.equal(info.compatible, compatible);
+      });
+    });
+  }
+
+  test("run warns when the worker's major.minor differs", async () => {
+    const warnings = [];
+    const collect = (warning) => warnings.push(warning.message);
+    process.on("warning", collect);
+    try {
+      await run(() => ({ budget }), () => null);
+      await run(() => ({ budget }), () => null, { workerEnv: { ...process.env, ORNO_TEST_READY_VERSION: "9.9.0" } });
+      await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+      process.off("warning", collect);
+    }
+    const versionWarnings = warnings.filter((message) => /version/i.test(message));
+    assert.equal(versionWarnings.length, 1, warnings.join("\n"));
+    assert.match(versionWarnings[0], /9\.9\.0/);
+  });
+});
+
+// The real worker, when one is built: `ORNO_BINARY` from the caller or the repository's debug build.
+const nativeBinary = [oldBinary, fileURLToPath(new URL("../../../target/debug/orno", import.meta.url))]
+  .find((path) => path && path !== binary && existsSync(path));
+
+test("a provider key from the secrets map authenticates without the worker environment", {
+  skip: process.platform === "win32" || nativeBinary === undefined ? "needs a built orno binary on POSIX" : false,
+}, async (t) => {
+  const key = "sk-npm-secrets-map-fixture-0042";
+  const authorizations = [];
+  const server = createServer(async (request, response) => {
+    for await (const chunk of request) void chunk;
+    authorizations.push(request.headers.authorization ?? "");
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({
+      id: "fixture", object: "chat.completion", model: "gpt-4o-mini",
+      choices: [{ index: 0, message: { role: "assistant", content: "authenticated" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
+    }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const temp = mkdtempSync(join(tmpdir(), "orno-secrets-"));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const events = [];
+  const plan = () => ({
+    budget: { max_agent_calls: 1, timeout_secs: 15 },
+    agents: {
+      review: {
+        model: "gpt-4o-mini",
+        provider: "openai",
+        base_url: `http://127.0.0.1:${server.address().port}/v1`,
+        policy: {
+          max_iterations: 1, max_total_tokens: 1000, max_tool_calls: 0,
+          max_subagent_depth: 0, allow_mutations: false, allow_network: false, on_parse_error: "fail",
+        },
+      },
+    },
+  });
+  const { output } = await withBinary(nativeBinary, () => orno.run(
+    plan,
+    async (ctx) => (await ctx.agent.review("Say hello.")).text,
+    { cwd: temp, workerEnv: {}, secrets: { OPENAI_API_KEY: key }, onEvent: (event) => events.push(event) },
+  ));
+  assert.equal(output, "authenticated");
+  assert.deepEqual(authorizations, [`Bearer ${key}`]);
+  assert.ok(!JSON.stringify(events).includes(key));
 });

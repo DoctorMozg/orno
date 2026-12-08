@@ -1,5 +1,6 @@
 """A typed, file-free interface to the Orno runner."""
 
+from ._binary import WorkerInfo, WorkerSource, sdk_version, worker_info
 from ._context import (
     AgentCall,
     AgentOptions,
@@ -77,7 +78,7 @@ from ._events import (
     WorktreeCreatedEvent,
     is_event,
 )
-from ._run import EventCallback, Plan, RunCallback, run
+from ._run import EventCallback, EventErrorPolicy, Plan, RunCallback, run
 from ._types import (
     AgentConfig,
     AgentEffort,
@@ -122,10 +123,13 @@ from ._types import (
     ToolCallsMessage,
     ToolResultMessage,
     UserMessage,
+    WorkerTimeoutDetails,
     Worktree,
     is_reported_usage,
     secret,
 )
+
+__version__: str = sdk_version()
 
 __all__ = [
     "AgentCall",
@@ -146,6 +150,7 @@ __all__ = [
     "CommandSpec",
     "ContextBudgetSettings",
     "EventCallback",
+    "EventErrorPolicy",
     "EventEnvelope",
     "EventType",
     "GitSpec",
@@ -242,6 +247,9 @@ __all__ = [
     "ToolResultMessage",
     "Usage",
     "UserMessage",
+    "WorkerInfo",
+    "WorkerSource",
+    "WorkerTimeoutDetails",
     "Worktree",
     "WorktreeCall",
     "WorktreeContext",
@@ -251,4 +259,5 @@ __all__ = [
     "is_reported_usage",
     "run",
     "secret",
+    "worker_info",
 ]

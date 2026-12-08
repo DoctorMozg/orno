@@ -42,10 +42,27 @@ function workspace(tree: Worktree | undefined): Pick<Worktree, "name" | "path"> 
   return { name: tree.name, path: tree.path };
 }
 
+// Promise resolution and JSON.stringify probe these on any object they meet.
+const PROTOCOL_PROBES: ReadonlySet<string> = new Set(["then", "toJSON"]);
+
+/** A frozen call table whose unknown names fail with the declared ones, in plan order. */
+function callTable<Call>(kind: string, calls: Record<string, Call>): Readonly<Record<string, Call>> {
+  const table = Object.freeze(calls);
+  const declared = Object.keys(table).join(", ") || "none";
+  return new Proxy(table, {
+    get(target, name, receiver): unknown {
+      if (typeof name === "string" && !(name in target) && !PROTOCOL_PROBES.has(name)) {
+        throw new TypeError(`unknown ${kind} '${name}'; declared: ${declared}`);
+      }
+      return Reflect.get(target, name, receiver);
+    },
+  });
+}
+
 export function createRunContext<P extends PlanSpec>(
   base: PlanContext, plan: P, dispatch: Dispatch,
 ): RunContext<P> {
-  const agent = Object.freeze(Object.fromEntries(
+  const agent = callTable("agent", Object.fromEntries(
     Object.keys(plan.agents ?? {}).map((name) => [
       name,
       async (prompt: string, options: AgentCallOptions = {}) => dispatch({
@@ -58,7 +75,7 @@ export function createRunContext<P extends PlanSpec>(
     ]),
   ));
 
-  const cmd = Object.freeze(Object.fromEntries(
+  const cmd = callTable("command", Object.fromEntries(
     Object.keys(plan.commands ?? {}).map((name) => [
       name,
       async (args: string[] = [], options: CmdCallOptions = {}) => dispatch({

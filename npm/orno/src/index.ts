@@ -1,7 +1,13 @@
+import { compatible, version } from "./binary.js";
 import { createRunContext, type PlanContext, type RunContext } from "./context.js";
 import { EngineProcess } from "./process.js";
-import { isRecord, readFrame, type CallFrame, type EngineFrame, type EventEnvelope, type JsonValue } from "./protocol.js";
+import {
+  isRecord, readFrame, type CallFrame, type EngineFrame, type EventEnvelope, type FailFrame, type JsonValue,
+  type StartFrame,
+} from "./protocol.js";
 import type { OrnoError as PipelineCallError, PlanSpec, SecretRef } from "./pipeline-types.js";
+
+export { version, workerInfo, type WorkerInfo, type WorkerSource } from "./binary.js";
 
 export type * from "./pipeline-types.js";
 export type * from "./events.js";
@@ -37,11 +43,21 @@ export interface RunOptions {
   cwd?: string;
   env?: Readonly<Record<string, string>>;
   workerEnv?: Readonly<Record<string, string>>;
-  secrets?: readonly string[];
+  /** Declared secret names mapped to their values; values never appear in events. */
+  secrets?: Readonly<Record<string, string>>;
   signal?: RunSignal;
+  /** Called synchronously for each event; an `async` function is rejected. */
   onEvent?: (event: EventEnvelope) => void;
+  /** `"log"` (default) reports an `onEvent` exception as a warning; `"raise"` aborts the run. */
+  onEventError?: "log" | "raise";
   /** Bounds a hung worker. Defaults to the plan's `budget.timeout_secs` plus 60 seconds. */
   timeoutSecs?: number;
+  /** `orno run --max-parallel`. */
+  maxParallel?: number;
+  /** `orno run --stderr-tail-bytes`: the cap on diagnostic and event excerpts. */
+  excerptBytes?: number;
+  /** `orno run --max-node-output-bytes`. */
+  maxNodeOutputBytes?: number;
 }
 
 export interface RunResult<Result> {
@@ -52,6 +68,18 @@ export interface RunResult<Result> {
 export interface OrnoErrorDetails {
   readonly kind: string;
   readonly [key: string]: unknown;
+}
+
+/** `OrnoError.details` of kind `worker_timeout`; seconds count from the worker's spawn. */
+export interface WorkerTimeoutDetails extends OrnoErrorDetails {
+  readonly kind: "worker_timeout";
+  readonly phase: "handshake" | "run";
+  readonly timeout_secs: number;
+  readonly elapsed_secs: number;
+  /** Run phase only: the plan's `budget.timeout_secs`. */
+  readonly budget_secs?: number;
+  /** Run phase only: the slack added to the budget for MCP setup and drain. */
+  readonly margin_secs?: number;
 }
 
 // The worker's call-error fields remain available directly on the exception.
@@ -103,21 +131,117 @@ function abortError(message = "Orno run aborted", cause?: unknown): Error {
   return error;
 }
 
-function workerTimeout(ms: number, stage: string): OrnoError {
-  const seconds = ms / 1000;
-  return new OrnoError(`The Orno worker did not ${stage} within ${seconds} seconds`, {
-    kind: "worker_timeout",
-    timeout_secs: seconds,
-  });
+// The worker keeps a stack's last eight lines; Node lists the innermost frames first.
+const STACK_LINES = 8;
+
+function handshakeTimeout(elapsedSecs: number): OrnoError {
+  const details: WorkerTimeoutDetails = {
+    kind: "worker_timeout", phase: "handshake", timeout_secs: HANDSHAKE_TIMEOUT_MS / 1000, elapsed_secs: elapsedSecs,
+  };
+  return new OrnoError(`The Orno worker did not open the SDK session within ${details.timeout_secs} seconds`, details);
 }
 
-function runTimeoutMs(plan: Record<string, unknown>, requestedSecs: number | undefined): number {
-  if (requestedSecs !== undefined) return requestedSecs * 1000;
+/** The run-phase timer, armed once the start frame is sent. */
+interface RunDeadline {
+  readonly ms: number;
+  readonly budgetSecs: number | undefined;
+  readonly armedAtSecs: number;
+}
+
+function runDeadline(plan: Record<string, unknown>, requestedSecs: number | undefined, armedAtSecs: number): RunDeadline {
   const budget = plan.budget;
   const seconds = isRecord(budget) ? budget.timeout_secs : undefined;
   // The worker rejects an invalid budget before the run starts.
-  if (typeof seconds !== "number" || !(seconds > 0)) return TIMEOUT_MARGIN_MS;
-  return Math.min(seconds * 1000 + TIMEOUT_MARGIN_MS, MAX_TIMER_MS);
+  const budgetSecs = typeof seconds === "number" && seconds > 0 ? seconds : undefined;
+  const ms = requestedSecs !== undefined ? requestedSecs * 1000
+    : Math.min((budgetSecs ?? 0) * 1000 + TIMEOUT_MARGIN_MS, MAX_TIMER_MS);
+  return { ms, budgetSecs, armedAtSecs };
+}
+
+function runTimeout(deadline: RunDeadline, elapsedSecs: number): OrnoError {
+  const timeoutSecs = deadline.ms / 1000;
+  const details: WorkerTimeoutDetails = {
+    kind: "worker_timeout", phase: "run", timeout_secs: timeoutSecs, elapsed_secs: elapsedSecs,
+    ...(deadline.budgetSecs === undefined ? {} : { budget_secs: deadline.budgetSecs }),
+    margin_secs: TIMEOUT_MARGIN_MS / 1000,
+  };
+  const total = (deadline.armedAtSecs + timeoutSecs).toFixed(1);
+  return new OrnoError(
+    `The Orno worker did not finish the run within ${total} seconds of starting `
+      + `(${timeoutSecs} s run timeout after a ${deadline.armedAtSecs.toFixed(1)} s handshake)`,
+    details,
+  );
+}
+
+function secretMap(secrets: unknown): Readonly<Record<string, string>> {
+  if (secrets === undefined) return Object.freeze({});
+  if (!isRecord(secrets) || ![Object.prototype, null].includes(Object.getPrototypeOf(secrets))) {
+    throw new TypeError("secrets must be a plain object mapping secret names to values");
+  }
+  // Messages name a bad secret, never its value.
+  for (const [name, value] of Object.entries(secrets)) {
+    if (name === "") throw new TypeError("a secret name is empty");
+    if (name.includes("=")) throw new TypeError(`secret name ${JSON.stringify(name)} contains "="`);
+    if (typeof value !== "string") {
+      throw new TypeError(`secret ${JSON.stringify(name)} must have a string value, got ${typeof value}`);
+    }
+  }
+  return Object.freeze({ ...secrets } as Record<string, string>);
+}
+
+function checkOnEvent(onEvent: unknown, policy: unknown): void {
+  if (policy !== undefined && policy !== "log" && policy !== "raise") {
+    throw new TypeError(`onEventError must be "log" or "raise", got ${String(policy)}`);
+  }
+  if (onEvent === undefined) return;
+  if (typeof onEvent !== "function") throw new TypeError("onEvent must be a function");
+  // Events are delivered inline from the read loop, which cannot await them.
+  if (Object.prototype.toString.call(onEvent) === "[object AsyncFunction]") {
+    throw new TypeError("onEvent must be a synchronous function, not an async function");
+  }
+}
+
+function deliverEvent(options: RunOptions, envelope: EventEnvelope): void {
+  try {
+    const result: unknown = options.onEvent?.(envelope);
+    if (isRecord(result) && typeof result.then === "function") {
+      throw new TypeError("onEvent must be synchronous; it returned a promise");
+    }
+  } catch (error) {
+    if (options.onEventError === "raise") throw error;
+    const reason = error instanceof Error ? error.message : String(error);
+    process.emitWarning(`onEvent threw for a ${envelope.event.type} event; the run continues: ${reason}`, {
+      type: "OrnoWarning", code: "ORNO_ON_EVENT_ERROR",
+    });
+  }
+}
+
+function warnOnVersionMismatch(workerVersion: string): void {
+  if (!compatible(workerVersion)) {
+    process.emitWarning(
+      `Orno worker version ${workerVersion} does not match the SDK version ${version}; `
+        + "their major.minor should be equal",
+      { type: "OrnoWarning", code: "ORNO_VERSION_MISMATCH" },
+    );
+  }
+}
+
+function failFrame(error: unknown): FailFrame {
+  if (!(error instanceof Error)) return { type: "fail", message: String(error), error_type: typeof error, stack: "" };
+  const stack = typeof error.stack === "string" ? error.stack.split("\n").slice(0, STACK_LINES).join("\n") : "";
+  return { type: "fail", message: error.message, error_type: error.name, stack };
+}
+
+function startFrame(plan: PlanSpec, env: Readonly<Record<string, string>>, secrets: Readonly<Record<string, string>>,
+  options: RunOptions): StartFrame {
+  // The worker checks the ranges, exactly as for the matching `orno run` flags.
+  const { maxParallel, excerptBytes, maxNodeOutputBytes } = options;
+  return {
+    type: "start", plan, env, secrets,
+    ...(maxParallel === undefined ? {} : { max_parallel: maxParallel }),
+    ...(excerptBytes === undefined ? {} : { excerpt_bytes: excerptBytes }),
+    ...(maxNodeOutputBytes === undefined ? {} : { max_node_output_bytes: maxNodeOutputBytes }),
+  };
 }
 
 function isErrorDetails(value: unknown): value is OrnoErrorDetails {
@@ -175,8 +299,11 @@ export async function run<P extends PlanSpec>(
       `timeoutSecs must be a positive number up to ${MAX_TIMER_MS / 1000}, got ${String(timeoutSecs)}`,
     );
   }
+  const secrets = secretMap(options.secrets);
+  checkOnEvent(options.onEvent, options.onEventError);
   const env = Object.freeze({ ...options.env });
-  const secrets = [...(options.secrets ?? [])];
+  const spawnedAt = performance.now();
+  const elapsedSecs = (): number => (performance.now() - spawnedAt) / 1000;
   const engine = new EngineProcess(options.cwd, options.workerEnv);
   const pending = new Map<number, PendingCall>();
   let id = 0;
@@ -187,6 +314,7 @@ export async function run<P extends PlanSpec>(
   let runFailure: OrnoErrorDetails | undefined;
   let returned: { output: unknown } | undefined;
   let callbackError: unknown;
+  let thrownByCallback: { error: unknown } | undefined;
   let timedOut: OrnoError | undefined;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   let stopReason: unknown;
@@ -208,16 +336,16 @@ export async function run<P extends PlanSpec>(
     stop(cause);
     engine.lines.close();
   };
-  const arm = (ms: number, stage: string): void => {
+  const arm = (ms: number, expired: () => OrnoError): void => {
     clearTimeout(deadline);
     deadline = setTimeout(() => {
-      timedOut = workerTimeout(ms, stage);
+      timedOut = expired();
       abandon(timedOut);
     }, ms);
   };
   const onAbort = (): void => { abandon(); };
   signal?.addEventListener("abort", onAbort, { once: true });
-  arm(HANDSHAKE_TIMEOUT_MS, "open the SDK session");
+  arm(HANDSHAKE_TIMEOUT_MS, () => handshakeTimeout(elapsedSecs()));
 
   const dispatch = <Reply>(call: Omit<CallFrame, "type" | "id">): Promise<Reply> => {
     if (stopped) return Promise.reject(endedError());
@@ -244,8 +372,8 @@ export async function run<P extends PlanSpec>(
       }
     } catch (error) {
       if (stopped) return;
-      const message = error instanceof Error ? error.message : String(error);
-      engine.send({ type: "fail", message });
+      thrownByCallback = { error };
+      engine.send(failFrame(error));
     }
   };
 
@@ -256,6 +384,7 @@ export async function run<P extends PlanSpec>(
       switch (frame.type) {
         case "ready": {
           if (handshake !== undefined) throw new Error("Orno sent a repeated ready frame");
+          warnOnVersionMismatch(frame.version);
           const base = Object.freeze({ env, run: Object.freeze({ id: frame.runId }) });
           const value = plan(base);
           if (!isRecord(value) || typeof value.then === "function") {
@@ -267,8 +396,9 @@ export async function run<P extends PlanSpec>(
             throw error;
           }
           handshake = { ctx: createRunContext<P>(base, value, dispatch), runId: frame.runId };
-          engine.send({ type: "start", plan: value, env, secrets });
-          arm(runTimeoutMs(value, timeoutSecs), "finish the run");
+          engine.send(startFrame(value, env, secrets, options));
+          const runPhase = runDeadline(value, timeoutSecs, elapsedSecs());
+          arm(runPhase.ms, () => runTimeout(runPhase, elapsedSecs()));
           break;
         }
         case "started":
@@ -284,7 +414,7 @@ export async function run<P extends PlanSpec>(
           if (event.type === "run_finished" && event.ok === false && isErrorDetails(event.error)) {
             runFailure = { ...event.error };
           }
-          options.onEvent?.(frame.event);
+          deliverEvent(options, frame.event);
           break;
         }
         case "reply": {
@@ -308,7 +438,8 @@ export async function run<P extends PlanSpec>(
     if (callbackError !== undefined) throw callbackError;
     if (!terminal || !terminal.ok || exit.code !== 0 || !handshake || !returned) {
       const error = terminal?.ok === false ? new Error(terminal.error) : engine.failure(exit);
-      throw runFailure ? new OrnoError(error.message, runFailure, { cause: error.cause }) : error;
+      const cause = thrownByCallback === undefined ? error.cause : thrownByCallback.error;
+      throw runFailure ? new OrnoError(error.message, runFailure, { cause }) : error;
     }
     // The callback runs locally. Orno's protected copy is available through onEvent.
     return { runId: handshake.runId, output: returned.output };

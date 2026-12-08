@@ -33,14 +33,31 @@ export interface CallFrame {
   label?: string;
 }
 
+export interface StartFrame {
+  type: "start";
+  plan: PlanSpec;
+  env: Readonly<Record<string, string>>;
+  secrets: Readonly<Record<string, string>>;
+  max_parallel?: number;
+  excerpt_bytes?: number;
+  max_node_output_bytes?: number;
+}
+
+export interface FailFrame {
+  type: "fail";
+  message: string;
+  error_type: string;
+  stack: string;
+}
+
 export type ClientFrame =
-  | { type: "start"; plan: PlanSpec; env: Readonly<Record<string, string>>; secrets: readonly string[] }
+  | StartFrame
   | CallFrame
   | { type: "finish"; output?: JsonValue }
-  | { type: "fail"; message: string };
+  | FailFrame;
 
 export type EngineFrame =
-  | { type: "ready"; runId: string }
+  | { type: "ready"; runId: string; version: string }
   | { type: "started" }
   | { type: "event"; event: EventEnvelope }
   | { type: "reply"; id: number; ok: boolean; value: unknown }
@@ -67,7 +84,9 @@ export function readFrame(line: string): EngineFrame {
   if (!isRecord(data)) throw new Error("Orno emitted a malformed SDK frame");
   switch (data.type) {
     case "ready":
-      if (typeof data.run_id === "string") return { type: "ready", runId: data.run_id };
+      if (typeof data.run_id === "string" && typeof data.version === "string") {
+        return { type: "ready", runId: data.run_id, version: data.version };
+      }
       break;
     case "started":
       return { type: "started" };

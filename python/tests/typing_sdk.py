@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from typing import Literal, assert_type
 
+import orno
 from orno import (
     AgentConfig,
     AgentEffort,
@@ -28,9 +29,12 @@ from orno import (
     ToolDenialCode,
     ToolResultMessage,
     UserMessage,
+    WorkerInfo,
+    WorkerTimeoutDetails,
     is_event,
     is_reported_usage,
     run,
+    worker_info,
 )
 
 
@@ -160,3 +164,55 @@ async def converse(ctx: RunContext) -> str:
     _wrong: UserMessage = {"role": "system", "content": "x"}  # type: ignore[typeddict-item]
     _partial: ChatToolCall = {"call_id": "c2", "fn_name": "Read"}  # type: ignore[typeddict-item]
     return third.text
+
+
+async def run_options(secrets: Mapping[str, str]) -> None:
+    await run(
+        plan,
+        pipeline,
+        secrets=secrets,
+        max_parallel=2,
+        excerpt_bytes=8192,
+        max_node_output_bytes=1_000_000,
+        on_event_error="raise",
+    )
+    await run(plan, pipeline, secrets={"API_TOKEN": "value"}, on_event_error="log")
+    await run(plan, pipeline, secrets=["API_TOKEN"])  # type: ignore[arg-type]
+    await run(plan, pipeline, secrets={"API_TOKEN": 1})  # type: ignore[dict-item]
+    await run(plan, pipeline, on_event_error="ignore")  # type: ignore[arg-type]
+
+
+def check_worker_info() -> None:
+    info = worker_info()
+    assert_type(info, WorkerInfo)
+    assert_type(info.compatible, bool)
+    assert_type(info.version, str)
+    assert_type(info.sdk_version, str)
+    assert_type(info.source, Literal["env", "bundled", "path"])
+    assert_type(orno.__version__, str)
+
+
+def check_timeout_details(details: WorkerTimeoutDetails) -> None:
+    assert_type(details["kind"], Literal["worker_timeout"])
+    assert_type(details["phase"], Literal["handshake", "run"])
+    assert_type(details["elapsed_secs"], float)
+    assert_type(details["timeout_secs"], float)
+    assert_type(details.get("budget_secs"), float | None)
+    assert_type(details.get("margin_secs"), float | None)
+
+
+# A handshake timeout carries no budget or margin; a run timeout carries both.
+HANDSHAKE_TIMEOUT: WorkerTimeoutDetails = {
+    "kind": "worker_timeout",
+    "phase": "handshake",
+    "timeout_secs": 30.0,
+    "elapsed_secs": 30.01,
+}
+RUN_TIMEOUT: WorkerTimeoutDetails = {
+    "kind": "worker_timeout",
+    "phase": "run",
+    "timeout_secs": 0.5,
+    "elapsed_secs": 1.6,
+    "budget_secs": 30.0,
+    "margin_secs": 60.0,
+}
