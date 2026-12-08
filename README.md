@@ -5,10 +5,12 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/DoctorMozg/orno/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/DoctorMozg/orno/ci.yml?branch=master&label=CI&logo=github" alt="CI" /></a>
-  <a href="https://github.com/DoctorMozg/orno/releases"><img src="https://img.shields.io/github/v/release/DoctorMozg/orno?include_prereleases&sort=semver&logo=github&label=release" alt="Release" /></a>
-  <a href="https://github.com/DoctorMozg/orno/blob/master/LICENSE"><img src="https://img.shields.io/github/license/DoctorMozg/orno?color=blue" alt="License: AGPL-3.0" /></a>
-  <img src="https://img.shields.io/badge/rust-1.95%2B-orange?logo=rust" alt="Rust 1.95+" />
+  <a href="https://github.com/DoctorMozg/orno/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/DoctorMozg/orno/ci.yml?branch=master&amp;label=CI&amp;logo=github&amp;style=flat" alt="CI" /></a>
+  <a href="https://github.com/DoctorMozg/orno/releases"><img src="https://img.shields.io/github/v/release/DoctorMozg/orno?include_prereleases&amp;sort=semver&amp;logo=github&amp;label=release&amp;style=flat" alt="GitHub release" /></a>
+  <a href="https://github.com/DoctorMozg/orno/blob/master/LICENSE"><img src="https://img.shields.io/github/license/DoctorMozg/orno?color=blue&amp;style=flat" alt="License: AGPL-3.0-only" /></a>
+  <a href="https://github.com/DoctorMozg/orno/blob/master/Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.95%2B-A44716?style=flat&amp;logo=rust" alt="Rust: 1.95+" /></a>
+  <a href="https://github.com/DoctorMozg/orno/blob/master/README.md#use-as-a-github-action"><img src="https://img.shields.io/badge/GitHub%20Action-505C69?style=flat&amp;logo=githubactions" alt="GitHub Action" /></a>
+  <a href="https://github.com/DoctorMozg/orno/blob/master/docs/tutorials/record-replay.md"><img src="https://img.shields.io/badge/replay-offline-126B67?style=flat" alt="replay: offline" /></a>
 </p>
 
 Agent runs that nobody watches need more than a good prompt. orno turns the workflow into a JavaScript program: `plan()` declares the contract (agents and their models, tools, effects, budgets), `run(ctx)` makes the calls, and orno enforces the contract at runtime and records every call. Run it in CI, from a cron job, as an offline test, or from a Node or Python app.
