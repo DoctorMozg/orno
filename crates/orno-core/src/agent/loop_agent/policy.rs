@@ -26,12 +26,14 @@ use super::{LoopAgent, SUBAGENT_PREFIX};
 const URL_KEYS: [&str; 5] = ["url", "endpoint", "uri", "target", "link"];
 const TOOL_ERROR_PREFIX: &str = "error: ";
 
-// Anthropic allows 5 MB of base64 per image on Bedrock (10 MB on the Claude API) and
-// tightens per-image limits above 20 images per request, so these bounds hold on both.
+// Per-call MiB bounds after Anthropic's 5 MB of base64 per image on Bedrock (10 MB on the Claude
+// API), stricter above 20 images per request; history re-sends images, so requests can exceed them.
 /// Largest base64 payload, in bytes, one tool-returned image may carry.
 pub(super) const MAX_TOOL_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 /// Most images one tool call may return.
 pub(super) const MAX_TOOL_IMAGES: usize = 20;
+/// Largest sum of base64 bytes over all images one tool call may return.
+pub(super) const MAX_TOOL_IMAGES_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 
 /// Every http(s) URL in a tool call's arguments, at any nesting depth,
 /// so a tool that hides its destination under an unexpected key or
@@ -195,6 +197,14 @@ fn image_refusal(tool: &str, images: &[ImagePart]) -> Option<String> {
             "tool `{tool}` returned {count} images; at most {MAX_TOOL_IMAGES} are allowed per call"
         ));
     }
+    let total: usize = images.iter().map(ImagePart::byte_len).sum();
+    if total > MAX_TOOL_IMAGES_TOTAL_BYTES {
+        tracing::warn!(tool.name = %tool, image.total_bytes = total, image.max_total_bytes = MAX_TOOL_IMAGES_TOTAL_BYTES, "tool returned too many image bytes");
+        return Some(format!(
+            "tool `{tool}` returned images of {total} bytes in total; \
+             at most {MAX_TOOL_IMAGES_TOTAL_BYTES} base64 bytes are allowed per call"
+        ));
+    }
     images.iter().enumerate().find_map(|(index, image)| {
         if let Err(reason) = image.validate() {
             tracing::warn!(tool.name = %tool, image.index = index, "tool returned an invalid image");
@@ -214,7 +224,7 @@ fn image_refusal(tool: &str, images: &[ImagePart]) -> Option<String> {
 }
 
 impl LoopAgent {
-    /// One refused image, or too many, fails the whole call as a recoverable error,
+    /// One refused image, too many, or too many bytes fails the whole call as a recoverable error,
     /// so a partial image set never reaches the model.
     fn validate_images(
         &self,
