@@ -1,7 +1,7 @@
 // Branch review: the review-branch skill's waves as an orno pipeline.
 //
 //   Wave A  six context-aware lenses (Read/Grep/Glob, jailed to the checkout)
-//   Wave B  three blind adversarial roles × three model families, diff only
+//   Wave B  three blind roles, diff only
 //   Design  questioner asks blind → answerer replies → questioner grades
 //
 // All three run concurrently. lib/consolidate.js then dedups the findings,
@@ -13,35 +13,35 @@
 //   PR_REPO       absolute path to the checkout under review (HEAD is reviewed)
 //   PR_BASE_SHA   the base; the diff is `PR_BASE_SHA...HEAD`
 //   PR_BODY_FILE  file holding the pull-request description (`/dev/null` for none)
-// Secret: OPENROUTER_API_KEY, found by the transport.
-import { fence } from "orno";
+// Credentials are resolved by the transport. review-mode.txt holds only the route.
+import { fence, file } from "orno";
 import { render, system } from "./lib/template.js";
 import * as schemas from "./lib/schemas.js";
 import { BLIND_CORROBORATES, LENSES, consolidate, parseAnchor } from "./lib/consolidate.js";
 import { renderReport } from "./lib/report.js";
 
 export const env = ["PR_REPO", "PR_BASE_SHA", "PR_BODY_FILE"];
-export const secrets = ["OPENROUTER_API_KEY"];
+export const secrets = ["ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"];
 
-// Cheap models only. The explorers re-send their history every turn, so they
-// run on the model with the cheapest cached input; the questioner runs on the
-// strongest model under the price cap; the blind wave spans three families so
-// a single model's blind spots don't decide what counts as a blind spot.
-// Prices are OpenRouter list prices in USD per million tokens (input, output)
-// from its models API on 2026-12-07. No `cache_read_usd_per_mtok` is set, so
-// orno charges cache reads at the input price and reported cost errs high.
+// List prices in USD per million tokens: input, output, and cache reads where set.
 const MODELS = {
-  deepseek: { model: "deepseek/deepseek-v4.1-flash", price: [0.05, 0.48] },
-  glm: { model: "z-ai/glm-5.4", price: [1.4, 4.4] },
-  gemini: { model: "google/gemini-3.8-flash", price: [0.825, 4.125] },
+  deepseek: { provider: "openrouter", model: "deepseek/deepseek-v4.1-flash", price: [0.05, 0.48] },
+  glm: { provider: "openrouter", model: "z-ai/glm-5.4", price: [1.4, 4.4] },
+  gemini: { provider: "openrouter", model: "google/gemini-3.8-flash", price: [0.825, 4.125] },
+  haiku: { provider: "anthropic", model: "claude-haiku-4-5-20251001", price: [1, 5, 0.10] },
+  sonnet: { provider: "anthropic", model: "claude-sonnet-4-6", price: [3, 15, 0.30] },
 };
-const TIERS = { lens: "deepseek", answerer: "deepseek", questioner: "glm" };
-const BLIND_MODELS = ["glm", "gemini", "deepseek"];
+const REVIEW_MODE = file("review-mode.txt").trim();
+const USE_ANTHROPIC = REVIEW_MODE !== "openrouter";
+const TIERS = USE_ANTHROPIC
+  ? { lens: "haiku", answerer: "haiku", questioner: "sonnet" }
+  : { lens: "deepseek", answerer: "deepseek", questioner: "glm" };
+const BLIND_MODELS = REVIEW_MODE === "anthropic" ? ["sonnet"] : ["glm", "gemini", "deepseek"];
 // Gemini's MEDIUM wrote about 31k reasoning tokens per blind review.
 const BLIND_EFFORT = { gemini: "LOW" };
 // DeepSeek's thinking mode refuses a tool turn without its earlier reasoning.
 // orno sends it back from 2.3.0 on, the pinned version; NONE stays until a run confirms it.
-const EXPLORER_EFFORT = { deepseek: "NONE" };
+const EXPLORER_EFFORT = { deepseek: "NONE", haiku: "NONE" };
 const MAX_QUESTIONS = 8;
 // Agents that explore the repository. The prompts state a smaller budget than
 // the hard cap: models miscount their calls and batch several per turn, and at
@@ -104,15 +104,19 @@ for a; do
 done`;
 
 function agent(tier, { effort, systemPrompt, schema, tools, policy }) {
-  const { model, price } = MODELS[tier];
+  const { provider, model, price: [input, output, cacheRead] } = MODELS[tier];
   return {
-    provider: "openrouter",
+    provider,
     model,
     effort,
     system: systemPrompt,
     allowed_tools: tools,
     output_schema: schema,
-    price: { input_usd_per_mtok: price[0], output_usd_per_mtok: price[1] },
+    price: {
+      input_usd_per_mtok: input,
+      output_usd_per_mtok: output,
+      ...(cacheRead !== undefined && { cache_read_usd_per_mtok: cacheRead }),
+    },
     policy: {
       max_subagent_depth: 0,
       allow_mutations: false,
@@ -130,6 +134,9 @@ const lensKey = (lens) => `lens_${lens.replace("-", "_")}`;
 const blindKey = (role, tier) => `blind_${role}_${tier}`;
 
 export function plan(ctx) {
+  if (!["openrouter", "anthropic", "mixed"].includes(REVIEW_MODE)) {
+    throw new Error("Invalid branch review mode. Use openrouter, anthropic, or mixed.");
+  }
   const { PR_REPO } = ctx.env;
   const agents = {};
   const explorer = {
@@ -182,7 +189,7 @@ export function plan(ctx) {
       max_agent_calls: Object.keys(agents).length,
       max_cmd_calls: 9,
       timeout_secs: 2700,
-      // A review is expected to cost well under $1; the cap stops a runaway loop.
+      // Keep the same run cap across providers.
       max_cost_usd: 5,
     },
     // Every token-saving control orno ships. Read output is not a recognized
@@ -198,7 +205,8 @@ export function plan(ctx) {
       // think used it all up and came back empty.
       context_budget: { window_tokens: 160000, completion_reserve: 32000 },
       cache_telemetry: {},
-      // Diffs often carry author emails; three providers don't need them.
+      ...(USE_ANTHROPIC && { prompt_cache: {} }),
+      // Reviewers don't need author email addresses from diffs.
       pii: { recognizers: [{ id: "email", kind: "email", action: "redact" }] },
     },
     agents,
