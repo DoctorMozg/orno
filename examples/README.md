@@ -7,6 +7,7 @@ subdirectory.
 | Example                                              | Surface exercised                                                                                                            | LLM-key required to run live |
 | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
 | [`hello/`](hello/)                                   | Smallest working pipeline. One command call, one agent call, no tools. Suitable for dummy-transport smoke tests.            | yes (or dummy transport)     |
+| [`multi-turn/`](multi-turn/)                         | Two calls as one conversation: the second passes the first call's `transcript` as `history`. A scripted-model test records and replays it. | yes (or dummy transport)     |
 | [`pr-review/`](pr-review/)                           | Multi-agent: parent reviewer delegates to three read-only lens subagents and synthesizes a single verdict.                   | yes                          |
 | [`staged-review/`](staged-review/)                   | Two workers review files and verify findings independently, with phase labels and offline replay. | yes |
 | [`flaky-test-triage/`](flaky-test-triage/)           | Single agent with a broad tool surface (Bash, Read, Edit, Write, WebFetch, MCP filesystem + GitHub) and full effect grants.   | yes                          |

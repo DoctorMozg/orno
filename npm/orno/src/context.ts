@@ -50,7 +50,10 @@ export function createRunContext<P extends PlanSpec>(
       name,
       async (prompt: string, options: AgentCallOptions = {}) => dispatch({
         kind: "agent", name, ...metadata(options),
-        payload: { prompt, input: options.input, timeout_secs: options.timeout_secs, workspace: workspace(options.workspace) },
+        payload: {
+          prompt, input: options.input, timeout_secs: options.timeout_secs,
+          workspace: workspace(options.workspace), history: options.history,
+        },
       }),
     ]),
   ));

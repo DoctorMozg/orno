@@ -7,21 +7,30 @@ import time
 from collections.abc import Iterator, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import assert_type
+from typing import TYPE_CHECKING, Unpack, assert_type
 
 import pytest
 
 from orno import (
+    AgentOptions,
+    AgentResult,
     EventEnvelope,
+    JsonValue,
     OrnoError,
     PlanContext,
     PlanSpec,
     RunContext,
+    RunInfo,
     RunResult,
     is_reported_usage,
     run,
     secret,
 )
+from orno._context import create_run_context
+from orno._protocol import CallRequest
+
+if TYPE_CHECKING:
+    from orno import ChatMessage
 
 
 def command_plan(*args: str) -> PlanSpec:
@@ -579,3 +588,171 @@ def test_mcp_startup_error_preserves_failure_before_callback(tmp_path: Path) -> 
     assert failure.value.kind == "mcp_server_failed"
     assert failure.value.details is not None
     assert failure.value.details["server"] == "missing"
+
+
+def _notes_transcript() -> list[JsonValue]:
+    """A fresh four-role transcript, so no test sees another's mutation."""
+    return [
+        {"role": "user", "content": "Read notes.txt"},
+        {
+            "role": "tool_calls",
+            "calls": [
+                {
+                    "call_id": "c1",
+                    "fn_name": "Read",
+                    "fn_arguments": {"path": "notes.txt"},
+                }
+            ],
+            "reasoning": [{"type": "thinking", "text": "open the file"}],
+        },
+        {"role": "tool_result", "call_id": "c1", "content": "ship on Friday"},
+        {"role": "assistant", "content": "The notes say ship on Friday."},
+    ]
+
+
+class _FakeEngine:
+    """Answers each agent call with the queued result and keeps every request."""
+
+    def __init__(self) -> None:
+        self.requests: list[CallRequest] = []
+        self.results: list[JsonValue] = []
+
+    def reply(self, **extra: JsonValue) -> None:
+        result: dict[str, JsonValue] = {
+            "text": "done",
+            "json": None,
+            "state": {},
+            "usage": {"input_tokens": 3, "output_tokens": 1},
+            "finish_reason": "stop",
+        }
+        result.update(extra)
+        self.results.append(result)
+
+    async def __call__(self, request: CallRequest) -> JsonValue:
+        self.requests.append(request)
+        return self.results.pop(0)
+
+    def payload(self, index: int = 0) -> dict[str, JsonValue]:
+        # The worker sends payloads as JSON, so compare what would cross the wire.
+        decoded: JsonValue = json.loads(json.dumps(self.requests[index]["payload"]))
+        assert isinstance(decoded, dict)
+        return decoded
+
+
+def _ask_review(
+    ctx: RunContext, prompt: str, **options: Unpack[AgentOptions]
+) -> AgentResult:
+    return asyncio.run(ctx.agent["review"](prompt, **options))
+
+
+class TestAgentHistory:
+    @pytest.fixture
+    def engine(self) -> _FakeEngine:
+        return _FakeEngine()
+
+    @pytest.fixture
+    def ctx(self, engine: _FakeEngine) -> RunContext:
+        plan: PlanSpec = {
+            "budget": {"max_agent_calls": 2, "timeout_secs": 5},
+            "agents": {
+                "review": {
+                    "model": "m",
+                    "provider": "openai",
+                    "policy": {
+                        "max_iterations": 2,
+                        "max_total_tokens": 1000,
+                        "max_tool_calls": 1,
+                        "max_subagent_depth": 0,
+                        "allow_network": False,
+                        "allow_mutations": False,
+                        "on_parse_error": "fail",
+                    },
+                }
+            },
+        }
+        base = PlanContext(env={}, run=RunInfo(id="run_sdk_test"))
+        return create_run_context(base, plan, engine)
+
+    def test_history_is_sent_in_the_payload(
+        self, ctx: RunContext, engine: _FakeEngine
+    ) -> None:
+        engine.reply()
+        history: list[ChatMessage] = [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"},
+        ]
+        _ask_review(ctx, "and then?", history=history)
+        payload = engine.payload()
+        assert payload["history"] == history
+        assert payload["prompt"] == "and then?"
+
+    def test_an_empty_history_is_still_sent(
+        self, ctx: RunContext, engine: _FakeEngine
+    ) -> None:
+        engine.reply()
+        _ask_review(ctx, "hello", history=[])
+        assert engine.payload()["history"] == []
+
+    def test_a_call_without_history_sends_no_history_key(
+        self, ctx: RunContext, engine: _FakeEngine
+    ) -> None:
+        engine.reply()
+        _ask_review(ctx, "hello")
+        assert "history" not in engine.payload()
+
+    def test_result_exposes_the_transcript_in_order(
+        self, ctx: RunContext, engine: _FakeEngine
+    ) -> None:
+        engine.reply(transcript=_notes_transcript())
+        result = _ask_review(ctx, "Read notes.txt")
+        assert result.transcript == tuple(_notes_transcript())
+
+    def test_a_result_without_transcript_has_an_empty_one(
+        self, ctx: RunContext, engine: _FakeEngine
+    ) -> None:
+        engine.reply()
+        assert _ask_review(ctx, "hello").transcript == ()
+
+    def test_a_transcript_continues_as_the_next_history(
+        self, ctx: RunContext, engine: _FakeEngine
+    ) -> None:
+        engine.reply(transcript=_notes_transcript())
+        engine.reply(text="Friday it is.")
+        first = _ask_review(ctx, "Read notes.txt")
+        second = _ask_review(ctx, "", history=first.transcript)
+        payload = engine.payload(1)
+        assert payload["history"] == _notes_transcript()
+        assert payload["prompt"] == ""
+        assert second.text == "Friday it is."
+
+    @pytest.mark.parametrize(
+        "transcript",
+        [
+            pytest.param("not a list", id="string"),
+            pytest.param(
+                {"role": "user", "content": "an object, not a list"}, id="object"
+            ),
+            pytest.param(
+                [{"role": "system", "content": "unknown role"}], id="unknown-role"
+            ),
+            pytest.param(
+                [
+                    {
+                        "role": "tool_calls",
+                        "calls": [{"fn_name": "Read", "fn_arguments": {}}],
+                    }
+                ],
+                id="call-without-call-id",
+            ),
+            pytest.param(
+                [{"role": "user", "content": ["not", "a", "string"]}],
+                id="non-string-content",
+            ),
+        ],
+    )
+    def test_a_malformed_transcript_is_rejected(
+        self, ctx: RunContext, engine: _FakeEngine, transcript: JsonValue
+    ) -> None:
+        engine.reply(transcript=transcript)
+        with pytest.raises(OrnoError, match="transcript"):
+            _ask_review(ctx, "hello")

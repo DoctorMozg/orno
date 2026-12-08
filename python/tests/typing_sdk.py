@@ -6,7 +6,10 @@ from typing import Literal, assert_type
 from orno import (
     AgentConfig,
     AgentEffort,
+    AssistantMessage,
     BudgetKind,
+    ChatMessage,
+    ChatToolCall,
     CommandResult,
     EventEnvelope,
     JsonValue,
@@ -21,7 +24,10 @@ from orno import (
     RunContext,
     RunFinishedEvent,
     RunResult,
+    ToolCallsMessage,
     ToolDenialCode,
+    ToolResultMessage,
+    UserMessage,
     is_event,
     is_reported_usage,
     run,
@@ -125,3 +131,32 @@ async def check_output() -> None:
 def check_effort(agent: AgentConfig, effort: AgentEffort) -> None:
     assert_type(effort, Literal["NONE", "LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"])
     assert_type(agent.get("effort"), AgentEffort | None)
+
+
+async def converse(ctx: RunContext) -> str:
+    first = await ctx.agent["review"]("Read notes.txt")
+    assert_type(first.transcript, tuple[ChatMessage, ...])
+    second = await ctx.agent["review"]("", history=first.transcript)
+    call: ChatToolCall = {"call_id": "c1", "fn_name": "Read", "fn_arguments": {"p": 1}}
+    tool_calls: ToolCallsMessage = {
+        "role": "tool_calls",
+        "calls": [call],
+        "reasoning": [{"type": "thinking"}],
+    }
+    result: ToolResultMessage = {"role": "tool_result", "call_id": "c1", "content": ""}
+    reply: AssistantMessage = {"role": "assistant", "content": second.text}
+    history: list[ChatMessage] = [
+        {"role": "user", "content": "Read notes.txt"},
+        tool_calls,
+        result,
+        reply,
+        *first.transcript,
+    ]
+    third = await ctx.agent["review"]("and then?", history=history)
+    await ctx.agent["review"](
+        "x",
+        history=[{"role": "system", "content": "x"}],  # type: ignore[misc, list-item]
+    )
+    _wrong: UserMessage = {"role": "system", "content": "x"}  # type: ignore[typeddict-item]
+    _partial: ChatToolCall = {"call_id": "c2", "fn_name": "Read"}  # type: ignore[typeddict-item]
+    return third.text

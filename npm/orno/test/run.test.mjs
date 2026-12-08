@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { after, describe, test } from "node:test";
+import { createRunContext } from "../dist/context.js";
 import * as orno from "../dist/index.js";
 
 const { secret } = orno;
@@ -215,6 +216,65 @@ test("cancellation rejects the run while a host request is pending", async () =>
     ),
     { name: "AbortError" },
   );
+});
+
+// The mock engine answers calls without echoing their payloads, so these drive the
+// context directly and check what would be written to the engine.
+describe("agent call payloads", () => {
+  const notesTranscript = () => [
+    { role: "user", content: "Read notes.txt" },
+    {
+      role: "tool_calls",
+      calls: [{ call_id: "c1", fn_name: "Read", fn_arguments: { path: "notes.txt" } }],
+    },
+    { role: "tool_result", call_id: "c1", content: "ship on Friday" },
+    { role: "assistant", content: "Ship on Friday." },
+  ];
+
+  function contextWithDispatch(result = {}) {
+    const sent = [];
+    const ctx = createRunContext(
+      { env: {}, run: { id: "run_sdk_test" } },
+      { budget, agents: { chat: {} } },
+      async (call) => {
+        sent.push(JSON.parse(JSON.stringify(call.payload)));
+        return {
+          text: "done",
+          state: {},
+          usage: { input_tokens: 3, output_tokens: 1 },
+          finish_reason: "stop",
+          ...result,
+        };
+      },
+    );
+    return { ctx, sent };
+  }
+
+  test("an agent call with history sends it to the engine", async () => {
+    const { ctx, sent } = contextWithDispatch();
+    await ctx.agent.chat("and then?", { history: notesTranscript() });
+    assert.deepEqual(sent[0].history, notesTranscript());
+    assert.equal(sent[0].prompt, "and then?");
+  });
+
+  test("an agent call without history sends no history key", async () => {
+    const { ctx, sent } = contextWithDispatch();
+    await ctx.agent.chat("hello", { phase: "greet" });
+    assert.equal(Object.hasOwn(sent[0], "history"), false);
+    assert.equal(sent[0].prompt, "hello");
+  });
+
+  test("an empty history is still sent", async () => {
+    const { ctx, sent } = contextWithDispatch();
+    await ctx.agent.chat("hello", { history: [] });
+    assert.deepEqual(sent[0].history, []);
+  });
+
+  test("the result exposes the engine's transcript unchanged", async () => {
+    const { ctx } = contextWithDispatch({ transcript: notesTranscript() });
+    const result = await ctx.agent.chat("Read notes.txt");
+    assert.deepEqual(result.transcript, notesTranscript());
+  });
 });
 
 describe("a hung worker", { concurrency: true, skip: process.platform === "win32" }, () => {

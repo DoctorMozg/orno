@@ -367,7 +367,7 @@ const reply = await ctx.agent.triage("Review this file.", {
 });
 ```
 
-Orno redacts and bounds these strings before attaching them to lifecycle events and recorded calls. `--progress` shows them on stderr. They have no effect on request hashes. Offline replay uses the recorded metadata, and a resumed script uses the metadata it declares on each call.
+Orno redacts and bounds these strings before attaching them to lifecycle events and recorded calls. `--progress` shows them on stderr. `phase` and `label` have no effect on request hashes. Offline replay uses the recorded metadata, and a resumed script uses the metadata it declares on each call.
 
 ### Agent calls
 
@@ -375,9 +375,9 @@ Orno redacts and bounds these strings before attaching them to lifecycle events 
 const r = await ctx.agent.triage("Review this change.", { input: diff, timeout_secs: 120 });
 ```
 
-`ctx.agent.<name>(prompt: string, options?)` accepts `input` (any JSON-serializable value), `timeout_secs` (positive integer), [`workspace`](#workspace), and [call metadata](#call-metadata). Unknown options reject with a `TypeError`.
+`ctx.agent.<name>(prompt: string, options?)` accepts `input` (any JSON-serializable value), `timeout_secs` (positive integer), [`workspace`](#workspace), `history` (an array of chat messages, see [Multi-turn calls](#multi-turn-calls)), and [call metadata](#call-metadata). Unknown options reject with a `TypeError`.
 
-`prompt` is the first user message. `input` is serialized and appended inside a [fence](#fence), so data you did not write is marked as data. Everything else you author reaches the model as written, and `{{ ... }}` is not a template.
+`prompt` is the first user message, or the one after `history`. `input` is serialized and appended inside a [fence](#fence), so data you did not write is marked as data. Everything else you author reaches the model as written, and `{{ ... }}` is not a template.
 
 An agent that is only used as a subagent can still be called directly. The `timeout_secs` limit cancels the loop and fails the call with `timed_out`.
 
@@ -390,6 +390,32 @@ An agent that is only used as a subagent can still be called directly. The `time
 | `state`         | `Record<string, unknown>`  | What the agent wrote with `SetState`, or `{}` when nothing.     |
 | `usage`         | `{ input_tokens, output_tokens, cost_usd? }` | Across the call and its subagents. `cost_usd` appears when the agent has a `price`. |
 | `finish_reason` | string or `null`           | The provider's normalized reason, such as `stop`.               |
+| `transcript`    | `ChatMessage[]`, optional  | The messages this call added. Pass it as `history` to continue. Absent from custom executors and from recordings made before transcripts existed. |
+
+#### Multi-turn calls
+
+```js
+const first = await ctx.agent.chat("Summarize notes.txt.");
+const second = await ctx.agent.chat("Now list the open questions.", { history: first.transcript });
+const third = await ctx.agent.chat("Which one is most urgent?", {
+  history: [...first.transcript, ...second.transcript],
+});
+```
+
+`history` is the earlier conversation the call continues. Each message is one of:
+
+| Message       | Shape                                                                                   |
+| ------------- | --------------------------------------------------------------------------------------- |
+| user          | `{ role: "user", content: string }`                                                     |
+| assistant     | `{ role: "assistant", content: string }`                                                |
+| tool calls    | `{ role: "tool_calls", calls: [{ call_id, fn_name, fn_arguments }], reasoning?: unknown[] }` |
+| tool result   | `{ role: "tool_result", call_id: string, content: string }`                             |
+
+The new prompt follows the history. `prompt` may be `""` only when the history is not empty. A `history` that is not an array, or holds a message with an unknown role, rejects with a `TypeError`. Orno parses every message and fails the call with `executor_error` when one is malformed, naming `history` or `history[i]` but not the message content. An absent or `null` history is an empty one. When the history ends with a `tool_calls` turn whose calls have no results, Orno closes each open call with an `interrupted` tool result.
+
+`transcript` holds what the call added, in order: those `interrupted` results first when there are any, then the prompt as a user message when it is not empty, then the assistant and tool messages of the loop. `[...history, ...r.transcript]` is therefore the whole conversation so far.
+
+`history` is part of the call's payload, so it counts toward the [request hash](#recording-replay-and-resume): a call whose history changed no longer matches its recorded entry, so `orno replay` ends with `replay_miss` and `--resume` runs it live. Calls without `history` hash as before.
 
 ### Command calls
 
@@ -678,7 +704,7 @@ Script behavior depends on its declared inputs, local modules and data files, an
 
 `orno run x.js --record run.ndjson` writes one NDJSON line per finished call, as it ends, so a killed run leaves a usable file. It creates the file with mode 0600 and fails if it exists. The header holds the format version, the script path and its BLAKE3 hash, the run id, the clock `Date` read, and the declared `env`. Per call, a line holds the node id, a request hash, how the promise settled, the tokens and cost charged, the failure, and every event the call emitted. MCP lifecycle events go in as run-level lines.
 
-The request hash covers the call's payload and the agent or command entry from `plan()` (secrets as handles), including model, effort, system prompt and argv where applicable. Agent calls include the effort settings of reachable subagents. When input admission prepares a protected prompt, the hash uses that prompt. Privacy refusals of input or call identity cannot reuse the corresponding live result.
+The request hash covers the call's payload (an agent call's `history` included) and the agent or command entry from `plan()` (secrets as handles), including model, effort, system prompt and argv where applicable. Agent calls include the effort settings of reachable subagents. When input admission prepares a protected prompt, the hash uses that prompt. Privacy refusals of input or call identity cannot reuse the corresponding live result.
 
 Strict offline replay uses recorded start positions when a configured tape has complete ordering data. At each start it requires the request hash of that recorded call. Resume and tapes without usable ordering data use call blocks. They prefer a reply with the same node ID and request hash, then the earliest unused reply with the same hash. If the current ID and hash match an entry without a reply, that is a miss. A reply found under another ID has its events re-stamped with the current call ID.
 
