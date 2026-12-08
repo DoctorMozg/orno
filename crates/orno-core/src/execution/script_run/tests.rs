@@ -993,10 +993,21 @@ async fn shared_exception_uses_pipeline_policy_or_metadata_only() {
 const HISTORY_JS: &str =
     r#"[{ role: "user", content: "earlier" }, { role: "assistant", content: "noted" }]"#;
 
-/// Keeps every agent request it is handed and answers `visible answer`.
+/// Keeps every agent request it is handed and answers `visible answer`,
+/// with `transcript` when one is set.
 #[derive(Default)]
 struct CapturingAgent {
     requests: Mutex<Vec<crate::node::AgentNodeRequest>>,
+    transcript: Option<Value>,
+}
+
+impl CapturingAgent {
+    fn answering(transcript: Value) -> Arc<Self> {
+        Arc::new(Self {
+            transcript: Some(transcript),
+            ..Self::default()
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -1011,13 +1022,17 @@ impl NodeExecutor for CapturingAgent {
             panic!("expected an agent request");
         };
         self.requests.lock().expect("lock").push(*request);
+        let mut output = json!({
+            "output": "visible answer",
+            "finish_reason": "stop",
+            "total_usage": { "input_tokens": 0, "output_tokens": 0 },
+        });
+        if let Some(transcript) = &self.transcript {
+            output["transcript"] = transcript.clone();
+        }
         Ok(NodeResponse {
             node_id: id.to_string(),
-            output: json!({
-                "output": "visible answer",
-                "finish_reason": "stop",
-                "total_usage": { "input_tokens": 0, "output_tokens": 0 },
-            }),
+            output,
         })
     }
 }
@@ -1344,4 +1359,518 @@ async fn a_secret_in_a_tool_result_is_redacted_in_the_transcript_and_the_recordi
     let recorded = &entry["result"]["resolved"]["transcript"];
     assert_eq!(recorded, &transcript);
     assert!(!recorded.to_string().contains(secret), "{recorded}");
+}
+
+const SECRET: &str = "hunter2-hunter2";
+const EMAIL: &str = "a@b.com";
+/// Under the 1 MiB privacy cap alone; six of them are over it.
+const BIG: usize = 200 * 1024;
+/// Over the privacy layer's `MAX_PAYLOAD_BYTES` (1 MiB) cap for one protected value.
+const OVER_CAP: usize = 1100 * 1024;
+
+/// Which privacy layer guards a run: the secret redactor alone, or the email recognizer.
+#[derive(Clone, Copy)]
+enum Guard {
+    Redactor,
+    Pii,
+}
+
+impl Guard {
+    fn install(self, spec: &mut Value, setup: &mut TapeSetup) {
+        match self {
+            Self::Redactor => {
+                setup.redactor = Some(Arc::new(Redactor::new(&BTreeMap::from([(
+                    "TOKEN".to_string(),
+                    SECRET.to_string(),
+                )]))));
+            },
+            Self::Pii => spec["middleware"]["pii"] = email_pii("redact"),
+        }
+    }
+
+    fn canary(self) -> &'static str {
+        match self {
+            Self::Redactor => SECRET,
+            Self::Pii => EMAIL,
+        }
+    }
+
+    /// What the guard writes where the canary was.
+    fn mask(self) -> &'static str {
+        match self {
+            Self::Redactor => "***",
+            Self::Pii => "[REDACTED:EMAIL]",
+        }
+    }
+}
+
+fn text_part(text: &str) -> Value {
+    json!({ "type": "text", "text": text })
+}
+
+fn sig_part(signature: &str) -> Value {
+    json!({ "type": "signature", "signature": signature })
+}
+
+fn block_part(data: &Value) -> Value {
+    json!({ "type": "block", "data": data })
+}
+
+/// A prompt, one `Read` call carrying `reasoning`, and that call's result.
+fn tool_turn(reasoning: &[Value], content: &str) -> Value {
+    json!([
+        { "role": "user", "content": "go" },
+        {
+            "role": "tool_calls",
+            "calls": [{ "call_id": "c1", "fn_name": "Read", "fn_arguments": {} }],
+            "reasoning": reasoning,
+        },
+        { "role": "tool_result", "call_id": "c1", "content": content },
+    ])
+}
+
+/// A tool turn with nothing in it for a recognizer or the redactor to change.
+fn clean_turn() -> Value {
+    tool_turn(&[text_part("t"), sig_part("s")], "done")
+}
+
+fn spec_with_field_rule(pointer: &str) -> Value {
+    let mut spec = spec_json(&budget(4, 30));
+    spec["agents"]["lens"]["middleware"]["pii"]["fields"] =
+        json!([{ "id": "ids", "pointer": pointer, "action": "redact" }]);
+    spec
+}
+
+/// Runs `body` and returns the error's name and kind when the call throws.
+fn caught(body: &str) -> String {
+    format!("try {{ {body} }} catch (error) {{ return [error.name, error.kind]; }}")
+}
+
+async fn run_with_agent(s: &Script, agent: &Arc<CapturingAgent>, setup: TapeSetup) -> Finished {
+    let setup = TapeSetup {
+        agent_executor: Some(agent.clone()),
+        ..setup
+    };
+    run_script_with(s, FakeTransport::echo(), 1, setup).await
+}
+
+fn assert_free_of_canaries(surface: &str) {
+    for canary in [SECRET, EMAIL] {
+        assert!(!surface.contains(canary), "{canary} leaked");
+    }
+}
+
+fn assert_no_leak(done: &Finished, recording: &std::path::Path) {
+    assert_free_of_canaries(&json!(done.events).to_string());
+    assert_free_of_canaries(&std::fs::read_to_string(recording).expect("read recording"));
+}
+
+fn dispatched(agent: &CapturingAgent) -> usize {
+    agent.requests.lock().expect("lock").len()
+}
+
+fn history_of(agent: &CapturingAgent, call: usize) -> Value {
+    json!(agent.requests.lock().expect("lock")[call].history)
+}
+
+#[tokio::test]
+async fn a_transcript_over_the_privacy_cap_returns_and_continues_as_history() {
+    let mut spec = spec_json(&budget(4, 30));
+    let mut setup = TapeSetup::default();
+    Guard::Pii.install(&mut spec, &mut setup);
+    let head = format!("mail {} ", Guard::Pii.mask());
+    let s = script(
+        &spec,
+        &format!(
+            "const r = await ctx.agent.lens(\"go\");\n\
+             const r2 = await ctx.agent.lens(\"more\", {{ history: r.transcript }});\n\
+             return {{ n: r.transcript.length, head: r.transcript[2].content.slice(0, {}), text: r2.text }};",
+            head.len()
+        ),
+    );
+    let transcript: Vec<Value> = (0..6)
+        .map(|i| {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            let filler = "x".repeat(BIG);
+            let content = if i == 2 {
+                format!("mail {EMAIL} {filler}")
+            } else {
+                filler
+            };
+            json!({ "role": role, "content": content })
+        })
+        .collect();
+    let agent = CapturingAgent::answering(Value::Array(transcript));
+    let recording = s.dir.path().join("run.ndjson");
+    setup.record_to = Some(recording.clone());
+
+    let done = run_with_agent(&s, &agent, setup).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome.error);
+    assert_eq!(
+        done.outcome.output,
+        Some(json!({ "n": 6, "head": head, "text": "visible answer" }))
+    );
+    let history = history_of(&agent, 1);
+    let history = history.as_array().expect("history is a list");
+    assert_eq!(history.len(), 6);
+    for message in history {
+        let content = message["content"].as_str().expect("content");
+        assert!(content.len() >= BIG, "a history message was cut");
+    }
+    assert_no_leak(&done, &recording);
+}
+
+#[rstest::rstest]
+#[case::result(
+    Some(json!([{ "role": "user", "content": "x".repeat(OVER_CAP) }])),
+    String::new()
+)]
+#[case::history(
+    None,
+    format!(r#", {{ history: [{{ role: "user", content: "x".repeat({OVER_CAP}) }}] }}"#)
+)]
+#[case::history_atomic(
+    None,
+    format!(r#", {{ history: [
+        {{ role: "user", content: "a" }},
+        {{ role: "user", content: "x".repeat({OVER_CAP}) }},
+        {{ role: "user", content: "b" }},
+    ] }}"#)
+)]
+#[tokio::test]
+async fn a_single_message_over_the_privacy_cap_still_blocks(
+    #[case] transcript: Option<Value>,
+    #[case] options: String,
+) {
+    // An over-cap result is caught after its call ran; an over-cap history before.
+    let expected_dispatches = usize::from(transcript.is_some());
+    let mut spec = spec_json(&budget(4, 30));
+    spec["middleware"]["pii"] = email_pii("redact");
+    let s = script(
+        &spec,
+        &caught(&format!(
+            "await ctx.agent.lens(\"go\"{options}); return \"returned\";"
+        )),
+    );
+    let agent = match transcript {
+        Some(transcript) => CapturingAgent::answering(transcript),
+        None => Arc::new(CapturingAgent::default()),
+    };
+
+    let done = run_with_agent(&s, &agent, TapeSetup::default()).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome.error);
+    assert_eq!(
+        done.outcome.output,
+        Some(json!(["OrnoError", "privacy_blocked"]))
+    );
+    assert_eq!(dispatched(&agent), expected_dispatches);
+}
+
+#[rstest::rstest]
+#[case::secret_in_text(
+    Guard::Redactor,
+    vec![text_part(&format!("plan {SECRET}")), sig_part("sig-a"), text_part("check the file")],
+    None
+)]
+#[case::email_in_text(
+    Guard::Pii,
+    vec![text_part(&format!("plan {EMAIL}")), sig_part("sig-a"), text_part("check the file")],
+    None
+)]
+#[case::secret_in_signature(
+    Guard::Redactor,
+    vec![text_part("check the file"), sig_part(SECRET)],
+    None
+)]
+#[case::text_dropped_takes_blocks(
+    Guard::Redactor,
+    vec![
+        text_part(&format!("plan {SECRET}")),
+        block_part(&json!({ "type": "redacted_thinking", "data": "opaque" })),
+        sig_part("sig-a"),
+    ],
+    None
+)]
+#[case::secret_in_block(
+    Guard::Redactor,
+    vec![
+        block_part(&json!({ "type": "reasoning.encrypted", "data": SECRET })),
+        text_part("check the file"),
+        sig_part("sig-a"),
+    ],
+    Some(vec![text_part("check the file"), sig_part("sig-a")])
+)]
+#[case::clean_reasoning_kept(
+    Guard::Redactor,
+    vec![
+        text_part("check the file"),
+        sig_part("sig-a"),
+        block_part(&json!({ "type": "reasoning.encrypted", "data": "opaque" })),
+    ],
+    Some(vec![
+        text_part("check the file"),
+        sig_part("sig-a"),
+        block_part(&json!({ "type": "reasoning.encrypted", "data": "opaque" })),
+    ])
+)]
+#[tokio::test]
+async fn reasoning_the_policy_would_change_is_dropped_from_the_transcript(
+    #[case] guard: Guard,
+    #[case] reasoning: Vec<Value>,
+    #[case] expected: Option<Vec<Value>>,
+) {
+    let mut spec = spec_json(&budget(4, 30));
+    let mut setup = TapeSetup::default();
+    guard.install(&mut spec, &mut setup);
+    let s = script(&spec, "return (await ctx.agent.lens(\"go\")).transcript;");
+    let sent = tool_turn(&reasoning, &format!("token={}", guard.canary()));
+    let agent = CapturingAgent::answering(sent.clone());
+    let recording = s.dir.path().join("run.ndjson");
+    setup.record_to = Some(recording.clone());
+
+    let done = run_with_agent(&s, &agent, setup).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome.error);
+    let transcript = done.outcome.output.clone().expect("transcript");
+    assert_eq!(
+        transcript[1].get("reasoning"),
+        expected.map(Value::Array).as_ref(),
+        "reasoning a policy changes is dropped, never rewritten"
+    );
+    assert_eq!(transcript[1]["calls"], sent[1]["calls"]);
+    assert_eq!(transcript[2]["content"], format!("token={}", guard.mask()));
+    let entry = read_tape::<Value>(&recording)
+        .expect("read recording")
+        .into_iter()
+        .find(|line| line["type"] == "call")
+        .expect("recorded agent call");
+    assert_eq!(entry["result"]["resolved"]["transcript"], transcript);
+    assert_no_leak(&done, &recording);
+}
+
+#[rstest::rstest]
+#[case::secret_in_text(
+    Guard::Redactor,
+    vec![text_part(&format!("plan {SECRET}")), sig_part("sig-a"), text_part("check the file")],
+    None
+)]
+#[case::email_in_text(
+    Guard::Pii,
+    vec![text_part(&format!("plan {EMAIL}")), sig_part("sig-a"), text_part("check the file")],
+    None
+)]
+#[case::secret_in_block(
+    Guard::Redactor,
+    vec![
+        block_part(&json!({ "type": "reasoning.encrypted", "data": SECRET })),
+        text_part("check the file"),
+        sig_part("sig-a"),
+    ],
+    Some(vec![text_part("check the file"), sig_part("sig-a")])
+)]
+#[tokio::test]
+async fn reasoning_the_policy_would_change_is_dropped_from_history(
+    #[case] guard: Guard,
+    #[case] reasoning: Vec<Value>,
+    #[case] expected: Option<Vec<Value>>,
+) {
+    let mut spec = spec_json(&budget(4, 30));
+    let mut setup = TapeSetup::default();
+    guard.install(&mut spec, &mut setup);
+    let sent = tool_turn(&reasoning, "r");
+    let s = script(
+        &spec,
+        &format!("return (await ctx.agent.lens(\"go on\", {{ history: {sent} }})).text;"),
+    );
+    let agent = Arc::new(CapturingAgent::default());
+
+    let done = run_with_agent(&s, &agent, setup).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome.error);
+    let history = history_of(&agent, 0);
+    assert_eq!(
+        history[1].get("reasoning"),
+        expected.map(Value::Array).as_ref(),
+        "reasoning a policy changes is dropped, never rewritten"
+    );
+    assert_eq!(history[1]["calls"], sent[1]["calls"]);
+    // Events and the recording never carry admitted history, so the executor's copy is the surface.
+    assert_free_of_canaries(&history.to_string());
+}
+
+#[rstest::rstest]
+#[case::call_id("/transcript/1/calls/0/call_id")]
+#[case::fn_name("/transcript/1/calls/0/fn_name")]
+#[case::result_call_id("/transcript/2/call_id")]
+#[tokio::test]
+async fn a_field_rule_on_a_transcript_identity_field_blocks(#[case] pointer: &str) {
+    let s = script(
+        &spec_with_field_rule(pointer),
+        &caught("return (await ctx.agent.lens(\"go\")).transcript;"),
+    );
+    let agent = CapturingAgent::answering(clean_turn());
+
+    let done = run_with_agent(&s, &agent, TapeSetup::default()).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome.error);
+    assert_eq!(
+        done.outcome.output,
+        Some(json!(["OrnoError", "privacy_blocked"]))
+    );
+}
+
+#[tokio::test]
+async fn a_secret_in_a_transcript_identity_field_blocks() {
+    let mut spec = spec_json(&budget(4, 30));
+    let mut setup = TapeSetup::default();
+    Guard::Redactor.install(&mut spec, &mut setup);
+    let s = script(
+        &spec,
+        &caught("return (await ctx.agent.lens(\"go\")).transcript;"),
+    );
+    let call_id = json!(format!("call-{SECRET}"));
+    let mut turn = clean_turn();
+    turn[1]["calls"][0]["call_id"] = call_id.clone();
+    turn[2]["call_id"] = call_id;
+    let agent = CapturingAgent::answering(turn);
+
+    let done = run_with_agent(&s, &agent, setup).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome.error);
+    assert_eq!(
+        done.outcome.output,
+        Some(json!(["OrnoError", "privacy_blocked"]))
+    );
+}
+
+#[rstest::rstest]
+#[case::result_call_id("/history/2/call_id")]
+#[case::fn_name("/history/1/calls/0/fn_name")]
+#[tokio::test]
+async fn a_field_rule_on_a_history_identity_field_blocks(#[case] pointer: &str) {
+    let turn = clean_turn();
+    let s = script(
+        &spec_with_field_rule(pointer),
+        &caught(&format!(
+            "await ctx.agent.lens(\"go on\", {{ history: {turn} }}); return \"dispatched\";"
+        )),
+    );
+    let agent = Arc::new(CapturingAgent::default());
+
+    let done = run_with_agent(&s, &agent, TapeSetup::default()).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome.error);
+    assert_eq!(
+        done.outcome.output,
+        Some(json!(["OrnoError", "privacy_blocked"]))
+    );
+    assert_eq!(
+        dispatched(&agent),
+        0,
+        "a history with a redacted identity field reached the executor"
+    );
+}
+
+#[rstest::rstest]
+#[case::transcript_content("/transcript/2/content")]
+#[case::history_content("/history/2/content")]
+#[tokio::test]
+async fn field_rules_still_reach_messages_by_their_list_path(#[case] pointer: &str) {
+    let turn = clean_turn();
+    let s = script(
+        &spec_with_field_rule(pointer),
+        &format!("return (await ctx.agent.lens(\"go\", {{ history: {turn} }})).transcript;"),
+    );
+    let agent = CapturingAgent::answering(turn.clone());
+
+    let done = run_with_agent(&s, &agent, TapeSetup::default()).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome.error);
+    let observed = json!({
+        "transcript": done.outcome.output.clone().expect("transcript"),
+        "history": history_of(&agent, 0),
+    });
+    let mut expected = json!({ "transcript": turn, "history": turn });
+    *expected
+        .pointer_mut(pointer)
+        .expect("pointer into the turn") = json!("[REDACTED:FIELD]");
+    assert_eq!(observed, expected, "only the targeted field changes");
+}
+
+#[tokio::test]
+async fn a_field_rule_on_a_reasoning_path_drops_the_reasoning() {
+    let turn = clean_turn();
+    let s = script(
+        &spec_with_field_rule("/transcript/1/reasoning/0/text"),
+        "return (await ctx.agent.lens(\"go\")).transcript;",
+    );
+    let agent = CapturingAgent::answering(turn.clone());
+
+    let done = run_with_agent(&s, &agent, TapeSetup::default()).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome.error);
+    let mut expected = turn;
+    expected[1]
+        .as_object_mut()
+        .expect("tool_calls message")
+        .remove("reasoning");
+    assert_eq!(done.outcome.output, Some(expected));
+}
+
+#[tokio::test]
+async fn a_digit_pattern_does_not_see_message_positions() {
+    let mut spec = spec_json(&budget(4, 30));
+    // Anchored, so the call name `lens` and node id `lens#1` stay admissible.
+    spec["middleware"]["pii"] = json!({ "recognizers": [
+        { "kind": "regex", "id": "digits", "action": "block", "pattern": "^[0-9]+$" }
+    ] });
+    let s = script(
+        &spec,
+        "const r = await ctx.agent.lens(\"go\");\n\
+         await ctx.agent.lens(\"again\", { history: r.transcript });\n\
+         return r.transcript.length;",
+    );
+    let agent = CapturingAgent::answering(json!([
+        { "role": "user", "content": "go" },
+        { "role": "assistant", "content": "ok" },
+        { "role": "user", "content": "more" },
+    ]));
+
+    let done = run_with_agent(&s, &agent, TapeSetup::default()).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome.error);
+    assert_eq!(done.outcome.output, Some(json!(3)));
+    assert_eq!(dispatched(&agent), 2);
+}
+
+#[tokio::test]
+async fn a_long_transcript_is_not_capped_by_the_node_limit() {
+    // Over the privacy check's 64k-node cap when protected as one value.
+    const MESSAGES: usize = 70_000;
+    let mut spec = spec_json(&budget(4, 120));
+    spec["middleware"]["pii"] = email_pii("redact");
+    let s = script(
+        &spec,
+        "const r = await ctx.agent.lens(\"go\");\n\
+         const r2 = await ctx.agent.lens(\"more\", { history: r.transcript });\n\
+         return { n: r.transcript.length, text: r2.text };",
+    );
+    let agent = CapturingAgent::answering(Value::Array(vec![
+        json!({ "role": "user", "content": "m" });
+        MESSAGES
+    ]));
+
+    let done = run_with_agent(&s, &agent, TapeSetup::default()).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome.error);
+    assert_eq!(
+        done.outcome.output,
+        Some(json!({ "n": MESSAGES, "text": "visible answer" }))
+    );
+    assert_eq!(
+        agent.requests.lock().expect("lock")[1].history.len(),
+        MESSAGES
+    );
 }
