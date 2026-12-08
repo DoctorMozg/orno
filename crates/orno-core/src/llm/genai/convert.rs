@@ -11,15 +11,18 @@ use std::collections::BTreeMap;
 
 use genai::adapter::AdapterKind;
 use genai::chat::{
-    ChatMessage, ChatResponse, ContentPart, MessageContent, Tool, ToolCall as GenAiToolCall,
-    ToolName, ToolResponse,
+    Binary, ChatMessage, ChatResponse, ContentPart, MessageContent, Tool,
+    ToolCall as GenAiToolCall, ToolName, ToolResponse,
 };
 use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use genai::{Client, ModelIden, ServiceTarget};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::error::LlmError;
-use crate::llm::{KNOWN_PROVIDERS, OrnoChatMessage, OrnoChatTool, RawBlock, ReasoningPart, Usage};
+use crate::llm::{
+    ImagePart, KNOWN_PROVIDERS, LlmRequest, OrnoChatMessage, OrnoChatTool, RawBlock, ReasoningPart,
+    Usage,
+};
 use crate::middleware::cache::ReportedUsage;
 
 /// Providers known in v0.1. Kept explicit so a typo in an agent config
@@ -623,14 +626,77 @@ fn raw_to_genai(raw: &[RawBlock], target_provider: &str) -> Vec<ContentPart> {
     parts
 }
 
+/// Refuses `req` before anything is sent when it holds a tool-result image
+/// [`orno_msg_to_genai`] cannot carry to its provider.
+///
+/// # Errors
+///
+/// Returns [`LlmError::ConfigError`] naming the provider.
+pub(super) fn check_tool_result_images(req: &LlmRequest) -> Result<(), LlmError> {
+    if &*req.provider == "anthropic" {
+        return Ok(());
+    }
+    let carries_images = req
+        .messages
+        .iter()
+        .any(|msg| matches!(msg, OrnoChatMessage::ToolResult { images, .. } if !images.is_empty()));
+    if carries_images {
+        return Err(LlmError::ConfigError(format!(
+            "provider `{}` does not accept images in tool results",
+            req.provider
+        )));
+    }
+    Ok(())
+}
+
+fn image_to_genai(image: &ImagePart) -> ContentPart {
+    ContentPart::Binary(Binary::from_base64(
+        image.media_type.clone(),
+        image.data.as_str(),
+        None,
+    ))
+}
+
+/// The Anthropic `tool_result` block with text and images, which genai's
+/// `ToolResponse` cannot hold since its content is a plain string.
+fn anthropic_tool_result(call_id: &str, content: &str, images: &[ImagePart]) -> ChatMessage {
+    // Anthropic rejects an empty text block inside a content array.
+    let text = (!content.is_empty()).then(|| json!({"type": "text", "text": content}));
+    let blocks: Vec<Value> = text
+        .into_iter()
+        .chain(images.iter().map(|image| {
+            json!({"type": "image", "source": {
+                "type": "base64", "media_type": image.media_type, "data": image.data,
+            }})
+        }))
+        .collect();
+    let block = json!({"type": "tool_result", "tool_use_id": call_id, "content": blocks});
+    ChatMessage::tool(MessageContent::from_parts(vec![ContentPart::from_custom(
+        block, None,
+    )]))
+}
+
 /// Translate an orno-owned message variant into the genai counterpart for
 /// a request to `target_provider`. Kept private so `genai::ChatMessage` never
 /// appears in a public signature. `ToolCalls` collapses to a single assistant
 /// turn of its reasoning, raw blocks and calls; `ToolResult` becomes a
-/// `Tool`-role message carrying a `ToolResponse`.
+/// `Tool`-role message carrying a `ToolResponse`, or for Anthropic with images
+/// the raw `tool_result` block. Other providers' tool-result images are left
+/// out here; [`check_tool_result_images`] refuses such a request first.
 pub(super) fn orno_msg_to_genai(msg: &OrnoChatMessage, target_provider: &str) -> ChatMessage {
     match msg {
-        OrnoChatMessage::User { content } => ChatMessage::user(content.clone()),
+        OrnoChatMessage::User { content, images } => {
+            if images.is_empty() {
+                return ChatMessage::user(content.clone());
+            }
+            // Anthropic rejects an empty text block inside a content array.
+            let text = (!content.is_empty()).then(|| ContentPart::Text(content.clone()));
+            let parts: Vec<ContentPart> = text
+                .into_iter()
+                .chain(images.iter().map(image_to_genai))
+                .collect();
+            ChatMessage::user(MessageContent::from_parts(parts))
+        },
         OrnoChatMessage::Assistant { content, raw } => {
             let mut parts = raw_to_genai(raw, target_provider);
             if parts.is_empty() {
@@ -665,7 +731,14 @@ pub(super) fn orno_msg_to_genai(msg: &OrnoChatMessage, target_provider: &str) ->
                 .collect();
             ChatMessage::assistant(MessageContent::from_parts(parts))
         },
-        OrnoChatMessage::ToolResult { call_id, content } => {
+        OrnoChatMessage::ToolResult {
+            call_id,
+            content,
+            images,
+        } => {
+            if !images.is_empty() && target_provider == "anthropic" {
+                return anthropic_tool_result(call_id, content, images);
+            }
             ChatMessage::from(ToolResponse::new(call_id.clone(), content.clone()))
         },
     }

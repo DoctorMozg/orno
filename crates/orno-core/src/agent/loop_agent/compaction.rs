@@ -10,7 +10,7 @@ use tracing::{info, warn};
 use crate::error::AgentError;
 use crate::events::Event;
 use crate::events::redactor::Keep;
-use crate::llm::{LlmRequest, OrnoChatMessage, RawBlock};
+use crate::llm::{ImagePart, LlmRequest, OrnoChatMessage, RawBlock};
 use crate::middleware::compress;
 use crate::pipeline::OnHistoryOverflow;
 
@@ -166,8 +166,9 @@ fn summary_prompt(task: &str, evicted: &[OrnoChatMessage]) -> String {
         // No catch-all: a new message kind must fail to compile here
         // rather than vanish from the summary.
         match msg {
-            OrnoChatMessage::User { content } => {
+            OrnoChatMessage::User { content, images } => {
                 let _ = writeln!(out, "USER:\n{content}\n");
+                write_images(&mut out, images);
             },
             OrnoChatMessage::Assistant { content, raw } => {
                 write_raw_blocks(&mut out, raw);
@@ -183,13 +184,30 @@ fn summary_prompt(task: &str, evicted: &[OrnoChatMessage]) -> String {
                     );
                 }
             },
-            OrnoChatMessage::ToolResult { call_id, content } => {
+            OrnoChatMessage::ToolResult {
+                call_id,
+                content,
+                images,
+            } => {
                 let _ = writeln!(out, "TOOL RESULT {call_id}:\n{content}\n");
+                write_images(&mut out, images);
             },
         }
     }
     out.push_str("</turns>\n\nWrite the summary of these turns.");
     out
+}
+
+/// Names each image by type and size; the summarizer gets no image data.
+fn write_images(out: &mut String, images: &[ImagePart]) {
+    for image in images {
+        let _ = writeln!(
+            out,
+            "[image {}, {} bytes]\n",
+            image.media_type,
+            image.byte_len()
+        );
+    }
 }
 
 /// Names each raw block by type only; its payload is opaque provider data.

@@ -337,11 +337,21 @@ fn is_text_block(part: &ReasoningPart) -> bool {
 }
 
 /// Checks that every tool batch is answered directly and at most once per id, with only the
-/// last turn left open; returns that turn's unanswered ids in call order, or the reason.
+/// last turn left open, and that every image is valid; returns that turn's unanswered ids in
+/// call order, or the reason.
 pub(super) fn check_seeded_history(history: &[OrnoChatMessage]) -> Result<Vec<&str>, String> {
     let mut declared: HashSet<&str> = HashSet::new();
     let mut open: Vec<&str> = Vec::new();
     for msg in history {
+        if let OrnoChatMessage::User { images, .. } | OrnoChatMessage::ToolResult { images, .. } =
+            msg
+        {
+            for image in images {
+                image
+                    .validate()
+                    .map_err(|reason| format!("history {reason}"))?;
+            }
+        }
         match msg {
             OrnoChatMessage::ToolCalls { calls, .. } => {
                 if let Some(id) = open.first() {

@@ -257,6 +257,64 @@ impl RawBlock {
     }
 }
 
+/// Image media types every supported provider accepts inline.
+const IMAGE_MEDIA_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// An inline image on a `User` or `ToolResult` message, as base64 data.
+///
+/// There is no URL form: genai's Anthropic adapter drops URL images.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImagePart {
+    /// One of `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+    pub media_type: String,
+    /// The image bytes, base64-encoded.
+    pub data: String,
+}
+
+impl ImagePart {
+    /// A base64 image of `media_type`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError::ConfigError`] when `media_type` is not a supported
+    /// image type or `data` is empty.
+    pub fn base64(
+        media_type: impl Into<String>,
+        data: impl Into<String>,
+    ) -> Result<Self, LlmError> {
+        let image = Self {
+            media_type: media_type.into(),
+            data: data.into(),
+        };
+        image.validate().map_err(LlmError::ConfigError)?;
+        Ok(image)
+    }
+
+    /// The checks `base64` runs, for images that arrive deserialized, such as a seeded history.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if !IMAGE_MEDIA_TYPES.contains(&self.media_type.as_str()) {
+            return Err(format!(
+                "image media type `{}` is not supported; expected one of {}",
+                self.media_type,
+                IMAGE_MEDIA_TYPES.join(", "),
+            ));
+        }
+        if self.data.is_empty() {
+            return Err(format!(
+                "image of type `{}` has empty data",
+                self.media_type
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bytes this image adds to a request, for context budgeting: its base64 length.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.data.len()
+    }
+}
+
 /// A tool available for the model to call on this request.
 /// Orno-owned — `genai::Tool` stays behind `GenAiTransport`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,10 +335,13 @@ pub struct OrnoChatTool {
 #[serde(tag = "role", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum OrnoChatMessage {
-    /// A user turn carrying plain-text content.
+    /// A user turn carrying text and, optionally, images.
     User {
         /// The user's message text.
         content: String,
+        /// Images sent after the text.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImagePart>,
     },
     /// An assistant turn carrying plain-text content (no tool calls).
     Assistant {
@@ -307,6 +368,9 @@ pub enum OrnoChatMessage {
         call_id: String,
         /// The tool's output, serialized as a string.
         content: String,
+        /// Images the tool returned, sent after the text.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImagePart>,
     },
 }
 
@@ -316,6 +380,7 @@ impl OrnoChatMessage {
     pub fn user(content: impl Into<String>) -> Self {
         Self::User {
             content: content.into(),
+            images: Vec::new(),
         }
     }
 
@@ -334,6 +399,7 @@ impl OrnoChatMessage {
         Self::ToolResult {
             call_id: call_id.into(),
             content: content.into(),
+            images: Vec::new(),
         }
     }
 
@@ -712,5 +778,86 @@ mod tests {
         );
         let back: LlmResponse = serde_json::from_value(wire).expect("deserializes");
         assert_eq!(back.raw_blocks, [server_tool_use()]);
+    }
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+    #[rstest::rstest]
+    #[case::png("image/png")]
+    #[case::jpeg("image/jpeg")]
+    #[case::gif("image/gif")]
+    #[case::webp("image/webp")]
+    fn image_part_accepts_supported_media_types(#[case] media_type: &str) {
+        let image = ImagePart::base64(media_type, PNG).expect("a supported media type");
+
+        assert_eq!(image.media_type, media_type);
+        assert_eq!(image.data, PNG);
+    }
+
+    #[rstest::rstest]
+    #[case::bmp("image/bmp")]
+    #[case::jpg_alias("image/jpg")]
+    #[case::svg("image/svg+xml")]
+    #[case::pdf("application/pdf")]
+    fn image_part_rejects_other_media_types(#[case] media_type: &str) {
+        match ImagePart::base64(media_type, PNG) {
+            Err(LlmError::ConfigError(message)) => {
+                assert!(message.contains(media_type), "{message}");
+            },
+            other => panic!("expected ConfigError for {media_type}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn image_part_rejects_empty_data() {
+        let result = ImagePart::base64("image/png", "");
+
+        assert!(
+            matches!(result, Err(LlmError::ConfigError(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn text_only_messages_carry_no_images() {
+        assert!(
+            matches!(OrnoChatMessage::user("x"), OrnoChatMessage::User { images, .. } if images.is_empty()),
+            "user"
+        );
+        assert!(
+            matches!(OrnoChatMessage::tool_result("c", "r"), OrnoChatMessage::ToolResult { images, .. } if images.is_empty()),
+            "tool_result"
+        );
+        let old: OrnoChatMessage =
+            serde_json::from_value(serde_json::json!({"role": "user", "content": "x"}))
+                .expect("deserializes");
+        assert!(
+            matches!(&old, OrnoChatMessage::User { content, images } if content == "x" && images.is_empty()),
+            "{old:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::user(serde_json::json!({
+        "role": "user", "content": "what is this?",
+        "images": [{"media_type": "image/png", "data": PNG}],
+    }))]
+    #[case::tool_result(serde_json::json!({
+        "role": "tool_result", "call_id": "c1", "content": "screenshot",
+        "images": [{"media_type": "image/png", "data": PNG}],
+    }))]
+    fn images_round_trip(#[case] wire: serde_json::Value) {
+        let message: OrnoChatMessage = serde_json::from_value(wire.clone()).expect("deserializes");
+
+        let images = match &message {
+            OrnoChatMessage::User { images, .. } | OrnoChatMessage::ToolResult { images, .. } => {
+                images
+            },
+            other => panic!("unexpected variant {other:?}"),
+        };
+        assert_eq!(images.len(), 1, "{images:?}");
+        assert_eq!(images[0].media_type, "image/png");
+        assert_eq!(images[0].data, PNG);
+        assert_eq!(serde_json::to_value(&message).expect("serializes"), wire);
     }
 }

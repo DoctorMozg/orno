@@ -33,9 +33,11 @@ use serde_json::{Value, json};
 use crate::error::{AgentError, LlmError};
 use crate::events::redactor::Keep;
 use crate::events::{EventSink, Redactor};
-use crate::llm::{LlmRequest, LlmTransport, OrnoChatMessage, RawBlock, is_provider_auth_header};
+use crate::llm::{
+    ImagePart, LlmRequest, LlmTransport, OrnoChatMessage, RawBlock, is_provider_auth_header,
+};
 use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::{self, Boundary, Decision, Disposition, Payload};
+use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::tool::ToolHandler;
 use crate::tool::net_guard::{HostResolver, SystemResolver};
 
@@ -306,12 +308,20 @@ impl LoopAgent {
         message: &mut OrnoChatMessage,
     ) -> Result<(), AgentError> {
         match message {
-            OrnoChatMessage::User { content } => self.protect_text(middleware, content)?,
+            OrnoChatMessage::User { content, images } => {
+                Self::refuse_images(images)?;
+                self.protect_text(middleware, content)?;
+            },
             OrnoChatMessage::Assistant { content, raw } => {
                 self.protect_text(middleware, content)?;
                 self.protect_raw_blocks(middleware, raw)?;
             },
-            OrnoChatMessage::ToolResult { call_id, content } => {
+            OrnoChatMessage::ToolResult {
+                call_id,
+                content,
+                images,
+            } => {
+                Self::refuse_images(images)?;
                 self.apply_privacy(middleware, Payload::Text(call_id), Boundary::Identity)?;
                 self.protect_text(middleware, content)?;
             },
@@ -329,6 +339,19 @@ impl LoopAgent {
                 }
             },
         }
+        Ok(())
+    }
+
+    /// Images cannot be scanned for PII, so a request carrying any is blocked
+    /// as a payload type the policy cannot inspect.
+    fn refuse_images(images: &[ImagePart]) -> Result<(), AgentError> {
+        if images.is_empty() {
+            return Ok(());
+        }
+        Self::check_privacy_decision(Decision {
+            disposition: Disposition::Blocked(BlockReason::RequiredType),
+            rules: Vec::new(),
+        })?;
         Ok(())
     }
 
@@ -452,6 +475,7 @@ pub(crate) mod tests {
     pub(crate) mod helpers;
     mod history_compaction;
     mod hooks;
+    mod images;
     mod output_schema;
     mod parse_retry;
     mod raw_blocks;

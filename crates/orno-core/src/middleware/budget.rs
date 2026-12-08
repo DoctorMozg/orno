@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::agent::loop_agent::wire_name;
 use crate::agent::output_schema::RESPOND_TOOL;
-use crate::llm::{LlmRequest, OrnoChatMessage, OrnoChatTool, RawBlock, ReasoningPart};
+use crate::llm::{ImagePart, LlmRequest, OrnoChatMessage, OrnoChatTool, RawBlock, ReasoningPart};
 use crate::pipeline::checks::mcp_tool_parts;
 
 /// A per-request context window and the capacity reserved for completion.
@@ -499,7 +499,9 @@ fn text_message_bytes(role: &str, content: &str) -> usize {
 
 fn message_bytes(message: &OrnoChatMessage, anthropic: bool) -> usize {
     match message {
-        OrnoChatMessage::User { content } => text_message_bytes("user", content),
+        OrnoChatMessage::User { content, images } => {
+            text_message_bytes("user", content) + images_bytes(images)
+        },
         OrnoChatMessage::Assistant { content, raw } => {
             text_message_bytes("assistant", content)
                 + raw.iter().map(RawBlock::byte_len).sum::<usize>()
@@ -528,16 +530,26 @@ fn message_bytes(message: &OrnoChatMessage, anthropic: bool) -> usize {
                     json_bytes(&json!({"role": "assistant", "content": "", "tool_calls": calls}))
                 }
         },
-        OrnoChatMessage::ToolResult { call_id, content } => {
-            if anthropic {
+        OrnoChatMessage::ToolResult {
+            call_id,
+            content,
+            images,
+        } => {
+            let text = if anthropic {
                 json_bytes(&json!({"role": "user", "content": [{
                     "type": "tool_result", "tool_use_id": call_id, "content": content
                 }]}))
             } else {
                 json_bytes(&json!({"role": "tool", "tool_call_id": call_id, "content": content}))
-            }
+            };
+            text + images_bytes(images)
         },
     }
+}
+
+/// Base64 length only: the wrapping JSON is small next to the data it carries.
+fn images_bytes(images: &[ImagePart]) -> usize {
+    images.iter().map(ImagePart::byte_len).sum()
 }
 
 fn tool_schema_bytes(tool: &OrnoChatTool, anthropic: bool) -> usize {
@@ -615,7 +627,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::llm::{LlmRequest, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall, RawBlock};
+    use crate::llm::{
+        ImagePart, LlmRequest, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall, RawBlock,
+    };
 
     fn settings(window_tokens: u32) -> ContextBudgetSettings {
         ContextBudgetSettings {
@@ -1258,6 +1272,36 @@ mod tests {
         assert_eq!(
             message_bytes(&with_raw, true),
             message_bytes(&plain, true) + search_block().data.to_string().len(),
+        );
+    }
+
+    fn png() -> ImagePart {
+        ImagePart {
+            media_type: "image/png".into(),
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ".into(),
+        }
+    }
+
+    #[rstest]
+    #[case::user_anthropic(OrnoChatMessage::user("what is this?"), true)]
+    #[case::user_openai(OrnoChatMessage::user("what is this?"), false)]
+    #[case::tool_result_anthropic(OrnoChatMessage::tool_result("c1", "screenshot"), true)]
+    #[case::tool_result_openai(OrnoChatMessage::tool_result("c1", "screenshot"), false)]
+    fn estimator_counts_image_base64_length(
+        #[case] plain: OrnoChatMessage,
+        #[case] anthropic: bool,
+    ) {
+        let mut with_image = plain.clone();
+        match &mut with_image {
+            OrnoChatMessage::User { images, .. } | OrnoChatMessage::ToolResult { images, .. } => {
+                images.push(png());
+            },
+            other => panic!("no images on {other:?}"),
+        }
+
+        assert_eq!(
+            message_bytes(&with_image, anthropic),
+            message_bytes(&plain, anthropic) + png().data.len(),
         );
     }
 }
