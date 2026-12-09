@@ -14,6 +14,10 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - `max_output_corrections` sets how many corrections an `output_schema` agent gets (default 2). ([#64](https://github.com/DoctorMozg/orno/pull/64))
 - `on_iteration_limit: "wrap_up"` tells the model before its last turn to answer with what it has. ([#64](https://github.com/DoctorMozg/orno/pull/64))
 
+### Changes
+
+- README banner and animated GIFs restyled to the SGON brand, with a new orno mark and a light and dark banner. ([#66](https://github.com/DoctorMozg/orno/pull/66))
+
 ### Breaking changes
 
 - `on_parse_error` is replaced by `max_parse_retries` (default 0): `"fail"` is `0`, `"retry_once"` is `1`. Agent request hashes change, so earlier recordings no longer replay. ([#64](https://github.com/DoctorMozg/orno/pull/64))
