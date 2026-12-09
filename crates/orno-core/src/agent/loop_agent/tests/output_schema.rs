@@ -328,6 +328,7 @@ fn child_config() -> AgentConfig {
         effort: None,
         provider: "openai".into(),
         system: None,
+        description: None,
         allowed_tools: Vec::new(),
         output_schema: Some(schema()),
         base_url: None,

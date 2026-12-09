@@ -71,6 +71,13 @@
             "null"
           ]
         },
+        "description": {
+          "description": "What this agent is for, at most 1 KiB. Shown to a parent model as\nthe description of the `subagent.<name>` tool; without it the\ntool carries a generic delegation text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "effort": {
           "description": "Optional reasoning effort for the configured model.",
           "anyOf": [

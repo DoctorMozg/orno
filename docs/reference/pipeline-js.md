@@ -146,6 +146,7 @@ Run-level limits. A breach ends the run: see [Run budget](#run-budget).
 | `provider`      | yes      | string                       |         | `openai`, `anthropic`, `ollama` or `openrouter`. Validated with the spec. |
 | `effort`        | no       | [Reasoning effort](#effort) or `null` | omitted | Requested reasoning effort for this agent.                        |
 | `system`        | no       | string                       | none    | System prompt.                                                          |
+| `description`   | no       | string, at most 1 KiB        | none    | What the agent is for. A parent model sees it as the `subagent.<name>` tool description; without it the tool has a generic delegation text. Longer text fails validation. |
 | `allowed_tools` | no       | string[]                     | `[]`    | The tool allowlist, below. Empty means no tools.                        |
 | `output_schema` | no       | JSON Schema object           | none    | [Structured final answer](#output_schema).                              |
 | `base_url`      | no       | string                       | none    | [Endpoint override](#base_url-and-headers).                             |
