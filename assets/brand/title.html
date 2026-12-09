@@ -1,0 +1,40 @@
+<!doctype html>
+<!-- README title banner, 1280x320 at 2x. ?theme=paper|enamel picks the ground; render.py writes both. -->
+<html lang="en" data-theme="paper">
+<head>
+<meta charset="utf-8">
+<title>orno title</title>
+<link rel="stylesheet" href="kit/fonts.css">
+<link rel="stylesheet" href="kit/tokens.css">
+<link rel="stylesheet" href="scene.css">
+<style>
+  body { inline-size: 1280px; block-size: 320px; padding: 0; display: grid; place-items: center; }
+  .frame { position: absolute; inset: 32px 40px; }
+  .frame .tick { position: absolute; inline-size: 20px; block-size: 20px; border: 0 solid var(--ink); }
+  .frame .tl { inset-block-start: 0; inset-inline-start: 0; border-block-start-width: 2px; border-inline-start-width: 2px; }
+  .frame .tr { inset-block-start: 0; inset-inline-end: 0; border-block-start-width: 2px; border-inline-end-width: 2px; }
+  .frame .bl { inset-block-end: 0; inset-inline-start: 0; border-block-end-width: 2px; border-inline-start-width: 2px; }
+  .frame .br { inset-block-end: 0; inset-inline-end: 0; border-block-end-width: 2px; border-inline-end-width: 2px; }
+  .coord-end { position: absolute; inset-block-end: 40px; inset-inline-end: 72px; }
+  .hero { display: grid; justify-items: center; gap: 20px; }
+  .hero .lockup { --mark: 124px; gap: 28px; }
+  .hero .lockup b { font-size: 112px; letter-spacing: -0.035em; }
+  .hero .lockup .label { font-size: 14px; margin-inline-start: 0; }
+  .tagline { margin: 0; font-family: var(--font-body); font-size: 22px; line-height: 32px; color: var(--ink-soft); }
+</style>
+</head>
+<body>
+<div class="frame"><i class="tick tl"></i><i class="tick tr"></i><i class="tick bl"></i><i class="tick br"></i></div>
+<div class="hero">
+  <span class="lockup" aria-label="orno, by SGON.AI"><span class="mark"></span><b>orno</b><span class="label">by SGON.AI</span></span>
+  <p class="tagline">An agentic engine for bounded, replayable loops</p>
+</div>
+<span class="label coord-end">Rust · CLI, Node and Python SDKs</span>
+<script src="scene.js"></script>
+<script>
+  const theme = new URLSearchParams(location.search).get("theme");
+  if (theme) document.documentElement.dataset.theme = theme;
+  document.fonts.ready.then(() => { window.__ready = true; });
+</script>
+</body>
+</html>

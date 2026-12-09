@@ -1,0 +1,117 @@
+<!doctype html>
+<!-- Contract, 12.5 s: plan() types its agent policy line by line; each line switches on
+     one of the five strictness bounds, and --record switches on the fifth. -->
+<html lang="en" data-theme="paper">
+<head>
+<meta charset="utf-8">
+<title>orno contract</title>
+<link rel="stylesheet" href="kit/fonts.css">
+<link rel="stylesheet" href="kit/tokens.css">
+<link rel="stylesheet" href="scene.css">
+<style>
+  .editor { inset-block-start: 0; inset-inline-start: 0; inline-size: 420px; block-size: 372px; }
+  .editor pre { margin: 0; padding: 12px 16px; block-size: 286px; white-space: pre; }
+  .editor .cmd { padding: 10px 16px; border-block-start: 1px solid var(--rule); white-space: nowrap; }
+  .caret { display: inline-block; inline-size: 8px; block-size: 16px; vertical-align: -3px; background: var(--signal); }
+  .bounds { inset-block-start: 32px; inset-inline-start: 460px; inline-size: 420px; }
+  .bounds .row { block-size: 60px; border-inline-start: 3px solid transparent; }
+  .bounds .row.is-turn { border-inline-start-color: var(--signal); }
+  .bounds .name { font-family: var(--font-display); font-weight: 700; font-size: 16px; line-height: 20px; }
+  .bounds .code { font-size: 12px; line-height: 16px; display: block; }
+  .bounds .end { white-space: nowrap; }
+</style>
+</head>
+<body>
+<header class="bar">
+  <span class="lockup"><span class="mark"></span><b>orno</b><span class="label">by SGON.AI</span></span>
+  <span class="label pin">The five strictness bounds</span>
+</header>
+
+<main class="stage">
+  <span class="tick tl"></span><span class="tick tr"></span><span class="tick bl"></span><span class="tick br"></span>
+
+  <div class="abs panel editor">
+    <div class="panel__head"><span class="code">pipeline.js</span><span class="label">plan()</span></div>
+    <pre class="code" id="code"></pre>
+    <div class="cmd code" id="cmd"></div>
+  </div>
+
+  <div class="abs label" style="inset-block-start: 8px; inset-inline-start: 468px;">Bound · set by</div>
+  <div class="abs bounds ledger" id="bounds">
+    <div class="row"><div><div class="name">Bounded tool surface</div><span class="code dim">allowed_tools</span></div><span class="end label"></span></div>
+    <div class="row"><div><div class="name">Bounded iteration</div><span class="code dim">max_iterations</span></div><span class="end label"></span></div>
+    <div class="row"><div><div class="name">Bounded resources</div><span class="code dim">max_total_tokens, max_tool_calls</span></div><span class="end label"></span></div>
+    <div class="row"><div><div class="name">Bounded effects</div><span class="code dim">allow_mutations, allow_network</span></div><span class="end label"></span></div>
+    <div class="row"><div><div class="name">Bounded non-determinism</div><span class="code dim">--record, orno replay</span></div><span class="end label"></span></div>
+  </div>
+</main>
+
+<p class="caption" id="caption">One plan(). Five bounds, enforced on every call.</p>
+
+<script src="scene.js"></script>
+<script>
+  const { prog, typed, scene, DASH } = window.ORNO;
+  // [line, index of the bound it completes, or -1]
+  const LINES = [
+    ["export function plan() {", -1],
+    ["  return { agents: { reviewer: {", -1],
+    ['    allowed_tools: ["Read"],', 0],
+    ["    policy: {", -1],
+    ["      max_iterations: 8,", 1],
+    ["      max_total_tokens: 40000,", -1],
+    ["      max_tool_calls: 12,", 2],
+    ["      allow_mutations: false,", -1],
+    ["      allow_network: false,", 3],
+    ["    },", -1],
+    ["  } } };", -1],
+    ["}", -1],
+  ];
+  const CMD = "$ orno run pipeline.js --record run.ndjson";
+  const CPS = 40, START = 0.4, LINE_GAP = 0.12;
+
+  // When each line finishes typing, and when the command line does.
+  let at = START;
+  const ends = LINES.map(([text]) => (at += text.length / CPS + LINE_GAP));
+  const cmdStart = at + 0.3;
+  const cmdEnd = cmdStart + CMD.length / CPS;
+  const boundAt = [...LINES.flatMap(([, b], i) => (b >= 0 ? [[b, ends[i]]] : [])), [4, cmdEnd]]
+    .sort((a, b) => a[0] - b[0]).map(([, time]) => time);
+
+  const code = document.getElementById("code");
+  const cmd = document.getElementById("cmd");
+  const rows = [...document.querySelectorAll("#bounds .row")];
+
+  function render(t) {
+    let text = "", typing = false;
+    let lineStart = START;
+    for (let i = 0; i < LINES.length; i++) {
+      const line = LINES[i][0];
+      if (t < lineStart) break;
+      const shown = typed(line, t, lineStart, CPS);
+      text += (i ? "\n" : "") + shown;
+      typing = shown.length < line.length;
+      lineStart = ends[i];
+      if (typing) break;
+    }
+    const cmdShown = typed(CMD, t, cmdStart, CPS);
+    const caret = t < cmdEnd + 0.6 ? '<span class="caret"></span>' : "";
+    const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    code.innerHTML = esc(text) + (t < cmdStart ? caret : "");
+    cmd.innerHTML = esc(cmdShown) + (t >= cmdStart ? caret : "");
+
+    // The bound just switched on holds the signal for a word; earlier ones read as enforced.
+    rows.forEach((row, i) => {
+      const on = t >= boundAt[i];
+      const turn = on && t < boundAt[i] + 0.9;
+      row.classList.toggle("is-turn", turn);
+      const word = row.querySelector(".end");
+      word.textContent = on ? "Enforced" : "Waiting";
+      word.className = "end label pin " + (turn ? "pin--signal" : on ? "pin--ok ok-text" : "pin--idle");
+    });
+    document.getElementById("caption").style.opacity = prog(t, cmdEnd + 1.2, DASH * 2);
+  }
+
+  scene(12.5, render);
+</script>
+</body>
+</html>

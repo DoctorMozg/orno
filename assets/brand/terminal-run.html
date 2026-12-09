@@ -1,0 +1,74 @@
+<!doctype html>
+<!-- Terminal run, 10.6 s: orno run on the hello example piped through jq prints the event types
+     of the run on stdout, then the exit code reads 0. Event order is the real hello run's. -->
+<html lang="en" data-theme="paper">
+<head>
+<meta charset="utf-8">
+<title>orno terminal run</title>
+<link rel="stylesheet" href="kit/fonts.css">
+<link rel="stylesheet" href="kit/tokens.css">
+<link rel="stylesheet" href="scene.css">
+<style>
+  .term { inset: 0; background: var(--bg); border-radius: var(--r-print); }
+  .term .panel__head { border-color: var(--rule); }
+  .term pre { margin: 0; padding: 12px 16px; font-size: 15px; line-height: 23px; color: var(--ink); white-space: pre; }
+  .term .p { color: var(--ink-dim); }
+  .term .ev { color: var(--ink-soft); }
+  .caret { display: inline-block; inline-size: 9px; block-size: 17px; vertical-align: -3px; background: var(--signal); }
+  .exit { inset-block-end: 16px; inset-inline-end: 16px; }
+</style>
+</head>
+<body>
+<header class="bar">
+  <span class="lockup"><span class="mark"></span><b>orno</b><span class="label">by SGON.AI</span></span>
+  <span class="label pin">Quick start</span>
+</header>
+
+<main class="stage">
+  <span class="tick tl"></span><span class="tick tr"></span><span class="tick bl"></span><span class="tick br"></span>
+  <div class="abs term" data-theme="enamel">
+    <div class="panel__head"><span class="label">Terminal</span><span class="code dim">~/orno</span></div>
+    <pre class="code" id="screen"></pre>
+    <span class="abs label pin pin--ok ok-text exit" id="exit">Exit 0 · ok</span>
+  </div>
+</main>
+
+<p class="caption" id="caption">One command. Events on stdout, an exit code for whatever runs it.</p>
+
+<script src="scene.js"></script>
+<script>
+  const { prog, typed, scene, DASH } = window.ORNO;
+  const RUN = "orno run examples/hello/pipeline.js | jq -r .event.type";
+  const EVENTS = ["run_started", "node_started", "node_finished", "node_started", "agent_iteration_started",
+    "llm_request_started", "llm_response_received", "node_finished", "run_finished"];
+  const ECHO = "echo $?";
+  const CPS = 34;
+  const runEnd = 0.5 + RUN.length / CPS;
+  const evStart = runEnd + 0.5, EV_GAP = 0.18;
+  const echoStart = evStart + EVENTS.length * EV_GAP + 0.8;
+  const echoEnd = echoStart + ECHO.length / CPS;
+  const zeroAt = echoEnd + 0.3;
+
+  const screen = document.getElementById("screen");
+  const P = '<span class="p">$ </span>';
+  const CARET = '<span class="caret"></span>';
+
+  function render(t) {
+    let html = P + typed(RUN, t, 0.5, CPS);
+    if (t < runEnd + 0.4) html += CARET;
+    const shown = EVENTS.filter((_, i) => t >= evStart + i * EV_GAP);
+    if (shown.length) html += "\n" + shown.map((e) => `<span class="ev">${e}</span>`).join("\n");
+    if (t >= echoStart - 0.4) {
+      html += "\n\n" + P + typed(ECHO, t, echoStart, CPS);
+      if (t < zeroAt) html += CARET;
+    }
+    if (t >= zeroAt) html += "\n0\n" + P;
+    screen.innerHTML = html;
+    document.getElementById("exit").style.opacity = prog(t, zeroAt + 0.2, DASH);
+    document.getElementById("caption").style.opacity = prog(t, zeroAt + 0.8, DASH * 2);
+  }
+
+  scene(10.6, render);
+</script>
+</body>
+</html>

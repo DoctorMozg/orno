@@ -1,0 +1,116 @@
+<!doctype html>
+<!-- Record and replay, 11.6 s: a recorded run calls the model and a command and writes run.ndjson;
+     orno replay answers every call from that file, with no model, network or commands. -->
+<html lang="en" data-theme="paper">
+<head>
+<meta charset="utf-8">
+<title>orno record and replay</title>
+<link rel="stylesheet" href="kit/fonts.css">
+<link rel="stylesheet" href="kit/tokens.css">
+<link rel="stylesheet" href="scene.css">
+<style>
+  .prompt { inset-block-start: 0; inset-inline-start: 0; font-size: 16px; line-height: 24px; }
+  .col-label { inset-block-start: 56px; }
+  .sources { inset-block-start: 80px; inset-inline-start: 0; inline-size: 220px; }
+  .tape { inset-block-start: 80px; inset-inline-start: 300px; inline-size: 260px; }
+  .out { inset-block-start: 80px; inset-inline-start: 640px; inline-size: 240px; }
+  .sources .row, .tape .row, .out .row { block-size: 44px; }
+  .sources .row b { font-family: var(--font-display); font-weight: 700; font-size: 15px; }
+  .tape .row, .out .row { opacity: 0; }
+  .verdict { inset-block-start: 300px; inset-inline-start: 640px; inline-size: 240px; padding: 12px 16px; background: var(--ok-tint);
+             border-inline-start: 3px solid var(--ok); opacity: 0; }
+  .verdict b { font-family: var(--font-display); font-weight: 800; font-size: 20px; color: var(--ok); }
+  .bead { position: absolute; inline-size: 10px; block-size: 10px; background: var(--signal); opacity: 0; }
+</style>
+</head>
+<body>
+<header class="bar">
+  <span class="lockup"><span class="mark"></span><b>orno</b><span class="label">by SGON.AI</span></span>
+  <span class="label pin">Record and replay</span>
+</header>
+
+<main class="stage">
+  <span class="tick tl"></span><span class="tick tr"></span><span class="tick bl"></span><span class="tick br"></span>
+
+  <div class="abs code prompt" id="prompt"></div>
+
+  <div class="abs label col-label" style="inset-inline-start: 8px">Live sources</div>
+  <div class="abs sources ledger">
+    <div class="row"><b>LLM provider</b><span class="end label" id="s-llm"></span></div>
+    <div class="row"><b>Commands</b><span class="end label" id="s-cmd"></span></div>
+    <div class="row"><b>Network</b><span class="end label" id="s-net"></span></div>
+  </div>
+
+  <div class="abs label col-label" style="inset-inline-start: 308px">run.ndjson</div>
+  <div class="abs tape ledger" id="tape">
+    <div class="row"><span class="code">header</span><span class="code dim">run_id, clock, env</span></div>
+    <div class="row"><span class="code">call</span><span class="code dim">today#1</span></div>
+    <div class="row"><span class="code">call</span><span class="code dim">greeter#1</span></div>
+  </div>
+
+  <div class="abs label col-label" style="inset-inline-start: 648px">stdout</div>
+  <div class="abs out ledger" id="out">
+    <div class="row"><span class="code">run_started</span></div>
+    <div class="row"><span class="code">node_finished</span><span class="code dim">today#1</span></div>
+    <div class="row"><span class="code">node_finished</span><span class="code dim">greeter#1</span></div>
+    <div class="row"><span class="code">run_finished</span><span class="code dim">ok: true</span></div>
+  </div>
+  <div class="abs verdict" id="verdict"><b>Passed</b> <span class="label">Exit 0 · offline</span></div>
+
+  <span class="bead" id="bead"></span>
+</main>
+
+<p class="caption" id="caption">Replay answers every call from the file. No model, no network.</p>
+
+<script src="scene.js"></script>
+<script>
+  const { prog, typed, arrive, scene, DASH, WORD } = window.ORNO;
+  const $ = (id) => document.getElementById(id);
+  const RECORD = "$ orno run pipeline.js --record run.ndjson";
+  const REPLAY = "$ orno replay run.ndjson";
+  const SWITCH = 5.4;
+  const tape = [...$("tape").children];
+  const out = [...$("out").children];
+
+  // One bead at a time is the signal: a call traveling into or out of the recording.
+  const TRIPS = [
+    { start: 1.9, from: [220, 148], to: [300, 148] },   // command result -> today#1
+    { start: 2.9, from: [220, 104], to: [300, 192] },   // model reply -> greeter#1
+    { start: 6.9, from: [560, 148], to: [640, 148] },   // today#1 -> stdout
+    { start: 7.8, from: [560, 192], to: [640, 192] },   // greeter#1 -> stdout
+  ];
+
+  function source(id, t, live) {
+    const el = $(id);
+    el.textContent = live ? "Called" : t >= SWITCH ? "Not called" : "";
+    el.className = "end label " + (live ? "pin pin--read read-text" : t >= SWITCH ? "pin pin--idle" : "");
+  }
+
+  function render(t) {
+    const replay = t >= SWITCH;
+    $("prompt").textContent = replay ? typed(REPLAY, t, SWITCH, 36) : typed(RECORD, t, 0.2, 40);
+    source("s-llm", t, !replay && t >= 3.0);
+    source("s-cmd", t, !replay && t >= 2.0);
+    source("s-net", t, !replay && t >= 3.0);
+
+    [1.6, 2.2, 3.2].forEach((at, i) => arrive(tape[i], t, at));
+    out.forEach((row, i) => (replay ? arrive(row, t, [6.6, 7.2, 8.1, 8.5][i]) : (row.style.opacity = 0)));
+
+    const bead = $("bead");
+    const trip = TRIPS.find((p) => t >= p.start && t < p.start + WORD);
+    if (trip) {
+      const k = prog(t, trip.start, WORD, "track");
+      bead.style.left = `${trip.from[0] + (trip.to[0] - trip.from[0]) * k - 5}px`;
+      bead.style.top = `${trip.from[1] + (trip.to[1] - trip.from[1]) * k - 5}px`;
+      bead.style.opacity = 1;
+    } else {
+      bead.style.opacity = 0;
+    }
+    $("verdict").style.opacity = prog(t, 8.9, DASH);
+    $("caption").style.opacity = prog(t, 9.4, DASH * 2);
+  }
+
+  scene(11.6, render);
+</script>
+</body>
+</html>
