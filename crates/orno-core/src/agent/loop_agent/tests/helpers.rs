@@ -240,6 +240,7 @@ pub(super) struct RecordingScriptedTransport {
     pub(super) systems_seen: Mutex<Vec<Option<String>>>,
     pub(super) prompts_seen: Mutex<Vec<String>>,
     pub(super) tools_seen: Mutex<Vec<Vec<String>>>,
+    tool_descriptions_seen: Mutex<Vec<Vec<(String, String)>>>,
     effort_seen: Mutex<Vec<Option<Effort>>>,
 }
 
@@ -252,6 +253,7 @@ impl RecordingScriptedTransport {
             systems_seen: Mutex::new(Vec::new()),
             prompts_seen: Mutex::new(Vec::new()),
             tools_seen: Mutex::new(Vec::new()),
+            tool_descriptions_seen: Mutex::new(Vec::new()),
             effort_seen: Mutex::new(Vec::new()),
         }
     }
@@ -259,6 +261,14 @@ impl RecordingScriptedTransport {
     /// Names of the tools offered on each request.
     pub(super) fn tools_seen(&self) -> Vec<Vec<String>> {
         self.tools_seen
+            .lock()
+            .expect("RecordingScriptedTransport mutex poisoned")
+            .clone()
+    }
+
+    /// `(name, description)` of the tools offered on each request.
+    pub(super) fn tool_descriptions_seen(&self) -> Vec<Vec<(String, String)>> {
+        self.tool_descriptions_seen
             .lock()
             .expect("RecordingScriptedTransport mutex poisoned")
             .clone()
@@ -323,6 +333,15 @@ impl LlmTransport for RecordingScriptedTransport {
             .lock()
             .expect("RecordingScriptedTransport mutex poisoned")
             .push(req.tools.iter().map(|t| t.name.clone()).collect());
+        self.tool_descriptions_seen
+            .lock()
+            .expect("RecordingScriptedTransport mutex poisoned")
+            .push(
+                req.tools
+                    .iter()
+                    .map(|t| (t.name.clone(), t.description.clone()))
+                    .collect(),
+            );
         self.messages_seen
             .lock()
             .expect("RecordingScriptedTransport mutex poisoned")

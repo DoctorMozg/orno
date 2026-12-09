@@ -10,6 +10,7 @@ fn transport_for(provider: &str) -> GenAiTransport {
         provider: provider.into(),
         effort: None,
         system: None,
+        description: None,
         allowed_tools: Vec::new(),
         output_schema: None,
         base_url: None,

@@ -375,6 +375,8 @@ interface AgentConfig {
   effort?: AgentEffort | null;
   policy: AgentPolicy;
   system?: string | null;
+  /** What the agent is for, at most 1 KiB. Shown to a parent model as the `subagent.<name>` tool description. */
+  description?: string | null;
   /**
    * `Bash`, `Read`, `Edit`, `Write`, `Grep`, `Glob`, `WebFetch`, `SetState`,
    * `mcp.<server>.<tool>`, `mcp.<server>.*` and `subagent.<agent>`.

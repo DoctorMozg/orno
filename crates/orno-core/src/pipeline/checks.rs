@@ -14,8 +14,8 @@ use crate::tool::net_guard::{is_blocked_ip, literal_ip};
 use crate::tool::{JAILED_BUILTINS, ToolEffect, builtin_effect};
 
 use super::schema::{
-    AgentConfig, AgentPolicy, MAX_RECOVERY_RETRIES, McpAuthConfig, McpServerConfig,
-    OnHistoryOverflow, OnIterationLimit,
+    AgentConfig, AgentPolicy, MAX_AGENT_DESCRIPTION_BYTES, MAX_RECOVERY_RETRIES, McpAuthConfig,
+    McpServerConfig, OnHistoryOverflow, OnIterationLimit,
 };
 use super::secret::SecretString;
 
@@ -247,6 +247,7 @@ pub(crate) fn validate_agents(
             &config.allowed_tools.iter().map(String::as_str),
             errors,
         );
+        validate_description(name, config, errors);
         validate_budgets(name, config, errors);
         validate_roots_have_no_parent_dir(name, config, errors);
         validate_jailed_tools_have_roots(name, config, errors);
@@ -264,6 +265,17 @@ pub(crate) fn validate_agents(
         for tool in &config.allowed_tools {
             validate_tool(name, config, tool, (agents, mcp_servers), errors);
         }
+    }
+}
+
+fn validate_description(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
+    if let Some(description) = &config.description
+        && description.len() > MAX_AGENT_DESCRIPTION_BYTES
+    {
+        errors.push(format!(
+            "agent `{name}`: description is {} bytes, the limit is {MAX_AGENT_DESCRIPTION_BYTES}",
+            description.len()
+        ));
     }
 }
 

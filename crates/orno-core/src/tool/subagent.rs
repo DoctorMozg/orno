@@ -211,10 +211,11 @@ impl ToolHandler for SubagentHandler {
         &self.tool_name
     }
     fn description(&self) -> &str {
-        // Static phrasing keeps the prompt-surface deterministic. The
-        // child agent name is captured in the tool identifier the
-        // LLM already sees, so it does not need to be repeated here.
-        "Delegate a sub-task to a child agent. Provide `prompt` describing the task."
+        // The child's own text lets the parent pick between several children;
+        // the generic fallback stays static to keep the prompt deterministic.
+        self.child_config.description.as_deref().unwrap_or(
+            "Delegate a sub-task to a child agent. Provide `prompt` describing the task.",
+        )
     }
     fn schema(&self) -> Value {
         json!({
