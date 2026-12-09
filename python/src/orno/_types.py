@@ -209,7 +209,8 @@ class McpStdioConfig(TypedDict):
     transport: Literal["stdio"]
     command: list[str]
     env: NotRequired[dict[str, SecretValue]]
-    call_timeout_secs: NotRequired[int | None]  # seconds per tools/call, default 30
+    # Seconds per tools/call; default mcp_defaults.call_timeout_secs, else 30.
+    call_timeout_secs: NotRequired[int | None]
     startup_timeout_secs: NotRequired[int | None]
     effect: NotRequired[DeclaredEffect]
 
@@ -219,7 +220,8 @@ class McpHttpConfig(TypedDict):
     url: str
     headers: NotRequired[dict[str, SecretValue]]
     auth: NotRequired[McpBearerAuth | McpBasicAuth | McpNoAuth | None]
-    call_timeout_secs: NotRequired[int | None]  # seconds per tools/call, default 30
+    # Seconds per tools/call; default mcp_defaults.call_timeout_secs, else 30.
+    call_timeout_secs: NotRequired[int | None]
     startup_timeout_secs: NotRequired[int | None]
     effect: NotRequired[DeclaredEffect]
 

@@ -447,9 +447,9 @@ pub enum McpError {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
-    /// A `tools/call` ran past its effective limit: the resolved call timeout,
-    /// cut to the run's remaining wall clock. The server was sent a cancel.
-    #[error("MCP server `{server}` tool `{tool}` timed out after {after_secs}s")]
+    /// A `tools/call` ran past its limit (call timeout cut to the run's remaining wall clock).
+    /// `after_secs: 0` means the run deadline had passed and nothing was sent.
+    #[error("MCP server `{server}` tool `{tool}` {}", call_timed_out_reason(*.after_secs))]
     CallTimedOut {
         server: String,
         tool: String,
@@ -466,6 +466,14 @@ pub enum McpError {
         tool: String,
         message: String,
     },
+}
+
+fn call_timed_out_reason(after_secs: u64) -> String {
+    if after_secs == 0 {
+        "was not called: the run's time budget ran out".to_string()
+    } else {
+        format!("timed out after {after_secs}s")
+    }
 }
 
 /// The `HandshakeFailed` source when an MCP server's startup (spawn or

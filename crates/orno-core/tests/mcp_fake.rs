@@ -44,6 +44,7 @@ if os.environ.get("FAKE_MCP_NEVER_ANSWER") == "1":
     time.sleep(300)
 
 DELAY = float(os.environ.get("FAKE_MCP_RESPONSE_DELAY", "0"))
+CALL_LOG = os.environ.get("FAKE_MCP_CALL_LOG")
 
 def send(msg):
     line = json.dumps(msg)
@@ -57,6 +58,11 @@ for raw in sys.stdin:
     msg = json.loads(raw)
     method = msg.get("method", "")
     mid = msg.get("id")
+
+    if method == "tools/call" and CALL_LOG:
+        with open(CALL_LOG, "a") as f:
+            f.write(msg["params"]["name"] + "\n")
+            f.flush()
 
     if method == "initialize":
         time.sleep(DELAY)
@@ -457,6 +463,64 @@ async fn mcp_call_is_clamped_to_the_remaining_run_deadline(
     assert!(
         elapsed < Duration::from_millis(2500),
         "call outlived its 1s effective limit: {elapsed:?}"
+    );
+}
+
+/// Tool names the fake server logged as received `tools/call` requests; no log means none.
+fn recorded_calls(log: &std::path::Path) -> Vec<String> {
+    match std::fs::read_to_string(log) {
+        Ok(text) => text.lines().map(str::to_string).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => panic!("cannot read call log {}: {e}", log.display()),
+    }
+}
+
+#[tokio::test]
+async fn mcp_call_after_run_deadline_never_reaches_the_server() {
+    if !tool_available("python3") {
+        eprintln!("skipping mcp_fake: python3 not available");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let logged_client = |log: &std::path::Path| {
+        let mut cfg = fake_server_config();
+        cfg.env.insert(
+            "FAKE_MCP_CALL_LOG".to_string(),
+            log.display().to_string().into(),
+        );
+        RmcpClient::new_stdio("fake".to_string(), &cfg, None).expect("client builds")
+    };
+    let args = || serde_json::json!({"message": "x"});
+
+    // Control: an empty log below only proves something if the recorder sees a real call.
+    let control_log = dir.path().join("control.log");
+    let mut control = logged_client(&control_log);
+    control.initialize().await.expect("initialize");
+    control
+        .call_tool("echo", args())
+        .await
+        .expect("control call");
+    control.shutdown().await.expect("shutdown");
+    assert_eq!(recorded_calls(&control_log), ["echo"]);
+
+    let late_log = dir.path().join("late.log");
+    let mut late = logged_client(&late_log);
+    late.initialize().await.expect("initialize");
+    let mut late = late.with_run_deadline(Instant::now());
+    let err = late
+        .call_tool("echo", args())
+        .await
+        .expect_err("no time is left for the call");
+    late.shutdown().await.expect("shutdown");
+
+    assert_eq!(call_timed_out(&err), Some(("fake", "echo", 0)), "{err:?}");
+    let shown = err.to_string();
+    assert!(!shown.contains("after 0s"), "got: {shown}");
+    assert!(shown.to_lowercase().contains("time budget"), "got: {shown}");
+    assert!(
+        recorded_calls(&late_log).is_empty(),
+        "a call past the run deadline must not be sent: {:?}",
+        recorded_calls(&late_log)
     );
 }
 

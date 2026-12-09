@@ -51,9 +51,9 @@ retrying -- do not exhaust the tool-call budget.`,
           max_total_tokens: 8000,
           max_tool_calls: 3,
           max_subagent_depth: 0,
-          // Every MCP tool counts as both mutating and networked because orno
-          // cannot introspect a remote server's per-tool semantics. GitMCP is
-          // read-only by construction, so granting both is safe here.
+          // The server declares no `effect`, so its tools default to mutating and
+          // networked. GitMCP is read-only, so granting both is safe here, and
+          // `effect: "network"` on the server would make `allow_mutations` unneeded.
           allow_mutations: true,
           allow_network: true,
           // Gates URLs passed in MCP tool arguments; the server itself runs
