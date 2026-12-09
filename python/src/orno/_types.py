@@ -1,5 +1,6 @@
 """Public pipeline configuration and result types."""
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import (
@@ -317,6 +318,32 @@ def is_reported_usage(value: object) -> TypeGuard[ReportedUsage]:
         if count is not None and (type(count) is not int or not 0 <= count < (1 << 32)):
             return False
     return True
+
+
+def _is_count(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
+def is_run_usage(value: object) -> TypeGuard[RunUsage]:
+    """Check the usage of a ``run_finished`` event: counts and cost are non-negative."""
+    if not isinstance(value, dict):
+        return False
+    if not all(
+        _is_count(value.get(key))
+        for key in ("input_tokens", "output_tokens", "total_tokens")
+    ):
+        return False
+    if not all(
+        value.get(key) is None or _is_count(value[key])
+        for key in ("cache_read_tokens", "cache_write_tokens")
+    ):
+        return False
+    cost = value.get("cost_usd")
+    if cost is None:
+        return True
+    if isinstance(cost, bool) or not isinstance(cost, int | float):
+        return False
+    return math.isfinite(cost) and cost >= 0
 
 
 class ImagePart(TypedDict):

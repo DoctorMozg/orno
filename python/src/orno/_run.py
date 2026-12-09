@@ -25,7 +25,6 @@ from ._protocol import (
     call_error,
     decode_frame,
     encode_frame,
-    field,
 )
 from ._types import (
     EventEnvelope,
@@ -36,6 +35,7 @@ from ._types import (
     PlanSpec,
     RunInfo,
     RunResult,
+    is_run_usage,
 )
 
 Plan: TypeAlias = Callable[[PlanContext], PlanSpec]
@@ -244,12 +244,15 @@ class _RunDeadline:
         )
 
 
-def _run_usage(value: JsonValue) -> dict[str, JsonValue]:
-    if not isinstance(value, dict):
-        raise OrnoError("Orno sent a run_finished event without usage")
-    for key in ("input_tokens", "output_tokens", "total_tokens"):
-        field(value, key, int)
-    return value.copy()
+def _invalid_usage(
+    event: Mapping[str, JsonValue], failure: dict[str, JsonValue] | None
+) -> OrnoError:
+    message = "Orno sent a run_finished event without valid usage"
+    kind = failure.get("kind") if failure is not None else None
+    # A failed run's own failure is the more useful error; the bad usage only adds context.
+    if event.get("ok") is False and isinstance(kind, str):
+        return OrnoError(message, kind=kind, details=failure)
+    return OrnoError(message, kind="protocol", details={"kind": "protocol"})
 
 
 def _warn_on_version_mismatch(worker: str) -> None:
@@ -403,7 +406,7 @@ class _Session:
         invocation: asyncio.Task[tuple[OutputT] | None] | None = None
         terminal: Finished | None = None
         failure_details: dict[str, JsonValue] | None = None
-        run_usage: dict[str, JsonValue] | None = None
+        run_usage: RunUsage | None = None
         deadline = asyncio.timeout(run_deadline.timeout)
         try:
             try:
@@ -412,12 +415,17 @@ class _Session:
                         match frame["type"]:
                             case "event":
                                 event = frame["event"]["event"]
-                                if event.get("type") == "run_finished":
-                                    run_usage = _run_usage(event.get("usage"))
+                                finished = event.get("type") == "run_finished"
+                                if finished:
                                     details = event.get("error")
                                     if isinstance(details, dict):
                                         failure_details = details.copy()
                                 _deliver_event(options, frame["event"])
+                                if finished:
+                                    usage = event.get("usage")
+                                    if not is_run_usage(usage):
+                                        raise _invalid_usage(event, failure_details)
+                                    run_usage = usage.copy()
                             case "started" if invocation is None:
                                 invocation = asyncio.create_task(
                                     self._invoke(callback, ctx)
@@ -455,17 +463,16 @@ class _Session:
                 if returned is None:
                     raise OrnoError("Orno finished without a callback result")
                 if run_usage is None:
-                    # The native worker always reports usage; a protocol stub may not.
-                    _LOG.warning("Orno finished without a run_finished event")
-                    run_usage = {
-                        "input_tokens": 0,
-                        "output_tokens": 0,
-                        "total_tokens": 0,
-                    }
-                return RunResult(ctx.run.id, returned[0], cast(RunUsage, run_usage))
+                    raise OrnoError(
+                        "Orno finished without a run_finished event",
+                        kind="protocol",
+                        details={"kind": "protocol"},
+                    )
+                return RunResult(ctx.run.id, returned[0], run_usage)
 
             if failure_details is not None and run_usage is not None:
-                failure_details["spend"] = run_usage
+                # A RunUsage is a JSON object; dict invariance hides that from mypy.
+                failure_details["spend"] = cast(JsonValue, run_usage)
             error = (
                 OrnoError(message, kind=kind, details=failure_details)
                 if isinstance(kind, str)
