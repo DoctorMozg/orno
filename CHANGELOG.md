@@ -13,10 +13,9 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - `on_unknown_tool: "feedback"` answers calls to tools missing from `allowed_tools` instead of failing the call. ([#64](https://github.com/DoctorMozg/orno/pull/64))
 - `max_output_corrections` sets how many corrections an `output_schema` agent gets (default 2). ([#64](https://github.com/DoctorMozg/orno/pull/64))
 - `on_iteration_limit: "wrap_up"` tells the model before its last turn to answer with what it has. ([#64](https://github.com/DoctorMozg/orno/pull/64))
-
 - Oversized tool output is saved to a run-scoped spill file that `Read` and `Grep` can open; the model gets its path plus a head and tail excerpt. ([#65](https://github.com/DoctorMozg/orno/pull/65))
 - Bash saves stdout and stderr to separate spill files (64 MiB each). ([#65](https://github.com/DoctorMozg/orno/pull/65))
-- Read `offset` and `limit` page through a file by lines. ([#65](https://github.com/DoctorMozg/orno/pull/65))
+- Read `offset` and `limit` page through a file by lines. ([#64](https://github.com/DoctorMozg/orno/pull/64))
 - Edit `replace_all` and atomic `edits[]`. ([#65](https://github.com/DoctorMozg/orno/pull/65))
 - Write `overwrite: false`. ([#65](https://github.com/DoctorMozg/orno/pull/65))
 - Grep `before`/`after`/`context`, `output_mode`, `multiline`, `include_hidden`, `no_ignore`. ([#65](https://github.com/DoctorMozg/orno/pull/65))
