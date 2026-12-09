@@ -65,6 +65,7 @@ impl ToolHandler for WriteHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::ToolDenialCode;
     use crate::pipeline::Root;
 
     use serde_json::json;
@@ -306,5 +307,64 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&inside).unwrap(), "ok");
         assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
         assert!(!escaped.exists());
+    }
+
+    #[rstest::rstest]
+    #[case::overwrite_existing("doc.txt")]
+    #[case::create_new("new.txt")]
+    #[case::create_with_parents("sub/dir/new.txt")]
+    #[tokio::test]
+    async fn write_into_a_read_only_root_is_denied_and_changes_nothing(#[case] rel: &str) {
+        let rw = TempDir::new().unwrap();
+        let ro = TempDir::new().unwrap();
+        std::fs::write(ro.path().join("doc.txt"), "original").unwrap();
+        let roots = vec![Root::rw(rw.path()), Root::ro(ro.path())];
+        let target = ro.path().join(rel);
+
+        let err = WriteHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": target.to_str().unwrap(), "content": "changed" }),
+            )
+            .await
+            .expect_err("an ro root is not writable");
+
+        assert!(
+            matches!(
+                err,
+                ToolError::Denied {
+                    code: ToolDenialCode::ReadOnlyRoot,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ro.path().join("doc.txt")).unwrap(),
+            "original"
+        );
+        let entries: Vec<_> = std::fs::read_dir(ro.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("doc.txt")]);
+    }
+
+    #[tokio::test]
+    async fn write_into_the_rw_root_still_works_beside_a_read_only_root() {
+        let rw = TempDir::new().unwrap();
+        let ro = TempDir::new().unwrap();
+        let roots = vec![Root::rw(rw.path()), Root::ro(ro.path())];
+        let target = rw.path().join("out.txt");
+
+        WriteHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": target.to_str().unwrap(), "content": "ok" }),
+            )
+            .await
+            .expect("the rw root is writable");
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "ok");
     }
 }

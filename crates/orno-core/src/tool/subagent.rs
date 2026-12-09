@@ -33,7 +33,7 @@ use crate::error::{AgentError, ToolError};
 use crate::events::{Event, EventSink};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
-use crate::pipeline::{AgentConfig, AgentPolicy, Root};
+use crate::pipeline::{AgentConfig, AgentPolicy, Root, RootMode};
 
 #[derive(Clone)]
 pub struct SubagentHandler {
@@ -175,19 +175,18 @@ impl SubagentHandler {
         Ok(content)
     }
 
-    /// Refuse a child whose roots are not inside the calling parent's. Spec
-    /// validation checks this too; this guards a spec built in code.
+    /// Refuse a child whose roots are not inside the calling parent's: an
+    /// `rw` child root needs an `rw` parent root, an `ro` one any parent root.
+    /// Spec validation checks this too; this guards a spec built in code.
     fn check_child_roots(&self, inv: &ToolInvocation<'_>) -> Result<(), ToolError> {
         // An unjailed parent does not constrain its children.
         if inv.roots.is_empty() {
             return Ok(());
         }
-        for root in self.child_config.policy.roots.iter().map(Root::path) {
+        for child in &self.child_config.policy.roots {
+            let root = child.path();
             let escapes = root.components().any(|c| c == Component::ParentDir)
-                || !inv
-                    .roots
-                    .iter()
-                    .any(|parent| root.starts_with(parent.path()));
+                || !inv.roots.iter().any(|parent| admits(parent, child));
             if escapes {
                 warn!(
                     subagent.child = %self.child_agent_name,
@@ -197,7 +196,7 @@ impl SubagentHandler {
                 return Err(ToolError::Denied {
                     code: crate::events::ToolDenialCode::SubagentRootEscape,
                     reason: format!(
-                        "subagent `{}` root `{}` is not inside any parent root",
+                        "subagent `{}` root `{}` is not inside any parent root that allows its mode",
                         self.child_agent_name,
                         root.display(),
                     ),
@@ -206,6 +205,11 @@ impl SubagentHandler {
         }
         Ok(())
     }
+}
+
+fn admits(parent: &Root, child: &Root) -> bool {
+    child.path().starts_with(parent.path())
+        && (child.mode() == RootMode::Ro || parent.mode() == RootMode::Rw)
 }
 
 #[async_trait]
@@ -456,6 +460,57 @@ mod tests {
                 got, expected,
                 "expected effect {expected:?} for (allow_mutations={mutations}, allow_network={network}), got {got:?}",
             );
+        }
+    }
+
+    fn child_with_roots(roots: Vec<Root>) -> SubagentHandler {
+        let config = AgentConfig {
+            model: "gpt-5".into(),
+            effort: None,
+            provider: "openai".into(),
+            system: None,
+            allowed_tools: Vec::new(),
+            output_schema: None,
+            base_url: None,
+            headers: std::collections::BTreeMap::new(),
+            price: None,
+            retry: None,
+            middleware: crate::middleware::MiddlewareConfig::default(),
+            policy: AgentPolicy {
+                roots,
+                ..policy(false, false)
+            },
+        };
+        SubagentHandler::new(
+            "subagent.child".into(),
+            "child".into(),
+            config,
+            Weak::new(),
+            Arc::new(crate::events::InMemorySink::new()),
+        )
+    }
+
+    // Parent: rw `/work/repo`, ro `/work/docs`.
+    #[rstest::rstest]
+    #[case::rw_inside_parent_rw(vec![Root::rw("/work/repo/sub")], None)]
+    #[case::ro_inside_parent_rw(vec![Root::rw("/work/repo"), Root::ro("/work/repo/vendor")], None)]
+    #[case::ro_inside_parent_ro(vec![Root::rw("/work/repo"), Root::ro("/work/docs/api")], None)]
+    #[case::rw_inside_parent_ro(vec![Root::rw("/work/docs/api")], Some(crate::events::ToolDenialCode::SubagentRootEscape))]
+    #[case::later_rw_inside_parent_ro(vec![Root::rw("/work/repo"), Root::rw("/work/docs")], Some(crate::events::ToolDenialCode::SubagentRootEscape))]
+    #[case::outside_every_parent_root(vec![Root::ro("/elsewhere")], Some(crate::events::ToolDenialCode::SubagentRootEscape))]
+    fn subagent_child_roots_respect_parent_root_modes(
+        #[case] child_roots: Vec<Root>,
+        #[case] expected: Option<crate::events::ToolDenialCode>,
+    ) {
+        let parent_roots = [Root::rw("/work/repo"), Root::ro("/work/docs")];
+        let inv = ToolInvocation::for_test_with_roots("call-1", &parent_roots);
+
+        let got = child_with_roots(child_roots).check_child_roots(&inv);
+
+        match (got, expected) {
+            (Ok(()), None) => {},
+            (Err(ToolError::Denied { code, .. }), Some(want)) => assert_eq!(code, want),
+            (got, want) => panic!("expected denial {want:?}, got {got:?}"),
         }
     }
 }

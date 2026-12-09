@@ -15,7 +15,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::ToolError;
 use crate::events::ToolDenialCode;
-use crate::pipeline::Root;
+use crate::pipeline::{Root, RootMode};
 
 use super::fs_util::run_blocking;
 
@@ -107,40 +107,76 @@ pub(super) fn resolve_in_root(root: &Path, requested: &str) -> Result<PathBuf, T
     Ok(canon_existing.join(tail))
 }
 
+/// What a jailed tool does with a path. Reads may land in any root; writes
+/// need an `rw` one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Access {
+    Read,
+    Write,
+}
+
 /// Resolve `requested` against the declared `roots`. A relative path is
-/// joined to `roots[0]`; an absolute path may land inside any root. Empty
-/// `roots` is a denial, never an unrestricted pass.
-pub(super) fn resolve_in_roots(roots: &[PathBuf], requested: &str) -> Result<PathBuf, ToolError> {
-    let Some((first, rest)) = roots.split_first() else {
+/// joined to `roots[0]`; an absolute path may land inside any root. A
+/// [`Access::Write`] succeeds when some `rw` root holds the path, even if
+/// an `ro` root holds it too. Empty `roots` is a denial, never an
+/// unrestricted pass.
+pub(super) fn resolve_in_roots(
+    roots: &[Root],
+    requested: &str,
+    access: Access,
+) -> Result<PathBuf, ToolError> {
+    let Some(first) = roots.first() else {
         return Err(denied(
             ToolDenialCode::NoRoots,
             "no jail boundary is configured: `roots` is empty".to_string(),
         ));
     };
     reject_malformed(requested)?;
-    if rest.is_empty() || !Path::new(requested).is_absolute() {
-        return resolve_in_root(first, requested);
-    }
-
-    let first_failure = match resolve_in_root(first, requested) {
-        Ok(resolved) => return Ok(resolved),
-        Err(e) => e,
+    let candidates = if Path::new(requested).is_absolute() {
+        roots
+    } else {
+        std::slice::from_ref(first)
     };
-    for root in rest {
-        if let Ok(resolved) = resolve_in_root(root, requested) {
-            return Ok(resolved);
+
+    let mut first_failure = None;
+    let mut read_only_hit = None;
+    for root in candidates {
+        match resolve_in_root(root.path(), requested) {
+            Ok(resolved) if access == Access::Read || root.mode() == RootMode::Rw => {
+                return Ok(resolved);
+            },
+            Ok(resolved) => {
+                read_only_hit.get_or_insert((root, resolved));
+            },
+            Err(e) => {
+                first_failure.get_or_insert(e);
+            },
         }
+    }
+    if let Some((root, resolved)) = read_only_hit {
+        return Err(denied(
+            ToolDenialCode::ReadOnlyRoot,
+            format!(
+                "path `{}` is inside the read-only root `{}`; writes need an `rw` root",
+                resolved.display(),
+                root.path().display(),
+            ),
+        ));
+    }
+    let failure = first_failure.expect("a candidate root either resolved or failed");
+    if candidates.len() == 1 {
+        return Err(failure);
     }
     // Every root refused the path. Name them all so the model sees the
     // full allowed set instead of only `roots[0]`.
-    match first_failure {
+    match failure {
         ToolError::Denied { .. } => Err(denied(
             ToolDenialCode::OutsideRoots,
             format!(
                 "path `{requested}` is outside the allowed roots [{}]",
                 roots
                     .iter()
-                    .map(|r| r.display().to_string())
+                    .map(|r| r.path().display().to_string())
                     .collect::<Vec<_>>()
                     .join(", "),
             ),
@@ -165,24 +201,31 @@ fn ensure_regular_file(path: &Path) -> Result<(), ToolError> {
 }
 
 /// Resolve a directory-or-file path inside `roots` off the async runtime.
-pub(super) async fn jail_path(roots: &[Root], requested: &str) -> Result<PathBuf, ToolError> {
-    let (roots, requested) = (root_paths(roots), requested.to_string());
-    run_blocking("path_guard", move || resolve_in_roots(&roots, &requested)).await
-}
-
-/// Like [`jail_path`], additionally rejecting non-regular existing targets.
-pub(super) async fn jail_file(roots: &[Root], requested: &str) -> Result<PathBuf, ToolError> {
-    let (roots, requested) = (root_paths(roots), requested.to_string());
+pub(super) async fn jail_path(
+    roots: &[Root],
+    requested: &str,
+    access: Access,
+) -> Result<PathBuf, ToolError> {
+    let (roots, requested) = (roots.to_vec(), requested.to_string());
     run_blocking("path_guard", move || {
-        let resolved = resolve_in_roots(&roots, &requested)?;
-        ensure_regular_file(&resolved)?;
-        Ok(resolved)
+        resolve_in_roots(&roots, &requested, access)
     })
     .await
 }
 
-fn root_paths(roots: &[Root]) -> Vec<PathBuf> {
-    roots.iter().map(|root| root.path().to_path_buf()).collect()
+/// Like [`jail_path`], additionally rejecting non-regular existing targets.
+pub(super) async fn jail_file(
+    roots: &[Root],
+    requested: &str,
+    access: Access,
+) -> Result<PathBuf, ToolError> {
+    let (roots, requested) = (roots.to_vec(), requested.to_string());
+    run_blocking("path_guard", move || {
+        let resolved = resolve_in_roots(&roots, &requested, access)?;
+        ensure_regular_file(&resolved)?;
+        Ok(resolved)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -391,7 +434,7 @@ mod tests {
         fs::create_dir(root.path().join("dir")).expect("mkdir");
 
         for name in ["pipe", "dir"] {
-            let err = jail_file(&[Root::rw(root.path())], name)
+            let err = jail_file(&[Root::rw(root.path())], name, Access::Read)
                 .await
                 .expect_err("non-regular file must be rejected");
             match err {
@@ -407,8 +450,8 @@ mod tests {
             .collect()
     }
 
-    fn paths(dirs: &[tempfile::TempDir]) -> Vec<PathBuf> {
-        dirs.iter().map(|d| d.path().to_path_buf()).collect()
+    fn paths(dirs: &[tempfile::TempDir]) -> Vec<Root> {
+        dirs.iter().map(|d| Root::rw(d.path())).collect()
     }
 
     #[test]
@@ -417,7 +460,8 @@ mod tests {
         let target = roots[1].path().join("f.txt");
         fs::write(&target, b"x").expect("seed");
 
-        let resolved = resolve_in_roots(&paths(&roots), target.to_str().unwrap()).expect("ok");
+        let resolved =
+            resolve_in_roots(&paths(&roots), target.to_str().unwrap(), Access::Read).expect("ok");
 
         assert_eq!(resolved, target.canonicalize().unwrap());
     }
@@ -427,7 +471,8 @@ mod tests {
         let roots = dirs(2);
         fs::write(roots[1].path().join("only-second.txt"), b"x").expect("seed");
 
-        let resolved = resolve_in_roots(&paths(&roots), "only-second.txt").expect("ok");
+        let resolved =
+            resolve_in_roots(&paths(&roots), "only-second.txt", Access::Read).expect("ok");
 
         assert_eq!(
             resolved,
@@ -445,8 +490,12 @@ mod tests {
         let roots = dirs(2);
         let outside = tempfile::TempDir::new().expect("create outside");
 
-        let err = resolve_in_roots(&paths(&roots), outside.path().to_str().unwrap())
-            .expect_err("must reject");
+        let err = resolve_in_roots(
+            &paths(&roots),
+            outside.path().to_str().unwrap(),
+            Access::Read,
+        )
+        .expect_err("must reject");
 
         match err {
             ToolError::Denied { reason, .. } => {
@@ -466,7 +515,8 @@ mod tests {
         let roots = dirs(2);
         let sneaky = format!("{}/../x", roots[1].path().display());
 
-        let err = resolve_in_roots(&paths(&roots), &sneaky).expect_err("must reject `..`");
+        let err =
+            resolve_in_roots(&paths(&roots), &sneaky, Access::Read).expect_err("must reject `..`");
 
         assert!(matches!(err, ToolError::Denied { ref reason, .. } if reason.contains("..")));
     }
@@ -480,15 +530,124 @@ mod tests {
         let link = roots[1].path().join("link");
         std::os::unix::fs::symlink(outside.path(), &link).expect("symlink");
 
-        let err = resolve_in_roots(&paths(&roots), link.join("s.txt").to_str().unwrap())
-            .expect_err("symlink escape must be denied");
+        let err = resolve_in_roots(
+            &paths(&roots),
+            link.join("s.txt").to_str().unwrap(),
+            Access::Read,
+        )
+        .expect_err("symlink escape must be denied");
 
         assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
     }
 
     #[test]
     fn empty_roots_deny_everything() {
-        let err = resolve_in_roots(&[], "a.txt").expect_err("no roots, no access");
+        let err = resolve_in_roots(&[], "a.txt", Access::Read).expect_err("no roots, no access");
         assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
+    }
+
+    /// `rw/` and `ro/` side by side, `rw/nested_ro/` an `ro` root inside the
+    /// `rw` one, and `outside/` under no root.
+    fn mixed_roots() -> (tempfile::TempDir, Vec<Root>) {
+        let base = tempfile::TempDir::new().expect("create base");
+        for dir in ["rw/nested_ro", "ro", "outside"] {
+            fs::create_dir_all(base.path().join(dir)).expect("mkdir");
+        }
+        fs::write(base.path().join("ro/existing.txt"), b"x").expect("seed");
+        fs::write(base.path().join("rw/nested_ro/f.txt"), b"x").expect("seed");
+        let roots = vec![
+            Root::rw(base.path().join("rw")),
+            Root::ro(base.path().join("ro")),
+            Root::ro(base.path().join("rw/nested_ro")),
+        ];
+        (base, roots)
+    }
+
+    #[rstest::rstest]
+    #[case::write_existing_file_in_ro_root(
+        "ro/existing.txt",
+        Access::Write,
+        Err(ToolDenialCode::ReadOnlyRoot)
+    )]
+    #[case::write_new_file_in_ro_root(
+        "ro/new.txt",
+        Access::Write,
+        Err(ToolDenialCode::ReadOnlyRoot)
+    )]
+    #[case::write_new_subdir_file_in_ro_root(
+        "ro/sub/new.txt",
+        Access::Write,
+        Err(ToolDenialCode::ReadOnlyRoot)
+    )]
+    #[case::read_in_ro_root("ro/existing.txt", Access::Read, Ok(()))]
+    #[case::write_rw_root_beside_ro_root("rw/new.txt", Access::Write, Ok(()))]
+    #[case::write_ro_root_nested_in_rw_root("rw/nested_ro/f.txt", Access::Write, Ok(()))]
+    #[case::write_outside_all_roots(
+        "outside/x.txt",
+        Access::Write,
+        Err(ToolDenialCode::OutsideRoots)
+    )]
+    #[case::read_outside_all_roots(
+        "outside/x.txt",
+        Access::Read,
+        Err(ToolDenialCode::OutsideRoots)
+    )]
+    fn path_guard_root_modes_gate_writes_not_reads(
+        #[case] rel: &str,
+        #[case] access: Access,
+        #[case] expected: Result<(), ToolDenialCode>,
+    ) {
+        let (base, roots) = mixed_roots();
+        let requested = base.path().join(rel);
+
+        let got = resolve_in_roots(&roots, requested.to_str().unwrap(), access);
+
+        match (got, expected) {
+            (Ok(resolved), Ok(())) => assert_eq!(
+                resolved,
+                base.path().canonicalize().unwrap().join(rel),
+                "{rel}"
+            ),
+            (Err(ToolError::Denied { code, reason }), Err(want)) => {
+                assert_eq!(code, want, "{rel}: {reason}");
+            },
+            (got, want) => panic!("{rel}: expected {want:?}, got {got:?}"),
+        }
+    }
+
+    #[test]
+    fn path_guard_relative_write_lands_in_the_rw_first_root() {
+        let (base, roots) = mixed_roots();
+
+        let resolved = resolve_in_roots(&roots, "made.txt", Access::Write).expect("writable");
+
+        assert_eq!(
+            resolved,
+            base.path().canonicalize().unwrap().join("rw/made.txt")
+        );
+    }
+
+    #[tokio::test]
+    async fn path_guard_jail_helpers_honor_the_requested_access() {
+        let (base, roots) = mixed_roots();
+        let ro_file = base.path().join("ro/existing.txt");
+        let ro_dir = base.path().join("ro");
+
+        let write = jail_file(&roots, ro_file.to_str().unwrap(), Access::Write).await;
+        let read = jail_file(&roots, ro_file.to_str().unwrap(), Access::Read).await;
+        let dir = jail_path(&roots, ro_dir.to_str().unwrap(), Access::Read).await;
+
+        assert!(
+            matches!(
+                write,
+                Err(ToolError::Denied {
+                    code: ToolDenialCode::ReadOnlyRoot,
+                    ..
+                })
+            ),
+            "{write:?}"
+        );
+        assert_eq!(read.expect("readable"), ro_file.canonicalize().unwrap());
+        assert_eq!(dir.expect("readable"), ro_dir.canonicalize().unwrap());
     }
 }

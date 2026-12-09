@@ -9,7 +9,7 @@ use serde_json::Value;
 use tracing::{debug, instrument};
 
 use super::fs_util::run_blocking;
-use super::path_guard::jail_path;
+use super::path_guard::{Access, jail_path};
 use super::search_util::{PathMatcher, canonical_primary_root, display_path, walk_files};
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::ToolError;
@@ -61,7 +61,8 @@ impl ToolHandler for GlobHandler {
             })?;
 
         let matcher = PathMatcher::new("Glob", &pattern, false)?;
-        let search_root = jail_path(inv.roots, path.as_deref().unwrap_or(".")).await?;
+        let search_root =
+            jail_path(inv.roots, path.as_deref().unwrap_or("."), Access::Read).await?;
         let primary_root = canonical_primary_root("Glob", inv.roots)?;
         debug!(search.root = %search_root.display(), "glob started");
 
@@ -224,6 +225,24 @@ mod tests {
         .unwrap();
 
         let shown = second.path().canonicalize().unwrap().join("extra.rs");
+        assert_eq!(out, shown.display().to_string());
+    }
+
+    #[tokio::test]
+    async fn read_only_root_is_listable_by_absolute_path() {
+        let rw = sample_tree();
+        let ro = TempDir::new().unwrap();
+        std::fs::write(ro.path().join("lib.rs"), "").unwrap();
+        let roots = [Root::rw(rw.path()), Root::ro(ro.path())];
+
+        let out = glob(
+            &roots,
+            json!({"pattern": "*.rs", "path": ro.path().to_str().unwrap()}),
+        )
+        .await
+        .expect("an ro root is listable");
+
+        let shown = ro.path().canonicalize().unwrap().join("lib.rs");
         assert_eq!(out, shown.display().to_string());
     }
 

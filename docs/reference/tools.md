@@ -36,6 +36,19 @@ A tool whose effect class is not satisfied by the active `AgentPolicy` is denied
 | `SetState` | Serialized `state` at most `--stderr-tail-bytes` (default 2 KB).                                                              |
 | every tool | Output entering the conversation is capped by `policy.max_tool_output_bytes` (default 256 KiB), head-truncated with an ellipsis. |
 
+## Root modes
+
+Each entry in `policy.roots` is `rw` or `ro`, and the mode decides what a tool may do there:
+
+| Tool                    | In an `rw` root       | In an `ro` root                           |
+| ----------------------- | --------------------- | ----------------------------------------- |
+| `Read`, `Grep`, `Glob`  | allowed               | allowed                                   |
+| `Write`, `Edit`         | allowed               | denied with `reason_code: read_only_root` |
+| `Bash` `cwd`            | allowed in `roots[0]` | allowed in `roots[0]` (a `cwd` is a read) |
+| sandboxed `Bash` writes | mounted writable      | mounted read-only                         |
+
+A write succeeds when any `rw` root holds the path, so an `ro` root nested inside an `rw` root stays writable through the outer root. A path that no root holds is `outside_roots`. A sandboxed `Bash` gets a bind for every root its `sandbox` does not list: `--ro-bind` for an `ro` root, `--bind` for an `rw` one. A root the `sandbox` lists keeps the mode listed there. All read-only binds are mounted before the writable ones, so an `rw` root inside an `ro` one stays writable, as with the file tools, and a writable bind also covers any read-only path beneath it.
+
 ## Recoverable and terminal tool errors
 
 A tool failure the model can act on is **recoverable**: the loop feeds it back as a tool result of the form `error: <message>` and keeps going. Everything else is **terminal** and ends the node with `AgentError::Tool`.
@@ -59,13 +72,13 @@ Run a shell command via `/bin/sh -c`. Its effect class is **`MutationsAndNetwork
 | -------------- | ------- | -------- | ------- | --------------------------------------------------------------------------------------------- |
 | `command`      | string  | yes      | —       | Shell command to execute.                                                                     |
 | `timeout_secs` | integer | no       | `60`    | Per-call wall-clock cap, 1 to 600. A value outside the range is a terminal `ToolError::Invocation`. |
-| `cwd`          | string  | no       | `roots[0]` | Working directory, resolved inside `policy.roots[0]`. Denied when `roots` is empty. Without it the shell starts in `roots[0]`, or in orno's working directory when `roots` is empty. |
+| `cwd`          | string  | no       | `roots[0]` | Working directory, resolved inside `policy.roots[0]` as a read, so an `ro` `roots[0]` is fine. Denied when `roots` is empty. Without it the shell starts in `roots[0]`, or in orno's working directory when `roots` is empty. |
 
 Output is a single string: `exit_code: <n>\nstdout:\n<stdout>\nstderr:\n<stderr>`. When a signal kills the child, it reports `exit_code: signal (signal: <n>)`. Each stream is capped at 256 KiB, and when a cap fires a `[stdout truncated at 262144 bytes]` line (likewise for stderr) is prepended. A non-zero exit is **not** an error: it shows up in the tool result and the loop continues. Timeouts are recoverable: the model gets `error: command timed out after <n>s` followed by the partial stdout and stderr.
 
 The shell starts with a cleared environment holding only `PATH`, `HOME`, `USER`, `TMPDIR`, `LANG`, `LC_ALL` and `TERM`, so provider keys are not visible to it. It runs in its own process group, and the group is killed when the command exits, times out, or is cancelled. A background process the command started does not outlive it.
 
-A shell reaches any host and path, so `allowed_domains` and `roots` do not bind it. Validation rejects an agent that lists `Bash` with either set unless `policy.unconfined_shell: true` acknowledges that, or a `policy.sandbox` covers it: every `rw` path absolute and inside `roots`, and `network: false` when `allowed_domains` is set. With a sandbox the shell runs under bubblewrap and starts in `cwd` or else `roots[0]`. See [Security](../security.md#bubblewrap-sandbox). The run refuses to start when `bwrap` is missing.
+A shell reaches any host and path, so `allowed_domains` and `roots` do not bind it. Validation rejects an agent that lists `Bash` with either set unless `policy.unconfined_shell: true` acknowledges that, or a `policy.sandbox` covers it: every `rw` path absolute and inside `roots`, and `network: false` when `allowed_domains` is set. With a sandbox the shell runs under bubblewrap and starts in `cwd` or else `roots[0]`, and every root the sandbox omits is mounted with its mode (see [Root modes](#root-modes)). See [Security](../security.md#bubblewrap-sandbox). The run refuses to start when `bwrap` is missing.
 
 ```json
 { "command": "git diff --stat HEAD~1..HEAD", "timeout_secs": 10 }
@@ -73,7 +86,7 @@ A shell reaches any host and path, so `allowed_domains` and `roots` do not bind 
 
 ### `Read`
 
-Read a file's contents. The effect class is **`ReadOnly`**, and the tool is jailed to `policy.roots` (required, non-empty). An absolute path must sit inside some root, and a relative path resolves against `roots[0]`. A path outside every root, or a symlink leading out of them, is denied.
+Read a file's contents. The effect class is **`ReadOnly`**, and the tool is jailed to `policy.roots` (required, non-empty). An absolute path must sit inside some root, `ro` or `rw`, and a relative path resolves against `roots[0]`. A path outside every root, or a symlink leading out of them, is denied.
 
 | Field  | Type   | Required | Default | Description         |
 | ------ | ------ | -------- | ------- | ------------------- |
@@ -87,7 +100,7 @@ Returns the file's text, decoded lossily so invalid UTF-8 never fails the call. 
 
 ### `Edit`
 
-Replace a unique substring in a file. The effect class is **`Mutations`**, and the file is jailed to `policy.roots`, with the same multi-root resolution as `Read`.
+Replace a unique substring in a file. The effect class is **`Mutations`**, and the file is jailed to `policy.roots`, with the same multi-root resolution as `Read`. The file must sit in an `rw` root; one held only by `ro` roots is denied with `read_only_root`.
 
 | Field        | Type   | Required | Default | Description                |
 | ------------ | ------ | -------- | ------- | -------------------------- |
@@ -107,7 +120,7 @@ Replace a unique substring in a file. The effect class is **`Mutations`**, and t
 
 ### `Write`
 
-Write content to a file. The effect class is **`Mutations`**, and the path is jailed to `policy.roots` with the same multi-root resolution as `Read`. Parent directories are created only inside a root.
+Write content to a file. The effect class is **`Mutations`**, and the path is jailed to `policy.roots` with the same multi-root resolution as `Read`. The path must sit in an `rw` root; one held only by `ro` roots is denied with `read_only_root`. Parent directories are created only inside a root.
 
 | Field     | Type   | Required | Default | Description                                     |
 | --------- | ------ | -------- | ------- | ----------------------------------------------- |
@@ -266,7 +279,7 @@ For every model-emitted tool call, the loop runs this sequence:
 6. **Invoke.** Call `ToolHandler::invoke(inv, args)`. Argument-parse failures (`ToolError::InvalidArgs`) end the node as `AgentError::ParseFailed`, except that `on_parse_error: retry_once` allows one parse-error retry per agent run: the first is fed back to the model, and the second parse error anywhere in the run terminates with `ParseFailed`. Each subagent is its own run with its own retry. Recoverable errors become `error: ...` results, and any other error terminates the node.
 7. **Record.** Emit `Event::ToolCallRecorded` with redacted, head-truncated excerpts. The result is then redacted and truncated to `max_tool_output_bytes` before it joins the conversation.
 
-`LoopAgent` pre-clears the effect class and domains, but handlers still enforce their own boundaries: the file tools check the root jail, `WebFetch` re-checks every redirect hop, and `Bash` confines `cwd`.
+`LoopAgent` pre-clears the effect class and domains, but handlers still enforce their own boundaries: the file tools check the root jail and root modes, `WebFetch` re-checks every redirect hop, and `Bash` confines `cwd`.
 
 ## See also
 

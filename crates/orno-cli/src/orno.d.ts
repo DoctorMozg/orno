@@ -259,6 +259,7 @@ type ToolDenialCode =
   | "blocked_address"
   | "dns_failed"
   | "outside_roots"
+  | "read_only_root"
   | "invalid_path"
   | "symlink"
   | "no_roots"

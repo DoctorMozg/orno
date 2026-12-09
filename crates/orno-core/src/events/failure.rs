@@ -76,6 +76,8 @@ pub enum ToolDenialCode {
     DnsFailed,
     /// A path escapes the agent's `roots`, `..` included.
     OutsideRoots,
+    /// A write lands only inside `ro` roots.
+    ReadOnlyRoot,
     /// A path is malformed or names something other than a regular file.
     InvalidPath,
     /// The handler refused to follow a symlink.
@@ -93,7 +95,7 @@ pub(crate) const NOT_LISTED_REASON: &str = "tool is not listed in allowed_tools"
 
 impl ToolDenialCode {
     /// Every variant, so docs and tests can enumerate the wire names.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::NotListed,
         Self::EffectDisallowed,
         Self::DomainBlocked,
@@ -102,6 +104,7 @@ impl ToolDenialCode {
         Self::BlockedAddress,
         Self::DnsFailed,
         Self::OutsideRoots,
+        Self::ReadOnlyRoot,
         Self::InvalidPath,
         Self::Symlink,
         Self::NoRoots,

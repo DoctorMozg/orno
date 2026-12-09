@@ -11,7 +11,7 @@ use serde_json::Value;
 use tracing::instrument;
 
 use super::fs_util::{MAX_FILE_BYTES, open_nofollow, run_blocking};
-use super::path_guard::jail_file;
+use super::path_guard::{Access, jail_file};
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::ToolError;
 
@@ -52,7 +52,7 @@ impl ToolHandler for ReadHandler {
                 message: e.to_string(),
             })?;
 
-        let resolved: PathBuf = jail_file(inv.roots, &path).await?;
+        let resolved: PathBuf = jail_file(inv.roots, &path, Access::Read).await?;
 
         run_blocking("Read", move || read_capped_lossy(&resolved)).await
     }
@@ -276,5 +276,24 @@ mod tests {
             .unwrap();
 
         assert_eq!(out, "from second root");
+    }
+
+    #[tokio::test]
+    async fn reads_a_file_inside_a_read_only_root() {
+        let rw = tempfile::TempDir::new().unwrap();
+        let ro = tempfile::TempDir::new().unwrap();
+        let path = ro.path().join("doc.txt");
+        std::fs::write(&path, "from ro root").unwrap();
+        let roots = vec![Root::rw(rw.path()), Root::ro(ro.path())];
+
+        let out = ReadHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": path.to_str().unwrap() }),
+            )
+            .await
+            .expect("an ro root is readable");
+
+        assert_eq!(out, "from ro root");
     }
 }

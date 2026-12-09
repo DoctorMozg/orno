@@ -18,7 +18,7 @@ use tracing::info;
 pub use bwrap::Bwrap;
 
 use crate::error::SandboxError;
-use crate::pipeline::Root;
+use crate::pipeline::{Root, RootMode};
 
 /// What a sandboxed child can reach. The system directories (`/usr`, `/etc`,
 /// `/bin`, `/lib*`) are always mounted read-only; everything else on the host
@@ -73,6 +73,32 @@ impl SandboxSpec {
             }
         }
         Ok(())
+    }
+
+    /// This spec plus a bind for every root it does not already list: an `ro`
+    /// root as `ro`, an `rw` root as `rw`. Listed paths keep their own mode.
+    ///
+    /// Errors: `SandboxError::InvalidPath` when a root cannot be canonicalized.
+    pub(crate) fn with_root_binds(&self, roots: &[Root]) -> Result<Self, SandboxError> {
+        let mut spec = self.clone();
+        for root in roots {
+            let path = root
+                .path()
+                .canonicalize()
+                .map_err(|e| SandboxError::InvalidPath {
+                    path: root.path().display().to_string(),
+                    field: "roots",
+                    reason: format!("cannot be resolved ({e})"),
+                })?;
+            if self.ro.contains(&path) || self.rw.contains(&path) {
+                continue;
+            }
+            match root.mode() {
+                RootMode::Ro => spec.ro.push(path),
+                RootMode::Rw => spec.rw.push(path),
+            }
+        }
+        Ok(spec)
     }
 }
 
