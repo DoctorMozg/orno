@@ -118,8 +118,8 @@ export function secret(name: string, options: { prefix?: string } = {}): SecretR
   return Object.freeze(prefix === undefined ? { $secret: name } : { $secret: name, prefix });
 }
 
-// The native worker always reports usage; a protocol stub may not.
-const NO_USAGE: RunUsage = Object.freeze({ input_tokens: 0, output_tokens: 0, total_tokens: 0 });
+// Details of an error raised because the worker broke the SDK protocol.
+const PROTOCOL: OrnoErrorDetails = Object.freeze({ kind: "protocol" });
 
 const SHUTDOWN_GRACE_MS = 10_000;
 const HANDSHAKE_TIMEOUT_MS = 30_000;
@@ -420,12 +420,16 @@ export async function run<P extends PlanSpec>(
           break;
         case "event": {
           const { event } = frame.event;
-          if (event.type === "run_finished") {
-            if (!isRunUsage(event.usage)) throw new Error("Orno emitted a run_finished event without usage");
-            runUsage = event.usage;
-            if (event.ok === false && isErrorDetails(event.error)) runFailure = { ...event.error };
-          }
+          const finished = event.type === "run_finished";
+          if (finished && event.ok === false && isErrorDetails(event.error)) runFailure = { ...event.error };
           deliverEvent(options, frame.event);
+          if (finished) {
+            // A failed run's own failure is the more useful error; the bad usage only adds context.
+            if (!isRunUsage(event.usage)) {
+              throw new OrnoError("Orno emitted a run_finished event without valid usage", runFailure ?? PROTOCOL);
+            }
+            runUsage = event.usage;
+          }
           break;
         }
         case "reply": {
@@ -454,13 +458,9 @@ export async function run<P extends PlanSpec>(
       const details = runUsage === undefined ? runFailure : { ...runFailure, spend: runUsage };
       throw new OrnoError(error.message, details, { cause });
     }
-    if (runUsage === undefined) {
-      process.emitWarning("Orno finished without a run_finished event", {
-        type: "OrnoWarning", code: "ORNO_NO_RUN_USAGE",
-      });
-    }
+    if (runUsage === undefined) throw new OrnoError("Orno finished without a run_finished event", PROTOCOL);
     // The callback runs locally. Orno's protected copy is available through onEvent.
-    return { runId: handshake.runId, output: returned.output, usage: runUsage ?? NO_USAGE };
+    return { runId: handshake.runId, output: returned.output, usage: runUsage };
   } finally {
     clearTimeout(deadline);
     signal?.removeEventListener("abort", onAbort);

@@ -200,9 +200,9 @@ interface TokenUsage {
 
 /** The effort an agent asked for and the level the transport sent for it. */
 interface EffortResolution {
-  requested: Effort;
+  readonly requested: Effort;
   /** The provider's level for this model, such as `"high"`; `null` leaves the endpoint default. */
-  resolved: string | null;
+  readonly resolved: string | null;
 }
 
 /** What `ctx.agent.<name>(...)` resolves with. */

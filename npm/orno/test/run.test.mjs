@@ -98,6 +98,93 @@ test("the run result carries the usage run_finished reports", async () => {
   assert.deepEqual(result.usage, finished.usage);
 });
 
+// Drives the mock engine with a chosen run_finished event; bypasses checkEvent, which
+// would reject the malformed events these tests send on purpose.
+describe("run_finished protocol", () => {
+  const validUsage = { input_tokens: 16, output_tokens: 7, total_tokens: 23 };
+  const invalidUsages = [
+    ["absent", "absent"],
+    ["null", "null"],
+    ["a negative total", JSON.stringify({ ...validUsage, total_tokens: -1 })],
+    ["a fractional input", JSON.stringify({ ...validUsage, input_tokens: 1.5 })],
+    ["a negative cache count", JSON.stringify({ ...validUsage, cache_read_tokens: -2 })],
+    ["a string cache count", JSON.stringify({ ...validUsage, cache_read_tokens: "2" })],
+    ["a boolean cache count", JSON.stringify({ ...validUsage, cache_write_tokens: true })],
+    ["a string cost", JSON.stringify({ ...validUsage, cost_usd: "0.1" })],
+    ["a negative cost", JSON.stringify({ ...validUsage, cost_usd: -0.5 })],
+  ];
+
+  function runWith(settings) {
+    const events = [];
+    const outcome = orno.run(() => ({ budget }), () => "done", {
+      workerEnv: { ...process.env, ...settings },
+      onEvent: ({ event }) => events.push(event.type),
+    });
+    return { outcome, events };
+  }
+
+  test("a run without run_finished is a protocol error, not a warning", async () => {
+    const warnings = [];
+    const collect = (warning) => warnings.push(warning);
+    process.on("warning", collect);
+    try {
+      const { outcome } = runWith({ ORNO_TEST_RUN_FINISHED: "omit" });
+      await assert.rejects(outcome, (error) => {
+        assert.ok(error instanceof orno.OrnoError, String(error));
+        assert.equal(error.kind, "protocol");
+        assert.equal(error.details.kind, "protocol");
+        assert.match(error.message, /run_finished/);
+        return true;
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+      process.off("warning", collect);
+    }
+    assert.deepEqual(warnings.filter((warning) => warning.code === "ORNO_NO_RUN_USAGE"), []);
+  });
+
+  for (const [label, usage] of invalidUsages) {
+    test(`${label} usage on a good run is a protocol error after onEvent sees it`, async () => {
+      const { outcome, events } = runWith({ ORNO_TEST_RUN_USAGE: usage });
+      await assert.rejects(outcome, (error) => {
+        assert.ok(error instanceof orno.OrnoError, String(error));
+        assert.equal(error.kind, "protocol");
+        assert.equal(error.details.kind, "protocol");
+        assert.equal(error.details.spend, undefined);
+        assert.match(error.message, /usage/);
+        return true;
+      });
+      assert.ok(events.includes("run_finished"), `onEvent saw ${events.join(", ")}`);
+    });
+  }
+
+  for (const [label, usage] of [invalidUsages[0], invalidUsages[2], invalidUsages[7]]) {
+    test(`${label} usage on a failed run keeps the failure kind`, async () => {
+      const { outcome, events } = runWith({ ORNO_TEST_RUN_FINISHED: "failed", ORNO_TEST_RUN_USAGE: usage });
+      await assert.rejects(outcome, (error) => {
+        assert.ok(error instanceof orno.OrnoError, String(error));
+        assert.equal(error.kind, "budget_exceeded");
+        assert.deepEqual(error.details, { kind: "budget_exceeded", budget_kind: "tokens" });
+        assert.match(error.message, /usage/);
+        return true;
+      });
+      assert.ok(events.includes("run_finished"), `onEvent saw ${events.join(", ")}`);
+    });
+  }
+
+  for (const [label, usage] of [
+    ["cache counts and cost", { ...validUsage, cache_read_tokens: 2, cache_write_tokens: 3, cost_usd: 0.0125 }],
+    ["null optional fields", { ...validUsage, cache_read_tokens: null, cache_write_tokens: null, cost_usd: null }],
+    ["zero optional fields", { ...validUsage, cache_read_tokens: 0, cost_usd: 0 }],
+  ]) {
+    test(`usage with ${label} reaches the run result unchanged`, async () => {
+      const result = await runWith({ ORNO_TEST_RUN_USAGE: JSON.stringify(usage) }).outcome;
+      assert.equal(result.output, "done");
+      assert.deepEqual(result.usage, usage);
+    });
+  }
+});
+
 test("preserves null and void outputs", async () => {
   assert.equal((await run(() => ({ budget }), () => null)).output, null);
   assert.equal((await run(() => ({ budget }), () => {})).output, undefined);

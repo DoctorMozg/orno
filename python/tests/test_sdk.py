@@ -582,8 +582,29 @@ start = json.loads(sys.stdin.readline())
 with open(os.environ["ORNO_TEST_START_FILE"], "w") as record:
     json.dump(start, record)
 send({"type": "started"})
+# ORNO_TEST_RUN_FINISHED is "omit" or "failed", ORNO_TEST_RUN_USAGE is JSON or "absent".
+mode = os.environ.get("ORNO_TEST_RUN_FINISHED", "ok")
+event = {"type": "run_finished", "run_id": "run_stub", "ok": True, "failed_nodes": []}
+usage = os.environ.get("ORNO_TEST_RUN_USAGE")
+if usage != "absent":
+    event["usage"] = json.loads(usage) if usage else {
+        "input_tokens": 0, "output_tokens": 0, "total_tokens": 0
+    }
+if mode == "failed":
+    event.update(ok=False, error={"kind": "budget_exceeded", "budget_kind": "tokens"})
+else:
+    event["output"] = None
 for line in sys.stdin:
     if json.loads(line)["type"] in ("finish", "fail"):
+        if mode != "omit":
+            send({"type": "event", "event": {
+                "schema_version": 10, "seq": 1,
+                "timestamp": "2026-12-06T00:00:01Z", "event": event,
+            }})
+        if mode == "failed":
+            error = "the run budget was exceeded (tokens)"
+            send({"type": "finished", "ok": False, "error": error})
+            sys.exit(1)
         send({"type": "finished", "ok": True})
         break
 """
@@ -659,6 +680,142 @@ class TestStartFrame:
         assert len(about_version) == (1 if warned else 0), about_version
         if warned:
             assert "0.0.0" in about_version[0]
+
+
+class RunFinishedStub:
+    """Runs against the stub worker with a chosen run_finished event."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._monkeypatch = monkeypatch
+        self.events: list[EventEnvelope] = []
+
+    def run(self, *, mode: str = "ok", usage: str | None = None) -> RunResult[str]:
+        self._monkeypatch.setenv("ORNO_TEST_RUN_FINISHED", mode)
+        if usage is not None:
+            self._monkeypatch.setenv("ORNO_TEST_RUN_USAGE", usage)
+        return asyncio.run(
+            run(budget_plan, lambda _: "done", on_event=self.events.append)
+        )
+
+    def saw_run_finished(self) -> bool:
+        return any(e["event"]["type"] == "run_finished" for e in self.events)
+
+
+@pytest.fixture
+def run_finished_stub(
+    start_frame: Path, monkeypatch: pytest.MonkeyPatch
+) -> RunFinishedStub:
+    return RunFinishedStub(monkeypatch)
+
+
+NO_USAGE = "absent"
+VALID_USAGE: dict[str, JsonValue] = {
+    "input_tokens": 16,
+    "output_tokens": 7,
+    "total_tokens": 23,
+}
+INVALID_USAGES = [
+    pytest.param(NO_USAGE, id="absent"),
+    pytest.param("null", id="null"),
+    pytest.param(json.dumps({**VALID_USAGE, "total_tokens": -1}), id="negative-total"),
+    pytest.param(json.dumps({**VALID_USAGE, "input_tokens": 1.5}), id="float-input"),
+    pytest.param(
+        json.dumps({**VALID_USAGE, "cache_read_tokens": -2}), id="negative-cache"
+    ),
+    pytest.param(
+        json.dumps({**VALID_USAGE, "cache_read_tokens": "2"}), id="string-cache"
+    ),
+    pytest.param(
+        json.dumps({**VALID_USAGE, "cache_write_tokens": True}), id="bool-cache"
+    ),
+    pytest.param(json.dumps({**VALID_USAGE, "cost_usd": "0.1"}), id="string-cost"),
+    pytest.param(json.dumps({**VALID_USAGE, "cost_usd": -0.5}), id="negative-cost"),
+]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="shebang stub worker")
+class TestRunFinishedProtocol:
+    def test_missing_run_finished_is_a_protocol_error(
+        self, run_finished_stub: RunFinishedStub
+    ) -> None:
+        with pytest.raises(OrnoError) as failure:
+            run_finished_stub.run(mode="omit")
+
+        assert failure.value.kind == "protocol"
+        assert "run_finished" in str(failure.value)
+
+    @pytest.mark.parametrize("usage", INVALID_USAGES)
+    def test_invalid_usage_on_a_good_run_is_a_protocol_error_after_delivery(
+        self, run_finished_stub: RunFinishedStub, usage: str
+    ) -> None:
+        with pytest.raises(OrnoError) as failure:
+            run_finished_stub.run(usage=usage)
+
+        assert failure.value.kind == "protocol"
+        assert "usage" in str(failure.value)
+        assert "spend" not in (failure.value.details or {})
+        assert run_finished_stub.saw_run_finished()
+
+    @pytest.mark.parametrize(
+        "usage",
+        [
+            pytest.param(NO_USAGE, id="absent"),
+            pytest.param(
+                json.dumps({**VALID_USAGE, "total_tokens": -1}), id="negative-total"
+            ),
+            pytest.param(
+                json.dumps({**VALID_USAGE, "cost_usd": "0.1"}), id="string-cost"
+            ),
+        ],
+    )
+    def test_invalid_usage_on_a_failed_run_keeps_the_failure_kind(
+        self, run_finished_stub: RunFinishedStub, usage: str
+    ) -> None:
+        with pytest.raises(OrnoError) as failure:
+            run_finished_stub.run(mode="failed", usage=usage)
+
+        assert failure.value.kind == "budget_exceeded"
+        assert failure.value.details == {
+            "kind": "budget_exceeded",
+            "budget_kind": "tokens",
+        }
+        assert "usage" in str(failure.value)
+        assert run_finished_stub.saw_run_finished()
+
+    @pytest.mark.parametrize(
+        "usage",
+        [
+            pytest.param(
+                {
+                    **VALID_USAGE,
+                    "cache_read_tokens": 2,
+                    "cache_write_tokens": 3,
+                    "cost_usd": 0.0125,
+                },
+                id="cache-and-cost",
+            ),
+            pytest.param(
+                {
+                    **VALID_USAGE,
+                    "cache_read_tokens": None,
+                    "cache_write_tokens": None,
+                    "cost_usd": None,
+                },
+                id="null-optionals",
+            ),
+            pytest.param(
+                {**VALID_USAGE, "cache_read_tokens": 0, "cost_usd": 0},
+                id="zero-optionals",
+            ),
+        ],
+    )
+    def test_valid_usage_reaches_the_run_result_unchanged(
+        self, run_finished_stub: RunFinishedStub, usage: dict[str, JsonValue]
+    ) -> None:
+        result = run_finished_stub.run(usage=json.dumps(usage))
+
+        assert result.output == "done"
+        assert dict(result.usage) == usage
 
 
 def test_reported_usage_distinguishes_zero_from_unknown() -> None:

@@ -21,9 +21,16 @@ export function isReportedUsage(value: unknown): value is ReportedUsage {
     || (typeof count === "number" && Number.isSafeInteger(count) && count >= 0));
 }
 
+const isCount = (value: unknown): boolean =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+/** Check `run_finished.usage`: counts are non-negative integers and the cost a non-negative number. */
 export function isRunUsage(value: unknown): value is RunUsage {
-  return isRecord(value) && [value.input_tokens, value.output_tokens, value.total_tokens]
-    .every((count) => typeof count === "number" && Number.isSafeInteger(count) && count >= 0);
+  if (!isRecord(value)) return false;
+  const { cost_usd: cost } = value;
+  return [value.input_tokens, value.output_tokens, value.total_tokens].every(isCount)
+    && [value.cache_read_tokens, value.cache_write_tokens].every((count) => count == null || isCount(count))
+    && (cost == null || (typeof cost === "number" && Number.isFinite(cost) && cost >= 0));
 }
 
 type HostKind = "agent" | "cmd" | "worktree" | "merge";

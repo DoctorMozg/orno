@@ -5,6 +5,7 @@ import {
   type TokenUsage, type ToolDenialCode, type Plan, type PlanContext, type PlanSpec, type RunContext,
   type WorkerTimeoutDetails,
 } from "@doctormozg/orno";
+import type { Effort as EventEffort, EffortResolution as EventEffortResolution } from "../dist/events.js";
 
 const result = await run(
   (ctx): { budget: PlanSpec["budget"]; commands: { greet: { argv: string[] } } } => {
@@ -183,6 +184,10 @@ void narrowEvents;
 const effortLevels: Equal<EffortResolution["requested"], "NONE" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH" | "MAX"> = true;
 const configEffort: Equal<NonNullable<AgentConfig["effort"]>, Effort> = true;
 void effortLevels, configEffort;
+// The package's pipeline types and the generated event types describe one wire shape.
+const sameEffort: Equal<Effort, EventEffort> = true;
+const sameEffortResolution: Equal<EffortResolution, EventEffortResolution> = true;
+void sameEffort, sameEffortResolution;
 
 function inspectUsage(agent: AgentResult, finished: RunResult<null>): number {
   const usage: TokenUsage = agent.usage;
