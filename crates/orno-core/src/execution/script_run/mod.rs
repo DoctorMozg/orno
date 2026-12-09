@@ -26,8 +26,8 @@ use super::RunnerConfig;
 use crate::agent::BudgetScope;
 use crate::error::ScriptError;
 use crate::events::{
-    BudgetKind, CallMetadata, Event, EventSink, NodeFailure, Redactor, RunFailure,
-    truncate_excerpt, truncate_tail,
+    BudgetKind, CallMetadata, Event, EventSink, NodeFailure, ORNO_VERSION, Redactor, RunFailure,
+    RunUsage, truncate_excerpt, truncate_tail,
 };
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
@@ -126,6 +126,7 @@ impl ScriptRunner {
         self.sink
             .record(Event::RunStarted {
                 run_id: inputs.run_id.clone(),
+                orno_version: ORNO_VERSION.to_string(),
             })
             .await;
 
@@ -148,6 +149,7 @@ impl ScriptRunner {
                     .pii
                     .is_some()
             });
+        let usage = run_usage(&driver.budget, defaults.pii.is_some() || metadata_only);
         let mut outcome = self.outcome_of(end, driver.failed, &defaults, metadata_only);
         outcome.kept_worktrees = self
             .finish_worktrees(
@@ -171,6 +173,7 @@ impl ScriptRunner {
                 output: outcome.output.clone(),
                 error: outcome.error.clone(),
                 kept_worktrees: outcome.kept_worktrees.clone(),
+                usage,
             })
             .await;
         outcome
@@ -390,6 +393,21 @@ impl End {
             Self::Internal(_) => "the run failed internally".to_string(),
             Self::ReplayMiss(_) => "the recording could not answer a call".to_string(),
         }
+    }
+}
+
+/// The run's totals from its root budget scope. Cache counts reveal shared
+/// prompt prefixes, so any `pii` in the run keeps them off, as on `llm_response_received`.
+fn run_usage(budget: &BudgetScope, hide_cache: bool) -> RunUsage {
+    let cache = |count: u64| (!hide_cache && count > 0).then_some(count);
+    let cost = budget.cost_used_usd();
+    RunUsage {
+        input_tokens: budget.input_tokens_used(),
+        output_tokens: budget.output_tokens_used(),
+        total_tokens: budget.tokens_used(),
+        cache_read_tokens: cache(budget.cache_read_tokens_used()),
+        cache_write_tokens: cache(budget.cache_write_tokens_used()),
+        cost_usd: (cost > 0.0).then_some(cost),
     }
 }
 

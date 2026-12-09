@@ -193,7 +193,8 @@ impl LlmTransport for GenAiTransport {
     async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
         check_tool_result_images(&req)?;
         let client = self.client_for(&req)?;
-        self.complete_using(&client, req, None).await
+        let options = self.chat_options(&client, &req, None).await;
+        send_chat(&client, req, options, None).await
     }
 
     // Privacy-protected calls go through `prepare_protected` and never stream.
@@ -222,31 +223,57 @@ impl LlmTransport for GenAiTransport {
     ) -> Result<PreparedCompletion<'_>, AgentError> {
         check_tool_result_images(&req)?;
         let prepared = self.prepare_routes(&req, middleware).await?;
-        Ok(Box::pin(self.complete_using(
+        // Effort discovery runs now, through the checked probe route, so a later
+        // `resolve_effort` reads the cache instead of probing on its own.
+        let options = self
+            .chat_options(&self.protected_client, &req, Some(&prepared))
+            .await;
+        Ok(Box::pin(send_chat(
             &self.protected_client,
             req,
-            Some(prepared),
+            options,
+            Some(prepared.completion),
         )))
+    }
+
+    async fn resolve_effort(
+        &self,
+        req: &LlmRequest,
+        middleware: &ResolvedMiddleware,
+    ) -> Option<super::EffortResolution> {
+        req.effort?;
+        // A protected call's discovery already ran in `prepare_protected`; an
+        // unprepared probe here could reach a destination privacy never checked.
+        let client = if middleware.pii.is_some() {
+            None
+        } else {
+            self.client_for(req).ok()
+        };
+        self.effort
+            .resolve(req, async {
+                match &client {
+                    Some(client) => effort::discover(client, req).await,
+                    None => None,
+                }
+            })
+            .await
     }
 }
 
-impl GenAiTransport {
-    async fn complete_using(
-        &self,
-        client: &Client,
-        req: LlmRequest,
-        prepared: Option<PreparedRoutes>,
-    ) -> Result<LlmResponse, LlmError> {
-        // The adapter can normalize explicit zero and omission to the same value.
-        let options = self
-            .chat_options(client, &req, prepared.as_ref())
-            .await
-            .with_capture_raw_body(true);
-        let target = prepared.map(|routes| routes.completion);
-        let response = exec_chat_with_retry(client, &req, &options, target).await?;
-        chat_response_to_llm_response(response, &req)
-    }
+/// Send one chat request with options already built by `chat_options`.
+async fn send_chat(
+    client: &Client,
+    req: LlmRequest,
+    options: ChatOptions,
+    target: Option<ServiceTarget>,
+) -> Result<LlmResponse, LlmError> {
+    // The adapter can normalize explicit zero and omission to the same value.
+    let options = options.with_capture_raw_body(true);
+    let response = exec_chat_with_retry(client, &req, &options, target).await?;
+    chat_response_to_llm_response(response, &req)
+}
 
+impl GenAiTransport {
     /// The request settings shared by `complete` and `stream`, so both send the same body.
     async fn chat_options(
         &self,
@@ -815,7 +842,7 @@ mod tests {
         assert!(out.content.is_empty());
         assert!(out.tool_calls.is_empty());
         assert_eq!(out.finish_reason.as_deref(), Some("length"));
-        assert_eq!(out.usage.map(|u| u.completion_tokens), Some(900));
+        assert_eq!(out.usage.map(|u| u.output_tokens), Some(900));
     }
 
     #[test]
@@ -928,11 +955,7 @@ mod cache_usage_tests {
     }
 
     fn legacy_counts(usage: &Usage) -> LegacyCounts {
-        (
-            usage.prompt_tokens,
-            usage.completion_tokens,
-            usage.total_tokens,
-        )
+        (usage.input_tokens, usage.output_tokens, usage.total_tokens)
     }
 
     fn transport(provider: &str) -> GenAiTransport {

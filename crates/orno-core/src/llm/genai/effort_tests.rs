@@ -388,3 +388,156 @@ async fn checked_completion_keeps_redirects_inside_the_privacy_boundary() {
     transport.complete(request).await.unwrap();
     assert_eq!(other.received_requests().await.unwrap().len(), 1);
 }
+
+async fn resolved_effort(
+    transport: &GenAiTransport,
+    request: &LlmRequest,
+    middleware: &ResolvedMiddleware,
+) -> Option<crate::llm::EffortResolution> {
+    transport.resolve_effort(request, middleware).await
+}
+
+#[rstest::rstest]
+#[case::table_lacks_xhigh("gpt-5", Effort::XHigh, Some("high"))]
+#[case::provider_only_level("gpt-5", Effort::None, Some("minimal"))]
+#[case::table_lacks_max("gpt-5.4", Effort::Max, Some("xhigh"))]
+#[case::supported_as_is("gpt-6.2-sol", Effort::Max, Some("max"))]
+#[case::unknown_model("unknown-custom", Effort::High, None)]
+#[tokio::test]
+async fn resolve_effort_reports_the_level_the_documented_table_selects(
+    #[case] model: &str,
+    #[case] requested: Effort,
+    #[case] resolved: Option<&str>,
+) {
+    let server = MockServer::start().await;
+    let transport = transport_for("openai");
+
+    let resolution = resolved_effort(
+        &transport,
+        &request(&server, "openai", model, Some(requested)),
+        &ResolvedMiddleware::default(),
+    )
+    .await;
+
+    assert_eq!(
+        resolution,
+        Some(crate::llm::EffortResolution {
+            requested,
+            resolved: resolved.map(str::to_string),
+        })
+    );
+}
+
+#[tokio::test]
+async fn resolve_effort_is_none_without_a_requested_effort() {
+    let server = MockServer::start().await;
+    let transport = transport_for("openai");
+
+    let resolution = resolved_effort(
+        &transport,
+        &request(&server, "openai", "gpt-5", None),
+        &ResolvedMiddleware::default(),
+    )
+    .await;
+
+    assert_eq!(resolution, None);
+}
+
+#[tokio::test]
+async fn resolve_effort_shares_discovered_capabilities_with_the_completion() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models/claude-sonnet-4-6"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "claude-sonnet-4-6",
+            "capabilities": {
+                "effort": {"high": {"supported": true}, "max": {"supported": true}},
+                "thinking": {"types": {"adaptive": {"supported": true}, "disabled": {"supported": true}}}
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_completion(
+        &server,
+        "anthropic",
+        json!({"output_config": {"effort": "high"}, "thinking": {"type": "adaptive"}}),
+        1,
+    )
+    .await;
+    let transport = transport_for("anthropic");
+    let req = request(
+        &server,
+        "anthropic",
+        "claude-sonnet-4-6",
+        Some(Effort::XHigh),
+    );
+
+    let resolution = resolved_effort(&transport, &req, &ResolvedMiddleware::default()).await;
+    transport.complete(req).await.unwrap();
+
+    assert_eq!(
+        resolution,
+        Some(crate::llm::EffortResolution {
+            requested: Effort::XHigh,
+            resolved: Some("high".into()),
+        })
+    );
+}
+
+#[tokio::test]
+async fn protected_resolve_effort_uses_the_prepared_discovery() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models/claude-sonnet-4-6"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "claude-sonnet-4-6",
+            "capabilities": {
+                "effort": {"high": {"supported": true}, "max": {"supported": true}},
+                "thinking": {"types": {"adaptive": {"supported": true}, "disabled": {"supported": true}}}
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_completion(
+        &server,
+        "anthropic",
+        json!({"output_config": {"effort": "high"}}),
+        1,
+    )
+    .await;
+    let transport = transport_for("anthropic");
+    let policy = route_policy("never-matching-route-fixture");
+    let req = request(
+        &server,
+        "anthropic",
+        "claude-sonnet-4-6",
+        Some(Effort::XHigh),
+    );
+
+    let completion = transport
+        .prepare_protected(req.clone(), &policy)
+        .await
+        .unwrap();
+    let probed_before_resolution = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|seen| seen.url.path() == "/v1/models/claude-sonnet-4-6")
+        .count();
+    let resolution = resolved_effort(&transport, &req, &policy).await;
+    completion.await.unwrap();
+
+    // Discovery ran inside `prepare_protected`, through its prepared routes, so
+    // `resolve_effort` is a cache hit and sends no probe of its own.
+    assert_eq!(probed_before_resolution, 1);
+    assert_eq!(
+        resolution,
+        Some(crate::llm::EffortResolution {
+            requested: Effort::XHigh,
+            resolved: Some("high".into()),
+        })
+    );
+}

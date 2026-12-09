@@ -174,7 +174,7 @@ function narrowEvents({ event }: EventEnvelope): void {
   isEvent(event, "no_such_event");
   // Events from a newer engine still type-check: the envelope stays open.
   const future: EventEnvelope["event"] = { type: "from_a_newer_engine", detail: 1 };
-  const known: KnownEvent = { type: "run_started", run_id: "run_1" };
+  const known: KnownEvent = { type: "run_started", orno_version: "3.0.0", run_id: "run_1" };
   const types: readonly EventType[] = EVENT_TYPES;
   void future, known, types;
 }

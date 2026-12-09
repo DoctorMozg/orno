@@ -225,8 +225,10 @@ impl CallEnv {
     pub(super) fn replay_charge(&self, usage: CallUsage) {
         self.budget
             .record_split(usage.input_tokens, usage.output_tokens);
+        self.budget
+            .record_cache(usage.cache_read_tokens, usage.cache_write_tokens);
         // A breach shows through `over_limit` once the call settles.
-        let _ = self.budget.charge_tokens(usage.tokens);
+        let _ = self.budget.charge_tokens(usage.total_tokens);
         if let Some(cost) = usage.cost_usd {
             let _ = self.budget.charge_cost(cost);
         }
@@ -899,6 +901,15 @@ impl CallEnv {
         let mut usage = Map::new();
         usage.insert("input_tokens".to_string(), total["input_tokens"].clone());
         usage.insert("output_tokens".to_string(), total["output_tokens"].clone());
+        if let Some(tokens) = total.get("total_tokens") {
+            usage.insert("total_tokens".to_string(), tokens.clone());
+        }
+        // Absent under `pii`; a zero count says nothing, so it stays off too.
+        for field in ["cache_read_tokens", "cache_write_tokens"] {
+            if let Some(count) = total.get(field).filter(|count| count.as_u64() != Some(0)) {
+                usage.insert(field.to_string(), count.clone());
+            }
+        }
         if let Some(cost) = output.get("cost_usd") {
             usage.insert("cost_usd".to_string(), cost.clone());
         }
@@ -912,6 +923,9 @@ impl CallEnv {
             output.get("state").cloned().unwrap_or_else(|| json!({})),
         );
         result.insert("usage".to_string(), Value::Object(usage));
+        if let Some(effort) = output.get("effort") {
+            result.insert("effort".to_string(), effort.clone());
+        }
         result.insert("finish_reason".to_string(), output["finish_reason"].clone());
         if let Some(transcript) = output.get("transcript") {
             check_transcript(transcript)?;
@@ -948,9 +962,11 @@ pub(super) fn usage_of(scope: Option<&BudgetScope>) -> CallUsage {
     };
     let cost = scope.cost_used_usd();
     CallUsage {
-        tokens: scope.tokens_used(),
+        total_tokens: scope.tokens_used(),
         input_tokens: scope.input_tokens_used(),
         output_tokens: scope.output_tokens_used(),
+        cache_read_tokens: scope.cache_read_tokens_used(),
+        cache_write_tokens: scope.cache_write_tokens_used(),
         cost_usd: (cost > 0.0).then_some(cost),
     }
 }

@@ -23,8 +23,8 @@ const PRICE: Price = Price {
 /// A call of 10k prompt and 5k completion tokens costs exactly 0.20 USD at `PRICE`.
 fn billed(mut response: LlmResponse) -> LlmResponse {
     response.usage = Some(Usage {
-        prompt_tokens: 10_000,
-        completion_tokens: 5_000,
+        input_tokens: 10_000,
+        output_tokens: 5_000,
         total_tokens: 15_000,
         ..Default::default()
     });
@@ -248,8 +248,8 @@ async fn missing_usage_leaves_the_response_unmetered() {
 /// 10k prompt tokens, 8k of them unsplit cache writes, and 5k completion tokens.
 fn billed_with_cache_writes(mut response: LlmResponse) -> LlmResponse {
     response.usage = Some(Usage {
-        prompt_tokens: 10_000,
-        completion_tokens: 5_000,
+        input_tokens: 10_000,
+        output_tokens: 5_000,
         total_tokens: 15_000,
         cache_write_tokens: Some(8_000),
         ..Default::default()

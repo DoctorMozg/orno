@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::Result;
 use async_trait::async_trait;
 
-use orno_core::events::{Event, EventSink, Redactor, RunFailure};
+use orno_core::events::{Event, EventSink, ORNO_VERSION, Redactor, RunFailure, RunUsage};
 use orno_core::mcp::{McpClient, McpTool, McpToolCallResult, McpToolReply, RmcpClient};
 use orno_core::pipeline::{McpServerConfig, PipelineSpec};
 use orno_core::tool::{McpToolHandler, McpToolHandlerConfig, ToolHandler};
@@ -341,6 +341,7 @@ pub(super) async fn drain_mcp_servers(
 async fn emit_run_lifecycle_failure(sink: &Arc<dyn EventSink>, run_id: &str, failure: RunFailure) {
     sink.record(Event::RunStarted {
         run_id: run_id.to_string(),
+        orno_version: ORNO_VERSION.to_string(),
     })
     .await;
     sink.record(Event::RunFinished {
@@ -350,6 +351,8 @@ async fn emit_run_lifecycle_failure(sink: &Arc<dyn EventSink>, run_id: &str, fai
         output: None,
         error: Some(failure),
         kept_worktrees: Vec::new(),
+        // The script never started, so nothing was spent.
+        usage: RunUsage::default(),
     })
     .await;
 }

@@ -4,10 +4,12 @@
 
 use std::collections::BTreeSet;
 
+use orno_core::events::event::RunUsage;
 use orno_core::events::{
     BudgetKind, CallMetadata, Event, EventEnvelope, LlmFailure, MergeStatus, NodeFailure,
     RunFailure, ToolDenialCode, Usage,
 };
+use orno_core::llm::{Effort, EffortResolution};
 use orno_core::middleware::cache::ReportedUsage;
 use serde_json::{Value, json};
 
@@ -112,7 +114,10 @@ fn events() -> Vec<Event> {
     let run_id = || s("run_1");
     let node_id = || s("a#1");
     let mut events = vec![
-        Event::RunStarted { run_id: run_id() },
+        Event::RunStarted {
+            run_id: run_id(),
+            orno_version: s(env!("CARGO_PKG_VERSION")),
+        },
         Event::NodeStarted {
             run_id: run_id(),
             node_id: node_id(),
@@ -146,6 +151,16 @@ fn events() -> Vec<Event> {
             call_id: s("c1"),
             input_excerpt: s("{}"),
             output_excerpt: s("ok"),
+            reason_code: None,
+        },
+        Event::ToolCallRecorded {
+            run_id: run_id(),
+            node_id: node_id(),
+            tool_name: s("Bash"),
+            call_id: s("c2"),
+            input_excerpt: s("{}"),
+            output_excerpt: s("denied: allow_mutations=false"),
+            reason_code: Some(ToolDenialCode::EffectDisallowed),
         },
         Event::LlmRequestStarted {
             run_id: run_id(),
@@ -154,6 +169,7 @@ fn events() -> Vec<Event> {
             model: s("m"),
             prompt_excerpt: s("hi"),
             system_excerpt: None,
+            effort: None,
         },
         Event::LlmRequestStarted {
             run_id: run_id(),
@@ -162,14 +178,30 @@ fn events() -> Vec<Event> {
             model: s("m"),
             prompt_excerpt: s("hi"),
             system_excerpt: Some(s("be brief")),
+            effort: Some(EffortResolution {
+                requested: Effort::XHigh,
+                resolved: Some(s("high")),
+            }),
+        },
+        Event::LlmRequestStarted {
+            run_id: run_id(),
+            node_id: node_id(),
+            provider: s("openai"),
+            model: s("custom"),
+            prompt_excerpt: s("hi"),
+            system_excerpt: None,
+            effort: Some(EffortResolution {
+                requested: Effort::High,
+                resolved: None,
+            }),
         },
         Event::LlmResponseReceived {
             run_id: run_id(),
             node_id: node_id(),
             finish_reason: Some(s("stop")),
             usage: Some(Usage {
-                prompt_tokens: 1,
-                completion_tokens: 2,
+                input_tokens: 1,
+                output_tokens: 2,
                 total_tokens: 3,
                 ..Default::default()
             }),
@@ -187,8 +219,8 @@ fn events() -> Vec<Event> {
             node_id: node_id(),
             finish_reason: Some(s("stop")),
             usage: Some(Usage {
-                prompt_tokens: 100,
-                completion_tokens: 2,
+                input_tokens: 100,
+                output_tokens: 2,
                 total_tokens: 102,
                 cache_read_tokens: Some(30),
                 cache_write_tokens: Some(20),
@@ -214,6 +246,14 @@ fn events() -> Vec<Event> {
             output: Some(json!({"answer": [1, "two", null]})),
             error: None,
             kept_worktrees: vec![],
+            usage: RunUsage {
+                input_tokens: 100,
+                output_tokens: 5,
+                total_tokens: 105,
+                cache_read_tokens: Some(30),
+                cache_write_tokens: Some(20),
+                cost_usd: Some(0.5),
+            },
         },
         Event::RunFinished {
             run_id: run_id(),
@@ -222,6 +262,12 @@ fn events() -> Vec<Event> {
             output: None,
             error: None,
             kept_worktrees: vec![s("/tmp/wt")],
+            usage: RunUsage {
+                input_tokens: 7,
+                output_tokens: 3,
+                total_tokens: 10,
+                ..RunUsage::default()
+            },
         },
         Event::WorktreeCreated {
             run_id: run_id(),
@@ -369,6 +415,7 @@ fn events() -> Vec<Event> {
         output: None,
         error: Some(error),
         kept_worktrees: vec![],
+        usage: RunUsage::default(),
     }));
     events.extend(
         llm_failures()
@@ -453,10 +500,12 @@ fn schema_rejects_undeclared_types_and_fields_and_missing_fields() {
     close_objects(&mut schema);
     let validator = jsonschema::validator_for(&schema).expect("schema compiles");
     let envelope = |event: Value| json!({"schema_version": 7, "seq": 0, "timestamp": "2026-12-07T00:00:00Z", "event": event});
-    assert!(validator.is_valid(&envelope(json!({"type": "run_started", "run_id": "r"}))));
+    assert!(validator.is_valid(&envelope(
+        json!({"type": "run_started", "run_id": "r", "orno_version": "3.0.0"})
+    )));
     assert!(!validator.is_valid(&envelope(json!({"type": "run_started"}))));
     assert!(!validator.is_valid(&envelope(
-        json!({"type": "run_started", "run_id": "r", "extra": 1})
+        json!({"type": "run_started", "run_id": "r", "orno_version": "3.0.0", "extra": 1})
     )));
     assert!(!validator.is_valid(&envelope(json!({"type": "no_such_event", "run_id": "r"}))));
 }
@@ -480,4 +529,52 @@ fn every_schema_variant_has_a_sample() {
         tags(&schema, "LlmFailure", "kind"),
         sample_tags(&llm_failures(), "kind")
     );
+}
+
+#[test]
+fn schema_requires_the_always_present_v10_fields() {
+    let mut schema = schema();
+    close_objects(&mut schema);
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+    let envelope = |event: Value| json!({"schema_version": 10, "seq": 0, "timestamp": "2026-12-09T00:00:00Z", "event": event});
+    let usage = json!({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0});
+    let finished = |extra: Value| {
+        let mut event =
+            json!({"type": "run_finished", "run_id": "r", "ok": true, "failed_nodes": []});
+        event
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        envelope(event)
+    };
+
+    assert!(!validator.is_valid(&envelope(json!({"type": "run_started", "run_id": "r"}))));
+    assert!(validator.is_valid(&finished(json!({"usage": usage}))));
+    assert!(!validator.is_valid(&finished(json!({}))));
+    assert!(!validator.is_valid(&finished(
+        json!({"usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}})
+    )));
+}
+
+#[test]
+fn changed_v10_events_carry_schema_version_10() {
+    let v10 = [
+        "run_started",
+        "run_finished",
+        "llm_request_started",
+        "llm_response_received",
+        "tool_call_recorded",
+    ];
+    for (seq, event) in events().into_iter().enumerate() {
+        let envelope = serde_json::to_value(EventEnvelope::new(seq as u64, event)).unwrap();
+        let kind = envelope["event"]["type"].as_str().unwrap().to_string();
+        if v10.contains(&kind.as_str()) {
+            assert_eq!(envelope["schema_version"], 10, "{envelope}");
+        } else {
+            assert!(
+                envelope["schema_version"].as_u64().unwrap() < 10,
+                "{envelope}"
+            );
+        }
+    }
 }

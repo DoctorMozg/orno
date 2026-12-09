@@ -109,7 +109,7 @@ def narrow_events(envelope: EventEnvelope) -> None:
         assert_type(event.get("reported_usage"), ReportedUsage | None)
         assert_type(event.get("cost_usd"), float | None)
     is_event(event, "no_such_event")  # type: ignore[call-overload]
-    known: KnownEvent = {"type": "run_started", "run_id": "run_1"}
+    known: KnownEvent = {"type": "run_started", "orno_version": "3.0.0", "run_id": "run_1"}
     unknown: EventEnvelope = {
         "schema_version": 99,
         "seq": 0,

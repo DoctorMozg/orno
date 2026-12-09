@@ -88,6 +88,20 @@ pub(super) struct ToolFeedback {
     pub(super) content: String,
     /// Only a handler's own output carries images; loop-written feedback has none.
     pub(super) images: Vec<ImagePart>,
+    /// Set when the policy gate refused the call and `content` is its denial.
+    pub(super) denial: Option<ToolDenialCode>,
+}
+
+impl ToolFeedback {
+    /// Feedback the loop writes itself, with no images and no policy denial.
+    pub(super) fn from_loop(call: OrnoChatToolCall, content: String) -> Self {
+        Self {
+            call,
+            content,
+            images: Vec::new(),
+            denial: None,
+        }
+    }
 }
 
 fn protected_arguments(handler: &dyn ToolHandler, args: &Value) -> Vec<String> {
@@ -535,19 +549,19 @@ impl LoopAgent {
         Ok(())
     }
 
+    /// The tool's output, or the denial text with its code when the policy gate refused the call.
     async fn check_policy_and_invoke(
         &self,
         call: &ToolCall<'_>,
         inv: ToolInvocation<'_>,
         args: &mut Value,
-    ) -> Result<ToolOutput, AgentError> {
+    ) -> Result<(ToolOutput, Option<ToolDenialCode>), AgentError> {
         let name = call.handler.name();
         if let Some(reason) = effect_denial(call.handler.effect(), call.policy) {
             self.protect_denied_arguments(call.middleware, args);
-            return Ok(self
-                .deny(&inv, name, ToolDenialCode::EffectDisallowed, reason)
-                .await
-                .into());
+            let code = ToolDenialCode::EffectDisallowed;
+            let denied = self.deny(&inv, name, code, reason).await;
+            return Ok((denied.into(), Some(code)));
         }
         if name == "WebFetch"
             && let Some(url) = args.get("url").and_then(Value::as_str)
@@ -564,11 +578,11 @@ impl LoopAgent {
             } else {
                 &safe
             };
-            return Ok(self.deny(&inv, name, code, reason).await.into());
+            return Ok((self.deny(&inv, name, code, reason).await.into(), Some(code)));
         }
 
         let (run_id, node_id) = (inv.run_id, inv.node_id);
-        match call
+        let output = match call
             .handler
             .invoke_output(inv, args.clone(), call.model_cap)
             .await
@@ -600,7 +614,8 @@ impl LoopAgent {
                 name: call.tool_call.fn_name.clone(),
                 source,
             }),
-        }
+        };
+        output.map(|output| (output, None))
     }
 
     /// The first invalid argument set can be fed back as a paired result.
@@ -613,8 +628,8 @@ impl LoopAgent {
     ) -> Result<ToolFeedback, AgentError> {
         let mut recorded = call.tool_call.clone();
         let args = &mut recorded.fn_arguments;
-        let output = match self.check_policy_and_invoke(call, inv, args).await {
-            Ok(output) => output,
+        let (output, denial) = match self.check_policy_and_invoke(call, inv, args).await {
+            Ok(checked) => checked,
             Err(AgentError::Tool {
                 name,
                 source: ToolError::InvalidArgs { message, .. },
@@ -632,7 +647,10 @@ impl LoopAgent {
                 }
                 *parse_retry_spent = true;
                 self.protect_denied_arguments(call.middleware, args);
-                ToolOutput::from(format!("tool args invalid: {error}"))
+                (
+                    ToolOutput::from(format!("tool args invalid: {error}")),
+                    None,
+                )
             },
             Err(e) => return Err(e),
         };
@@ -641,6 +659,7 @@ impl LoopAgent {
             call: recorded,
             content: output.text,
             images: output.images,
+            denial,
         })
     }
 }

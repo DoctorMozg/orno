@@ -163,8 +163,8 @@ fn empty_reply() -> LlmResponse {
     LlmResponse {
         finish_reason: Some("length".to_string()),
         usage: Some(Usage {
-            prompt_tokens: 40,
-            completion_tokens: 900,
+            input_tokens: 40,
+            output_tokens: 900,
             total_tokens: 940,
             ..Default::default()
         }),

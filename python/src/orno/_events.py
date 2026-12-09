@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 __all__ = [
     "AgentIterationStartedEvent",
     "BudgetKind",
+    "Effort",
+    "EffortResolution",
     "EventType",
     "HistoryCompactedEvent",
     "KnownEvent",
@@ -71,6 +73,7 @@ __all__ = [
     "RunFailureReplayMiss",
     "RunFinishedEvent",
     "RunStartedEvent",
+    "RunUsage",
     "SubagentCompletedEvent",
     "SubagentDepthExceededEvent",
     "SubagentFailedEvent",
@@ -113,6 +116,21 @@ ToolDenialCode: TypeAlias = Literal[
     "sandbox_unavailable",
     "subagent_root_escape",
 ]
+
+
+class Effort(TypedDict):
+    """Requested reasoning effort, in increasing order. Each provider maps it
+    onto the settings the configured model supports.
+    """
+
+    pass
+
+
+class EffortResolution(TypedDict):
+    """The effort a request asked for and the level the transport sends for it."""
+
+    requested: Effort
+    resolved: str | None
 
 
 class LlmFailureAuthFailed(TypedDict):
@@ -376,14 +394,25 @@ class RunFailureMcpServerFailed(TypedDict):
     server: str
 
 
+class RunUsage(TypedDict):
+    """Token and cost totals of a whole run, as `RunFinished` reports them."""
+
+    cache_read_tokens: NotRequired[int | None]
+    cache_write_tokens: NotRequired[int | None]
+    cost_usd: NotRequired[float | None]
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+
+
 class Usage(TypedDict):
     """Token counts for one LLM call."""
 
     cache_read_tokens: NotRequired[int | None]
     cache_write_1h_tokens: NotRequired[int | None]
     cache_write_tokens: NotRequired[int | None]
-    completion_tokens: int
-    prompt_tokens: int
+    input_tokens: int
+    output_tokens: int
     total_tokens: int
 
 
@@ -426,7 +455,12 @@ RunFailure: TypeAlias = (
 
 
 class RunStartedEvent(TypedDict):
+    """Emitted once, before `run()` starts. `orno_version` is the version of
+    the orno-core library that ran the pipeline.
+    """
+
     type: Literal["run_started"]
+    orno_version: str
     run_id: str
 
 
@@ -482,6 +516,7 @@ class ToolCallRecordedEvent(TypedDict):
     input_excerpt: str
     node_id: str
     output_excerpt: str
+    reason_code: NotRequired[ToolDenialCode | None]
     run_id: str
     tool_name: str
 
@@ -500,6 +535,7 @@ class LlmRequestStartedEvent(TypedDict):
     """
 
     type: Literal["llm_request_started"]
+    effort: NotRequired[EffortResolution | None]
     model: str
     node_id: str
     prompt_excerpt: str
@@ -560,6 +596,7 @@ class RunFinishedEvent(TypedDict):
     ok: bool
     output: NotRequired["JsonValue"]
     run_id: str
+    usage: RunUsage
 
 
 class WorktreeCreatedEvent(TypedDict):

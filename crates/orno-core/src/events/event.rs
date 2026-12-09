@@ -7,6 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{LlmFailure, NodeFailure, RunFailure, ToolDenialCode, Usage};
+use crate::llm::EffortResolution;
 
 /// Presentation metadata on a top-level pipeline call.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -15,6 +16,27 @@ pub struct CallMetadata {
     pub phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+}
+
+/// Token and cost totals of a whole run, as `RunFinished` reports them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RunUsage {
+    /// Prompt tokens across every agent call, subagents included.
+    pub input_tokens: u64,
+    /// Completion tokens across every agent call, subagents included.
+    pub output_tokens: u64,
+    /// Tokens charged to the run's token budget.
+    pub total_tokens: u64,
+    /// Part of `input_tokens` served from a provider cache; absent when none
+    /// was reported or `pii` is set anywhere in the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    /// Part of `input_tokens` written to a provider cache; absent like `cache_read_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    /// Spend in USD; absent when no priced agent spent anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
 }
 
 /// How one queued branch fared in a `ctx.merge` call.
@@ -35,8 +57,11 @@ pub enum MergeStatus {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Event {
+    /// Emitted once, before `run()` starts. `orno_version` is the version of
+    /// the orno-core library that ran the pipeline.
     RunStarted {
         run_id: String,
+        orno_version: String,
     },
     /// Emitted when a host call (`ctx.agent`, `ctx.cmd`, `ctx.worktree.create`,
     /// `ctx.merge`) starts.
@@ -92,6 +117,9 @@ pub enum Event {
         call_id: String,
         input_excerpt: String,
         output_excerpt: String,
+        /// Why the policy gate refused the call; absent when the tool ran.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason_code: Option<ToolDenialCode>,
     },
     /// Emitted immediately before the transport is called. Carries
     /// provider + model identifiers plus redacted head excerpts of the
@@ -110,6 +138,10 @@ pub enum Event {
         model: String,
         prompt_excerpt: String,
         system_excerpt: Option<String>,
+        /// The agent's effort and the level the transport sends for it; absent
+        /// when the agent sets no effort.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<EffortResolution>,
     },
     /// Emitted immediately after a successful transport call. Carries
     /// the normalized `finish_reason`, token usage, and a redacted
@@ -165,6 +197,8 @@ pub enum Event {
         /// them when the run failed, or those whose removal failed.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         kept_worktrees: Vec<String>,
+        /// Token and cost totals of every agent call, on failed runs too.
+        usage: RunUsage,
     },
     /// Emitted by a `ctx.worktree.create` call once git has made the
     /// worktree. `path` is absolute; `base_sha` is the commit `base`
@@ -305,16 +339,10 @@ pub enum Event {
         output_excerpt: String,
     },
     /// Emitted before initiating a clean shutdown at run end.
-    McpServerShuttingDown {
-        run_id: String,
-        server: String,
-    },
+    McpServerShuttingDown { run_id: String, server: String },
     /// Emitted after a clean shutdown completed (exit status on stdio,
     /// connection close on http).
-    McpServerExited {
-        run_id: String,
-        server: String,
-    },
+    McpServerExited { run_id: String, server: String },
     /// Emitted when the server crashed mid-run. The owning agent
     /// terminates with a tool-call failure.
     McpServerCrashed {

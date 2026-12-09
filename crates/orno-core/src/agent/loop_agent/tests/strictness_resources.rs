@@ -138,8 +138,8 @@ async fn max_tokens_decrements_across_iterations() {
     let first = LlmResponse {
         finish_reason: Some("tool_calls".to_string()),
         usage: Some(Usage {
-            prompt_tokens: 200,
-            completion_tokens: 200,
+            input_tokens: 200,
+            output_tokens: 200,
             total_tokens: 400,
             ..Default::default()
         }),
@@ -154,8 +154,8 @@ async fn max_tokens_decrements_across_iterations() {
         content: "done".into(),
         finish_reason: Some("stop".to_string()),
         usage: Some(Usage {
-            prompt_tokens: 0,
-            completion_tokens: 0,
+            input_tokens: 0,
+            output_tokens: 0,
             total_tokens: 0,
             ..Default::default()
         }),
@@ -614,8 +614,8 @@ async fn token_budget_exhausted_before_iteration_does_not_call_transport() {
     let transport = Arc::new(RecordingScriptedTransport::new(vec![LlmResponse {
         finish_reason: Some("tool_calls".to_string()),
         usage: Some(Usage {
-            prompt_tokens: 200,
-            completion_tokens: 200,
+            input_tokens: 200,
+            output_tokens: 200,
             total_tokens: 400,
             ..Default::default()
         }),

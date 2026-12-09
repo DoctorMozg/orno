@@ -1,11 +1,12 @@
 ---
 source: crates/orno-core/src/execution/script_run/tests.rs
-expression: done.events
+expression: with_redacted_orno_version(&done.events)
 ---
 - event:
+    orno_version: "[orno_version]"
     run_id: run_test
     type: run_started
-  schema_version: 7
+  schema_version: 10
   seq: 1
   timestamp: "<timestamp>"
 - event:
@@ -33,7 +34,7 @@ expression: done.events
     run_id: run_test
     system_excerpt: be brief
     type: llm_request_started
-  schema_version: 7
+  schema_version: 10
   seq: 4
   timestamp: "<timestamp>"
 - event:
@@ -43,10 +44,10 @@ expression: done.events
     run_id: run_test
     type: llm_response_received
     usage:
-      completion_tokens: 5
-      prompt_tokens: 10
+      input_tokens: 10
+      output_tokens: 5
       total_tokens: 15
-  schema_version: 7
+  schema_version: 10
   seq: 5
   timestamp: "<timestamp>"
 - event:
@@ -67,6 +68,10 @@ expression: done.events
     ok: false
     run_id: run_test
     type: run_finished
-  schema_version: 7
+    usage:
+      input_tokens: 10
+      output_tokens: 5
+      total_tokens: 15
+  schema_version: 10
   seq: 7
   timestamp: "<timestamp>"

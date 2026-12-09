@@ -156,6 +156,7 @@ mod tests {
 
         sink.record(Event::RunStarted {
             run_id: "run_test".to_string(),
+            orno_version: "3.0.0".to_string(),
         })
         .await;
 
@@ -184,6 +185,7 @@ mod tests {
         let sink = StreamingSink::new(Box::new(OkWriter));
         sink.record(Event::RunStarted {
             run_id: "run_test".to_string(),
+            orno_version: "3.0.0".to_string(),
         })
         .await;
         assert!(

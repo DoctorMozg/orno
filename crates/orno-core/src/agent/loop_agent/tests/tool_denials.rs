@@ -7,8 +7,8 @@ use rstest::rstest;
 use serde_json::{Value, json};
 
 use super::helpers::{
-    DottedMutationTool, EchoTool, FixedResolver, agent_with_tools, request, text_response,
-    tool_calls_response,
+    DottedEchoTool, DottedMutationTool, EchoTool, FixedResolver, agent_with_tools, request,
+    text_response, tool_calls_response,
 };
 use crate::agent::Agent;
 use crate::error::{AgentError, ToolError};
@@ -177,4 +177,95 @@ async fn every_refusal_emits_one_typed_tool_denied(
     } else {
         assert_eq!(result.expect("the loop continues").content, "done");
     }
+}
+
+/// `(call_id, reason_code)` of every `tool_call_recorded`, plus its wire forms.
+async fn recorded_tool_calls(case: Refusal) -> (Vec<(String, Option<ToolDenialCode>)>, Vec<Value>) {
+    let sink = Arc::new(InMemorySink::new());
+    let declared_tool = case.tool.name().to_owned();
+    let transport = ScriptedTransport::new(vec![
+        tool_calls_response(&[("c1", case.called, case.args)]),
+        text_response("done"),
+    ]);
+    let agent = agent_with_tools(Arc::new(transport), sink.clone(), vec![case.tool])
+        .with_resolver(case.resolver);
+    let mut req = request();
+    req.policy.max_iterations = 3;
+    req.policy.max_tool_calls = 3;
+    (case.policy)(&mut req.policy);
+    req.allowed_tools = vec![declared_tool];
+
+    let result = agent.run("run_test", "review#1", req).await.result;
+    assert_eq!(result.expect("the loop continues").content, "done");
+
+    sink.snapshot()
+        .into_iter()
+        .filter_map(|envelope| match &envelope.event {
+            Event::ToolCallRecorded {
+                call_id,
+                reason_code,
+                ..
+            } => Some((
+                (call_id.clone(), *reason_code),
+                serde_json::to_value(&envelope.event).expect("serializes"),
+            )),
+            _ => None,
+        })
+        .unzip()
+}
+
+#[rstest]
+#[case::mutations(refusal(echo(ToolEffect::Mutations), "EchoTool", json!({})), ToolDenialCode::EffectDisallowed)]
+#[case::network(refusal(echo(ToolEffect::Network), "EchoTool", json!({})), ToolDenialCode::EffectDisallowed)]
+#[case::context_writes(refusal(echo(ToolEffect::ContextSelf), "EchoTool", json!({})), ToolDenialCode::EffectDisallowed)]
+#[case::dotted_declared_name(Refusal { policy: |p| p.max_subagent_depth = 1, ..refusal(Arc::new(DottedMutationTool), "subagent_child", json!({})) }, ToolDenialCode::EffectDisallowed)]
+#[case::scheme(
+    network("file:///etc/passwd", open_network),
+    ToolDenialCode::SchemeNotPermitted
+)]
+#[case::literal_ip(
+    network("http://127.0.0.1/", open_network),
+    ToolDenialCode::BlockedAddress
+)]
+#[case::domain_blocked(network("http://evil.test/", |p| { open_network(p); p.blocked_domains = vec!["evil.test".into()]; }), ToolDenialCode::DomainBlocked)]
+#[case::domain_not_allowed(network("http://other.test/", |p| { open_network(p); p.allowed_domains = vec!["good.test".into()]; }), ToolDenialCode::DomainNotAllowed)]
+#[case::resolved_ip(Refusal { resolver: Arc::new(FixedResolver(std::net::IpAddr::from([10, 0, 0, 1]))), ..network("http://inside.test/", open_network) }, ToolDenialCode::BlockedAddress)]
+#[case::dns_failed(Refusal { resolver: Arc::new(FailingResolver), ..network("http://gone.test/", open_network) }, ToolDenialCode::DnsFailed)]
+#[tokio::test]
+async fn a_policy_denial_records_its_reason_code_on_the_tool_call(
+    #[case] case: Refusal,
+    #[case] code: ToolDenialCode,
+) {
+    let (recorded, wire) = recorded_tool_calls(case).await;
+
+    assert_eq!(recorded, vec![("c1".to_owned(), Some(code))]);
+    assert_eq!(
+        wire[0]["reason_code"],
+        serde_json::to_value(code).expect("code serializes"),
+        "{}",
+        wire[0]
+    );
+}
+
+#[tokio::test]
+async fn an_allowed_tool_call_records_no_reason_code() {
+    let (recorded, wire) =
+        recorded_tool_calls(refusal(echo(ToolEffect::ReadOnly), "EchoTool", json!({}))).await;
+
+    assert_eq!(recorded, vec![("c1".to_owned(), None)]);
+    assert!(wire[0].get("reason_code").is_none(), "{}", wire[0]);
+}
+
+#[tokio::test]
+async fn a_subagent_depth_denial_records_no_reason_code() {
+    // The depth gate has no `ToolDenialCode`, so its feedback carries none.
+    let case = Refusal {
+        policy: |p| p.max_subagent_depth = 0,
+        ..refusal(Arc::new(DottedEchoTool), "subagent_child", json!({}))
+    };
+
+    let (recorded, wire) = recorded_tool_calls(case).await;
+
+    assert_eq!(recorded, vec![("c1".to_owned(), None)]);
+    assert!(wire[0].get("reason_code").is_none(), "{}", wire[0]);
 }
