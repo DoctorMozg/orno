@@ -522,6 +522,26 @@ mod delegation {
         json!(["/work"]), json!(["/work/a", ro_root("/elsewhere")]),
         &["`child`", "/elsewhere", "is not a subdirectory of any parent root"]
     )]
+    #[case::rw_beside_nested_ro(
+        json!(["/work", ro_root("/work/vendor")]), json!(["/work/src"]), &[]
+    )]
+    #[case::ro_in_nested_ro(
+        json!(["/work", ro_root("/work/vendor")]),
+        json!(["/work/src", ro_root("/work/vendor/x")]),
+        &[]
+    )]
+    #[case::rw_under_nested_ro(
+        json!(["/work", ro_root("/work/vendor")]), json!(["/work/vendor/x"]),
+        &["`child`", "`/work/vendor/x`", "`/work/vendor`"]
+    )]
+    #[case::rw_equal_to_nested_ro(
+        json!(["/work", ro_root("/work/vendor")]), json!(["/work/vendor"]),
+        &["`child`", "`/work/vendor`"]
+    )]
+    #[case::rw_containing_nested_ro(
+        json!(["/work", ro_root("/work/vendor")]), json!(["/work"]),
+        &["`child`", "`/work`", "`/work/vendor`"]
+    )]
     fn child_root_modes_compose_down(
         #[case] parent_roots: Value,
         #[case] child_roots: Value,
@@ -737,6 +757,8 @@ mod mcp_references {
 }
 
 mod literal_credentials {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     fn credentials_of(mcp_servers: Value, commands: Value) -> Vec<String> {
@@ -772,6 +794,41 @@ mod literal_credentials {
         assert_eq!(
             found,
             expected.into_iter().map(String::from).collect::<Vec<_>>()
+        );
+    }
+
+    #[rstest]
+    #[case::short_flag("DEBUG", "1", false)]
+    #[case::locale("LANG", "C", false)]
+    #[case::credential_key("API_TOKEN", "bash-env-token-canary-2q8w", true)]
+    #[case::opaque_value("UPSTREAM", "k9Fq2LzP0wXa7RtY", true)]
+    fn bash_env_set_literals_are_classified(
+        #[case] key: &str,
+        #[case] literal: &str,
+        #[case] redacted: bool,
+    ) {
+        let cfg = agent_with(
+            &["Bash"],
+            json!({ "allow_mutations": true, "allow_network": true,
+                    "bash_env": { "set": { key: literal } } }),
+        );
+        let credentials = check(spec(json!({ "a": cfg }), json!({})))
+            .expect("spec is valid")
+            .literal_credentials();
+        let expected: BTreeMap<String, String> = redacted
+            .then(|| {
+                (
+                    format!("agents.a.policy.bash_env.set.{key}"),
+                    literal.to_string(),
+                )
+            })
+            .into_iter()
+            .collect();
+        // Fixed message: the map may hold a credential-shaped literal.
+        assert!(
+            credentials == expected,
+            "`bash_env.set.{key}` must be redacted only when named or shaped like a credential \
+             (expected redacted={redacted})"
         );
     }
 
@@ -839,6 +896,34 @@ mod literal_credentials {
 
 mod credential_env_warnings {
     use super::*;
+
+    const TOKEN_CANARY: &str = "bash-env-warn-canary-8m4v";
+
+    #[test]
+    fn a_bash_env_literal_under_a_credential_key_suggests_a_secret() {
+        let cfg = agent_with(
+            &["Bash"],
+            json!({ "allow_mutations": true, "allow_network": true,
+                    "bash_env": { "set": { "API_TOKEN": TOKEN_CANARY, "DEBUG": "1" } } }),
+        );
+        let warnings: Vec<String> = check(spec(json!({ "a": cfg }), json!({})))
+            .expect("only a warning")
+            .warnings()
+            .into_iter()
+            .filter(|w| w.contains("bash_env"))
+            .map(|w| w.replace(TOKEN_CANARY, "<value>"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("agents.a.policy.bash_env.set.API_TOKEN")
+                && warnings[0].contains(r#"secret("API_TOKEN")"#),
+            "{warnings:?}"
+        );
+        assert!(
+            !warnings[0].contains("<value>"),
+            "the warning echoes the value"
+        );
+    }
 
     #[test]
     fn a_literal_under_a_credential_key_suggests_a_secret() {
@@ -1255,6 +1340,7 @@ mod root_modes {
     #[case::ro_after_rw(json!(["/work", ro_root("/data")]), &[])]
     #[case::ro_first(json!([ro_root("/data"), "/work"]), &["roots[0]", "rw"])]
     #[case::ro_only(json!([ro_root("/data")]), &["roots[0]", "rw"])]
+    #[case::ro_nested_in_rw(json!(["/work", ro_root("/work/vendor")]), &[])]
     #[case::object_without_mode(
         json!(["/work", { "path": "/data" }]), &["agents.a.policy.roots.1"]
     )]
@@ -1297,6 +1383,28 @@ mod root_modes {
             sandbox,
             unconfined_shell,
         );
+        assert_outcome(check(spec(json!({ "a": cfg }), json!({}))), rejected_for);
+    }
+
+    // An `rw` root may hold an `ro` root; the sandbox must not reopen it for writing.
+    #[rstest]
+    #[case::beside_ro(Some(json!({ "rw": ["/work/src"], "network": false })), &[])]
+    #[case::no_rw(Some(json!({ "ro": ["/opt"], "network": false })), &[])]
+    #[case::containing_ro(
+        Some(json!({ "rw": ["/work"], "network": false })), &["`/work`", "`/work/vendor`"]
+    )]
+    #[case::equal_to_ro(
+        Some(json!({ "rw": ["/work/vendor"], "network": false })), &["`/work/vendor`"]
+    )]
+    #[case::under_ro(
+        Some(json!({ "rw": ["/work/vendor/x"], "network": false })),
+        &["`/work/vendor/x`", "`/work/vendor`"]
+    )]
+    fn nested_ro_root_is_closed_to_bash_sandbox_writes(
+        #[case] sandbox: Option<Value>,
+        #[case] rejected_for: &[&str],
+    ) {
+        let cfg = bash_with_roots(json!(["/work", ro_root("/work/vendor")]), sandbox, false);
         assert_outcome(check(spec(json!({ "a": cfg }), json!({}))), rejected_for);
     }
 

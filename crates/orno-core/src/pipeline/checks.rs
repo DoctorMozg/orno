@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::agent::loop_agent::wire_name;
 use crate::agent::output_schema::OutputSchema;
@@ -15,7 +15,7 @@ use crate::tool::{JAILED_BUILTINS, ToolEffect, builtin_effect};
 
 use super::schema::{
     AgentConfig, AgentPolicy, McpAuthConfig, McpDefaults, McpServerConfig, OnHistoryOverflow,
-    RetryPolicy, RootMode,
+    RetryPolicy, Root, RootMode,
 };
 use super::secret::SecretString;
 use super::spec::CommandSpec;
@@ -565,8 +565,24 @@ fn validate_ro_root_bash(
                  because the agent has an `ro` root",
                 path.display()
             ));
+        } else if let Some(ro) = overlapping_ro_root(path, &policy.roots) {
+            errors.push(format!(
+                "agent `{name}` sandbox: `rw` path `{}` overlaps `ro` root `{}`; \
+                 a writable mount there would reopen the root for writing",
+                path.display(),
+                ro.display()
+            ));
         }
     }
+}
+
+/// The first `ro` root that equals, contains, or lies under `path`.
+fn overlapping_ro_root<'a>(path: &Path, roots: &'a [Root]) -> Option<&'a Path> {
+    roots
+        .iter()
+        .filter(|root| root.mode() == RootMode::Ro)
+        .map(Root::path)
+        .find(|ro| path.starts_with(ro) || ro.starts_with(path))
 }
 
 /// `LD_*` / `DYLD_*` let a variable choose the code the dynamic loader injects.
@@ -783,6 +799,13 @@ fn validate_compose_down(
                             "agent `{agent}` cannot delegate to `{child_name}`: subagent `rw` root \
                              `{}` is not a subdirectory of any parent `rw` root",
                             path.display(),
+                        ));
+                    } else if let Some(ro) = overlapping_ro_root(path, &pp.roots) {
+                        errors.push(format!(
+                            "agent `{agent}` cannot delegate to `{child_name}`: subagent `rw` root \
+                             `{}` overlaps parent `ro` root `{}`",
+                            path.display(),
+                            ro.display(),
                         ));
                     }
                 },
