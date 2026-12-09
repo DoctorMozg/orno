@@ -12,7 +12,7 @@ use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::error::{AgentError, RecoverableKind, ToolError};
 use crate::events::{InMemorySink, Redactor};
 use crate::llm::{OrnoChatMessage, ReasoningPart};
-use crate::tool::{ReadHandler, ToolEffect, ToolHandler, ToolInvocation};
+use crate::tool::{GrepHandler, ReadHandler, ToolEffect, ToolHandler, ToolInvocation};
 
 /// Handler whose every call fails with a freshly built error.
 struct FailingTool {
@@ -80,6 +80,8 @@ fn last_tool_result(transport: &RecordingScriptedTransport, request_index: usize
 #[case::timeout(|| recoverable(RecoverableKind::Timeout))]
 #[case::no_match(|| recoverable(RecoverableKind::NoMatch))]
 #[case::mcp_tool_reported(|| recoverable(RecoverableKind::ToolReported))]
+#[case::invalid_input(|| recoverable(RecoverableKind::InvalidInput))]
+#[case::unreachable(|| recoverable(RecoverableKind::Unreachable))]
 #[tokio::test]
 async fn recoverable_tool_error_is_fed_back_and_the_loop_continues(
     #[case] make_error: fn() -> ToolError,
@@ -107,7 +109,6 @@ async fn recoverable_tool_error_is_fed_back_and_the_loop_continues(
 
 #[rstest]
 #[case::denied(|| ToolError::Denied { code: crate::events::ToolDenialCode::OutsideRoots, reason: "outside root".into() })]
-#[case::state_too_large(|| ToolError::StateTooLarge { name: "FailingTool".into(), bytes: 9, cap: 1 })]
 #[case::internal_invocation(|| ToolError::Invocation {
     name: "FailingTool".into(),
     source: Box::new(std::io::Error::other("bug")),
@@ -159,6 +160,36 @@ async fn read_of_missing_file_returns_error_result_and_loop_reaches_final_answer
         fed_back.starts_with("error: ") && fed_back.contains("nope.txt"),
         "{fed_back}",
     );
+}
+
+#[tokio::test]
+async fn bad_grep_regex_is_fed_back_without_spending_a_parse_retry() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("a.txt"), "needle here\n").unwrap();
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_calls_response(&[("c1", "Grep", json!({ "pattern": "(" }))]),
+        tool_calls_response(&[("c2", "Grep", json!({ "pattern": "needle" }))]),
+        text_response("found it"),
+    ]));
+    let agent = agent_with(transport.clone(), vec![Arc::new(GrepHandler)]);
+    let mut req = request();
+    req.policy.max_iterations = 4;
+    req.policy.max_parse_retries = 0;
+    req.policy.roots = vec![tmp.path().to_path_buf()];
+    req.allowed_tools = vec!["Grep".into()];
+
+    let out = agent
+        .run("run_test", "n", req)
+        .await
+        .expect("an invalid regex is recoverable even with no parse retries");
+
+    assert_eq!(out.content, "found it");
+    let fed_back = last_tool_result(&transport, 1);
+    assert!(
+        fed_back.starts_with("error: ") && fed_back.contains("invalid regex"),
+        "{fed_back}"
+    );
+    assert!(last_tool_result(&transport, 2).contains("a.txt:1:needle here"));
 }
 
 #[tokio::test]

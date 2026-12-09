@@ -11,7 +11,8 @@ use serde_json::Value;
 use tracing::instrument;
 
 use super::net_guard::{
-    DomainRules, DomainVerdict, GuardedDns, SystemResolver, is_blocked_ip, literal_ip,
+    BlockedAddresses, DomainRules, DomainVerdict, GuardedDns, SystemResolver, is_blocked_ip,
+    literal_ip,
 };
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::{RecoverableKind, ToolError};
@@ -262,9 +263,10 @@ impl ToolHandler for WebFetchHandler {
         }
         let request_timeout = timeout_secs.map_or(self.default_timeout, Duration::from_secs);
 
-        let mut current_url = reqwest::Url::parse(&url).map_err(|e| ToolError::Invocation {
+        let mut current_url = reqwest::Url::parse(&url).map_err(|e| ToolError::Recoverable {
             name: "WebFetch".to_string(),
-            source: Box::new(e),
+            kind: RecoverableKind::Unreachable,
+            message: format!("`{url}` is not a valid URL: {e}"),
         })?;
         Self::check_url(&current_url, inv.domains)?;
 
@@ -283,11 +285,10 @@ impl ToolHandler for WebFetchHandler {
             }
 
             if hops >= MAX_REDIRECTS {
-                return Err(ToolError::Invocation {
+                return Err(ToolError::Recoverable {
                     name: "WebFetch".to_string(),
-                    source: Box::new(std::io::Error::other(format!(
-                        "too many redirects (>{MAX_REDIRECTS})"
-                    ))),
+                    kind: RecoverableKind::Unreachable,
+                    message: format!("too many redirects (>{MAX_REDIRECTS})"),
                 });
             }
 
@@ -377,8 +378,8 @@ impl ToolHandler for WebFetchHandler {
     }
 }
 
-/// A request timeout is something the model can retry with a longer
-/// `timeout_secs`; every other transport failure stays terminal.
+/// A timeout or an unreachable host is something the model can react to;
+/// the DNS guard's SSRF refusal and every other transport failure stay terminal.
 fn request_failure(err: reqwest::Error) -> ToolError {
     if err.is_timeout() {
         return ToolError::Recoverable {
@@ -387,10 +388,40 @@ fn request_failure(err: reqwest::Error) -> ToolError {
             message: format!("request timed out: {err}"),
         };
     }
+    if err.is_connect() && !refused_by_dns_guard(&err) {
+        return ToolError::Recoverable {
+            name: "WebFetch".to_string(),
+            kind: RecoverableKind::Unreachable,
+            message: format!("host unreachable: {}", describe_causes(&err)),
+        };
+    }
     ToolError::Invocation {
         name: "WebFetch".to_string(),
         source: Box::new(err),
     }
+}
+
+fn refused_by_dns_guard(err: &reqwest::Error) -> bool {
+    let mut cause = std::error::Error::source(err);
+    while let Some(c) = cause {
+        if c.is::<BlockedAddresses>() {
+            return true;
+        }
+        cause = c.source();
+    }
+    false
+}
+
+/// The causes on one line, without reqwest's top-level text that repeats the
+/// URL (which may carry userinfo); it also hides whether DNS, TCP or TLS failed.
+fn describe_causes(err: &reqwest::Error) -> String {
+    let mut causes = Vec::new();
+    let mut cause = std::error::Error::source(err);
+    while let Some(c) = cause {
+        causes.push(c.to_string());
+        cause = c.source();
+    }
+    causes.join(": ")
 }
 
 #[cfg(test)]
@@ -498,7 +529,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_url_returns_invocation_error() {
+    async fn invalid_url_is_recoverable_unreachable() {
         let handler = WebFetchHandler::default();
         let err = handler
             .invoke(
@@ -508,8 +539,11 @@ mod tests {
             .await
             .unwrap_err();
         match err {
-            ToolError::Invocation { name, .. } => assert_eq!(name, "WebFetch"),
-            other => panic!("expected Invocation, got {other:?}"),
+            ToolError::Recoverable { name, kind, .. } => {
+                assert_eq!(name, "WebFetch");
+                assert_eq!(kind, RecoverableKind::Unreachable);
+            },
+            other => panic!("expected Recoverable, got {other:?}"),
         }
     }
 
@@ -550,7 +584,13 @@ mod tests {
             .await
             .expect_err("a malformed URL still fails");
         assert!(
-            matches!(err, ToolError::Invocation { .. }),
+            matches!(
+                err,
+                ToolError::Recoverable {
+                    kind: RecoverableKind::Unreachable,
+                    ..
+                }
+            ),
             "a boundary timeout must pass validation and fail on the URL, got {err:?}",
         );
     }
@@ -1163,10 +1203,72 @@ mod tests {
             .await
             .expect_err("a redirect loop must not return Ok");
 
-        let msg = failure_message(err);
-        assert!(msg.contains("too many redirects"), "got: {msg}");
+        match err {
+            ToolError::Recoverable { kind, message, .. } => {
+                assert_eq!(kind, RecoverableKind::Unreachable);
+                assert!(message.contains("too many redirects"), "got: {message}");
+            },
+            other => panic!("expected Recoverable, got {other:?}"),
+        }
         let requests = server.received_requests().await.expect("recording is on");
         assert_eq!(requests.len(), MAX_REDIRECTS + 1);
+    }
+
+    #[tokio::test]
+    async fn connection_refused_is_recoverable_unreachable() {
+        // Bind then drop to get a port nothing listens on.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let url = format!("http://refused.test:{port}/");
+
+        let err = loopback_handler()
+            .invoke(
+                ToolInvocation::for_test("call-refused"),
+                json!({ "url": url }),
+            )
+            .await
+            .expect_err("nothing listens on the port");
+
+        assert!(
+            matches!(
+                err,
+                ToolError::Recoverable {
+                    kind: RecoverableKind::Unreachable,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dns_failure_is_recoverable_unreachable() {
+        #[derive(Debug)]
+        struct NoSuchHost;
+        #[async_trait]
+        impl HostResolver for NoSuchHost {
+            async fn resolve(&self, _host: &str) -> std::io::Result<Vec<IpAddr>> {
+                Err(std::io::Error::other("no such host"))
+            }
+        }
+
+        let err = WebFetchHandler::for_test(Arc::new(NoSuchHost))
+            .invoke(
+                ToolInvocation::for_test("call-dns"),
+                json!({ "url": "http://nowhere.test/" }),
+            )
+            .await
+            .expect_err("DNS failure must not return Ok");
+
+        match err {
+            ToolError::Recoverable { kind, message, .. } => {
+                assert_eq!(kind, RecoverableKind::Unreachable);
+                assert!(message.contains("no such host"), "{message}");
+            },
+            other => panic!("expected Recoverable, got {other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@
 //! only (no dotted paths), whole-value replacement. A second call with
 //! the same key overwrites the prior value wholesale — no merge. The
 //! whole `state` tree is re-serialized after every write and compared
-//! against [`ToolError::StateTooLarge`]'s cap; oversize writes are
+//! against `max_bytes`; oversize writes are
 //! rolled back before the lock is released so the previous state
 //! survives intact.
 
@@ -153,11 +153,13 @@ impl ToolHandler for SetStateHandler {
                     },
                 }
             }
-            return Err(ToolError::StateTooLarge {
-                name: TOOL_NAME.to_string(),
-                bytes: serialized_len,
-                cap: self.max_bytes,
-            });
+            return Err(ToolError::invalid_input(
+                TOOL_NAME,
+                format!(
+                    "write rejected: state size {serialized_len} exceeds cap {}",
+                    self.max_bytes,
+                ),
+            ));
         }
 
         drop(guard);
@@ -178,25 +180,22 @@ impl ToolHandler for SetStateHandler {
 fn validate_key(k: &str) -> Result<(), ToolError> {
     let mut chars = k.chars();
     let Some(first) = chars.next() else {
-        return Err(ToolError::InvalidArgs {
-            name: TOOL_NAME.to_string(),
-            message: "key must be non-empty".to_string(),
-        });
+        return Err(ToolError::invalid_input(TOOL_NAME, "key must be non-empty"));
     };
     if !(first.is_ascii_alphabetic() || first == '_') {
-        return Err(ToolError::InvalidArgs {
-            name: TOOL_NAME.to_string(),
-            message: format!("key must start with an ASCII letter or underscore, got `{first}`"),
-        });
+        return Err(ToolError::invalid_input(
+            TOOL_NAME,
+            format!("key must start with an ASCII letter or underscore, got `{first}`"),
+        ));
     }
     for c in chars {
         if !(c.is_ascii_alphanumeric() || c == '_') {
-            return Err(ToolError::InvalidArgs {
-                name: TOOL_NAME.to_string(),
-                message: format!(
+            return Err(ToolError::invalid_input(
+                TOOL_NAME,
+                format!(
                     "key `{k}` has invalid character `{c}` — only [A-Za-z0-9_] allowed, no dots"
                 ),
-            });
+            ));
         }
     }
     Ok(())
@@ -217,6 +216,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::error::RecoverableKind;
     use crate::tool::StateHandle;
     use crate::tool::net_guard::DomainRules;
 
@@ -307,57 +307,38 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::dotted("plan.status")]
+    #[case::empty("")]
+    #[case::digit_leading("1plan")]
     #[tokio::test]
-    async fn dotted_key_is_invalid_args() {
+    async fn invalid_key_is_recoverable_invalid_input(#[case] key: &str) {
         let buf = empty_buffer();
         let h = handler(Redactor::default(), 1024);
 
         let err = h
             .invoke(
                 invocation_with(&buf, "c1"),
-                json!({ "key": "plan.status", "value": "ready" }),
+                json!({ "key": key, "value": "ready" }),
             )
             .await
             .unwrap_err();
         match err {
-            ToolError::InvalidArgs { name, message } => {
+            ToolError::Recoverable {
+                name,
+                kind,
+                message,
+            } => {
                 assert_eq!(name, TOOL_NAME);
-                assert!(message.contains('.') || message.contains("invalid"));
+                assert_eq!(kind, RecoverableKind::InvalidInput);
+                assert!(message.contains("key"), "{message}");
             },
-            other => panic!("expected InvalidArgs, got {other:?}"),
+            other => panic!("expected Recoverable, got {other:?}"),
         }
         assert!(
             buf.lock().unwrap().as_object().unwrap().is_empty(),
             "invalid key must not mutate state"
         );
-    }
-
-    #[tokio::test]
-    async fn empty_key_is_invalid_args() {
-        let buf = empty_buffer();
-        let h = handler(Redactor::default(), 1024);
-        let err = h
-            .invoke(
-                invocation_with(&buf, "c1"),
-                json!({ "key": "", "value": 1 }),
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(err, ToolError::InvalidArgs { .. }));
-    }
-
-    #[tokio::test]
-    async fn digit_leading_key_is_invalid_args() {
-        let buf = empty_buffer();
-        let h = handler(Redactor::default(), 1024);
-        let err = h
-            .invoke(
-                invocation_with(&buf, "c1"),
-                json!({ "key": "1plan", "value": 1 }),
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(err, ToolError::InvalidArgs { .. }));
     }
 
     #[tokio::test]
@@ -389,7 +370,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversize_payload_rejected_and_rolled_back() {
+    async fn oversize_payload_is_recoverable_and_rolled_back() {
         let buf = empty_buffer();
         // Seed with an acceptable value so rollback has something to restore.
         let h = handler(Redactor::default(), 64);
@@ -409,12 +390,19 @@ mod tests {
             .await
             .unwrap_err();
         match err {
-            ToolError::StateTooLarge { name, bytes, cap } => {
+            ToolError::Recoverable {
+                name,
+                kind,
+                message,
+            } => {
                 assert_eq!(name, TOOL_NAME);
-                assert!(bytes > cap, "bytes {bytes} must exceed cap {cap}");
-                assert_eq!(cap, 64);
+                assert_eq!(kind, RecoverableKind::InvalidInput);
+                assert!(
+                    message.contains("exceeds cap 64") && message.contains("state size"),
+                    "{message}"
+                );
             },
-            other => panic!("expected StateTooLarge, got {other:?}"),
+            other => panic!("expected Recoverable, got {other:?}"),
         }
 
         // Rollback: `plan` still holds the pre-write value.

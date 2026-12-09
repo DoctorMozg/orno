@@ -188,19 +188,25 @@ fn invalid_args(message: String) -> ToolError {
     }
 }
 
+fn invalid_input(message: String) -> ToolError {
+    ToolError::invalid_input("Grep", message)
+}
+
 fn compile_regex(pattern: &str, case_insensitive: bool) -> Result<Regex, ToolError> {
     if pattern.is_empty() {
-        return Err(invalid_args("`pattern` must not be empty".to_string()));
+        return Err(invalid_input("`pattern` must not be empty".to_string()));
     }
     RegexBuilder::new(pattern)
         .case_insensitive(case_insensitive)
         .build()
-        .map_err(|e| invalid_args(format!("invalid regex `{pattern}`: {e}")))
+        .map_err(|e| invalid_input(format!("invalid regex `{pattern}`: {e}")))
 }
 
 fn effective_limit(requested: Option<u32>) -> Result<usize, ToolError> {
     match requested {
-        Some(0) => Err(invalid_args("`max_results` must be at least 1".to_string())),
+        Some(0) => Err(invalid_input(
+            "`max_results` must be at least 1".to_string(),
+        )),
         Some(n) => Ok(n.min(HARD_MAX_RESULTS) as usize),
         None => Ok(DEFAULT_MAX_RESULTS as usize),
     }
@@ -567,8 +573,31 @@ mod tests {
     #[case::empty_pattern(json!({"pattern": ""}), "must not be empty")]
     #[case::zero_limit(json!({"pattern": "a", "max_results": 0}), "at least 1")]
     #[case::bad_glob(json!({"pattern": "a", "glob": "[z-a"}), "invalid glob")]
+    #[tokio::test]
+    async fn unusable_values_are_recoverable_invalid_input(
+        tree: TempDir,
+        #[case] args: Value,
+        #[case] needle: &str,
+    ) {
+        let err = grep(&roots_of(&[&tree]), args).await.unwrap_err();
+        match err {
+            ToolError::Recoverable {
+                name,
+                kind,
+                message,
+            } => {
+                assert_eq!(name, "Grep");
+                assert_eq!(kind, RecoverableKind::InvalidInput);
+                assert!(message.contains(needle), "{message}");
+            },
+            other => panic!("expected Recoverable, got {other:?}"),
+        }
+    }
+
+    #[rstest]
     #[case::missing_pattern(json!({}), "pattern")]
     #[case::unknown_field(json!({"pattern": "a", "nope": 1}), "nope")]
+    #[case::negative_limit(json!({"pattern": "a", "max_results": -1}), "invalid value")]
     #[tokio::test]
     async fn malformed_arguments_are_invalid_args(
         tree: TempDir,

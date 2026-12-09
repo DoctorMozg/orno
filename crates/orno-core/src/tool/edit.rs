@@ -58,6 +58,19 @@ impl ToolHandler for EditHandler {
             message: e.to_string(),
         })?;
 
+        if old_string.is_empty() {
+            return Err(ToolError::invalid_input(
+                "Edit",
+                "old_string must not be empty",
+            ));
+        }
+        if old_string == new_string {
+            return Err(ToolError::invalid_input(
+                "Edit",
+                "old_string and new_string are identical, so the edit would change nothing",
+            ));
+        }
+
         let target = jail_mutation_target(&inv, &path).await?;
         let target_name = target.display().to_string();
         run_blocking("Edit", move || {
@@ -263,6 +276,44 @@ mod tests {
                 "`{field}` must be required: {required:?}"
             );
         }
+    }
+
+    #[rstest::rstest]
+    #[case::empty_old_string("", "x")]
+    #[case::identical_strings("same", "same")]
+    #[tokio::test]
+    async fn pointless_edit_is_recoverable_invalid_input(
+        #[case] old_string: &str,
+        #[case] new_string: &str,
+    ) {
+        let tmp = TempDir::new().expect("create tempdir");
+        let path = tmp.path().join("doc.txt");
+        std::fs::write(&path, "same text").expect("seed file");
+        let roots = vec![tmp.path().to_path_buf()];
+
+        let err = EditHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({
+                    "path": path.to_str().unwrap(),
+                    "old_string": old_string,
+                    "new_string": new_string,
+                }),
+            )
+            .await
+            .expect_err("a no-op edit must be rejected");
+
+        assert!(
+            matches!(
+                err,
+                ToolError::Recoverable {
+                    kind: RecoverableKind::InvalidInput,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "same text");
     }
 
     #[tokio::test]

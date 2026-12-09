@@ -451,6 +451,13 @@ pub struct McpStartupTimeout {
     pub limit: &'static str,
 }
 
+/// The `CallFailed` source when a `tools/call` ran past `call_timeout_secs`.
+#[derive(Debug, Error)]
+#[error("call_tool timed out after {limit_secs}s; raise `call_timeout_secs` on this server")]
+pub struct McpCallTimeout {
+    pub limit_secs: u64,
+}
+
 /// The `HandshakeFailed` source when `OAuth` setup for an http MCP server
 /// failed. `detail` never carries the client secret or private key.
 #[derive(Debug, Error)]
@@ -477,6 +484,11 @@ pub enum RecoverableKind {
     NoMatch,
     /// An external tool ran and reported a failure (MCP `isError: true`).
     ToolReported,
+    /// The arguments parsed but name a value the tool cannot use (bad regex,
+    /// out-of-range limit, invalid key). Does not count against `max_parse_retries`.
+    InvalidInput,
+    /// A remote host could not be reached (DNS, connect, TLS, redirect limit).
+    Unreachable,
 }
 
 impl std::fmt::Display for RecoverableKind {
@@ -487,6 +499,8 @@ impl std::fmt::Display for RecoverableKind {
             Self::Timeout => "timeout",
             Self::NoMatch => "no_match",
             Self::ToolReported => "tool_reported",
+            Self::InvalidInput => "invalid_input",
+            Self::Unreachable => "unreachable",
         })
     }
 }
@@ -527,18 +541,6 @@ pub enum ToolError {
     #[error("tool `{name}` arguments invalid: {message}")]
     InvalidArgs { name: String, message: String },
 
-    /// A `SetState` call would push the serialized size of
-    /// the call's `state` past `RunnerConfig.max_output_bytes`. The
-    /// write is rejected and the previous state is left intact. The cap
-    /// is shared with stderr tails and API body excerpts so one knob
-    /// governs every wire-emitted value.
-    #[error("tool `{name}` write rejected: state size {bytes} exceeds cap {cap}")]
-    StateTooLarge {
-        name: String,
-        bytes: usize,
-        cap: usize,
-    },
-
     /// The caller declared a feature this handler does not implement yet.
     #[error("tool `{name}` not implemented yet: {feature}")]
     NotImplemented { name: String, feature: String },
@@ -557,11 +559,22 @@ pub enum ToolError {
 
 impl ToolError {
     /// True when the agent loop should show the failure to the model and
-    /// continue. Jail and policy violations, oversize state and internal
-    /// invocation failures stay terminal.
+    /// continue. Jail and policy violations and internal invocation
+    /// failures stay terminal.
     #[must_use]
     pub fn is_recoverable(&self) -> bool {
         matches!(self, Self::Recoverable { .. } | Self::NotImplemented { .. })
+    }
+
+    /// A recoverable `InvalidInput` failure: the arguments parsed but the
+    /// model has to change a value.
+    #[must_use]
+    pub fn invalid_input(name: &str, message: impl Into<String>) -> Self {
+        Self::Recoverable {
+            name: name.to_string(),
+            kind: RecoverableKind::InvalidInput,
+            message: message.into(),
+        }
     }
 
     /// Wrap an I/O failure, classifying the kinds the model can fix by
@@ -585,5 +598,39 @@ impl ToolError {
                 source: Box::new(err),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::not_found(RecoverableKind::NotFound, "not_found")]
+    #[case::invalid_data(RecoverableKind::InvalidData, "invalid_data")]
+    #[case::timeout(RecoverableKind::Timeout, "timeout")]
+    #[case::no_match(RecoverableKind::NoMatch, "no_match")]
+    #[case::tool_reported(RecoverableKind::ToolReported, "tool_reported")]
+    #[case::invalid_input(RecoverableKind::InvalidInput, "invalid_input")]
+    #[case::unreachable(RecoverableKind::Unreachable, "unreachable")]
+    fn recoverable_kind_display_and_serde_share_the_wire_name(
+        #[case] kind: RecoverableKind,
+        #[case] wire: &str,
+    ) {
+        assert_eq!(kind.to_string(), wire);
+        assert_eq!(serde_json::to_value(kind).unwrap(), wire);
+    }
+
+    #[test]
+    fn invalid_input_helper_builds_a_recoverable_error() {
+        let err = ToolError::invalid_input("Grep", "bad regex");
+        assert!(err.is_recoverable());
+        assert!(matches!(
+            err,
+            ToolError::Recoverable { kind: RecoverableKind::InvalidInput, ref name, ref message }
+                if name == "Grep" && message == "bad regex"
+        ));
     }
 }

@@ -50,9 +50,8 @@ impl PathMatcher {
         let glob: Glob = GlobBuilder::new(pattern)
             .literal_separator(true)
             .build()
-            .map_err(|e| ToolError::InvalidArgs {
-                name: tool.to_string(),
-                message: format!("invalid glob `{pattern}`: {e}"),
+            .map_err(|e| {
+                ToolError::invalid_input(tool, format!("invalid glob `{pattern}`: {e}"))
             })?;
         Ok(Self {
             matcher: glob.compile_matcher(),

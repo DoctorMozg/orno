@@ -18,7 +18,7 @@ use serde_json::{Deserializer, Value};
 use tracing::instrument;
 
 use super::{ToolEffect, ToolHandler, ToolInvocation};
-use crate::error::{McpError, RecoverableKind, ToolError};
+use crate::error::{McpCallTimeout, McpError, RecoverableKind, ToolError};
 use crate::events::redactor::Keep;
 use crate::events::{Event, EventSink, Redactor};
 use crate::execution::render_error_chain;
@@ -296,6 +296,23 @@ impl McpToolHandler {
             sink,
         }
     }
+}
+
+/// JSON-RPC "invalid params": the server rejected the arguments themselves.
+const JSONRPC_INVALID_PARAMS: i32 = -32602;
+
+/// The failures of a `tools/call` the model can react to: a call timeout, or
+/// a server that rejected the arguments.
+fn recoverable_call_kind(error: &McpError) -> Option<RecoverableKind> {
+    let McpError::CallFailed { source, .. } = error else {
+        return None;
+    };
+    if source.is::<McpCallTimeout>() {
+        return Some(RecoverableKind::Timeout);
+    }
+    protocol_error(source.as_ref())
+        .filter(|rejection| rejection.code == JSONRPC_INVALID_PARAMS)
+        .map(|_| RecoverableKind::InvalidInput)
 }
 
 /// Validate the JSON documents in rewritten or bounded MCP feedback.
@@ -602,6 +619,8 @@ impl ToolHandler for McpToolHandler {
                 }
             },
             Err(mut error) => {
+                // Classified before protection, which replaces the typed sources.
+                let recoverable = recoverable_call_kind(&error);
                 let reason = if let Some(middleware) = pii {
                     match self.protect_error(&mut error, middleware) {
                         Ok(reason) => reason,
@@ -614,6 +633,19 @@ impl ToolHandler for McpToolHandler {
                     error.to_string()
                 };
                 self.record_completion(&inv, false, &reason).await;
+                if let Some(kind) = recoverable {
+                    // Under privacy the reason already carries the protected chain.
+                    let message = if pii.is_some() {
+                        reason
+                    } else {
+                        render_error_chain(&error)
+                    };
+                    return Err(ToolError::Recoverable {
+                        name: self.config.tool_name.clone(),
+                        kind,
+                        message,
+                    });
+                }
                 Err(ToolError::Invocation {
                     name: self.config.tool_name.clone(),
                     source: Box::new(error),
@@ -892,6 +924,107 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Client whose every call fails with the error `make_source` builds.
+    struct FailingCallClient {
+        make_source: fn() -> Box<dyn std::error::Error + Send + Sync>,
+    }
+
+    impl std::fmt::Debug for FailingCallClient {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FailingCallClient").finish()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl McpClient for FailingCallClient {
+        fn server_name(&self) -> &str {
+            "fs"
+        }
+        async fn initialize(&mut self) -> Result<Vec<McpTool>, McpError> {
+            Ok(vec![])
+        }
+        async fn call_tool(
+            &self,
+            _tool: &str,
+            _args: Value,
+        ) -> Result<McpToolCallResult, McpError> {
+            Err(McpError::CallFailed {
+                server: "fs".to_string(),
+                tool: "read_file".to_string(),
+                source: (self.make_source)(),
+            })
+        }
+        async fn shutdown(&mut self) -> Result<(), McpError> {
+            Ok(())
+        }
+    }
+
+    fn call_timeout_source() -> Box<dyn std::error::Error + Send + Sync> {
+        Box::new(McpCallTimeout { limit_secs: 3 })
+    }
+
+    fn plain_source() -> Box<dyn std::error::Error + Send + Sync> {
+        Box::new(std::io::Error::other("connection refused"))
+    }
+
+    fn invalid_params_source() -> Box<dyn std::error::Error + Send + Sync> {
+        rpc_error(-32602)
+    }
+
+    fn internal_error_source() -> Box<dyn std::error::Error + Send + Sync> {
+        rpc_error(-32603)
+    }
+
+    fn rpc_error(code: i32) -> Box<dyn std::error::Error + Send + Sync> {
+        Box::new(rmcp::ServiceError::McpError(rmcp::model::ErrorData::new(
+            rmcp::model::ErrorCode(code),
+            "bad arguments",
+            None,
+        )))
+    }
+
+    #[rstest::rstest]
+    #[case::timeout(call_timeout_source, RecoverableKind::Timeout, "timed out after 3s")]
+    #[case::invalid_params(invalid_params_source, RecoverableKind::InvalidInput, "bad arguments")]
+    #[tokio::test]
+    async fn call_failures_the_model_can_fix_are_recoverable(
+        #[case] make_source: fn() -> Box<dyn std::error::Error + Send + Sync>,
+        #[case] expected: RecoverableKind,
+        #[case] needle: &str,
+    ) {
+        let (handler, _sink) = make_handler(Arc::new(FailingCallClient { make_source }));
+
+        let err = handler
+            .invoke(ToolInvocation::for_test("call-r"), json!({}))
+            .await
+            .unwrap_err();
+
+        match err {
+            ToolError::Recoverable { kind, message, .. } => {
+                assert_eq!(kind, expected);
+                assert!(message.contains(needle), "{message}");
+            },
+            other => panic!("expected Recoverable, got {other:?}"),
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::internal_error(internal_error_source)]
+    #[case::plain_failure(plain_source)]
+    #[tokio::test]
+    async fn other_call_failures_stay_invocation_errors(
+        #[case] make_source: fn() -> Box<dyn std::error::Error + Send + Sync>,
+    ) {
+        let (handler, _sink) = make_handler(Arc::new(FailingCallClient { make_source }));
+
+        let err = handler
+            .invoke(ToolInvocation::for_test("call-i"), json!({}))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, ToolError::Invocation { .. }), "got {err:?}");
     }
 
     #[tokio::test]

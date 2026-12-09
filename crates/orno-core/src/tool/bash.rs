@@ -191,15 +191,12 @@ impl BashHandler {
         if let Some(secs) = timeout_secs
             && !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&secs)
         {
-            return Err(ToolError::Invocation {
-                name: "Bash".to_string(),
-                source: Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "timeout_secs must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS}",
-                    ),
-                )),
-            });
+            return Err(ToolError::invalid_input(
+                "Bash",
+                format!(
+                    "timeout_secs must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS}, got {secs}",
+                ),
+            ));
         }
         let timeout_secs = timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS);
 
@@ -275,7 +272,17 @@ async fn bash_workdir(
                  no jail boundary is configured for this agent"
             .to_string(),
     })?;
-    jail_path(std::slice::from_ref(root), dir).await.map(Some)
+    let resolved = jail_path(std::slice::from_ref(root), dir).await?;
+    // Checked before spawn so a typo is a fixable error, not a spawn failure.
+    match tokio::fs::metadata(&resolved).await {
+        Ok(meta) if meta.is_dir() => Ok(Some(resolved)),
+        Ok(_) => Err(ToolError::Recoverable {
+            name: "Bash".to_string(),
+            kind: RecoverableKind::NotFound,
+            message: format!("cwd {} is not a directory", resolved.display()),
+        }),
+        Err(e) => Err(ToolError::from_io("Bash", &format!("cwd {dir}"), e)),
+    }
 }
 
 pub(crate) struct BashCapture {
@@ -784,6 +791,58 @@ mod tests {
             .expect_err("cwd escaping the root must be refused");
 
         assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
+    }
+
+    #[rstest::rstest]
+    #[case::zero(0)]
+    #[case::over_max(601)]
+    #[tokio::test]
+    async fn timeout_secs_out_of_range_is_recoverable_invalid_input(#[case] secs: u64) {
+        let err = BashHandler::default()
+            .invoke(
+                ToolInvocation::for_test("call-1"),
+                json!({ "command": "true", "timeout_secs": secs }),
+            )
+            .await
+            .expect_err("out-of-range timeout must be rejected");
+
+        match err {
+            ToolError::Recoverable { kind, message, .. } => {
+                assert_eq!(kind, RecoverableKind::InvalidInput);
+                assert!(message.contains(&secs.to_string()), "{message}");
+            },
+            other => panic!("expected Recoverable, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::missing_dir("no-such-dir")]
+    #[case::regular_file("a-file.txt")]
+    #[tokio::test]
+    async fn unusable_cwd_is_recoverable_not_found(#[case] cwd: &str) {
+        let root = TempDir::new().expect("create root");
+        std::fs::write(root.path().join("a-file.txt"), "x").expect("seed file");
+        let roots = vec![root.path().to_path_buf()];
+
+        let err = BashHandler::default()
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "command": "pwd", "cwd": cwd }),
+            )
+            .await
+            .expect_err("cwd must be checked before spawn");
+
+        assert!(
+            matches!(
+                err,
+                ToolError::Recoverable {
+                    kind: RecoverableKind::NotFound,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
     }
 
     #[cfg(unix)]

@@ -150,9 +150,8 @@ A failing `ToolHandler::invoke` call returns one of these. `ToolError::is_recove
 | --------------- | ------------------------------------------------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `Recoverable`   | `name: String`, `kind: RecoverableKind`, `message: String`          | yes         | The tool ran and failed in a way the model can act on. `kind` is listed below.                                                                     |
 | `NotImplemented`| `name: String`, `feature: String`                                   | yes         | The tool declared a feature its handler does not implement yet. Reported to the model as `error: tool ... not yet implemented: ...`.               |
-| `Invocation`    | `name: String`, `#[source] Box<dyn Error + Send + Sync>`            | no          | The underlying I/O or API call failed in a way the model cannot fix (spawn failure, WebFetch URL, redirect or address denial, Bash `cwd` outside the root, MCP transport error). |
-| `InvalidArgs`   | `name: String`, `message: String`                                   | no          | The argument JSON did not match the tool's schema. The first `max_parse_retries` of these in an agent run are fed back to the model, and the next one terminates with `AgentError::ParseFailed`. With the default of 0 it becomes `ParseFailed` at once. |
-| `StateTooLarge` | `name: String`, `bytes: usize`, `cap: usize`                        | no          | A `SetState` write would push the call's `state` past `--stderr-tail-bytes`. The write is rejected and the previous state is kept.     |
+| `Invocation`    | `name: String`, `#[source] Box<dyn Error + Send + Sync>`            | no          | The underlying I/O or API call failed in a way the model cannot fix (spawn failure, WebFetch address denial, a bad redirect `Location` or a failure while reading the body, MCP transport error). |
+| `InvalidArgs`   | `name: String`, `message: String`                                   | no          | The argument JSON could not be deserialized into the tool's arguments: malformed JSON, a missing or unknown field, a wrong type or a negative number. The first `max_parse_retries` of these in an agent run are fed back to the model, and the next one terminates with `AgentError::ParseFailed`. With the default of 0 it becomes `ParseFailed` at once. |
 | `Denied`        | `code: ToolDenialCode`, `reason: String`                            | no          | A runtime safety check inside the handler refused the call: a path escaping `roots`, a symlink, empty `roots` for Read/Write/Edit/Grep/Glob, Bash `cwd` without `roots`, a sandbox that cannot start, a `WebFetch` URL or redirect target, a rendered subagent root outside the parent's roots. `code` becomes the event's [`reason_code`](events.md#tool_denied). Distinct from the effect-class gate, which feeds a `denied: ...` result back to the model and never terminates. |
 
 ### `RecoverableKind`
@@ -161,11 +160,13 @@ Serialized as snake_case. A recording stores it, so a replayed recoverable failu
 
 | Kind            | Raised by                                                                                       |
 | --------------- | ----------------------------------------------------------------------------------------------- |
-| `not_found`     | A path the model named does not exist (`Read`, `Edit`).                                         |
+| `not_found`     | A path the model named does not exist (`Read`, `Edit`), or a `Bash` `cwd` that is missing or not a directory. |
 | `invalid_data`  | A file exists but its content cannot be used as asked.                                          |
-| `timeout`       | `Bash` hit its `timeout_secs` (the message includes partial output) or `WebFetch` timed out.    |
+| `timeout`       | `Bash` hit its `timeout_secs` (the message includes partial output), `WebFetch` timed out or an MCP `tools/call` ran past `call_timeout_secs`. |
 | `no_match`      | `Edit`'s `old_string` matched zero or several places.                                           |
 | `tool_reported` | An MCP tool returned `isError: true`.                                                           |
+| `invalid_input` | The arguments parsed but name a value the tool cannot use. The model fixes the value and retries, and the call does not count against `max_parse_retries`. Raised by `Grep` (invalid regex or glob, empty pattern, `max_results: 0`), `Glob` (invalid pattern), `Read` (`offset` or `limit` of 0), `Bash` (`timeout_secs` outside 1 to 600), `Edit` (empty `old_string`, or `old_string` equal to `new_string`), `SetState` (invalid key, or a write that would push the state past `--stderr-tail-bytes`, in which case the write is rolled back) and an MCP server that answers JSON-RPC `-32602`. |
+| `unreachable`   | `WebFetch` could not reach the host: bad URL, DNS, connect or TLS failure, or too many redirects. A host that resolves only to blocked addresses stays a terminal `Invocation` error. |
 
 ## `McpError`
 
@@ -175,7 +176,7 @@ The MCP client returns these.
 | ---------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | `SpawnFailed`          | `server: String`, `#[source] Box<dyn Error + Send + Sync>`          | The MCP server subprocess failed to start (stdio transport).                                                           |
 | `HandshakeFailed`      | `server: String`, `#[source] Box<dyn Error + Send + Sync>`          | The `initialize` + `tools/list` handshake failed (for HTTP: bad URL, headers or auth. For stdio: process exited mid-handshake). |
-| `CallFailed`           | `server: String`, `tool: String`, `#[source] Box<dyn Error + Send + Sync>` | A `tools/call` request failed at the transport level: connection drop, or no reply within `call_timeout_secs`. |
+| `CallFailed`           | `server: String`, `tool: String`, `#[source] Box<dyn Error + Send + Sync>` | A `tools/call` request failed at the transport level: connection drop, or no reply within `call_timeout_secs`. A timeout and a JSON-RPC `-32602` reply reach the model as recoverable `timeout` and `invalid_input` errors; other failures terminate the node. |
 | `ToolError`            | `server: String`, `tool: String`, `message: String`                 | The server reported `isError: true`. The agent loop surfaces it to the model as `RecoverableKind::ToolReported`.       |
 
 ## See also

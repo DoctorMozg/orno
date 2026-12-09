@@ -102,6 +102,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::error::RecoverableKind;
     use crate::tool::search_util::fixtures::{roots_of, sample_tree};
 
     #[fixture]
@@ -153,11 +154,25 @@ mod tests {
     }
 
     #[rstest]
-    #[case::bad_glob(json!({"pattern": "[z-a"}))]
-    #[case::missing_pattern(json!({}))]
     #[tokio::test]
-    async fn malformed_arguments_are_invalid_args(tree: TempDir, #[case] args: Value) {
-        let err = glob(&roots_of(&[&tree]), args).await.unwrap_err();
+    async fn invalid_pattern_is_recoverable_invalid_input(tree: TempDir) {
+        let err = glob(&roots_of(&[&tree]), json!({"pattern": "[z-a"}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ToolError::Recoverable { ref name, kind: RecoverableKind::InvalidInput, .. }
+                    if name == "Glob"
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn missing_pattern_is_invalid_args(tree: TempDir) {
+        let err = glob(&roots_of(&[&tree]), json!({})).await.unwrap_err();
         assert!(
             matches!(err, ToolError::InvalidArgs { ref name, .. } if name == "Glob"),
             "got {err:?}"

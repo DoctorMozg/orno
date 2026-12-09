@@ -173,6 +173,15 @@ impl HostResolver for SystemResolver {
     }
 }
 
+/// The DNS guard refused a host whose every address is in a blocked range.
+/// A typed source so callers can tell this SSRF refusal from a plain
+/// connect failure.
+#[derive(Debug, thiserror::Error)]
+#[error("host `{host}` resolves only to blocked addresses")]
+pub(super) struct BlockedAddresses {
+    host: String,
+}
+
 /// `reqwest` DNS hook that drops blocked addresses at connect time, so
 /// the address that is checked is the address that is dialed.
 #[derive(Debug, Clone)]
@@ -215,9 +224,9 @@ impl Resolve for GuardedDns {
                 .collect();
             if permitted.is_empty() {
                 tracing::warn!(net.host = %host, "every resolved address is in a blocked range");
-                return Err(std::io::Error::other(format!(
-                    "host `{host}` resolves only to blocked addresses"
-                ))
+                return Err(BlockedAddresses {
+                    host: host.to_string(),
+                }
                 .into());
             }
             Ok(Box::new(permitted.into_iter()) as Addrs)
