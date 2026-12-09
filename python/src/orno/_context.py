@@ -3,7 +3,7 @@
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Protocol, TypeVar, Unpack, cast
+from typing import Protocol, TypeVar, Unpack, cast, get_args
 
 from ._protocol import (
     CallMetadata,
@@ -13,7 +13,7 @@ from ._protocol import (
     json_object,
     optional_field,
 )
-from ._events import MergeStatus
+from ._events import Effort, EffortResolution, MergeStatus
 from ._types import (
     AgentResult,
     ChatMessage,
@@ -175,6 +175,20 @@ def _transcript(value: JsonValue) -> tuple[ChatMessage, ...]:
     )
 
 
+def _effort(value: JsonValue) -> EffortResolution | None:
+    # The engine omits effort when the agent sets none.
+    if value is None:
+        return None
+    effort = json_object(value, "effort")
+    requested = effort.get("requested")
+    resolved = effort.get("resolved")
+    if requested not in get_args(Effort) or not (
+        resolved is None or isinstance(resolved, str)
+    ):
+        raise OrnoError(f"Orno sent an invalid effort {value!r}")
+    return {"requested": cast(Effort, requested), "resolved": resolved}
+
+
 class _Calls:
     def __init__(self, dispatch: Callable[[CallRequest], Awaitable[JsonValue]]) -> None:
         self._dispatch = dispatch
@@ -231,7 +245,11 @@ class _Calls:
                     input_tokens=field(usage, "input_tokens", int),
                     output_tokens=field(usage, "output_tokens", int),
                     cost_usd=cost,
+                    total_tokens=optional_field(usage, "total_tokens", int),
+                    cache_read_tokens=optional_field(usage, "cache_read_tokens", int),
+                    cache_write_tokens=optional_field(usage, "cache_write_tokens", int),
                 ),
+                effort=_effort(result.get("effort")),
                 finish_reason=optional_field(result, "finish_reason", str),
                 transcript=_transcript(result.get("transcript")),
             )

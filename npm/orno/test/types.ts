@@ -1,7 +1,8 @@
 import {
-  EVENT_TYPES, isEvent, isReportedUsage, OrnoError, run, version, workerInfo, type BudgetKind,
-  type ChatMessage, type EffortResolution, type EventEnvelope, type EventType, type KnownEvent, type MiddlewareConfig,
-  type ReportedUsage, type ToolDenialCode, type Plan, type PlanContext, type PlanSpec, type RunContext,
+  EVENT_TYPES, isEvent, isReportedUsage, OrnoError, run, version, workerInfo, type AgentConfig, type AgentResult,
+  type BudgetKind, type ChatMessage, type Effort, type EffortResolution, type EventEnvelope, type EventType,
+  type KnownEvent, type McpDefaults, type MiddlewareConfig, type ReportedUsage, type RunResult, type RunUsage,
+  type TokenUsage, type ToolDenialCode, type Plan, type PlanContext, type PlanSpec, type RunContext,
   type WorkerTimeoutDetails,
 } from "@doctormozg/orno";
 
@@ -180,6 +181,54 @@ function narrowEvents({ event }: EventEnvelope): void {
 }
 void narrowEvents;
 const effortLevels: Equal<EffortResolution["requested"], "NONE" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH" | "MAX"> = true;
+const configEffort: Equal<NonNullable<AgentConfig["effort"]>, Effort> = true;
+void effortLevels, configEffort;
+
+function inspectUsage(agent: AgentResult, finished: RunResult<null>): number {
+  const usage: TokenUsage = agent.usage;
+  // Absent when replaying a 2.3 tape, and the cache counts when the provider reports none.
+  const total: number | undefined = usage.total_tokens;
+  const cacheRead: number | null | undefined = usage.cache_read_tokens;
+  const cacheWrite: number | null | undefined = usage.cache_write_tokens;
+  // @ts-expect-error total_tokens may be absent.
+  const requiredTotal: number = usage.total_tokens;
+  // @ts-expect-error cache_read_tokens may be absent.
+  const requiredCacheRead: number = usage.cache_read_tokens;
+  const effort: EffortResolution | null | undefined = agent.effort;
+  if (agent.effort) {
+    const requested: Effort = agent.effort.requested;
+    const resolved: string | null = agent.effort.resolved;
+    void requested, resolved;
+  }
+  // @ts-expect-error effort is absent when the agent sets none.
+  const alwaysEffort: EffortResolution = agent.effort;
+  const runUsage: RunUsage = finished.usage;
+  const runTotal: number = finished.usage.total_tokens;
+  void total, cacheRead, cacheWrite, requiredTotal, requiredCacheRead, effort, alwaysEffort, runUsage;
+  return runTotal;
+}
+void inspectUsage;
+
+function spendOf(error: OrnoError): number | undefined {
+  const spend: RunUsage | undefined = error.details.spend;
+  return spend?.total_tokens;
+}
+void spendOf;
+
+const mcpDefaults: McpDefaults = { call_timeout_secs: null };
+// @ts-expect-error A call timeout is a number of seconds.
+const wrongMcpDefaults: McpDefaults = { call_timeout_secs: "30" };
+void mcpDefaults, wrongMcpDefaults;
+
+const withImages: ChatMessage[] = [
+  { role: "user", content: "Describe it.", images: [{ media_type: "image/png", data: "iVBORw0KGgo=" }] },
+  { role: "tool_result", call_id: "c1", content: "a chart", images: [{ media_type: "image/jpeg", data: "/9j/4AAQ" }] },
+];
+// @ts-expect-error An image needs its base64 data.
+const imageWithoutData: ChatMessage = { role: "user", content: "x", images: [{ media_type: "image/png" }] };
+// @ts-expect-error images is a list of images.
+const imagesNotAList: ChatMessage = { role: "user", content: "x", images: { media_type: "image/png", data: "iVBORw0KGgo=" } };
+void withImages, imageWithoutData, imagesNotAList;
 
 const secretMap: Record<string, string> = { API_TOKEN: "value" };
 void run(broadPlan, () => undefined, {

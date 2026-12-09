@@ -84,7 +84,6 @@ from ._events import (
 from ._run import EventCallback, EventErrorPolicy, Plan, RunCallback, run
 from ._types import (
     AgentConfig,
-    AgentEffort,
     AgentPolicy,
     AgentResult,
     AssistantMessage,
@@ -99,6 +98,7 @@ from ._types import (
     DeclaredEffect,
     EventEnvelope,
     GitSpec,
+    ImagePart,
     JsonValue,
     McpBasicAuth,
     McpBearerAuth,
@@ -146,7 +146,6 @@ __version__: str = sdk_version()
 __all__ = [
     "AgentCall",
     "AgentConfig",
-    "AgentEffort",
     "AgentIterationStartedEvent",
     "AgentOptions",
     "AgentPolicy",
@@ -172,6 +171,7 @@ __all__ = [
     "EventType",
     "GitSpec",
     "HistoryCompactedEvent",
+    "ImagePart",
     "JsonValue",
     "KnownEvent",
     "LlmFailure",

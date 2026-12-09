@@ -1,4 +1,4 @@
-import type { ReportedUsage } from "./events.js";
+import type { ReportedUsage, RunUsage } from "./events.js";
 import type { PlanSpec } from "./pipeline-types.js";
 
 export type JsonValue =
@@ -19,6 +19,11 @@ export function isReportedUsage(value: unknown): value is ReportedUsage {
     value.input_tokens, value.output_tokens, value.cache_read_tokens, value.cache_write_tokens,
   ].every((count) => count === null
     || (typeof count === "number" && Number.isSafeInteger(count) && count >= 0));
+}
+
+export function isRunUsage(value: unknown): value is RunUsage {
+  return isRecord(value) && [value.input_tokens, value.output_tokens, value.total_tokens]
+    .every((count) => typeof count === "number" && Number.isSafeInteger(count) && count >= 0);
 }
 
 type HostKind = "agent" | "cmd" | "worktree" | "merge";

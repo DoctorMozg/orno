@@ -12,7 +12,7 @@ from typing import (
     TypeVar,
 )
 
-from ._events import MergeStatus, ReportedUsage
+from ._events import Effort, EffortResolution, MergeStatus, ReportedUsage, RunUsage
 
 JsonValue: TypeAlias = (
     "str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]"
@@ -158,14 +158,11 @@ class MiddlewareConfig(TypedDict, total=False):
     prompt_cache: PromptCacheSettings | Literal[False]
 
 
-AgentEffort: TypeAlias = Literal["NONE", "LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"]
-
-
 class AgentConfig(TypedDict):
     model: str
     provider: str
     policy: AgentPolicy
-    effort: NotRequired[AgentEffort | None]
+    effort: NotRequired[Effort | None]
     system: NotRequired[str | None]
     # Omitted equals []: the model gets no tools, and any tool call ends the call.
     allowed_tools: NotRequired[list[str]]
@@ -236,7 +233,7 @@ class SpecBudget(TypedDict):
 
 
 class McpDefaults(TypedDict, total=False):
-    call_timeout_secs: int  # for servers without their own, default 30
+    call_timeout_secs: int | None  # for servers without their own, default 30
 
 
 class GitSpec(TypedDict):
@@ -282,6 +279,7 @@ class PlanContext:
 class RunResult(Generic[OutputT]):
     run_id: str
     output: OutputT
+    usage: RunUsage
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,6 +297,11 @@ class TokenUsage:
     input_tokens: int
     output_tokens: int
     cost_usd: float | None
+    # The charged count after the cache-read discount; None when replaying a 2.3 tape.
+    total_tokens: int | None
+    # None under middleware.pii or when the provider reported no cache use.
+    cache_read_tokens: int | None
+    cache_write_tokens: int | None
 
 
 def is_reported_usage(value: object) -> TypeGuard[ReportedUsage]:
@@ -314,9 +317,17 @@ def is_reported_usage(value: object) -> TypeGuard[ReportedUsage]:
     return True
 
 
+class ImagePart(TypedDict):
+    """An inline image: a media type such as ``image/png`` and its base64 data."""
+
+    media_type: str
+    data: str
+
+
 class UserMessage(TypedDict):
     role: Literal["user"]
     content: str
+    images: NotRequired[list[ImagePart]]
 
 
 class AssistantMessage(TypedDict):
@@ -342,6 +353,7 @@ class ToolResultMessage(TypedDict):
     role: Literal["tool_result"]
     call_id: str
     content: str
+    images: NotRequired[list[ImagePart]]
 
 
 ChatMessage: TypeAlias = (
@@ -355,6 +367,8 @@ class AgentResult:
     json: JsonValue
     state: Mapping[str, JsonValue]
     usage: TokenUsage
+    # None when the agent sets no effort.
+    effort: EffortResolution | None
     finish_reason: str | None
     # The messages this call added; empty when the executor or recording has none.
     transcript: tuple[ChatMessage, ...]
@@ -398,7 +412,8 @@ class WorkerTimeoutDetails(TypedDict):
 class OrnoError(RuntimeError):
     """The native runner rejected a run or a call.
 
-    A call error's ``details`` hold its ``node_id`` and node failure fields.
+    A call error's ``details`` hold its ``node_id`` and node failure fields; a run
+    error's hold the run failure fields and ``spend``, the run's ``RunUsage``.
     """
 
     def __init__(
