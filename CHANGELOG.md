@@ -9,14 +9,14 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ### Features
 
-- `on_tool_denied: "feedback"` returns fixable tool denials to the model instead of failing the call.
-- `on_unknown_tool: "feedback"` answers calls to tools missing from `allowed_tools` instead of failing the call.
-- `max_output_corrections` sets how many corrections an `output_schema` agent gets (default 2).
-- `on_iteration_limit: "wrap_up"` tells the model before its last turn to answer with what it has.
+- `on_tool_denied: "feedback"` returns fixable tool denials to the model instead of failing the call. ([#64](https://github.com/DoctorMozg/orno/pull/64))
+- `on_unknown_tool: "feedback"` answers calls to tools missing from `allowed_tools` instead of failing the call. ([#64](https://github.com/DoctorMozg/orno/pull/64))
+- `max_output_corrections` sets how many corrections an `output_schema` agent gets (default 2). ([#64](https://github.com/DoctorMozg/orno/pull/64))
+- `on_iteration_limit: "wrap_up"` tells the model before its last turn to answer with what it has. ([#64](https://github.com/DoctorMozg/orno/pull/64))
 
 ### Breaking changes
 
-- `on_parse_error` is replaced by `max_parse_retries` (default 0): `"fail"` is `0`, `"retry_once"` is `1`. Agent request hashes change, so earlier recordings no longer replay.
+- `on_parse_error` is replaced by `max_parse_retries` (default 0): `"fail"` is `0`, `"retry_once"` is `1`. Agent request hashes change, so earlier recordings no longer replay. ([#64](https://github.com/DoctorMozg/orno/pull/64))
 
 ## 2.3.0 - 2026-12-07
 
