@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { after, describe, test } from "node:test";
 import { createRunContext } from "../dist/context.js";
 import * as orno from "../dist/index.js";
+import { FakeLlm } from "../dist/testing.js";
 
 const { secret } = orno;
 
@@ -88,6 +89,15 @@ test("returns the callback value while events carry redacted output", async () =
   assert.equal(events.find((event) => event.type === "run_finished").output, "redacted");
 });
 
+test("the run result carries the usage run_finished reports", async () => {
+  const events = [];
+  const result = await run(() => ({ budget }), () => "local", {
+    onEvent: ({ event }) => events.push(event),
+  });
+  const finished = events.find((event) => event.type === "run_finished");
+  assert.deepEqual(result.usage, finished.usage);
+});
+
 test("preserves null and void outputs", async () => {
   assert.equal((await run(() => ({ budget }), () => null)).output, null);
   assert.equal((await run(() => ({ budget }), () => {})).output, undefined);
@@ -161,7 +171,10 @@ test("a failed run preserves the terminal message and structured error", async (
     assert.ok(error instanceof orno.OrnoError);
     assert.equal(error.message, "the run budget was exceeded (wall_clock)");
     assert.equal(error.kind, "budget_exceeded");
-    assert.deepEqual(error.details, { kind: "budget_exceeded", budget_kind: "wall_clock" });
+    assert.deepEqual(error.details, {
+      kind: "budget_exceeded", budget_kind: "wall_clock",
+      spend: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+    });
     return true;
   });
 });
@@ -176,6 +189,7 @@ test("an early failure keeps both the startup diagnostics and typed error", asyn
     assert.equal(error.kind, "mcp_server_failed");
     assert.deepEqual(error.details, {
       kind: "mcp_server_failed", server: "fixture", reason: "handshake failed",
+      spend: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
     });
     return true;
   });
@@ -662,4 +676,119 @@ test("a provider key from the secrets map authenticates without the worker envir
   assert.equal(output, "authenticated");
   assert.deepEqual(authorizations, [`Bearer ${key}`]);
   assert.ok(!JSON.stringify(events).includes(key));
+});
+
+describe("spend and usage against the real worker with FakeLlm", {
+  skip: process.platform === "win32" || nativeBinary === undefined ? "needs a built orno binary on POSIX" : false,
+}, () => {
+  // The fake needs no API key; keep any key in the developer's shell away from the worker.
+  const workerEnv = { ...process.env };
+  delete workerEnv.ANTHROPIC_API_KEY;
+
+  function fakePlan(baseUrl, { maxTotalTokens = null, model = "claude-test" } = {}) {
+    return {
+      budget: { max_agent_calls: 1, timeout_secs: 30, max_total_tokens: maxTotalTokens },
+      agents: {
+        helper: {
+          provider: "anthropic",
+          model,
+          base_url: baseUrl,
+          policy: {
+            max_iterations: 2, max_total_tokens: 10_000, max_tool_calls: 1,
+            max_subagent_depth: 0, allow_network: false, allow_mutations: false, on_parse_error: "fail",
+          },
+        },
+      },
+    };
+  }
+
+  // Runs one `helper` call; `outcome` settles with the run, `seen` fills as it goes.
+  async function runFake(t, reply, plan = fakePlan) {
+    const fake = await FakeLlm.start();
+    t.after(() => fake.close());
+    const cwd = mkdtempSync(join(tmpdir(), "orno-spend-"));
+    t.after(() => rmSync(cwd, { recursive: true, force: true }));
+    fake.reply(reply);
+    const seen = { results: [], callErrors: [], events: [] };
+    const outcome = withBinary(nativeBinary, () => orno.run(
+      () => plan(fake.baseUrl),
+      async (ctx) => {
+        try {
+          seen.results.push(await ctx.agent.helper("Count."));
+        } catch (error) {
+          seen.callErrors.push(error);
+        }
+      },
+      { cwd, workerEnv, onEvent: ({ event }) => seen.events.push(event) },
+    ));
+    return { outcome, seen };
+  }
+
+  const runUsage = (events) => events.find((event) => event.type === "run_finished").usage;
+
+  test("a token budget breach rejects with the run's spend", async (t) => {
+    const { outcome, seen } = await runFake(
+      t,
+      { text: "counted", usage: { input_tokens: 30, output_tokens: 12 } },
+      (baseUrl) => fakePlan(baseUrl, { maxTotalTokens: 20 }),
+    );
+    let spend;
+    await assert.rejects(outcome, (error) => {
+      assert.ok(error instanceof orno.OrnoError, String(error));
+      assert.equal(error.kind, "budget_exceeded");
+      assert.equal(error.details.budget_kind, "tokens");
+      assert.ok(error.details.spend, `no spend in ${JSON.stringify(error.details)}`);
+      assert.ok(error.details.spend.total_tokens > 0);
+      // The call that crossed the limit was paid for in full.
+      assert.deepEqual(
+        [error.details.spend.input_tokens, error.details.spend.output_tokens, error.details.spend.total_tokens],
+        [30, 12, 42],
+      );
+      spend = error.details.spend;
+      return true;
+    });
+    assert.deepEqual(spend, runUsage(seen.events));
+  });
+
+  test("a node failure carries no spend", async (t) => {
+    const { outcome, seen } = await runFake(t, {
+      toolCalls: [{ name: "Unlisted", input: {} }],
+      usage: { input_tokens: 5, output_tokens: 2 },
+    });
+    await outcome;
+    assert.equal(seen.callErrors.length, 1);
+    const [error] = seen.callErrors;
+    assert.equal(error.kind, "tool_denied");
+    assert.equal(Object.hasOwn(error.details, "spend"), false);
+  });
+
+  test("a successful run result exposes the run usage", async (t) => {
+    const { outcome, seen } = await runFake(t, { text: "counted", usage: { input_tokens: 11, output_tokens: 7 } });
+    const result = await outcome;
+    assert.ok(result.usage, "the run result has no usage");
+    assert.equal(result.usage.input_tokens, 11);
+    assert.equal(result.usage.output_tokens, 7);
+    assert.equal(result.usage.total_tokens, 18);
+    assert.deepEqual(result.usage, runUsage(seen.events));
+  });
+
+  test("agent results carry total tokens, cache counts and effort", async (t) => {
+    const { outcome, seen } = await runFake(t, {
+      text: "counted",
+      usage: { input_tokens: 11, output_tokens: 7, cache_creation_input_tokens: 3, cache_read_input_tokens: 2 },
+    }, (baseUrl) => {
+      // A model the transport knows, so the requested level resolves.
+      const plan = fakePlan(baseUrl, { model: "claude-opus-4-5" });
+      plan.agents.helper.effort = "HIGH";
+      return plan;
+    });
+    await outcome;
+    const [{ usage, effort }] = seen.results;
+    // genai folds both cache counts into the prompt side: 11 + 3 + 2.
+    assert.deepEqual(
+      [usage.input_tokens, usage.output_tokens, usage.total_tokens, usage.cache_read_tokens, usage.cache_write_tokens],
+      [16, 7, 23, 2, 3],
+    );
+    assert.deepEqual(effort, { requested: "HIGH", resolved: "high" });
+  });
 });

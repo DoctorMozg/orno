@@ -6,16 +6,20 @@ from typing import Literal, assert_type
 import orno
 from orno import (
     AgentConfig,
-    AgentEffort,
+    AgentResult,
     AssistantMessage,
     BudgetKind,
     ChatMessage,
     ChatToolCall,
     CommandResult,
+    Effort,
+    EffortResolution,
     EventEnvelope,
+    ImagePart,
     JsonValue,
     KnownEvent,
     LlmRequestFailedEvent,
+    McpDefaults,
     McpHttpConfig,
     McpStdioConfig,
     MiddlewareConfig,
@@ -25,6 +29,8 @@ from orno import (
     RunContext,
     RunFinishedEvent,
     RunResult,
+    RunUsage,
+    TokenUsage,
     ToolCallsMessage,
     ToolDenialCode,
     ToolResultMessage,
@@ -36,7 +42,6 @@ from orno import (
     run,
     worker_info,
 )
-from orno._events import EffortResolution
 
 
 def plan(ctx: PlanContext) -> PlanSpec:
@@ -110,7 +115,11 @@ def narrow_events(envelope: EventEnvelope) -> None:
         assert_type(event.get("reported_usage"), ReportedUsage | None)
         assert_type(event.get("cost_usd"), float | None)
     is_event(event, "no_such_event")  # type: ignore[call-overload]
-    known: KnownEvent = {"type": "run_started", "orno_version": "3.0.0", "run_id": "run_1"}
+    known: KnownEvent = {
+        "type": "run_started",
+        "orno_version": "3.0.0",
+        "run_id": "run_1",
+    }
     unknown: EventEnvelope = {
         "schema_version": 99,
         "seq": 0,
@@ -133,9 +142,47 @@ async def check_output() -> None:
     assert_type(await run(plan, pipeline), RunResult[dict[str, str]])
 
 
-def check_effort(agent: AgentConfig, effort: AgentEffort) -> None:
+def check_effort(agent: AgentConfig, effort: Effort) -> None:
     assert_type(effort, Literal["NONE", "LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"])
-    assert_type(agent.get("effort"), AgentEffort | None)
+    assert_type(agent.get("effort"), Effort | None)
+    agent["effort"] = "SOMETIMES"  # type: ignore[typeddict-item]
+
+
+def check_usage(result: AgentResult, finished: RunResult[None]) -> None:
+    usage = result.usage
+    assert_type(usage, TokenUsage)
+    assert_type(usage.input_tokens, int)
+    # None for results replayed from a 2.3 tape or without provider cache counts.
+    assert_type(usage.total_tokens, int | None)
+    assert_type(usage.cache_read_tokens, int | None)
+    assert_type(usage.cache_write_tokens, int | None)
+    assert_type(result.effort, EffortResolution | None)
+    if result.effort is not None:
+        assert_type(result.effort["requested"], Effort)
+        assert_type(result.effort["resolved"], str | None)
+    assert_type(finished.usage, RunUsage)
+    assert_type(finished.usage["total_tokens"], int)
+    assert_type(finished.usage.get("cache_read_tokens"), int | None)
+    assert_type(finished.usage.get("cost_usd"), float | None)
+
+
+def check_mcp_defaults() -> McpDefaults:
+    _wrong: McpDefaults = {"call_timeout_secs": "30"}  # type: ignore[typeddict-item]
+    return {"call_timeout_secs": None}
+
+
+def check_images() -> list[ChatMessage]:
+    png: ImagePart = {"media_type": "image/png", "data": "iVBORw0KGgo="}
+    user: UserMessage = {"role": "user", "content": "Describe it.", "images": [png]}
+    result: ToolResultMessage = {
+        "role": "tool_result",
+        "call_id": "c1",
+        "content": "a chart",
+        "images": [png],
+    }
+    _no_data: ImagePart = {"media_type": "image/png"}  # type: ignore[typeddict-item]
+    _not_a_list: UserMessage = {"role": "user", "content": "x", "images": png}  # type: ignore[typeddict-item]
+    return [user, result]
 
 
 async def converse(ctx: RunContext) -> str:

@@ -1,9 +1,10 @@
 import { compatible, version } from "./binary.js";
 import { createRunContext, type PlanContext, type RunContext } from "./context.js";
 import { EngineProcess } from "./process.js";
+import type { RunUsage } from "./events.js";
 import {
-  isRecord, readFrame, type CallFrame, type EngineFrame, type EventEnvelope, type FailFrame, type JsonValue,
-  type StartFrame,
+  isRecord, isRunUsage, readFrame, type CallFrame, type EngineFrame, type EventEnvelope, type FailFrame,
+  type JsonValue, type StartFrame,
 } from "./protocol.js";
 import type { OrnoError as PipelineCallError, PlanSpec, SecretRef } from "./pipeline-types.js";
 
@@ -12,7 +13,7 @@ export { version, workerInfo, type WorkerInfo, type WorkerSource } from "./binar
 export type * from "./pipeline-types.js";
 export type * from "./events.js";
 // Both modules declare these with the same members; the pipeline copies win.
-export type { BudgetKind, MergeStatus, ToolDenialCode } from "./pipeline-types.js";
+export type { BudgetKind, Effort, EffortResolution, MergeStatus, ToolDenialCode } from "./pipeline-types.js";
 export { EVENT_TYPES, isEvent } from "./events.js";
 export { isReportedUsage, type EventEnvelope, type JsonValue } from "./protocol.js";
 export type { PlanContext, RunContext } from "./context.js";
@@ -63,10 +64,14 @@ export interface RunOptions {
 export interface RunResult<Result> {
   readonly runId: string;
   readonly output: Result;
+  /** What the whole run spent, as `run_finished.usage` reports it. */
+  readonly usage: RunUsage;
 }
 
 export interface OrnoErrorDetails {
   readonly kind: string;
+  /** A failed run's spend, from `run_finished.usage`; call errors carry none. */
+  readonly spend?: RunUsage;
   readonly [key: string]: unknown;
 }
 
@@ -112,6 +117,9 @@ export function secret(name: string, options: { prefix?: string } = {}): SecretR
   }
   return Object.freeze(prefix === undefined ? { $secret: name } : { $secret: name, prefix });
 }
+
+// The native worker always reports usage; a protocol stub may not.
+const NO_USAGE: RunUsage = Object.freeze({ input_tokens: 0, output_tokens: 0, total_tokens: 0 });
 
 const SHUTDOWN_GRACE_MS = 10_000;
 const HANDSHAKE_TIMEOUT_MS = 30_000;
@@ -312,6 +320,7 @@ export async function run<P extends PlanSpec>(
   let started = false;
   let terminal: Extract<EngineFrame, { type: "finished" }> | undefined;
   let runFailure: OrnoErrorDetails | undefined;
+  let runUsage: RunUsage | undefined;
   let returned: { output: unknown } | undefined;
   let callbackError: unknown;
   let thrownByCallback: { error: unknown } | undefined;
@@ -411,8 +420,10 @@ export async function run<P extends PlanSpec>(
           break;
         case "event": {
           const { event } = frame.event;
-          if (event.type === "run_finished" && event.ok === false && isErrorDetails(event.error)) {
-            runFailure = { ...event.error };
+          if (event.type === "run_finished") {
+            if (!isRunUsage(event.usage)) throw new Error("Orno emitted a run_finished event without usage");
+            runUsage = event.usage;
+            if (event.ok === false && isErrorDetails(event.error)) runFailure = { ...event.error };
           }
           deliverEvent(options, frame.event);
           break;
@@ -439,10 +450,17 @@ export async function run<P extends PlanSpec>(
     if (!terminal || !terminal.ok || exit.code !== 0 || !handshake || !returned) {
       const error = terminal?.ok === false ? new Error(terminal.error) : engine.failure(exit);
       const cause = thrownByCallback === undefined ? error.cause : thrownByCallback.error;
-      throw runFailure ? new OrnoError(error.message, runFailure, { cause }) : error;
+      if (!runFailure) throw error;
+      const details = runUsage === undefined ? runFailure : { ...runFailure, spend: runUsage };
+      throw new OrnoError(error.message, details, { cause });
+    }
+    if (runUsage === undefined) {
+      process.emitWarning("Orno finished without a run_finished event", {
+        type: "OrnoWarning", code: "ORNO_NO_RUN_USAGE",
+      });
     }
     // The callback runs locally. Orno's protected copy is available through onEvent.
-    return { runId: handshake.runId, output: returned.output };
+    return { runId: handshake.runId, output: returned.output, usage: runUsage ?? NO_USAGE };
   } finally {
     clearTimeout(deadline);
     signal?.removeEventListener("abort", onAbort);

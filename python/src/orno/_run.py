@@ -16,6 +16,7 @@ from typing import Literal, TypeAlias, cast
 
 from ._binary import UNKNOWN_VERSION, binary_path, compatible, sdk_version
 from ._context import RunContext, create_run_context
+from ._events import RunUsage
 from ._protocol import (
     CallRequest,
     EngineFrame,
@@ -24,6 +25,7 @@ from ._protocol import (
     call_error,
     decode_frame,
     encode_frame,
+    field,
 )
 from ._types import (
     EventEnvelope,
@@ -242,6 +244,14 @@ class _RunDeadline:
         )
 
 
+def _run_usage(value: JsonValue) -> dict[str, JsonValue]:
+    if not isinstance(value, dict):
+        raise OrnoError("Orno sent a run_finished event without usage")
+    for key in ("input_tokens", "output_tokens", "total_tokens"):
+        field(value, key, int)
+    return value.copy()
+
+
 def _warn_on_version_mismatch(worker: str) -> None:
     sdk = sdk_version()
     # A source checkout has no release version to compare.
@@ -323,7 +333,7 @@ class _Session:
 
     async def _invoke(
         self, callback: RunCallback[OutputT], ctx: RunContext
-    ) -> RunResult[OutputT] | None:
+    ) -> tuple[OutputT] | None:
         try:
             try:
                 candidate = callback(ctx)
@@ -345,7 +355,7 @@ class _Session:
                 return None
             await self._worker.write(frame)
             # Engine events contain a redacted copy. Preserve the caller's actual value.
-            return RunResult(ctx.run.id, output)
+            return (output,)
         except BaseException:
             self._worker.disconnect()
             raise
@@ -390,9 +400,10 @@ class _Session:
         self, plan: Plan, callback: RunCallback[OutputT], options: _Options
     ) -> RunResult[OutputT]:
         ctx, run_deadline = await self._start(plan, options)
-        invocation: asyncio.Task[RunResult[OutputT] | None] | None = None
+        invocation: asyncio.Task[tuple[OutputT] | None] | None = None
         terminal: Finished | None = None
-        failure_details: Mapping[str, JsonValue] | None = None
+        failure_details: dict[str, JsonValue] | None = None
+        run_usage: dict[str, JsonValue] | None = None
         deadline = asyncio.timeout(run_deadline.timeout)
         try:
             try:
@@ -402,6 +413,7 @@ class _Session:
                             case "event":
                                 event = frame["event"]["event"]
                                 if event.get("type") == "run_finished":
+                                    run_usage = _run_usage(event.get("usage"))
                                     details = event.get("error")
                                     if isinstance(details, dict):
                                         failure_details = details.copy()
@@ -439,11 +451,21 @@ class _Session:
                     await invocation
                 message = await self._worker.failure_message(status)
             else:
-                result = await invocation
-                if result is None:
+                returned = await invocation
+                if returned is None:
                     raise OrnoError("Orno finished without a callback result")
-                return result
+                if run_usage is None:
+                    # The native worker always reports usage; a protocol stub may not.
+                    _LOG.warning("Orno finished without a run_finished event")
+                    run_usage = {
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "total_tokens": 0,
+                    }
+                return RunResult(ctx.run.id, returned[0], cast(RunUsage, run_usage))
 
+            if failure_details is not None and run_usage is not None:
+                failure_details["spend"] = run_usage
             error = (
                 OrnoError(message, kind=kind, details=failure_details)
                 if isinstance(kind, str)

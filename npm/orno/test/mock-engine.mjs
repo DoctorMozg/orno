@@ -7,14 +7,17 @@ function send(message) {
   process.stdout.write(JSON.stringify(message) + "\n");
 }
 
+// The mock makes no agent calls, so every run spends nothing.
+const usage = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+
 function sendFailure(error) {
   send({
     type: "event",
     event: {
-      schema_version: 7,
+      schema_version: 10,
       seq: 2,
       timestamp: "2026-12-06T00:00:01Z",
-      event: { type: "run_finished", run_id: "run_sdk_test", ok: false, failed_nodes: [], error },
+      event: { type: "run_finished", run_id: "run_sdk_test", ok: false, failed_nodes: [], error, usage },
     },
   });
 }
@@ -108,10 +111,10 @@ for await (const line of lines) {
       send({
         type: "event",
         event: {
-          schema_version: 7,
+          schema_version: 10,
           seq: 1,
           timestamp: "2026-12-06T00:00:00Z",
-          event: { type: "run_started", run_id: "run_sdk_test" },
+          event: { type: "run_started", orno_version: packageVersion(), run_id: "run_sdk_test" },
         },
       });
       break;
@@ -179,10 +182,10 @@ for await (const line of lines) {
       send({
         type: "event",
         event: {
-          schema_version: 7,
+          schema_version: 10,
           seq: 2,
           timestamp: "2026-12-06T00:00:01Z",
-          event: { type: "run_finished", run_id: "run_sdk_test", ok: true, failed_nodes: [], output },
+          event: { type: "run_finished", run_id: "run_sdk_test", ok: true, failed_nodes: [], output, usage },
         },
       });
       send({

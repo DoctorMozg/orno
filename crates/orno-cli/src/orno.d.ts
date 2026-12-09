@@ -103,13 +103,21 @@ interface ChatToolCall {
   fn_arguments: unknown;
 }
 
+/** An inline image: `image/png`, `image/jpeg`, `image/gif` or `image/webp`, as base64 `data`. */
+interface ImagePart {
+  media_type: string;
+  data: string;
+}
+
 /** One message of an agent conversation. */
 type ChatMessage =
-  | { role: "user"; content: string }
+  /** `images` are sent after the text. */
+  | { role: "user"; content: string; images?: ImagePart[] }
   | { role: "assistant"; content: string }
   /** Each call needs its `tool_result` right after; `reasoning` is the provider's, and the parts privacy rules and secret redaction keep go back as is. */
   | { role: "tool_calls"; calls: ChatToolCall[]; reasoning?: unknown[] }
-  | { role: "tool_result"; call_id: string; content: string };
+  /** `images` are what the tool returned, sent after the text. */
+  | { role: "tool_result"; call_id: string; content: string; images?: ImagePart[] };
 
 interface CmdCallOptions extends CallMetadata {
   stdin?: string;
@@ -180,8 +188,21 @@ interface TokenUsage {
   input_tokens: number;
   /** Output tokens across the call and its subagents. */
   output_tokens: number;
+  /** Tokens charged to the budgets, after the cache-read discount; absent when replaying a 2.3 recording. */
+  total_tokens?: number;
+  /** Part of `input_tokens` read from a provider cache; absent under `middleware.pii` or when zero or unreported. */
+  cache_read_tokens?: number;
+  /** Part of `input_tokens` written to a provider cache; absent like `cache_read_tokens`. */
+  cache_write_tokens?: number;
   /** Spend in USD; present when the agent has a `price`. */
   cost_usd?: number;
+}
+
+/** The effort an agent asked for and the level the transport sent for it. */
+interface EffortResolution {
+  requested: Effort;
+  /** The provider's level for this model, such as `"high"`; `null` leaves the endpoint default. */
+  resolved: string | null;
 }
 
 /** What `ctx.agent.<name>(...)` resolves with. */
@@ -193,6 +214,8 @@ interface AgentResult {
   /** What the agent wrote with the `SetState` tool; `{}` when it wrote nothing. */
   state: Record<string, unknown>;
   usage: TokenUsage;
+  /** Absent when the agent sets no `effort`. */
+  effort?: EffortResolution | null;
   finish_reason: string | null;
   /**
    * The messages this call added, starting with its prompt; pass it as `history` to continue.
@@ -396,7 +419,8 @@ interface AgentPolicy {
   sandbox?: SandboxSpec | null;
 }
 
-type AgentEffort = "NONE" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH" | "MAX";
+/** Requested reasoning effort, in increasing order. */
+type Effort = "NONE" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH" | "MAX";
 
 type PrivacyAction = "redact" | "block";
 type PiiRecognizer =
@@ -426,7 +450,7 @@ interface AgentConfig {
   model: string;
   provider: string;
   /** Requested reasoning effort. Use an unsuffixed model ID when setting this field. */
-  effort?: AgentEffort | null;
+  effort?: Effort | null;
   policy: AgentPolicy;
   system?: string | null;
   /**
@@ -534,7 +558,7 @@ interface SpecBudget {
 /** Plan-wide MCP server defaults. */
 interface McpDefaults {
   /** `tools/call` timeout for servers that set none; a server's value wins, then this, then 30. */
-  call_timeout_secs?: number;
+  call_timeout_secs?: number | null;
 }
 
 /** Opt-in git access; without it the script has no worktrees or merges. */
