@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::PipelineError;
 use crate::llm::{Effort, EndpointOverride, Usage};
 use crate::middleware::MiddlewareConfig;
+use crate::tool::ToolEffect;
 
 use super::secret::{RedactedValues, SecretString};
 
@@ -102,6 +103,9 @@ pub struct AgentConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price: Option<Price>,
     pub policy: AgentPolicy,
+    /// Retry policy for this agent's LLM calls; overrides the plan's `retry`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryPolicy>,
     /// Whole-plugin overrides of the pipeline's middleware defaults.
     #[serde(default, skip_serializing_if = "MiddlewareConfig::is_empty")]
     pub middleware: MiddlewareConfig,
@@ -142,6 +146,7 @@ impl fmt::Debug for AgentConfig {
             .field("headers", &RedactedValues(&self.headers))
             .field("price", &self.price)
             .field("policy", &self.policy)
+            .field("retry", &self.retry)
             .field("middleware", &self.middleware)
             .finish()
     }
@@ -157,6 +162,14 @@ pub struct Price {
     /// Price of prompt tokens served from the provider cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_usd_per_mtok: Option<f64>,
+    /// Price of prompt tokens written to the provider cache with the 5-minute
+    /// TTL; unset means the input price. Anthropic charges 1.25x input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_usd_per_mtok: Option<f64>,
+    /// Price of prompt tokens written to the provider cache with the 1-hour
+    /// TTL; unset means the input price. Anthropic charges 2x input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_usd_per_mtok: Option<f64>,
 }
 
 impl Price {
@@ -217,6 +230,10 @@ impl Price {
 pub struct AgentPolicy {
     pub max_iterations: u32,
     pub max_total_tokens: u64,
+    /// Cap on the tokens the model may generate in one response. Must be
+    /// below `window_tokens` when a context budget applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
     /// Spend cap in USD across the whole subagent tree, like
     /// `max_total_tokens`. Needs a `price` on this agent and on every
     /// subagent reachable from it. `None` leaves cost unbounded.
@@ -295,6 +312,30 @@ fn default_max_message_history_bytes() -> Option<usize> {
     Some(4 * 1024 * 1024)
 }
 
+/// Retries of a failed LLM call: up to `max_attempts` attempts in all, with
+/// exponential backoff from `base_delay_ms` capped at `max_delay_ms`. Which
+/// failures are retried is fixed, not configurable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RetryPolicy {
+    /// Attempts including the first, 1 to 10.
+    pub max_attempts: u32,
+    /// Delay before the first retry, in milliseconds.
+    pub base_delay_ms: u64,
+    /// Upper bound on any single delay, in milliseconds.
+    pub max_delay_ms: u64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            base_delay_ms: 500,
+            max_delay_ms: 8000,
+        }
+    }
+}
+
 /// What the loop does when the model returns malformed JSON for a
 /// tool-call argument payload.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
@@ -335,6 +376,43 @@ impl OnHistoryOverflow {
     }
 }
 
+/// The side effects a pipeline author grants a tool orno cannot inspect.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DeclaredEffect {
+    /// No side effects; needs neither gate.
+    ReadOnly,
+    /// Network access; needs `allow_network`.
+    Network,
+    /// Local mutations; needs `allow_mutations`.
+    Mutations,
+    /// Both; needs both gates.
+    #[default]
+    MutationsAndNetwork,
+}
+
+impl From<DeclaredEffect> for ToolEffect {
+    fn from(effect: DeclaredEffect) -> Self {
+        match effect {
+            DeclaredEffect::ReadOnly => Self::ReadOnly,
+            DeclaredEffect::Network => Self::Network,
+            DeclaredEffect::Mutations => Self::Mutations,
+            DeclaredEffect::MutationsAndNetwork => Self::MutationsAndNetwork,
+        }
+    }
+}
+
+/// Plan-wide defaults for MCP servers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpDefaults {
+    /// Per-call `tools/call` timeout in seconds for servers that do not set
+    /// their own; a server's value wins, then this, then 30.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_timeout_secs: Option<u64>,
+}
+
 /// MCP server declaration. Two transports in v0.1: stdio subprocess and
 /// HTTP.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -343,6 +421,17 @@ impl OnHistoryOverflow {
 pub enum McpServerConfig {
     Stdio(McpStdioConfig),
     Http(McpHttpConfig),
+}
+
+impl McpServerConfig {
+    /// The side effects the author grants this server's tools.
+    #[must_use]
+    pub fn effect(&self) -> DeclaredEffect {
+        match self {
+            Self::Stdio(stdio) => stdio.effect,
+            Self::Http(http) => http.effect,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
@@ -359,6 +448,10 @@ pub struct McpStdioConfig {
     /// take. Defaults to 30 when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_timeout_secs: Option<u64>,
+    /// Side effects of this server's tools. MCP tool annotations are not
+    /// read: this is the only grant, and the default assumes both.
+    #[serde(default, skip_serializing_if = "is_default_effect")]
+    pub effect: DeclaredEffect,
 }
 
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
@@ -376,6 +469,18 @@ pub struct McpHttpConfig {
     /// take. Defaults to 30 when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_timeout_secs: Option<u64>,
+    /// Side effects of this server's tools. MCP tool annotations are not
+    /// read: this is the only grant, and the default assumes both.
+    #[serde(default, skip_serializing_if = "is_default_effect")]
+    pub effect: DeclaredEffect,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+fn is_default_effect(effect: &DeclaredEffect) -> bool {
+    *effect == DeclaredEffect::default()
 }
 
 /// MCP HTTP authentication. `bearer` takes a single token; `basic`
@@ -439,6 +544,7 @@ impl fmt::Debug for McpStdioConfig {
             .field("env", &RedactedValues(&self.env))
             .field("call_timeout_secs", &self.call_timeout_secs)
             .field("startup_timeout_secs", &self.startup_timeout_secs)
+            .field("effect", &self.effect)
             .finish()
     }
 }
@@ -451,6 +557,7 @@ impl fmt::Debug for McpHttpConfig {
             .field("headers", &RedactedValues(&self.headers))
             .field("call_timeout_secs", &self.call_timeout_secs)
             .field("startup_timeout_secs", &self.startup_timeout_secs)
+            .field("effect", &self.effect)
             .finish()
     }
 }
@@ -515,12 +622,14 @@ mod credential_debug_tests {
             headers: BTreeMap::from([("Authorization".to_string(), "Bearer hdr-secret".into())]),
             call_timeout_secs: None,
             startup_timeout_secs: None,
+            effect: DeclaredEffect::default(),
         };
         let stdio = McpStdioConfig {
             command: vec!["srv".to_string()],
             env: BTreeMap::from([("TOKEN".to_string(), "env-secret".into())]),
             call_timeout_secs: None,
             startup_timeout_secs: None,
+            effect: DeclaredEffect::default(),
         };
         let bearer = McpAuthConfig::Bearer {
             token: "tok-secret".into(),
@@ -635,6 +744,8 @@ mod price_tests {
         input_usd_per_mtok: 10.0,
         output_usd_per_mtok: 20.0,
         cache_read_usd_per_mtok: Some(1.0),
+        cache_write_usd_per_mtok: None,
+        cache_write_1h_usd_per_mtok: None,
     };
     const UNCACHED: Price = Price {
         cache_read_usd_per_mtok: None,

@@ -297,7 +297,7 @@ async fn start_mcp_gate_fixture(
     invoked: &std::path::Path,
 ) -> (crate::mcp::RmcpClient, crate::mcp::McpTool) {
     use crate::mcp::{McpClient, McpTool, RmcpClient};
-    use crate::pipeline::schema::McpStdioConfig;
+    use crate::pipeline::schema::{DeclaredEffect, McpStdioConfig};
 
     const SERVER: &str = r#"
 import json, sys
@@ -330,6 +330,7 @@ for line in sys.stdin:
         env: Default::default(),
         call_timeout_secs: Some(3),
         startup_timeout_secs: None,
+        effect: DeclaredEffect::default(),
     };
     let mut client = RmcpClient::new_stdio("gate".into(), &config).unwrap();
     let tools = tokio::time::timeout(std::time::Duration::from_secs(5), client.initialize())

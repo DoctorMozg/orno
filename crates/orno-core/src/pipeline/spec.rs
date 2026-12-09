@@ -17,7 +17,7 @@ use crate::sandbox::{SandboxSite, SandboxSpec};
 
 use super::checks;
 use super::git::GitSpec;
-use super::schema::{AgentConfig, McpAuthConfig, McpServerConfig};
+use super::schema::{AgentConfig, McpAuthConfig, McpDefaults, McpServerConfig, RetryPolicy};
 use super::secret::{SecretString, credential_env_key, opaque_env_value};
 
 const HANDLE_KEY: &str = "$secret";
@@ -43,6 +43,12 @@ pub struct PipelineSpec {
     /// Defaults for agents and run-level middleware.
     #[serde(default, skip_serializing_if = "MiddlewareConfig::is_empty")]
     pub middleware: MiddlewareConfig,
+    /// Retry policy for every agent's LLM calls; an agent's `retry` overrides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryPolicy>,
+    /// Defaults for MCP servers that do not set their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_defaults: Option<McpDefaults>,
 }
 
 /// Run-level limits. The two required fields bound every run.
@@ -124,8 +130,8 @@ impl PipelineSpec {
         commands.chain(agent_sandbox_sites(&mut self.agents, true))
     }
 
-    /// The semantic checks: budgets, commands, the git block, MCP servers and
-    /// agents.
+    /// The semantic checks: budgets, commands, the git block, retry, MCP
+    /// defaults and servers, and agents.
     ///
     /// Errors: `PipelineError::Validation` listing every problem found.
     pub fn validate(&self) -> Result<(), PipelineError> {
@@ -145,8 +151,22 @@ impl PipelineSpec {
                 }
             }
         }
+        if let Some(retry) = &self.retry {
+            checks::validate_retry("retry", retry, &mut errors);
+        }
+        if let Some(defaults) = &self.mcp_defaults {
+            checks::validate_mcp_defaults(defaults, &mut errors);
+        }
         checks::validate_mcp_servers(&self.mcp_servers, &mut errors);
         checks::validate_agents(&self.agents, &self.mcp_servers, &mut errors);
+        for (name, agent) in &self.agents {
+            let window = self
+                .middleware
+                .resolve(Some(&agent.middleware))
+                .context_budget
+                .map(|budget| budget.window_tokens);
+            checks::validate_output_cap(name, &agent.policy, window, &mut errors);
+        }
         self.middleware.validate(
             "middleware",
             &self
@@ -165,6 +185,17 @@ impl PipelineSpec {
         self.agents
             .get(agent_name)
             .map(|agent| self.middleware.resolve(Some(&agent.middleware)))
+    }
+
+    /// Effective retry policy for an agent: its own `retry`, else the plan's,
+    /// else [`RetryPolicy::default`]. An undeclared agent skips the first step.
+    #[must_use]
+    pub fn resolved_retry(&self, agent_name: &str) -> RetryPolicy {
+        self.agents
+            .get(agent_name)
+            .and_then(|agent| agent.retry)
+            .or(self.retry)
+            .unwrap_or_default()
     }
 
     /// A copy with every secret reference replaced by its value, for use at

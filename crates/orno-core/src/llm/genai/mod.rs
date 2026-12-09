@@ -537,6 +537,7 @@ mod tests {
         crate::pipeline::AgentPolicy {
             max_iterations: 1,
             max_total_tokens: 0,
+            max_output_tokens: None,
             max_cost_usd: None,
             max_tool_calls: 0,
             max_subagent_depth: 0,
@@ -570,6 +571,7 @@ mod tests {
                 base_url: None,
                 headers: BTreeMap::new(),
                 price: None,
+                retry: None,
                 policy: default_policy(),
                 middleware: crate::middleware::MiddlewareConfig::default(),
             },
@@ -701,6 +703,7 @@ mod tests {
                 base_url: None,
                 headers: BTreeMap::new(),
                 price: None,
+                retry: None,
                 policy: default_policy(),
                 middleware: crate::middleware::MiddlewareConfig::default(),
             },
@@ -907,6 +910,8 @@ mod cache_usage_tests {
         input_usd_per_mtok: 10.0,
         output_usd_per_mtok: 20.0,
         cache_read_usd_per_mtok: None,
+        cache_write_usd_per_mtok: None,
+        cache_write_1h_usd_per_mtok: None,
     };
     const STANDARD_LEGACY: Option<LegacyCounts> = Some((50, 7, 57));
     const MAX_ADAPTER_TOKENS: u32 = 2_147_483_647;

@@ -14,6 +14,8 @@ const FIXTURE_PRICE: Price = Price {
     input_usd_per_mtok: 1_000_000.0,
     output_usd_per_mtok: 2_000_000.0,
     cache_read_usd_per_mtok: None,
+    cache_write_usd_per_mtok: None,
+    cache_write_1h_usd_per_mtok: None,
 };
 
 #[tokio::test]

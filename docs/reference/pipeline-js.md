@@ -122,6 +122,8 @@ The generated TypeScript declarations name this type `PlanContext`.
 | `commands`    | no       | map of name to command          | [commands](#commands)      |
 | `git`         | no       | object                          | [git](#git)                |
 | `middleware`  | no       | object                          | [Middleware defaults](middleware.md) |
+| `retry`       | no       | object                          | [retry](#retry)            |
+| `mcp_defaults` | no      | object                          | [mcp_defaults](#mcp_defaults) |
 
 Spec objects reject unknown fields. `orno plan x.js` prints a [masked inspection](cli.md#orno-plan) with defaults filled in and secret handles kept as references. `orno schema` prints the spec's JSON Schema and `orno types` its TypeScript declarations (see [Editor support](#editor-support)).
 
@@ -137,6 +139,16 @@ Run-level limits. A breach ends the run: see [Run budget](#run-budget).
 | `max_total_tokens` | no       | integer | greater than 0 when set     | Tokens across every agent call.                      |
 | `max_cost_usd`     | no       | number  | finite, greater than 0      | USD across every agent call. Every agent needs a `price`. |
 
+### retry
+
+Retries of a failed LLM call. The plan-level `retry` applies to every agent; an agent's own `retry` replaces it. Which failures are retried is fixed.
+
+| Field           | Required | Type                     | Default | Meaning                                        |
+| --------------- | -------- | ------------------------ | ------- | ---------------------------------------------- |
+| `max_attempts`  | yes      | integer, 1 to 10         | 3       | Attempts, the first included.                  |
+| `base_delay_ms` | yes      | integer, at least 1      | 500     | Delay before the first retry; it grows exponentially. |
+| `max_delay_ms`  | yes      | integer, at least `base_delay_ms` | 8000 | Upper bound on one delay.                |
+
 ### agents
 
 `agents.<name>` configures one agent, called as `ctx.agent.<name>(...)` and delegated to as `subagent.<name>`. `policy` is required, and so are `model` and `provider`.
@@ -151,7 +163,8 @@ Run-level limits. A breach ends the run: see [Run budget](#run-budget).
 | `output_schema` | no       | JSON Schema object           | none    | [Structured final answer](#output_schema).                              |
 | `base_url`      | no       | string                       | none    | [Endpoint override](#base_url-and-headers).                             |
 | `headers`       | no       | map of name to string or secret | `{}` | Extra request headers.                                                  |
-| `price`         | no       | `{ input_usd_per_mtok, output_usd_per_mtok, cache_read_usd_per_mtok? }` | none | USD per million tokens, each a finite number, 0 or more. No built-in table exists, so prices cannot go stale. Cache reads are charged at `cache_read_usd_per_mtok` when it is set, otherwise at the input price. With it set, a cached prompt token also counts toward `max_total_tokens` at the ratio of the cache price to the input price, so a long cached conversation does not use up the token cap at full weight. |
+| `price`         | no       | `{ input_usd_per_mtok, output_usd_per_mtok, cache_read_usd_per_mtok?, cache_write_usd_per_mtok?, cache_write_1h_usd_per_mtok? }` | none | USD per million tokens, each a finite number, 0 or more. No built-in table exists, so prices cannot go stale. Cache reads are charged at `cache_read_usd_per_mtok` when it is set, otherwise at the input price. With it set, a cached prompt token also counts toward `max_total_tokens` at the ratio of the cache price to the input price, so a long cached conversation does not use up the token cap at full weight. `cache_write_usd_per_mtok` (5-minute TTL) and `cache_write_1h_usd_per_mtok` (1-hour TTL) are cache-write prices; unset means the input price. Anthropic charges 1.25x and 2x input. |
+| `retry`         | no       | [retry](#retry)              | the plan's `retry` | Retry policy for this agent's LLM calls. |
 | `middleware`    | no       | object                       | inherits | [Per-agent overrides](middleware.md#policy-resolution). |
 | `policy`        | yes      | object                       |         | [policy](#policy).                                                      |
 
@@ -198,6 +211,7 @@ Required fields have no default. Defaults below are what `orno plan` prints.
 | --------------------------- | -------- | --------------------------- | ------------ | ----------------------------------------------------------------------- |
 | `max_iterations`            | yes      | integer, at least 1         |              | Loop turns for this agent. Per loop, not shared with subagents.         |
 | `max_total_tokens`          | yes      | integer, at least 1         |              | Tokens for this agent and its subagent tree. Sent to the provider as the completion cap (`max_tokens`) only while 16,384 or fewer remain; above that the provider's default output limit applies and the budget is enforced on each response. |
+| `max_output_tokens`         | no       | integer, at least 1         | none         | Tokens the model may generate in one response. Below `window_tokens` when a [`context_budget`](middleware.md#context-fitting) applies. |
 | `max_tool_calls`            | yes      | integer                     |              | Tool calls across the tree. Must be at least 1 with tools or `output_schema` (`Respond` counts). |
 | `max_subagent_depth`        | yes      | integer                     |              | Delegation levels left below this agent. A `subagent.*` call is allowed while it is at least 1. |
 | `allow_mutations`           | yes      | boolean                     |              | Permits tools with the mutation effect.                                 |
@@ -272,6 +286,7 @@ Object fields and array items can also use raw JSON Schema fragments. `orno plan
 | `auth`              |          | optional | `{ kind: "bearer", token }`, `{ kind: "basic", user, password }`, an [OAuth kind](#oauth-auth-kinds) or `{ kind: "none" }` | Can't be combined with an `Authorization` entry in `headers`. |
 | `call_timeout_secs` | optional | optional | integer, at least 1         | Per `tools/call` timeout. Default 30. |
 | `startup_timeout_secs` | optional | optional | integer, at least 1      | Bound on the whole startup: spawn or connect, handshake and `tools/list`. Default 30. Never longer than what is left of `budget.timeout_secs`. |
+| `effect`            | optional | optional | `"read_only"`, `"network"`, `"mutations"` or `"mutations_and_network"` | Side effects of the server's tools, checked against `allow_mutations` and `allow_network`. MCP tool annotations are not read. Default `"mutations_and_network"`. |
 
 #### OAuth auth kinds
 
@@ -288,6 +303,12 @@ Both kinds use the OAuth client-credentials grant. orno discovers the token endp
 | `resource`    | optional              | optional                | absolute url, no fragment | Token audience. Default: the server `url`.            |
 
 Server names may not be underscore-prefixes of each other (`a` and `a_b`): wire tool names would be ambiguous. A server that fails to start or handshake, or misses its startup limit, ends the run before `run()` with `run_finished.ok: false` and `error.kind: "mcp_server_failed"`; the `reason` of a timeout names the limit that ran out.
+
+### mcp_defaults
+
+| Field               | Required | Type                | Meaning                                                    |
+| ------------------- | -------- | ------------------- | ---------------------------------------------------------- |
+| `call_timeout_secs` | no       | integer, at least 1 | `tools/call` timeout for servers that set none; a server's value wins, then this, then 30. |
 
 ### commands
 

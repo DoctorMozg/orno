@@ -415,6 +415,7 @@ mod tests {
         AgentPolicy {
             max_iterations: 1,
             max_total_tokens: 1_000,
+            max_output_tokens: None,
             max_cost_usd: None,
             max_tool_calls: 1,
             max_subagent_depth: 0,
