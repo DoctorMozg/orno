@@ -61,7 +61,9 @@ struct BashArgs {
     #[schemars(description = "Max seconds to wait. Must be between 1 and 600. Defaults to 60.")]
     #[serde(default)]
     timeout_secs: Option<u64>,
-    #[schemars(description = "Working directory override.")]
+    #[schemars(
+        description = "Working directory override. A relative path resolves against the first root; an absolute path must be inside a root."
+    )]
     #[serde(default)]
     cwd: Option<String>,
 }
