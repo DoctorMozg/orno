@@ -123,6 +123,7 @@ pub(crate) fn build_agent_executor(args: BuildLoopAgentArgs<'_>) -> AgentExecuto
             sink,
             redactor,
             body_excerpt_max_bytes,
+            spill: Some(std::env::temp_dir()),
             tools,
         })
     });

@@ -18,8 +18,10 @@ mod compaction;
 mod history;
 pub(crate) mod policy;
 mod run;
+pub(crate) mod spill;
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use reqwest::header::HeaderValue;
@@ -69,6 +71,11 @@ pub struct LoopAgentConfig {
     /// route through [`crate::error::AgentError::UnknownToolCalled`] since every
     /// name validates against this set.
     pub tools: Vec<Arc<dyn ToolHandler>>,
+    /// Directory holding the run-scoped spill dir that `ScriptRunner` creates
+    /// (`orno-<run_id>`). With it, tool output over the model cap is saved
+    /// there and the agent gets a path to page it back. `None` truncates to
+    /// a head-and-tail excerpt only.
+    pub spill: Option<PathBuf>,
 }
 
 pub struct LoopAgent {
@@ -106,6 +113,7 @@ impl LoopAgent {
             sink,
             redactor: Arc::new(Redactor::default()),
             body_excerpt_max_bytes: DEFAULT_BODY_EXCERPT_BYTES,
+            spill: None,
             tools: Vec::new(),
         })
     }
@@ -412,6 +420,7 @@ mod tests {
     mod history_compaction;
     mod output_schema;
     mod parse_retry;
+    mod spill;
     mod strictness_effects;
     mod strictness_iteration;
     mod strictness_resources;

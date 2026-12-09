@@ -179,6 +179,7 @@ async fn run_with_api_error(
         sink: sink.clone(),
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes,
+        spill: None,
         tools: Vec::new(),
     });
     let mut req = request();
@@ -349,6 +350,7 @@ async fn provider_error_body_masks_configured_secrets_everywhere() {
             ECHOED_SECRET.to_string(),
         )]))),
         body_excerpt_max_bytes: DEFAULT_BODY_EXCERPT_BYTES,
+        spill: None,
         tools: Vec::new(),
     });
 
@@ -802,6 +804,7 @@ async fn prompt_excerpt_redacts_known_secret_values() {
         sink: sink.clone(),
         redactor,
         body_excerpt_max_bytes: 2048,
+        spill: None,
         tools: Vec::new(),
     });
     let mut req = request();
@@ -849,6 +852,7 @@ async fn active_privacy_checks_configured_secrets_and_pii_on_original_prompt() {
         sink: sink.clone(),
         redactor,
         body_excerpt_max_bytes: 64,
+        spill: None,
         tools: Vec::new(),
     });
     let mut req = request();
@@ -888,6 +892,7 @@ async fn prompt_excerpt_truncates_at_configured_cap() {
         sink: sink.clone(),
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 32,
+        spill: None,
         tools: Vec::new(),
     });
     let mut req = request();
