@@ -193,7 +193,7 @@ fn prepare_rejects_an_rw_symlink_that_leaves_the_roots() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(elsewhere.path(), &link).expect("symlink");
     let mut sandbox = spec(&[], &[&link], false);
-    let roots = [root.path().to_path_buf()];
+    let roots = [Root::rw(root.path())];
     let site = SandboxSite {
         spec: &mut sandbox,
         roots: Some(&roots),
@@ -594,19 +594,19 @@ mod linux {
         assert!(!late.exists(), "a background process outlived the timeout");
     }
 
-    fn bash_in(rw: &Path) -> (BashHandler, SandboxSpec, Vec<PathBuf>) {
+    fn bash_in(rw: &Path) -> (BashHandler, SandboxSpec, Vec<Root>) {
         let sandbox = spec(&[], &[rw], false);
         (
             BashHandler::with_sandbox(Some(bwrap())),
             sandbox,
-            vec![rw.to_path_buf()],
+            vec![Root::rw(rw)],
         )
     }
 
     async fn bash(
         handler: &BashHandler,
         sandbox: &SandboxSpec,
-        roots: &[PathBuf],
+        roots: &[Root],
         args: Value,
     ) -> Result<String, ToolError> {
         let inv = ToolInvocation {
@@ -684,7 +684,7 @@ mod linux {
     #[tokio::test]
     async fn bash_tool_without_bwrap_is_denied_not_run_open() {
         let rw = tmp();
-        let roots = vec![rw.path().to_path_buf()];
+        let roots = vec![Root::rw(rw.path())];
         let sandbox = spec(&[], &[rw.path()], false);
 
         let err = bash(

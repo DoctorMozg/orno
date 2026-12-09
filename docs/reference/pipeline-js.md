@@ -87,6 +87,7 @@ A handle is accepted only in these fields. A handle elsewhere causes plan valida
 | Field                          | Example                                   |
 | ------------------------------ | ----------------------------------------- |
 | `agents.<name>.headers.<h>`    | `{ Authorization: secret("T") }`          |
+| `agents.<name>.policy.bash_env.set.<k>` | `Bash` environment (applied in a later release) |
 | `mcp_servers.<name>.env.<k>`   | stdio server environment                  |
 | `mcp_servers.<name>.headers.<h>` | http server header                      |
 | `mcp_servers.<name>.auth.token` / `auth.password` | bearer or basic auth   |
@@ -192,14 +193,15 @@ Entries are exact strings:
 | `mcp.<server>.<tool>`     | One tool of a declared MCP server.                        |
 | `mcp.<server>.*`          | Every tool the server advertises at handshake. Only a whole `*` segment is a wildcard. |
 | `subagent.<agent>`        | Delegate to another declared agent.                       |
+| `cmd.<command>`           | A declared command with a [`tool`](#command-tool) block. Validated now; the handler lands in a later release (C13). |
 
 Checks at validation:
 
-- An unknown name, an undeclared agent or server, or a malformed `mcp.` reference (`mcp.srv.`, `mcp.a.b..c`) is an error.
+- An unknown name, an undeclared agent, server or command, a `cmd.<name>` whose command has no `tool` block, or a malformed `mcp.` reference (`mcp.srv.`, `mcp.a.b..c`) is an error.
 - Two entries that share a wire name (`a.b` and `a_b`) are an error.
-- Each tool needs its effect enabled in the policy: `Write` and `Edit` need `allow_mutations`, `WebFetch` needs `allow_network`, `SetState` needs `allow_context_writes`, and `Bash` and every `mcp.*` tool need both `allow_mutations` and `allow_network`.
+- Each tool needs its effect enabled in the policy: `Write` and `Edit` need `allow_mutations`, `WebFetch` needs `allow_network`, `SetState` needs `allow_context_writes`, and `Bash` and every `mcp.*` tool need both `allow_mutations` and `allow_network`. A `cmd.*` tool needs the gates its declared `effect` names, like an MCP server.
 - `max_tool_calls` must be above 0 when `allowed_tools` is not empty.
-- A `subagent.<child>` must not be more permissive than its parent: no `allow_*` flag the parent lacks, every child root inside a parent root (when the parent has roots), and `child.max_subagent_depth + 1 <= parent.max_subagent_depth`.
+- A `subagent.<child>` must not be more permissive than its parent: no `allow_*` flag the parent lacks, every child `rw` root inside a parent `rw` root and every child `ro` root inside any parent root (when the parent has roots), and `child.max_subagent_depth + 1 <= parent.max_subagent_depth`.
 
 `Read`, `Write`, `Edit`, `Grep` and `Glob` also need non-empty `policy.roots`. That check happens when the call starts, not in `validate`: the call fails with `executor_error` and `invalid agent policy: policy.roots must be non-empty ...`.
 
@@ -222,13 +224,15 @@ Required fields have no default. Defaults below are what `orno plan` prints.
 | `allow_context_writes`      | no       | boolean                     | `false`      | Permits `SetState`.                                                     |
 | `allowed_domains`           | no       | string[]                    | `[]`         | Host allowlist for `WebFetch` and URLs in MCP arguments. Empty means no restriction. A domain matches itself and its subdomains. |
 | `blocked_domains`           | no       | string[]                    | `[]`         | Always wins over `allowed_domains`.                                     |
-| `roots`                     | no       | string[]                    | `[]`         | Directories the file tools are jailed to. A relative root resolves against orno's working directory. A relative tool path resolves against `roots[0]`, which is also the default search directory and `Bash`'s base. No entry may contain `..`. |
+| `roots`                     | no       | (string or `{ path, mode }`)[] | `[]`      | Directories the file tools are jailed to. A string is an `rw` root; `{ path, mode: "ro" \| "rw" }` sets the mode (both keys required). `roots[0]` must be `rw`. A relative root resolves against orno's working directory. A relative tool path resolves against `roots[0]`, which is also the default search directory and `Bash`'s base. No entry may contain `..`. `ro` roots are validated now; tools treat them as writable until a later release (C10). |
+| `search`                    | no       | `{ hidden?, respect_ignore? }` | `{ hidden: false, respect_ignore: true }` | How `Grep` and `Glob` walk the roots: `hidden` visits dot files, `respect_ignore` honors `.gitignore` / `.ignore`. Both optional. Set by the author, never by the model. Validated now; the tools read it in a later release (C11). |
+| `bash_env`                  | no       | `{ set?, pass? }`           | none         | Environment for the `Bash` child: `set` maps names to a string or secret (every literal is redacted like a credential), `pass` lists names copied from orno's environment. Names must be non-empty without `=` or NUL; `LD_*` and `DYLD_*` are rejected; `PATH` in `set` needs a `sandbox`. Validated now; `Bash` applies it in a later release (C11). |
 | `max_message_history_bytes` | no       | integer or `null`           | 4194304      | Soft cap on conversation size. Oldest whole turns are removed, but the newest turn is always kept. `null` disables it. |
 | `on_history_overflow`       | no       | `"truncate"` or `"summarize"` | `"truncate"` | `summarize` has the agent's model summarize removed turns (charged to the token budget). Needs a non-null `max_message_history_bytes`. |
 | `unconfined_shell`          | no       | boolean                     | `false`      | Accepts `Bash` next to `roots` or `allowed_domains`, which a shell escapes. |
 | `sandbox`                   | no       | [sandbox](#sandbox)         | none         | Runs `Bash` under bubblewrap. Needs `Bash` in `allowed_tools`.          |
 
-`Bash` with `roots` or `allowed_domains` is rejected unless `unconfined_shell: true`, or a `sandbox` covers it: every `rw` path absolute and inside a root, and `network: false` when `allowed_domains` is set.
+`Bash` with `roots` or `allowed_domains` is rejected unless `unconfined_shell: true`, or a `sandbox` covers it: every `rw` path absolute and inside a root, and `network: false` when `allowed_domains` is set. With any `ro` root, `Bash` always needs a `sandbox` whose `rw` paths are absolute and inside an `rw` root; `unconfined_shell` does not waive this.
 
 Two warnings print to stderr and do not fail validation: domain lists with `allow_network: false`, and MCP tools next to `roots` or `allowed_domains` (MCP servers run outside those limits).
 
@@ -320,8 +324,17 @@ Server names may not be underscore-prefixes of each other (`a` and `a_b`): wire 
 | `env`          | no       | map of name to string or secret | Added to the safe allowlist (`PATH`, `HOME`, `USER`, `TMPDIR`, `LANG`, `LC_ALL`, `TERM`). Names must be non-empty without `=` or NUL. |
 | `timeout_secs` | no       | integer, at least 1             | Default limit per call. A call's own `timeout_secs` wins.        |
 | `sandbox`      | no       | [sandbox](#sandbox)             | Runs the command under bubblewrap.                               |
+| `tool`         | no       | [command tool](#command-tool)   | Offers the command to agents as `cmd.<name>`. Validated now; the handler lands in a later release (C13). |
 
 Output is captured per stream up to `--max-node-output-bytes` (default 8 MiB), redacted first.
+
+#### command tool
+
+| Field         | Required | Type                         | Default                   | Meaning                                                 |
+| ------------- | -------- | ---------------------------- | ------------------------- | ------------------------------------------------------- |
+| `description` | yes      | non-blank string             |                           | What the model reads about the tool. `orno plan` masks credentials in it. |
+| `effect`      | no       | `"read_only"`, `"network"`, `"mutations"` or `"mutations_and_network"` | `"mutations_and_network"` | Checked against the calling agent's `allow_mutations` and `allow_network`. `read_only` needs the command's `sandbox` with `network: false` and no `rw` paths. |
+| `allow_args`  | no       | boolean                      | `false`                   | Whether the model may append arguments to `argv`.       |
 
 ### sandbox
 

@@ -9,7 +9,7 @@ use crate::events::{BudgetKind, Event, EventSink, InMemorySink, Redactor};
 use crate::llm::{
     Effort, LlmResponse, LlmTransport, OrnoChatToolCall, Usage, dummy::ScriptedTransport,
 };
-use crate::pipeline::{AgentConfig, AgentPolicy, OnHistoryOverflow, OnParseError};
+use crate::pipeline::{AgentConfig, AgentPolicy, OnHistoryOverflow, OnParseError, Root};
 use crate::tool::ToolHandler;
 use std::sync::{Arc, Weak};
 
@@ -110,6 +110,8 @@ pub(super) fn child_agent_config() -> AgentConfig {
             allowed_domains: Vec::new(),
             blocked_domains: Vec::new(),
             roots: Vec::new(),
+            search: Default::default(),
+            bash_env: Default::default(),
             on_parse_error: OnParseError::Fail,
             max_message_history_bytes: None,
             on_history_overflow: OnHistoryOverflow::Truncate,
@@ -638,7 +640,7 @@ fn child_with_roots(roots: Vec<std::path::PathBuf>) -> AgentConfig {
     child.system = Some("You are alpha".into());
     child.allowed_tools = vec!["Read".into()];
     child.policy.max_iterations = 3;
-    child.policy.roots = roots;
+    child.policy.roots = roots.into_iter().map(Root::rw).collect();
     child
 }
 
@@ -668,7 +670,7 @@ async fn child_gets_its_own_system_prompt_roots_and_effort() {
     req.effort = Some(Effort::Low);
     req.policy.max_iterations = 3;
     req.policy.max_subagent_depth = 1;
-    req.policy.roots = vec![root.clone()];
+    req.policy.roots = vec![Root::rw(root.clone())];
     req.allowed_tools = vec!["subagent.child".into()];
 
     let out = agent
@@ -728,7 +730,7 @@ async fn child_root_outside_the_parent_roots_is_rejected(#[case] dotdot: bool) {
     let mut req = request();
     req.policy.max_iterations = 3;
     req.policy.max_subagent_depth = 1;
-    req.policy.roots = vec![parent_dir.path().to_path_buf()];
+    req.policy.roots = vec![Root::rw(parent_dir.path())];
     req.allowed_tools = vec!["subagent.child".into()];
 
     let err = agent

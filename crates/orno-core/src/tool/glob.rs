@@ -95,13 +95,12 @@ fn render(mut paths: Vec<String>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use rstest::{fixture, rstest};
     use serde_json::json;
     use tempfile::TempDir;
 
     use super::*;
+    use crate::pipeline::Root;
     use crate::tool::search_util::fixtures::{roots_of, sample_tree};
 
     #[fixture]
@@ -109,7 +108,7 @@ mod tests {
         sample_tree()
     }
 
-    async fn glob(roots: &[PathBuf], args: Value) -> Result<String, ToolError> {
+    async fn glob(roots: &[Root], args: Value) -> Result<String, ToolError> {
         GlobHandler
             .invoke(ToolInvocation::for_test_with_roots("call-1", roots), args)
             .await

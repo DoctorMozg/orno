@@ -18,6 +18,7 @@ use tracing::info;
 pub use bwrap::Bwrap;
 
 use crate::error::SandboxError;
+use crate::pipeline::Root;
 
 /// What a sandboxed child can reach. The system directories (`/usr`, `/etc`,
 /// `/bin`, `/lib*`) are always mounted read-only; everything else on the host
@@ -117,7 +118,7 @@ fn resolve_path(path: &Path, base: &Path, field: &'static str) -> Result<PathBuf
 #[derive(Debug)]
 pub struct SandboxSite<'a> {
     pub spec: &'a mut SandboxSpec,
-    pub roots: Option<&'a [PathBuf]>,
+    pub roots: Option<&'a [Root]>,
 }
 
 /// Run-start check for every configured sandbox: find `bwrap` through
@@ -182,16 +183,18 @@ pub(crate) fn missing_bwrap() -> SandboxError {
 fn check_rw_in_roots(
     declared: &[PathBuf],
     resolved: &[PathBuf],
-    roots: &[PathBuf],
+    roots: &[Root],
 ) -> Result<(), SandboxError> {
     let roots: Vec<PathBuf> = roots
         .iter()
         .map(|root| {
-            root.canonicalize().map_err(|e| SandboxError::InvalidPath {
-                path: root.display().to_string(),
-                field: "roots",
-                reason: format!("cannot be resolved ({e})"),
-            })
+            root.path()
+                .canonicalize()
+                .map_err(|e| SandboxError::InvalidPath {
+                    path: root.path().display().to_string(),
+                    field: "roots",
+                    reason: format!("cannot be resolved ({e})"),
+                })
         })
         .collect::<Result<_, _>>()?;
     for (declared, resolved) in declared.iter().zip(resolved) {

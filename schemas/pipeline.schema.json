@@ -189,6 +189,10 @@
             "type": "string"
           }
         },
+        "bash_env": {
+          "description": "Environment the `Bash` child gets on top of the safe allowlist.",
+          "$ref": "#/$defs/BashEnv"
+        },
         "blocked_domains": {
           "type": "array",
           "default": [],
@@ -263,11 +267,11 @@
           "$ref": "#/$defs/OnParseError"
         },
         "roots": {
-          "description": "Filesystem roots the `Read` / `Write` / `Edit` / `Grep` / `Glob`\nbuiltins are jailed to. When the agent's `allowed_tools` list\ncontains any of those names, this list must be non-empty —\n`LoopAgent` rejects with `AgentError::InvalidPolicy` at run start.\nAn absolute path must sit inside some root; a relative path\nresolves against `roots[0]`, which is also the default search\ndirectory for `Grep` / `Glob` and the base for Bash `cwd`.",
+          "description": "Filesystem roots the `Read` / `Write` / `Edit` / `Grep` / `Glob`\nbuiltins are jailed to. When the agent's `allowed_tools` list\ncontains any of those names, this list must be non-empty —\n`LoopAgent` rejects with `AgentError::InvalidPolicy` at run start.\nAn absolute path must sit inside some root; a relative path\nresolves against `roots[0]`, which is also the default search\ndirectory for `Grep` / `Glob` and the base for Bash `cwd`.\nAn entry is a path (`rw`) or `{ path, mode }`; `roots[0]` must be `rw`.",
           "type": "array",
           "default": [],
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/Root"
           }
         },
         "sandbox": {
@@ -281,6 +285,10 @@
             }
           ],
           "default": null
+        },
+        "search": {
+          "description": "How `Grep` / `Glob` walk the roots. Set by the pipeline author, never\nby model arguments.",
+          "$ref": "#/$defs/SearchPolicy"
         },
         "unconfined_shell": {
           "description": "Acknowledges that `Bash` escapes `allowed_domains` and `roots`:\na shell can open any connection and touch any path orno cannot\nsee. Pipeline validation rejects an agent that lists `Bash`\nnext to either confinement unless this is `true`.",
@@ -298,6 +306,27 @@
         "allow_network",
         "on_parse_error"
       ]
+    },
+    "BashEnv": {
+      "description": "Environment for the `Bash` child beyond the safe allowlist.",
+      "type": "object",
+      "properties": {
+        "pass": {
+          "description": "Variables copied from orno's own environment when present.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "set": {
+          "description": "Variables set to these values. A value may be a secret handle, and\nevery literal is redacted like a credential.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretString"
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "CacheTelemetrySettings": {
       "description": "Opt in to separate reporting of provider cache observations.",
@@ -379,11 +408,39 @@
           "format": "uint64",
           "default": null,
           "minimum": 0
+        },
+        "tool": {
+          "description": "Offers the command to agents as the tool `cmd.<name>`.",
+          "$ref": "#/$defs/CommandTool"
         }
       },
       "additionalProperties": false,
       "required": [
         "argv"
+      ]
+    },
+    "CommandTool": {
+      "description": "How a command is offered to agents as a tool.",
+      "type": "object",
+      "properties": {
+        "allow_args": {
+          "description": "Whether the model may append arguments to `argv`.",
+          "type": "boolean",
+          "default": false
+        },
+        "description": {
+          "description": "What the model reads about the tool; must not be blank.",
+          "type": "string"
+        },
+        "effect": {
+          "description": "Side effects the command has, checked against the calling agent's\ngates. `read_only` needs a closed `sandbox` that writes nowhere.",
+          "$ref": "#/$defs/DeclaredEffect",
+          "default": "mutations_and_network"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "description"
       ]
     },
     "CompressionSettings": {
@@ -1096,6 +1153,49 @@
         "max_delay_ms"
       ]
     },
+    "Root": {
+      "description": "One filesystem root of an agent. JSON takes a path (read-write) or\n`{ path, mode }`; an `rw` root prints as a plain path.",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/RootEntry"
+        }
+      ]
+    },
+    "RootEntry": {
+      "description": "A root with an explicit mode.",
+      "type": "object",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/RootMode"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "mode"
+      ]
+    },
+    "RootMode": {
+      "description": "Whether an agent may write under a root or only read it.",
+      "oneOf": [
+        {
+          "description": "Read-only.",
+          "type": "string",
+          "const": "ro"
+        },
+        {
+          "description": "Read-write.",
+          "type": "string",
+          "const": "rw"
+        }
+      ]
+    },
     "SandboxSpec": {
       "description": "What a sandboxed child can reach. The system directories (`/usr`, `/etc`,\n`/bin`, `/lib*`) are always mounted read-only; everything else on the host\nis invisible unless listed here.",
       "type": "object",
@@ -1125,6 +1225,23 @@
       "required": [
         "network"
       ]
+    },
+    "SearchPolicy": {
+      "description": "How `Grep` and `Glob` walk the roots.",
+      "type": "object",
+      "properties": {
+        "hidden": {
+          "description": "Visit hidden files and directories.",
+          "type": "boolean",
+          "default": false
+        },
+        "respect_ignore": {
+          "description": "Skip what `.gitignore` and `.ignore` files exclude.",
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
     },
     "SecretRef": {
       "description": "The handle form of a secret reference.",

@@ -33,7 +33,7 @@ use crate::error::{AgentError, ToolError};
 use crate::events::{Event, EventSink};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
-use crate::pipeline::{AgentConfig, AgentPolicy};
+use crate::pipeline::{AgentConfig, AgentPolicy, Root};
 
 #[derive(Clone)]
 pub struct SubagentHandler {
@@ -182,9 +182,12 @@ impl SubagentHandler {
         if inv.roots.is_empty() {
             return Ok(());
         }
-        for root in &self.child_config.policy.roots {
+        for root in self.child_config.policy.roots.iter().map(Root::path) {
             let escapes = root.components().any(|c| c == Component::ParentDir)
-                || !inv.roots.iter().any(|parent| root.starts_with(parent));
+                || !inv
+                    .roots
+                    .iter()
+                    .any(|parent| root.starts_with(parent.path()));
             if escapes {
                 warn!(
                     subagent.child = %self.child_agent_name,
@@ -427,6 +430,8 @@ mod tests {
             blocked_domains: Vec::new(),
             on_parse_error: OnParseError::Fail,
             roots: Vec::new(),
+            search: Default::default(),
+            bash_env: Default::default(),
             max_message_history_bytes: None,
             on_history_overflow: OnHistoryOverflow::Truncate,
             unconfined_shell: false,

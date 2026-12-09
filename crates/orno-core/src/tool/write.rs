@@ -65,6 +65,7 @@ impl ToolHandler for WriteHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::Root;
 
     use serde_json::json;
     use tempfile::TempDir;
@@ -73,7 +74,7 @@ mod tests {
     async fn writes_new_file() {
         let tmp = TempDir::new().expect("create tempdir");
         let path = tmp.path().join("out.txt");
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
         let handler = WriteHandler;
 
         let result = handler
@@ -94,7 +95,7 @@ mod tests {
         let tmp = TempDir::new().expect("create tempdir");
         let path = tmp.path().join("out.txt");
         std::fs::write(&path, "old").expect("seed file");
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
 
         let handler = WriteHandler;
         handler
@@ -164,7 +165,7 @@ mod tests {
     async fn creates_parent_directories() {
         let tmp = TempDir::new().expect("create tempdir");
         let path = tmp.path().join("subdir").join("nested").join("file.txt");
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
         let handler = WriteHandler;
 
         handler
@@ -188,7 +189,7 @@ mod tests {
         let outside = TempDir::new().expect("create outside");
         // Target is under `outside` dir, which is outside `root`
         let evil_path = outside.path().join("injected").join("evil.txt");
-        let roots = vec![root.path().to_path_buf()];
+        let roots = vec![Root::rw(root.path())];
         let handler = WriteHandler;
 
         let err = handler
@@ -217,7 +218,7 @@ mod tests {
         // write must create them after the jail check succeeds.
         let root = TempDir::new().expect("create root");
         let nested = root.path().join("a").join("b").join("c").join("file.txt");
-        let roots = vec![root.path().to_path_buf()];
+        let roots = vec![Root::rw(root.path())];
         let handler = WriteHandler;
 
         handler
@@ -238,7 +239,7 @@ mod tests {
         let root = TempDir::new().expect("create root");
         let outside = TempDir::new().expect("create outside");
         std::os::unix::fs::symlink(outside.path(), root.path().join("link")).expect("symlink");
-        let roots = vec![root.path().to_path_buf()];
+        let roots = vec![Root::rw(root.path())];
 
         let err = WriteHandler
             .invoke(
@@ -264,7 +265,7 @@ mod tests {
         let path = tmp.path().join("run.sh");
         std::fs::write(&path, "#!/bin/sh\n").expect("seed");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
 
         WriteHandler
             .invoke(
@@ -283,7 +284,7 @@ mod tests {
         let first = TempDir::new().unwrap();
         let second = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
-        let roots = vec![first.path().to_path_buf(), second.path().to_path_buf()];
+        let roots = vec![Root::rw(first.path()), Root::rw(second.path())];
         let inside = second.path().join("out.txt");
         let escaped = outside.path().join("out.txt");
 

@@ -3,6 +3,7 @@ use crate::agent::Agent;
 use crate::agent::loop_agent::LoopAgent;
 use crate::events::{Event, InMemorySink};
 use crate::llm::dummy::ScriptedTransport;
+use crate::pipeline::Root;
 use crate::tool::{ToolEffect, ToolHandler, WebFetchHandler};
 use rstest::rstest;
 use std::sync::Arc;
@@ -170,7 +171,7 @@ async fn projected_bash_keeps_the_ordinary_effect_gate() {
         req.allowed_tools = vec!["Bash".into()];
         req.policy.max_iterations = 2;
         req.policy.max_tool_calls = 1;
-        req.policy.roots = vec![project.clone()];
+        req.policy.roots = vec![Root::rw(project.clone())];
         req.policy.allow_mutations = allow_mutations;
         req.policy.allow_network = allow_network;
         req.middleware = Arc::new(ResolvedMiddleware {

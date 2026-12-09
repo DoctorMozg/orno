@@ -82,6 +82,7 @@ fn read_capped_lossy(path: &Path) -> Result<String, ToolError> {
 mod tests {
     use super::*;
     use crate::error::RecoverableKind;
+    use crate::pipeline::Root;
     use serde_json::json;
 
     #[tokio::test]
@@ -91,7 +92,7 @@ mod tests {
         let contents = "line one\nline two\n";
         std::fs::write(&path, contents).unwrap();
 
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
         let handler = ReadHandler;
         let args = json!({ "path": path.to_str().unwrap() });
         let out = handler
@@ -151,7 +152,7 @@ mod tests {
     async fn nonexistent_file_returns_recoverable_not_found() {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("does-not-exist.txt");
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
         let handler = ReadHandler;
         let args = json!({ "path": path.to_str().unwrap() });
         let err = handler
@@ -186,7 +187,7 @@ mod tests {
         // The test cwd (the crate dir) also contains a Cargo.toml.
         let tmp = tempfile::TempDir::new().unwrap();
         std::fs::write(tmp.path().join("Cargo.toml"), "root copy").unwrap();
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
         let out = ReadHandler
             .invoke(
                 ToolInvocation::for_test_with_roots("call-1", &roots),
@@ -201,7 +202,7 @@ mod tests {
     async fn invalid_utf8_is_decoded_lossily() {
         let tmp = tempfile::TempDir::new().unwrap();
         std::fs::write(tmp.path().join("bin.txt"), b"ok\xff\xfeend").unwrap();
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
         let out = ReadHandler
             .invoke(
                 ToolInvocation::for_test_with_roots("call-1", &roots),
@@ -224,7 +225,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
         let call = ReadHandler.invoke(
             ToolInvocation::for_test_with_roots("call-1", &roots),
             json!({ "path": "pipe" }),
@@ -264,7 +265,7 @@ mod tests {
         let second = tempfile::TempDir::new().unwrap();
         let path = second.path().join("doc.txt");
         std::fs::write(&path, "from second root").unwrap();
-        let roots = vec![first.path().to_path_buf(), second.path().to_path_buf()];
+        let roots = vec![Root::rw(first.path()), Root::rw(second.path())];
 
         let out = ReadHandler
             .invoke(

@@ -352,8 +352,6 @@ fn clip_line(text: Cow<'_, str>) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use rstest::{fixture, rstest};
     use serde_json::json;
     use tempfile::TempDir;
@@ -361,6 +359,7 @@ mod tests {
     use super::*;
     use crate::error::RecoverableKind;
     use crate::middleware::MiddlewareConfig;
+    use crate::pipeline::Root;
     use crate::tool::search_util::fixtures::{roots_of, sample_tree};
 
     #[fixture]
@@ -368,7 +367,7 @@ mod tests {
         sample_tree()
     }
 
-    async fn grep(roots: &[PathBuf], args: Value) -> Result<String, ToolError> {
+    async fn grep(roots: &[Root], args: Value) -> Result<String, ToolError> {
         GrepHandler
             .invoke(ToolInvocation::for_test_with_roots("call-1", roots), args)
             .await
@@ -393,7 +392,7 @@ mod tests {
             )
             .unwrap();
         }
-        let roots = [root.path().to_owned()];
+        let roots = [Root::rw(root.path())];
         let policy: MiddlewareConfig = serde_json::from_value(json!({"pii":{}})).unwrap();
         let policy = policy.resolve(None);
         let args = json!({"pattern": "needle"});
@@ -416,7 +415,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let other = TempDir::new().unwrap();
         let private = "missing-root@example.test";
-        let roots = [home.path().join(private), other.path().to_path_buf()];
+        let roots = [Root::rw(home.path().join(private)), Root::rw(other.path())];
         let policy: MiddlewareConfig = serde_json::from_value(json!({"pii":{}})).unwrap();
         let policy = policy.resolve(None);
         for middleware in [None, Some(&policy)] {

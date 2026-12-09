@@ -48,6 +48,49 @@ fn rejection(value: Value) -> String {
     check(value).expect_err("spec must be rejected")
 }
 
+/// Accepted when `rejected_for` is empty, otherwise rejected with every needle in the error.
+fn assert_outcome(result: Result<PipelineSpec, String>, rejected_for: &[&str]) {
+    match result {
+        Ok(_) => assert!(
+            rejected_for.is_empty(),
+            "accepted, expected a rejection naming {rejected_for:?}"
+        ),
+        Err(err) => {
+            assert!(!rejected_for.is_empty(), "expected acceptance: {err}");
+            for needle in rejected_for {
+                assert!(err.contains(needle), "missing `{needle}` in {err}");
+            }
+        },
+    }
+}
+
+fn ro_root(path: &str) -> Value {
+    json!({ "path": path, "mode": "ro" })
+}
+
+fn rw_root(path: &str) -> Value {
+    json!({ "path": path, "mode": "rw" })
+}
+
+const NEEDS_MUTATIONS: &str = "requires mutations but allow_mutations is false";
+const NEEDS_NETWORK: &str = "requires network but allow_network is false";
+
+/// Accepted when `expected` is empty, otherwise rejected naming `tool` for exactly those gates.
+fn assert_effect_gates(result: Result<PipelineSpec, String>, tool: &str, expected: &[&str]) {
+    if expected.is_empty() {
+        result.expect("the declared effect is granted");
+        return;
+    }
+    let err = result.expect_err("the declared effect is not granted");
+    for needle in [NEEDS_MUTATIONS, NEEDS_NETWORK] {
+        assert_eq!(
+            err.contains(&format!("`{tool}` {needle}")),
+            expected.contains(&needle),
+            "{needle}: {err}"
+        );
+    }
+}
+
 #[rstest]
 #[case::stdio_without_command(
     json!({ "transport": "stdio", "command": [] }),
@@ -461,6 +504,35 @@ mod delegation {
             Value::Null,
         ));
         assert!(err.contains("max_subagent_depth"), "{err}");
+    }
+
+    #[rstest]
+    #[case::rw_in_rw(json!(["/work"]), json!(["/work/sub"]), &[])]
+    #[case::rw_object_in_rw(json!(["/work"]), json!([rw_root("/work/sub")]), &[])]
+    #[case::ro_in_rw(json!(["/work"]), json!(["/work/a", ro_root("/work/b")]), &[])]
+    #[case::ro_in_ro(
+        json!(["/work", ro_root("/data")]), json!(["/work/a", ro_root("/data/sub")]), &[]
+    )]
+    #[case::unjailed_parent(json!([]), json!(["/work", ro_root("/data")]), &[])]
+    #[case::rw_in_ro(
+        json!(["/work", ro_root("/data")]), json!(["/data/sub"]),
+        &["`child`", "/data/sub", "`rw` root"]
+    )]
+    #[case::ro_outside(
+        json!(["/work"]), json!(["/work/a", ro_root("/elsewhere")]),
+        &["`child`", "/elsewhere", "is not a subdirectory of any parent root"]
+    )]
+    fn child_root_modes_compose_down(
+        #[case] parent_roots: Value,
+        #[case] child_roots: Value,
+        #[case] rejected_for: &[&str],
+    ) {
+        let value = parent_and_child(
+            json!({ "roots": parent_roots }),
+            json!({ "max_subagent_depth": 1 }),
+            child_roots,
+        );
+        assert_outcome(check(value), rejected_for);
     }
 }
 
@@ -1060,9 +1132,6 @@ mod declared_effect {
 mod mcp_effect {
     use super::*;
 
-    const NEEDS_MUTATIONS: &str = "requires mutations but allow_mutations is false";
-    const NEEDS_NETWORK: &str = "requires network but allow_network is false";
-
     fn server(transport: &str, effect: Option<&str>) -> Value {
         let mut cfg = match transport {
             "stdio" => stdio(),
@@ -1102,18 +1171,7 @@ mod mcp_effect {
             json!({ "a": cfg }),
             json!({ "srv": server(transport, effect) }),
         ));
-        if expected.is_empty() {
-            result.expect("the declared effect is granted");
-            return;
-        }
-        let err = result.expect_err("the declared effect is not granted");
-        for needle in [NEEDS_MUTATIONS, NEEDS_NETWORK] {
-            assert_eq!(
-                err.contains(&format!("`{tool}` {needle}")),
-                expected.contains(&needle),
-                "{needle}: {err}"
-            );
-        }
+        assert_effect_gates(result, tool, expected);
     }
 
     #[rstest]
@@ -1172,6 +1230,332 @@ mod mcp_defaults {
         let err = rejection(value);
         assert!(
             err.contains("mcp_defaults") && err.contains(needle),
+            "{err}"
+        );
+    }
+}
+
+mod root_modes {
+    use super::*;
+
+    fn bash_with_roots(roots: Value, sandbox: Option<Value>, unconfined_shell: bool) -> Value {
+        let mut patch = json!({
+            "roots": roots, "allow_mutations": true, "allow_network": true,
+            "unconfined_shell": unconfined_shell,
+        });
+        if let Some(sandbox) = sandbox {
+            patch["sandbox"] = sandbox;
+        }
+        agent_with(&["Bash"], patch)
+    }
+
+    #[rstest]
+    #[case::strings(json!(["/work", "/data"]), &[])]
+    #[case::rw_object(json!([rw_root("/work")]), &[])]
+    #[case::ro_after_rw(json!(["/work", ro_root("/data")]), &[])]
+    #[case::ro_first(json!([ro_root("/data"), "/work"]), &["roots[0]", "rw"])]
+    #[case::ro_only(json!([ro_root("/data")]), &["roots[0]", "rw"])]
+    #[case::object_without_mode(
+        json!(["/work", { "path": "/data" }]), &["agents.a.policy.roots.1"]
+    )]
+    #[case::unknown_key(
+        json!(["/work", { "path": "/data", "mode": "ro", "writable": false }]),
+        &["writable"]
+    )]
+    #[case::unknown_mode(
+        json!(["/work", { "path": "/data", "mode": "write_only" }]), &["write_only"]
+    )]
+    #[case::parent_dir_in_ro(
+        json!(["/work", ro_root("/data/../etc")]), &["contains `..`"]
+    )]
+    fn root_modes_are_validated(#[case] roots: Value, #[case] rejected_for: &[&str]) {
+        let cfg = agent_with(&["Read"], json!({ "roots": roots }));
+        assert_outcome(check(spec(json!({ "a": cfg }), json!({}))), rejected_for);
+    }
+
+    #[rstest]
+    #[case::no_sandbox(None, false, &["`a`", "`sandbox`"])]
+    #[case::no_sandbox_unconfined(None, true, &["`a`", "`sandbox`"])]
+    #[case::rw_in_rw_root(Some(json!({ "rw": ["/work/out"], "network": false })), false, &[])]
+    #[case::no_rw(Some(json!({ "ro": ["/opt"], "network": false })), false, &[])]
+    #[case::rw_in_ro_root(
+        Some(json!({ "rw": ["/data/out"], "network": false })), false, &["/data/out", "`rw` root"]
+    )]
+    #[case::unconfined_rw_in_ro_root(
+        Some(json!({ "rw": ["/data/out"], "network": false })), true, &["/data/out", "`rw` root"]
+    )]
+    #[case::relative_rw(
+        Some(json!({ "rw": ["out"], "network": false })), false, &["`rw` root"]
+    )]
+    fn ro_root_bash_needs_a_sandbox_writing_only_to_rw_roots(
+        #[case] sandbox: Option<Value>,
+        #[case] unconfined_shell: bool,
+        #[case] rejected_for: &[&str],
+    ) {
+        let cfg = bash_with_roots(
+            json!(["/work", ro_root("/data")]),
+            sandbox,
+            unconfined_shell,
+        );
+        assert_outcome(check(spec(json!({ "a": cfg }), json!({}))), rejected_for);
+    }
+
+    #[test]
+    fn rw_only_roots_all_cover_the_bash_sandbox() {
+        let sandbox = json!({ "rw": ["/data/out"], "network": false });
+        let cfg = bash_with_roots(json!(["/work", "/data"]), Some(sandbox), false);
+        check(spec(json!({ "a": cfg }), json!({}))).expect("every root is rw, so /data covers it");
+    }
+}
+
+mod search_policy {
+    use super::*;
+
+    #[rstest]
+    #[case::omitted(None, &[])]
+    #[case::empty(Some(json!({})), &[])]
+    #[case::hidden(Some(json!({ "hidden": true })), &[])]
+    #[case::ignore_off(Some(json!({ "respect_ignore": false })), &[])]
+    #[case::both(Some(json!({ "hidden": true, "respect_ignore": false })), &[])]
+    #[case::unknown_key(Some(json!({ "follow_links": true })), &["follow_links"])]
+    #[case::wrong_type(Some(json!({ "hidden": "yes" })), &["search.hidden"])]
+    fn search_policy_is_validated(#[case] search: Option<Value>, #[case] rejected_for: &[&str]) {
+        let mut patch = json!({ "roots": ["/work"] });
+        if let Some(search) = search {
+            patch["search"] = search;
+        }
+        let cfg = agent_with(&["Grep", "Glob"], patch);
+        assert_outcome(check(spec(json!({ "a": cfg }), json!({}))), rejected_for);
+    }
+}
+
+mod bash_env {
+    use super::*;
+
+    /// Fixed failure messages and a scrubbed error below, so no failure ever prints it.
+    const VALUE_CANARY: &str = "bash-env-value-canary-5t1z";
+
+    fn bash_env_agent(bash_env: Value, sandbox: bool) -> Value {
+        let mut patch =
+            json!({ "allow_mutations": true, "allow_network": true, "bash_env": bash_env });
+        if sandbox {
+            patch["sandbox"] = json!({ "network": false });
+        }
+        agent_with(&["Bash"], patch)
+    }
+
+    fn check_bash_env(bash_env: Value, sandbox: bool) -> Result<PipelineSpec, String> {
+        check(spec(
+            json!({ "a": bash_env_agent(bash_env, sandbox) }),
+            json!({}),
+        ))
+    }
+
+    #[rstest]
+    #[case::empty(json!({}), false, &[])]
+    #[case::set_plain(json!({ "set": { "MODE": "fast" } }), false, &[])]
+    #[case::pass_plain(json!({ "pass": ["HOME", "PATH"] }), false, &[])]
+    #[case::path_with_sandbox(json!({ "set": { "PATH": "/opt/bin" } }), true, &[])]
+    #[case::path_without_sandbox(
+        json!({ "set": { "PATH": "/opt/bin" } }), false, &["PATH", "sandbox"]
+    )]
+    #[case::dyld_in_set(
+        json!({ "set": { "DYLD_INSERT_LIBRARIES": "/tmp/x.dylib" } }), false,
+        &["DYLD_INSERT_LIBRARIES", "loader"]
+    )]
+    #[case::ld_in_pass(json!({ "pass": ["LD_PRELOAD"] }), false, &["LD_PRELOAD", "loader"])]
+    #[case::dyld_in_pass(
+        json!({ "pass": ["DYLD_LIBRARY_PATH"] }), false, &["DYLD_LIBRARY_PATH", "loader"]
+    )]
+    #[case::empty_in_set(json!({ "set": { "": "x" } }), false, &["bash_env.set", "name"])]
+    #[case::empty_in_pass(json!({ "pass": [""] }), false, &["bash_env.pass", "name"])]
+    #[case::equals_in_set(
+        json!({ "set": { "A=B": "x" } }), false, &["bash_env.set", "A=B", "name"]
+    )]
+    #[case::equals_in_pass(
+        json!({ "pass": ["HOME", "A=B"] }), false, &["bash_env.pass", "A=B", "name"]
+    )]
+    #[case::nul_in_set(json!({ "set": { "A\u{0}B": "x" } }), false, &["bash_env.set", "name"])]
+    #[case::nul_in_pass(json!({ "pass": ["A\u{0}B"] }), false, &["bash_env.pass", "name"])]
+    #[case::unknown_key(json!({ "inherit": true }), false, &["inherit"])]
+    fn bash_env_names_are_checked(
+        #[case] bash_env: Value,
+        #[case] sandbox: bool,
+        #[case] rejected_for: &[&str],
+    ) {
+        assert_outcome(check_bash_env(bash_env, sandbox), rejected_for);
+    }
+
+    // `LD_`/`DYLD_` are case-sensitive prefixes and `PATH` an exact name, not substrings.
+    #[rstest]
+    fn bash_env_boundary_names_need_no_sandbox(
+        #[values("BUILD_DIR", "LDFLAGS", "OLD_VAR", "PYTHONPATH", "PATHEXT")] name: &str,
+        #[values(true, false)] in_set: bool,
+    ) {
+        let bash_env = if in_set {
+            json!({ "set": { name: "x" } })
+        } else {
+            json!({ "pass": [name] })
+        };
+        assert_outcome(check_bash_env(bash_env, false), &[]);
+    }
+
+    #[rstest]
+    #[case::ld_preload("LD_PRELOAD", VALUE_CANARY.to_string(), &["LD_PRELOAD", "loader"])]
+    #[case::nul_value("MODE", format!("{VALUE_CANARY}\u{0}"), &["bash_env", "MODE"])]
+    fn bash_env_set_rejection_does_not_echo_the_value(
+        #[case] name: &str,
+        #[case] value: String,
+        #[case] rejected_for: &[&str],
+    ) {
+        let Err(err) = check_bash_env(json!({ "set": { name: value } }), false) else {
+            panic!("accepted, expected a rejection naming {rejected_for:?}");
+        };
+        let scrubbed = err.replace(VALUE_CANARY, "<value>");
+        assert!(
+            !err.contains(VALUE_CANARY),
+            "the error echoes the value: {scrubbed}"
+        );
+        for needle in rejected_for {
+            assert!(
+                scrubbed.contains(needle),
+                "missing `{needle}` in {scrubbed}"
+            );
+        }
+    }
+}
+
+mod command_tool {
+    use super::*;
+
+    fn closed_sandbox() -> Option<Value> {
+        Some(json!({ "network": false }))
+    }
+
+    fn read_only() -> Value {
+        json!({ "description": "Run the linter", "effect": "read_only" })
+    }
+
+    fn permissive(tools: &[&str]) -> Value {
+        agent_with(
+            tools,
+            json!({ "allow_mutations": true, "allow_network": true }),
+        )
+    }
+
+    fn with_commands(agents: Value, commands: Value) -> Value {
+        let mut value = spec(agents, json!({}));
+        value["commands"] = commands;
+        value
+    }
+
+    fn lint(tool: Value, sandbox: Option<Value>) -> Value {
+        let mut cmd = json!({ "argv": ["lint"], "tool": tool });
+        if let Some(sandbox) = sandbox {
+            cmd["sandbox"] = sandbox;
+        }
+        cmd
+    }
+
+    #[rstest]
+    #[case::read_only_closed(read_only(), closed_sandbox(), &[])]
+    #[case::read_only_empty_rw(read_only(), Some(json!({ "rw": [], "network": false })), &[])]
+    #[case::read_only_ro_paths(
+        read_only(), Some(json!({ "ro": ["/opt/lint"], "network": false })), &[]
+    )]
+    #[case::read_only_no_sandbox(read_only(), None, &["read_only", "sandbox"])]
+    #[case::read_only_networked(
+        read_only(), Some(json!({ "network": true })), &["read_only", "sandbox"]
+    )]
+    #[case::read_only_rw(
+        read_only(), Some(json!({ "rw": ["/work/out"], "network": false })),
+        &["read_only", "sandbox"]
+    )]
+    #[case::read_only_ro_and_rw(
+        read_only(), Some(json!({ "ro": ["/opt/lint"], "rw": ["/work/out"], "network": false })),
+        &["read_only", "sandbox"]
+    )]
+    #[case::default_effect(json!({ "description": "Run the linter" }), None, &[])]
+    #[case::mutations_with_args(
+        json!({ "description": "Fix lints", "effect": "mutations", "allow_args": true }), None, &[]
+    )]
+    #[case::empty_description(json!({ "description": "" }), None, &["description"])]
+    #[case::blank_description(json!({ "description": " \t " }), None, &["description"])]
+    #[case::missing_description(
+        json!({ "effect": "read_only" }), closed_sandbox(), &["description"]
+    )]
+    #[case::unknown_effect(
+        json!({ "description": "x", "effect": "write_only" }), None, &["write_only"]
+    )]
+    #[case::unknown_key(json!({ "description": "x", "args_schema": {} }), None, &["args_schema"])]
+    fn command_tool_is_validated(
+        #[case] tool: Value,
+        #[case] sandbox: Option<Value>,
+        #[case] rejected_for: &[&str],
+    ) {
+        let value = with_commands(json!({}), json!({ "run": lint(tool, sandbox) }));
+        assert_outcome(check(value), rejected_for);
+    }
+
+    #[rstest]
+    #[case::read_only_no_gates(Some("read_only"), (false, false), &[])]
+    #[case::mutations_granted(Some("mutations"), (true, false), &[])]
+    #[case::default_both_gates(None, (true, true), &[])]
+    #[case::mutations_denied(Some("mutations"), (false, true), &[NEEDS_MUTATIONS])]
+    #[case::network_denied(Some("network"), (true, false), &[NEEDS_NETWORK])]
+    #[case::default_no_gates(None, (false, false), &[NEEDS_MUTATIONS, NEEDS_NETWORK])]
+    fn command_tool_effect_is_gated_by_the_agent(
+        #[case] effect: Option<&str>,
+        #[case] (mutations, network): (bool, bool),
+        #[case] expected: &[&str],
+    ) {
+        let mut tool = json!({ "description": "Run the linter" });
+        if let Some(effect) = effect {
+            tool["effect"] = json!(effect);
+        }
+        let cfg = agent_with(
+            &["cmd.lint"],
+            json!({ "allow_mutations": mutations, "allow_network": network }),
+        );
+        let value = with_commands(
+            json!({ "a": cfg }),
+            json!({ "lint": lint(tool, closed_sandbox()) }),
+        );
+        assert_effect_gates(check(value), "cmd.lint", expected);
+    }
+
+    #[test]
+    fn command_tool_reference_needs_the_tool_block() {
+        let value = with_commands(
+            json!({ "a": permissive(&["cmd.x"]) }),
+            json!({ "x": { "argv": ["x"] } }),
+        );
+        let err = rejection(value);
+        assert!(err.contains("cmd.x") && err.contains("`tool`"), "{err}");
+        assert!(
+            !err.contains("is not a known builtin"),
+            "a declared command gets its own diagnosis: {err}"
+        );
+    }
+
+    #[test]
+    fn command_tool_reference_to_an_undeclared_command_is_rejected() {
+        let value = with_commands(
+            json!({ "a": permissive(&["cmd.ghost"]) }),
+            json!({ "lint": { "argv": ["lint"] } }),
+        );
+        let err = rejection(value);
+        assert!(
+            err.contains("cmd.ghost") && err.contains("`ghost`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn command_tool_is_named_in_the_unknown_tool_message() {
+        let err = rejection(spec(json!({ "a": permissive(&["Teleport"]) }), json!({})));
+        assert!(
+            err.contains("not a known builtin") && err.contains("cmd."),
             "{err}"
         );
     }

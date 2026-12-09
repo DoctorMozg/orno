@@ -33,6 +33,7 @@ use crate::execution::render_error_chain;
 use crate::llm::ImagePart;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
+use crate::pipeline::{BashEnv, Root, SearchPolicy};
 use crate::sandbox::{Bwrap, SandboxSpec};
 use net_guard::DomainRules;
 
@@ -180,7 +181,13 @@ pub struct ToolInvocation<'a> {
     /// the handler is dispatched outside a `LoopAgent` (unit tests).
     /// An absolute path must sit inside some root; a relative one
     /// resolves against `roots[0]`. Non-file handlers ignore this field.
-    pub roots: &'a [PathBuf],
+    pub roots: &'a [Root],
+    /// The calling agent's `search` policy for `Grep` / `Glob`. The default
+    /// outside a `LoopAgent` (unit tests).
+    pub search: SearchPolicy,
+    /// The calling agent's `bash_env`, for the `Bash` child. Empty outside a
+    /// `LoopAgent` (unit tests).
+    pub bash_env: &'a BashEnv,
     /// The calling agent's `allowed_domains` / `blocked_domains`.
     /// `WebFetch` re-applies them to every redirect hop, since the
     /// policy gate only sees the first URL. Empty outside a `LoopAgent`.
@@ -309,6 +316,12 @@ impl<'a> StateHandle<'a> {
 }
 
 #[cfg(test)]
+static NO_BASH_ENV: BashEnv = BashEnv {
+    set: std::collections::BTreeMap::new(),
+    pass: Vec::new(),
+};
+
+#[cfg(test)]
 impl<'a> ToolInvocation<'a> {
     /// Shorthand used by handler unit tests that do not care about run
     /// / node identity. Keeps test bodies from repeating the same four
@@ -322,6 +335,8 @@ impl<'a> ToolInvocation<'a> {
             state_handle: None,
             budget: None,
             roots: &[],
+            search: SearchPolicy::default(),
+            bash_env: &NO_BASH_ENV,
             domains: DomainRules::default(),
             sandbox: None,
             middleware: None,
@@ -332,7 +347,7 @@ impl<'a> ToolInvocation<'a> {
     /// Variant of `for_test` for handler tests that need to exercise
     /// the filesystem root-jail. Borrows a caller-owned `roots` slice
     /// so the test can build it from `tempfile::TempDir` paths.
-    pub(crate) fn for_test_with_roots(call_id: &'a str, roots: &'a [PathBuf]) -> Self {
+    pub(crate) fn for_test_with_roots(call_id: &'a str, roots: &'a [Root]) -> Self {
         Self {
             run_id: "run_test",
             node_id: "n",
@@ -341,6 +356,8 @@ impl<'a> ToolInvocation<'a> {
             state_handle: None,
             budget: None,
             roots,
+            search: SearchPolicy::default(),
+            bash_env: &NO_BASH_ENV,
             domains: DomainRules::default(),
             sandbox: None,
             middleware: None,
@@ -579,7 +596,7 @@ mod mutation_privacy_tests {
         let mut buffer = [MaybeUninit::uninit(); 64];
         #[cfg(target_os = "linux")]
         let mut activity = watch_file_io(&target, &mut buffer);
-        let roots = [root.path().to_path_buf()];
+        let roots = [Root::rw(root.path())];
         let middleware = privacy_for_path(&format!("{PRIVATE_NAME}$"));
         let mut inv = ToolInvocation::for_test_with_roots("mutation-on", &roots);
         inv.middleware = Some(&middleware);
@@ -621,7 +638,7 @@ mod mutation_privacy_tests {
         fs::create_dir(&target_root).unwrap();
         let root_alias = fixture.path().join("root-alias");
         symlink(&target_root, &root_alias).unwrap();
-        let roots = [root_alias];
+        let roots = [Root::rw(root_alias)];
         let middleware = privacy_for_path(&format!("{PRIVATE_NAME}/"));
         let mut inv = ToolInvocation::for_test_with_roots("mutation-on", &roots);
         inv.middleware = Some(&middleware);
@@ -644,7 +661,7 @@ mod mutation_privacy_tests {
         fs::write(&target, [0xff]).unwrap();
         let mut buffer = [MaybeUninit::uninit(); 64];
         let mut activity = watch_file_io(&target, &mut buffer);
-        let roots = [root_alias];
+        let roots = [Root::rw(root_alias)];
         let middleware = privacy_for_path(&format!("{PRIVATE_NAME}/"));
         let mut inv = ToolInvocation::for_test_with_roots("mutation-on", &roots);
         inv.middleware = Some(&middleware);
@@ -676,7 +693,7 @@ mod mutation_privacy_tests {
         let directory = root.path().join(PRIVATE_NAME);
         fs::create_dir(&directory).unwrap();
         symlink(&directory, root.path().join("ordinary.txt")).unwrap();
-        let roots = [root.path().to_path_buf()];
+        let roots = [Root::rw(root.path())];
         let middleware = privacy_for_path(&format!("{PRIVATE_NAME}$"));
         let mut inv = ToolInvocation::for_test_with_roots("mutation-on", &roots);
         inv.middleware = Some(&middleware);
@@ -716,7 +733,7 @@ mod mutation_privacy_tests {
         let root = TempDir::new().unwrap();
         let target = root.path().join("ordinary.txt");
         fs::write(&target, "original").unwrap();
-        let roots = [root.path().to_path_buf()];
+        let roots = [Root::rw(root.path())];
         let middleware = privacy_for_path(&format!("{PRIVATE_NAME}$"));
         let mut inv = ToolInvocation::for_test_with_roots("mutation-on", &roots);
         inv.middleware = Some(&middleware);

@@ -9,12 +9,12 @@ pub mod wildcards;
 
 pub use git::GitSpec;
 pub use schema::{
-    AgentConfig, AgentPolicy, DeclaredEffect, JwtAlgorithm, McpAuthConfig, McpDefaults,
+    AgentConfig, AgentPolicy, BashEnv, DeclaredEffect, JwtAlgorithm, McpAuthConfig, McpDefaults,
     McpHttpConfig, McpServerConfig, McpStdioConfig, OnHistoryOverflow, OnParseError, Price,
-    RetryPolicy,
+    RetryPolicy, Root, RootMode, SearchPolicy,
 };
 pub use secret::{SecretRef, SecretString, credential_env_key};
-pub use spec::{CommandSpec, PipelineSpec, SpecBudget};
+pub use spec::{CommandSpec, CommandTool, PipelineSpec, SpecBudget};
 pub use wildcards::expand_agent_wildcards;
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::ToolError;
 use crate::events::ToolDenialCode;
+use crate::pipeline::Root;
 
 use super::fs_util::run_blocking;
 
@@ -164,20 +165,24 @@ fn ensure_regular_file(path: &Path) -> Result<(), ToolError> {
 }
 
 /// Resolve a directory-or-file path inside `roots` off the async runtime.
-pub(super) async fn jail_path(roots: &[PathBuf], requested: &str) -> Result<PathBuf, ToolError> {
-    let (roots, requested) = (roots.to_vec(), requested.to_string());
+pub(super) async fn jail_path(roots: &[Root], requested: &str) -> Result<PathBuf, ToolError> {
+    let (roots, requested) = (root_paths(roots), requested.to_string());
     run_blocking("path_guard", move || resolve_in_roots(&roots, &requested)).await
 }
 
 /// Like [`jail_path`], additionally rejecting non-regular existing targets.
-pub(super) async fn jail_file(roots: &[PathBuf], requested: &str) -> Result<PathBuf, ToolError> {
-    let (roots, requested) = (roots.to_vec(), requested.to_string());
+pub(super) async fn jail_file(roots: &[Root], requested: &str) -> Result<PathBuf, ToolError> {
+    let (roots, requested) = (root_paths(roots), requested.to_string());
     run_blocking("path_guard", move || {
         let resolved = resolve_in_roots(&roots, &requested)?;
         ensure_regular_file(&resolved)?;
         Ok(resolved)
     })
     .await
+}
+
+fn root_paths(roots: &[Root]) -> Vec<PathBuf> {
+    roots.iter().map(|root| root.path().to_path_buf()).collect()
 }
 
 #[cfg(test)]
@@ -386,7 +391,7 @@ mod tests {
         fs::create_dir(root.path().join("dir")).expect("mkdir");
 
         for name in ["pipe", "dir"] {
-            let err = jail_file(&[root.path().to_path_buf()], name)
+            let err = jail_file(&[Root::rw(root.path())], name)
                 .await
                 .expect_err("non-regular file must be rejected");
             match err {

@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use jsonschema::{Draft as SchemaDraft, Registry as SchemaRegistry, Uri as SchemaUri};
@@ -272,9 +273,16 @@ pub struct AgentPolicy {
     /// An absolute path must sit inside some root; a relative path
     /// resolves against `roots[0]`, which is also the default search
     /// directory for `Grep` / `Glob` and the base for Bash `cwd`.
-    ///
+    /// An entry is a path (`rw`) or `{ path, mode }`; `roots[0]` must be `rw`.
     #[serde(default)]
-    pub roots: Vec<std::path::PathBuf>,
+    pub roots: Vec<Root>,
+    /// How `Grep` / `Glob` walk the roots. Set by the pipeline author, never
+    /// by model arguments.
+    #[serde(default, skip_serializing_if = "SearchPolicy::is_default")]
+    pub search: SearchPolicy,
+    /// Environment the `Bash` child gets on top of the safe allowlist.
+    #[serde(default, skip_serializing_if = "BashEnv::is_empty")]
+    pub bash_env: BashEnv,
     /// Soft cap on the approximate byte size of the conversation history
     /// (content lengths of every message; the prompt and system prompt are
     /// not counted). Checked once per turn, after all of the turn's tool
@@ -310,6 +318,153 @@ pub struct AgentPolicy {
 
 fn default_max_message_history_bytes() -> Option<usize> {
     Some(4 * 1024 * 1024)
+}
+
+/// Whether an agent may write under a root or only read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RootMode {
+    /// Read-only.
+    Ro,
+    /// Read-write.
+    Rw,
+}
+
+/// One filesystem root of an agent. JSON takes a path (read-write) or
+/// `{ path, mode }`; an `rw` root prints as a plain path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(from = "RootRepr", into = "RootRepr")]
+pub struct Root {
+    path: PathBuf,
+    mode: RootMode,
+}
+
+impl Root {
+    /// A read-write root.
+    #[must_use]
+    pub fn rw(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            mode: RootMode::Rw,
+        }
+    }
+
+    /// A read-only root.
+    #[must_use]
+    pub fn ro(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            mode: RootMode::Ro,
+        }
+    }
+
+    /// The root directory.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether the root is writable.
+    #[must_use]
+    pub fn mode(&self) -> RootMode {
+        self.mode
+    }
+}
+
+// The wire form: a bare path keeps plans written before root modes existed valid.
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum RootRepr {
+    Path(PathBuf),
+    Entry(RootEntry),
+}
+
+/// A root with an explicit mode.
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RootEntry {
+    path: PathBuf,
+    mode: RootMode,
+}
+
+impl From<RootRepr> for Root {
+    fn from(repr: RootRepr) -> Self {
+        match repr {
+            RootRepr::Path(path) => Self::rw(path),
+            RootRepr::Entry(RootEntry { path, mode }) => Self { path, mode },
+        }
+    }
+}
+
+impl From<Root> for RootRepr {
+    fn from(root: Root) -> Self {
+        match root.mode {
+            RootMode::Rw => Self::Path(root.path),
+            RootMode::Ro => Self::Entry(RootEntry {
+                path: root.path,
+                mode: root.mode,
+            }),
+        }
+    }
+}
+
+/// How `Grep` and `Glob` walk the roots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchPolicy {
+    /// Visit hidden files and directories.
+    #[serde(default)]
+    pub hidden: bool,
+    /// Skip what `.gitignore` and `.ignore` files exclude.
+    #[serde(default = "default_true")]
+    pub respect_ignore: bool,
+}
+
+impl Default for SearchPolicy {
+    fn default() -> Self {
+        Self {
+            hidden: false,
+            respect_ignore: true,
+        }
+    }
+}
+
+impl SearchPolicy {
+    /// Whether this is the default policy, which a plan leaves out.
+    #[must_use]
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde's skip_serializing_if passes the field by reference"
+    )]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Environment for the `Bash` child beyond the safe allowlist.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BashEnv {
+    /// Variables set to these values. A value may be a secret handle, and
+    /// every literal is redacted like a credential.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set: BTreeMap<String, SecretString>,
+    /// Variables copied from orno's own environment when present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass: Vec<String>,
+}
+
+impl BashEnv {
+    /// Whether neither variables to set nor to pass are declared.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty() && self.pass.is_empty()
+    }
 }
 
 /// Retries of a failed LLM call: up to `max_attempts` attempts in all, with
