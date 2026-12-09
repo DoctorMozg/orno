@@ -414,7 +414,7 @@ def run_cli(orno: Path, dialect: str, base_url: str, root: Path) -> tuple[Json, 
                 "policy": {
                     "roots": [str(root)], "max_iterations": 2, "max_tool_calls": 1,
                     "max_total_tokens": 1000, "max_subagent_depth": 0,
-                    "allow_mutations": False, "allow_network": False, "on_parse_error": "fail",
+                    "allow_mutations": False, "allow_network": False, "max_parse_retries": 0,
                 },
             },
         },

@@ -221,7 +221,6 @@ def test_agent_middleware_blocks_structured_input_before_transport(
                     "max_subagent_depth": 0,
                     "allow_network": False,
                     "allow_mutations": False,
-                    "on_parse_error": "fail",
                 },
             }
         },
@@ -313,7 +312,6 @@ def test_call_error_carries_node_id_and_reason_code(
                     "max_subagent_depth": 0,
                     "allow_network": False,
                     "allow_mutations": False,
-                    "on_parse_error": "fail",
                 },
             }
         },
@@ -559,7 +557,6 @@ def test_mcp_startup_error_preserves_failure_before_callback(tmp_path: Path) -> 
                         "max_subagent_depth": 0,
                         "allow_network": True,
                         "allow_mutations": True,
-                        "on_parse_error": "fail",
                     },
                 }
             },

@@ -656,7 +656,7 @@ mod tests {
         json!({
             "max_iterations": 3, "max_total_tokens": 1000, "max_tool_calls": 0,
             "max_subagent_depth": 0, "allow_mutations": false, "allow_network": false,
-            "on_parse_error": "fail"
+            "max_parse_retries": 0
         })
     }
 

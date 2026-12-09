@@ -73,7 +73,7 @@ export function plan(ctx) {
           allow_mutations: false,
           allow_network: false,
           roots: [PR_REPO],
-          on_parse_error: "retry_once",
+          max_parse_retries: 1,
           // About 40k tokens of tool history per request, on top of the diff in
           // the prompt, so 30 iterations of re-sent history stay inside the
           // token budget.

@@ -30,7 +30,6 @@ export function plan(ctx) {
           max_subagent_depth: 0,
           allow_mutations: false,
           allow_network: false,
-          on_parse_error: "fail",
         },
       },
     },

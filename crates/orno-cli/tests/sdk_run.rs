@@ -157,7 +157,7 @@ fn closing_the_client_during_mcp_startup_stops_the_run() {
                     "policy": {"max_iterations": 1, "max_total_tokens": 1000,
                         "max_tool_calls": 1, "max_subagent_depth": 0,
                         "allow_mutations": true, "allow_network": true,
-                        "on_parse_error": "fail"}
+                        "max_parse_retries": 0}
                 }},
                 "mcp_servers": {"slow": {
                     "transport": "stdio",

@@ -101,7 +101,7 @@ Replay reads the mode and budget from the recording and serves every call from t
 - **Question-review Critical is not verified by opening the alternative.** A `not optimal` grade is Critical when `better_alternative` contains a `path:line`, `cost` is non-empty and the anchor sits on a changed hunk. The pipeline does not open that `path:line` to check it.
 - **Waves overlap.** Wave B and the design questions run concurrently with Wave A, not after it.
 - **The blind wave has three or nine calls.** A role counts as returned when any of its configured models returns.
-- **No retries in the pipeline.** `attempt()` runs each call once and records a failure as not returned. The transport already retries transient HTTP errors. From orno 2.3.0 the agent loop also charges an empty reply and sends the usual "call Respond" correction. Anything else (no credits, HTTP 402, budget, schema) would fail the same way again. The agent policy also sets `on_parse_error: "retry_once"`.
+- **No retries in the pipeline.** `attempt()` runs each call once and records a failure as not returned. The transport already retries transient HTTP errors. From orno 2.3.0 the agent loop also charges an empty reply and sends the usual "call Respond" correction. Anything else (no credits, HTTP 402, budget, schema) would fail the same way again. The agent policy also sets `max_parse_retries: 1`.
 
 ## Severity and verdict
 

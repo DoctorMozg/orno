@@ -28,7 +28,7 @@ A tool whose effect class is not satisfied by the active `AgentPolicy` is denied
 | Tool       | Limits                                                                                                                       |
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `Bash`     | `timeout_secs` 1 to 600 (default 60). 256 KiB captured per stream (stdout, stderr). `cwd` only with non-empty `roots`.        |
-| `Read`     | 10 MiB per file. Requires non-empty `roots`.                                                                                  |
+| `Read`     | One call returns at most 10 MiB, and no more than fits in `policy.max_tool_output_bytes`. Requires non-empty `roots`.          |
 | `Grep`     | 200 matches by default, at most 2000. Files over 10 MiB skipped. Lines clipped at 500 bytes. Requires non-empty `roots`.      |
 | `Glob`     | 2000 paths. Requires non-empty `roots`.                                                                                       |
 | `Edit`, `Write` | Require non-empty `roots` and keep the target's permissions. `Edit` refuses files over 10 MiB.                              |
@@ -45,7 +45,7 @@ A tool failure the model can act on is **recoverable**: the loop feeds it back a
 | A missing file (`not_found`) or non-UTF-8 content a tool cannot use (`invalid_data`) | Path-jail and policy denials from inside a handler, `WebFetch` URL and redirect checks included (`ToolError::Denied`) |
 | `Bash` or `WebFetch` timeout (`timeout`), where the `Bash` message includes partial output | Internal failures (`ToolError::Invocation`): spawn errors, connect-time address refusals |
 | `Edit` with zero or several matches (`no_match`)                                  | Oversize `SetState` (`ToolError::StateTooLarge`)                                    |
-| MCP result with `isError: true` (`tool_reported`)                                 | Malformed arguments (`ToolError::InvalidArgs`), unless `on_parse_error: retry_once` feeds the first one back (one parse-error retry per agent run, and the second parse error anywhere in the run terminates with `ParseFailed`) |
+| MCP result with `isError: true` (`tool_reported`)                                 | Malformed arguments (`ToolError::InvalidArgs`), unless `max_parse_retries` feeds it back (the allowance is per agent run, and the parse error after it terminates with `ParseFailed`) |
 
 Effect-class and domain denials by the loop itself are a third path: a `denied: ...` result plus `tool_denied`, never terminal. Every refusal, terminal or not, emits one `tool_denied` event with a [`reason_code`](events.md#tool_denied). See [errors.md](errors.md#toolerror) for the types.
 
@@ -73,16 +73,26 @@ A shell reaches any host and path, so `allowed_domains` and `roots` do not bind 
 
 ### `Read`
 
-Read a file's contents. The effect class is **`ReadOnly`**, and the tool is jailed to `policy.roots` (required, non-empty). An absolute path must sit inside some root, and a relative path resolves against `roots[0]`. A path outside every root, or a symlink leading out of them, is denied.
+Read a file, or a window of its lines. The effect class is **`ReadOnly`**, and the tool is jailed to `policy.roots` (required, non-empty). An absolute path must sit inside some root, and a relative path resolves against `roots[0]`. A path outside every root, or a symlink leading out of them, is denied.
 
-| Field  | Type   | Required | Default | Description         |
-| ------ | ------ | -------- | ------- | ------------------- |
-| `path` | string | yes      | —       | File path to read.  |
+| Field    | Type    | Required | Default            | Description                              |
+| -------- | ------- | -------- | ------------------ | ---------------------------------------- |
+| `path`   | string  | yes      | —                  | File path to read.                       |
+| `offset` | integer | no       | `1`                | 1-based line number to start from.       |
+| `limit`  | integer | no       | as many as fit     | Maximum number of lines to return.       |
 
-Returns the file's text, decoded lossily so invalid UTF-8 never fails the call. Files over 10 MiB return the first 10 MiB plus a `[truncated: file is <n> bytes, showing first 10485760 bytes]` marker. A missing path is a recoverable `not_found` error. FIFOs, devices and directories are rejected instead of read.
+Returns the text of the requested lines, decoded lossily so invalid UTF-8 never fails the call. Line endings are kept as they are in the file. A call never returns more than 10 MiB, or more than fits in `policy.max_tool_output_bytes` (default 256 KiB) with room for a marker, so the loop's own head-truncation never cuts it.
+
+When the file goes on past the returned lines, the output ends with a marker naming the next offset:
+
+```text
+[showing lines 1-4210; the file continues, read on with offset=4211]
+```
+
+A single line longer than the budget comes back as its first bytes, followed by `[line <n> truncated to its first <bytes> bytes; read on with offset=<n+1>]`. An `offset` past the last line returns `[offset <n> is past the end of the file, which has <lines> lines]`. An `offset` or `limit` of `0` is `ToolError::InvalidArgs`. A missing path is a recoverable `not_found` error. FIFOs, devices and directories are rejected instead of read.
 
 ```json
-{ "path": "src/main.rs" }
+{ "path": "src/main.rs", "offset": 200, "limit": 100 }
 ```
 
 ### `Edit`
@@ -261,7 +271,7 @@ For every model-emitted tool call, the loop runs this sequence:
 3. **Subagent depth.** A `subagent.<name>` call past `max_subagent_depth` emits `Event::SubagentDepthExceeded` and returns a denial result. The loop continues.
 4. **Effect-class gate.** Does the tool's effect class match the active `AgentPolicy`? If not, the loop emits `Event::ToolDenied` with a reason, the denial is fed back to the model, and the loop continues.
 5. **Domain check** (network-capable tools only, including MCP tools). Do the URLs in the arguments pass the scheme, `allowed_domains`, `blocked_domains` and blocked-address checks? Failing any of them emits `Event::ToolDenied` with the reason, and the loop continues.
-6. **Invoke.** Call `ToolHandler::invoke(inv, args)`. Argument-parse failures (`ToolError::InvalidArgs`) end the node as `AgentError::ParseFailed`, except that `on_parse_error: retry_once` allows one parse-error retry per agent run: the first is fed back to the model, and the second parse error anywhere in the run terminates with `ParseFailed`. Each subagent is its own run with its own retry. Recoverable errors become `error: ...` results, and any other error terminates the node.
+6. **Invoke.** Call `ToolHandler::invoke(inv, args)`. Argument-parse failures (`ToolError::InvalidArgs`) end the node as `AgentError::ParseFailed`, except that the first `max_parse_retries` of them in an agent run are fed back to the model, and the next one terminates with `ParseFailed`. Each subagent is its own run with its own retry. Recoverable errors become `error: ...` results, and any other error terminates the node.
 7. **Record.** Emit `Event::ToolCallRecorded` with redacted, head-truncated excerpts. The result is then redacted and truncated to `max_tool_output_bytes` before it joins the conversation.
 
 `LoopAgent` pre-clears the effect class and domains, but handlers still enforce their own boundaries: the file tools check the root jail, `WebFetch` re-checks every redirect hop, and `Bash` confines `cwd`.

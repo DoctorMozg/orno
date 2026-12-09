@@ -43,7 +43,6 @@ export function plan() {
           // Every MCP tool counts as both mutating and networked.
           allow_mutations: true,
           allow_network: true,
-          on_parse_error: "fail",
         },
       },
     },

@@ -489,7 +489,7 @@ mod header_redaction_tests {
                 "policy": {
                     "max_iterations": 1, "max_total_tokens": 1, "max_tool_calls": 0,
                     "max_subagent_depth": 0, "allow_mutations": false,
-                    "allow_network": false, "on_parse_error": "fail"
+                    "allow_network": false, "max_parse_retries": 0
                 }
             } }
         });

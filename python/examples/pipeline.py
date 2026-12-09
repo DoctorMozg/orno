@@ -180,7 +180,7 @@ def make_plan(ctx: orno.PlanContext, options: Options) -> orno.PlanSpec:
                     # Orno requires both effects to enable an MCP tool.
                     "allow_mutations": bool(tools),
                     "allow_network": bool(tools),
-                    "on_parse_error": "retry_once",
+                    "max_parse_retries": 1,
                 },
                 "output_schema": {
                     "type": "object",

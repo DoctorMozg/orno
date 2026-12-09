@@ -5,7 +5,7 @@ use crate::error::ToolError;
 use crate::events::{EventSink, Redactor};
 use crate::llm::LlmTransport;
 use crate::llm::{Effort, LlmRequest, LlmResponse, OrnoChatMessage};
-use crate::pipeline::{AgentPolicy, OnHistoryOverflow, OnParseError};
+use crate::pipeline::{AgentPolicy, OnHistoryOverflow};
 use crate::tool::ToolHandler;
 use crate::tool::net_guard::HostResolver;
 use crate::tool::{ToolEffect, ToolInvocation};
@@ -53,7 +53,11 @@ pub(super) fn policy() -> AgentPolicy {
         allow_context_writes: false,
         allowed_domains: Vec::new(),
         blocked_domains: Vec::new(),
-        on_parse_error: OnParseError::Fail,
+        max_parse_retries: 0,
+        on_tool_denied: Default::default(),
+        on_unknown_tool: Default::default(),
+        max_output_corrections: None,
+        on_iteration_limit: Default::default(),
         roots: Vec::new(),
         max_message_history_bytes: None,
         on_history_overflow: OnHistoryOverflow::Truncate,
@@ -196,7 +200,7 @@ impl ToolHandler for DottedMutationTool {
 }
 
 /// Handler whose every call fails argument parsing, so each call spends
-/// (or trips) the `on_parse_error: retry_once` allowance.
+/// (or trips) the `max_parse_retries` allowance.
 pub(super) struct AlwaysInvalid;
 
 #[async_trait]

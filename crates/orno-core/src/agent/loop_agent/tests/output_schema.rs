@@ -159,6 +159,26 @@ async fn third_correction_fails_with_output_schema_violation(#[case] script: Vec
     );
 }
 
+#[rstest]
+#[case::none(0)]
+#[case::four(4)]
+#[tokio::test]
+async fn max_output_corrections_sets_the_cap(#[case] corrections: u8) {
+    let script = (0..=corrections)
+        .map(|i| text_response(&format!("t{i}")))
+        .collect();
+    let mut req = schema_request();
+    req.policy.max_output_corrections = Some(corrections);
+
+    let (result, transport, _) = run_with(script, req).await;
+
+    assert!(
+        matches!(result, Err(AgentError::OutputSchemaViolation { .. })),
+        "{result:?}"
+    );
+    assert_eq!(transport.tools_seen().len(), usize::from(corrections) + 1);
+}
+
 fn empty_reply() -> LlmResponse {
     LlmResponse {
         content: String::new(),

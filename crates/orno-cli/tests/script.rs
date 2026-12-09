@@ -292,7 +292,7 @@ export function plan() {{
       model: "m", provider: "openai", allowed_tools: [],
       policy: {{ max_iterations: 1, max_total_tokens: 1000, max_tool_calls: 0,
         max_subagent_depth: 0, allow_mutations: false, allow_network: false,
-        on_parse_error: "fail" }},
+        max_parse_retries: 0 }},
     }} }},
     commands: {{ {commands} }},
   }};
@@ -773,7 +773,7 @@ fn invalid_plan_semantics_withhold_unresolved_values_before_recording() {
             provider: "opaque-invalid-plan-value", model: "fixture",
             policy: {
                 max_iterations: 1, max_total_tokens: 1, max_tool_calls: 0, max_subagent_depth: 0,
-                allow_mutations: false, allow_network: false, on_parse_error: "fail",
+                allow_mutations: false, allow_network: false, max_parse_retries: 0,
             }
         } } }"#,
     );
@@ -1265,7 +1265,7 @@ export function plan() {
     agents: { lens: {
       model: "m", provider: "openai", system: "be brief", allowed_tools: [],
       policy: { max_iterations: 1, max_total_tokens: 1000, max_tool_calls: 0,
-        max_subagent_depth: 0, allow_mutations: false, allow_network: false, on_parse_error: "fail" },
+        max_subagent_depth: 0, allow_mutations: false, allow_network: false, max_parse_retries: 0 },
       middleware: { pii: false },
     } },
   };
@@ -1350,7 +1350,7 @@ fn assert_legacy_agent_input(script: &str) {
         ),
         (
             Some(prompt),
-            Some("a4b57058ce5d421e675d4438b00df996691c615b25ec9edbc965ba41655a0310"),
+            Some("bffddbfa4c2c3ede16f447a2130e4b60563d44444653b6a9c58407e381033b42"),
             Some("legacy branch"),
         )
     );

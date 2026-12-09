@@ -50,7 +50,7 @@ export function plan() {
           allow_network: false,
           // The agent can only touch the output directory.
           roots: [OUTPUT_DIR],
-          on_parse_error: "retry_once",
+          max_parse_retries: 1,
         },
       },
     },

@@ -402,7 +402,7 @@ fn effect_from_policy(policy: &AgentPolicy) -> ToolEffect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::{OnHistoryOverflow, OnParseError};
+    use crate::pipeline::OnHistoryOverflow;
 
     fn policy(allow_mutations: bool, allow_network: bool) -> AgentPolicy {
         AgentPolicy {
@@ -417,7 +417,11 @@ mod tests {
             allow_context_writes: false,
             allowed_domains: Vec::new(),
             blocked_domains: Vec::new(),
-            on_parse_error: OnParseError::Fail,
+            max_parse_retries: 0,
+            on_tool_denied: Default::default(),
+            on_unknown_tool: Default::default(),
+            max_output_corrections: None,
+            on_iteration_limit: Default::default(),
             roots: Vec::new(),
             max_message_history_bytes: None,
             on_history_overflow: OnHistoryOverflow::Truncate,

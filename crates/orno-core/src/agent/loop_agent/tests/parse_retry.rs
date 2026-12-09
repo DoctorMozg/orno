@@ -7,13 +7,12 @@ use crate::error::AgentError;
 use crate::error::ToolError;
 use crate::events::{InMemorySink, Redactor};
 use crate::llm::{LlmResponse, OrnoChatToolCall, Usage, dummy::ScriptedTransport};
-use crate::pipeline::OnParseError;
 use crate::tool::{ToolEffect, ToolHandler, ToolInvocation};
 use async_trait::async_trait;
 use std::sync::{Arc, Mutex};
 
 #[tokio::test]
-async fn retry_once_feeds_invalid_args_back_as_tool_result() {
+async fn one_parse_retry_feeds_invalid_args_back_as_tool_result() {
     struct FlakyParse {
         attempts: Mutex<u32>,
     }
@@ -70,7 +69,7 @@ async fn retry_once_feeds_invalid_args_back_as_tool_result() {
 
     let mut req = request();
     req.policy.max_iterations = 5;
-    req.policy.on_parse_error = OnParseError::RetryOnce;
+    req.policy.max_parse_retries = 1;
     req.allowed_tools = vec!["FlakyParse".into()];
 
     let out = agent
@@ -81,7 +80,7 @@ async fn retry_once_feeds_invalid_args_back_as_tool_result() {
 }
 
 #[tokio::test]
-async fn retry_once_second_parse_error_on_same_call_id_terminates_with_parse_failed() {
+async fn one_parse_retry_second_parse_error_on_same_call_id_terminates_with_parse_failed() {
     let sink = Arc::new(InMemorySink::new());
     let tool = Arc::new(AlwaysInvalid);
 
@@ -118,7 +117,7 @@ async fn retry_once_second_parse_error_on_same_call_id_terminates_with_parse_fai
 
     let mut req = request();
     req.policy.max_iterations = 5;
-    req.policy.on_parse_error = OnParseError::RetryOnce;
+    req.policy.max_parse_retries = 1;
     req.allowed_tools = vec!["AlwaysInvalid".into()];
 
     let err = agent
@@ -135,7 +134,7 @@ async fn retry_once_second_parse_error_on_same_call_id_terminates_with_parse_fai
 }
 
 #[tokio::test]
-async fn on_parse_error_fail_terminates_on_first_invalid_args() {
+async fn zero_parse_retries_terminates_on_first_invalid_args() {
     struct InvalidOnce;
     #[async_trait]
     impl ToolHandler for InvalidOnce {
@@ -182,28 +181,31 @@ async fn on_parse_error_fail_terminates_on_first_invalid_args() {
 
     let mut req = request();
     req.policy.max_iterations = 3;
-    req.policy.on_parse_error = OnParseError::Fail;
+    req.policy.max_parse_retries = 0;
     req.allowed_tools = vec!["InvalidOnce".into()];
 
     let err = agent
         .run("run_test", "n", req)
         .await
-        .expect_err("OnParseError::Fail must terminate on first InvalidArgs");
+        .expect_err("max_parse_retries 0 must terminate on first InvalidArgs");
     match err {
         AgentError::ParseFailed { tool, .. } => assert_eq!(tool, "InvalidOnce"),
         other => panic!("expected ParseFailed, got {other:?}"),
     }
 }
 
+#[rstest::rstest]
+#[case::one(1)]
+#[case::three(3)]
 #[tokio::test]
-async fn retry_once_is_spent_per_run_across_turns() {
-    // The allowance belongs to the run, not the turn: the parse error in turn
-    // two must terminate even though turn one fed its error back.
-    let transport = Arc::new(RecordingScriptedTransport::new(vec![
-        tool_calls_response(&[("c1", "AlwaysInvalid", serde_json::json!({}))]),
-        tool_calls_response(&[("c2", "AlwaysInvalid", serde_json::json!({}))]),
-        text_response("never"),
-    ]));
+async fn parse_retries_are_spent_per_run_across_turns(#[case] retries: u8) {
+    // The allowance belongs to the run, not the turn: the parse error after
+    // the last fed-back one terminates, whichever turn it lands in.
+    let mut turns: Vec<_> = (0..=retries)
+        .map(|i| tool_calls_response(&[(&format!("c{i}"), "AlwaysInvalid", serde_json::json!({}))]))
+        .collect();
+    turns.push(text_response("never"));
+    let transport = Arc::new(RecordingScriptedTransport::new(turns));
     let agent = LoopAgent::new(LoopAgentConfig {
         transport: transport.clone(),
         sink: Arc::new(InMemorySink::new()),
@@ -213,14 +215,15 @@ async fn retry_once_is_spent_per_run_across_turns() {
     });
 
     let mut req = request();
-    req.policy.max_iterations = 5;
-    req.policy.on_parse_error = OnParseError::RetryOnce;
+    req.policy.max_iterations = 10;
+    req.policy.max_tool_calls = 10;
+    req.policy.max_parse_retries = retries;
     req.allowed_tools = vec!["AlwaysInvalid".into()];
 
     let err = agent
         .run("run_test", "n", req)
         .await
-        .expect_err("second parse error in the run must terminate");
+        .expect_err("the parse error after the allowance must terminate");
     match err {
         AgentError::ParseFailed { tool, error } => {
             assert_eq!(tool, "AlwaysInvalid");
@@ -230,7 +233,7 @@ async fn retry_once_is_spent_per_run_across_turns() {
     }
     assert_eq!(
         transport.max_tokens_seen().len(),
-        2,
-        "the model must not get a third turn after the retry was spent",
+        usize::from(retries) + 1,
+        "the model must not get another turn after the allowance was spent",
     );
 }

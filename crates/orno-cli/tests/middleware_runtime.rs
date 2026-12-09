@@ -186,7 +186,7 @@ fn spec(url: &str, tools: &[&str]) -> Value {
             "policy":{
                 "max_iterations":5,"max_total_tokens":8192,"max_tool_calls":6,
                 "max_subagent_depth":0,"allow_mutations":true,"allow_network":true,
-                "on_parse_error":"fail"
+                "max_parse_retries":0
             }
         }}
     })
@@ -1156,7 +1156,7 @@ fn missing_respond_fixture(url: &str) -> (Value, Vec<Value>) {
     let mut plan = spec(url, &[]);
     plan["agents"]["a"]["output_schema"] =
         json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]});
-    plan["agents"]["a"]["policy"]["on_parse_error"] = json!("retry_once");
+    plan["agents"]["a"]["policy"]["max_parse_retries"] = json!(1);
     let replies = vec![
         text("text that needs correction success-text@example.test", 4, 2),
         tool(
@@ -1378,7 +1378,7 @@ fn correction_selects_respond_and_compresses_paired_tool_history() {
     });
     plan["agents"]["a"]["output_schema"] =
         json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]});
-    plan["agents"]["a"]["policy"]["on_parse_error"] = json!("retry_once");
+    plan["agents"]["a"]["policy"]["max_parse_retries"] = json!(1);
     let result = run(
         upstream,
         &plan,

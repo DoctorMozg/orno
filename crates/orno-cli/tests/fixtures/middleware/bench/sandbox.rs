@@ -158,7 +158,7 @@ impl Fixture {
                 "price":{"input_usd_per_mtok":2,"output_usd_per_mtok":4},
                 "policy":{"max_iterations":4,"max_total_tokens":200_000,"max_tool_calls":3,
                     "max_subagent_depth":0,"allow_mutations":true,"allow_network":true,
-                    "max_tool_output_bytes":300_000,"on_parse_error":"fail"}
+                    "max_tool_output_bytes":300_000,"max_parse_retries":0}
             }}
         });
         if replay {

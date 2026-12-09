@@ -54,7 +54,7 @@ Then reply with one sentence.`,
           allow_mutations: false,
           allow_network: false,
           allow_context_writes: true,
-          on_parse_error: "retry_once",
+          max_parse_retries: 1,
         },
       },
       writer: {
@@ -68,7 +68,6 @@ Then reply with one sentence.`,
           max_subagent_depth: 0,
           allow_mutations: false,
           allow_network: false,
-          on_parse_error: "fail",
         },
       },
     },
@@ -141,7 +140,7 @@ At most `--max-parallel` calls (default 4) run at once. See [concurrency](../ref
 | What happens                                   | Result                                                                                       |
 | ---------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | The agent never calls `SetState`               | No error. `result.state` is `{}`, so `severity` is `undefined`.                              |
-| A malformed key or arguments                   | The call fails with `executor_error`, unless `on_parse_error: "retry_once"` gives the model one retry for the whole run. |
+| A malformed key or arguments                   | The call fails with `executor_error`, unless `max_parse_retries: 1` gives the model one retry for the whole run. |
 | A write pushes `state` over the size cap       | The write is rolled back, then the call fails with `executor_error`. The script sees an `OrnoError`. |
 | `SetState` listed without `allow_context_writes` | `orno validate` fails.                                                                      |
 

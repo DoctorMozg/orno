@@ -58,7 +58,7 @@ mod tests {
                     "policy": {
                         "max_iterations": 1, "max_total_tokens": 1, "max_tool_calls": 1,
                         "max_subagent_depth": 1, "allow_mutations": true, "allow_network": true,
-                        "on_parse_error": "fail"
+                        "max_parse_retries": 0
                     }
                 }))
                 .expect("agent parses");

@@ -51,7 +51,7 @@ export function plan() {{
       model: "m", provider: "openai", allowed_tools: [],
       policy: {{ max_iterations: 1, max_total_tokens: 1000, max_tool_calls: 0,
         max_subagent_depth: 0, allow_mutations: false, allow_network: false,
-        on_parse_error: "fail" }},
+        max_parse_retries: 0 }},
     }} }},
     commands: {{
       echo: {{ argv: ["echo"] }},
@@ -654,7 +654,7 @@ function agent(depth, allowed_tools, middleware = {}) {
     price: { input_usd_per_mtok: 100000, output_usd_per_mtok: 200000 },
     policy: { max_iterations: 1, max_total_tokens: 1000, max_tool_calls: depth,
       max_subagent_depth: depth, allow_mutations: false, allow_network: false,
-      on_parse_error: "fail" },
+      max_parse_retries: 0 },
   };
 }
 
@@ -700,7 +700,7 @@ export async function run(ctx) {
             "price": { "input_usd_per_mtok": 1, "output_usd_per_mtok": 1 },
             "policy": { "max_iterations": 1, "max_total_tokens": 1000, "max_tool_calls": 1,
                 "max_subagent_depth": 0, "allow_mutations": true, "allow_network": true,
-                "on_parse_error": "fail" },
+                "max_parse_retries": 0 },
         });
         fs::write(
             fixture.file("host.js"),
