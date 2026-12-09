@@ -170,10 +170,12 @@ pub struct AgentOutput {
     /// Completion tokens across this run and its subagents; part of `total_tokens`.
     #[serde(default)]
     pub output_tokens: u64,
-    /// Prompt tokens served from a provider cache across this run and its subagents.
+    /// Prompt tokens served from a provider cache across this run and its subagents;
+    /// `pii` calls add none, and a `pii` agent reports zero.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_read_tokens: u64,
-    /// Prompt tokens written to a provider cache across this run and its subagents.
+    /// Prompt tokens written to a provider cache across this run and its subagents;
+    /// `pii` calls add none, and a `pii` agent reports zero.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_write_tokens: u64,
     /// Spend in USD across this run and its subagents. `None` when the

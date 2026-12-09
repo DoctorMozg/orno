@@ -2462,6 +2462,113 @@ async fn agent_result_hides_cache_counts_under_pii() {
     assert!(usage.get("cache_write_tokens").is_none(), "{usage}");
 }
 
+/// Forwards to the real agent executor and keeps each node output it returns.
+struct NodeOutputTap {
+    inner: AgentExecutor,
+    outputs: Mutex<Vec<Value>>,
+}
+
+#[async_trait::async_trait]
+impl NodeExecutor for NodeOutputTap {
+    async fn execute(
+        &self,
+        run_id: &str,
+        id: &str,
+        req: NodeRequest,
+    ) -> Result<NodeResponse, NodeError> {
+        let resp = self.inner.execute(run_id, id, req).await?;
+        self.outputs.lock().expect("lock").push(resp.output.clone());
+        Ok(resp)
+    }
+}
+
+/// The parent `lens` asks `child` once, then answers; only the child's reply reports cache counts.
+fn pii_child_cache_transport() -> Arc<FakeTransport> {
+    FakeTransport::new(|request| {
+        if request.model.as_ref() == "child-model" {
+            return cached_reply(request);
+        }
+        let answered = request
+            .messages
+            .iter()
+            .any(|message| matches!(message, crate::llm::OrnoChatMessage::ToolResult { .. }));
+        if answered {
+            return Ok(text_reply("parent done"));
+        }
+        let mut reply = text_reply("");
+        reply.finish_reason = Some("tool_calls".to_string());
+        reply.tool_calls = vec![crate::llm::OrnoChatToolCall {
+            call_id: "child-call".to_string(),
+            fn_name: "subagent_child".to_string(),
+            fn_arguments: json!({ "prompt": "child input" }),
+        }];
+        Ok(reply)
+    })
+}
+
+#[tokio::test]
+async fn pii_child_cache_counts_stay_out_of_a_plain_parent_result_and_tape() {
+    let mut spec = spec_json(&budget(4, 30));
+    spec["agents"]["child"] = spec["agents"]["lens"].clone();
+    spec["agents"]["child"]["model"] = json!("child-model");
+    spec["agents"]["child"]["middleware"]["pii"] = email_pii("redact");
+    spec["agents"]["lens"]["allowed_tools"] = json!(["subagent.child"]);
+    spec["agents"]["lens"]["policy"]["max_subagent_depth"] = json!(1);
+    spec["agents"]["lens"]["policy"]["max_iterations"] = json!(2);
+    spec["agents"]["lens"]["policy"]["max_tool_calls"] = json!(1);
+    let s = script(
+        &spec,
+        "return (await ctx.agent.lens('parent input')).usage;",
+    );
+    let transport = pii_child_cache_transport();
+    let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
+    let tap = Arc::new(NodeOutputTap {
+        inner: test_agent_executor(transport.clone(), &sink, false, &s.spec),
+        outputs: Mutex::new(Vec::new()),
+    });
+    let recording = s.dir.path().join("pii-child.ndjson");
+    let setup = TapeSetup {
+        record_to: Some(recording.clone()),
+        agent_executor: Some(tap.clone()),
+        ..TapeSetup::default()
+    };
+
+    let done = run_script_with(&s, transport.clone(), 1, setup).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    assert_eq!(
+        transport.prompts().len(),
+        3,
+        "parent, child, then parent again"
+    );
+    // Three 10 + 5 turns; the child's cache counts reveal shared prefixes, so none surface.
+    assert_eq!(
+        done.outcome.output,
+        Some(json!({ "input_tokens": 30, "output_tokens": 15, "total_tokens": 45 }))
+    );
+    let outputs = tap.outputs.lock().expect("lock").clone();
+    let [output] = outputs.as_slice() else {
+        panic!("one parent agent call: {outputs:?}");
+    };
+    let total = &output["total_usage"];
+    assert_eq!(total["total_tokens"], 45, "{total}");
+    for field in ["cache_read_tokens", "cache_write_tokens"] {
+        assert!(
+            total.get(field).is_none_or(|count| count == 0),
+            "{field} in {total}"
+        );
+    }
+    let entry = read_tape::<Value>(&recording)
+        .expect("read recording")
+        .into_iter()
+        .find(|line| line["type"] == "call")
+        .expect("recorded agent call");
+    assert_eq!(
+        entry["usage"],
+        json!({ "total_tokens": 45, "input_tokens": 30, "output_tokens": 15 })
+    );
+}
+
 /// Echoes the prompt and reports that the endpoint received `high`.
 struct HighEffortTransport;
 

@@ -163,7 +163,7 @@ fn agent_error_to_node(id: &str, err: AgentError) -> NodeError {
 /// when the agent produced them so other pipelines see no shape change.
 /// `usage` is the last turn's; `total_usage` is the whole call including
 /// subagents. `transcript` is always present so a script can chain it.
-/// Under `pii` both leave out cache counts, which reveal shared prompt prefixes.
+/// The agent already zeroes cache counts under `pii`; `total_usage` then also drops their keys.
 fn agent_output_to_json(
     out: &AgentOutput,
     transcript: &[OrnoChatMessage],
@@ -178,13 +178,7 @@ fn agent_output_to_json(
         obj.insert("json".to_string(), json.clone());
     }
     obj.insert("finish_reason".to_string(), json!(out.finish_reason));
-    let mut usage = out.usage.clone();
-    if pii && let Some(usage) = &mut usage {
-        usage.cache_read_tokens = None;
-        usage.cache_write_tokens = None;
-        usage.cache_write_1h_tokens = None;
-    }
-    obj.insert("usage".to_string(), json!(usage));
+    obj.insert("usage".to_string(), json!(out.usage));
     let mut total = json!({
         "input_tokens": out.input_tokens,
         "output_tokens": out.output_tokens,

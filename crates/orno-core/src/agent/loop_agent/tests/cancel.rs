@@ -22,7 +22,10 @@ use crate::agent::{
 };
 use crate::error::{AgentError, LlmError, ToolError};
 use crate::events::{Event, InMemorySink, LlmFailure};
-use crate::llm::{LlmRequest, LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall};
+use crate::llm::{
+    LlmRequest, LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall, PreparedCompletion,
+};
+use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
 use crate::tool::{ToolEffect, ToolHandler, ToolInvocation};
 
 /// Generous bound so a loop that ignores cancellation fails instead of hanging.
@@ -306,6 +309,82 @@ async fn cancel_during_effort_resolution_returns_promptly() {
             .iter()
             .any(|event| matches!(event, Event::LlmResponseReceived { .. })),
         "a cancelled discovery sends no completion: {events:?}"
+    );
+}
+
+/// Transport whose protected preparation, like a pii capability probe, parks forever.
+#[derive(Default)]
+struct ParkedPrepareTransport {
+    started: Notify,
+}
+
+#[async_trait]
+impl LlmTransport for ParkedPrepareTransport {
+    async fn complete(&self, _req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        Ok(text_response("never sent"))
+    }
+
+    async fn prepare_protected(
+        &self,
+        _req: LlmRequest,
+        _middleware: &crate::middleware::ResolvedMiddleware,
+    ) -> Result<PreparedCompletion<'_>, AgentError> {
+        self.started.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn cancel_during_pii_prepare_returns_promptly() {
+    let transport = Arc::new(ParkedPrepareTransport::default());
+    let sink = Arc::new(InMemorySink::new());
+    let agent = agent_with_tools(transport.clone(), sink.clone(), Vec::new());
+    let (handle, signal) = cancel_pair();
+    let mut req = request();
+    req.middleware = Arc::new(crate::middleware::ResolvedMiddleware {
+        pii: Some(PiiSettings {
+            recognizers: vec![Recognizer::Email {
+                id: "cancel_email".into(),
+                action: PrivacyAction::Redact,
+            }],
+            ..PiiSettings::default()
+        }),
+        ..crate::middleware::ResolvedMiddleware::default()
+    });
+    req.cancel = Some(signal);
+
+    // Far below DEADLINE, so an unraced preparation fails here instead of waiting it out.
+    let run = tokio::time::timeout(
+        Duration::from_secs(2),
+        cancel_once_started(agent.run("run_test", "n", req), &transport.started, handle),
+    )
+    .await
+    .expect("a cancel during protected preparation must end the run promptly");
+
+    assert_cancelled(&run.result);
+    let events: Vec<Event> = sink.snapshot().into_iter().map(|env| env.event).collect();
+    let started = events
+        .iter()
+        .filter(|event| matches!(event, Event::LlmRequestStarted { .. }))
+        .count();
+    let settled = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                Event::LlmRequestFailed { .. } | Event::LlmResponseReceived { .. }
+            )
+        })
+        .count();
+    assert_eq!(
+        started, settled,
+        "every started request is paired: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::LlmResponseReceived { .. })),
+        "a cancelled preparation sends no completion: {events:?}"
     );
 }
 

@@ -839,3 +839,61 @@ async fn child_cache_counts_roll_up_to_the_root_agent_output() {
         (100, 5, 105)
     );
 }
+
+#[tokio::test]
+async fn pii_child_cache_counts_stay_out_of_a_plain_parent_output() {
+    let mut parent_call =
+        tool_calls_response(&[("c1", "subagent_child", serde_json::json!({"prompt": "go"}))]);
+    parent_call.usage = Some(Usage {
+        input_tokens: 10,
+        output_tokens: 5,
+        total_tokens: 15,
+        cache_read_tokens: Some(7),
+        cache_write_tokens: Some(3),
+        ..Default::default()
+    });
+    let mut child_reply = text_response("child done");
+    child_reply.usage = Some(Usage {
+        input_tokens: 100,
+        output_tokens: 5,
+        total_tokens: 105,
+        cache_read_tokens: Some(30),
+        cache_write_tokens: Some(20),
+        cache_write_1h_tokens: Some(5),
+    });
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        parent_call,
+        child_reply,
+        text_response("root done"),
+    ]));
+    let mut child = child_agent_config();
+    child.middleware = serde_json::from_value(serde_json::json!({"pii": {"recognizers": [
+        {"id": "child_email", "kind": "email", "action": "redact"}
+    ]}}))
+    .expect("pii middleware config");
+    let agent = agent_with_subagents(
+        transport,
+        Arc::new(InMemorySink::new()),
+        vec![("child", child)],
+        Vec::new(),
+    );
+    let mut req = request();
+    req.policy.max_iterations = 3;
+    req.policy.max_subagent_depth = 1;
+    req.allowed_tools = vec!["subagent.child".into()];
+
+    let out = agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("child and root settle");
+
+    assert_eq!(out.content, "root done");
+    // Cache counts reveal shared prompt prefixes, so a pii child adds none to its parent.
+    assert_eq!((out.cache_read_tokens, out.cache_write_tokens), (7, 3));
+    // Plain token totals still include the child's spend.
+    assert_eq!(
+        (out.input_tokens, out.output_tokens, out.total_tokens),
+        (110, 10, 120)
+    );
+}
