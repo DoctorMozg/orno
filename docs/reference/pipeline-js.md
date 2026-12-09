@@ -199,7 +199,7 @@ Checks at validation:
 
 - An unknown name, an undeclared agent, server or command, a `cmd.<name>` whose command has no `tool` block, or a malformed `mcp.` reference (`mcp.srv.`, `mcp.a.b..c`) is an error.
 - Two entries that share a wire name (`a.b` and `a_b`) are an error.
-- Each tool needs its effect enabled in the policy: `Write` and `Edit` need `allow_mutations`, `WebFetch` needs `allow_network`, `SetState` needs `allow_context_writes`, and `Bash` and every `mcp.*` tool need both `allow_mutations` and `allow_network`. A `cmd.*` tool needs the gates its declared `effect` names, like an MCP server.
+- Each tool needs its effect enabled in the policy: `Write` and `Edit` need `allow_mutations`, `WebFetch` needs `allow_network`, `SetState` needs `allow_context_writes`, and `Bash` needs both `allow_mutations` and `allow_network`. An `mcp.*` tool needs the gates its server's `effect` names, both by default, and a `cmd.*` tool the gates its declared `effect` names.
 - `max_tool_calls` must be above 0 when `allowed_tools` is not empty.
 - A `subagent.<child>` must not be more permissive than its parent: no `allow_*` flag the parent lacks, every child `rw` root inside a parent `rw` root and clear of every parent `ro` root (neither equal to, under, nor containing one), every child `ro` root inside any parent root (when the parent has roots), and `child.max_subagent_depth + 1 <= parent.max_subagent_depth`.
 
@@ -288,7 +288,7 @@ Object fields and array items can also use raw JSON Schema fragments. `orno plan
 | `url`               |          | required | string                      | `https`, or `http` to loopback. A literal blocked IP and `user:pass@` are rejected. |
 | `headers`           |          | optional | map of name to string or secret |                                                  |
 | `auth`              |          | optional | `{ kind: "bearer", token }`, `{ kind: "basic", user, password }`, an [OAuth kind](#oauth-auth-kinds) or `{ kind: "none" }` | Can't be combined with an `Authorization` entry in `headers`. |
-| `call_timeout_secs` | optional | optional | integer, at least 1         | Per `tools/call` timeout. Default 30. |
+| `call_timeout_secs` | optional | optional | integer, at least 1         | Per `tools/call` timeout. Default `mcp_defaults.call_timeout_secs`, else 30. |
 | `startup_timeout_secs` | optional | optional | integer, at least 1      | Bound on the whole startup: spawn or connect, handshake and `tools/list`. Default 30. Never longer than what is left of `budget.timeout_secs`. |
 | `effect`            | optional | optional | `"read_only"`, `"network"`, `"mutations"` or `"mutations_and_network"` | Side effects of the server's tools, checked against `allow_mutations` and `allow_network`. MCP tool annotations are not read. Default `"mutations_and_network"`. |
 

@@ -121,7 +121,7 @@ orno does not validate that an agent's output is safe to use downstream. If `res
 
 MCP servers are external processes (stdio) or external HTTP endpoints (streamable-HTTP) that orno cannot inspect. What their tools actually do is opaque to orno, so the effects each tool advertises are not trusted.
 
-**Mitigation.** Every MCP tool is classified as `MutationsAndNetwork` regardless of what the server advertises. To call any MCP tool, the operator must enable both `allow_mutations: true` and `allow_network: true`, which is an explicit acknowledgment of the worst case. MCP servers run outside `roots` and `allowed_domains`: only URLs in a tool's arguments are checked, and `orno validate` warns about the combination. A stdio server gets `PATH` plus its own `env`, and an http server is limited to `https` or loopback `http`. MCP server lifecycles are bounded by the run: servers are spawned at run start and shut down at run end. No MCP state persists across runs.
+**Mitigation.** Every tool of a server has the effect class the server declares in `effect`, and MCP tool annotations are not read. The default is `mutations_and_network`, so calling a tool of an undeclared server needs both `allow_mutations: true` and `allow_network: true`, an explicit acknowledgment of the worst case. The declared `effect` is the pipeline author's trust decision: orno does not verify it, so a server declared `read_only` that in fact writes or reaches the network is still callable by an agent whose policy denies both. MCP servers run outside `roots` and `allowed_domains`: only URLs in a tool's arguments are checked, and `orno validate` warns about the combination. A stdio server gets `PATH` plus its own `env`, and an http server is limited to `https` or loopback `http`. MCP server lifecycles are bounded by the run: servers are spawned at run start and shut down at run end. No MCP state persists across runs.
 
 With an `oauth_*` `auth` kind, the client secret or signed assertion goes to the token endpoint the server's own metadata names, over `https` (loopback `http` only when the server is loopback too). A server that publishes no metadata gets nothing, since rmcp's guessed `<origin>/token` is refused. Each token the exchange issues is added to the run's redactor, and so are the tokens it replaced.
 
@@ -135,7 +135,7 @@ orno depends on Rust crates, notably `genai`, `rmcp`, `reqwest`, and `serde`. A 
 
 ### Network egress at the OS level
 
-`policy.allow_network: false` denies network-capable tools (`WebFetch`, every MCP tool). It does **not** prevent network egress at the OS level. `Bash` is classified as `MutationsAndNetwork`, so denying network also denies `Bash`. But if both are enabled, `Bash` can make network calls and nothing constrains it.
+`policy.allow_network: false` denies network-capable tools (`WebFetch`, and the tools of an MCP server whose `effect` includes network, the default). It does **not** prevent network egress at the OS level. `Bash` is classified as `MutationsAndNetwork`, so denying network also denies `Bash`. But if both are enabled, `Bash` can make network calls and nothing constrains it.
 
 **Mitigation.** A `sandbox` with `network: false` denies OS-level egress for `Bash` and commands. To deny it for the whole process regardless of tool authorization, run orno inside a network-namespaced container with no outbound rules.
 

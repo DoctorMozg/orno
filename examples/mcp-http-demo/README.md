@@ -51,5 +51,5 @@ cargo run -p orno -- replay target/mcp-http-demo/recording.ndjson
 
 ## Notes
 
-- The agent's `allow_mutations: true` is required because orno classifies every MCP tool as both mutating and networked (it cannot introspect a remote server's per-tool semantics at registration time). GitMCP is read-only by construction, so this grant is safe for this demo.
+- The agent's `allow_mutations: true` is required because `mcp_servers.gitmcp` declares no `effect`, so its tools keep the default, mutations plus network (orno cannot introspect a remote server's per-tool semantics). GitMCP is read-only by construction, so this grant is safe for this demo; declaring `effect: "network"` on the server would let the agent drop `allow_mutations`.
 - To swap servers, change `url` in `mcp_servers.gitmcp` to a different `https://gitmcp.io/<owner>/<repo>` and update `allowed_tools` if the new repo's tool surface is materially different. Authenticated servers can replace `auth` with `{ kind: "bearer", token: secret("NAME") }` and list `NAME` in `export const secrets`.

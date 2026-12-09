@@ -393,9 +393,20 @@ impl McpClient for RmcpClient {
             },
         }
 
+        // A zero-length timeout still lets a fast round trip finish, so a call
+        // with no time left must not be sent at all.
+        let limit = self.effective_call_timeout();
+        if limit.is_zero() {
+            tracing::debug!("run deadline already passed; tool call not sent");
+            return Err(McpError::CallTimedOut {
+                server: self.server.clone(),
+                tool: tool.to_string(),
+                after_secs: 0,
+            });
+        }
+
         // Dropping the in-flight call on timeout makes rmcp send
         // `notifications/cancelled` to the server.
-        let limit = self.effective_call_timeout();
         let result = tokio::time::timeout(limit, peer.call_tool(param))
             .await
             .map_err(|_| McpError::CallTimedOut {

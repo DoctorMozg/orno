@@ -609,10 +609,14 @@ impl ToolHandler for McpToolHandler {
             },
             Err(McpError::CallTimedOut { after_secs, .. }) => {
                 tracing::warn!(timeout_secs = after_secs, "MCP tool call timed out");
-                let message = format!(
-                    "MCP tool call timed out after {after_secs}s; the server was sent a cancel, \
-                     but the call may have partly run, so check its effects before retrying"
-                );
+                let message = if after_secs == 0 {
+                    "MCP tool call was not sent: the run's time budget ran out".to_string()
+                } else {
+                    format!(
+                        "MCP tool call timed out after {after_secs}s; the server was sent a cancel, \
+                         but the call may have partly run, so check its effects before retrying"
+                    )
+                };
                 self.record_completion(&inv, false, &message).await;
                 Err(ToolError::Recoverable {
                     name: self.config.tool_name.clone(),
@@ -1006,7 +1010,9 @@ mod tests {
         assert_eq!(handler.effect(), declared);
     }
 
-    struct TimedOutClient;
+    struct TimedOutClient {
+        after_secs: u64,
+    }
 
     impl std::fmt::Debug for TimedOutClient {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1030,7 +1036,7 @@ mod tests {
             Err(McpError::CallTimedOut {
                 server: "fs".to_string(),
                 tool: "read_file".to_string(),
-                after_secs: 7,
+                after_secs: self.after_secs,
             })
         }
         async fn shutdown(&mut self) -> Result<(), McpError> {
@@ -1040,7 +1046,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_call_timeout_becomes_recoverable_timeout_feedback() {
-        let (handler, sink) = make_handler(Arc::new(TimedOutClient));
+        let (handler, sink) = make_handler(Arc::new(TimedOutClient { after_secs: 7 }));
 
         let err = handler
             .invoke(ToolInvocation::for_test("call-timeout"), json!({}))
@@ -1069,6 +1075,33 @@ mod tests {
             sink.snapshot()[1].event,
             Event::McpToolCallCompleted { ok: false, .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn mcp_call_past_run_deadline_is_recoverable_and_says_nothing_was_sent() {
+        let (handler, _sink) = make_handler(Arc::new(TimedOutClient { after_secs: 0 }));
+
+        let err = handler
+            .invoke(ToolInvocation::for_test("call-past-deadline"), json!({}))
+            .await
+            .unwrap_err();
+
+        let ToolError::Recoverable {
+            kind: RecoverableKind::Timeout,
+            message,
+            ..
+        } = &err
+        else {
+            panic!("a call past the run deadline must be a recoverable timeout, got {err:?}");
+        };
+        assert!(!message.contains("after 0s"), "{message}");
+        // The server was never contacted, so no cancel and no partial effects to warn about.
+        assert!(!message.contains("cancel"), "{message}");
+        assert!(!message.contains("partly run"), "{message}");
+        assert!(
+            message.to_lowercase().contains("time budget"),
+            "must name the run's time budget: {message}"
+        );
     }
 
     #[tokio::test]
