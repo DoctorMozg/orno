@@ -42,6 +42,45 @@ struct WebFetchArgs {
     #[schemars(description = "Per-request timeout in seconds (1-600). Defaults to 30.")]
     #[serde(default)]
     timeout_secs: Option<u64>,
+    #[schemars(
+        description = "Body format: `markdown` (default) converts HTML pages to markdown, `raw` returns the body as served."
+    )]
+    #[serde(default)]
+    format: FetchFormat,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum FetchFormat {
+    #[default]
+    Markdown,
+    Raw,
+}
+
+/// Page chrome and non-content elements dropped from the markdown output.
+const SKIPPED_TAGS: [&str; 9] = [
+    "script", "style", "noscript", "nav", "header", "footer", "svg", "iframe", "template",
+];
+
+fn is_html(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or_default().trim();
+    essence.eq_ignore_ascii_case("text/html")
+        || essence.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
+/// Convert an HTML body to markdown, or hand it back with a note when the
+/// converter rejects it.
+fn html_to_markdown(body: &str) -> String {
+    let converter = htmd::HtmlToMarkdown::builder()
+        .skip_tags(SKIPPED_TAGS.to_vec())
+        .build();
+    match converter.convert(body) {
+        Ok(markdown) => markdown,
+        Err(err) => {
+            tracing::warn!(error = %err, "WebFetch markdown conversion failed");
+            format!("[markdown conversion failed ({err}); raw body follows]\n{body}")
+        },
+    }
 }
 
 /// List the top-level field names of a JSON-object argument bundle
@@ -228,7 +267,7 @@ impl ToolHandler for WebFetchHandler {
         "WebFetch"
     }
     fn description(&self) -> &str {
-        "HTTP GET a URL and return the response body and content-type. Up to 1 MiB."
+        "HTTP GET a URL and return the response body and content-type. HTML pages are converted to markdown unless format is `raw`. Up to 1 MiB."
     }
     fn schema(&self) -> Value {
         serde_json::to_value(schemars::schema_for!(WebFetchArgs)).expect("static schema")
@@ -243,23 +282,24 @@ impl ToolHandler for WebFetchHandler {
         // type-level mismatch. Values are omitted to avoid echoing
         // caller-supplied payloads into the log.
         let fields = arg_field_names(&args);
-        let WebFetchArgs { url, timeout_secs } =
-            serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
-                name: "WebFetch".to_string(),
-                message: format!("{e} (fields: {fields})"),
-            })?;
+        let WebFetchArgs {
+            url,
+            timeout_secs,
+            format,
+        } = serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
+            name: "WebFetch".to_string(),
+            message: format!("{e} (fields: {fields})"),
+        })?;
         Self::check_target_privacy(&url, &inv)
             .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
 
         if let Some(secs) = timeout_secs
             && !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&secs)
         {
-            return Err(ToolError::InvalidArgs {
-                name: "WebFetch".to_string(),
-                message: format!(
-                    "timeout_secs must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS}"
-                ),
-            });
+            return Err(ToolError::invalid_input(
+                "WebFetch",
+                format!("timeout_secs must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS}"),
+            ));
         }
         let request_timeout = timeout_secs.map_or(self.default_timeout, Duration::from_secs);
 
@@ -368,7 +408,10 @@ impl ToolHandler for WebFetchHandler {
                 },
             }
         }
-        let body = String::from_utf8_lossy(&buf).into_owned();
+        let mut body = String::from_utf8_lossy(&buf).into_owned();
+        if format == FetchFormat::Markdown && is_html(&content_type) {
+            body = html_to_markdown(&body);
+        }
 
         let mut out = format!("status: {status}\ncontent-type: {content_type}\n\n{body}");
         if truncated {
@@ -552,7 +595,7 @@ mod tests {
     #[case::above_max(601)]
     #[case::u64_max(u64::MAX)]
     #[tokio::test]
-    async fn timeout_secs_out_of_range_is_invalid_args(#[case] timeout_secs: u64) {
+    async fn timeout_secs_out_of_range_is_invalid_input(#[case] timeout_secs: u64) {
         // Port 9 on loopback refuses fast, so a missing range check fails
         // with a transport error rather than hanging.
         let err = loopback_handler()
@@ -563,12 +606,110 @@ mod tests {
             .await
             .expect_err("out-of-range timeout must be rejected");
         match err {
-            ToolError::InvalidArgs { name, message } => {
+            ToolError::Recoverable {
+                name,
+                kind: RecoverableKind::InvalidInput,
+                message,
+            } => {
                 assert_eq!(name, "WebFetch");
                 assert!(message.contains("between 1 and 600"), "got: {message}");
             },
-            other => panic!("expected InvalidArgs, got {other:?}"),
+            other => panic!("expected Recoverable InvalidInput, got {other:?}"),
         }
+    }
+
+    const FIXTURE_HTML: &str = "<html><head><style>.x{color:red}</style>\
+        <script>var secret_js = 1;</script></head><body><nav>menu-chrome</nav>\
+        <h1>Page Title</h1><p>See <a href=\"https://example.com/doc\">the docs</a>.</p>\
+        <footer>footer-chrome</footer></body></html>";
+
+    async fn fetch_served(
+        content_type: &str,
+        body: &str,
+        extra: Value,
+    ) -> Result<String, ToolError> {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(body.as_bytes().to_vec(), content_type),
+            )
+            .mount(&server)
+            .await;
+        let mut args = json!({ "url": format!("http://page.test:{}/", server.address().port()) });
+        args.as_object_mut()
+            .expect("object")
+            .extend(extra.as_object().expect("object").clone());
+        loopback_handler()
+            .invoke(ToolInvocation::for_test("call-format"), args)
+            .await
+    }
+
+    #[tokio::test]
+    async fn html_is_converted_to_markdown_by_default() {
+        let out = fetch_served("text/html; charset=utf-8", FIXTURE_HTML, json!({}))
+            .await
+            .expect("fetch succeeds");
+        assert!(
+            out.contains("content-type: text/html; charset=utf-8"),
+            "{out}"
+        );
+        assert!(out.contains("# Page Title"), "{out}");
+        assert!(out.contains("[the docs](https://example.com/doc)"), "{out}");
+        for dropped in [
+            "secret_js",
+            "color:red",
+            "menu-chrome",
+            "footer-chrome",
+            "<h1>",
+        ] {
+            assert!(!out.contains(dropped), "`{dropped}` survived: {out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_format_returns_the_body_unchanged() {
+        let out = fetch_served("text/html", FIXTURE_HTML, json!({ "format": "raw" }))
+            .await
+            .expect("fetch succeeds");
+        assert!(out.ends_with(FIXTURE_HTML), "{out}");
+    }
+
+    #[rstest]
+    #[case::json("application/json", "{\"a\":\"<h1>x</h1>\"}")]
+    #[case::plain("text/plain", "<h1>not html</h1>")]
+    #[tokio::test]
+    async fn non_html_content_is_not_converted(#[case] content_type: &str, #[case] body: &str) {
+        let out = fetch_served(content_type, body, json!({}))
+            .await
+            .expect("fetch succeeds");
+        assert!(out.ends_with(body), "{out}");
+    }
+
+    #[tokio::test]
+    async fn unknown_format_is_invalid_args() {
+        let err = WebFetchHandler::default()
+            .invoke(
+                ToolInvocation::for_test("call-format"),
+                json!({ "url": "https://example.com", "format": "pdf" }),
+            )
+            .await
+            .expect_err("unknown format must be rejected");
+        assert!(
+            matches!(err, ToolError::InvalidArgs { ref message, .. } if message.contains("format")),
+            "got {err:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::html("text/html", true)]
+    #[case::html_charset("Text/HTML; charset=utf-8", true)]
+    #[case::xhtml("application/xhtml+xml", true)]
+    #[case::json("application/json", false)]
+    #[case::unknown("unknown", false)]
+    fn is_html_matches_html_media_types(#[case] content_type: &str, #[case] expected: bool) {
+        assert_eq!(is_html(content_type), expected);
     }
 
     #[rstest]

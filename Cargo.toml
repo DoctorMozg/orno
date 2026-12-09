@@ -137,6 +137,10 @@ regex = { version = "1.12", default-features = false, features = ["std", "unicod
 globset = { version = "0.4.22", default-features = false }
 ignore = "0.4.35"
 
+# HTML to markdown for `WebFetch` (Apache-2.0). The `ego-tree` backend is the
+# lighter of its two tree stores; the `rcdom` one is not needed.
+htmd = { version = "0.7", default-features = false, features = ["ego-tree"] }
+
 # `output_schema` validation of the synthetic `Respond` tool arguments.
 # Pinned exactly. Default features pull in HTTP/file `$ref` resolution
 # (reqwest + a second TLS stack); disabled so a schema can never trigger
