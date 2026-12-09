@@ -69,7 +69,8 @@ async fn real_filesystem_server_initialize_returns_tools() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg = filesystem_server_config(tmp.path().to_str().expect("utf8 path"));
 
-    let mut client = RmcpClient::new_stdio("filesystem".to_string(), &cfg).expect("client builds");
+    let mut client =
+        RmcpClient::new_stdio("filesystem".to_string(), &cfg, None).expect("client builds");
     let tools = client
         .initialize()
         .await
@@ -104,7 +105,8 @@ async fn real_filesystem_server_list_directory() {
     std::fs::write(tmp.path().join("hello.txt"), "world").expect("write test file");
 
     let cfg = filesystem_server_config(tmp.path().to_str().expect("utf8 path"));
-    let mut client = RmcpClient::new_stdio("filesystem".to_string(), &cfg).expect("client builds");
+    let mut client =
+        RmcpClient::new_stdio("filesystem".to_string(), &cfg, None).expect("client builds");
     let tools = client
         .initialize()
         .await

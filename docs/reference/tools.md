@@ -18,7 +18,7 @@ An agent only gets the tools listed in its `allowed_tools`. Omitting the field i
 | `ReadOnly`            | No filesystem, process, or network mutations. Pure side-effect-free reads.                                     | none                                            |
 | `Mutations`           | Mutates local state (filesystem, processes). Does not initiate network requests.                                | `allow_mutations: true`                         |
 | `Network`             | Issues network requests (read or write). Does not mutate local state.                                           | `allow_network: true` + domain rules            |
-| `MutationsAndNetwork` | Both mutations and network. Used by `Bash` (a shell command can do anything) and by every MCP tool.             | both `allow_mutations` and `allow_network`      |
+| `MutationsAndNetwork` | Both mutations and network. Used by `Bash` (a shell command can do anything) and by MCP tools by default.       | both `allow_mutations` and `allow_network`      |
 | `ContextSelf`         | Writes the call's own `state`, returned to the script as `AgentResult.state`. Does not imply external mutation.  | `allow_context_writes: true`                    |
 
 A tool whose effect class is not satisfied by the active `AgentPolicy` is denied **before** dispatch, so the handler's `invoke` is never called. The denial fires `Event::ToolDenied` and feeds a `denied: ...` string back to the model as the tool's result, and the loop continues. This is non-terminal by design. Strict-mode termination is reserved for a name that was not in `allowed_tools` at all: the call fails with `tool_denied` and `reason_code: not_listed`.
@@ -43,7 +43,7 @@ A tool failure the model can act on is **recoverable**: the loop feeds it back a
 | Recoverable (returned to the model)                                              | Terminal (node fails)                                                              |
 | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
 | A missing file (`not_found`) or non-UTF-8 content a tool cannot use (`invalid_data`) | Path-jail and policy denials from inside a handler, `WebFetch` URL and redirect checks included (`ToolError::Denied`) |
-| `Bash` or `WebFetch` timeout (`timeout`), where the `Bash` message includes partial output | Internal failures (`ToolError::Invocation`): spawn errors, connect-time address refusals |
+| `Bash`, `WebFetch` or MCP call timeout (`timeout`), where the `Bash` message includes partial output | Internal failures (`ToolError::Invocation`): spawn errors, connect-time address refusals, an MCP connection dropped mid-call |
 | `Edit` with zero or several matches (`no_match`)                                  | Oversize `SetState` (`ToolError::StateTooLarge`)                                    |
 | MCP result with `isError: true` (`tool_reported`)                                 | Malformed arguments (`ToolError::InvalidArgs`), unless `on_parse_error: retry_once` feeds the first one back (one parse-error retry per agent run, and the second parse error anywhere in the run terminates with `ParseFailed`) |
 
@@ -226,7 +226,9 @@ A subagent whose config declares `output_schema` hands its parent the compact JS
 
 ### `mcp.<server>.<tool>`
 
-Bridge to a tool advertised by an MCP server declared under `mcp_servers.<server>`. Every MCP tool has effect class **`MutationsAndNetwork`**. orno cannot inspect the server's per-tool semantics at registration time, and an MCP server is an arbitrary subprocess or remote service. Domain policy applies if the agent declares one, and the MCP transport call itself is treated as network.
+Bridge to a tool advertised by an MCP server declared under `mcp_servers.<server>`. Every tool of a server has the effect class the server declares in [`effect`](pipeline-js.md#mcp_servers), **`MutationsAndNetwork`** by default. orno cannot inspect the server's per-tool semantics, and an MCP server is an arbitrary subprocess or remote service, so the declaration is the pipeline author's claim and MCP tool annotations are not read. When the effect includes network, domain policy applies to URLs in the arguments if the agent declares one.
+
+Each call is bounded by the server's `call_timeout_secs`, else `mcp_defaults.call_timeout_secs`, else 30 seconds, and never runs past the end of the run's `budget.timeout_secs`. A call that runs out of time is cancelled on the server and returns a recoverable `timeout` error to the model, which says the call may have partly run. A tool result with `isError: true` is a recoverable `tool_reported` error. A connection that drops mid-call ends the node.
 
 Argument schema is whatever the server returns from its `tools/list` response, and orno forwards it verbatim to the model. Wire-form name on the LLM is `mcp_<server>_<tool>`.
 
@@ -260,7 +262,7 @@ For every model-emitted tool call, the loop runs this sequence:
 2. **Name lookup.** Is the tool name in `allowed_tools`? An unknown name raises `AgentError::UnknownToolCalled`, emits `tool_denied` with `reason_code: not_listed`, and terminates the node.
 3. **Subagent depth.** A `subagent.<name>` call past `max_subagent_depth` emits `Event::SubagentDepthExceeded` and returns a denial result. The loop continues.
 4. **Effect-class gate.** Does the tool's effect class match the active `AgentPolicy`? If not, the loop emits `Event::ToolDenied` with a reason, the denial is fed back to the model, and the loop continues.
-5. **Domain check** (network-capable tools only, including MCP tools). Do the URLs in the arguments pass the scheme, `allowed_domains`, `blocked_domains` and blocked-address checks? Failing any of them emits `Event::ToolDenied` with the reason, and the loop continues.
+5. **Domain check** (network-capable tools only, including MCP tools whose server's effect includes network). Do the URLs in the arguments pass the scheme, `allowed_domains`, `blocked_domains` and blocked-address checks? Failing any of them emits `Event::ToolDenied` with the reason, and the loop continues.
 6. **Invoke.** Call `ToolHandler::invoke(inv, args)`. Argument-parse failures (`ToolError::InvalidArgs`) end the node as `AgentError::ParseFailed`, except that `on_parse_error: retry_once` allows one parse-error retry per agent run: the first is fed back to the model, and the second parse error anywhere in the run terminates with `ParseFailed`. Each subagent is its own run with its own retry. Recoverable errors become `error: ...` results, and any other error terminates the node.
 7. **Record.** Emit `Event::ToolCallRecorded` with redacted, head-truncated excerpts. The result is then redacted and truncated to `max_tool_output_bytes` before it joins the conversation.
 

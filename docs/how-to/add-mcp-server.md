@@ -40,7 +40,7 @@ export function plan() {
           max_total_tokens: 30000,
           max_tool_calls: 15,
           max_subagent_depth: 0,
-          // Every MCP tool counts as both mutating and networked.
+          // Neither server declares `effect`, so both keep the default, mutations_and_network.
           allow_mutations: true,
           allow_network: true,
           on_parse_error: "fail",
@@ -77,7 +77,16 @@ Fields per transport, from [Pipeline JS › mcp_servers](../reference/pipeline-j
 
 - `stdio`: `command` (argv array, never passed through a shell), `env`.
 - `http`: `url`, `headers`, `auth`.
-- Both: `call_timeout_secs` (per `tools/call`, default 30) and `startup_timeout_secs` (default 30), which bounds the whole startup: spawn or connect, the handshake and `tools/list` together.
+- Both: `call_timeout_secs`, `startup_timeout_secs` and `effect`.
+  - `call_timeout_secs` bounds each `tools/call`. Without it the plan's `mcp_defaults.call_timeout_secs` applies, and without that 30. No call runs past the end of the run's `budget.timeout_secs`, so a call that starts near the end gets only the time left.
+  - `startup_timeout_secs` (default 30) bounds the whole startup: spawn or connect, the handshake and `tools/list` together.
+  - `effect` declares what the server's tools can do. See [match the policy to the server's effect](#match-the-policy-to-the-servers-effect).
+
+To set one call timeout for every server, use `mcp_defaults`:
+
+```js
+mcp_defaults: { call_timeout_secs: 120 },
+```
 
 A server name is used inside tool names, and two names where one is an underscore-prefix of the other (`a` and `a_b`) are rejected because wire names would be ambiguous.
 
@@ -103,9 +112,18 @@ jq -c 'select(.event.type | IN("mcp_server_handshaked", "mcp_tool_call_sent")) |
 
 `mcp_server_handshaked` carries `tool_count`. `mcp_tool_call_sent` carries the `tool` the model used. Then pin the exact names you want in place of the wildcard.
 
-## Grant both effects
+## Match the policy to the server's effect
 
-The policy above sets `allow_mutations: true` and `allow_network: true`. Every MCP tool has the effect class `MutationsAndNetwork` whatever the server advertises, because orno cannot inspect a server's per-tool behavior. Without both flags, validation rejects the `mcp.*` entry.
+Every tool of a server has the effect class the server declares in `effect`. The default is `mutations_and_network`, because orno cannot inspect a server's per-tool behavior, so the policy above sets both `allow_mutations: true` and `allow_network: true`.
+
+| `effect`                | Policy flags the agent needs                 |
+| ----------------------- | -------------------------------------------- |
+| `read_only`             | none                                         |
+| `network`               | `allow_network`                              |
+| `mutations`             | `allow_mutations`                            |
+| `mutations_and_network` | both `allow_mutations` and `allow_network`   |
+
+Validation rejects an `mcp.*` entry whose server's effect the policy does not enable, and the loop checks the same effect before each call. orno does not read the server's MCP tool annotations: `effect` is your claim about the server, so declare `read_only` only for a server you know cannot write or reach the network.
 
 Narrow the grant with the entry list, not the flags: name the specific tools, not a wildcard. A model that calls a tool outside `allowed_tools` ends the call with an error. See [tools](../reference/tools.md#mcpservertool).
 
@@ -198,7 +216,8 @@ Events show it: `mcp_server_starting`, `mcp_server_handshaked`, then per call `m
 | A server does not finish starting in time   | The same, with a `reason` naming the limit, such as ``MCP server `scanner` did not start within 30s (`startup_timeout_secs`)``, or `` (`budget.timeout_secs`)`` when the run's wall clock ran out first. |
 | A server crashes mid-run                    | An `mcp_server_crashed` event with the `reason`. The calling agent fails.                              |
 | A tool reports `isError: true`              | `mcp_tool_call_completed` with `ok: false`. The model gets `error: ...` and the loop continues.        |
-| A call gets no reply in `call_timeout_secs` (default 30), or the transport drops | `mcp_tool_call_completed` with `ok: false`. The agent call fails, and `run()` catches an `OrnoError` with `kind: "executor_error"`. A timeout's message says ``call_tool timed out after 30s; raise `call_timeout_secs` on this server``. |
+| A call gets no reply within its limit: `call_timeout_secs`, `mcp_defaults.call_timeout_secs` or 30, cut to what is left of `budget.timeout_secs` | `mcp_tool_call_completed` with `ok: false`. orno cancels the call on the server, and the model gets a `timeout` error saying ``MCP tool call timed out after 30s`` and that the call may have partly run. The loop continues. |
+| The transport drops mid-call                | `mcp_tool_call_completed` with `ok: false`. The agent call fails, and `run()` catches an `OrnoError` with `kind: "executor_error"`. |
 | A blocked `url` (non-loopback `http`, or a literal private, link-local or metadata IP) | Validation error. |
 
 To handle a flaky server in the script, catch the call's `OrnoError`:
@@ -214,7 +233,7 @@ try {
 
 ## Trust
 
-A server's own claim that a tool is read-only is not trusted. If you do not trust a server, do not declare it: orno will not start it. A server under your control with bearer auth, plus a short explicit tool list, is the strictest setup. See [Security › MCP server trust](../security.md#mcp-server-trust).
+A server's own claim that a tool is read-only is not trusted; only the `effect` you declare counts. If you do not trust a server, do not declare it: orno will not start it. A server under your control with bearer auth, plus a short explicit tool list, is the strictest setup. See [Security › MCP server trust](../security.md#mcp-server-trust).
 
 ## See also
 

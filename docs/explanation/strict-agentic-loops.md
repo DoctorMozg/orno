@@ -60,8 +60,8 @@ Validation also checks the list before the run. An unknown name, an undeclared a
 
 `allowed_tools` controls *which tools the model can call*. The effect-class system controls *what those tools can do*:
 
-- `policy.allow_mutations: false` denies any tool with effect `Mutations` or `MutationsAndNetwork`: `Edit`, `Write`, `Bash`, every MCP tool.
-- `policy.allow_network: false` denies any tool with effect `Network` or `MutationsAndNetwork`: `WebFetch`, every MCP tool.
+- `policy.allow_mutations: false` denies any tool with effect `Mutations` or `MutationsAndNetwork`: `Edit`, `Write`, `Bash`, and the tools of an MCP server that declares either effect.
+- `policy.allow_network: false` denies any tool with effect `Network` or `MutationsAndNetwork`: `WebFetch`, and the tools of an MCP server that declares either effect.
 - `policy.allow_context_writes: false` denies the `SetState` builtin specifically.
 - `policy.allowed_domains` and `policy.blocked_domains` filter network-capable tools at the URL level.
 - `policy.roots` jails the file tools to a set of directories.
@@ -72,7 +72,7 @@ Effect and domain denials are **non-terminal**. `tool_denied` fires, a denial st
 
 The asymmetry between `UnknownToolCalled` (terminal) and effect denials (non-terminal) is deliberate. An unknown tool is an *integrity* failure: the model and the runtime disagree about reality. A denied effect is a *capability* mismatch: the model wanted something it isn't authorized to do, and that's recoverable.
 
-Effect classes are conservative on MCP tools. orno can't inspect a remote server's per-tool semantics, so it classifies every MCP tool as `MutationsAndNetwork`. Even a tool advertised as a read-only lookup needs both `allow_mutations` and `allow_network`, which means acknowledging the worst case explicitly.
+Effect classes on MCP tools come from the pipeline, not the server. orno can't inspect a remote server's per-tool semantics, so every tool of a server has the effect the server's `effect` field declares, and the default is `MutationsAndNetwork`. A server left at the default needs both `allow_mutations` and `allow_network`, which means acknowledging the worst case explicitly. Declaring `read_only` is the author's claim about the server; the tool's own MCP annotations are not read.
 
 Effect flags are a policy gate, not an OS sandbox. For `Bash` and for commands, an optional `sandbox` block runs the child under bubblewrap with only the listed paths mounted. See [Security](../security.md#bubblewrap-sandbox).
 
@@ -132,8 +132,10 @@ Strict-mode breaches fall into two camps:
 | `ParseFailed` (with `fail`)            | Terminate the call.                         | Operator chose strict. Honor the choice.                                                                   |
 | `OutputSchemaViolation`                | Terminate the call, after two corrections.  | The model was told what was wrong and still missed.                                                        |
 | `Llm` transport error                  | Terminate the call.                         | Cannot make progress without the model.                                                                    |
+| MCP connection dropped mid-call        | Terminate the call.                         | The server is gone, so no later call to it can succeed.                                                    |
 | `ToolDenied` (effect or domain)        | Continue the loop, feed denial to model.    | Capability mismatch is recoverable content, not an integrity failure.                                      |
 | `SubagentDepthExceeded`                | Continue the loop, feed denial to parent.   | Same: capability mismatch.                                                                                 |
+| MCP call timeout                       | Continue the loop, feed the timeout to model. | Like a `Bash` timeout: the model can retry, narrow the request or move on. The message warns the call may have partly run. |
 | `ParseFailed` (with `retry_once`)      | Retry once, then terminate on the second.   | One retry is the operator-approved escape hatch. Two parse failures in a run are integrity, not capability. |
 
 The split comes down to one question: *did the model attempt something it was authorized to attempt?* If yes (denied tool, blocked domain), the loop continues. If no (unknown tool, parse failure with `fail`), it terminates.

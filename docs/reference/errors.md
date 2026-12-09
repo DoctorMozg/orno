@@ -163,7 +163,7 @@ Serialized as snake_case. A recording stores it, so a replayed recoverable failu
 | --------------- | ----------------------------------------------------------------------------------------------- |
 | `not_found`     | A path the model named does not exist (`Read`, `Edit`).                                         |
 | `invalid_data`  | A file exists but its content cannot be used as asked.                                          |
-| `timeout`       | `Bash` hit its `timeout_secs` (the message includes partial output) or `WebFetch` timed out.    |
+| `timeout`       | `Bash` hit its `timeout_secs` (the message includes partial output), `WebFetch` timed out, or an MCP call ran past its limit (`McpError::CallTimedOut`). |
 | `no_match`      | `Edit`'s `old_string` matched zero or several places.                                           |
 | `tool_reported` | An MCP tool returned `isError: true`.                                                           |
 
@@ -175,7 +175,8 @@ The MCP client returns these.
 | ---------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | `SpawnFailed`          | `server: String`, `#[source] Box<dyn Error + Send + Sync>`          | The MCP server subprocess failed to start (stdio transport).                                                           |
 | `HandshakeFailed`      | `server: String`, `#[source] Box<dyn Error + Send + Sync>`          | The `initialize` + `tools/list` handshake failed (for HTTP: bad URL, headers or auth. For stdio: process exited mid-handshake). |
-| `CallFailed`           | `server: String`, `tool: String`, `#[source] Box<dyn Error + Send + Sync>` | A `tools/call` request failed at the transport level: connection drop, or no reply within `call_timeout_secs`. |
+| `CallFailed`           | `server: String`, `tool: String`, `#[source] Box<dyn Error + Send + Sync>` | A `tools/call` request failed at the transport level, such as a connection drop. The agent loop treats it as terminal (`ToolError::Invocation`). |
+| `CallTimedOut`         | `server: String`, `tool: String`, `after_secs: u64`                 | No reply within the call's limit: the server's `call_timeout_secs`, else `mcp_defaults.call_timeout_secs`, else 30, cut to what is left of `budget.timeout_secs`. `after_secs` is the limit applied, rounded up to whole seconds. The server is sent a cancel. The agent loop surfaces it to the model as `RecoverableKind::Timeout`, warning that the call may have partly run. |
 | `ToolError`            | `server: String`, `tool: String`, `message: String`                 | The server reported `isError: true`. The agent loop surfaces it to the model as `RecoverableKind::ToolReported`.       |
 
 ## SDK `worker_timeout`

@@ -238,7 +238,7 @@ fn client(url: String, auth: McpAuthConfig) -> RmcpClient {
         startup_timeout_secs: Some(10),
         effect: DeclaredEffect::default(),
     };
-    RmcpClient::new_http("oauth-server".to_string(), &cfg).expect("client builds")
+    RmcpClient::new_http("oauth-server".to_string(), &cfg, None).expect("client builds")
 }
 
 fn secret_auth(secret: &str) -> McpAuthConfig {

@@ -10,13 +10,15 @@
 //! 2. Call [`initialize`][super::McpClient::initialize] to spawn/connect and
 //!    cache tools, all within the server's `startup_timeout_secs`; a repeat
 //!    call returns the cached list.
+//!    Optionally bound every call by the run's end with
+//!    [`with_run_deadline`][RmcpClient::with_run_deadline].
 //! 3. Call [`call_tool`][super::McpClient::call_tool] any number of times.
 //! 4. Call [`shutdown`][super::McpClient::shutdown] at run end.
 
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -38,7 +40,7 @@ use tracing::instrument;
 use super::oauth::{self, Authorized, RenewalTask};
 use crate::error::{McpError, McpStartupTimeout};
 use crate::events::Redactor;
-use crate::pipeline::schema::{McpAuthConfig, McpHttpConfig, McpStdioConfig};
+use crate::pipeline::schema::{McpAuthConfig, McpDefaults, McpHttpConfig, McpStdioConfig};
 use crate::pipeline::secret::SecretString;
 
 use super::{McpClient, McpProtocolError, McpTool, McpToolCallResult, McpToolReply};
@@ -62,8 +64,8 @@ const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 30;
 /// How long the shutdown `cancel` may run, so a wedged rmcp task cannot
 /// hang the end of a run.
 const MCP_CANCEL_TIMEOUT_SECS: u64 = 30;
-/// Default `tools/call` timeout when the server config sets no
-/// `call_timeout_secs`.
+/// Default `tools/call` timeout when neither the server config nor the
+/// plan's `mcp_defaults` sets `call_timeout_secs`.
 const DEFAULT_CALL_TIMEOUT_SECS: u64 = 30;
 /// How long a stdio server may take to exit on its own once its stdin
 /// closes, and again after `SIGTERM`, before its group gets `SIGKILL`.
@@ -139,6 +141,8 @@ enum Config {
 pub struct RmcpClient {
     server: String,
     call_timeout: Duration,
+    /// When set, no call runs past this instant, whatever `call_timeout` says.
+    run_deadline: Option<Instant>,
     startup_timeout: Duration,
     state: State,
 }
@@ -155,6 +159,7 @@ impl std::fmt::Debug for RmcpClient {
             .field("server", &self.server)
             .field("transport", &transport_label)
             .field("call_timeout", &self.call_timeout)
+            .field("run_deadline", &self.run_deadline)
             .field("startup_timeout", &self.startup_timeout)
             .field("connected", &connected)
             .finish()
@@ -163,14 +168,21 @@ impl std::fmt::Debug for RmcpClient {
 
 impl RmcpClient {
     /// Construct for a stdio-transport server. Spawning is deferred to `initialize`.
+    /// The call timeout is the server's `call_timeout_secs`, else the plan's
+    /// `defaults`, else 30s.
     ///
     /// Errors: `McpError::HandshakeFailed` when an `env` value is a secret
     /// reference that was never resolved.
-    pub fn new_stdio(server: String, cfg: &McpStdioConfig) -> Result<Self, McpError> {
+    pub fn new_stdio(
+        server: String,
+        cfg: &McpStdioConfig,
+        defaults: Option<&McpDefaults>,
+    ) -> Result<Self, McpError> {
         let env = expose_all(&server, &cfg.env)?;
         Ok(Self {
             server,
-            call_timeout: call_timeout(cfg.call_timeout_secs),
+            call_timeout: call_timeout(cfg.call_timeout_secs, defaults),
+            run_deadline: None,
             startup_timeout: Duration::from_secs(
                 cfg.startup_timeout_secs
                     .unwrap_or(DEFAULT_STARTUP_TIMEOUT_SECS),
@@ -195,6 +207,14 @@ impl RmcpClient {
         self
     }
 
+    /// Cut every later call at `deadline` when that comes before the call
+    /// timeout runs out; the timeout then reports the shorter limit.
+    #[must_use]
+    pub fn with_run_deadline(mut self, deadline: Instant) -> Self {
+        self.run_deadline = Some(deadline);
+        self
+    }
+
     /// Have an http server's `OAuth` tokens registered with the run's redactor.
     #[must_use]
     pub fn with_redactor(mut self, redactor: Arc<Redactor>) -> Self {
@@ -207,11 +227,16 @@ impl RmcpClient {
     /// Construct for an HTTP-transport server. Connection is deferred to
     /// `initialize`. Uses rmcp's streamable-HTTP client (the current MCP
     /// transport — SSE-only is gone). Bearer auth, basic auth and custom
-    /// headers are applied via the rmcp transport config.
+    /// headers are applied via the rmcp transport config. The call timeout
+    /// resolves as in [`new_stdio`](Self::new_stdio).
     ///
     /// Errors: `McpError::HandshakeFailed` when a header or the auth token
     /// is a secret reference that was never resolved.
-    pub fn new_http(server: String, cfg: &McpHttpConfig) -> Result<Self, McpError> {
+    pub fn new_http(
+        server: String,
+        cfg: &McpHttpConfig,
+        defaults: Option<&McpDefaults>,
+    ) -> Result<Self, McpError> {
         let mut headers = expose_all(&server, &cfg.headers)?;
         let mut bearer = None;
         match &cfg.auth {
@@ -239,7 +264,8 @@ impl RmcpClient {
         };
         Ok(Self {
             server,
-            call_timeout: call_timeout(cfg.call_timeout_secs),
+            call_timeout: call_timeout(cfg.call_timeout_secs, defaults),
+            run_deadline: None,
             startup_timeout: Duration::from_secs(
                 cfg.startup_timeout_secs
                     .unwrap_or(DEFAULT_STARTUP_TIMEOUT_SECS),
@@ -251,6 +277,15 @@ impl RmcpClient {
                 redactor: None,
                 headers,
             })),
+        })
+    }
+
+    /// The limit for a call starting now: the call timeout, cut to what is
+    /// left before the run deadline.
+    fn effective_call_timeout(&self) -> Duration {
+        self.run_deadline.map_or(self.call_timeout, |deadline| {
+            self.call_timeout
+                .min(deadline.saturating_duration_since(Instant::now()))
         })
     }
 }
@@ -360,19 +395,13 @@ impl McpClient for RmcpClient {
 
         // Dropping the in-flight call on timeout makes rmcp send
         // `notifications/cancelled` to the server.
-        let result = tokio::time::timeout(self.call_timeout, peer.call_tool(param))
+        let limit = self.effective_call_timeout();
+        let result = tokio::time::timeout(limit, peer.call_tool(param))
             .await
-            .map_err(|_| McpError::CallFailed {
+            .map_err(|_| McpError::CallTimedOut {
                 server: self.server.clone(),
                 tool: tool.to_string(),
-                source: Box::new(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!(
-                        "call_tool timed out after {}s; raise `call_timeout_secs` on this \
-                         server (default {DEFAULT_CALL_TIMEOUT_SECS})",
-                        self.call_timeout.as_secs()
-                    ),
-                )),
+                after_secs: whole_secs_rounded_up(limit),
             })?
             .map_err(|e| McpError::CallFailed {
                 server: self.server.clone(),
@@ -691,8 +720,16 @@ async fn forward_stderr_metadata(server: &str, stderr: tokio::process::ChildStde
     }
 }
 
-fn call_timeout(secs: Option<u64>) -> Duration {
-    Duration::from_secs(secs.unwrap_or(DEFAULT_CALL_TIMEOUT_SECS))
+fn call_timeout(server_secs: Option<u64>, defaults: Option<&McpDefaults>) -> Duration {
+    let secs = server_secs
+        .or_else(|| defaults.and_then(|defaults| defaults.call_timeout_secs))
+        .unwrap_or(DEFAULT_CALL_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// A deadline cut leaves a fractional limit; reporting it rounded down could say `0s`.
+fn whole_secs_rounded_up(limit: Duration) -> u64 {
+    limit.as_secs() + u64::from(limit.subsec_nanos() > 0)
 }
 
 fn json_kind(v: &Value) -> &'static str {
