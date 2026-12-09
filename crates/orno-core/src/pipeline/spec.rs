@@ -17,7 +17,9 @@ use crate::sandbox::{SandboxSite, SandboxSpec};
 
 use super::checks;
 use super::git::GitSpec;
-use super::schema::{AgentConfig, McpAuthConfig, McpDefaults, McpServerConfig, RetryPolicy};
+use super::schema::{
+    AgentConfig, DeclaredEffect, McpAuthConfig, McpDefaults, McpServerConfig, RetryPolicy,
+};
 use super::secret::{SecretString, credential_env_key, opaque_env_value};
 
 const HANDLE_KEY: &str = "$secret";
@@ -89,6 +91,26 @@ pub struct CommandSpec {
     /// or `rw` path. The run refuses to start when `bwrap` is missing.
     #[serde(default)]
     pub sandbox: Option<SandboxSpec>,
+    /// Offers the command to agents as the tool `cmd.<name>`.
+    // Not nullable in the schema, so a malformed block reports its own fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CommandTool")]
+    pub tool: Option<CommandTool>,
+}
+
+/// How a command is offered to agents as a tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CommandTool {
+    /// What the model reads about the tool; must not be blank.
+    pub description: String,
+    /// Side effects the command has, checked against the calling agent's
+    /// gates. `read_only` needs a closed `sandbox` that writes nowhere.
+    #[serde(default)]
+    pub effect: DeclaredEffect,
+    /// Whether the model may append arguments to `argv`.
+    #[serde(default)]
+    pub allow_args: bool,
 }
 
 impl PipelineSpec {
@@ -158,7 +180,7 @@ impl PipelineSpec {
             checks::validate_mcp_defaults(defaults, &mut errors);
         }
         checks::validate_mcp_servers(&self.mcp_servers, &mut errors);
-        checks::validate_agents(&self.agents, &self.mcp_servers, &mut errors);
+        checks::validate_agents(&self.agents, &self.mcp_servers, &self.commands, &mut errors);
         for (name, agent) in &self.agents {
             let window = self
                 .middleware
@@ -281,7 +303,7 @@ impl PipelineSpec {
     }
 
     /// Every field that accepts a secret handle, with its path: agent
-    /// headers, MCP env, headers and auth, and command env.
+    /// headers and `bash_env.set`, MCP env, headers and auth, and command env.
     fn secret_strings(&self) -> Vec<(String, &SecretString)> {
         let mut out = self.credential_strings(true);
         for (name, cmd) in &self.commands {
@@ -297,6 +319,9 @@ impl PipelineSpec {
         for (agent, cfg) in &self.agents {
             for (header, value) in &cfg.headers {
                 out.push((format!("agents.{agent}.headers.{header}"), value));
+            }
+            for (key, value) in &cfg.policy.bash_env.set {
+                out.push((format!("agents.{agent}.policy.bash_env.set.{key}"), value));
             }
         }
         for (name, server) in &self.mcp_servers {
@@ -341,7 +366,10 @@ impl PipelineSpec {
         include_stdio_env: bool,
     ) -> Vec<&'a mut SecretString> {
         let mut out: Vec<&mut SecretString> = Vec::new();
-        out.extend(agents.values_mut().flat_map(|a| a.headers.values_mut()));
+        for agent in agents.values_mut() {
+            out.extend(agent.headers.values_mut());
+            out.extend(agent.policy.bash_env.set.values_mut());
+        }
         for server in mcp_servers.values_mut() {
             match server {
                 McpServerConfig::Stdio(stdio) if include_stdio_env => {
@@ -368,8 +396,8 @@ impl PipelineSpec {
     }
 
     /// Literal credential text in the spec, keyed by where it sits, for the
-    /// run's `Redactor`: agent and MCP headers, MCP auth (with the Basic
-    /// `user:password` pair), and env values named or shaped like a credential.
+    /// run's `Redactor`: agent and MCP headers, agent `bash_env.set`, MCP auth (with
+    /// the Basic `user:password` pair), and env values named or shaped like a credential.
     /// References are covered through the secret values they name.
     #[must_use]
     pub fn literal_credentials(&self) -> BTreeMap<String, String> {
@@ -548,6 +576,9 @@ fn validate_commands(commands: &BTreeMap<String, CommandSpec>, errors: &mut Vec<
         if let Some(sandbox) = &cmd.sandbox {
             sandbox.check(&format!("{at}.sandbox"), errors);
         }
+        if let Some(tool) = &cmd.tool {
+            validate_command_tool(&at, tool, cmd.sandbox.as_ref(), errors);
+        }
         for (key, value) in &cmd.env {
             if key.is_empty() || key.contains(['=', '\0']) {
                 errors.push(format!("{at}.env: `{key}` is not a valid variable name"));
@@ -556,6 +587,26 @@ fn validate_commands(commands: &BTreeMap<String, CommandSpec>, errors: &mut Vec<
                 errors.push(format!("{at}.env.{key} must not contain NUL bytes"));
             }
         }
+    }
+}
+
+// A read-only claim waives both agent gates, so only a sandbox that can
+// neither write nor reach the network may back it.
+fn validate_command_tool(
+    at: &str,
+    tool: &CommandTool,
+    sandbox: Option<&SandboxSpec>,
+    errors: &mut Vec<String>,
+) {
+    if tool.description.trim().is_empty() {
+        errors.push(format!("{at}.tool.description must not be empty"));
+    }
+    if tool.effect == DeclaredEffect::ReadOnly
+        && !sandbox.is_some_and(|s| !s.network && s.rw.is_empty())
+    {
+        errors.push(format!(
+            "{at}.tool: `effect: read_only` needs a `sandbox` with `network: false` and no `rw` paths"
+        ));
     }
 }
 
@@ -610,7 +661,8 @@ fn schema_violations(value: &Value) -> Vec<String> {
                 return middleware_shape_error(&e, &path);
             }
             let hint = if holds_handle(e.instance()) {
-                "; secret handles go in agent headers, MCP env, headers and auth, and command env"
+                "; secret handles go in agent headers and `policy.bash_env.set`, MCP env, headers \
+                 and auth, and command env"
             } else {
                 ""
             };
@@ -1459,6 +1511,256 @@ mod tests {
         assert_eq!(
             out["commands"]["run"]["sandbox"],
             json!({ "ro": ["/a"], "rw": ["/b"], "network": true })
+        );
+    }
+
+    /// `Read` needs no sandbox, so the policy fields under test are the only ones that matter.
+    fn read_agent_with_roots(roots: Value) -> Value {
+        let mut cfg = agent();
+        cfg["allowed_tools"] = json!(["Read"]);
+        cfg["policy"]["max_tool_calls"] = json!(5);
+        cfg["policy"]["roots"] = roots;
+        json!({ "a": cfg })
+    }
+
+    fn assert_reparses_identically(plan: &Value) {
+        let again = parse(plan.clone()).expect("the canonical plan parses again");
+        assert_eq!(&again.to_plan_value().expect("serializes"), plan);
+    }
+
+    #[rstest::rstest]
+    #[case::string_root(json!(["/work"]), json!(["/work"]))]
+    #[case::ro_root(
+        json!(["/work", { "path": "/data", "mode": "ro" }]),
+        json!(["/work", { "path": "/data", "mode": "ro" }])
+    )]
+    #[case::rw_object_root(
+        json!([{ "path": "/work", "mode": "rw" }, "/srv"]),
+        json!(["/work", "/srv"])
+    )]
+    fn root_entries_round_trip_through_the_plan(#[case] roots: Value, #[case] expected: Value) {
+        let spec = parse(with_agents(read_agent_with_roots(roots))).expect("valid roots");
+
+        let plan = spec.to_plan_value().expect("serializes");
+
+        assert_eq!(plan["agents"]["a"]["policy"]["roots"], expected);
+        assert_reparses_identically(&plan);
+    }
+
+    #[rstest::rstest]
+    #[case::omitted(None, None)]
+    #[case::all_defaults(Some(json!({})), None)]
+    #[case::explicit_defaults(Some(json!({ "hidden": false, "respect_ignore": true })), None)]
+    #[case::hidden(
+        Some(json!({ "hidden": true })),
+        Some(json!({ "hidden": true, "respect_ignore": true }))
+    )]
+    #[case::ignore_off(
+        Some(json!({ "respect_ignore": false })),
+        Some(json!({ "hidden": false, "respect_ignore": false }))
+    )]
+    fn search_policy_round_trips_through_the_plan(
+        #[case] search: Option<Value>,
+        #[case] expected: Option<Value>,
+    ) {
+        let mut agents = read_agent_with_roots(json!(["/work"]));
+        if let Some(search) = search {
+            agents["a"]["policy"]["search"] = search;
+        }
+        let spec = parse(with_agents(agents)).expect("valid search policy");
+
+        let plan = spec.to_plan_value().expect("serializes");
+
+        assert_eq!(
+            plan["agents"]["a"]["policy"].get("search"),
+            expected.as_ref()
+        );
+        assert_reparses_identically(&plan);
+    }
+
+    #[rstest::rstest]
+    #[case::omitted(None, None)]
+    #[case::empty(Some(json!({})), None)]
+    #[case::empty_parts(Some(json!({ "set": {}, "pass": [] })), None)]
+    #[case::pass_only(Some(json!({ "pass": ["HOME"] })), Some(json!({ "pass": ["HOME"] })))]
+    #[case::set_and_pass(
+        Some(json!({ "set": { "MODE": "fast" }, "pass": ["HOME", "PATH"] })),
+        Some(json!({ "set": { "MODE": "fast" }, "pass": ["HOME", "PATH"] }))
+    )]
+    fn bash_env_round_trips_through_the_plan(
+        #[case] bash_env: Option<Value>,
+        #[case] expected: Option<Value>,
+    ) {
+        let mut agents = bash_agent(&[], &[], None);
+        if let Some(bash_env) = bash_env {
+            agents["a"]["policy"]["bash_env"] = bash_env;
+        }
+        let spec = parse(with_agents(agents)).expect("valid bash_env");
+
+        let plan = spec.to_plan_value().expect("serializes");
+
+        assert_eq!(
+            plan["agents"]["a"]["policy"].get("bash_env"),
+            expected.as_ref()
+        );
+        assert_reparses_identically(&plan);
+    }
+
+    #[rstest::rstest]
+    #[case::omitted(json!({ "argv": ["lint"] }), None)]
+    #[case::default_effect(
+        json!({ "argv": ["lint"], "tool": { "description": "Run the linter" } }),
+        Some(json!({
+            "description": "Run the linter", "effect": "mutations_and_network", "allow_args": false
+        }))
+    )]
+    #[case::explicit_effect(
+        json!({
+            "argv": ["lint"], "sandbox": { "network": false },
+            "tool": { "description": "Check", "effect": "read_only", "allow_args": true },
+        }),
+        Some(json!({ "description": "Check", "effect": "read_only", "allow_args": true }))
+    )]
+    fn command_tool_round_trips_through_the_plan(
+        #[case] command: Value,
+        #[case] expected: Option<Value>,
+    ) {
+        let mut value = minimal();
+        value["commands"] = json!({ "run": command });
+        let spec = parse(value).expect("valid command tool");
+
+        let plan = spec.to_plan_value().expect("serializes");
+
+        assert_eq!(plan["commands"]["run"].get("tool"), expected.as_ref());
+        assert_reparses_identically(&plan);
+    }
+
+    // Credential canaries: assertions on them use `assert!` with fixed messages, never
+    // `assert_eq!`, and errors pass through `scrubbed`, so no failure prints a canary.
+    const BASH_ENV_LITERAL: &str = "bash-env-literal-canary-7f3k";
+    const BASH_ENV_SECRET: &str = "bash-env-secret-canary-9q2m";
+
+    fn bash_env_agents(set: Value) -> Value {
+        let mut agents = bash_agent(&[], &[], None);
+        agents["a"]["policy"]["bash_env"]["set"] = set;
+        agents
+    }
+
+    fn scrubbed(err: &str) -> String {
+        err.replace(BASH_ENV_LITERAL, "<literal>")
+            .replace(BASH_ENV_SECRET, "<secret>")
+    }
+
+    fn parse_bash_env(set: Value) -> PipelineSpec {
+        parse(with_agents(bash_env_agents(set)))
+            .unwrap_or_else(|err| panic!("valid bash_env: {}", scrubbed(&err)))
+    }
+
+    #[test]
+    fn bash_env_set_accepts_a_declared_secret_handle() {
+        let spec = parse_bash_env(json!({ "API_KEY": { "$secret": "TOKEN" } }));
+
+        let plan = spec.to_plan_value().expect("serializes");
+
+        assert_eq!(
+            plan["agents"]["a"]["policy"]["bash_env"]["set"]["API_KEY"],
+            json!({ "$secret": "TOKEN" })
+        );
+    }
+
+    #[test]
+    fn bash_env_set_rejects_an_undeclared_secret_handle() {
+        let err = parse(with_agents(bash_env_agents(
+            json!({ "API_KEY": { "$secret": "OTHER" } }),
+        )))
+        .expect_err("OTHER is not declared");
+
+        assert!(
+            err.contains("agents.a.policy.bash_env.set.API_KEY") && err.contains("`OTHER`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn bash_env_set_secret_handle_is_resolved() {
+        let spec = parse_bash_env(json!({ "API_KEY": { "$secret": "TOKEN" }, "MODE": "fast" }));
+
+        let resolved = spec
+            .resolve_secrets(&BTreeMap::from([(
+                "TOKEN".to_string(),
+                BASH_ENV_SECRET.to_string(),
+            )]))
+            .unwrap_or_else(|err| panic!("TOKEN has a value: {}", scrubbed(&err.to_string())));
+
+        let plan = resolved.to_plan_value().expect("serializes");
+        let set = &plan["agents"]["a"]["policy"]["bash_env"]["set"];
+        assert!(
+            set["API_KEY"] == json!(BASH_ENV_SECRET),
+            "the handle must resolve to the secret value"
+        );
+        assert_eq!(set["MODE"], json!("fast"));
+    }
+
+    #[test]
+    fn bash_env_set_secret_without_a_value_is_named() {
+        let spec = parse_bash_env(json!({ "API_KEY": { "$secret": "TOKEN" } }));
+
+        let err = spec
+            .resolve_secrets(&BTreeMap::new())
+            .expect_err("no value for TOKEN")
+            .to_string();
+
+        assert!(err.contains("`TOKEN`"), "{err}");
+    }
+
+    #[test]
+    fn bash_env_set_literal_feeds_literal_credentials() {
+        let spec =
+            parse_bash_env(json!({ "MODE": BASH_ENV_LITERAL, "API_KEY": { "$secret": "TOKEN" } }));
+
+        let credentials = spec.literal_credentials();
+
+        assert!(
+            credentials
+                .get("agents.a.policy.bash_env.set.MODE")
+                .map(String::as_str)
+                == Some(BASH_ENV_LITERAL),
+            "the literal `bash_env.set` value must be a credential under its path"
+        );
+        assert!(
+            !credentials.contains_key("agents.a.policy.bash_env.set.API_KEY"),
+            "a handle contributes no literal"
+        );
+    }
+
+    #[test]
+    fn bash_env_set_literal_is_masked_in_the_plan_display() {
+        let spec =
+            parse_bash_env(json!({ "MODE": BASH_ENV_LITERAL, "API_KEY": { "$secret": "TOKEN" } }));
+
+        let display = spec.to_plan_display_value().expect("serializes");
+
+        assert!(
+            !display.to_string().contains(BASH_ENV_LITERAL),
+            "the plan display must not carry the literal"
+        );
+        let set = &display["agents"]["a"]["policy"]["bash_env"]["set"];
+        assert!(set["MODE"] == json!("***"), "the literal shows as `***`");
+        assert_eq!(set["API_KEY"], json!({ "$secret": "TOKEN" }));
+    }
+
+    #[test]
+    fn bash_env_set_is_listed_in_the_secret_handle_hint() {
+        let mut value = minimal();
+        let mut cfg = agent();
+        cfg["system"] = json!({ "$secret": "TOKEN" });
+        value["agents"] = json!({ "a": cfg });
+
+        let err = parse(value).expect_err("a system prompt takes no handle");
+
+        assert!(
+            err.contains("secret handles go in") && err.contains("bash_env.set"),
+            "{err}"
         );
     }
 }

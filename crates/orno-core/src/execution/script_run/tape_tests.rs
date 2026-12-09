@@ -20,6 +20,7 @@ use crate::llm::{OrnoChatMessage, OrnoChatToolCall};
 use crate::node::shell::ShellExecutor;
 use crate::node::worktree::WorktreeExecutor;
 use crate::node::{NodeExecutor, NodeRequest, NodeResponse};
+use crate::pipeline::Root;
 
 /// Three agent calls, each fed the previous answer.
 const LOOP: &str = "let t = \"draft\";\n\
@@ -265,7 +266,10 @@ impl NodeExecutor for OverlappingAgent {
         let NodeRequest::Agent(request) = req else {
             panic!("expected agent request");
         };
-        assert_eq!(request.policy.roots.first(), Some(&self.workspace));
+        assert_eq!(
+            request.policy.roots.first().map(Root::path),
+            Some(self.workspace.as_path())
+        );
         assert!(self.workspace.is_dir(), "live worktree must exist");
         let (input, output, cost) = if node_id == "lens#1" {
             self.iteration(run_id, node_id, 0).await;

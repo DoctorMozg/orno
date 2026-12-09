@@ -7,6 +7,7 @@ use ignore::WalkBuilder;
 use tracing::warn;
 
 use crate::error::ToolError;
+use crate::pipeline::Root;
 
 /// Files visited in stable path order, honoring `.gitignore`, `.ignore` and
 /// hidden-file rules. Symlinks are not followed, so a link inside a root
@@ -87,20 +88,23 @@ pub(super) fn display_path(file: &Path, primary_root: &Path) -> String {
 }
 
 /// Canonical form of `roots[0]`, the prefix `display_path` strips.
-pub(super) fn canonical_primary_root(tool: &str, roots: &[PathBuf]) -> Result<PathBuf, ToolError> {
-    let root = roots.first().ok_or_else(|| ToolError::Denied {
-        code: crate::events::ToolDenialCode::NoRoots,
-        reason: "no jail boundary is configured: `roots` is empty".to_string(),
-    })?;
+pub(super) fn canonical_primary_root(tool: &str, roots: &[Root]) -> Result<PathBuf, ToolError> {
+    let root = roots
+        .first()
+        .map(Root::path)
+        .ok_or_else(|| ToolError::Denied {
+            code: crate::events::ToolDenialCode::NoRoots,
+            reason: "no jail boundary is configured: `roots` is empty".to_string(),
+        })?;
     root.canonicalize()
         .map_err(|e| ToolError::from_io(tool, &root.display().to_string(), e))
 }
 
 #[cfg(test)]
 pub(super) mod fixtures {
-    use std::path::PathBuf;
-
     use tempfile::TempDir;
+
+    use crate::pipeline::Root;
 
     /// Tree shared by the `Grep` and `Glob` tests:
     /// `a.rs`, `sub/b.rs`, `sub/c.txt` are visible; `ignored/`, `.hidden/`
@@ -122,7 +126,7 @@ pub(super) mod fixtures {
         tmp
     }
 
-    pub(crate) fn roots_of(dirs: &[&TempDir]) -> Vec<PathBuf> {
-        dirs.iter().map(|d| d.path().to_path_buf()).collect()
+    pub(crate) fn roots_of(dirs: &[&TempDir]) -> Vec<Root> {
+        dirs.iter().map(|d| Root::rw(d.path())).collect()
     }
 }

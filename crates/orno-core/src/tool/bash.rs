@@ -21,6 +21,7 @@ use crate::error::{RecoverableKind, SandboxError, ToolError};
 use crate::events::{Redactor, ToolDenialCode, truncate_excerpt};
 use crate::middleware::command::{self, CapturedOutput, CommandIdentity, Termination};
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
+use crate::pipeline::Root;
 use crate::sandbox::{Bwrap, SandboxSpec, missing_bwrap};
 use crate::util::child_guard::{CaptureOptions, ChildGuard, Collected, Finished, StreamCapture};
 
@@ -113,7 +114,7 @@ impl BashHandler {
             .ok_or_else(|| sandbox_denied(&missing_bwrap()))?;
         // A sandbox must start somewhere it mounts: the agent's first root
         // is the one place its policy already points at.
-        let start = match workdir.or_else(|| inv.roots.first().map(PathBuf::as_path)) {
+        let start = match workdir.or_else(|| inv.roots.first().map(Root::path)) {
             Some(dir) => dir.to_path_buf(),
             None => std::env::current_dir().map_err(|e| ToolError::from_io("Bash", "cwd", e))?,
         };
@@ -273,14 +274,14 @@ async fn bash_workdir(
         if inv.pii_policy().is_some() {
             // Check the same resolved directory the child will receive.
             let resolved = match root {
-                Some(root) => tokio::fs::canonicalize(root).await,
+                Some(root) => tokio::fs::canonicalize(root.path()).await,
                 None => std::env::current_dir(),
             };
             return resolved
                 .map(Some)
                 .map_err(|e| ToolError::from_io("Bash", "cwd", e));
         }
-        return Ok(root.cloned());
+        return Ok(root.map(|root| root.path().to_path_buf()));
     };
     let root = root.ok_or_else(|| ToolError::Denied {
         code: ToolDenialCode::NoRoots,
@@ -762,7 +763,7 @@ mod tests {
         // is non-empty. An LLM trying to cd outside the root must get Denied.
         let root = TempDir::new().expect("create root");
         let outside = TempDir::new().expect("create outside");
-        let roots = vec![root.path().to_path_buf()];
+        let roots = vec![Root::rw(root.path())];
 
         let handler = BashHandler::default();
         let err = handler
@@ -786,7 +787,7 @@ mod tests {
     #[tokio::test]
     async fn cwd_escape_is_denied_not_invocation() {
         let root = TempDir::new().expect("create root");
-        let roots = vec![root.path().to_path_buf()];
+        let roots = vec![Root::rw(root.path())];
 
         let err = BashHandler::default()
             .invoke(
@@ -805,7 +806,7 @@ mod tests {
         // Companion: cwd inside the declared root must work normally.
         let root = TempDir::new().expect("create root");
         let canonical = root.path().canonicalize().expect("canonicalize");
-        let roots = vec![root.path().to_path_buf()];
+        let roots = vec![Root::rw(root.path())];
 
         let handler = BashHandler::default();
         let out = handler
@@ -1000,7 +1001,7 @@ mod tests {
     #[tokio::test]
     async fn without_a_cwd_the_shell_starts_in_the_first_root() {
         let root = TempDir::new().expect("tempdir");
-        let roots = [root.path().to_path_buf()];
+        let roots = [Root::rw(root.path())];
 
         let out = BashHandler::default()
             .invoke(

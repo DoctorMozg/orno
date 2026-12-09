@@ -14,7 +14,7 @@ use crate::agent::Agent;
 use crate::error::{AgentError, ToolError};
 use crate::events::{Event, InMemorySink, ToolDenialCode};
 use crate::llm::dummy::ScriptedTransport;
-use crate::pipeline::AgentPolicy;
+use crate::pipeline::{AgentPolicy, Root};
 use crate::tool::net_guard::HostResolver;
 use crate::tool::{ReadHandler, ToolEffect, ToolHandler, ToolInvocation};
 
@@ -108,7 +108,7 @@ fn open_network(policy: &mut AgentPolicy) {
 #[case::domain_not_allowed(network("http://other.test/", |p| { open_network(p); p.allowed_domains = vec!["good.test".into()]; }), "EchoTool", ToolDenialCode::DomainNotAllowed, false)]
 #[case::resolved_ip(Refusal { resolver: Arc::new(FixedResolver(std::net::IpAddr::from([10, 0, 0, 1]))), ..network("http://inside.test/", open_network) }, "EchoTool", ToolDenialCode::BlockedAddress, false)]
 #[case::dns_failed(Refusal { resolver: Arc::new(FailingResolver), ..network("http://gone.test/", open_network) }, "EchoTool", ToolDenialCode::DnsFailed, false)]
-#[case::outside_roots(Refusal { policy: |p| p.roots = vec![std::env::temp_dir()], ..refusal(Arc::new(ReadHandler), "Read", json!({ "path": "../secret.txt" })) }, "Read", ToolDenialCode::OutsideRoots, true)]
+#[case::outside_roots(Refusal { policy: |p| p.roots = vec![Root::rw(std::env::temp_dir())], ..refusal(Arc::new(ReadHandler), "Read", json!({ "path": "../secret.txt" })) }, "Read", ToolDenialCode::OutsideRoots, true)]
 #[case::symlink(refusal(Arc::new(DenyingTool(ToolDenialCode::Symlink)), "DenyingTool", json!({})), "DenyingTool", ToolDenialCode::Symlink, true)]
 #[case::no_roots(refusal(Arc::new(DenyingTool(ToolDenialCode::NoRoots)), "DenyingTool", json!({})), "DenyingTool", ToolDenialCode::NoRoots, true)]
 #[case::sandbox(refusal(Arc::new(DenyingTool(ToolDenialCode::SandboxUnavailable)), "DenyingTool", json!({})), "DenyingTool", ToolDenialCode::SandboxUnavailable, true)]

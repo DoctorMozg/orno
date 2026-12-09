@@ -347,6 +347,27 @@ interface RetryPolicy {
 /** Side effects granted to tools orno cannot inspect; the default needs both gates. */
 type DeclaredEffect = "read_only" | "network" | "mutations" | "mutations_and_network";
 
+type RootMode = "ro" | "rw";
+
+/** A path is an `rw` root; the object form sets the mode. */
+type Root = string | { path: string; mode: RootMode };
+
+/** How `Grep` and `Glob` walk the roots. */
+interface SearchPolicy {
+  /** Visit hidden files and directories. Default false. */
+  hidden?: boolean;
+  /** Skip what `.gitignore` and `.ignore` exclude. Default true. */
+  respect_ignore?: boolean;
+}
+
+/** Environment for the `Bash` child beyond the safe allowlist. */
+interface BashEnv {
+  /** Values may be secret handles; every literal is redacted like a credential. */
+  set?: Record<string, SecretString>;
+  /** Variables copied from orno's environment when present. */
+  pass?: string[];
+}
+
 interface AgentPolicy {
   max_iterations: number;
   max_total_tokens: number;
@@ -363,8 +384,10 @@ interface AgentPolicy {
   allow_context_writes?: boolean;
   allowed_domains?: string[];
   blocked_domains?: string[];
-  /** Directories the file tools may reach; the first is the working root. */
-  roots?: string[];
+  /** Directories the file tools may reach; the first is the working root and must be `rw`. */
+  roots?: Root[];
+  search?: SearchPolicy;
+  bash_env?: BashEnv;
   /** Cap on the conversation history; `null` leaves it unbounded. */
   max_message_history_bytes?: number | null;
   on_history_overflow?: "truncate" | "summarize";
@@ -408,7 +431,7 @@ interface AgentConfig {
   system?: string | null;
   /**
    * `Bash`, `Read`, `Edit`, `Write`, `Grep`, `Glob`, `WebFetch`, `SetState`,
-   * `mcp.<server>.<tool>`, `mcp.<server>.*` and `subagent.<agent>`.
+   * `mcp.<server>.<tool>`, `mcp.<server>.*`, `subagent.<agent>` and `cmd.<command>`.
    * Omitted equals `[]`: the model gets no tools, and any tool call ends the call.
    */
   allowed_tools?: string[];
@@ -430,6 +453,18 @@ interface CommandSpec {
   env?: Record<string, SecretString>;
   timeout_secs?: number | null;
   sandbox?: SandboxSpec | null;
+  /** Offers the command to agents as the tool `cmd.<name>`. */
+  tool?: CommandTool;
+}
+
+/** How a command is offered to agents as a tool. */
+interface CommandTool {
+  /** What the model reads; must not be blank. */
+  description: string;
+  /** Default `mutations_and_network`; `read_only` needs a closed sandbox with no `rw` paths. */
+  effect?: DeclaredEffect;
+  /** Whether the model may append arguments to `argv`. Default false. */
+  allow_args?: boolean;
 }
 
 type JwtAlgorithm = "RS256" | "RS384" | "RS512" | "ES256" | "ES384";

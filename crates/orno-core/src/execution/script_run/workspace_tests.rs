@@ -337,7 +337,7 @@ fn binding_an_agent_replaces_the_first_root_and_mounts_the_worktree() {
         .policy
         .roots
         .iter()
-        .map(|p| p.to_str().expect("utf8"))
+        .map(|root| root.path().to_str().expect("utf8"))
         .collect();
     assert_eq!(roots, ["/wt/a", "/extra"]);
     let rw = &request.policy.sandbox.expect("sandbox").rw;

@@ -33,6 +33,32 @@ class SandboxSpec(TypedDict):
     rw: NotRequired[list[str]]
 
 
+RootMode: TypeAlias = Literal["ro", "rw"]
+
+
+class RootEntry(TypedDict):
+    path: str
+    mode: RootMode
+
+
+# A bare path is an `rw` root.
+Root: TypeAlias = str | RootEntry
+
+
+class SearchPolicy(TypedDict):
+    """How Grep and Glob walk the roots; defaults are hidden=False, respect_ignore=True."""
+
+    hidden: NotRequired[bool]
+    respect_ignore: NotRequired[bool]
+
+
+# `pass` is a keyword, hence the functional form. `set` values may be secret handles.
+BashEnv = TypedDict(
+    "BashEnv",
+    {"set": NotRequired[dict[str, SecretValue]], "pass": NotRequired[list[str]]},
+)
+
+
 class AgentPolicy(TypedDict):
     max_iterations: int
     max_total_tokens: int
@@ -47,7 +73,9 @@ class AgentPolicy(TypedDict):
     allow_context_writes: NotRequired[bool]
     allowed_domains: NotRequired[list[str]]
     blocked_domains: NotRequired[list[str]]
-    roots: NotRequired[list[str]]
+    roots: NotRequired[list[Root]]
+    search: NotRequired[SearchPolicy]
+    bash_env: NotRequired[BashEnv]
     max_message_history_bytes: NotRequired[int | None]
     on_history_overflow: NotRequired[Literal["truncate", "summarize"]]
     unconfined_shell: NotRequired[bool]
@@ -149,11 +177,20 @@ class AgentConfig(TypedDict):
     middleware: NotRequired[MiddlewareConfig]
 
 
+class CommandTool(TypedDict):
+    """Offers a command to agents as `cmd.<name>`; effect defaults to mutations_and_network."""
+
+    description: str
+    effect: NotRequired[DeclaredEffect]
+    allow_args: NotRequired[bool]
+
+
 class CommandSpec(TypedDict):
     argv: list[str]
     env: NotRequired[dict[str, SecretValue]]
     timeout_secs: NotRequired[int | None]
     sandbox: NotRequired[SandboxSpec | None]
+    tool: NotRequired[CommandTool]
 
 
 class McpBearerAuth(TypedDict):

@@ -218,7 +218,6 @@ mod tests {
 
     use super::*;
     use crate::tool::StateHandle;
-    use crate::tool::net_guard::DomainRules;
 
     fn handler(redactor: Redactor, cap: usize) -> SetStateHandler {
         SetStateHandler::new(Arc::new(redactor), cap)
@@ -230,17 +229,8 @@ mod tests {
 
     fn invocation_with<'a>(buf: &'a Mutex<Value>, call_id: &'a str) -> ToolInvocation<'a> {
         ToolInvocation {
-            run_id: "run_test",
-            node_id: "n",
-            call_id,
-            depth: 0,
             state_handle: Some(StateHandle::new(buf)),
-            budget: None,
-            roots: &[],
-            domains: DomainRules::default(),
-            sandbox: None,
-            middleware: None,
-            redactor: None,
+            ..ToolInvocation::for_test(call_id)
         }
     }
 

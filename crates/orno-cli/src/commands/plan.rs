@@ -106,6 +106,9 @@ fn mask_plan_values(redactor: &Redactor, declared: &[String], plan: &mut Value, 
                 &["allowed_domains", "blocked_domains", "roots", "sandbox"],
             );
             mask_credentials(redactor, agent, "headers", configured, |_| false);
+            if let Some(bash_env) = agent["policy"].get_mut("bash_env") {
+                mask_credentials(redactor, bash_env, "set", configured, |_| true);
+            }
             if let Some(schema) = agent.get_mut("output_schema") {
                 mask_output_schema(redactor, schema);
             }
@@ -136,6 +139,9 @@ fn mask_plan_values(redactor: &Redactor, declared: &[String], plan: &mut Value, 
     if let Some(commands) = plan["commands"].as_object_mut() {
         for command in commands.values_mut() {
             mask_fields(redactor, command, &["argv", "sandbox"]);
+            if let Some(tool) = command.get_mut("tool") {
+                mask_fields(redactor, tool, &["description"]);
+            }
             mask_credentials(redactor, command, "env", configured, |key| {
                 credential_env_key(key, declared)
             });
@@ -964,6 +970,72 @@ mod tests {
         assert_ne!(
             right_outer,
             index.bindings(&registry, [right, plain, left].into_iter())
+        );
+    }
+
+    #[test]
+    fn plan_masks_bash_env_set_and_command_tool_description() {
+        const LITERAL: &str = "bash-env-literal-canary-4d8w";
+        const SECRET: &str = "bash-env-secret-canary-2h6p";
+        let scrub = |err: String| {
+            err.replace(LITERAL, "<literal>")
+                .replace(SECRET, "<secret>")
+        };
+        let plan = json!({
+            "budget": { "max_agent_calls": 1, "timeout_secs": 60 },
+            "agents": { "a": {
+                "model": "m", "provider": "openai", "allowed_tools": ["Bash"],
+                "policy": {
+                    "max_iterations": 3, "max_total_tokens": 1000, "max_tool_calls": 5,
+                    "max_subagent_depth": 0, "allow_mutations": true, "allow_network": true,
+                    "on_parse_error": "fail",
+                    "bash_env": { "set": {
+                        "MODE": LITERAL,
+                        "API_KEY": { "$secret": "TOKEN", "prefix": format!("Bearer {SECRET} ") },
+                    } },
+                },
+            } },
+            "commands": { "lint": {
+                "argv": ["lint"],
+                "tool": {
+                    "description": format!("Lints with {LITERAL} and {SECRET}"),
+                    "effect": "mutations",
+                },
+            } },
+        });
+        let declared = vec!["TOKEN".to_string()];
+        let secrets = BTreeMap::from([("TOKEN".to_string(), SECRET.to_string())]);
+        let spec = PipelineSpec::from_plan_value(plan, &declared)
+            .unwrap_or_else(|err| panic!("valid spec: {}", scrub(err.to_string())));
+
+        let mut value = spec.to_plan_display_value().expect("serializes");
+        let configured = value.get("middleware").is_some();
+        let redactor = inspection_redactor(&spec, &secrets, &declared, configured);
+        mask_plan_values(&redactor, &declared, &mut value, configured);
+        let output = serde_json::to_string_pretty(&value).expect("serializes");
+
+        // `assert!` with fixed messages throughout, so a failure never prints a canary.
+        // The whole-output check also covers the handle prefix and the description.
+        assert!(
+            !output.contains(LITERAL) && !output.contains(SECRET),
+            "orno plan output leaks a bash_env.set or description credential"
+        );
+        let set = &value["agents"]["a"]["policy"]["bash_env"]["set"];
+        assert!(
+            set["MODE"] == json!("***") && set["API_KEY"]["$secret"] == json!("TOKEN"),
+            "bash_env.set shows the literal as `***` and keeps the handle by name"
+        );
+        let prefix = set["API_KEY"]["prefix"].as_str().unwrap_or_default();
+        assert!(
+            prefix.starts_with("Bearer "),
+            "bash_env.set keeps the handle prefix text around the masked secret"
+        );
+        let description = value["commands"]["lint"]["tool"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            description.starts_with("Lints with ") && description.contains(" and "),
+            "the command tool description keeps its non-secret text"
         );
     }
 }

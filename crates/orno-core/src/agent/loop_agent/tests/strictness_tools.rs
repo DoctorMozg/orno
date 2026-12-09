@@ -4,6 +4,7 @@ use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::error::AgentError;
 use crate::events::{Event, InMemorySink, Redactor};
 use crate::llm::{DummyTransport, dummy::ScriptedTransport};
+use crate::pipeline::Root;
 use crate::tool::ToolEffect;
 use std::sync::Arc;
 
@@ -288,7 +289,7 @@ async fn search_tool_outside_allowed_tools_is_unknown_tool_called(
     let mut req = request();
     req.policy.max_iterations = 3;
     req.policy.max_tool_calls = 5;
-    req.policy.roots = vec![root.path().to_path_buf()];
+    req.policy.roots = vec![Root::rw(root.path())];
     req.allowed_tools = vec!["Read".into()];
 
     let err = agent
@@ -319,7 +320,7 @@ async fn search_tools_run_under_a_read_only_policy(
     let mut req = request();
     req.policy.max_iterations = 3;
     req.policy.max_tool_calls = 5;
-    req.policy.roots = vec![root.path().to_path_buf()];
+    req.policy.roots = vec![Root::rw(root.path())];
     req.allowed_tools = vec![tool.into()];
 
     let out = agent

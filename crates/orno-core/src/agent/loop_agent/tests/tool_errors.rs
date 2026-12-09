@@ -12,6 +12,7 @@ use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::error::{AgentError, RecoverableKind, ToolError};
 use crate::events::{InMemorySink, Redactor};
 use crate::llm::{OrnoChatMessage, ReasoningPart};
+use crate::pipeline::Root;
 use crate::tool::{ReadHandler, ToolEffect, ToolHandler, ToolInvocation};
 
 /// Handler whose every call fails with a freshly built error.
@@ -147,7 +148,7 @@ async fn read_of_missing_file_returns_error_result_and_loop_reaches_final_answer
     let agent = agent_with(transport.clone(), vec![Arc::new(ReadHandler)]);
     let mut req = request();
     req.policy.max_iterations = 3;
-    req.policy.roots = vec![tmp.path().to_path_buf()];
+    req.policy.roots = vec![Root::rw(tmp.path())];
     req.allowed_tools = vec!["Read".into()];
 
     let out = agent
@@ -173,7 +174,7 @@ async fn read_outside_the_jail_still_terminates() {
     let agent = agent_with(transport, vec![Arc::new(ReadHandler)]);
     let mut req = request();
     req.policy.max_iterations = 3;
-    req.policy.roots = vec![tmp.path().to_path_buf()];
+    req.policy.roots = vec![Root::rw(tmp.path())];
     req.allowed_tools = vec!["Read".into()];
 
     let err = agent

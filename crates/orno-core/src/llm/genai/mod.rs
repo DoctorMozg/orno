@@ -549,6 +549,8 @@ mod tests {
             blocked_domains: Vec::new(),
             on_parse_error: crate::pipeline::OnParseError::Fail,
             roots: Vec::new(),
+            search: Default::default(),
+            bash_env: Default::default(),
             max_message_history_bytes: None,
             on_history_overflow: crate::pipeline::OnHistoryOverflow::Truncate,
             unconfined_shell: false,

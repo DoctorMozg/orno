@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::BudgetScope;
 use crate::error::{NodeError, PipelineError};
 use crate::llm::{Effort, EndpointOverride, OrnoChatMessage};
-use crate::pipeline::schema::{AgentConfig, AgentPolicy, Price};
+use crate::pipeline::schema::{AgentConfig, AgentPolicy, Price, Root};
 use crate::sandbox::SandboxSpec;
 
 /// Input to a node. `#[non_exhaustive]` so the variant list can grow.
@@ -126,13 +126,13 @@ impl AgentNodeRequest {
     /// path in the worktree, so the call cannot write the main checkout.
     pub fn bind_workspace(&mut self, dir: &Path) {
         let old_root = if let Some(first) = self.policy.roots.first_mut() {
-            Some(std::mem::replace(first, dir.to_path_buf()))
+            Some(std::mem::replace(first, Root::rw(dir)))
         } else {
-            self.policy.roots.push(dir.to_path_buf());
+            self.policy.roots.push(Root::rw(dir));
             None
         };
         if let Some(sandbox) = self.policy.sandbox.as_mut() {
-            move_sandbox_into(sandbox, old_root.as_deref(), dir);
+            move_sandbox_into(sandbox, old_root.as_ref().map(Root::path), dir);
         }
     }
 }
