@@ -631,8 +631,8 @@ mod tests {
     fn usage_counts(response: &LlmResponse) -> Option<UsageCounts> {
         response.usage.as_ref().map(|usage| {
             (
-                usage.prompt_tokens,
-                usage.completion_tokens,
+                usage.input_tokens,
+                usage.output_tokens,
                 usage.total_tokens,
                 usage.cache_read_tokens,
                 usage.cache_write_tokens,

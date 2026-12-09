@@ -69,8 +69,8 @@ pub(crate) mod tests {
             content: "checking".into(),
             finish_reason: Some("tool_use".into()),
             usage: Some(Usage {
-                prompt_tokens: 11,
-                completion_tokens: 4,
+                input_tokens: 11,
+                output_tokens: 4,
                 total_tokens: 15,
                 cache_read_tokens: Some(3),
                 ..Default::default()

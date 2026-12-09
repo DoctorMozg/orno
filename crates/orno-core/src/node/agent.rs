@@ -108,8 +108,9 @@ impl NodeExecutor for AgentExecutor {
             parent_budget,
         } = *agent_node;
 
+        let middleware = self.middleware.get(&agent).cloned().unwrap_or_default();
         let agent_req = AgentRequest {
-            middleware: self.middleware.get(&agent).cloned().unwrap_or_default(),
+            middleware: Arc::clone(&middleware),
             agent_name: agent,
             initial_prompt: Arc::from(initial_prompt),
             history,
@@ -142,7 +143,7 @@ impl NodeExecutor for AgentExecutor {
 
         Ok(NodeResponse {
             node_id: node_id.to_string(),
-            output: agent_output_to_json(&output, &run.transcript),
+            output: agent_output_to_json(&output, &run.transcript, middleware.pii.is_some()),
         })
     }
 }
@@ -162,7 +163,12 @@ fn agent_error_to_node(id: &str, err: AgentError) -> NodeError {
 /// when the agent produced them so other pipelines see no shape change.
 /// `usage` is the last turn's; `total_usage` is the whole call including
 /// subagents. `transcript` is always present so a script can chain it.
-fn agent_output_to_json(out: &AgentOutput, transcript: &[OrnoChatMessage]) -> serde_json::Value {
+/// Under `pii` both leave out cache counts, which reveal shared prompt prefixes.
+fn agent_output_to_json(
+    out: &AgentOutput,
+    transcript: &[OrnoChatMessage],
+    pii: bool,
+) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
     obj.insert("output".to_string(), json!(out.content));
     if let Some(state) = &out.state {
@@ -172,11 +178,26 @@ fn agent_output_to_json(out: &AgentOutput, transcript: &[OrnoChatMessage]) -> se
         obj.insert("json".to_string(), json.clone());
     }
     obj.insert("finish_reason".to_string(), json!(out.finish_reason));
-    obj.insert("usage".to_string(), json!(out.usage));
-    obj.insert(
-        "total_usage".to_string(),
-        json!({ "input_tokens": out.input_tokens, "output_tokens": out.output_tokens }),
-    );
+    let mut usage = out.usage.clone();
+    if pii && let Some(usage) = &mut usage {
+        usage.cache_read_tokens = None;
+        usage.cache_write_tokens = None;
+        usage.cache_write_1h_tokens = None;
+    }
+    obj.insert("usage".to_string(), json!(usage));
+    let mut total = json!({
+        "input_tokens": out.input_tokens,
+        "output_tokens": out.output_tokens,
+        "total_tokens": out.total_tokens,
+    });
+    if !pii {
+        total["cache_read_tokens"] = json!(out.cache_read_tokens);
+        total["cache_write_tokens"] = json!(out.cache_write_tokens);
+    }
+    obj.insert("total_usage".to_string(), total);
+    if let Some(effort) = &out.effort {
+        obj.insert("effort".to_string(), json!(effort));
+    }
     if let Some(cost) = out.total_cost_usd {
         obj.insert("cost_usd".to_string(), json!(cost));
     }
@@ -190,7 +211,9 @@ mod tests {
     use crate::agent::{Agent, AgentOutput, AgentRequest, AgentRun};
     use crate::error::AgentError;
     use crate::events::InMemorySink;
-    use crate::llm::{DummyTransport, OrnoChatMessage, OrnoChatToolCall, Usage};
+    use crate::llm::{
+        DummyTransport, Effort, EffortResolution, OrnoChatMessage, OrnoChatToolCall, Usage,
+    };
     use crate::pipeline::{AgentPolicy, OnHistoryOverflow, OnParseError};
 
     /// Hand-rolled fake `Agent` for adapter tests. Returns a preset
@@ -251,6 +274,9 @@ mod tests {
             total_tokens: 0,
             input_tokens: 0,
             output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            effort: None,
             total_cost_usd: None,
             state: None,
             json: None,
@@ -314,8 +340,8 @@ mod tests {
             content: "hello".into(),
             finish_reason: Some("stop".into()),
             usage: Some(Usage {
-                prompt_tokens: 3,
-                completion_tokens: 4,
+                input_tokens: 3,
+                output_tokens: 4,
                 total_tokens: 7,
                 ..Default::default()
             }),
@@ -323,6 +349,9 @@ mod tests {
             total_tokens: 7,
             input_tokens: 3,
             output_tokens: 4,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            effort: None,
             total_cost_usd: None,
             state: None,
             json: None,
@@ -350,6 +379,82 @@ mod tests {
         assert_eq!(resp.output["total_usage"]["output_tokens"], 4);
     }
 
+    fn cached_output() -> AgentOutput {
+        AgentOutput {
+            usage: Some(Usage {
+                input_tokens: 100,
+                output_tokens: 5,
+                total_tokens: 105,
+                cache_read_tokens: Some(30),
+                cache_write_tokens: Some(20),
+                ..Default::default()
+            }),
+            total_tokens: 105,
+            input_tokens: 100,
+            output_tokens: 5,
+            cache_read_tokens: 30,
+            cache_write_tokens: 20,
+            effort: Some(EffortResolution {
+                requested: Effort::XHigh,
+                resolved: Some("high".into()),
+            }),
+            ..text_output("hello")
+        }
+    }
+
+    #[tokio::test]
+    async fn node_json_uses_d9_usage_names_and_full_totals() {
+        let exec = AgentExecutor::from_agent(FakeAgent::ok(cached_output()));
+
+        let resp = exec
+            .execute("run_test", "n", agent_node_request())
+            .await
+            .expect("adapter must forward successful agent output");
+
+        let usage = &resp.output["usage"];
+        assert_eq!(usage["input_tokens"], 100, "{usage}");
+        assert_eq!(usage["output_tokens"], 5, "{usage}");
+        assert!(usage.get("prompt_tokens").is_none(), "{usage}");
+        assert!(usage.get("completion_tokens").is_none(), "{usage}");
+        assert_eq!(
+            resp.output["total_usage"],
+            json!({
+                "input_tokens": 100,
+                "output_tokens": 5,
+                "total_tokens": 105,
+                "cache_read_tokens": 30,
+                "cache_write_tokens": 20,
+            })
+        );
+        assert_eq!(
+            resp.output["effort"],
+            json!({ "requested": "XHIGH", "resolved": "high" })
+        );
+        assert!(resp.output["total_usage"].get("effort").is_none());
+    }
+
+    #[tokio::test]
+    async fn node_json_hides_cache_counts_under_pii() {
+        let pii: ResolvedMiddleware = serde_json::from_value::<crate::middleware::MiddlewareConfig>(
+            json!({ "pii": { "recognizers": [{ "kind": "email", "id": "contact", "action": "redact" }] } }),
+        )
+        .expect("middleware config")
+        .resolve(None);
+        let exec = AgentExecutor::from_agent(FakeAgent::ok(cached_output()))
+            .with_middleware(BTreeMap::from([("greeter".to_string(), Arc::new(pii))]));
+
+        let resp = exec
+            .execute("run_test", "n", agent_node_request())
+            .await
+            .expect("adapter must forward successful agent output");
+
+        let total = &resp.output["total_usage"];
+        assert_eq!(total["input_tokens"], 100, "{total}");
+        assert_eq!(total["total_tokens"], 105, "{total}");
+        assert!(total.get("cache_read_tokens").is_none(), "{total}");
+        assert!(total.get("cache_write_tokens").is_none(), "{total}");
+    }
+
     #[tokio::test]
     async fn wraps_state_when_set_state_was_called() {
         // Sibling of the baseline: when the agent wrote under `state.*`,
@@ -363,6 +468,9 @@ mod tests {
             total_tokens: 0,
             input_tokens: 0,
             output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            effort: None,
             total_cost_usd: None,
             state: Some(json!({ "plan": { "status": "ready" }, "count": 3 })),
             json: None,
@@ -390,6 +498,9 @@ mod tests {
             total_tokens: 0,
             input_tokens: 0,
             output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            effort: None,
             total_cost_usd: None,
             state: None,
             json: Some(answer.clone()),

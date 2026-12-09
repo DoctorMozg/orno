@@ -20,7 +20,9 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AgentError;
-use crate::llm::{Effort, EndpointOverride, OrnoChatMessage, StreamObserver, Usage};
+use crate::llm::{
+    Effort, EffortResolution, EndpointOverride, OrnoChatMessage, StreamObserver, Usage,
+};
 use crate::middleware::ResolvedMiddleware;
 use crate::pipeline::schema::{AgentPolicy, Price};
 
@@ -168,10 +170,20 @@ pub struct AgentOutput {
     /// Completion tokens across this run and its subagents; part of `total_tokens`.
     #[serde(default)]
     pub output_tokens: u64,
+    /// Prompt tokens served from a provider cache across this run and its subagents.
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    /// Prompt tokens written to a provider cache across this run and its subagents.
+    #[serde(default)]
+    pub cache_write_tokens: u64,
     /// Spend in USD across this run and its subagents. `None` when the
     /// agent has no `price`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_cost_usd: Option<f64>,
+    /// The effort the last conversation turn asked for and resolved to;
+    /// `None` when the agent requested no effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<EffortResolution>,
     /// State object produced by `SetState` calls during the loop. `None`
     /// when the agent made no `SetState` calls or the policy denied them;
     /// `AgentExecutor` then leaves `state` out of the result.

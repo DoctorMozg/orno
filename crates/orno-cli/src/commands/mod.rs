@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use orno_core::events::{Event, EventSink};
+use orno_core::events::{Event, EventSink, ORNO_VERSION, RunUsage};
 
 pub mod completions;
 pub mod draft;
@@ -167,6 +167,7 @@ pub(crate) async fn emit_interrupted(
     if !run_started {
         sink.record(Event::RunStarted {
             run_id: run_id.to_string(),
+            orno_version: ORNO_VERSION.to_string(),
         })
         .await;
     }
@@ -177,6 +178,8 @@ pub(crate) async fn emit_interrupted(
         output: None,
         error: None,
         kept_worktrees,
+        // No budget is reachable from the interrupt path.
+        usage: RunUsage::default(),
     })
     .await;
 }

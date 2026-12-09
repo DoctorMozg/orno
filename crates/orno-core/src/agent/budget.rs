@@ -41,6 +41,8 @@ pub struct BudgetScope {
     tokens: AtomicU64,
     input_tokens: AtomicU64,
     output_tokens: AtomicU64,
+    cache_read_tokens: AtomicU64,
+    cache_write_tokens: AtomicU64,
     cost_nanos: AtomicU64,
     tool_calls: AtomicU32,
     /// Calls held back for this loop's own final answer.
@@ -64,6 +66,8 @@ impl BudgetScope {
             tokens: AtomicU64::new(0),
             input_tokens: AtomicU64::new(0),
             output_tokens: AtomicU64::new(0),
+            cache_read_tokens: AtomicU64::new(0),
+            cache_write_tokens: AtomicU64::new(0),
             cost_nanos: AtomicU64::new(0),
             tool_calls: AtomicU32::new(0),
             reserved_tool_calls: AtomicU32::new(0),
@@ -157,6 +161,27 @@ impl BudgetScope {
         for scope in self.chain() {
             scope.input_tokens.fetch_add(input, Ordering::Relaxed);
             scope.output_tokens.fetch_add(output, Ordering::Relaxed);
+        }
+    }
+
+    /// Prompt tokens served from a provider cache for this loop and its descendants.
+    #[must_use]
+    pub fn cache_read_tokens_used(&self) -> u64 {
+        self.cache_read_tokens.load(Ordering::Relaxed)
+    }
+
+    /// Prompt tokens written to a provider cache for this loop and its descendants.
+    #[must_use]
+    pub fn cache_write_tokens_used(&self) -> u64 {
+        self.cache_write_tokens.load(Ordering::Relaxed)
+    }
+
+    /// Record a response's cache reads and writes on this scope and all
+    /// ancestors. Reporting only, like [`BudgetScope::record_split`].
+    pub fn record_cache(&self, read: u64, write: u64) {
+        for scope in self.chain() {
+            scope.cache_read_tokens.fetch_add(read, Ordering::Relaxed);
+            scope.cache_write_tokens.fetch_add(write, Ordering::Relaxed);
         }
     }
 

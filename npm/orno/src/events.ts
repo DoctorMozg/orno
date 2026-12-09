@@ -45,6 +45,24 @@ export type ToolDenialCode =
   | "subagent_root_escape";
 
 /**
+ * Requested reasoning effort, in increasing order. Each provider maps it
+ * onto the settings the configured model supports.
+ */
+export interface Effort {
+}
+
+/** The effort a request asked for and the level the transport sends for it. */
+export interface EffortResolution {
+  /** The agent's configured effort. */
+  readonly requested: Effort;
+  /**
+   * Provider keyword actually sent (`"none"`, `"minimal"`, `"low"`, `"medium"`,
+   * `"high"`, `"xhigh"` or `"max"`); `None` leaves the endpoint default.
+   */
+  readonly resolved: string | null;
+}
+
+/**
  * HTTP 401/403 or pre-flight `RequiresApiKey` / `NoAuthData`.
  * Provider name is not duplicated here — the parent event
  * already carries it.
@@ -297,21 +315,40 @@ export interface RunFailureMcpServerFailed {
   readonly server: string;
 }
 
+/** Token and cost totals of a whole run, as `RunFinished` reports them. */
+export interface RunUsage {
+  /**
+   * Part of `input_tokens` served from a provider cache; absent when none
+   * was reported or `pii` is set anywhere in the run.
+   */
+  readonly cache_read_tokens?: number | null;
+  /** Part of `input_tokens` written to a provider cache; absent like `cache_read_tokens`. */
+  readonly cache_write_tokens?: number | null;
+  /** Spend in USD; absent when no priced agent spent anything. */
+  readonly cost_usd?: number | null;
+  /** Prompt tokens across every agent call, subagents included. */
+  readonly input_tokens: number;
+  /** Completion tokens across every agent call, subagents included. */
+  readonly output_tokens: number;
+  /** Tokens charged to the run's token budget. */
+  readonly total_tokens: number;
+}
+
 /** Token counts for one LLM call. */
 export interface Usage {
-  /** Part of `prompt_tokens` served from the provider cache, when reported. */
+  /** Part of `input_tokens` served from the provider cache, when reported. */
   readonly cache_read_tokens?: number | null;
   /**
    * Part of `cache_write_tokens` written with the one-hour TTL, when the
    * provider reports the split.
    */
   readonly cache_write_1h_tokens?: number | null;
-  /** Part of `prompt_tokens` written to the provider cache, when reported. */
+  /** Part of `input_tokens` written to the provider cache, when reported. */
   readonly cache_write_tokens?: number | null;
-  /** Tokens in the reply. */
-  readonly completion_tokens: number;
-  /** Tokens in the request. */
-  readonly prompt_tokens: number;
+  /** Tokens in the request. Reads the pre-3.0 name `prompt_tokens` so old tapes replay. */
+  readonly input_tokens: number;
+  /** Tokens in the reply. Reads the pre-3.0 name `completion_tokens`. */
+  readonly output_tokens: number;
   /** Sum charged against the token budget. */
   readonly total_tokens: number;
 }
@@ -370,8 +407,13 @@ export type RunFailure =
   | RunFailureReplayMiss
   | RunFailureMcpServerFailed;
 
+/**
+ * Emitted once, before `run()` starts. `orno_version` is the version of
+ * the orno-core library that ran the pipeline.
+ */
 export interface RunStartedEvent {
   readonly type: "run_started";
+  readonly orno_version: string;
   readonly run_id: string;
 }
 
@@ -446,6 +488,8 @@ export interface ToolCallRecordedEvent {
   readonly input_excerpt: string;
   readonly node_id: string;
   readonly output_excerpt: string;
+  /** Why the policy gate refused the call; absent when the tool ran. */
+  readonly reason_code?: ToolDenialCode | null;
   readonly run_id: string;
   readonly tool_name: string;
 }
@@ -464,6 +508,11 @@ export interface ToolCallRecordedEvent {
  */
 export interface LlmRequestStartedEvent {
   readonly type: "llm_request_started";
+  /**
+   * The agent's effort and the level the transport sends for it; absent
+   * when the agent sets no effort.
+   */
+  readonly effort?: EffortResolution | null;
   readonly model: string;
   readonly node_id: string;
   readonly prompt_excerpt: string;
@@ -538,6 +587,8 @@ export interface RunFinishedEvent {
    */
   readonly output?: JsonValue;
   readonly run_id: string;
+  /** Token and cost totals of every agent call, on failed runs too. */
+  readonly usage: RunUsage;
 }
 
 /**

@@ -156,8 +156,8 @@ async fn parent_token_budget_covers_subagent_spend() {
         content: "child done".into(),
         finish_reason: Some("stop".to_string()),
         usage: Some(Usage {
-            prompt_tokens: 40,
-            completion_tokens: 40,
+            input_tokens: 40,
+            output_tokens: 40,
             total_tokens: 80,
             ..Default::default()
         }),
@@ -262,8 +262,8 @@ async fn parent_token_budget_breach_on_subagent_overrun() {
         content: "child done".into(),
         finish_reason: Some("stop".to_string()),
         usage: Some(Usage {
-            prompt_tokens: 40,
-            completion_tokens: 40,
+            input_tokens: 40,
+            output_tokens: 40,
             total_tokens: 80,
             ..Default::default()
         }),
@@ -275,8 +275,8 @@ async fn parent_token_budget_breach_on_subagent_overrun() {
         content: "after child".into(),
         finish_reason: Some("stop".to_string()),
         usage: Some(Usage {
-            prompt_tokens: 15,
-            completion_tokens: 15,
+            input_tokens: 15,
+            output_tokens: 15,
             total_tokens: 30,
             ..Default::default()
         }),
@@ -435,8 +435,8 @@ async fn grandchild_token_spend_trips_the_root_budget() {
 
     let mut grandchild_reply = text_response("grandchild done");
     grandchild_reply.usage = Some(Usage {
-        prompt_tokens: 75,
-        completion_tokens: 75,
+        input_tokens: 75,
+        output_tokens: 75,
         total_tokens: 150,
         ..Default::default()
     });
@@ -796,4 +796,46 @@ async fn child_run_gets_its_own_parse_retry() {
     assert_eq!(out.content, "parent done");
     assert_eq!(transport.max_tokens_seen().len(), 5);
     assert!(completed_depth(&sink.snapshot(), "child").is_some());
+}
+
+#[tokio::test]
+async fn child_cache_counts_roll_up_to_the_root_agent_output() {
+    let mut child_reply = text_response("child done");
+    child_reply.usage = Some(Usage {
+        input_tokens: 100,
+        output_tokens: 5,
+        total_tokens: 105,
+        cache_read_tokens: Some(30),
+        cache_write_tokens: Some(20),
+        ..Default::default()
+    });
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_calls_response(&[("c1", "subagent_child", serde_json::json!({"prompt": "go"}))]),
+        child_reply,
+        text_response("root done"),
+    ]));
+    let agent = agent_with_subagents(
+        transport,
+        Arc::new(InMemorySink::new()),
+        vec![("child", child_agent_config())],
+        Vec::new(),
+    );
+    let mut req = request();
+    req.policy.max_iterations = 3;
+    req.policy.max_subagent_depth = 1;
+    req.allowed_tools = vec!["subagent.child".into()];
+
+    let out = agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("child and root settle");
+
+    assert_eq!(out.content, "root done");
+    // Only the child's reply reported usage, so the root's totals are exactly the child's.
+    assert_eq!((out.cache_read_tokens, out.cache_write_tokens), (30, 20));
+    assert_eq!(
+        (out.input_tokens, out.output_tokens, out.total_tokens),
+        (100, 5, 105)
+    );
 }

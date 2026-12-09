@@ -189,7 +189,22 @@ fn a_successful_run_leaves_no_worktree_behind() {
 
     let stream = events(&out);
     let id = run_id(&stream);
-    assert!(stream.iter().all(|e| e["schema_version"] == 7));
+    // Schema 10 changed these event shapes; the rest keep version 7.
+    let v10 = [
+        "run_started",
+        "run_finished",
+        "llm_request_started",
+        "llm_response_received",
+        "tool_call_recorded",
+    ];
+    for e in &stream {
+        let expected = if v10.contains(&e["event"]["type"].as_str().expect("type")) {
+            10
+        } else {
+            7
+        };
+        assert_eq!(e["schema_version"], expected, "{e}");
+    }
     let types: Vec<_> = stream
         .iter()
         .map(|e| e["event"]["type"].as_str().expect("type"))

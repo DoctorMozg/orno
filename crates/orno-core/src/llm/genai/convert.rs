@@ -473,8 +473,8 @@ pub(super) fn convert_usage(u: &genai::chat::Usage) -> Option<Usage> {
         .and_then(|d| d.cache_creation_details.as_ref())
         .and_then(|split| positive(nonneg(split.ephemeral_1h_tokens)));
     Some(Usage {
-        prompt_tokens: prompt,
-        completion_tokens: completion,
+        input_tokens: prompt,
+        output_tokens: completion,
         total_tokens: total,
         cache_read_tokens: cache_read,
         cache_write_tokens: cache_write,
@@ -1078,8 +1078,8 @@ mod tests {
             completion_tokens_details: None,
         };
         let out = convert_usage(&u).expect("non-zero prompt_tokens must yield Some");
-        assert_eq!(out.prompt_tokens, 10);
-        assert_eq!(out.completion_tokens, 0);
+        assert_eq!(out.input_tokens, 10);
+        assert_eq!(out.output_tokens, 0);
         assert_eq!(out.total_tokens, 0);
     }
 
@@ -1135,7 +1135,7 @@ mod tests {
             ),
             (Some(30), expected.0, expected.1)
         );
-        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.input_tokens, 100);
     }
 
     #[test]

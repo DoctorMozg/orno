@@ -39,8 +39,8 @@ impl LlmTransport for DummyTransport {
             ),
             finish_reason: Some("stop".to_string()),
             usage: Some(Usage {
-                prompt_tokens: 0,
-                completion_tokens: 0,
+                input_tokens: 0,
+                output_tokens: 0,
                 total_tokens: 0,
                 ..Default::default()
             }),
@@ -74,8 +74,8 @@ impl ScriptedTransport {
             content: content.into(),
             finish_reason: Some("stop".to_string()),
             usage: Some(Usage {
-                prompt_tokens: 10,
-                completion_tokens: 5,
+                input_tokens: 10,
+                output_tokens: 5,
                 total_tokens: 15,
                 ..Default::default()
             }),
@@ -93,8 +93,8 @@ impl ScriptedTransport {
         LlmResponse {
             finish_reason: Some("tool_calls".to_string()),
             usage: Some(Usage {
-                prompt_tokens: 10,
-                completion_tokens: 5,
+                input_tokens: 10,
+                output_tokens: 5,
                 total_tokens: 15,
                 ..Default::default()
             }),

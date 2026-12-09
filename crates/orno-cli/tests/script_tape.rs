@@ -1248,7 +1248,7 @@ export const inherited = {pii: {fields: [], recognizers: [{action: "redact", kin
             .expect("recorded first agent call");
         assert_eq!(
             call["usage"],
-            json!({"tokens": 7, "input_tokens": 4, "output_tokens": 3, "cost_usd": 1.0})
+            json!({"total_tokens": 7, "input_tokens": 4, "output_tokens": 3, "cost_usd": 1.0})
         );
         (raw, index, call)
     }

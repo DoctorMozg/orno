@@ -499,7 +499,7 @@ async fn configured_replay_preserves_interleaved_events_settlements_and_spend() 
             .expect("recorded call");
         assert_eq!(
             call["usage"],
-            json!({ "tokens": tokens, "input_tokens": input, "output_tokens": 4, "cost_usd": cost })
+            json!({ "total_tokens": tokens, "input_tokens": input, "output_tokens": 4, "cost_usd": cost })
         );
     }
 
@@ -787,10 +787,11 @@ async fn drive_tape_race(
 
 fn race_spend(budget: &BudgetScope) -> CallUsage {
     CallUsage {
-        tokens: budget.tokens_used(),
+        total_tokens: budget.tokens_used(),
         input_tokens: budget.input_tokens_used(),
         output_tokens: budget.output_tokens_used(),
         cost_usd: Some(budget.cost_used_usd()),
+        ..CallUsage::default()
     }
 }
 
@@ -866,7 +867,7 @@ async fn assert_race_teardown(loser: RaceMode) {
     if !finishes {
         assert_eq!(finish["failure"]["kind"], "cancelled");
     }
-    assert_eq!(spend.tokens, 28);
+    assert_eq!(spend.total_tokens, 28);
     assert_eq!((spend.input_tokens, spend.output_tokens), (20, 8));
     assert!((spend.cost_usd.expect("recorded cost") - 0.028).abs() < 1e-12);
 
@@ -886,7 +887,7 @@ async fn assert_race_teardown(loser: RaceMode) {
     assert_eq!(
         loser["usage"],
         json!({
-            "tokens": 11, "input_tokens": 7, "output_tokens": 4, "cost_usd": 0.011,
+            "total_tokens": 11, "input_tokens": 7, "output_tokens": 4, "cost_usd": 0.011,
         })
     );
 
@@ -955,16 +956,20 @@ async fn configured_replay_keeps_a_race_loser_that_finishes_at_teardown_pending(
 }
 
 const RACE_WINNER_SPEND: CallUsage = CallUsage {
-    tokens: 17,
+    total_tokens: 17,
     input_tokens: 13,
     output_tokens: 4,
+    cache_read_tokens: 0,
+    cache_write_tokens: 0,
     cost_usd: Some(0.017),
 };
 
 const RACE_SPEND: CallUsage = CallUsage {
-    tokens: 28,
+    total_tokens: 28,
     input_tokens: 20,
     output_tokens: 8,
+    cache_read_tokens: 0,
+    cache_write_tokens: 0,
     cost_usd: Some(0.028),
 };
 
@@ -1125,7 +1130,7 @@ async fn replay_spends_what_the_recorded_calls_spent() {
         .expect("first call recorded");
     assert_eq!(
         first["usage"],
-        json!({ "tokens": 15, "input_tokens": 10, "output_tokens": 5 })
+        json!({ "total_tokens": 15, "input_tokens": 10, "output_tokens": 5 })
     );
     assert_eq!(first["result"]["resolved"]["text"], "[REDACTED:EMAIL]");
     // A result's display usage cannot change the spend charged from CallUsage.
@@ -1155,6 +1160,160 @@ async fn replay_spends_what_the_recorded_calls_spent() {
         })
     ));
     assert_eq!(original.events, again.events);
+}
+
+/// A pipeline and the recording orno 2.3.0 made of it, from `fixtures/<name>/`.
+fn recorded_fixture(name: &str) -> (Script, PathBuf) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/execution/script_run/fixtures")
+        .join(name);
+    let vm = ScriptVm::load(
+        &dir.join("pipeline.js"),
+        &crate::script::ScriptLimits::default(),
+    )
+    .expect("fixture script loads");
+    let plan = vm.plan(BTreeMap::new()).expect("plan() runs");
+    let spec = PipelineSpec::from_plan_value(plan, &[]).expect("valid spec");
+    let script = Script {
+        dir: tmp(),
+        vm,
+        spec,
+    };
+    (script, dir.join("tape.ndjson"))
+}
+
+#[tokio::test]
+async fn replay_accepts_a_2_3_0_tape_with_old_usage_names() {
+    // Recorded by orno 2.3.0: `usage.tokens` on calls, `prompt_tokens` /
+    // `completion_tokens` on `llm_response_received`.
+    let (s, tape) = recorded_fixture("tape_2_3_0");
+    let silent = FakeTransport::new(|_| panic!("replay reached the model"));
+
+    let done = replay(&s, silent.clone(), &tape, OnMiss::Fail).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    assert!(done.outcome.error.is_none(), "{:?}", done.outcome.error);
+    assert!(silent.prompts().is_empty());
+    assert_eq!(
+        done.outcome.output,
+        Some(json!({
+            "text": "second answer",
+            "usage": { "input_tokens": 20, "output_tokens": 6, "cost_usd": 0.032 },
+        }))
+    );
+    let responses: Vec<&Value> = done
+        .events
+        .iter()
+        .map(|envelope| &envelope["event"])
+        .filter(|event| event["type"] == "llm_response_received")
+        .collect();
+    assert_eq!(
+        responses
+            .iter()
+            .map(|event| event["usage"].clone())
+            .collect::<Vec<_>>(),
+        [
+            json!({ "input_tokens": 12, "output_tokens": 4, "total_tokens": 16 }),
+            json!({ "input_tokens": 20, "output_tokens": 6, "total_tokens": 26 }),
+        ]
+    );
+    let finished = &done.events.last().expect("events")["event"];
+    assert_eq!(finished["type"], "run_finished");
+    let usage = &finished["usage"];
+    assert_eq!(
+        (
+            &usage["input_tokens"],
+            &usage["output_tokens"],
+            &usage["total_tokens"]
+        ),
+        (&json!(32), &json!(10), &json!(42)),
+        "{finished}"
+    );
+    let cost = usage["cost_usd"]
+        .as_f64()
+        .expect("priced calls report cost");
+    assert!((cost - 0.052).abs() < 1e-9, "{cost}");
+}
+
+#[test]
+fn call_usage_writes_total_tokens_and_reads_the_2_3_0_tokens_name() {
+    let usage = CallUsage {
+        total_tokens: 16,
+        input_tokens: 12,
+        output_tokens: 4,
+        cost_usd: Some(0.02),
+        ..CallUsage::default()
+    };
+
+    let wire = serde_json::to_value(usage).expect("serializes");
+    assert_eq!(
+        wire,
+        json!({ "total_tokens": 16, "input_tokens": 12, "output_tokens": 4, "cost_usd": 0.02 })
+    );
+    let old: CallUsage = serde_json::from_value(
+        json!({ "tokens": 16, "input_tokens": 12, "output_tokens": 4, "cost_usd": 0.02 }),
+    )
+    .expect("a 2.3.0 call usage still reads");
+    assert_eq!(old, usage);
+}
+
+#[test]
+fn call_usage_carries_cache_counts_only_when_nonzero() {
+    let cached = CallUsage {
+        total_tokens: 15,
+        input_tokens: 10,
+        output_tokens: 5,
+        cache_read_tokens: 4,
+        cache_write_tokens: 2,
+        cost_usd: None,
+    };
+
+    let wire = serde_json::to_value(cached).expect("serializes");
+    assert_eq!(wire["cache_read_tokens"], 4);
+    assert_eq!(wire["cache_write_tokens"], 2);
+    let back: CallUsage = serde_json::from_value(wire).expect("round-trips");
+    assert_eq!(back, cached);
+    let plain = serde_json::to_value(CallUsage {
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        ..cached
+    })
+    .expect("serializes");
+    assert!(plain.get("cache_read_tokens").is_none(), "{plain}");
+    assert!(plain.get("cache_write_tokens").is_none(), "{plain}");
+}
+
+#[tokio::test]
+async fn replay_of_cached_calls_reproduces_run_finished_usage() {
+    let make = || {
+        script(
+            &spec_json(&budget(8, 30)),
+            "await ctx.agent.lens('one'); await ctx.agent.lens('two'); return 1;",
+        )
+    };
+    let cached_reply = |_: &crate::llm::LlmRequest| {
+        let mut reply = text_reply("cached");
+        if let Some(usage) = &mut reply.usage {
+            usage.cache_read_tokens = Some(4);
+            usage.cache_write_tokens = Some(2);
+        }
+        Ok(reply)
+    };
+    let dir = tmp();
+    let rec = dir.path().join("cached.ndjson");
+    let original = record(&make(), FakeTransport::new(cached_reply), &rec).await;
+    assert!(original.outcome.ok, "{:?}", original.outcome);
+    let recorded_usage = original.events.last().expect("events")["event"]["usage"].clone();
+    assert_eq!(recorded_usage["cache_read_tokens"], 8, "{recorded_usage}");
+    assert_eq!(recorded_usage["cache_write_tokens"], 4, "{recorded_usage}");
+
+    let silent = FakeTransport::new(|_| panic!("replay reached the model"));
+    let again = replay(&make(), silent, &rec, OnMiss::Fail).await;
+
+    assert_eq!(
+        again.events.last().expect("events")["event"]["usage"],
+        recorded_usage
+    );
 }
 
 #[tokio::test]
@@ -2047,7 +2206,7 @@ async fn child_handoff_and_originating_policy_replay_safe_events_in_order() {
 
         let entries = entries(&rec);
         assert_eq!(
-            entries[1]["usage"]["tokens"], 45,
+            entries[1]["usage"]["total_tokens"], 45,
             "both parent turns and child turn"
         );
         let expected = [

@@ -230,7 +230,7 @@ pub(super) fn record_and_replay() -> ReplayPair {
     entries
         .iter_mut()
         .find(|line| line["type"] == "call")
-        .expect("recorded agent call")["usage"]["tokens"] = json!(101);
+        .expect("recorded agent call")["usage"]["total_tokens"] = json!(101);
     let amended = entries
         .iter()
         .map(Value::to_string)

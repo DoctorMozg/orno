@@ -300,8 +300,8 @@ fn assert_usage(case: Case, run: &Observation, repeat: usize) {
         .collect();
     assert_eq!(responses.len(), 2);
     for event in responses {
-        assert_eq!(event["usage"]["prompt_tokens"], 31);
-        assert_eq!(event["usage"]["completion_tokens"], 7);
+        assert_eq!(event["usage"]["input_tokens"], 31);
+        assert_eq!(event["usage"]["output_tokens"], 7);
         if matches!(case.mode, Mode::CacheTelemetry | Mode::Combined) {
             assert_eq!(event["reported_usage"]["cache_read_tokens"], repeat * 13);
             assert_eq!(event["reported_usage"]["input_tokens"], 31);
@@ -586,14 +586,14 @@ fn configured_recording_replays_result_order_and_call_usage_offline() {
         .iter_mut()
         .find(|entry| entry["type"] == "call")
         .unwrap();
-    assert_eq!(changed["usage"]["tokens"], 101);
-    changed["usage"]["tokens"] = json!(76);
+    assert_eq!(changed["usage"]["total_tokens"], 101);
+    changed["usage"]["total_tokens"] = json!(76);
     assert_eq!(amended, original);
     let call = original
         .iter()
         .find(|entry| entry["type"] == "call")
         .unwrap();
-    assert_eq!(call["usage"]["tokens"], 76);
+    assert_eq!(call["usage"]["total_tokens"], 76);
     assert_eq!(call["usage"]["input_tokens"], 62);
     assert_eq!(call["usage"]["output_tokens"], 14);
     assert_eq!(original[0]["env"]["BENCH_LABEL"], "seed-47274");

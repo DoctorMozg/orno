@@ -84,8 +84,8 @@ async fn transport_that_retains_arc_does_not_cause_deep_clone() {
     let first = LlmResponse {
         finish_reason: Some("tool_calls".to_string()),
         usage: Some(Usage {
-            prompt_tokens: 1,
-            completion_tokens: 1,
+            input_tokens: 1,
+            output_tokens: 1,
             total_tokens: 2,
             ..Default::default()
         }),
@@ -100,8 +100,8 @@ async fn transport_that_retains_arc_does_not_cause_deep_clone() {
         content: "done".into(),
         finish_reason: Some("stop".to_string()),
         usage: Some(Usage {
-            prompt_tokens: 1,
-            completion_tokens: 1,
+            input_tokens: 1,
+            output_tokens: 1,
             total_tokens: 2,
             ..Default::default()
         }),

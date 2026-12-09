@@ -87,6 +87,16 @@ impl<'de> Deserialize<'de> for Effort {
     }
 }
 
+/// The effort a request asked for and the level the transport sends for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EffortResolution {
+    /// The agent's configured effort.
+    pub requested: Effort,
+    /// Provider keyword actually sent (`"none"`, `"minimal"`, `"low"`, `"medium"`,
+    /// `"high"`, `"xhigh"` or `"max"`); `None` leaves the endpoint default.
+    pub resolved: Option<String>,
+}
+
 /// Where and how to reach a provider when the agent does not use its
 /// default endpoint. Destinations and header values can hold credentials,
 /// so `Debug` hides them and the type is never serialized.
@@ -463,16 +473,18 @@ impl LlmResponse {
 /// Token counts for one LLM call.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct Usage {
-    /// Tokens in the request.
-    pub prompt_tokens: u32,
-    /// Tokens in the reply.
-    pub completion_tokens: u32,
+    /// Tokens in the request. Reads the pre-3.0 name `prompt_tokens` so old tapes replay.
+    #[serde(alias = "prompt_tokens")]
+    pub input_tokens: u32,
+    /// Tokens in the reply. Reads the pre-3.0 name `completion_tokens`.
+    #[serde(alias = "completion_tokens")]
+    pub output_tokens: u32,
     /// Sum charged against the token budget.
     pub total_tokens: u32,
-    /// Part of `prompt_tokens` served from the provider cache, when reported.
+    /// Part of `input_tokens` served from the provider cache, when reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_tokens: Option<u32>,
-    /// Part of `prompt_tokens` written to the provider cache, when reported.
+    /// Part of `input_tokens` written to the provider cache, when reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<u32>,
     /// Part of `cache_write_tokens` written with the one-hour TTL, when the
@@ -528,6 +540,22 @@ pub trait LlmTransport: Send + Sync {
         _middleware: &ResolvedMiddleware,
     ) -> Result<PreparedCompletion<'_>, AgentError> {
         Ok(self.complete(req))
+    }
+
+    /// The effort `req` asks for and the level this transport sends for it;
+    /// `None` when the request has no effort. Called after
+    /// [`prepare_protected`](Self::prepare_protected) for a protected call, so
+    /// a network transport must not reach a destination it did not prepare. The
+    /// default, for in-process transports, reports the endpoint default.
+    async fn resolve_effort(
+        &self,
+        req: &LlmRequest,
+        _middleware: &ResolvedMiddleware,
+    ) -> Option<EffortResolution> {
+        req.effort.map(|requested| EffortResolution {
+            requested,
+            resolved: None,
+        })
     }
 }
 

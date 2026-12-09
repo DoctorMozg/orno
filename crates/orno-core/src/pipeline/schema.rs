@@ -185,13 +185,13 @@ impl Price {
     /// reported without a 5m/1h split at `unsplit_writes`.
     #[must_use]
     pub fn cost_usd_with_write_ttl(self, usage: &Usage, unsplit_writes: CacheTtl) -> f64 {
-        let prompt = usage.prompt_tokens;
+        let prompt = usage.input_tokens;
         let reads = usage.cache_read_tokens.unwrap_or(0).min(prompt);
         let writes = usage.cache_write_tokens.unwrap_or(0).min(prompt - reads);
-        let writes_1h = match usage.cache_write_1h_tokens {
-            Some(reported) => reported.min(writes),
-            None if unsplit_writes == CacheTtl::OneHour => writes,
-            None => 0,
+        let writes_1h = match (usage.cache_write_1h_tokens, unsplit_writes) {
+            (Some(reported), _) => reported.min(writes),
+            (None, CacheTtl::OneHour) => writes,
+            (None, CacheTtl::FiveMinutes) => 0,
         };
         let fresh = prompt - reads - writes;
         let input = self.input_usd_per_mtok;
@@ -199,7 +199,7 @@ impl Price {
             + f64::from(reads) * self.cache_read_usd_per_mtok.unwrap_or(input)
             + f64::from(writes - writes_1h) * self.cache_write_usd_per_mtok.unwrap_or(input)
             + f64::from(writes_1h) * self.cache_write_1h_usd_per_mtok.unwrap_or(input)
-            + f64::from(usage.completion_tokens) * self.output_usd_per_mtok)
+            + f64::from(usage.output_tokens) * self.output_usd_per_mtok)
             / 1_000_000.0
     }
 
@@ -231,10 +231,7 @@ impl Price {
         if self.cache_read_usd_per_mtok.is_none() {
             return 0;
         }
-        usage
-            .cache_read_tokens
-            .unwrap_or(0)
-            .min(usage.prompt_tokens)
+        usage.cache_read_tokens.unwrap_or(0).min(usage.input_tokens)
     }
 }
 
@@ -927,8 +924,8 @@ mod price_tests {
     /// 100k prompt tokens and 10k completion tokens with the given cache reads, writes and 1h writes.
     fn usage(reads: Option<u32>, writes: Option<u32>, writes_1h: Option<u32>) -> Usage {
         Usage {
-            prompt_tokens: 100_000,
-            completion_tokens: 10_000,
+            input_tokens: 100_000,
+            output_tokens: 10_000,
             total_tokens: 110_000,
             cache_read_tokens: reads,
             cache_write_tokens: writes,

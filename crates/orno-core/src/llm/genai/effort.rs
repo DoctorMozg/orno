@@ -10,7 +10,7 @@ use reqwest::{RequestBuilder, Url};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
-use crate::llm::{Effort, EndpointOverride, LlmRequest};
+use crate::llm::{Effort, EffortResolution, EndpointOverride, LlmRequest};
 
 const ISSUE_URL: &str = "https://github.com/DoctorMozg/orno/issues/new";
 const METADATA_TIMEOUT: Duration = Duration::from_secs(3);
@@ -89,6 +89,15 @@ impl Capabilities {
             .filter(|&level| level <= requested)
             .max()
             .or_else(|| available.min())
+    }
+
+    /// The level actually sent for `effort`; `None` leaves the endpoint default.
+    fn resolve(&self, effort: Effort, max_tokens: Option<u32>) -> Option<Level> {
+        let level = self.select(effort)?;
+        let budget_unfit = matches!(self.format, RequestFormat::AnthropicBudget)
+            && level != Level::Off
+            && max_tokens.is_some_and(|cap| cap <= 1024);
+        (!budget_unfit).then_some(level)
     }
 
     fn apply(&self, level: Level, options: ChatOptions, max_tokens: Option<u32>) -> ChatOptions {
@@ -179,6 +188,49 @@ impl EffortResolver {
         MetadataProbe::plan(req, target)
     }
 
+    /// Capabilities for `req`'s model, discovered once per cache key; `discover`
+    /// only runs on a miss.
+    async fn capabilities(
+        &self,
+        req: &LlmRequest,
+        discover: impl Future<Output = Option<Capabilities>>,
+    ) -> CachedCapabilities {
+        let cached = self
+            .cache
+            .lock()
+            .expect("effort capability cache lock poisoned")
+            .entry(cache_key(req))
+            .or_default()
+            .clone();
+        cached
+            .get_or_init(|| async {
+                discover
+                    .await
+                    .or_else(|| documented(&req.provider, &req.model))
+            })
+            .await;
+        cached
+    }
+
+    /// The effort `req` asks for and the provider keyword [`Self::apply`] sends
+    /// for it, sharing the capability cache; `None` without a requested effort.
+    pub(super) async fn resolve(
+        &self,
+        req: &LlmRequest,
+        discover: impl Future<Output = Option<Capabilities>>,
+    ) -> Option<EffortResolution> {
+        let requested = req.effort?;
+        let cached = self.capabilities(req, discover).await;
+        let level = cached
+            .get()
+            .and_then(Option::as_ref)
+            .and_then(|capabilities| capabilities.resolve(requested, req.max_tokens));
+        Some(EffortResolution {
+            requested,
+            resolved: level.map(|level| level.keyword().to_owned()),
+        })
+    }
+
     pub(super) async fn apply(
         &self,
         req: &LlmRequest,
@@ -188,21 +240,8 @@ impl EffortResolver {
         let Some(requested) = req.effort else {
             return options;
         };
-        let cached = self
-            .cache
-            .lock()
-            .expect("effort capability cache lock poisoned")
-            .entry(cache_key(req))
-            .or_default()
-            .clone();
-        let capabilities = cached
-            .get_or_init(|| async {
-                discover
-                    .await
-                    .or_else(|| documented(&req.provider, &req.model))
-            })
-            .await;
-        if let Some(capabilities) = capabilities
+        let cached = self.capabilities(req, discover).await;
+        if let Some(capabilities) = cached.get().and_then(Option::as_ref)
             && let Some(level) = capabilities.select(requested)
         {
             tracing::debug!(?requested, ?level, "resolved model reasoning effort");

@@ -22,7 +22,8 @@ use crate::events::failure::NOT_LISTED_REASON;
 use crate::events::redactor::Keep;
 use crate::events::{BudgetKind, Event, LlmFailure, ToolDenialCode};
 use crate::llm::{
-    LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall, PreparedCompletion,
+    EffortResolution, LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall,
+    PreparedCompletion,
 };
 use crate::middleware::budget::{self, ContextBudgetError, ContextFit};
 use crate::middleware::cache::CacheTtl;
@@ -162,6 +163,8 @@ pub(super) struct RunState<'a> {
     output: Option<OutputContract>,
     /// Zero-based index of the iteration in progress.
     iteration: u32,
+    /// The effort the last conversation turn resolved to; `send_llm` only borrows the state.
+    last_effort: Mutex<Option<EffortResolution>>,
 }
 
 impl RunState<'_> {
@@ -409,6 +412,7 @@ impl LoopAgent {
             parse_retry_spent: false,
             output,
             iteration: 0,
+            last_effort: Mutex::new(None),
         };
         st.open_conversation();
         Ok(st)
@@ -747,7 +751,9 @@ impl LoopAgent {
         self.hook_before_llm_call(st, kind).await?;
         let prompt_excerpt = self.prompt_excerpt(req, &llm_req)?;
         let system_excerpt = llm_req.system.as_deref().map(|s| self.excerpt_for_wire(s));
+        let effort_req = llm_req.effort.is_some().then(|| llm_req.clone());
         let completion = self.prepare_completion(st, llm_req, kind).await?;
+        let effort = self.resolve_effort(st, effort_req.as_ref(), kind).await;
         self.config
             .sink
             .record(Event::LlmRequestStarted {
@@ -757,13 +763,14 @@ impl LoopAgent {
                 model: req.model.to_string(),
                 prompt_excerpt,
                 system_excerpt,
+                effort,
             })
             .await;
 
         let mut response = self.await_completion(st, completion).await?;
 
         if let (Some(estimated), Some(usage)) = (estimated_input_tokens, &response.usage) {
-            st.context.observe(estimated, usage.prompt_tokens);
+            st.context.observe(estimated, usage.input_tokens);
         }
         // A received reply can be billable even when privacy blocks its payload.
         let charged = Self::charge_usage(st, &response);
@@ -801,6 +808,27 @@ impl LoopAgent {
         charged?;
         reject_empty_reply(kind, &response)?;
         Ok(response)
+    }
+
+    /// Called after `prepare_completion`, so a protected call resolves through its
+    /// checked discovery. A turn's resolution becomes `AgentOutput.effort`.
+    async fn resolve_effort(
+        &self,
+        st: &RunState<'_>,
+        llm_req: Option<&LlmRequest>,
+        kind: RequestKind,
+    ) -> Option<EffortResolution> {
+        let effort = self
+            .config
+            .transport
+            .resolve_effort(llm_req?, &st.req.middleware)
+            .await;
+        if matches!(kind, RequestKind::Turn { .. })
+            && let Ok(mut last) = st.last_effort.lock()
+        {
+            last.clone_from(&effort);
+        }
+        effort
     }
 
     /// Starts the model call; a turn streams to the request's observer unless `pii` is set.
@@ -923,8 +951,12 @@ impl LoopAgent {
     fn charge_usage(st: &RunState<'_>, response: &LlmResponse) -> Result<(), AgentError> {
         if let Some(usage) = &response.usage {
             st.budget.record_split(
-                u64::from(usage.prompt_tokens),
-                u64::from(usage.completion_tokens),
+                u64::from(usage.input_tokens),
+                u64::from(usage.output_tokens),
+            );
+            st.budget.record_cache(
+                u64::from(usage.cache_read_tokens.unwrap_or(0)),
+                u64::from(usage.cache_write_tokens.unwrap_or(0)),
             );
             let charged = st.req.price.map_or(u64::from(usage.total_tokens), |price| {
                 price.budget_tokens(usage)
@@ -990,7 +1022,10 @@ impl LoopAgent {
             total_tokens: st.budget.tokens_used(),
             input_tokens: st.budget.input_tokens_used(),
             output_tokens: st.budget.output_tokens_used(),
+            cache_read_tokens: st.budget.cache_read_tokens_used(),
+            cache_write_tokens: st.budget.cache_write_tokens_used(),
             total_cost_usd: st.req.price.map(|_| st.budget.cost_used_usd()),
+            effort: st.last_effort.lock().ok().and_then(|last| last.clone()),
             state: final_state(st.state_buffer),
             json,
         }
@@ -1039,11 +1074,10 @@ impl LoopAgent {
             info!(tool.name = %tool_name, "tool call not run: the calls left are kept for answers");
             let mut call = tool_call.clone();
             self.protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
-            return Ok(Dispatched::Continue(ToolFeedback {
+            return Ok(Dispatched::Continue(ToolFeedback::from_loop(
                 call,
-                content: reserved_turn_feedback(st.output.is_some()),
-                images: Vec::new(),
-            }));
+                reserved_turn_feedback(st.output.is_some()),
+            )));
         }
         // A retried `Respond` may spend this loop's hold but never an ancestor's.
         if st.output.is_some()
@@ -1075,11 +1109,7 @@ impl LoopAgent {
         let mut feedback = if let Some(content) = self.subagent_depth_denial(st, tool_name).await {
             let mut call = tool_call.clone();
             self.protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
-            ToolFeedback {
-                call,
-                content,
-                images: Vec::new(),
-            }
+            ToolFeedback::from_loop(call, content)
         } else {
             // Copied out because `invoke_tool` already borrows `st`.
             let mut parse_retry_spent = st.parse_retry_spent;
@@ -1142,7 +1172,7 @@ impl LoopAgent {
         };
         match verdict {
             Verdict::Accepted => {
-                self.record_tool_call(st, &call, &call.fn_arguments.to_string())
+                self.record_tool_call(st, &call, &call.fn_arguments.to_string(), None)
                     .await;
                 Ok(Dispatched::Responded(call.fn_arguments))
             },
@@ -1154,11 +1184,9 @@ impl LoopAgent {
                 let mut feedback = invalid_args_feedback(&errors);
                 self.protect_text(middleware, &mut feedback)?;
                 self.config.redactor.redact_json(&mut call.fn_arguments);
-                Ok(Dispatched::Continue(ToolFeedback {
-                    call,
-                    content: feedback,
-                    images: Vec::new(),
-                }))
+                Ok(Dispatched::Continue(ToolFeedback::from_loop(
+                    call, feedback,
+                )))
             },
             Verdict::Exhausted(errors) => Err(self.schema_violation(middleware, errors)),
         }
@@ -1182,7 +1210,7 @@ impl LoopAgent {
                 .redactor
                 .redact_bounded(&feedback.content, cap, Keep::Head)
         };
-        self.record_tool_call(st, &feedback.call, &feedback.content)
+        self.record_tool_call(st, &feedback.call, &feedback.content, feedback.denial)
             .await;
         if !feedback.images.is_empty() {
             debug!(tool.name = %tool_name, tool.images = feedback.images.len(), "tool result carries images");
@@ -1232,6 +1260,7 @@ impl LoopAgent {
         st: &RunState<'_>,
         tool_call: &OrnoChatToolCall,
         result_content: &str,
+        reason_code: Option<ToolDenialCode>,
     ) {
         self.config
             .sink
@@ -1244,6 +1273,7 @@ impl LoopAgent {
                     &serde_json::to_string(&tool_call.fn_arguments).unwrap_or_default(),
                 ),
                 output_excerpt: self.excerpt_for_wire(result_content),
+                reason_code,
             })
             .await;
     }

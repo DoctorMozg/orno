@@ -71,8 +71,8 @@ pub(super) fn text_reply(text: &str) -> LlmResponse {
         content: text.to_string(),
         finish_reason: Some("stop".to_string()),
         usage: Some(Usage {
-            prompt_tokens: 10,
-            completion_tokens: 5,
+            input_tokens: 10,
+            output_tokens: 5,
             total_tokens: 15,
             ..Default::default()
         }),
@@ -415,6 +415,21 @@ pub(super) fn without_kept_worktrees(events: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// The events with `run_started.orno_version` masked, so a version bump does not churn
+/// snapshots; `run_started_carries_the_orno_core_version` pins the real value.
+fn with_redacted_orno_version(events: &[Value]) -> Vec<Value> {
+    events
+        .iter()
+        .cloned()
+        .map(|mut envelope| {
+            if let Some(version) = envelope["event"].get_mut("orno_version") {
+                *version = json!("[orno_version]");
+            }
+            envelope
+        })
+        .collect()
+}
+
 fn event_types(done: &Finished) -> Vec<(String, String)> {
     done.events
         .iter()
@@ -442,7 +457,7 @@ async fn sequential_calls_stream_in_order() {
     let done = run_script(&s, FakeTransport::echo(), 4).await;
 
     assert!(done.outcome.ok, "{:?}", done.outcome);
-    insta::assert_yaml_snapshot!(done.events);
+    insta::assert_yaml_snapshot!(with_redacted_orno_version(&done.events));
 }
 
 #[tokio::test]
@@ -456,7 +471,7 @@ async fn promise_all_fans_out_with_ids_in_call_order() {
     let done = run_script(&s, FakeTransport::echo(), 1).await;
 
     assert_eq!(done.outcome.output, Some(json!(["echo: a", "echo: b"])));
-    insta::assert_yaml_snapshot!(done.events);
+    insta::assert_yaml_snapshot!(with_redacted_orno_version(&done.events));
 }
 
 #[tokio::test]
@@ -506,7 +521,7 @@ async fn a_loop_feeds_each_answer_into_the_next_prompt() {
             "fix: echo: fix: echo: fix: draft"
         ]
     );
-    insta::assert_yaml_snapshot!(done.events);
+    insta::assert_yaml_snapshot!(with_redacted_orno_version(&done.events));
 }
 
 #[tokio::test]
@@ -529,7 +544,7 @@ async fn a_caught_agent_failure_leaves_the_run_ok() {
     let output = done.outcome.output.clone().expect("output");
     assert_eq!(output["name"], "OrnoError");
     assert_eq!(output["isError"], true);
-    insta::assert_yaml_snapshot!(done.events);
+    insta::assert_yaml_snapshot!(with_redacted_orno_version(&done.events));
 }
 
 #[tokio::test]
@@ -593,7 +608,7 @@ async fn a_failing_command_resolves_with_its_exit_code() {
     assert_eq!(output["ok"], false);
     assert_eq!(output["exit_code"], 3);
     assert_eq!(output["stderr"], "oops\n");
-    insta::assert_yaml_snapshot!(done.events);
+    insta::assert_yaml_snapshot!(with_redacted_orno_version(&done.events));
 }
 
 #[tokio::test]
@@ -612,7 +627,7 @@ async fn a_throw_fails_the_run_with_message_and_stack() {
         },
         other => panic!("expected an exception, got {other:?}"),
     }
-    insta::assert_yaml_snapshot!(done.events);
+    insta::assert_yaml_snapshot!(with_redacted_orno_version(&done.events));
 }
 
 #[tokio::test]
@@ -633,7 +648,7 @@ async fn too_many_agent_calls_end_the_run() {
         })
     ));
     assert_eq!(transport.prompts(), ["one"], "the second call never starts");
-    insta::assert_yaml_snapshot!(done.events);
+    insta::assert_yaml_snapshot!(with_redacted_orno_version(&done.events));
 }
 
 #[tokio::test]
@@ -687,7 +702,7 @@ async fn an_endless_loop_hits_the_wall_clock_limit() {
             budget_kind: BudgetKind::WallClock
         })
     ));
-    insta::assert_yaml_snapshot!(done.events);
+    insta::assert_yaml_snapshot!(with_redacted_orno_version(&done.events));
 }
 
 #[tokio::test]
@@ -2263,5 +2278,279 @@ async fn a_long_transcript_is_not_capped_by_the_node_limit() {
     assert_eq!(
         agent.requests.lock().expect("lock")[1].history.len(),
         MESSAGES
+    );
+}
+
+/// The `run_finished` envelope's event, which closes every stream.
+fn run_finished(done: &Finished) -> &Value {
+    let last = &done.events.last().expect("events")["event"];
+    assert_eq!(last["type"], "run_finished", "{last}");
+    last
+}
+
+fn cached_reply(req: &LlmRequest) -> Result<LlmResponse, LlmError> {
+    let mut reply = text_reply(&format!("echo: {}", req.prompt));
+    let usage = reply.usage.as_mut().expect("text_reply reports usage");
+    usage.cache_read_tokens = Some(4);
+    usage.cache_write_tokens = Some(2);
+    Ok(reply)
+}
+
+/// One input token costs $1 and one output token $2, so 10 + 5 tokens cost $20.
+fn priced(spec: &mut Value) {
+    spec["agents"]["lens"]["price"] =
+        json!({ "input_usd_per_mtok": 1_000_000.0, "output_usd_per_mtok": 2_000_000.0 });
+}
+
+#[tokio::test]
+async fn run_started_carries_the_orno_core_version() {
+    let s = script(&spec_json(&budget(4, 30)), "return 1;");
+
+    let done = run_script(&s, FakeTransport::echo(), 4).await;
+
+    let started = &done.events.first().expect("events")["event"];
+    assert_eq!(started["type"], "run_started");
+    assert_eq!(started["orno_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(done.events.first().expect("events")["schema_version"], 10);
+}
+
+#[tokio::test]
+async fn run_finished_usage_totals_every_agent_call() {
+    let s = script(
+        &spec_json(&budget(4, 30)),
+        "await ctx.agent.lens('one'); await ctx.agent.lens('two'); return 1;",
+    );
+
+    let done = run_script(&s, FakeTransport::echo(), 4).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    let finished = run_finished(&done);
+    assert_eq!(
+        finished["usage"],
+        json!({ "input_tokens": 20, "output_tokens": 10, "total_tokens": 30 })
+    );
+}
+
+#[tokio::test]
+async fn run_finished_usage_is_present_and_zero_when_no_agent_ran() {
+    let s = script(
+        &spec_json(&budget(4, 30)),
+        "await ctx.cmd.echo(['hi']); return 1;",
+    );
+
+    let done = run_script(&s, FakeTransport::echo(), 4).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    assert_eq!(
+        run_finished(&done)["usage"],
+        json!({ "input_tokens": 0, "output_tokens": 0, "total_tokens": 0 })
+    );
+}
+
+#[tokio::test]
+async fn run_finished_usage_sums_cache_counts_and_cost() {
+    let mut spec = spec_json(&budget(4, 30));
+    priced(&mut spec);
+    let s = script(
+        &spec,
+        "await ctx.agent.lens('one'); await ctx.agent.lens('two'); return 1;",
+    );
+
+    let done = run_script(&s, FakeTransport::new(cached_reply), 4).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    let usage = &run_finished(&done)["usage"];
+    assert_eq!(
+        (
+            &usage["input_tokens"],
+            &usage["output_tokens"],
+            &usage["total_tokens"],
+            &usage["cache_read_tokens"],
+            &usage["cache_write_tokens"],
+        ),
+        (&json!(20), &json!(10), &json!(30), &json!(8), &json!(4)),
+        "{usage}"
+    );
+    let cost = usage["cost_usd"]
+        .as_f64()
+        .expect("a priced run reports cost");
+    assert!((cost - 40.0).abs() < 1e-9, "{cost}");
+}
+
+#[tokio::test]
+async fn run_finished_usage_survives_a_token_budget_breach() {
+    let s = script(
+        &spec_json(&json!({ "max_agent_calls": 5, "max_total_tokens": 20, "timeout_secs": 30 })),
+        "await ctx.agent.lens(\"one\"); await ctx.agent.lens(\"two\"); return 1;",
+    );
+
+    let done = run_script(&s, FakeTransport::echo(), 4).await;
+
+    assert!(
+        matches!(
+            done.outcome.error,
+            Some(RunFailure::BudgetExceeded {
+                budget_kind: BudgetKind::Tokens
+            })
+        ),
+        "{:?}",
+        done.outcome.error
+    );
+    let finished = run_finished(&done);
+    assert_eq!(finished["ok"], false);
+    // Both calls were paid for, the one that crossed the limit included.
+    assert_eq!(
+        finished["usage"],
+        json!({ "input_tokens": 20, "output_tokens": 10, "total_tokens": 30 }),
+        "{finished}"
+    );
+}
+
+#[tokio::test]
+async fn agent_result_usage_carries_totals_and_cache_counts() {
+    let s = script(
+        &spec_json(&budget(4, 30)),
+        "return (await ctx.agent.lens('x')).usage;",
+    );
+
+    let done = run_script(&s, FakeTransport::new(cached_reply), 4).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    assert_eq!(
+        done.outcome.output,
+        Some(json!({
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "total_tokens": 15,
+            "cache_read_tokens": 4,
+            "cache_write_tokens": 2,
+        }))
+    );
+}
+
+#[tokio::test]
+async fn agent_result_usage_reports_cost_for_a_priced_agent() {
+    let mut spec = spec_json(&budget(4, 30));
+    priced(&mut spec);
+    let s = script(&spec, "return (await ctx.agent.lens('x')).usage;");
+
+    let done = run_script(&s, FakeTransport::echo(), 4).await;
+
+    let usage = done.outcome.output.expect("usage returned");
+    assert_eq!(usage["total_tokens"], 15, "{usage}");
+    assert_eq!(usage["input_tokens"], 10, "{usage}");
+    assert_eq!(usage["output_tokens"], 5, "{usage}");
+    let cost = usage["cost_usd"]
+        .as_f64()
+        .expect("priced call reports cost");
+    assert!((cost - 20.0).abs() < 1e-9, "{cost}");
+}
+
+#[tokio::test]
+async fn agent_result_hides_cache_counts_under_pii() {
+    let mut spec = spec_json(&budget(4, 30));
+    spec["middleware"]["pii"] = email_pii("redact");
+    let s = script(&spec, "return (await ctx.agent.lens('x')).usage;");
+
+    let done = run_script(&s, FakeTransport::new(cached_reply), 4).await;
+
+    let usage = done.outcome.output.expect("usage returned");
+    assert_eq!(usage["input_tokens"], 10, "{usage}");
+    assert_eq!(usage["output_tokens"], 5, "{usage}");
+    assert_eq!(usage["total_tokens"], 15, "{usage}");
+    assert!(usage.get("cache_read_tokens").is_none(), "{usage}");
+    assert!(usage.get("cache_write_tokens").is_none(), "{usage}");
+}
+
+/// Echoes the prompt and reports that the endpoint received `high`.
+struct HighEffortTransport;
+
+#[async_trait::async_trait]
+impl LlmTransport for HighEffortTransport {
+    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        Ok(text_reply(&format!("echo: {}", req.prompt)))
+    }
+
+    async fn resolve_effort(
+        &self,
+        req: &LlmRequest,
+        _middleware: &ResolvedMiddleware,
+    ) -> Option<crate::llm::EffortResolution> {
+        req.effort.map(|requested| crate::llm::EffortResolution {
+            requested,
+            resolved: Some("high".to_string()),
+        })
+    }
+}
+
+#[rstest::rstest]
+#[case::substituted(Some("XHIGH"), true, json!({ "requested": "XHIGH", "resolved": "high" }))]
+#[case::endpoint_default(Some("HIGH"), false, json!({ "requested": "HIGH", "resolved": null }))]
+#[case::no_effort(None, false, Value::Null)]
+#[tokio::test]
+async fn agent_result_effort_reports_the_requested_and_resolved_level(
+    #[case] effort: Option<&str>,
+    #[case] resolving: bool,
+    #[case] expected: Value,
+) {
+    let mut spec = spec_json(&budget(4, 30));
+    if let Some(effort) = effort {
+        spec["agents"]["lens"]["effort"] = json!(effort);
+    }
+    let s = script(
+        &spec,
+        "const r = await ctx.agent.lens('x'); return { effort: r.effort ?? null };",
+    );
+    let setup = TapeSetup {
+        agent_executor: resolving.then(|| {
+            Arc::new(AgentExecutor::with_defaults(
+                Arc::new(HighEffortTransport),
+                Arc::new(InMemorySink::new()),
+            )) as Arc<dyn NodeExecutor>
+        }),
+        ..TapeSetup::default()
+    };
+
+    let done = run_script_with(&s, FakeTransport::echo(), 4, setup).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    assert_eq!(done.outcome.output, Some(json!({ "effort": expected })));
+}
+
+#[rstest::rstest]
+#[case::run_default("run", "await ctx.agent.lens('one'); return 1;", 1)]
+#[case::agent_scope("lens", "await ctx.agent.lens('one'); return 1;", 1)]
+#[case::other_agent_has_pii(
+    "lens",
+    "await ctx.agent.plain('one'); await ctx.agent.lens('two'); return 1;",
+    2
+)]
+#[tokio::test]
+async fn run_finished_usage_omits_cache_counts_when_pii_is_active(
+    #[case] pii_scope: &str,
+    #[case] body: &str,
+    #[case] calls: u64,
+) {
+    let mut spec = spec_json(&budget(4, 30));
+    // `plain` has no pii of its own; its cache counts must still stay off the run total.
+    spec["agents"]["plain"] = spec["agents"]["lens"].clone();
+    if pii_scope == "run" {
+        spec["middleware"]["pii"] = email_pii("redact");
+    } else {
+        spec["agents"][pii_scope]["middleware"]["pii"] = email_pii("redact");
+    }
+    let s = script(&spec, body);
+
+    let done = run_script(&s, FakeTransport::new(cached_reply), 4).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    // Cache counts reveal shared prompt prefixes, as on `llm_response_received`.
+    assert_eq!(
+        run_finished(&done)["usage"],
+        json!({
+            "input_tokens": 10 * calls,
+            "output_tokens": 5 * calls,
+            "total_tokens": 15 * calls,
+        })
     );
 }

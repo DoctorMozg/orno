@@ -201,8 +201,8 @@ async fn summary_tokens_count_against_the_budget() {
     let sink = Arc::new(InMemorySink::new());
     let mut costly = summary("summary");
     costly.usage = Some(Usage {
-        prompt_tokens: 900,
-        completion_tokens: 200,
+        input_tokens: 900,
+        output_tokens: 200,
         total_tokens: 1100,
         ..Default::default()
     });
@@ -279,8 +279,8 @@ async fn provider_usage_calibrates_the_next_context_fit(
     let mut first = tool_turn("c1");
     if let Some(prompt_tokens) = reported_prompt_tokens {
         first.usage = Some(Usage {
-            prompt_tokens,
-            completion_tokens: 5,
+            input_tokens: prompt_tokens,
+            output_tokens: 5,
             total_tokens: prompt_tokens + 5,
             ..Default::default()
         });
