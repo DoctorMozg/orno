@@ -426,6 +426,8 @@ struct Running {
     request_hash: String,
     /// Keep the agent's ledger alive even if joining its task returns no output.
     call_budget: Option<Arc<BudgetScope>>,
+    /// The call's policy has `pii`, so its recording keeps no cache counts.
+    pii: bool,
 }
 
 struct CallStart {
@@ -709,6 +711,7 @@ impl<'a> Driver<'a> {
             metadata,
             request_hash,
             call_budget,
+            pii: policy.pii.is_some(),
         };
         Ok(CallStart {
             running,
@@ -874,7 +877,7 @@ impl<'a> Driver<'a> {
                 ),
             };
             if let Some(running) = self.running.remove(&id) {
-                let usage = call::usage_of(running.call_budget.as_deref());
+                let usage = call::usage_of(running.call_budget.as_deref(), running.pii);
                 self.finish_unsettled(&running, failure.as_ref(), CallResult::Unsettled, usage)
                     .await;
             }

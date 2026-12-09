@@ -247,6 +247,68 @@ async fn cancel_during_llm_call() {
     }
 }
 
+/// Transport whose capability discovery parks forever; its completion answers at once.
+#[derive(Default)]
+struct ParkedEffortTransport {
+    started: Notify,
+}
+
+#[async_trait]
+impl LlmTransport for ParkedEffortTransport {
+    async fn complete(&self, _req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        Ok(text_response("never sent"))
+    }
+
+    async fn resolve_effort(
+        &self,
+        _req: &LlmRequest,
+        _middleware: &crate::middleware::ResolvedMiddleware,
+    ) -> Option<crate::llm::EffortResolution> {
+        self.started.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn cancel_during_effort_resolution_returns_promptly() {
+    let transport = Arc::new(ParkedEffortTransport::default());
+    let sink = Arc::new(InMemorySink::new());
+    let agent = agent_with_tools(transport.clone(), sink.clone(), Vec::new());
+    let (handle, signal) = cancel_pair();
+    let mut req = request();
+    req.effort = Some(crate::llm::Effort::High);
+    req.cancel = Some(signal);
+
+    let run =
+        cancel_once_started(agent.run("run_test", "n", req), &transport.started, handle).await;
+
+    assert_cancelled(&run.result);
+    let events: Vec<Event> = sink.snapshot().into_iter().map(|env| env.event).collect();
+    let started = events
+        .iter()
+        .filter(|event| matches!(event, Event::LlmRequestStarted { .. }))
+        .count();
+    let settled = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                Event::LlmRequestFailed { .. } | Event::LlmResponseReceived { .. }
+            )
+        })
+        .count();
+    assert_eq!(
+        started, settled,
+        "every started request is paired: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::LlmResponseReceived { .. })),
+        "a cancelled discovery sends no completion: {events:?}"
+    );
+}
+
 #[tokio::test]
 async fn cancel_mid_batch_closes_remaining_calls() {
     let MidBatch {

@@ -171,10 +171,10 @@ pub struct AgentOutput {
     #[serde(default)]
     pub output_tokens: u64,
     /// Prompt tokens served from a provider cache across this run and its subagents.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_read_tokens: u64,
     /// Prompt tokens written to a provider cache across this run and its subagents.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_write_tokens: u64,
     /// Spend in USD across this run and its subagents. `None` when the
     /// agent has no `price`.
@@ -193,6 +193,14 @@ pub struct AgentOutput {
     /// `output_schema`; `content` is then this value serialized compactly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub json: Option<serde_json::Value>,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 /// What an [`Agent`] call returns, on success and on failure. A call that
@@ -214,4 +222,50 @@ pub struct AgentRun {
 #[async_trait]
 pub trait Agent: Send + Sync {
     async fn run(&self, run_id: &str, node_id: &str, req: AgentRequest) -> AgentRun;
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::AgentOutput;
+
+    fn output(cache_read_tokens: u64, cache_write_tokens: u64) -> AgentOutput {
+        AgentOutput {
+            content: "done".into(),
+            finish_reason: None,
+            usage: None,
+            iterations: 0,
+            total_tokens: 15,
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_tokens,
+            cache_write_tokens,
+            total_cost_usd: None,
+            effort: None,
+            state: None,
+            json: None,
+        }
+    }
+
+    #[test]
+    fn agent_output_omits_zero_cache_counts() {
+        let wire = serde_json::to_value(output(0, 0)).expect("serializes");
+
+        assert!(wire.get("cache_read_tokens").is_none(), "{wire}");
+        assert!(wire.get("cache_write_tokens").is_none(), "{wire}");
+    }
+
+    #[test]
+    fn agent_output_keeps_nonzero_cache_counts() {
+        let wire = serde_json::to_value(output(4, 2)).expect("serializes");
+
+        assert_eq!(
+            (&wire["cache_read_tokens"], &wire["cache_write_tokens"]),
+            (&json!(4), &json!(2)),
+            "{wire}"
+        );
+        let back: AgentOutput = serde_json::from_value(wire).expect("round-trips");
+        assert_eq!((back.cache_read_tokens, back.cache_write_tokens), (4, 2));
+    }
 }

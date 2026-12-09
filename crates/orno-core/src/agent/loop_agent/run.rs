@@ -753,7 +753,7 @@ impl LoopAgent {
         let system_excerpt = llm_req.system.as_deref().map(|s| self.excerpt_for_wire(s));
         let effort_req = llm_req.effort.is_some().then(|| llm_req.clone());
         let completion = self.prepare_completion(st, llm_req, kind).await?;
-        let effort = self.resolve_effort(st, effort_req.as_ref(), kind).await;
+        let effort = self.resolve_effort(st, effort_req.as_ref(), kind).await?;
         self.config
             .sink
             .record(Event::LlmRequestStarted {
@@ -817,18 +817,24 @@ impl LoopAgent {
         st: &RunState<'_>,
         llm_req: Option<&LlmRequest>,
         kind: RequestKind,
-    ) -> Option<EffortResolution> {
-        let effort = self
+    ) -> Result<Option<EffortResolution>, AgentError> {
+        let Some(llm_req) = llm_req else {
+            return Ok(None);
+        };
+        let discovery = self
             .config
             .transport
-            .resolve_effort(llm_req?, &st.req.middleware)
-            .await;
+            .resolve_effort(llm_req, &st.req.middleware);
+        // No request has started yet, so a cancel here has no `LlmRequestFailed` to pair.
+        let Some(effort) = unless_cancelled(st.req.cancel.as_ref(), discovery).await else {
+            return Err(st.cancelled());
+        };
         if matches!(kind, RequestKind::Turn { .. })
             && let Ok(mut last) = st.last_effort.lock()
         {
             last.clone_from(&effort);
         }
-        effort
+        Ok(effort)
     }
 
     /// Starts the model call; a turn streams to the request's observer unless `pii` is set.

@@ -1,6 +1,6 @@
 import {
   EVENT_TYPES, isEvent, isReportedUsage, OrnoError, run, version, workerInfo, type BudgetKind,
-  type ChatMessage, type EventEnvelope, type EventType, type KnownEvent, type MiddlewareConfig,
+  type ChatMessage, type EffortResolution, type EventEnvelope, type EventType, type KnownEvent, type MiddlewareConfig,
   type ReportedUsage, type ToolDenialCode, type Plan, type PlanContext, type PlanSpec, type RunContext,
   type WorkerTimeoutDetails,
 } from "@doctormozg/orno";
@@ -179,6 +179,7 @@ function narrowEvents({ event }: EventEnvelope): void {
   void future, known, types;
 }
 void narrowEvents;
+const effortLevels: Equal<EffortResolution["requested"], "NONE" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH" | "MAX"> = true;
 
 const secretMap: Record<string, string> = { API_TOKEN: "value" };
 void run(broadPlan, () => undefined, {

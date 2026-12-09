@@ -71,14 +71,37 @@
     },
     "Effort": {
       "description": "Requested reasoning effort, in increasing order. Each provider maps it\nonto the settings the configured model supports.",
-      "type": "string",
-      "enum": [
-        "NONE",
-        "LOW",
-        "MEDIUM",
-        "HIGH",
-        "XHIGH",
-        "MAX"
+      "oneOf": [
+        {
+          "description": "Reasoning off, where the model can turn it off.",
+          "type": "string",
+          "const": "NONE"
+        },
+        {
+          "description": "The lowest reasoning level.",
+          "type": "string",
+          "const": "LOW"
+        },
+        {
+          "description": "A moderate reasoning level.",
+          "type": "string",
+          "const": "MEDIUM"
+        },
+        {
+          "description": "A high reasoning level.",
+          "type": "string",
+          "const": "HIGH"
+        },
+        {
+          "description": "Above `HIGH`, for models that offer it.",
+          "type": "string",
+          "const": "XHIGH"
+        },
+        {
+          "description": "The highest reasoning level the model offers.",
+          "type": "string",
+          "const": "MAX"
+        }
       ]
     },
     "EffortResolution": {
@@ -90,7 +113,7 @@
           "$ref": "#/$defs/Effort"
         },
         "resolved": {
-          "description": "Provider keyword actually sent (`\"none\"`, `\"minimal\"`, `\"low\"`, `\"medium\"`,\n`\"high\"`, `\"xhigh\"` or `\"max\"`); `None` leaves the endpoint default.",
+          "description": "The level the transport selected for this model (`\"none\"`, `\"minimal\"`, `\"low\"`,\n`\"medium\"`, `\"high\"`, `\"xhigh\"` or `\"max\"`); `None` leaves the endpoint default.",
           "type": [
             "string",
             "null"
