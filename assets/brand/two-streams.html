@@ -1,0 +1,110 @@
+<!doctype html>
+<!-- Two streams, 11 s: orno run sends NDJSON events on stdout and tracing JSON on stderr,
+     on separate lanes that never cross. The last stdout line, run_finished, summarizes the run. -->
+<html lang="en" data-theme="paper">
+<head>
+<meta charset="utf-8">
+<title>orno two streams</title>
+<link rel="stylesheet" href="kit/fonts.css">
+<link rel="stylesheet" href="kit/tokens.css">
+<link rel="stylesheet" href="scene.css">
+<style>
+  .source { inset-block-start: 148px; inset-inline-start: 0; inline-size: 168px; padding: 12px 16px; background: var(--surface); border-block-start: 2px solid var(--ink); }
+  .source b { display: block; font-family: var(--font-display); font-weight: 700; font-size: 20px; line-height: 28px; }
+  .lane-label { inset-inline-start: 232px; }
+  .sink { inset-inline-start: 640px; inline-size: 240px; padding: 12px 16px; background: var(--surface); border-block-start: 2px solid var(--ink); }
+  .sink .code { display: block; font-size: 16px; line-height: 24px; color: var(--ink); }
+  .count { font-family: var(--font-display); font-weight: 800; font-size: 28px; line-height: 36px; }
+  .count small { font-size: 14px; font-weight: 600; color: var(--ink-dim); }
+  .chip { position: absolute; padding: 2px 8px; font-family: var(--font-code); font-size: 13px; line-height: 20px; white-space: nowrap;
+          background: var(--surface); border: 1px solid var(--rule-strong); border-radius: var(--r-hair); opacity: 0; }
+  .chip.err { color: var(--read-text); border-color: var(--read); }
+  .chip.is-signal { border-color: var(--signal); }
+  .never { inset-block-start: 176px; inset-inline-start: 320px; inline-size: 240px; display: flex; align-items: center; gap: 8px; }
+  .never::before, .never::after { content: ""; flex: 1; border-block-start: 1px dashed var(--idle); }
+  .tail { inset-inline-start: 640px; white-space: nowrap; opacity: 0; }
+</style>
+</head>
+<body>
+<header class="bar">
+  <span class="lockup"><span class="mark"></span><b>orno</b><span class="label">by SGON.AI</span></span>
+  <span class="label pin">Stream separation</span>
+</header>
+
+<main class="stage">
+  <span class="tick tl"></span><span class="tick tr"></span><span class="tick bl"></span><span class="tick br"></span>
+
+  <div class="abs source">
+    <span class="label pin">Process</span>
+    <b>orno run</b>
+    <span class="code dim">pipeline.js</span>
+  </div>
+
+  <svg class="wires">
+    <path d="M168 176 C 200 176, 200 56, 232 56 L 640 56" style="stroke: var(--ink)"/>
+    <path d="M168 212 C 200 212, 200 312, 232 312 L 640 312" style="stroke: var(--read)"/>
+  </svg>
+  <div class="abs label pin lane-label" style="inset-block-start: 24px">stdout · NDJSON events</div>
+  <div class="abs label pin pin--read lane-label" style="inset-block-start: 332px">stderr · tracing JSON</div>
+  <div class="abs label never">Never cross</div>
+
+  <div class="abs sink" style="inset-block-start: 8px">
+    <span class="code">| jq</span><span class="label">Splunk, Datadog</span>
+    <div class="count"><span id="n-out">0</span><small> events</small></div>
+  </div>
+  <div class="abs sink" style="inset-block-start: 236px">
+    <span class="code">2&gt; trace.log</span><span class="label">Log pipeline</span>
+    <div class="count"><span id="n-err">0</span><small> lines</small></div>
+  </div>
+  <div class="abs label pin pin--signal tail" id="tail" style="inset-block-start: 132px">Last line · run_finished</div>
+</main>
+
+<p class="caption" id="caption">Pipe stdout as-is. The two streams never cross.</p>
+
+<script src="scene.js"></script>
+<script>
+  const { prog, scene, DASH, PHRASE } = window.ORNO;
+  const stage = document.querySelector(".stage");
+  const OUT = ["run_started", "node_started", "agent_iteration_started", "llm_request_started", "tool_denied", "node_finished", "run_finished"];
+  const ERR = ['{"level":"INFO"}', '{"level":"DEBUG"}', '{"level":"WARN"}', '{"level":"INFO"}', '{"level":"INFO"}'];
+  const LANE = { x0: 232, x1: 640 };
+
+  function chips(names, cls, y, first, every) {
+    return names.map((name, i) => {
+      const el = document.createElement("span");
+      el.className = "chip " + cls;
+      el.textContent = name;
+      el.style.top = `${y - 11}px`;
+      stage.append(el);
+      return { el, start: first + i * every };
+    });
+  }
+  const out = chips(OUT, "", 56, 0.6, 0.95);
+  const err = chips(ERR, "err", 312, 1.0, 1.2);
+  const last = out[out.length - 1];
+
+  function move(list, t) {
+    let arrived = 0;
+    for (const c of list) {
+      const k = prog(t, c.start, PHRASE, "track");
+      const w = c.el.offsetWidth;
+      c.el.style.left = `${LANE.x0 + (LANE.x1 - LANE.x0 - w - 8) * k}px`;
+      c.el.style.opacity = t < c.start ? 0 : k < 1 ? 1 : Math.max(0, 1 - (t - c.start - PHRASE) / DASH);
+      if (k >= 1) arrived++;
+    }
+    return arrived;
+  }
+
+  function render(t) {
+    document.getElementById("n-out").textContent = move(out, t);
+    document.getElementById("n-err").textContent = move(err, t);
+    // The one signal: the final summary event as it travels and lands.
+    last.el.classList.toggle("is-signal", t >= last.start);
+    document.getElementById("tail").style.opacity = prog(t, last.start + PHRASE, DASH);
+    document.getElementById("caption").style.opacity = prog(t, 8.2, DASH * 2);
+  }
+
+  scene(11, render);
+</script>
+</body>
+</html>

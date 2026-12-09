@@ -10,6 +10,8 @@ extend-exclude = [
     "*.snap",
     "schemas/",
     ".mz/",
+    # Vendored SGON brand fonts and their generated CSS.
+    "assets/brand/kit/",
 ]
 
 [default]
@@ -22,6 +24,8 @@ check-file     = true
 ulid = "ulid"
 # BuildKit SolveStatus JSON field.
 vertexes = "vertexes"
+# OpenType width axis tag in font-variation-settings.
+wdth = "wdth"
 
 [type.snap]
 extend-glob = ["*.snap"]

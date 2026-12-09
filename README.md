@@ -1,7 +1,10 @@
 # orno
 
 <p align="center">
-  <img src="docs/images/title.jpg" alt="orno" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/title-enamel.png" />
+    <img src="docs/images/title-paper.png" alt="orno, by SGON.AI: an agentic engine for bounded, replayable loops" width="100%" />
+  </picture>
 </p>
 
 <p align="center">
