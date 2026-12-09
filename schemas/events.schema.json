@@ -1787,7 +1787,7 @@
           "const": "outside_roots"
         },
         {
-          "description": "A write lands only inside `ro` roots.",
+          "description": "A write lands in a path whose most specific root is `ro`, or an `ro` root cannot be located.",
           "type": "string",
           "const": "read_only_root"
         },
@@ -1812,7 +1812,7 @@
           "const": "sandbox_unavailable"
         },
         {
-          "description": "A subagent's roots are not inside its parent's roots.",
+          "description": "A subagent's roots are not inside its parent's, or an `rw` child root overlaps a parent `ro` root.",
           "type": "string",
           "const": "subagent_root_escape"
         }

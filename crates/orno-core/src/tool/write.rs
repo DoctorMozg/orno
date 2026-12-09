@@ -367,4 +367,109 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "ok");
     }
+
+    fn assert_read_only_root(err: &ToolError) {
+        assert!(
+            matches!(
+                err,
+                ToolError::Denied {
+                    code: ToolDenialCode::ReadOnlyRoot,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    fn entries(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn write_relative_path_into_an_ro_root_nested_in_the_first_root_is_denied() {
+        let rw = TempDir::new().unwrap();
+        let vendor = rw.path().join("vendor");
+        std::fs::create_dir(&vendor).unwrap();
+        let roots = vec![Root::rw(rw.path()), Root::ro(&vendor)];
+
+        let err = WriteHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": "vendor/new.txt", "content": "x" }),
+            )
+            .await
+            .expect_err("the nested ro root decides, even for a relative path");
+
+        assert_read_only_root(&err);
+        assert!(entries(&vendor).is_empty());
+    }
+
+    #[tokio::test]
+    async fn write_into_an_rw_root_nested_in_a_read_only_root_succeeds() {
+        let rw = TempDir::new().unwrap();
+        let ro = TempDir::new().unwrap();
+        let gen_dir = ro.path().join("gen");
+        std::fs::create_dir(&gen_dir).unwrap();
+        let roots = vec![Root::rw(rw.path()), Root::ro(ro.path()), Root::rw(&gen_dir)];
+        let target = gen_dir.join("out.txt");
+
+        WriteHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": target.to_str().unwrap(), "content": "ok" }),
+            )
+            .await
+            .expect("the nested rw root is the most specific one");
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "ok");
+    }
+
+    #[tokio::test]
+    async fn path_guard_write_cannot_create_a_missing_rw_root_inside_an_ro_root() {
+        let d = TempDir::new().unwrap();
+        let vendor = d.path().join("vendor");
+        std::fs::create_dir(&vendor).unwrap();
+        let missing_gen = vendor.join("gen");
+        let roots = vec![
+            Root::rw(d.path()),
+            Root::ro(&vendor),
+            Root::rw(&missing_gen),
+        ];
+
+        let err = WriteHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": missing_gen.join("x.txt").to_str().unwrap(), "content": "x" }),
+            )
+            .await
+            .expect_err("a missing rw root decides nothing; the ro root around it does");
+
+        assert_read_only_root(&err);
+        assert!(!missing_gen.exists());
+        assert!(entries(&vendor).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn path_guard_write_cannot_fill_a_dangling_ro_root_through_its_target() {
+        let d = TempDir::new().unwrap();
+        let vendor = d.path().join("vendor");
+        let gen_dir = d.path().join("gen");
+        std::os::unix::fs::symlink(&gen_dir, &vendor).unwrap();
+        let roots = vec![Root::rw(d.path()), Root::ro(&vendor)];
+
+        let err = WriteHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": gen_dir.join("x.txt").to_str().unwrap(), "content": "x" }),
+            )
+            .await
+            .expect_err("the link target belongs to the ro root");
+
+        assert_read_only_root(&err);
+        assert!(!gen_dir.exists());
+    }
 }

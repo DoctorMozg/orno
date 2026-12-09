@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tracing::info;
+use tracing::{debug, info, warn};
 
 pub use bwrap::Bwrap;
 
@@ -75,30 +75,206 @@ impl SandboxSpec {
         Ok(())
     }
 
-    /// This spec plus a bind for every root it does not already list: an `ro`
-    /// root as `ro`, an `rw` root as `rw`. Listed paths keep their own mode.
+    /// This spec plus root binds by [`root_write_modes`]: read-only roots bound read-only, skipped ones not
+    /// at all, writable ones not when in a listed path, read-only when holding one, else writable.
     ///
-    /// Errors: `SandboxError::InvalidPath` when a root cannot be canonicalized.
+    /// Errors: `SandboxError::InvalidPath` for an unresolvable root or `rw` path, an `rw` path overlapping
+    /// an `ro` root, or an `ro` root behind a symlink Bash could replace in a writable mount.
     pub(crate) fn with_root_binds(&self, roots: &[Root]) -> Result<Self, SandboxError> {
         let mut spec = self.clone();
-        for root in roots {
-            let path = root
-                .path()
-                .canonicalize()
-                .map_err(|e| SandboxError::InvalidPath {
-                    path: root.path().display().to_string(),
-                    field: "roots",
-                    reason: format!("cannot be resolved ({e})"),
-                })?;
-            if self.ro.contains(&path) || self.rw.contains(&path) {
-                continue;
-            }
-            match root.mode() {
-                RootMode::Ro => spec.ro.push(path),
-                RootMode::Rw => spec.rw.push(path),
+        let explicit = self.ro.iter().chain(&self.rw);
+        let locations = roots
+            .iter()
+            .map(|root| {
+                root.path()
+                    .canonicalize()
+                    .map(|location| vec![location])
+                    .map_err(|e| invalid_root(root.path(), &format!("cannot be resolved ({e})")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let modes = root_write_modes(roots, &locations);
+        self.check_rw_clear_of_ro_roots(roots, &locations, &modes)?;
+        for ((root, location), mode) in roots.iter().zip(locations).zip(modes) {
+            let path = location.into_iter().next().expect("every root was located");
+            let bind = match mode {
+                None => None,
+                Some(RootMode::Ro) if self.ro.contains(&path) => None,
+                // Even when `rw` lists it too: the both-listed path is bound read-only.
+                Some(RootMode::Ro) => Some(&mut spec.ro),
+                // The listed mount decides, so a derived bind never widens what Bash may write.
+                Some(RootMode::Rw) if explicit.clone().any(|listed| path.starts_with(listed)) => {
+                    None
+                },
+                Some(RootMode::Rw) if explicit.clone().any(|listed| listed.starts_with(&path)) => {
+                    Some(&mut spec.ro)
+                },
+                Some(RootMode::Rw) => Some(&mut spec.rw),
+            };
+            debug!(
+                root.path = %path.display(),
+                root.mode = ?root.mode(),
+                bind.mode = ?mode,
+                derived = bind.is_some(),
+                "root bind"
+            );
+            if let Some(binds) = bind {
+                binds.push(path);
             }
         }
+        for root in roots.iter().filter(|root| root.mode() == RootMode::Ro) {
+            spec.refuse_replaceable_link(root.path())?;
+        }
         Ok(spec)
+    }
+
+    /// Refuses a listed `rw` path that would mount writable inside an `ro` root at call time, so a
+    /// spec that skipped `prepare` or a link made since cannot open it. Slices follow `roots`.
+    fn check_rw_clear_of_ro_roots(
+        &self,
+        roots: &[Root],
+        locations: &[Vec<PathBuf>],
+        modes: &[Option<RootMode>],
+    ) -> Result<(), SandboxError> {
+        let located = || roots.iter().zip(locations).zip(modes);
+        for listed in &self.rw {
+            let resolved = listed
+                .canonicalize()
+                .map_err(|e| invalid_rw(listed, &format!("cannot be resolved ({e})")))?;
+            let declared = declared_path(listed);
+            let holds_resolved =
+                |locs: &[PathBuf]| locs.iter().any(|loc| resolved.starts_with(loc));
+            // An unaliased path equal to or holding an `ro` root is safe: its `ro` bind lands on top.
+            let aliased = declared != resolved;
+            // A link relinked since validation (by this agent or a parent) could aim the mount at
+            // an `ro` root this agent does not even hold, so it must still land in a writable root.
+            let in_writable_root = located().any(|((_, rw_locations), mode)| {
+                *mode == Some(RootMode::Rw) && holds_resolved(rw_locations)
+            });
+            if aliased && !in_writable_root {
+                warn!(
+                    sandbox.rw = %listed.display(),
+                    sandbox.resolved = %resolved.display(),
+                    "sandbox rw path resolves outside every writable root at call time"
+                );
+                return Err(invalid_rw(
+                    listed,
+                    &format!(
+                        "resolves to `{}`, outside every writable root",
+                        resolved.display()
+                    ),
+                ));
+            }
+            let opens = |ro_location: &&PathBuf| {
+                if aliased {
+                    overlaps_ro_root(&resolved, ro_location)
+                } else {
+                    resolved != **ro_location && resolved.starts_with(ro_location)
+                }
+            };
+            let ro_roots = located().filter(|((root, _), _)| root.mode() == RootMode::Ro);
+            for ((ro, ro_locations), _) in ro_roots {
+                let Some(ro_location) = ro_locations.iter().find(opens) else {
+                    continue;
+                };
+                let ro_declared = declared_path(ro.path());
+                // Only an `rw` root configured inside the `ro` root may carry a writable mount there.
+                let nested_in_rw_root = located().any(|((rw, rw_locations), mode)| {
+                    let inner_declared = declared_path(rw.path());
+                    *mode == Some(RootMode::Rw)
+                        && inner_declared != ro_declared
+                        && inner_declared.starts_with(&ro_declared)
+                        && declared.starts_with(&inner_declared)
+                        && holds_resolved(rw_locations)
+                });
+                if !nested_in_rw_root {
+                    warn!(
+                        sandbox.rw = %listed.display(),
+                        sandbox.resolved = %resolved.display(),
+                        root.path = %ro.path().display(),
+                        "sandbox rw path overlaps an ro root at call time"
+                    );
+                    return Err(ro_overlap(listed, &resolved, ro_location));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses an `ro` root whose path runs through a symlink in a writable mount: the read-only
+    /// bind sits on the target, so Bash could swap the link and fill the declared root path.
+    fn refuse_replaceable_link(&self, root: &Path) -> Result<(), SandboxError> {
+        let lexical = std::path::absolute(root)
+            .map_err(|e| invalid_root(root, &format!("cannot be made absolute ({e})")))?;
+        let mut prefix = PathBuf::new();
+        for component in lexical.components() {
+            prefix.push(component);
+            let (Component::Normal(name), Some(parent)) = (component, prefix.parent()) else {
+                continue;
+            };
+            let meta = prefix.symlink_metadata().map_err(|e| {
+                invalid_root(
+                    root,
+                    &format!("cannot inspect `{}` ({e})", prefix.display()),
+                )
+            })?;
+            if !meta.file_type().is_symlink() {
+                continue;
+            }
+            let location = parent
+                .canonicalize()
+                .map_err(|e| {
+                    invalid_root(
+                        root,
+                        &format!("cannot resolve `{}` ({e})", parent.display()),
+                    )
+                })?
+                .join(name);
+            if let Some(mount) = self.writable_mount_holding(&location) {
+                warn!(
+                    root.path = %root.display(),
+                    link.path = %location.display(),
+                    mount.path = %mount.display(),
+                    "ro root reached through a replaceable symlink"
+                );
+                return Err(invalid_root(
+                    root,
+                    &format!(
+                        "is reached through the symlink `{}`, which Bash could replace inside the writable mount `{}`",
+                        location.display(),
+                        mount.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The mount that decides `path`'s mode, when it is writable: the deepest bind holding it,
+    /// with a path listed both ways mounted read-only as `ordered_binds` does.
+    fn writable_mount_holding(&self, path: &Path) -> Option<&Path> {
+        let deepest = self
+            .ro
+            .iter()
+            .chain(&self.rw)
+            .filter(|mount| path.starts_with(mount))
+            .max_by_key(|mount| mount.components().count())?;
+        (!self.ro.contains(deepest)).then_some(deepest.as_path())
+    }
+}
+
+fn invalid_root(path: &Path, reason: &str) -> SandboxError {
+    SandboxError::InvalidPath {
+        path: path.display().to_string(),
+        field: "roots",
+        reason: reason.to_string(),
+    }
+}
+
+fn invalid_rw(path: &Path, reason: &str) -> SandboxError {
+    SandboxError::InvalidPath {
+        path: path.display().to_string(),
+        field: "rw",
+        reason: reason.to_string(),
     }
 }
 
@@ -159,8 +335,8 @@ pub struct SandboxSite<'a> {
 ///
 /// Errors: `SandboxError::FeatureDisabled` in a build without the `sandbox`
 /// feature; otherwise `SandboxError` when `bwrap` is missing or unsupported, a
-/// path does not resolve, or an `rw` path leaves its agent's roots once
-/// symlinks are followed.
+/// path does not resolve, or an `rw` path leaves its agent's roots or overlaps
+/// an `ro` root once symlinks are followed.
 pub fn prepare<'a>(
     sites: impl IntoIterator<Item = SandboxSite<'a>>,
     base: &Path,
@@ -206,32 +382,133 @@ pub(crate) fn missing_bwrap() -> SandboxError {
     }
 }
 
+/// Whether a writable `path` equals, contains or lies under `ro_root`, compared by whole
+/// components; both paths must already be canonical.
+pub(crate) fn overlaps_ro_root(path: &Path, ro_root: &Path) -> bool {
+    path.starts_with(ro_root) || ro_root.starts_with(path)
+}
+
 fn check_rw_in_roots(
     declared: &[PathBuf],
     resolved: &[PathBuf],
     roots: &[Root],
 ) -> Result<(), SandboxError> {
-    let roots: Vec<PathBuf> = roots
+    let roots: Vec<(PathBuf, RootMode)> = roots
         .iter()
         .map(|root| {
             root.path()
                 .canonicalize()
-                .map_err(|e| SandboxError::InvalidPath {
-                    path: root.path().display().to_string(),
-                    field: "roots",
-                    reason: format!("cannot be resolved ({e})"),
-                })
+                .map(|path| (path, root.mode()))
+                .map_err(|e| invalid_root(root.path(), &format!("cannot be resolved ({e})")))
         })
         .collect::<Result<_, _>>()?;
     for (declared, resolved) in declared.iter().zip(resolved) {
-        if !roots.iter().any(|root| resolved.starts_with(root)) {
+        if !roots.iter().any(|(root, _)| resolved.starts_with(root)) {
             return Err(SandboxError::RwOutsideRoots {
                 path: declared.display().to_string(),
                 resolved: resolved.display().to_string(),
             });
         }
+        // Validation compares lexically; a symlink alias would otherwise make an
+        // `ro` root writable in Bash.
+        let overlapped = roots
+            .iter()
+            .find(|(root, mode)| *mode == RootMode::Ro && overlaps_ro_root(resolved, root));
+        if let Some((root, _)) = overlapped {
+            return Err(ro_overlap(declared, resolved, root));
+        }
     }
     Ok(())
+}
+
+fn ro_overlap(declared: &Path, resolved: &Path, ro_root: &Path) -> SandboxError {
+    invalid_rw(
+        declared,
+        &format!(
+            "resolves to `{}`, which overlaps the `ro` root `{}`",
+            resolved.display(),
+            ro_root.display()
+        ),
+    )
+}
+
+/// A root's declared path made absolute and lexically normalized (`.` dropped, `..` popped).
+fn declared_path(path: &Path) -> PathBuf {
+    // `absolute` fails only on an empty path, which no root location can hold anyway.
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut normal = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {},
+            Component::ParentDir => {
+                normal.pop();
+            },
+            other => normal.push(other),
+        }
+    }
+    normal
+}
+
+/// Each root's write mode (`locations` empty when unresolved): `None` skips an `rw` root unresolved or moved
+/// out of its declared parent; `Ro` demotes one a run-time link put in an `ro` root it is not declared under.
+pub(crate) fn root_write_modes(
+    roots: &[Root],
+    locations: &[Vec<PathBuf>],
+) -> Vec<Option<RootMode>> {
+    let declared: Vec<PathBuf> = roots
+        .iter()
+        .map(|root| declared_path(root.path()))
+        .collect();
+    let others = |i: usize| {
+        roots
+            .iter()
+            .zip(locations)
+            .zip(&declared)
+            .enumerate()
+            .filter(move |(j, _)| *j != i)
+            .map(|(_, ((root, locs), declared))| (root, locs, declared))
+    };
+    roots
+        .iter()
+        .zip(locations)
+        .enumerate()
+        .map(|(i, (root, locs))| {
+            if root.mode() == RootMode::Ro {
+                return Some(RootMode::Ro);
+            }
+            let location = locs.first()?;
+            let relocated_from = others(i).find(|(_, parent_locs, parent_declared)| {
+                declared[i] != **parent_declared
+                    && declared[i].starts_with(parent_declared)
+                    && !parent_locs.is_empty()
+                    && !parent_locs.iter().any(|parent| location.starts_with(parent))
+            });
+            if let Some((parent, _, _)) = relocated_from {
+                debug!(
+                    root.path = %root.path().display(),
+                    root.location = %location.display(),
+                    parent.path = %parent.path().display(),
+                    "skipping an rw root that no longer sits inside the root it is declared under"
+                );
+                return None;
+            }
+            let escaped_into = others(i).find(|(ro, ro_locs, ro_declared)| {
+                ro.mode() == RootMode::Ro
+                    && ro_locs.iter().any(|ro_location| location.starts_with(ro_location))
+                    && !declared[i].starts_with(ro_declared)
+            });
+            if let Some((ro, _, _)) = escaped_into {
+                debug!(
+                    root.path = %root.path().display(),
+                    root.location = %location.display(),
+                    ro_root.path = %ro.path().display(),
+                    "treating an rw root located in an ro root it is not declared under as read-only"
+                );
+                return Some(RootMode::Ro);
+            }
+            Some(RootMode::Rw)
+        })
+        .collect()
 }
 
 #[cfg(test)]

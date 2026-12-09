@@ -320,12 +320,12 @@ Emitted exactly once for every refused tool call: by the policy gate (effect fla
 | `domain_not_allowed` | no, yes from `WebFetch` | Host missing from a non-empty `allowed_domains` | `` allowed_domains does not contain `<host>` `` |
 | `dns_failed` | no | DNS lookup failed for a host that is not allowlisted | `` DNS resolution failed for host `<host>`: <error> `` |
 | `outside_roots` | yes | A path escapes `roots`, or contains `..` | `` path `<path>` is outside the allowed root `<root>` `` |
-| `read_only_root` | yes | `Write` or `Edit` targets a path held only by `ro` roots | `` path `<path>` is inside the read-only root `<root>`; writes need an `rw` root `` |
+| `read_only_root` | yes | `Write` or `Edit` targets a path whose most specific root is `ro`, or an `ro` root cannot be located | `` path `<path>` is inside the read-only root `<root>`; writes need an `rw` root ``, `` the read-only root `<root>` cannot be located, so no write can be checked against it `` |
 | `invalid_path` | yes | Empty path, no file name, or not a regular file | `` path `<path>` is not a regular file `` |
 | `symlink` | yes | A file handler refused to follow a symlink | `` refusing to follow a symlink at `<path>` `` |
 | `no_roots` | yes | The tool needs `roots` and the agent has none | `` Bash `cwd` requires a non-empty `roots` list; … `` |
 | `sandbox_unavailable` | yes | Sandboxed `Bash` couldn't start | `sandboxed Bash cannot start: …` |
-| `subagent_root_escape` | yes | A subagent's roots aren't inside its parent's, or an `rw` child root sits in no parent `rw` root | `` subagent `<name>` root `<path>` is not inside any parent root that allows its mode `` |
+| `subagent_root_escape` | yes | A subagent's roots aren't inside its parent's, an `rw` child root sits in no parent `rw` root or overlaps a parent `ro` root, or a root cannot be resolved | `` subagent `<name>` root `<path>` is not inside any parent root that allows its mode, or overlaps a parent `ro` root `` |
 
 `effect_disallowed` is the one code whose `reason` is stable: it is exactly the flag, as in the table. For `WebFetch`, the policy gate checks the URL first (non-terminal); the handler checks redirect targets and ends the loop. Network reasons pass through the redactor and PII middleware first, and become `network policy` when redaction leaves nothing. A tool name that the PII middleware matches is refused as `privacy_blocked` with no `tool_denied` event.
 

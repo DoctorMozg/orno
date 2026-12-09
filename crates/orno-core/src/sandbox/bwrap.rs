@@ -181,14 +181,51 @@ pub(super) fn sandbox_args(
         bind("--ro-bind", Path::new(RESOLVED_DIR), &mut args);
     }
     args.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"].map(OsString::from));
-    for path in &sandbox.ro {
-        bind("--ro-bind", path, &mut args);
-    }
-    for path in &sandbox.rw {
-        bind("--bind", path, &mut args);
+    for (flag, path) in ordered_binds(sandbox) {
+        bind(flag, path, &mut args);
     }
     args.extend(["--chdir".into(), cwd.as_os_str().to_os_string()]);
     Ok(args)
+}
+
+/// The user binds, shallowest path first; a path listed both `ro` and `rw` is
+/// bound read-only only.
+#[cfg(feature = "sandbox")]
+fn ordered_binds(sandbox: &SandboxSpec) -> Vec<(&'static str, &Path)> {
+    let mut binds: Vec<(&'static str, &Path)> = sandbox
+        .ro
+        .iter()
+        .map(|p| ("--ro-bind", p.as_path()))
+        .chain(
+            sandbox
+                .rw
+                .iter()
+                .filter(|p| !sandbox.ro.contains(p))
+                .map(|p| ("--bind", p.as_path())),
+        )
+        .collect();
+    for dir in sandbox.ro.iter().flat_map(|ro| parents_to_pin(sandbox, ro)) {
+        if !binds.iter().any(|(_, listed)| *listed == dir) {
+            debug!(sandbox.pinned = %dir.display(), "pinning a parent of a read-only bind");
+            binds.push(("--bind", dir));
+        }
+    }
+    // bwrap applies binds in argv order, so the deeper mount must come later to
+    // land on top; the stable sort keeps `ro` before `rw` at equal depth.
+    binds.sort_by_key(|(_, path)| path.components().count());
+    binds
+}
+
+/// Every unlisted ancestor of `ro` up to the outermost writable mount, across nested ones. Renaming
+/// one would move the read-only bind away; bound in place it cannot be renamed (EBUSY).
+#[cfg(feature = "sandbox")]
+fn parents_to_pin<'a>(sandbox: &SandboxSpec, ro: &'a Path) -> Vec<&'a Path> {
+    let listed = sandbox.ro.iter().chain(&sandbox.rw);
+    ro.ancestors()
+        .skip(1)
+        .take_while(|dir| sandbox.writable_mount_holding(dir).is_some())
+        .filter(|dir| !listed.clone().any(|mount| mount == dir))
+        .collect()
 }
 
 #[cfg(not(feature = "sandbox"))]

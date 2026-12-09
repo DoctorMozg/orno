@@ -76,6 +76,8 @@ What the child sees:
 - `/usr`, `/etc` and the `/bin`, `/sbin`, `/lib*` entries, read-only. Where the host has a symlink (merged `/usr`), the symlink is recreated.
 - A fresh `/proc`, a minimal `/dev`, and an empty tmpfs `/tmp`.
 - Each `ro` path read-only and each `rw` path writable, at the same location as on the host. `rw` defaults to none.
+- For `Bash`, every root the `sandbox` omits, bound with the root's mode (`ro` read-only, `rw` writable). An `ro` root stays read-only even when the `sandbox` lists it under `rw`. An `rw` root that holds a listed path is bound read-only, and one inside a listed path gets no bind, so derived binds never widen what the `sandbox` makes writable. An `rw` root that has been relinked into an `ro` root it is not declared under is bound read-only, and one relinked out of the root it is declared under gets no bind.
+- Mounts are applied shallowest first, so a deeper path lands on top: an `ro` path or root nested inside a writable one stays read-only. The directories above an `ro` path, up to the outermost writable mount holding it and across nested `rw` mounts, are mounted writable in place, so they stay writable but cannot be renamed to move the read-only mount away. A path listed in both `ro` and `rw` is mounted read-only. An `ro` root whose path runs through a symlink inside a writable mount is refused, because Bash could replace that link and write under the root's path; a symlink outside every writable mount, such as a host-level `/home`, is fine.
 - Its own PID, IPC, UTS, user and network namespaces. With `network: false` it has only a down loopback interface. `network: true` shares the host network.
 - A new session (no controlling terminal) and a life tied to the bubblewrap parent.
 
@@ -85,7 +87,7 @@ A run with any sandbox refuses to start, before any call, event or MCP server, w
 
 The environment (including secrets set on a command) reaches the child through the process environment, never the `bwrap` command line, and output is redacted as usual.
 
-A sandboxed `Bash` replaces `unconfined_shell` when its confinement is real: every `rw` path is absolute and inside `roots`, and `network: false` when `allowed_domains` is set. Anything less still needs `unconfined_shell: true`.
+A sandboxed `Bash` replaces `unconfined_shell` when its confinement is real: every `rw` path is absolute, inside `roots` and clear of every `ro` root, and `network: false` when `allowed_domains` is set. Anything less still needs `unconfined_shell: true`. `sandbox::prepare` runs the `roots` checks at run start; an embedder that builds a `SandboxSpec` by hand must pass it through `sandbox::prepare`, or those checks do not apply. Whatever `unconfined_shell` says, every `Bash` call refuses an `rw` path that resolves inside an `ro` root or reaches one through a symlink, and a symlinked `rw` path that resolves outside every writable root, so a link made since validation, by the agent or by a parent holding an `ro` root the agent cannot see, cannot reopen an `ro` root.
 
 Residual risks:
 
