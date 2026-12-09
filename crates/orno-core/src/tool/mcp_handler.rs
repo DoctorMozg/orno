@@ -2,9 +2,8 @@
 //! One instance per (server, tool) pair; plugged into the executor's
 //! dispatch table at run start by `orno run`.
 //!
-//! Effect class is conservatively `MutationsAndNetwork` because MCP servers
-//! are arbitrary programs that may mutate files and issue network calls; orno
-//! cannot inspect their internals at load time.
+//! The effect class is the one the pipeline declares for the server (default
+//! `MutationsAndNetwork`): orno cannot inspect an MCP server's internals.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -46,6 +45,9 @@ pub struct McpToolHandlerConfig {
     pub body_excerpt_max_bytes: usize,
     /// Scrubs secrets from the excerpts before they reach the event stream.
     pub redactor: Arc<Redactor>,
+    /// The effect the pipeline declares for the owning server; the loop gates
+    /// each call on it.
+    pub effect: ToolEffect,
 }
 
 /// One handler per `(mcp_server_name, tool_name)` pair. Constructed by
@@ -217,6 +219,10 @@ impl McpToolHandler {
                 } else {
                     protect_source(source);
                 }
+            },
+            McpError::CallTimedOut { server, tool, .. } => {
+                protect(server);
+                protect(tool);
             },
             McpError::ToolError {
                 server,
@@ -547,7 +553,7 @@ impl ToolHandler for McpToolHandler {
     }
 
     fn effect(&self) -> ToolEffect {
-        ToolEffect::MutationsAndNetwork
+        self.config.effect
     }
 
     #[instrument(
@@ -600,6 +606,19 @@ impl ToolHandler for McpToolHandler {
                         message: result.content,
                     })
                 }
+            },
+            Err(McpError::CallTimedOut { after_secs, .. }) => {
+                tracing::warn!(timeout_secs = after_secs, "MCP tool call timed out");
+                let message = format!(
+                    "MCP tool call timed out after {after_secs}s; the server was sent a cancel, \
+                     but the call may have partly run, so check its effects before retrying"
+                );
+                self.record_completion(&inv, false, &message).await;
+                Err(ToolError::Recoverable {
+                    name: self.config.tool_name.clone(),
+                    kind: RecoverableKind::Timeout,
+                    message,
+                })
             },
             Err(mut error) => {
                 let reason = if let Some(middleware) = pii {
@@ -769,6 +788,13 @@ mod tests {
     }
 
     fn make_handler(client: Arc<dyn McpClient>) -> (McpToolHandler, Arc<InMemorySink>) {
+        make_handler_with_effect(client, ToolEffect::MutationsAndNetwork)
+    }
+
+    fn make_handler_with_effect(
+        client: Arc<dyn McpClient>,
+        effect: ToolEffect,
+    ) -> (McpToolHandler, Arc<InMemorySink>) {
         let sink = Arc::new(InMemorySink::new());
         let handler = McpToolHandler::new(
             McpToolHandlerConfig {
@@ -779,6 +805,7 @@ mod tests {
                 schema: json!({"type": "object"}),
                 body_excerpt_max_bytes: 512,
                 redactor: Arc::new(Redactor::default()),
+                effect,
             },
             client,
             sink.clone(),
@@ -931,6 +958,7 @@ mod tests {
                 schema: json!({}),
                 body_excerpt_max_bytes: 512,
                 redactor: Arc::new(Redactor::new(&secrets)),
+                effect: ToolEffect::MutationsAndNetwork,
             },
             Arc::new(AlwaysErrClient {
                 server_name: "fs".to_string(),
@@ -964,5 +992,98 @@ mod tests {
         });
         let (handler, _sink) = make_handler(client);
         assert_eq!(handler.effect(), ToolEffect::MutationsAndNetwork);
+    }
+
+    #[rstest::rstest]
+    #[case::read_only(ToolEffect::ReadOnly)]
+    #[case::network(ToolEffect::Network)]
+    #[case::mutations(ToolEffect::Mutations)]
+    fn mcp_handler_effect_is_the_server_declared_effect(#[case] declared: ToolEffect) {
+        let client: Arc<dyn McpClient> = Arc::new(AlwaysOkClient {
+            server_name: "fs".to_string(),
+        });
+        let (handler, _sink) = make_handler_with_effect(client, declared);
+        assert_eq!(handler.effect(), declared);
+    }
+
+    struct TimedOutClient;
+
+    impl std::fmt::Debug for TimedOutClient {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("TimedOutClient").finish()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl McpClient for TimedOutClient {
+        fn server_name(&self) -> &str {
+            "fs"
+        }
+        async fn initialize(&mut self) -> Result<Vec<McpTool>, McpError> {
+            Ok(vec![])
+        }
+        async fn call_tool(
+            &self,
+            _tool: &str,
+            _args: Value,
+        ) -> Result<McpToolCallResult, McpError> {
+            Err(McpError::CallTimedOut {
+                server: "fs".to_string(),
+                tool: "read_file".to_string(),
+                after_secs: 7,
+            })
+        }
+        async fn shutdown(&mut self) -> Result<(), McpError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_call_timeout_becomes_recoverable_timeout_feedback() {
+        let (handler, sink) = make_handler(Arc::new(TimedOutClient));
+
+        let err = handler
+            .invoke(ToolInvocation::for_test("call-timeout"), json!({}))
+            .await
+            .unwrap_err();
+
+        let ToolError::Recoverable {
+            name,
+            kind: RecoverableKind::Timeout,
+            message,
+        } = &err
+        else {
+            panic!("a call timeout must be recoverable with kind timeout, got {err:?}");
+        };
+        assert_eq!(name, "mcp.fs.read_file");
+        assert!(message.contains("timed out after 7s"), "{message}");
+        assert!(
+            message.contains("cancel"),
+            "must say a cancel was sent: {message}"
+        );
+        assert!(
+            message.contains("partly"),
+            "must warn of partial effects: {message}"
+        );
+        assert!(matches!(
+            sink.snapshot()[1].event,
+            Event::McpToolCallCompleted { ok: false, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn mcp_transport_failure_stays_a_terminal_invocation_error() {
+        let (handler, _sink) = make_handler(Arc::new(AlwaysErrClient {
+            server_name: "fs".to_string(),
+            tool_reported: false,
+        }));
+
+        let err = handler
+            .invoke(ToolInvocation::for_test("call-dropped"), json!({}))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, ToolError::Invocation { .. }), "{err:?}");
+        assert!(!err.is_recoverable(), "{err:?}");
     }
 }

@@ -447,6 +447,15 @@ pub enum McpError {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    /// A `tools/call` ran past its effective limit: the resolved call timeout,
+    /// cut to the run's remaining wall clock. The server was sent a cancel.
+    #[error("MCP server `{server}` tool `{tool}` timed out after {after_secs}s")]
+    CallTimedOut {
+        server: String,
+        tool: String,
+        after_secs: u64,
+    },
+
     /// MCP-protocol-level tool error (server returned `isError: true`).
     /// This is data, not a transport failure — the tool ran but reported
     /// an error payload. Distinct from `CallFailed` which is a wire/transport

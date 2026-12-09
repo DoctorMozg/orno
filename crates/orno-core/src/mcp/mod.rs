@@ -105,6 +105,8 @@ pub trait McpClient: Send + Sync + std::fmt::Debug {
     /// matching the tool's advertised schema. Transport failures surface as
     /// [`McpError`]; protocol-level tool errors (server returned
     /// `isError: true`) surface as [`McpToolCallResult`]`{ ok: false, .. }`.
+    /// A call that outlives its limit is [`McpError::CallTimedOut`], which the
+    /// tool handler turns into model feedback rather than a terminal error.
     async fn call_tool(&self, tool: &str, args: Value) -> Result<McpToolCallResult, McpError>;
 
     /// Invoke `tools/call` while retaining content boundaries for privacy checks.
