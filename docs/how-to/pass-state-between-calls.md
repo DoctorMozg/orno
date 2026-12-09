@@ -132,7 +132,7 @@ At most `--max-parallel` calls (default 4) run at once. See [concurrency](../ref
 
 - **Keys** match `^[A-Za-z_][A-Za-z0-9_]*$`, one level only. `severity_score` works. `severity-score`, `1st_check` and `a.b` do not.
 - **Values** are any JSON. Secrets in the payload are replaced with `***` before storing.
-- **Same key twice**: the last write wins, with no merge. Every call is still visible as a `tool_call_recorded` event.
+- **Same key twice**: with the default `mode: "replace"` the last write wins. `mode: "append"` pushes the value onto an array at the key, and `mode: "merge"` shallow-merges an object into the one at the key, so one agent can collect findings over several calls. Every call is still visible as a `tool_call_recorded` event.
 - **Size**: the whole serialized `state` is capped at `--stderr-tail-bytes` (default 2 KB, 64 KB with `-v`). Keep it to small fields. Send large data through `result.text`, a file the agent writes, or `output_schema`.
 
 ## Failure modes
@@ -140,11 +140,12 @@ At most `--max-parallel` calls (default 4) run at once. See [concurrency](../ref
 | What happens                                   | Result                                                                                       |
 | ---------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | The agent never calls `SetState`               | No error. `result.state` is `{}`, so `severity` is `undefined`.                              |
-| A malformed key or arguments                   | The call fails with `executor_error`, unless `max_parse_retries: 1` gives the model one retry for the whole run. |
-| A write pushes `state` over the size cap       | The write is rolled back, then the call fails with `executor_error`. The script sees an `OrnoError`. |
+| A malformed key, or a mode that does not fit the stored value (`append` onto a non-array, `merge` with a non-object) | The model gets `error: ...` as the tool result and can correct itself. The state is unchanged. |
+| Arguments that are not valid JSON for the tool (a missing `value`, an unknown field) | The call fails with `executor_error`, unless `max_parse_retries: 1` gives the model one retry for the whole run. |
+| A write pushes `state` over the size cap       | The write is rolled back and the model gets `error: ...` naming the size and the cap. The tool description states the cap up front. |
 | `SetState` listed without `allow_context_writes` | `orno validate` fails.                                                                      |
 
-An oversize write is terminal, not recoverable: the model never sees the error. To recover, catch it in `run()` and decide what to do:
+An oversize or ill-fitting write is recoverable: the model sees the error and can write a smaller value. If it keeps failing, the call ends at `max_iterations` or another bound. To recover from a failed call, catch it in `run()` and decide what to do:
 
 ```js
 try {

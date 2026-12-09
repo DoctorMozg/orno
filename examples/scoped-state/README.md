@@ -29,4 +29,4 @@ cargo run -p orno -- run examples/scoped-state/pipeline.js
 - The agent has a one-tool surface: only `SetState`. It can publish state but cannot edit or write any file. The `write_summary` command is what persists the triage to disk.
 - `run()` returns `triage.state`, so the same three fields are the run's `output`.
 - Each field is the exact JSON value the agent handed to `SetState`, not a regex over its final message.
-- This example exercises the happy path. Oversize-payload (`StateTooLarge`) and malformed-key rejection are covered by unit tests rather than here.
+- This example exercises the happy path. Oversize-payload and malformed-key rejection, which `SetState` returns to the model as recoverable `invalid_input` errors, are covered by unit tests rather than here.

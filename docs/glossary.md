@@ -84,6 +84,8 @@ Vocabulary you will see in the docs, in the codebase, and in event logs. Terms a
 
 **Roots.** `policy.roots`: the directories the file tools (`Read`, `Write`, `Edit`, `Grep`, `Glob`) are jailed to.
 
+**Spill file.** A file holding the full text of a tool result that was over `policy.max_tool_output_bytes`, saved under `<tmp>/orno-<run_id>/<node_id>/` while the model gets a head-and-tail excerpt and the path. `Bash` saves its streams as `<call_id>.stdout` and `<call_id>.stderr`. Removed when the run ends. See [Oversized output](reference/tools.md#oversized-output).
+
 **Sandbox.** `sandbox: { ro?, rw?, network }` on a command or an agent policy: runs the child under bubblewrap (Linux only). See [Security](security.md#bubblewrap-sandbox).
 
 **`unconfined_shell`.** Policy flag that accepts `Bash` next to `roots` or `allowed_domains`, which a shell escapes. Not needed when a real sandbox covers it.
