@@ -524,7 +524,7 @@ type McpServerConfig =
       transport: "stdio";
       command: string[];
       env?: Record<string, SecretString>;
-      /** Seconds one `tools/call` may take before the agent call fails. Default 30. */
+      /** Seconds one `tools/call` may take; a timeout returns to the model as a recoverable tool error. Default `mcp_defaults.call_timeout_secs`, else 30. */
       call_timeout_secs?: number | null;
       /** Seconds the whole startup (spawn, then `tools/list`) may take. Default 30. */
       startup_timeout_secs?: number | null;
@@ -536,7 +536,7 @@ type McpServerConfig =
       url: string;
       headers?: Record<string, SecretString>;
       auth?: McpAuthConfig | null;
-      /** Seconds one `tools/call` may take before the agent call fails. Default 30. */
+      /** Seconds one `tools/call` may take; a timeout returns to the model as a recoverable tool error. Default `mcp_defaults.call_timeout_secs`, else 30. */
       call_timeout_secs?: number | null;
       /** Seconds the whole startup (connect, then `tools/list`) may take. Default 30. */
       startup_timeout_secs?: number | null;

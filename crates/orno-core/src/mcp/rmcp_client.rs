@@ -296,6 +296,10 @@ impl McpClient for RmcpClient {
         &self.server
     }
 
+    async fn has_time_left(&self) -> bool {
+        !self.effective_call_timeout().is_zero()
+    }
+
     #[instrument(skip(self), fields(mcp.server = %self.server))]
     async fn initialize(&mut self) -> Result<Vec<McpTool>, McpError> {
         let config = match &self.state {

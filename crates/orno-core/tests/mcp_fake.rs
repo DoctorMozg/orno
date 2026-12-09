@@ -496,6 +496,7 @@ async fn mcp_call_after_run_deadline_never_reaches_the_server() {
     let control_log = dir.path().join("control.log");
     let mut control = logged_client(&control_log);
     control.initialize().await.expect("initialize");
+    assert!(control.has_time_left().await);
     control
         .call_tool("echo", args())
         .await
@@ -507,6 +508,10 @@ async fn mcp_call_after_run_deadline_never_reaches_the_server() {
     let mut late = logged_client(&late_log);
     late.initialize().await.expect("initialize");
     let mut late = late.with_run_deadline(Instant::now());
+    assert!(
+        !late.has_time_left().await,
+        "a passed run deadline must leave no time"
+    );
     let err = late
         .call_tool("echo", args())
         .await

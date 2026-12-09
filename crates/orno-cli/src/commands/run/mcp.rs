@@ -58,6 +58,9 @@ impl McpClient for SharedMcpClient {
     async fn initialize(&mut self) -> Result<Vec<McpTool>, McpError> {
         self.inner.lock().await.initialize().await
     }
+    async fn has_time_left(&self) -> bool {
+        self.inner.lock().await.has_time_left().await
+    }
     async fn call_tool(&self, tool: &str, args: Value) -> Result<McpToolCallResult, McpError> {
         self.inner.lock().await.call_tool(tool, args).await
     }

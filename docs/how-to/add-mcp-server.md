@@ -127,10 +127,10 @@ Validation rejects an `mcp.*` entry whose server's effect the policy does not en
 
 Narrow the grant with the entry list, not the flags: name the specific tools, not a wildcard. A model that calls a tool outside `allowed_tools` ends the call with an error. See [tools](../reference/tools.md#mcpservertool).
 
-`roots` and `allowed_domains` do not confine an MCP server, which runs outside them. Only URLs inside a tool's arguments are checked, and `orno validate` warns when you combine the two:
+`roots` and `allowed_domains` do not confine an MCP server, which runs outside them. Only URLs inside a tool's arguments are checked, and only when the server's `effect` includes network (`network` or the default `mutations_and_network`). `orno validate` warns when you combine MCP tools with `roots` or `allowed_domains`:
 
 ```
-warning: agent `auditor` lists MCP tools but declares `roots`/`allowed_domains`; MCP servers run out of process and only URLs in their arguments are gated
+warning: agent `auditor` lists MCP tools but declares `roots`/`allowed_domains`; MCP servers run out of process; only URLs in the arguments of tools whose server effect includes network are gated
 ```
 
 ## Pass credentials
