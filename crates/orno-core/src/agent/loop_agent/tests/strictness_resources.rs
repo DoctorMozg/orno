@@ -219,8 +219,8 @@ async fn budget_derived_cap_only_when_small(#[case] budget: u64, #[case] expecte
 #[tokio::test]
 async fn tool_output_truncated_in_conversation_history() {
     // A tool result whose byte length exceeds
-    // `policy.max_tool_output_bytes` must be head-truncated to the cap and an
-    // ellipsis marker appended before being pushed onto `messages`. The
+    // `policy.max_tool_output_bytes` must be cut to its head and tail with an
+    // ellipsis marker between before being pushed onto `messages`. The
     // assertion targets the messages observed by the SECOND `complete()` call
     // — that's the request the loop builds from the first turn's tool result.
     let sink = Arc::new(InMemorySink::new());
@@ -275,20 +275,12 @@ async fn tool_output_truncated_in_conversation_history() {
         })
         .expect("second request must contain the tool-result message");
 
-    // The 3-byte ellipsis counts against the 10-byte cap: 7 bytes of 'a' + '…'.
+    // Head and tail share the cap with the 3-byte ellipsis: 3 + 3 + 4 bytes.
     assert_eq!(
-        result_msg.len(),
-        10,
+        result_msg, "aaa…aaaa",
         "truncated content including the marker must fit the cap",
     );
-    assert!(
-        result_msg.ends_with('…'),
-        "truncated content must end with the ellipsis marker, got {result_msg:?}",
-    );
-    assert!(
-        result_msg.starts_with("aaaaaaa"),
-        "truncated content must keep the head of the output",
-    );
+    assert!(result_msg.len() <= 10);
 }
 
 #[tokio::test]
@@ -307,6 +299,7 @@ async fn tool_output_redacts_secret_straddling_the_cap() {
         sink,
         redactor: Arc::new(Redactor::new(&secrets)),
         body_excerpt_max_bytes: 256,
+        spill: None,
         tools: vec![tool],
     });
     let mut req = request();

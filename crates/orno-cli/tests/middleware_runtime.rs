@@ -3037,14 +3037,13 @@ fn literal_cargo_projection_retains_both_failure_tails_within_model_cap() {
     assert!(fallback.len() <= 1000, "{fallback}");
     assert!(fallback.contains("exit_code: 101"));
     assert!(fallback.contains("fixture::passing_case_0"), "{fallback}");
-    assert!(
-        !fallback.contains("tests/stdout_fixture.rs:41:9"),
-        "{fallback}"
-    );
-    assert!(
-        !fallback.contains("tests/stderr_fixture.rs:73:5"),
-        "{fallback}"
-    );
+    // Without a projection the result still keeps the end of both streams.
+    for evidence in [
+        "tests/stdout_fixture.rs:41:9",
+        "tests/stderr_fixture.rs:73:5",
+    ] {
+        assert!(fallback.contains(evidence), "{fallback}");
+    }
 
     let tiny = cargo_with_middleware(dir.path(), "cargo test", 128, None);
     tiny.require_success();
@@ -5896,7 +5895,11 @@ fn assert_typed_child_feedback(result: &Run, private_id: &str, capped: bool) {
     let feedback = tool_result(&result.requests[2], "parent-call");
     let full = json!({"private_id":private_id,"label":"safe child sibling"}).to_string();
     if capped {
-        assert_eq!(feedback, format!("{}…", &full[..27]));
+        // A 30-byte cap keeps 27 bytes around the 3-byte ellipsis: head and tail.
+        assert_eq!(
+            feedback,
+            format!("{}…{}", &full[..13], &full[full.len() - 14..])
+        );
     } else {
         assert_eq!(feedback, full);
     }

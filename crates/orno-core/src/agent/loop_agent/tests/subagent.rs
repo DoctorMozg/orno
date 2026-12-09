@@ -32,6 +32,7 @@ async fn subagent_depth_gate_denies_when_child_depth_exceeds_max_and_emits_event
         sink: sink.clone(),
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
+        spill: None,
         tools: vec![dotted],
     });
 
@@ -88,6 +89,7 @@ pub(super) fn child_agent_config() -> AgentConfig {
         effort: None,
         provider: "openai".into(),
         system: None,
+        description: None,
         allowed_tools: Vec::new(),
         output_schema: None,
         base_url: None,
@@ -200,6 +202,7 @@ async fn parent_token_budget_covers_subagent_spend() {
             sink: event_sink,
             redactor: Arc::new(Redactor::default()),
             body_excerpt_max_bytes: 256,
+            spill: None,
             tools: vec![subagent],
         })
     });
@@ -317,6 +320,7 @@ async fn parent_token_budget_breach_on_subagent_overrun() {
             sink: event_sink,
             redactor: Arc::new(Redactor::default()),
             body_excerpt_max_bytes: 256,
+            spill: None,
             tools: vec![subagent],
         })
     });
@@ -360,6 +364,7 @@ async fn unlisted_subagent_call_terminates_with_unknown_tool(#[case] called: &st
         sink: Arc::new(InMemorySink::new()),
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
+        spill: None,
         tools: vec![Arc::new(DottedEchoTool)],
     });
 
@@ -429,6 +434,7 @@ pub(super) fn agent_with_subagents(
             sink,
             redactor: Arc::new(Redactor::default()),
             body_excerpt_max_bytes: 256,
+            spill: None,
             tools,
         })
     })
@@ -794,4 +800,48 @@ async fn child_run_gets_its_own_parse_retry() {
     assert_eq!(out.content, "parent done");
     assert_eq!(transport.max_tokens_seen().len(), 5);
     assert!(completed_depth(&sink.snapshot(), "child").is_some());
+}
+
+#[tokio::test]
+async fn children_offer_their_own_descriptions_to_the_parent() {
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![text_response("done")]));
+    let mut reviewer = child_agent_config();
+    reviewer.description = Some("Reviews a diff for bugs.".into());
+    let mut writer = child_agent_config();
+    writer.description = Some("Drafts release notes.".into());
+    let plain = child_agent_config();
+    let agent = agent_with_subagents(
+        transport.clone(),
+        Arc::new(InMemorySink::new()),
+        vec![("reviewer", reviewer), ("writer", writer), ("plain", plain)],
+        Vec::new(),
+    );
+
+    let mut req = request();
+    req.policy.max_subagent_depth = 1;
+    req.allowed_tools = vec![
+        "subagent.reviewer".into(),
+        "subagent.writer".into(),
+        "subagent.plain".into(),
+    ];
+    agent.run("run_test", "n", req).await.expect("run succeeds");
+
+    let offered = transport.tool_descriptions_seen().remove(0);
+    let description_of = |name: &str| {
+        offered
+            .iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("{name} not offered: {offered:?}"))
+            .1
+            .clone()
+    };
+    assert_eq!(
+        description_of("subagent_reviewer"),
+        "Reviews a diff for bugs."
+    );
+    assert_eq!(description_of("subagent_writer"), "Drafts release notes.");
+    assert!(
+        description_of("subagent_plain").starts_with("Delegate a sub-task"),
+        "a child without a description keeps the generic text"
+    );
 }

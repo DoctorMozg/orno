@@ -19,7 +19,7 @@ pub mod web_fetch;
 pub mod write;
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -190,9 +190,14 @@ pub struct ToolInvocation<'a> {
     pub middleware: Option<&'a ResolvedMiddleware>,
     /// Configured credential redaction, applied alongside local privacy.
     pub redactor: Option<&'a Redactor>,
-    /// Byte cap the loop head-truncates this call's output to. `Read` sizes
-    /// its chunk to fit, so its continuation marker survives. `None` outside a `LoopAgent`.
+    /// Byte cap the loop fits this call's output to. `Read` sizes its chunk to
+    /// fit, so its continuation marker survives. `None` outside a `LoopAgent`.
     pub output_cap: Option<usize>,
+    /// This node's spill directory, set when the loop can spill oversized
+    /// output and the agent may read it back. `Bash` saves its streams there.
+    /// The read-only file tools get it appended to `roots` by the loop, so it
+    /// never widens what `Write` and `Edit` may touch. `None` outside a `LoopAgent`.
+    pub spill_dir: Option<&'a Path>,
 }
 
 impl fmt::Debug for ToolInvocation<'_> {
@@ -328,6 +333,7 @@ impl<'a> ToolInvocation<'a> {
             middleware: None,
             redactor: None,
             output_cap: None,
+            spill_dir: None,
         }
     }
 
@@ -348,6 +354,7 @@ impl<'a> ToolInvocation<'a> {
             middleware: None,
             redactor: None,
             output_cap: None,
+            spill_dir: None,
         }
     }
 }
@@ -461,7 +468,7 @@ mod mutation_privacy_tests {
 
     #[cfg(target_os = "linux")]
     fn watch_file_io<'a>(
-        target: &std::path::Path,
+        target: &Path,
         buffer: &'a mut [MaybeUninit<u8>],
     ) -> inotify::Reader<'a, OwnedFd> {
         let watch =

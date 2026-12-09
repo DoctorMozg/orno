@@ -118,6 +118,7 @@ async fn transport_that_retains_arc_does_not_cause_deep_clone() {
         sink,
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
+        spill: None,
         tools: vec![tool],
     });
 

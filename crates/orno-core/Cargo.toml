@@ -27,6 +27,7 @@ ulid = { workspace = true }
 genai = { workspace = true }
 blake3 = { workspace = true }
 reqwest = { workspace = true }
+htmd = { workspace = true }
 rmcp = { workspace = true }
 process-wrap = { workspace = true }
 aho-corasick = { workspace = true }

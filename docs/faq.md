@@ -60,7 +60,7 @@ Yes. Calls start when the script makes them, so `Promise.all([ctx.agent.a(x), ct
 
 ## Can an agent overwrite its own state mid-loop?
 
-`SetState` writes single-level keys on the call's own `state`, which the script reads as `result.state`. A second call with the same key overwrites the prior value wholesale. The whole state is capped by `--stderr-tail-bytes` (default 2 KB). An oversize write fails the call and is rolled back, so the buffer never holds a half-written value. Secret values are redacted before storage. `SetState` needs `policy.allow_context_writes: true`. For typed answers, `output_schema` is often the better tool: see [Pass state between calls](how-to/pass-state-between-calls.md).
+`SetState` writes single-level keys on the call's own `state`, which the script reads as `result.state`. By default a second call with the same key overwrites the prior value wholesale. `mode: "append"` and `mode: "merge"` add to an array or object instead. The whole state is capped by `--stderr-tail-bytes` (default 2 KB). An oversize write is rolled back and reported to the model as an error, so the buffer never holds a half-written value. Secret values are redacted before storage. `SetState` needs `policy.allow_context_writes: true`. For typed answers, `output_schema` is often the better tool: see [Pass state between calls](how-to/pass-state-between-calls.md).
 
 ## How do I see what a pipeline will do without running it?
 

@@ -36,7 +36,7 @@ use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tracing::instrument;
 
 use super::oauth::{self, Authorized, RenewalTask};
-use crate::error::{McpError, McpStartupTimeout};
+use crate::error::{McpCallTimeout, McpError, McpStartupTimeout};
 use crate::events::Redactor;
 use crate::pipeline::schema::{McpAuthConfig, McpHttpConfig, McpStdioConfig};
 use crate::pipeline::secret::SecretString;
@@ -365,14 +365,9 @@ impl McpClient for RmcpClient {
             .map_err(|_| McpError::CallFailed {
                 server: self.server.clone(),
                 tool: tool.to_string(),
-                source: Box::new(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!(
-                        "call_tool timed out after {}s; raise `call_timeout_secs` on this \
-                         server (default {DEFAULT_CALL_TIMEOUT_SECS})",
-                        self.call_timeout.as_secs()
-                    ),
-                )),
+                source: Box::new(McpCallTimeout {
+                    limit_secs: self.call_timeout.as_secs(),
+                }),
             })?
             .map_err(|e| McpError::CallFailed {
                 server: self.server.clone(),

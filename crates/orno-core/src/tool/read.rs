@@ -76,12 +76,16 @@ impl ToolHandler for ReadHandler {
             limit,
         } = serde_json::from_value(args).map_err(|e| invalid_args(e.to_string()))?;
         if offset == Some(0) {
-            return Err(invalid_args(
-                "`offset` is 1-based and must be at least 1".to_string(),
+            return Err(ToolError::invalid_input(
+                "Read",
+                "`offset` is 1-based and must be at least 1",
             ));
         }
         if limit == Some(0) {
-            return Err(invalid_args("`limit` must be at least 1".to_string()));
+            return Err(ToolError::invalid_input(
+                "Read",
+                "`limit` must be at least 1",
+            ));
         }
         let window = Window {
             first_line: offset.unwrap_or(1),
@@ -522,13 +526,27 @@ mod tests {
         #[rstest::rstest]
         #[case::zero_offset(json!({ "offset": 0 }), "offset")]
         #[case::zero_limit(json!({ "limit": 0 }), "limit")]
-        #[case::negative_offset(json!({ "offset": -1 }), "invalid value")]
         #[tokio::test]
-        async fn invalid_window_is_rejected(#[case] args: Value, #[case] needle: &str) {
+        async fn zero_window_is_recoverable_invalid_input(
+            #[case] args: Value,
+            #[case] needle: &str,
+        ) {
             let fx = fixture(TEN_LINES);
             match read(&fx, None, args).await.unwrap_err() {
-                ToolError::InvalidArgs { message, .. } => {
+                ToolError::Recoverable { kind, message, .. } => {
+                    assert_eq!(kind, RecoverableKind::InvalidInput);
                     assert!(message.contains(needle), "unexpected message: {message}");
+                },
+                other => panic!("expected Recoverable, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn negative_offset_stays_invalid_args() {
+            let fx = fixture(TEN_LINES);
+            match read(&fx, None, json!({ "offset": -1 })).await.unwrap_err() {
+                ToolError::InvalidArgs { message, .. } => {
+                    assert!(message.contains("invalid value"), "{message}");
                 },
                 other => panic!("expected InvalidArgs, got {other:?}"),
             }

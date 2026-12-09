@@ -953,6 +953,32 @@ mod tests {
     }
 
     #[test]
+    fn agent_description_up_to_one_kib_is_accepted_and_serialized() {
+        let mut value = minimal();
+        value["agents"] = json!({ "a": agent() });
+        value["agents"]["a"]["description"] = json!("x".repeat(1024));
+        let spec = parse(value).expect("1024 bytes is within the limit");
+        assert_eq!(
+            spec.agents["a"].description.as_deref().map(str::len),
+            Some(1024)
+        );
+        let plan = spec.to_plan_value().unwrap();
+        assert_eq!(plan["agents"]["a"]["description"], json!("x".repeat(1024)));
+    }
+
+    #[test]
+    fn agent_description_over_one_kib_is_rejected_with_its_size() {
+        let mut value = minimal();
+        value["agents"] = json!({ "a": agent() });
+        value["agents"]["a"]["description"] = json!("x".repeat(1025));
+        let err = parse(value).unwrap_err();
+        assert!(
+            err.contains("agent `a`: description is 1025 bytes, the limit is 1024"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn explicit_effort_accepts_literal_model_suffixes() {
         for (provider, model) in [("ollama", "my-model-high"), ("openai", "deepseek-r1-zero")] {
             let mut value = minimal();

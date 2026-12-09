@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use tracing::{info, instrument, warn};
+use tracing::{debug, info, instrument, warn};
 
 use crate::agent::output_schema::{
     OutputContract, OutputSchema, RESPOND_TOOL, Verdict, final_turn_notice, invalid_args_feedback,
@@ -24,10 +24,12 @@ use crate::middleware::{ResolvedMiddleware, compress};
 use crate::pipeline::{DEFAULT_OUTPUT_CORRECTIONS, DenialRecovery, OnIterationLimit};
 use crate::tool::mcp_handler::{check_json_cap, check_rendered_json};
 use crate::tool::net_guard::DomainRules;
-use crate::tool::{StateHandle, ToolInvocation};
+use crate::tool::{StateHandle, ToolEffect, ToolInvocation};
+use crate::util::spill::{Fit, head_tail_of};
 
 use super::history::History;
 use super::policy::{Denial, ToolCall, ToolFeedback};
+use super::spill::{NodeSpill, Readers};
 use super::{LoopAgent, SUBAGENT_PREFIX, wire_name};
 
 /// Appended to the last tool result before the final turn under `wrap_up`.
@@ -109,6 +111,8 @@ pub(super) struct RunState<'a> {
     output: Option<OutputContract>,
     /// Zero-based index of the iteration in progress.
     iteration: u32,
+    /// Where oversized tool output goes, when spilling is on for this node.
+    spill: Option<NodeSpill>,
 }
 
 impl RunState<'_> {
@@ -176,6 +180,7 @@ impl Agent for LoopAgent {
         // state never leaks into the parent.
         let state_buffer = Mutex::new(Value::Object(Map::new()));
         let mut st = self.new_run_state(run_id, node_id, &req, &state_buffer)?;
+        st.spill = self.open_spill(run_id, node_id, &req).await;
         if st.output.is_some() {
             st.budget.reserve_tool_call();
         }
@@ -248,6 +253,19 @@ impl LoopAgent {
         Ok(())
     }
 
+    /// The node's spill dir, only when the agent can read it back: a path it
+    /// cannot open is worse than an excerpt.
+    async fn open_spill(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        req: &AgentRequest,
+    ) -> Option<NodeSpill> {
+        let base = self.config.spill.as_deref()?;
+        let readers = Readers::from_allowed(&req.allowed_tools)?;
+        NodeSpill::open(base, run_id, node_id, readers).await
+    }
+
     fn new_run_state<'a>(
         &self,
         run_id: &'a str,
@@ -310,6 +328,7 @@ impl LoopAgent {
             parse_retries_used: 0,
             output,
             iteration: 0,
+            spill: None,
         })
     }
 
@@ -914,11 +933,11 @@ impl LoopAgent {
             .map_or(feedback.call.fn_name.as_str(), String::as_str);
         let middleware = &st.req.middleware;
         let content = if middleware.pii.is_some() && tool_name.starts_with("mcp.") {
+            // Structured replies are checked against their capped form, so
+            // they keep the plain head cut and are never spilled.
             self.bound_mcp_feedback(middleware, &feedback.content, cap)?
         } else {
-            self.config
-                .redactor
-                .redact_bounded(&feedback.content, cap, Keep::Head)
+            self.fit_tool_output(st, feedback, cap).await
         };
         self.record_tool_call(st, &feedback.call, &feedback.content)
             .await;
@@ -926,6 +945,54 @@ impl LoopAgent {
             call_id: feedback.call.call_id.clone(),
             content,
         })
+    }
+
+    /// Fit a tool result into `cap`. The text is redacted whole first, so a
+    /// secret cut by the excerpt or written to a spill file cannot survive.
+    /// Output over the cap is saved in full when the node can spill.
+    async fn fit_tool_output(
+        &self,
+        st: &RunState<'_>,
+        feedback: &ToolFeedback,
+        cap: usize,
+    ) -> String {
+        let redacted = self.config.redactor.redact(&feedback.content);
+        if redacted.len() <= cap {
+            return redacted.into_owned();
+        }
+        if let Some(spill) = st.spill.as_ref().filter(|spill| spill.fits(cap)) {
+            match spill.save(&feedback.call.call_id, &redacted).await {
+                Ok(path) => {
+                    debug!(
+                        tool.call_id = %feedback.call.call_id,
+                        spill.path = %path.display(),
+                        output.bytes = redacted.len(),
+                        output.cap = cap,
+                        "tool output spilled to a file",
+                    );
+                    return spill.feedback(&redacted, cap, &path);
+                },
+                Err(e) => warn!(
+                    tool.call_id = %feedback.call.call_id,
+                    error = %e,
+                    "could not spill tool output; sending an excerpt",
+                ),
+            }
+        }
+        debug!(
+            tool.call_id = %feedback.call.call_id,
+            output.bytes = redacted.len(),
+            output.cap = cap,
+            "tool output cut to a head and tail excerpt",
+        );
+        head_tail_of(
+            &redacted,
+            Fit {
+                budget: cap,
+                head_pct: 50,
+                counted: false,
+            },
+        )
     }
 
     pub(super) fn bound_mcp_feedback(
@@ -1019,6 +1086,16 @@ impl LoopAgent {
             .ok_or_else(|| AgentError::UnregisteredTool {
                 name: tool_name.to_owned(),
             })?;
+        // The read-only file tools may also open the node's spill dir; every
+        // other handler, `Write` and `Edit` included, keeps the agent's own roots.
+        let spill_roots;
+        let roots = match &st.spill {
+            Some(spill) if handler.effect() == ToolEffect::ReadOnly && handler.requires_jail() => {
+                spill_roots = spill.read_roots(&st.req.policy.roots);
+                spill_roots.as_slice()
+            },
+            _ => st.req.policy.roots.as_slice(),
+        };
         let inv = ToolInvocation {
             run_id: st.run_id,
             node_id: st.node_id,
@@ -1026,7 +1103,7 @@ impl LoopAgent {
             depth: st.req.depth,
             state_handle: Some(StateHandle::new(st.state_buffer)),
             budget: Some(Arc::clone(&st.budget)),
-            roots: &st.req.policy.roots,
+            roots,
             domains: DomainRules {
                 allowed: &st.req.policy.allowed_domains,
                 blocked: &st.req.policy.blocked_domains,
@@ -1035,6 +1112,7 @@ impl LoopAgent {
             middleware: Some(&st.req.middleware),
             redactor: Some(&self.config.redactor),
             output_cap: Some(st.model_output_cap()),
+            spill_dir: st.spill.as_ref().map(NodeSpill::dir),
         };
         let call = ToolCall {
             handler: handler.as_ref(),

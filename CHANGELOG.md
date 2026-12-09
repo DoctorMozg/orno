@@ -13,10 +13,34 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - `on_unknown_tool: "feedback"` answers calls to tools missing from `allowed_tools` instead of failing the call. ([#64](https://github.com/DoctorMozg/orno/pull/64))
 - `max_output_corrections` sets how many corrections an `output_schema` agent gets (default 2). ([#64](https://github.com/DoctorMozg/orno/pull/64))
 - `on_iteration_limit: "wrap_up"` tells the model before its last turn to answer with what it has. ([#64](https://github.com/DoctorMozg/orno/pull/64))
+- Oversized tool output is saved to a run-scoped spill file that `Read` and `Grep` can open; the model gets its path plus a head and tail excerpt. ([#65](https://github.com/DoctorMozg/orno/pull/65))
+- Bash saves stdout and stderr to separate spill files (64 MiB each). ([#65](https://github.com/DoctorMozg/orno/pull/65))
+- Read `offset` and `limit` page through a file by lines. ([#64](https://github.com/DoctorMozg/orno/pull/64))
+- Edit `replace_all` and atomic `edits[]`. ([#65](https://github.com/DoctorMozg/orno/pull/65))
+- Write `overwrite: false`. ([#65](https://github.com/DoctorMozg/orno/pull/65))
+- Grep `before`/`after`/`context`, `output_mode`, `multiline`, `include_hidden`, `no_ignore`. ([#65](https://github.com/DoctorMozg/orno/pull/65))
+- Glob `include_dirs`, `max_results`, `include_hidden`, `no_ignore`. ([#65](https://github.com/DoctorMozg/orno/pull/65))
+- WebFetch `format: "markdown"` converts HTML bodies with `htmd` (default). ([#65](https://github.com/DoctorMozg/orno/pull/65))
+- SetState `mode: "append" | "merge"`. ([#65](https://github.com/DoctorMozg/orno/pull/65))
+- Agent `description`, shown as the `subagent.<name>` tool description. ([#65](https://github.com/DoctorMozg/orno/pull/65))
+
+### Improvements
+
+- New recoverable error kinds `invalid_input` and `unreachable`; fixable argument mistakes, WebFetch connect failures, MCP timeouts and oversized state writes no longer end the call. ([#65](https://github.com/DoctorMozg/orno/pull/65))
+- Bash keeps stderr in the excerpt when stdout is large: stderr gets up to 40% of the output cap. ([#65](https://github.com/DoctorMozg/orno/pull/65))
+- Edit reports the line of the first change and hints at CRLF or whitespace mismatches. ([#65](https://github.com/DoctorMozg/orno/pull/65))
+- Write reports `Created` or `Overwrote`. ([#65](https://github.com/DoctorMozg/orno/pull/65))
+- New files from Write and Edit get umask-derived permissions instead of 0600. ([#65](https://github.com/DoctorMozg/orno/pull/65))
+
+### Changes
+
+- Output over `max_tool_output_bytes` is cut to head and tail instead of head only. ([#65](https://github.com/DoctorMozg/orno/pull/65))
+- Edit's schema no longer requires `old_string` and `new_string`. ([#65](https://github.com/DoctorMozg/orno/pull/65))
 
 ### Breaking changes
 
 - `on_parse_error` is replaced by `max_parse_retries` (default 0): `"fail"` is `0`, `"retry_once"` is `1`. Agent request hashes change, so earlier recordings no longer replay. ([#64](https://github.com/DoctorMozg/orno/pull/64))
+- `ToolError::StateTooLarge` is removed; an oversized `SetState` write is a recoverable `invalid_input` error. ([#65](https://github.com/DoctorMozg/orno/pull/65))
 
 ## 2.3.0 - 2026-12-07
 

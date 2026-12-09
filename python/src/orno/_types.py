@@ -127,6 +127,8 @@ class AgentConfig(TypedDict):
     policy: AgentPolicy
     effort: NotRequired[AgentEffort | None]
     system: NotRequired[str | None]
+    # At most 1 KiB; the `subagent.<name>` tool description a parent model sees.
+    description: NotRequired[str | None]
     # Omitted equals []: the model gets no tools, and any tool call ends the call.
     allowed_tools: NotRequired[list[str]]
     output_schema: NotRequired[dict[str, JsonValue] | None]

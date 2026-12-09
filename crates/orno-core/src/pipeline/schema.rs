@@ -71,6 +71,11 @@ pub struct AgentConfig {
     /// Optional system prompt.
     #[serde(default)]
     pub system: Option<String>,
+    /// What this agent is for, at most 1 KiB. Shown to a parent model as
+    /// the description of the `subagent.<name>` tool; without it the
+    /// tool carries a generic delegation text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// Tool allowlist. Builtin names (`Bash`, `Read`, `Edit`, `Write`,
     /// `Grep`, `Glob`, `WebFetch`, `SetState`), `mcp.<server>.<tool>` / `mcp.<server>.*`, and
     /// `subagent.<agent-name>`. Empty list means the agent has no tools.
@@ -136,6 +141,7 @@ impl fmt::Debug for AgentConfig {
             .field("effort", &self.effort)
             .field("provider", &self.provider)
             .field("system", &self.system)
+            .field("description", &self.description)
             .field("allowed_tools", &self.allowed_tools)
             .field("output_schema", &self.output_schema)
             .field("base_url", &self.base_url)
@@ -318,6 +324,9 @@ pub const DEFAULT_OUTPUT_CORRECTIONS: u8 = 2;
 
 /// Upper bound on `max_parse_retries` and `max_output_corrections`.
 pub const MAX_RECOVERY_RETRIES: u8 = 10;
+
+/// Longest accepted agent `description`, in bytes.
+pub(crate) const MAX_AGENT_DESCRIPTION_BYTES: usize = 1024;
 
 /// Whether a refused tool call ends the agent call or goes back to the model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

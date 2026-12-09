@@ -34,6 +34,7 @@ fn agent(transport: Arc<dyn LlmTransport>, sink: Arc<InMemorySink>) -> LoopAgent
         sink,
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
+        spill: None,
         tools: vec![Arc::new(LongOutputTool::new(600))],
     })
 }

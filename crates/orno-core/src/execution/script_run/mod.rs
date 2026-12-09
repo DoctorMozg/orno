@@ -24,6 +24,7 @@ use tracing::instrument::WithSubscriber;
 
 use super::RunnerConfig;
 use crate::agent::BudgetScope;
+use crate::agent::loop_agent::spill::RunSpill;
 use crate::error::ScriptError;
 use crate::events::{
     BudgetKind, CallMetadata, Event, EventSink, NodeFailure, Redactor, RunFailure,
@@ -129,9 +130,11 @@ impl ScriptRunner {
             })
             .await;
 
+        let spill = Self::open_spill(&inputs);
         let mut driver = Driver::new(self, &inputs);
         let end = driver.drive(start, &inputs).await;
         driver.cancel_in_flight(&end.reason()).await;
+        Self::close_spill(spill).await;
         if let Some(unused) = driver.replay.as_ref().map(ReplayTape::unused)
             && unused > 0
         {
@@ -174,6 +177,39 @@ impl ScriptRunner {
             })
             .await;
         outcome
+    }
+
+    /// The run-scoped spill dir agents write oversized tool output to. A run
+    /// without agents has none, and a failure to create it only turns spilling off.
+    fn open_spill(inputs: &ScriptRunInputs) -> Option<RunSpill> {
+        if inputs.spec.agents.is_empty() {
+            return None;
+        }
+        match RunSpill::create(&std::env::temp_dir(), &inputs.run_id) {
+            Ok(spill) => {
+                tracing::debug!(spill.dir = %spill.path().display(), "run spill dir created");
+                Some(spill)
+            },
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot create the run spill dir; tool output is excerpted only");
+                None
+            },
+        }
+    }
+
+    /// Remove the spill dir once no call can write to it, before `RunFinished`.
+    async fn close_spill(spill: Option<RunSpill>) {
+        let Some(spill) = spill else { return };
+        let path = spill.path().to_path_buf();
+        match tokio::task::spawn_blocking(move || spill.close()).await {
+            Ok(Ok(())) => tracing::debug!(spill.dir = %path.display(), "run spill dir removed"),
+            Ok(Err(e)) => {
+                tracing::warn!(spill.dir = %path.display(), error = %e, "cannot remove the run spill dir");
+            },
+            Err(e) => {
+                tracing::warn!(spill.dir = %path.display(), error = %e, "spill cleanup task failed");
+            },
+        }
     }
 
     async fn finish_worktrees(
@@ -869,6 +905,8 @@ mod merge_tests;
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 mod sandbox_tests;
+#[cfg(test)]
+mod spill_tests;
 #[cfg(test)]
 mod tape_tests;
 #[cfg(test)]

@@ -11,7 +11,8 @@ use serde_json::Value;
 use tracing::instrument;
 
 use super::net_guard::{
-    DomainRules, DomainVerdict, GuardedDns, SystemResolver, is_blocked_ip, literal_ip,
+    BlockedAddresses, DomainRules, DomainVerdict, GuardedDns, SystemResolver, is_blocked_ip,
+    literal_ip,
 };
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::{RecoverableKind, ToolError};
@@ -41,6 +42,45 @@ struct WebFetchArgs {
     #[schemars(description = "Per-request timeout in seconds (1-600). Defaults to 30.")]
     #[serde(default)]
     timeout_secs: Option<u64>,
+    #[schemars(
+        description = "Body format: `markdown` (default) converts HTML pages to markdown, `raw` returns the body as served."
+    )]
+    #[serde(default)]
+    format: FetchFormat,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum FetchFormat {
+    #[default]
+    Markdown,
+    Raw,
+}
+
+/// Page chrome and non-content elements dropped from the markdown output.
+const SKIPPED_TAGS: [&str; 9] = [
+    "script", "style", "noscript", "nav", "header", "footer", "svg", "iframe", "template",
+];
+
+fn is_html(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or_default().trim();
+    essence.eq_ignore_ascii_case("text/html")
+        || essence.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
+/// Convert an HTML body to markdown, or hand it back with a note when the
+/// converter rejects it.
+fn html_to_markdown(body: &str) -> String {
+    let converter = htmd::HtmlToMarkdown::builder()
+        .skip_tags(SKIPPED_TAGS.to_vec())
+        .build();
+    match converter.convert(body) {
+        Ok(markdown) => markdown,
+        Err(err) => {
+            tracing::warn!(error = %err, "WebFetch markdown conversion failed");
+            format!("[markdown conversion failed ({err}); raw body follows]\n{body}")
+        },
+    }
 }
 
 /// List the top-level field names of a JSON-object argument bundle
@@ -227,7 +267,7 @@ impl ToolHandler for WebFetchHandler {
         "WebFetch"
     }
     fn description(&self) -> &str {
-        "HTTP GET a URL and return the response body and content-type. Up to 1 MiB."
+        "HTTP GET a URL and return the response body and content-type. HTML pages are converted to markdown unless format is `raw`. Up to 1 MiB."
     }
     fn schema(&self) -> Value {
         serde_json::to_value(schemars::schema_for!(WebFetchArgs)).expect("static schema")
@@ -242,29 +282,31 @@ impl ToolHandler for WebFetchHandler {
         // type-level mismatch. Values are omitted to avoid echoing
         // caller-supplied payloads into the log.
         let fields = arg_field_names(&args);
-        let WebFetchArgs { url, timeout_secs } =
-            serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
-                name: "WebFetch".to_string(),
-                message: format!("{e} (fields: {fields})"),
-            })?;
+        let WebFetchArgs {
+            url,
+            timeout_secs,
+            format,
+        } = serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
+            name: "WebFetch".to_string(),
+            message: format!("{e} (fields: {fields})"),
+        })?;
         Self::check_target_privacy(&url, &inv)
             .map_err(|decision| ToolError::PrivacyBlocked { decision })?;
 
         if let Some(secs) = timeout_secs
             && !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&secs)
         {
-            return Err(ToolError::InvalidArgs {
-                name: "WebFetch".to_string(),
-                message: format!(
-                    "timeout_secs must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS}"
-                ),
-            });
+            return Err(ToolError::invalid_input(
+                "WebFetch",
+                format!("timeout_secs must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS}"),
+            ));
         }
         let request_timeout = timeout_secs.map_or(self.default_timeout, Duration::from_secs);
 
-        let mut current_url = reqwest::Url::parse(&url).map_err(|e| ToolError::Invocation {
+        let mut current_url = reqwest::Url::parse(&url).map_err(|e| ToolError::Recoverable {
             name: "WebFetch".to_string(),
-            source: Box::new(e),
+            kind: RecoverableKind::Unreachable,
+            message: format!("`{url}` is not a valid URL: {e}"),
         })?;
         Self::check_url(&current_url, inv.domains)?;
 
@@ -283,11 +325,10 @@ impl ToolHandler for WebFetchHandler {
             }
 
             if hops >= MAX_REDIRECTS {
-                return Err(ToolError::Invocation {
+                return Err(ToolError::Recoverable {
                     name: "WebFetch".to_string(),
-                    source: Box::new(std::io::Error::other(format!(
-                        "too many redirects (>{MAX_REDIRECTS})"
-                    ))),
+                    kind: RecoverableKind::Unreachable,
+                    message: format!("too many redirects (>{MAX_REDIRECTS})"),
                 });
             }
 
@@ -367,7 +408,10 @@ impl ToolHandler for WebFetchHandler {
                 },
             }
         }
-        let body = String::from_utf8_lossy(&buf).into_owned();
+        let mut body = String::from_utf8_lossy(&buf).into_owned();
+        if format == FetchFormat::Markdown && is_html(&content_type) {
+            body = html_to_markdown(&body);
+        }
 
         let mut out = format!("status: {status}\ncontent-type: {content_type}\n\n{body}");
         if truncated {
@@ -377,8 +421,8 @@ impl ToolHandler for WebFetchHandler {
     }
 }
 
-/// A request timeout is something the model can retry with a longer
-/// `timeout_secs`; every other transport failure stays terminal.
+/// A timeout or an unreachable host is something the model can react to;
+/// the DNS guard's SSRF refusal and every other transport failure stay terminal.
 fn request_failure(err: reqwest::Error) -> ToolError {
     if err.is_timeout() {
         return ToolError::Recoverable {
@@ -387,10 +431,40 @@ fn request_failure(err: reqwest::Error) -> ToolError {
             message: format!("request timed out: {err}"),
         };
     }
+    if err.is_connect() && !refused_by_dns_guard(&err) {
+        return ToolError::Recoverable {
+            name: "WebFetch".to_string(),
+            kind: RecoverableKind::Unreachable,
+            message: format!("host unreachable: {}", describe_causes(&err)),
+        };
+    }
     ToolError::Invocation {
         name: "WebFetch".to_string(),
         source: Box::new(err),
     }
+}
+
+fn refused_by_dns_guard(err: &reqwest::Error) -> bool {
+    let mut cause = std::error::Error::source(err);
+    while let Some(c) = cause {
+        if c.is::<BlockedAddresses>() {
+            return true;
+        }
+        cause = c.source();
+    }
+    false
+}
+
+/// The causes on one line, without reqwest's top-level text that repeats the
+/// URL (which may carry userinfo); it also hides whether DNS, TCP or TLS failed.
+fn describe_causes(err: &reqwest::Error) -> String {
+    let mut causes = Vec::new();
+    let mut cause = std::error::Error::source(err);
+    while let Some(c) = cause {
+        causes.push(c.to_string());
+        cause = c.source();
+    }
+    causes.join(": ")
 }
 
 #[cfg(test)]
@@ -498,7 +572,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_url_returns_invocation_error() {
+    async fn invalid_url_is_recoverable_unreachable() {
         let handler = WebFetchHandler::default();
         let err = handler
             .invoke(
@@ -508,8 +582,11 @@ mod tests {
             .await
             .unwrap_err();
         match err {
-            ToolError::Invocation { name, .. } => assert_eq!(name, "WebFetch"),
-            other => panic!("expected Invocation, got {other:?}"),
+            ToolError::Recoverable { name, kind, .. } => {
+                assert_eq!(name, "WebFetch");
+                assert_eq!(kind, RecoverableKind::Unreachable);
+            },
+            other => panic!("expected Recoverable, got {other:?}"),
         }
     }
 
@@ -518,7 +595,7 @@ mod tests {
     #[case::above_max(601)]
     #[case::u64_max(u64::MAX)]
     #[tokio::test]
-    async fn timeout_secs_out_of_range_is_invalid_args(#[case] timeout_secs: u64) {
+    async fn timeout_secs_out_of_range_is_invalid_input(#[case] timeout_secs: u64) {
         // Port 9 on loopback refuses fast, so a missing range check fails
         // with a transport error rather than hanging.
         let err = loopback_handler()
@@ -529,12 +606,110 @@ mod tests {
             .await
             .expect_err("out-of-range timeout must be rejected");
         match err {
-            ToolError::InvalidArgs { name, message } => {
+            ToolError::Recoverable {
+                name,
+                kind: RecoverableKind::InvalidInput,
+                message,
+            } => {
                 assert_eq!(name, "WebFetch");
                 assert!(message.contains("between 1 and 600"), "got: {message}");
             },
-            other => panic!("expected InvalidArgs, got {other:?}"),
+            other => panic!("expected Recoverable InvalidInput, got {other:?}"),
         }
+    }
+
+    const FIXTURE_HTML: &str = "<html><head><style>.x{color:red}</style>\
+        <script>var secret_js = 1;</script></head><body><nav>menu-chrome</nav>\
+        <h1>Page Title</h1><p>See <a href=\"https://example.com/doc\">the docs</a>.</p>\
+        <footer>footer-chrome</footer></body></html>";
+
+    async fn fetch_served(
+        content_type: &str,
+        body: &str,
+        extra: Value,
+    ) -> Result<String, ToolError> {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(body.as_bytes().to_vec(), content_type),
+            )
+            .mount(&server)
+            .await;
+        let mut args = json!({ "url": format!("http://page.test:{}/", server.address().port()) });
+        args.as_object_mut()
+            .expect("object")
+            .extend(extra.as_object().expect("object").clone());
+        loopback_handler()
+            .invoke(ToolInvocation::for_test("call-format"), args)
+            .await
+    }
+
+    #[tokio::test]
+    async fn html_is_converted_to_markdown_by_default() {
+        let out = fetch_served("text/html; charset=utf-8", FIXTURE_HTML, json!({}))
+            .await
+            .expect("fetch succeeds");
+        assert!(
+            out.contains("content-type: text/html; charset=utf-8"),
+            "{out}"
+        );
+        assert!(out.contains("# Page Title"), "{out}");
+        assert!(out.contains("[the docs](https://example.com/doc)"), "{out}");
+        for dropped in [
+            "secret_js",
+            "color:red",
+            "menu-chrome",
+            "footer-chrome",
+            "<h1>",
+        ] {
+            assert!(!out.contains(dropped), "`{dropped}` survived: {out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_format_returns_the_body_unchanged() {
+        let out = fetch_served("text/html", FIXTURE_HTML, json!({ "format": "raw" }))
+            .await
+            .expect("fetch succeeds");
+        assert!(out.ends_with(FIXTURE_HTML), "{out}");
+    }
+
+    #[rstest]
+    #[case::json("application/json", "{\"a\":\"<h1>x</h1>\"}")]
+    #[case::plain("text/plain", "<h1>not html</h1>")]
+    #[tokio::test]
+    async fn non_html_content_is_not_converted(#[case] content_type: &str, #[case] body: &str) {
+        let out = fetch_served(content_type, body, json!({}))
+            .await
+            .expect("fetch succeeds");
+        assert!(out.ends_with(body), "{out}");
+    }
+
+    #[tokio::test]
+    async fn unknown_format_is_invalid_args() {
+        let err = WebFetchHandler::default()
+            .invoke(
+                ToolInvocation::for_test("call-format"),
+                json!({ "url": "https://example.com", "format": "pdf" }),
+            )
+            .await
+            .expect_err("unknown format must be rejected");
+        assert!(
+            matches!(err, ToolError::InvalidArgs { ref message, .. } if message.contains("format")),
+            "got {err:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::html("text/html", true)]
+    #[case::html_charset("Text/HTML; charset=utf-8", true)]
+    #[case::xhtml("application/xhtml+xml", true)]
+    #[case::json("application/json", false)]
+    #[case::unknown("unknown", false)]
+    fn is_html_matches_html_media_types(#[case] content_type: &str, #[case] expected: bool) {
+        assert_eq!(is_html(content_type), expected);
     }
 
     #[rstest]
@@ -550,7 +725,13 @@ mod tests {
             .await
             .expect_err("a malformed URL still fails");
         assert!(
-            matches!(err, ToolError::Invocation { .. }),
+            matches!(
+                err,
+                ToolError::Recoverable {
+                    kind: RecoverableKind::Unreachable,
+                    ..
+                }
+            ),
             "a boundary timeout must pass validation and fail on the URL, got {err:?}",
         );
     }
@@ -872,6 +1053,7 @@ mod tests {
             sink,
             redactor: Arc::new(Redactor::default()),
             body_excerpt_max_bytes: 2048,
+            spill: None,
             tools: vec![Arc::new(loopback_handler())],
         })
         .with_resolver(Arc::new(FixedResolver(IpAddr::from([93, 184, 216, 34]))));
@@ -1163,10 +1345,72 @@ mod tests {
             .await
             .expect_err("a redirect loop must not return Ok");
 
-        let msg = failure_message(err);
-        assert!(msg.contains("too many redirects"), "got: {msg}");
+        match err {
+            ToolError::Recoverable { kind, message, .. } => {
+                assert_eq!(kind, RecoverableKind::Unreachable);
+                assert!(message.contains("too many redirects"), "got: {message}");
+            },
+            other => panic!("expected Recoverable, got {other:?}"),
+        }
         let requests = server.received_requests().await.expect("recording is on");
         assert_eq!(requests.len(), MAX_REDIRECTS + 1);
+    }
+
+    #[tokio::test]
+    async fn connection_refused_is_recoverable_unreachable() {
+        // Bind then drop to get a port nothing listens on.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let url = format!("http://refused.test:{port}/");
+
+        let err = loopback_handler()
+            .invoke(
+                ToolInvocation::for_test("call-refused"),
+                json!({ "url": url }),
+            )
+            .await
+            .expect_err("nothing listens on the port");
+
+        assert!(
+            matches!(
+                err,
+                ToolError::Recoverable {
+                    kind: RecoverableKind::Unreachable,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dns_failure_is_recoverable_unreachable() {
+        #[derive(Debug)]
+        struct NoSuchHost;
+        #[async_trait]
+        impl HostResolver for NoSuchHost {
+            async fn resolve(&self, _host: &str) -> std::io::Result<Vec<IpAddr>> {
+                Err(std::io::Error::other("no such host"))
+            }
+        }
+
+        let err = WebFetchHandler::for_test(Arc::new(NoSuchHost))
+            .invoke(
+                ToolInvocation::for_test("call-dns"),
+                json!({ "url": "http://nowhere.test/" }),
+            )
+            .await
+            .expect_err("DNS failure must not return Ok");
+
+        match err {
+            ToolError::Recoverable { kind, message, .. } => {
+                assert_eq!(kind, RecoverableKind::Unreachable);
+                assert!(message.contains("no such host"), "{message}");
+            },
+            other => panic!("expected Recoverable, got {other:?}"),
+        }
     }
 
     #[tokio::test]
