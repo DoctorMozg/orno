@@ -6,17 +6,28 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, instrument};
 
-use super::fs_util::{atomic_write, run_blocking};
+use super::fs_util::{Overwrite, WriteOutcome, atomic_write, run_blocking};
 use super::{ToolEffect, ToolHandler, ToolInvocation, jail_mutation_target};
 use crate::error::ToolError;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct WriteArgs {
-    #[schemars(description = "File path to write.")]
+    #[schemars(
+        description = "File path to write. A relative path resolves against the first root; an absolute path must be inside a root."
+    )]
     path: String,
     #[schemars(description = "Content to write.")]
     content: String,
+    #[schemars(
+        description = "When false, fail if the file already exists instead of replacing it. Defaults to true."
+    )]
+    #[serde(default = "default_overwrite")]
+    overwrite: bool,
+}
+
+fn default_overwrite() -> bool {
+    true
 }
 
 #[derive(Debug, Default, Clone)]
@@ -28,7 +39,7 @@ impl ToolHandler for WriteHandler {
         "Write"
     }
     fn description(&self) -> &str {
-        "Write content to a file at the given path, overwriting if it exists."
+        "Write content to a file at the given path, creating parent directories. Overwrites an existing file unless overwrite is false."
     }
     fn schema(&self) -> Value {
         serde_json::to_value(schemars::schema_for!(WriteArgs)).expect("static schema")
@@ -43,22 +54,34 @@ impl ToolHandler for WriteHandler {
 
     #[instrument(skip(self, args), fields(tool.name = "Write", tool.call_id = %inv.call_id))]
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
-        let WriteArgs { path, content } =
-            serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
-                name: "Write".to_string(),
-                message: e.to_string(),
-            })?;
+        let WriteArgs {
+            path,
+            content,
+            overwrite,
+        } = serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs {
+            name: "Write".to_string(),
+            message: e.to_string(),
+        })?;
+        let mode = if overwrite {
+            Overwrite::Allow
+        } else {
+            Overwrite::Refuse
+        };
 
         // Parent directory creation is also an effect of the checked target.
         let target = jail_mutation_target(&inv, &path).await?;
         let target_name = target.display().to_string();
         let bytes = content.len();
-        run_blocking("Write", move || {
-            atomic_write("Write", &target, content.as_bytes())
+        let outcome = run_blocking("Write", move || {
+            atomic_write("Write", &target, content.as_bytes(), mode)
         })
         .await?;
-        debug!(file.path = %target_name, file.bytes = bytes, call_id = %inv.call_id, "wrote file");
-        Ok(format!("Wrote {bytes} bytes to {target_name}"))
+        let verb = match outcome {
+            WriteOutcome::Created => "Created",
+            WriteOutcome::Overwrote => "Overwrote",
+        };
+        debug!(file.path = %target_name, file.bytes = bytes, call_id = %inv.call_id, file.outcome = verb, "wrote file");
+        Ok(format!("{verb} {target_name} ({bytes} bytes)"))
     }
 }
 
@@ -305,5 +328,124 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&inside).unwrap(), "ok");
         assert!(matches!(err, ToolError::Denied { .. }), "got {err:?}");
         assert!(!escaped.exists());
+    }
+
+    #[tokio::test]
+    async fn result_distinguishes_created_from_overwrote() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let roots = vec![tmp.path().to_path_buf()];
+        let write = |content: &'static str| {
+            WriteHandler.invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": "out.txt", "content": content }),
+            )
+        };
+
+        let first = write("one").await.expect("create");
+        let second = write("three").await.expect("overwrite");
+
+        assert!(
+            first.starts_with("Created ") && first.ends_with("(3 bytes)"),
+            "{first}"
+        );
+        assert!(
+            second.starts_with("Overwrote ") && second.ends_with("(5 bytes)"),
+            "{second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn overwrite_false_creates_a_missing_file() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let roots = vec![tmp.path().to_path_buf()];
+
+        let result = WriteHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": "new.txt", "content": "hi", "overwrite": false }),
+            )
+            .await
+            .expect("create succeeds");
+
+        assert!(result.starts_with("Created "), "{result}");
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("new.txt")).unwrap(),
+            "hi"
+        );
+    }
+
+    #[tokio::test]
+    async fn overwrite_false_refuses_an_existing_file_and_leaves_it_untouched() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let path = tmp.path().join("keep.txt");
+        std::fs::write(&path, "original").expect("seed");
+        let roots = vec![tmp.path().to_path_buf()];
+
+        let err = WriteHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": "keep.txt", "content": "clobber", "overwrite": false }),
+            )
+            .await
+            .expect_err("existing target must be refused");
+
+        assert!(
+            matches!(
+                err,
+                ToolError::Recoverable {
+                    kind: crate::error::RecoverableKind::InvalidInput,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        let leftovers = std::fs::read_dir(tmp.path()).unwrap().count();
+        assert_eq!(leftovers, 1, "temp file must be cleaned up");
+    }
+
+    #[test]
+    fn schema_documents_overwrite_and_path_resolution() {
+        let schema = WriteHandler.schema();
+        let properties = &schema["properties"];
+
+        assert!(properties["overwrite"].is_object(), "{schema}");
+        let required = schema["required"].as_array().unwrap();
+        assert!(!required.iter().any(|v| v == "overwrite"));
+        assert!(
+            properties["path"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("first root")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn new_file_mode_follows_the_process_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let status = std::fs::read_to_string("/proc/self/status").expect("proc status");
+        let umask = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Umask:"))
+            .map(|v| u32::from_str_radix(v.trim(), 8).expect("octal umask"))
+            .expect("Umask line");
+        let tmp = TempDir::new().expect("create tempdir");
+        let roots = vec![tmp.path().to_path_buf()];
+
+        WriteHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": "fresh.txt", "content": "x" }),
+            )
+            .await
+            .expect("write succeeds");
+
+        let mode = std::fs::metadata(tmp.path().join("fresh.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o666 & !umask);
     }
 }

@@ -67,10 +67,31 @@ where
         })?
 }
 
-/// Stage `content` in a sibling temp file and rename it onto `target`, so
+/// Whether `atomic_write` may replace a file already at the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Overwrite {
+    Allow,
+    Refuse,
+}
+
+/// What `atomic_write` did to the target path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WriteOutcome {
+    Created,
+    Overwrote,
+}
+
+/// Stage `content` in a sibling temp file and move it onto `target`, so
 /// readers never see a half-written file. Creates missing parent
-/// directories and keeps the permissions of an existing target.
-pub(super) fn atomic_write(name: &str, target: &Path, content: &[u8]) -> Result<(), ToolError> {
+/// directories. An existing target keeps its permissions; a new file gets
+/// the umask-derived default. With `Overwrite::Refuse` the move fails
+/// instead of replacing, atomically, so a concurrent creator is not clobbered.
+pub(super) fn atomic_write(
+    name: &str,
+    target: &Path,
+    content: &[u8],
+    overwrite: Overwrite,
+) -> Result<WriteOutcome, ToolError> {
     let invocation = |e: std::io::Error| ToolError::Invocation {
         name: name.to_string(),
         source: Box::new(e),
@@ -80,17 +101,49 @@ pub(super) fn atomic_write(name: &str, target: &Path, content: &[u8]) -> Result<
     if let Some(parent) = parent {
         std::fs::create_dir_all(parent).map_err(invocation)?;
     }
-    let mut temp = tempfile::NamedTempFile::new_in(parent.unwrap_or_else(|| Path::new(".")))
+    let mut builder = tempfile::Builder::new();
+    // The temp file would otherwise be 0600. 0666 is cut down by the umask
+    // at creation, which gives a new file the mode `touch` would.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut temp = builder
+        .tempfile_in(parent.unwrap_or_else(|| Path::new(".")))
         .map_err(invocation)?;
     temp.as_file_mut().write_all(content).map_err(invocation)?;
-    // NamedTempFile is created 0600; without this an edit would silently
-    // strip the executable bit from a 0755 script.
-    if let Ok(meta) = std::fs::metadata(target) {
+
+    let existing = std::fs::metadata(target).ok();
+    // Without this an edit would silently strip the executable bit from a
+    // 0755 script.
+    if let Some(meta) = &existing {
         temp.as_file()
             .set_permissions(meta.permissions())
             .map_err(invocation)?;
     }
     temp.as_file().sync_all().map_err(invocation)?;
-    temp.persist(target).map_err(|e| invocation(e.error))?;
-    Ok(())
+
+    match overwrite {
+        Overwrite::Allow => {
+            temp.persist(target).map_err(|e| invocation(e.error))?;
+        },
+        Overwrite::Refuse => {
+            temp.persist_noclobber(target).map_err(|e| {
+                if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+                    ToolError::invalid_input(
+                        name,
+                        format!("{} already exists and overwrite is false", target.display()),
+                    )
+                } else {
+                    invocation(e.error)
+                }
+            })?;
+        },
+    }
+    Ok(if existing.is_some() {
+        WriteOutcome::Overwrote
+    } else {
+        WriteOutcome::Created
+    })
 }
