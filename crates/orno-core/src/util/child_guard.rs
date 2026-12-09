@@ -19,6 +19,8 @@ use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tracing::warn;
 
+use super::spill::{SpilledStream, StreamTee};
+
 /// Pipe drain buffer size. Fits a typical pipe buffer (64 KiB on Linux,
 /// 16 KiB on macOS) so the child rarely blocks waiting for the reader.
 const READ_CHUNK_BYTES: usize = 16 * 1024;
@@ -46,6 +48,8 @@ pub(crate) struct StreamCapture {
     pub reached_eof: bool,
     /// End of the initial run of complete lines accepted by the opt-in classifier.
     pub verified_line_prefix_end: Option<usize>,
+    /// The full stream on disk, when a [`StreamTee`] was attached and its copy held.
+    pub spilled: Option<SpilledStream>,
 }
 
 impl StreamCapture {
@@ -94,6 +98,13 @@ pub(crate) struct CaptureOptions {
     pub stderr_line_classifier: Option<fn(&str) -> bool>,
     /// Give readers a chance to establish their EOF before forced cleanup.
     pub require_natural_eof: bool,
+}
+
+/// Files that receive a copy of each output stream as it is read.
+#[derive(Default)]
+pub(crate) struct StreamTees {
+    pub stdout: Option<StreamTee>,
+    pub stderr: Option<StreamTee>,
 }
 
 /// Owns a spawned child and its I/O tasks; see the module docs.
@@ -167,10 +178,22 @@ impl ChildGuard {
 
     /// Keep the legacy prefix, plus any requested tail and per-pipe EOF evidence.
     pub(crate) async fn run_with_capture(
+        self,
+        cap: usize,
+        limit: Option<Duration>,
+        options: CaptureOptions,
+    ) -> std::io::Result<Finished<StreamCapture>> {
+        self.run_with_tees(cap, limit, options, StreamTees::default())
+            .await
+    }
+
+    /// [`Self::run_with_capture`], also copying each stream into its tee.
+    pub(crate) async fn run_with_tees(
         mut self,
         cap: usize,
         limit: Option<Duration>,
         options: CaptureOptions,
+        tees: StreamTees,
     ) -> std::io::Result<Finished<StreamCapture>> {
         let (state_tx, state_rx) = watch::channel(PipeState::default());
 
@@ -191,17 +214,20 @@ impl ChildGuard {
         let stderr = self.child.stderr.take().expect("stderr was piped");
         let stdout_task = tokio::spawn(read_with_capture(
             stdout,
-            cap,
-            options.tail_cap,
+            ReaderSpec {
+                tee: tees.stdout,
+                ..ReaderSpec::new(cap, options.tail_cap)
+            },
             state_rx.clone(),
-            None,
         ));
         let stderr_task = tokio::spawn(read_with_capture(
             stderr,
-            cap,
-            options.tail_cap,
+            ReaderSpec {
+                line_classifier: options.stderr_line_classifier,
+                tee: tees.stderr,
+                ..ReaderSpec::new(cap, options.tail_cap)
+            },
             state_rx,
-            options.stderr_line_classifier,
         ));
         self.tasks.push(stdout_task.abort_handle());
         self.tasks.push(stderr_task.abort_handle());
@@ -378,19 +404,43 @@ impl VerifiedLinePrefix {
     }
 }
 
-/// Stream `pipe` into a buffer capped at `cap` bytes, counting the rest.
+/// What one pipe reader keeps: a prefix of `cap` bytes, the last `tail_cap`
+/// bytes, and optionally a copy of everything in a file.
+struct ReaderSpec {
+    cap: usize,
+    tail_cap: usize,
+    line_classifier: Option<fn(&str) -> bool>,
+    tee: Option<StreamTee>,
+}
+
+impl ReaderSpec {
+    fn new(cap: usize, tail_cap: usize) -> Self {
+        Self {
+            cap,
+            tail_cap,
+            line_classifier: None,
+            tee: None,
+        }
+    }
+}
+
+/// Stream `pipe` into a buffer capped at `spec.cap` bytes, counting the rest.
 /// Overflow is drained so the child never blocks on a full pipe. Stops
 /// early, returning what it has, if the drain grace period expires.
 async fn read_with_capture<R>(
     mut pipe: R,
-    cap: usize,
-    tail_cap: usize,
+    spec: ReaderSpec,
     mut state: watch::Receiver<PipeState>,
-    line_classifier: Option<fn(&str) -> bool>,
 ) -> std::io::Result<StreamCapture>
 where
     R: AsyncReadExt + Unpin + Send,
 {
+    let ReaderSpec {
+        cap,
+        tail_cap,
+        line_classifier,
+        mut tee,
+    } = spec;
     let mut bytes: Vec<u8> = Vec::with_capacity(cap.min(READ_CHUNK_BYTES));
     let mut tail = VecDeque::new();
     let mut total: usize = 0;
@@ -414,6 +464,9 @@ where
             verified.observe(&scratch[..n]);
         }
         total += n;
+        if let Some(tee) = &mut tee {
+            tee.write(&scratch[..n]).await;
+        }
         let take = cap.saturating_sub(bytes.len()).min(n);
         bytes.extend_from_slice(&scratch[..take]);
         if tail_cap > 0 {
@@ -424,8 +477,25 @@ where
         }
     };
 
+    let tail = trim_capture(&mut bytes, cap, tail, total);
+    let spilled = match tee {
+        Some(tee) => tee.finish().await,
+        None => None,
+    };
+    Ok(StreamCapture {
+        prefix: Capture { bytes, total },
+        tail,
+        reached_eof,
+        verified_line_prefix_end: verified.map(|prefix| prefix.end),
+        spilled,
+    })
+}
+
+/// Cut the prefix back to a character boundary and drop from the retained
+/// tail what the prefix already holds, so the two never overlap or split a character.
+fn trim_capture(bytes: &mut Vec<u8>, cap: usize, mut tail: VecDeque<u8>, total: usize) -> Vec<u8> {
     if bytes.len() == cap {
-        bytes.truncate(utf8_safe_len(&bytes));
+        bytes.truncate(utf8_safe_len(bytes));
     }
     let tail_start = total - tail.len();
     let overlap = bytes.len().saturating_sub(tail_start);
@@ -439,18 +509,13 @@ where
             .count();
         tail.drain(..continuation);
     }
-    Ok(StreamCapture {
-        prefix: Capture { bytes, total },
-        tail: tail.into(),
-        reached_eof,
-        verified_line_prefix_end: verified.map(|prefix| prefix.end),
-    })
+    tail.into()
 }
 
 /// Length of `buf` with a trailing, cut-off multi-byte sequence removed.
 /// Looks at most four bytes back, so a stream of stray continuation bytes
 /// is left alone rather than eaten.
-fn utf8_safe_len(buf: &[u8]) -> usize {
+pub(super) fn utf8_safe_len(buf: &[u8]) -> usize {
     let n = buf.len();
     for back in 1..=n.min(4) {
         let byte = buf[n - back];
@@ -511,7 +576,7 @@ mod tests {
 
     async fn capture(input: &[u8], cap: usize) -> Capture {
         let (_tx, rx) = watch::channel(PipeState::default());
-        read_with_capture(input, cap, 0, rx, None)
+        read_with_capture(input, ReaderSpec::new(cap, 0), rx)
             .await
             .expect("read succeeds")
             .prefix
@@ -608,7 +673,7 @@ mod tests {
     #[tokio::test]
     async fn retained_tail_starts_at_utf8_boundary_and_tracks_gap() {
         let (_tx, rx) = watch::channel(PipeState::default());
-        let stream = read_with_capture("aé😀€z".as_bytes(), 2, 3, rx, None)
+        let stream = read_with_capture("aé😀€z".as_bytes(), ReaderSpec::new(2, 3), rx)
             .await
             .unwrap();
         assert_eq!(stream.prefix.bytes, b"a");
@@ -686,7 +751,9 @@ mod tests {
             stop: true,
             ..PipeState::default()
         });
-        let stream = read_with_capture(reader, 16, 0, rx, None).await.unwrap();
+        let stream = read_with_capture(reader, ReaderSpec::new(16, 0), rx)
+            .await
+            .unwrap();
         assert_eq!(stream.prefix.bytes, b"prefix");
         assert_eq!(stream.prefix.total, 6);
         assert_eq!(stream.gap(), 6..6);
@@ -736,12 +803,10 @@ mod tests {
         let (state_tx, state_rx) = watch::channel(PipeState::default());
         let stdout_task = tokio::spawn(read_with_capture(
             b"complete".as_slice(),
-            16,
-            0,
+            ReaderSpec::new(16, 0),
             state_rx.clone(),
-            None,
         ));
-        let stderr_task = tokio::spawn(read_with_capture(reader, 16, 0, state_rx, None));
+        let stderr_task = tokio::spawn(read_with_capture(reader, ReaderSpec::new(16, 0), state_rx));
         // The synthetic writer survives group cleanup and forces the drain timeout.
         let (_, (stdout, stderr)) = guard
             .wait_and_drain(None, false, &state_tx, async {

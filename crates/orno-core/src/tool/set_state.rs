@@ -242,6 +242,7 @@ mod tests {
             middleware: None,
             redactor: None,
             output_cap: None,
+            spill_dir: None,
         }
     }
 

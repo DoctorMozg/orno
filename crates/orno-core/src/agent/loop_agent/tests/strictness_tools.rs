@@ -46,6 +46,7 @@ async fn model_calling_unknown_tool_terminates_with_unknown_tool_called() {
         sink,
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
+        spill: None,
         tools: vec![tool],
     });
 
@@ -81,6 +82,7 @@ async fn tool_dispatch_success_feeds_result_to_next_llm_turn() {
         sink,
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
+        spill: None,
         tools: vec![tool],
     });
 
@@ -123,6 +125,7 @@ async fn dotted_tool_name_translates_to_underscore_on_wire_and_back() {
         sink: sink.clone(),
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
+        spill: None,
         tools: vec![dotted],
     });
 
@@ -182,6 +185,7 @@ async fn set_state_call_surfaces_in_agent_output_state() {
         sink,
         redactor,
         body_excerpt_max_bytes: 2048,
+        spill: None,
         tools: vec![state_tool],
     });
 
@@ -218,6 +222,7 @@ async fn colliding_wire_names_are_invalid_policy() {
         sink: Arc::new(InMemorySink::new()),
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
+        spill: None,
         tools: vec![tool("a.b"), tool("a_b")],
     });
     let mut req = request();
@@ -239,6 +244,7 @@ fn search_agent(transport: ScriptedTransport) -> LoopAgent {
         sink: Arc::new(InMemorySink::new()),
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
+        spill: None,
         tools: vec![
             Arc::new(crate::tool::ReadHandler),
             Arc::new(crate::tool::GrepHandler),

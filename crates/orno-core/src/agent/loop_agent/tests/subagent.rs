@@ -32,6 +32,7 @@ async fn subagent_depth_gate_denies_when_child_depth_exceeds_max_and_emits_event
         sink: sink.clone(),
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
+        spill: None,
         tools: vec![dotted],
     });
 
@@ -200,6 +201,7 @@ async fn parent_token_budget_covers_subagent_spend() {
             sink: event_sink,
             redactor: Arc::new(Redactor::default()),
             body_excerpt_max_bytes: 256,
+            spill: None,
             tools: vec![subagent],
         })
     });
@@ -317,6 +319,7 @@ async fn parent_token_budget_breach_on_subagent_overrun() {
             sink: event_sink,
             redactor: Arc::new(Redactor::default()),
             body_excerpt_max_bytes: 256,
+            spill: None,
             tools: vec![subagent],
         })
     });
@@ -360,6 +363,7 @@ async fn unlisted_subagent_call_terminates_with_unknown_tool(#[case] called: &st
         sink: Arc::new(InMemorySink::new()),
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
+        spill: None,
         tools: vec![Arc::new(DottedEchoTool)],
     });
 
@@ -429,6 +433,7 @@ pub(super) fn agent_with_subagents(
             sink,
             redactor: Arc::new(Redactor::default()),
             body_excerpt_max_bytes: 256,
+            spill: None,
             tools,
         })
     })

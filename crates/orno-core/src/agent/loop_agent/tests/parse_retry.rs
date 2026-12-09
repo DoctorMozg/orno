@@ -64,6 +64,7 @@ async fn one_parse_retry_feeds_invalid_args_back_as_tool_result() {
         sink,
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
+        spill: None,
         tools: vec![tool],
     });
 
@@ -112,6 +113,7 @@ async fn one_parse_retry_second_parse_error_on_same_call_id_terminates_with_pars
         sink,
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
+        spill: None,
         tools: vec![tool],
     });
 
@@ -176,6 +178,7 @@ async fn zero_parse_retries_terminates_on_first_invalid_args() {
         sink,
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
+        spill: None,
         tools: vec![tool],
     });
 
@@ -211,6 +214,7 @@ async fn parse_retries_are_spent_per_run_across_turns(#[case] retries: u8) {
         sink: Arc::new(InMemorySink::new()),
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
+        spill: None,
         tools: vec![Arc::new(AlwaysInvalid)],
     });
 

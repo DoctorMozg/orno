@@ -77,6 +77,7 @@ pub(super) fn agent_with_tools(
         sink,
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
+        spill: None,
         tools,
     })
 }

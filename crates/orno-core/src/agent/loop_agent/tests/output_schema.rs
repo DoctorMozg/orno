@@ -366,6 +366,7 @@ async fn subagent_with_schema_hands_the_parent_the_json_string() {
             sink: event_sink,
             redactor: Arc::new(Redactor::default()),
             body_excerpt_max_bytes: 256,
+            spill: None,
             tools: vec![child],
         })
     });
@@ -518,6 +519,7 @@ async fn run_tree(
             sink,
             redactor: Arc::new(Redactor::default()),
             body_excerpt_max_bytes: 256,
+            spill: None,
             tools: vec![child, echo],
         })
     });

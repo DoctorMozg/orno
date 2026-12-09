@@ -303,6 +303,7 @@ fn test_agent_executor(
             sink: Arc::clone(sink),
             redactor: Arc::new(Redactor::default()),
             body_excerpt_max_bytes: 2048,
+            spill: None,
             tools,
         })
     });

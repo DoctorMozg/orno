@@ -60,6 +60,7 @@ async fn iteration_limit_exceeded_when_model_keeps_calling_tools() {
         sink,
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
+        spill: None,
         tools: vec![tool],
     });
 

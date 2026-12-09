@@ -22,7 +22,13 @@ use crate::events::{Redactor, ToolDenialCode, truncate_excerpt};
 use crate::middleware::command::{self, CapturedOutput, CommandIdentity, Termination};
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 use crate::sandbox::Bwrap;
-use crate::util::child_guard::{CaptureOptions, ChildGuard, Collected, Finished, StreamCapture};
+use crate::util::child_guard::{
+    CaptureOptions, ChildGuard, Collected, Finished, StreamCapture, StreamTees,
+};
+use crate::util::spill::{
+    Fit, Parts, SpilledStream, StreamTee, create_private, create_unique, head_tail, head_tail_of,
+    safe_component,
+};
 
 /// Default `timeout_secs` when the caller omits the field.
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
@@ -44,7 +50,21 @@ const MAX_TIMEOUT_SECS: u64 = 600;
 /// pipeline configures `max_tool_output_bytes`; this constant only
 /// bounds the bytes the handler holds in memory.
 const MAX_OUTPUT_BYTES_PER_STREAM: usize = 256 * 1024;
-const PROJECTION_TAIL_BYTES_PER_STREAM: usize = 32 * 1024;
+
+/// Bytes kept from the end of each stream beside the prefix, so the model sees
+/// how a command finished (a stack trace, a summary line) however much it printed.
+const TAIL_BYTES_PER_STREAM: usize = 32 * 1024;
+
+/// Bytes of one stream saved to its file. Past it the pipe is still drained,
+/// the file ends with a truncation line, and the model is told.
+const STREAM_FILE_CAP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Share of the model cap stderr is guaranteed when both streams are long,
+/// so a build log on stdout cannot crowd out the error.
+const STDERR_SHARE_PCT: usize = 40;
+
+/// Room kept free in a timeout message for the loop's `error: ` prefix.
+const TIMEOUT_PREFIX_RESERVE: usize = 64;
 
 /// Allowlist of environment variables the spawned shell inherits.
 /// Everything outside this list is dropped via `Command::env_clear`
@@ -131,7 +151,12 @@ impl ToolHandler for BashHandler {
         "Bash"
     }
     fn description(&self) -> &str {
-        "Run a shell command via /bin/sh -c and return stdout and stderr."
+        "Run a shell command with /bin/sh -c. The result starts with `exit_code` and holds stdout and stderr. \
+         Output over the size limit keeps its start and its end, and when the full streams were \
+         saved their file paths follow: page a file with Read offset/limit or search it with Grep. \
+         A command is killed after `timeout_secs` (1 to 600, default 60). It runs with a minimal \
+         environment: only PATH, HOME, USER, TMPDIR, LANG, LC_ALL and TERM are passed, so API keys \
+         and other host secrets are not visible. Prefer Read, Grep and Edit over cat, grep and sed."
     }
     fn schema(&self) -> Value {
         serde_json::to_value(schemars::schema_for!(BashArgs)).expect("static schema")
@@ -141,7 +166,12 @@ impl ToolHandler for BashHandler {
     }
 
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
-        self.invoke_captured(inv, args, false)
+        // Stream files only serve a model that sees the capped rendering.
+        let inv = ToolInvocation {
+            spill_dir: None,
+            ..inv
+        };
+        self.invoke_captured(inv, args, Evidence::default())
             .await?
             .render_fallback()
     }
@@ -152,13 +182,32 @@ impl ToolHandler for BashHandler {
         args: Value,
         model_cap: usize,
     ) -> Result<String, ToolError> {
-        let enable_projection = inv
+        let projection = inv
             .middleware
             .is_some_and(|policy| policy.command_filter.is_some());
-        self.invoke_captured(inv, args, enable_projection)
-            .await?
-            .render_for_model(model_cap)
+        let capture = self
+            .invoke_captured(
+                inv,
+                args,
+                Evidence {
+                    projection,
+                    tail: true,
+                },
+            )
+            .await?;
+        let rendered = capture.render_for_model(model_cap);
+        capture.discard_unmentioned_files(&rendered).await;
+        rendered
     }
+}
+
+/// What a call keeps of its streams beyond the prefix.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Evidence {
+    /// Identify the command so a known one gets a diagnostic projection.
+    pub projection: bool,
+    /// Keep the end of each stream, for the model-facing excerpt.
+    pub tail: bool,
 }
 
 impl BashHandler {
@@ -169,11 +218,11 @@ impl BashHandler {
         &self,
         inv: ToolInvocation<'_>,
         args: Value,
-        enable_projection: bool,
+        evidence: Evidence,
     ) -> Result<BashCapture, ToolError> {
         #[cfg(not(unix))]
         {
-            let _ = (inv, args, enable_projection);
+            let _ = (inv, args, evidence);
             return Err(ToolError::NotImplemented {
                 name: "Bash".to_string(),
                 feature: "requires Unix /bin/sh — not available on Windows".to_string(),
@@ -209,18 +258,7 @@ impl BashHandler {
             check_bash_identity(&inv, &path.to_string_lossy())?;
         }
         let mut cmd = self.command(&inv, &command, workdir.as_deref())?;
-        // Drop every host environment variable, then re-export only the
-        // entries on the safe allowlist. Without this the spawned shell
-        // would inherit provider API keys (`OPENAI_API_KEY`, etc.) and
-        // any other secrets the orno process was launched with — a
-        // prompt-injected command could exfiltrate them with a single
-        // `env` or `curl`.
-        cmd.env_clear();
-        for name in SAFE_ENV_VARS {
-            if let Ok(val) = std::env::var(name) {
-                cmd.env(name, val);
-            }
-        }
+        scrub_env(&mut cmd);
 
         debug!(
             timeout_secs,
@@ -228,15 +266,56 @@ impl BashHandler {
             "invoking shell command",
         );
 
-        let identity = enable_projection
+        let identity = evidence
+            .projection
             .then(|| CommandIdentity::identify(&command))
             .flatten();
-        let mut captured =
-            capture_command(&mut cmd, timeout_secs, identity, inv.pii_policy().is_some()).await?;
+        let spec = CaptureSpec {
+            timeout_secs,
+            identity,
+            require_natural_eof: inv.pii_policy().is_some(),
+            keep_tail: evidence.tail,
+            tees: StreamTees::default(),
+        };
+        let mut captured = capture_with_files(&mut cmd, &inv, spec).await?;
         captured.protect_streams(&inv)?;
         captured.trace_completion();
         Ok(captured)
     }
+}
+
+/// Drop every host environment variable, then re-export only the entries on
+/// the safe allowlist. Without this the spawned shell would inherit provider
+/// API keys (`OPENAI_API_KEY`, etc.) and any other secrets the orno process
+/// was launched with — a prompt-injected command could exfiltrate them with a
+/// single `env` or `curl`.
+fn scrub_env(cmd: &mut Command) {
+    cmd.env_clear();
+    for name in SAFE_ENV_VARS {
+        if let Ok(val) = std::env::var(name) {
+            cmd.env(name, val);
+        }
+    }
+}
+
+/// [`capture_command`] with stream files when the node can spill; the files
+/// of a command that never ran are removed.
+async fn capture_with_files(
+    cmd: &mut Command,
+    inv: &ToolInvocation<'_>,
+    mut spec: CaptureSpec,
+) -> Result<BashCapture, ToolError> {
+    spec.tees = open_stream_tees(inv).await;
+    let paths: Vec<PathBuf> = [&spec.tees.stdout, &spec.tees.stderr]
+        .into_iter()
+        .flatten()
+        .map(|tee| tee.path().to_path_buf())
+        .collect();
+    let captured = capture_command(cmd, spec).await;
+    if captured.is_err() {
+        remove_files(&paths).await;
+    }
+    captured
 }
 
 fn check_bash_identity(inv: &ToolInvocation<'_>, value: &str) -> Result<(), ToolError> {
@@ -293,22 +372,103 @@ pub(crate) struct BashCapture {
     stderr_omitted: bool,
 }
 
-async fn capture_command(
-    cmd: &mut Command,
+/// How one command run is captured.
+struct CaptureSpec {
     timeout_secs: u64,
     identity: Option<CommandIdentity>,
     require_natural_eof: bool,
-) -> Result<BashCapture, ToolError> {
+    keep_tail: bool,
+    tees: StreamTees,
+}
+
+impl CaptureSpec {
+    #[cfg(test)]
+    fn new(
+        timeout_secs: u64,
+        identity: Option<CommandIdentity>,
+        require_natural_eof: bool,
+    ) -> Self {
+        Self {
+            timeout_secs,
+            identity,
+            require_natural_eof,
+            keep_tail: false,
+            tees: StreamTees::default(),
+        }
+    }
+}
+
+/// Files that receive a redacted copy of each stream, when the node can spill.
+/// A privacy policy must see each stream whole before anything is written, so
+/// it gets no files; neither does a call whose files cannot be created.
+async fn open_stream_tees(inv: &ToolInvocation<'_>) -> StreamTees {
+    let Some(dir) = inv.spill_dir else {
+        return StreamTees::default();
+    };
+    if inv.pii_policy().is_some() {
+        debug!("stream files are off under a privacy policy");
+        return StreamTees::default();
+    }
+    let stem = safe_component(inv.call_id);
+    let (stdout, stdout_path, stem) = match create_unique(dir, &stem, "stdout").await {
+        Ok(created) => created,
+        Err(e) => {
+            warn!(error = %e, "cannot create the stdout file; output is kept in memory only");
+            return StreamTees::default();
+        },
+    };
+    let (stderr, stderr_path) = match create_private(dir, &format!("{stem}.stderr")).await {
+        Ok(created) => created,
+        Err(e) => {
+            warn!(error = %e, "cannot create the stderr file; output is kept in memory only");
+            remove_files(&[stdout_path]).await;
+            return StreamTees::default();
+        },
+    };
+    StreamTees {
+        stdout: Some(StreamTee::new(
+            stdout,
+            stdout_path,
+            STREAM_FILE_CAP_BYTES,
+            inv.redactor,
+        )),
+        stderr: Some(StreamTee::new(
+            stderr,
+            stderr_path,
+            STREAM_FILE_CAP_BYTES,
+            inv.redactor,
+        )),
+    }
+}
+
+async fn remove_files(paths: &[PathBuf]) {
+    for path in paths {
+        if let Err(e) = tokio::fs::remove_file(path).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            debug!(file.path = %path.display(), error = %e, "could not remove an unused stream file");
+        }
+    }
+}
+
+async fn capture_command(cmd: &mut Command, spec: CaptureSpec) -> Result<BashCapture, ToolError> {
+    let CaptureSpec {
+        timeout_secs,
+        identity,
+        require_natural_eof,
+        keep_tail,
+        tees,
+    } = spec;
     let run = async {
-        let tail_cap = if identity.is_some() {
-            PROJECTION_TAIL_BYTES_PER_STREAM
+        let tail_cap = if identity.is_some() || keep_tail {
+            TAIL_BYTES_PER_STREAM
         } else {
             0
         };
         let stderr_line_classifier = (identity == Some(CommandIdentity::CargoTest))
             .then_some(command::is_compile_progress as fn(&str) -> bool);
         ChildGuard::spawn(cmd, None)?
-            .run_with_capture(
+            .run_with_tees(
                 MAX_OUTPUT_BYTES_PER_STREAM,
                 Some(Duration::from_secs(timeout_secs)),
                 CaptureOptions {
@@ -316,6 +476,7 @@ async fn capture_command(
                     stderr_line_classifier,
                     require_natural_eof,
                 },
+                tees,
             )
             .await
     };
@@ -357,16 +518,24 @@ impl BashCapture {
     }
 
     fn render_for_model(&self, model_cap: usize) -> Result<String, ToolError> {
+        if matches!(self.finished, Finished::TimedOut { .. }) {
+            return Err(self.timeout_error(Some(model_cap)));
+        }
         let bounded_fallback = match self.projection(usize::MAX) {
             Some(projected) if projected.len() <= model_cap => return Ok(projected),
             Some(_) => None,
             None => {
                 let fallback = self.render_fallback()?;
-                if self.identity.is_none()
-                    || self.stdout_omitted
-                    || self.stderr_omitted
-                    || fallback.len() <= model_cap
-                {
+                if self.stdout_omitted || self.stderr_omitted {
+                    return Ok(fallback);
+                }
+                if self.identity.is_none() {
+                    if fallback.len() <= model_cap && !self.has_unshown_saved_output() {
+                        return Ok(fallback);
+                    }
+                    return Ok(self.render_excerpted(&self.status_line(), model_cap));
+                }
+                if fallback.len() <= model_cap {
                     return Ok(fallback);
                 }
                 Some(truncate_excerpt(&fallback, model_cap))
@@ -392,6 +561,107 @@ impl BashCapture {
             });
         }
         Ok(summary)
+    }
+
+    fn streams(&self) -> (&StreamCapture, &StreamCapture) {
+        match &self.finished {
+            Finished::Exited(done) => (&done.stdout, &done.stderr),
+            Finished::TimedOut { stdout, stderr } => (stdout, stderr),
+        }
+    }
+
+    /// Whether a stream saved to a file is longer than what memory kept, so the
+    /// plain rendering would hide output the model can only reach through the file.
+    fn has_unshown_saved_output(&self) -> bool {
+        let (stdout, stderr) = self.streams();
+        [stdout, stderr]
+            .into_iter()
+            .any(|stream| stream.spilled.is_some() && !stream.gap().is_empty())
+    }
+
+    fn status_line(&self) -> String {
+        match &self.finished {
+            Finished::Exited(done) => {
+                let (exit_code, signal) = format_status(done.status);
+                format!("exit_code: {exit_code}{signal}")
+            },
+            Finished::TimedOut { .. } => format!("command timed out after {}s", self.timeout_secs),
+        }
+    }
+
+    /// `header`, then stderr, then stdout, each cut to its head and tail, then
+    /// the saved files. Stderr is guaranteed a share of `cap` so a long stdout
+    /// cannot push the error out.
+    fn render_excerpted(&self, header: &str, cap: usize) -> String {
+        let (stdout, stderr) = self.streams();
+        let stdout = StreamView::new(stdout, self.stdout_omitted, "stdout");
+        let stderr = StreamView::new(stderr, self.stderr_omitted, "stderr");
+        let files: String = [stdout.saved_line("stdout"), stderr.saved_line("stderr")]
+            .into_iter()
+            .flatten()
+            .collect();
+
+        let frame = header.len() + "\nstderr:\n\nstdout:\n\n".len() + files.len();
+        let room = cap.saturating_sub(frame);
+        let guaranteed = room * STDERR_SHARE_PCT / 100;
+        let (stderr_budget, stdout_budget) = if stderr.total() <= guaranteed {
+            (stderr.total(), room - stderr.total())
+        } else if stdout.total() <= room - guaranteed {
+            (room - stdout.total(), stdout.total())
+        } else {
+            (guaranteed, room - guaranteed)
+        };
+        // The end of stderr holds the error; stdout is read from both ends.
+        let stderr_text = stderr.excerpt(stderr_budget, 30);
+        let stdout_text = stdout.excerpt(stdout_budget, 50);
+        format!(
+            "{header}\nstderr:\n{}\nstdout:\n{}\n{files}",
+            stderr_text.trim_end_matches('\n'),
+            stdout_text.trim_end_matches('\n'),
+        )
+    }
+
+    /// A timeout is recoverable: the model learns what the command printed
+    /// before it was killed. With a `cap` the streams are excerpted to fit it.
+    fn timeout_error(&self, cap: Option<usize>) -> ToolError {
+        let timeout_secs = self.timeout_secs;
+        warn!(timeout_secs, "shell command timed out");
+        let (stdout, stderr) = self.streams();
+        let plain = format!(
+            "command timed out after {timeout_secs}s\nstdout:\n{}\nstderr:\n{}",
+            render_stream(stdout, self.stdout_omitted, "stdout"),
+            render_stream(stderr, self.stderr_omitted, "stderr"),
+        );
+        let room = cap.map(|cap| cap.saturating_sub(TIMEOUT_PREFIX_RESERVE));
+        let message = match room {
+            Some(room) if plain.len() > room || self.has_unshown_saved_output() => {
+                self.render_excerpted(&self.status_line(), room)
+            },
+            _ => plain,
+        };
+        ToolError::Recoverable {
+            name: "Bash".to_string(),
+            kind: RecoverableKind::Timeout,
+            message,
+        }
+    }
+
+    /// Delete the stream files the rendered result does not point to, so a
+    /// run of small commands leaves nothing behind.
+    async fn discard_unmentioned_files(&self, rendered: &Result<String, ToolError>) {
+        let text = match rendered {
+            Ok(text) => text.as_str(),
+            Err(ToolError::Recoverable { message, .. }) => message.as_str(),
+            Err(_) => "",
+        };
+        let (stdout, stderr) = self.streams();
+        let unused: Vec<PathBuf> = [stdout, stderr]
+            .into_iter()
+            .filter_map(|stream| stream.spilled.as_ref())
+            .filter(|spilled| !text.contains(&spilled.path.display().to_string()))
+            .map(|spilled| spilled.path.clone())
+            .collect();
+        remove_files(&unused).await;
     }
 
     #[cfg(test)]
@@ -436,22 +706,10 @@ impl BashCapture {
             ..
         } = match &self.finished {
             Finished::Exited(collected) => collected,
-            Finished::TimedOut { stdout, stderr } => {
-                let timeout_secs = self.timeout_secs;
-                warn!(timeout_secs, "shell command timed out");
-                return Err(ToolError::Recoverable {
-                    name: "Bash".to_string(),
-                    kind: RecoverableKind::Timeout,
-                    message: format!(
-                        "command timed out after {timeout_secs}s\nstdout:\n{}\nstderr:\n{}",
-                        render_stream(stdout, self.stdout_omitted, "stdout"),
-                        render_stream(stderr, self.stderr_omitted, "stderr"),
-                    ),
-                });
-            },
+            Finished::TimedOut { .. } => return Err(self.timeout_error(None)),
         };
-        let stdout_truncated = stdout.prefix.total > MAX_OUTPUT_BYTES_PER_STREAM;
-        let stderr_truncated = stderr.prefix.total > MAX_OUTPUT_BYTES_PER_STREAM;
+        let stdout_truncated = !stdout.gap().is_empty();
+        let stderr_truncated = !stderr.gap().is_empty();
         let stdout = render_stream(stdout, self.stdout_omitted, "stdout");
         let stderr = render_stream(stderr, self.stderr_omitted, "stderr");
 
@@ -478,14 +736,100 @@ impl BashCapture {
     }
 }
 
+/// The stream as one text: whole when memory holds all of it, otherwise its prefix.
 fn render_stream<'a>(stream: &'a StreamCapture, omitted: bool, name: &str) -> Cow<'a, str> {
     if omitted {
-        Cow::Owned(format!(
-            "[{name} omitted: incomplete stream ({} bytes observed)]",
-            stream.prefix.total
-        ))
+        Cow::Owned(omitted_placeholder(stream, name))
+    } else if stream.gap().is_empty() && !stream.tail.is_empty() {
+        let bytes = [stream.prefix.bytes.as_slice(), &stream.tail].concat();
+        Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
     } else {
         String::from_utf8_lossy(&stream.prefix.bytes)
+    }
+}
+
+fn omitted_placeholder(stream: &StreamCapture, name: &str) -> String {
+    format!(
+        "[{name} omitted: incomplete stream ({} bytes observed)]",
+        stream.prefix.total
+    )
+}
+
+/// One stream as the excerpt renderer sees it: either whole in `head`, or a
+/// prefix and a suffix with `hidden` bytes between them.
+struct StreamView<'a> {
+    head: Cow<'a, str>,
+    tail: Cow<'a, str>,
+    hidden: usize,
+    spilled: Option<&'a SpilledStream>,
+    observed: usize,
+}
+
+impl<'a> StreamView<'a> {
+    fn new(stream: &'a StreamCapture, omitted: bool, name: &str) -> Self {
+        if omitted {
+            return Self {
+                head: Cow::Owned(omitted_placeholder(stream, name)),
+                tail: Cow::Borrowed(""),
+                hidden: 0,
+                spilled: None,
+                observed: stream.prefix.total,
+            };
+        }
+        let (head, tail) = if stream.gap().is_empty() {
+            // Nothing is missing, so the end of the stream is inside `head`.
+            (render_stream(stream, false, name), Cow::Borrowed(""))
+        } else {
+            (
+                String::from_utf8_lossy(&stream.prefix.bytes),
+                String::from_utf8_lossy(&stream.tail),
+            )
+        };
+        Self {
+            head,
+            tail,
+            hidden: stream.gap().len(),
+            spilled: stream.spilled.as_ref(),
+            observed: stream.prefix.total,
+        }
+    }
+
+    /// The stream cut to `budget`, keeping `head_pct` percent of it from the start.
+    fn excerpt(&self, budget: usize, head_pct: usize) -> String {
+        let fit = Fit {
+            budget,
+            head_pct,
+            counted: true,
+        };
+        if self.hidden == 0 && self.tail.is_empty() {
+            head_tail_of(&self.head, fit)
+        } else {
+            let parts = Parts {
+                head: &self.head,
+                tail: &self.tail,
+                hidden: self.hidden,
+            };
+            head_tail(parts, fit)
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.head.len() + self.hidden + self.tail.len()
+    }
+
+    /// Where the full stream was saved, for the model to open.
+    fn saved_line(&self, name: &str) -> Option<String> {
+        let spilled = self.spilled?;
+        let mut line = format!(
+            "{name} saved in full at {} ({} bytes",
+            spilled.path.display(),
+            self.observed,
+        );
+        if spilled.dropped > 0 {
+            let _ = write!(line, "; the file stops after {} bytes", spilled.saved);
+        }
+        line.push_str(")\n");
+        Some(line)
     }
 }
 
@@ -1093,9 +1437,7 @@ mod tests {
         child.args(["-c", script, "fixture", stderr_variant, status_width]);
         capture_command(
             &mut child,
-            5,
-            CommandIdentity::identify("cargo test"),
-            false,
+            CaptureSpec::new(5, CommandIdentity::identify("cargo test"), false),
         )
         .await
         .unwrap()
@@ -1217,9 +1559,7 @@ mod tests {
         ]);
         let captured = capture_command(
             &mut child,
-            5,
-            CommandIdentity::identify("cargo test"),
-            false,
+            CaptureSpec::new(5, CommandIdentity::identify("cargo test"), false),
         )
         .await
         .unwrap();
@@ -1242,7 +1582,10 @@ mod tests {
             .invoke_captured(
                 ToolInvocation::for_test("call-1"),
                 json!({ "command": "head -c 262145 /dev/zero | tr '\\000' x", "timeout_secs": 5 }),
-                true,
+                Evidence {
+                    projection: true,
+                    tail: false,
+                },
             )
             .await
             .unwrap();
@@ -1272,9 +1615,7 @@ mod tests {
         child.args(["-c", "kill -TERM $$"]);
         let captured = capture_command(
             &mut child,
-            5,
-            CommandIdentity::identify("cargo test"),
-            false,
+            CaptureSpec::new(5, CommandIdentity::identify("cargo test"), false),
         )
         .await
         .unwrap();
@@ -1285,5 +1626,229 @@ mod tests {
                 .unwrap()
                 .starts_with("exit_code: signal (signal: 15)\n")
         );
+    }
+
+    const CAP: usize = 4_096;
+    const PAD_LINE: &str = "stdout line padding padding padding padding\n";
+
+    /// About 1.1 MB on stdout, a final marker line, and an error at the end of stderr.
+    const NOISY_COMMAND: &str = "(yes 'stdout line padding padding padding padding' | head -n 25000; \
+         echo LAST_STDOUT_LINE); echo 'ERROR: boom' >&2";
+
+    async fn bounded(inv: ToolInvocation<'_>, command: &str) -> Result<String, ToolError> {
+        BashHandler::default()
+            .invoke_bounded(inv, json!({ "command": command, "timeout_secs": 30 }), CAP)
+            .await
+    }
+
+    fn stream_section<'a>(rendered: &'a str, name: &str) -> &'a str {
+        let marker = format!("\n{name}:\n");
+        let start = rendered.find(&marker).expect("section present") + marker.len();
+        let end = rendered[start..]
+            .find("\nstdout:\n")
+            .or_else(|| rendered[start..].find("\nstdout saved"))
+            .map_or(rendered.len(), |at| start + at);
+        &rendered[start..end]
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn long_stdout_cannot_push_the_stderr_error_out_of_the_result() {
+        let out = bounded(ToolInvocation::for_test("call-1"), NOISY_COMMAND)
+            .await
+            .unwrap();
+
+        assert!(out.len() <= CAP, "{} bytes", out.len());
+        assert!(
+            out.starts_with("exit_code: 0\nstderr:\nERROR: boom\nstdout:\n"),
+            "{out}"
+        );
+        assert!(out.contains("stdout line padding"), "head kept: {out}");
+        assert!(out.contains("bytes omitted"), "{out}");
+        assert!(
+            out.trim_end().ends_with("LAST_STDOUT_LINE"),
+            "tail kept: {out}"
+        );
+        assert!(
+            !out.contains("saved in full"),
+            "no files without a spill dir: {out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stderr_keeps_its_share_when_both_streams_overflow() {
+        let command = "yes 'out padding padding padding padding' | head -n 25000; \
+             i=0; while [ $i -lt 400 ]; do echo \"err line $i padding padding padding\" >&2; i=$((i+1)); done; \
+             echo 'ERROR: final failure' >&2";
+        let out = bounded(ToolInvocation::for_test("call-1"), command)
+            .await
+            .unwrap();
+
+        assert!(out.len() <= CAP, "{} bytes", out.len());
+        let stderr = stream_section(&out, "stderr");
+        assert!(
+            stderr.len() >= CAP * 35 / 100,
+            "{} bytes of stderr: {out}",
+            stderr.len()
+        );
+        assert!(
+            stderr.trim_end().ends_with("ERROR: final failure"),
+            "{stderr}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streams_are_saved_whole_and_the_result_points_to_them() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let spill = TempDir::new().unwrap();
+        let mut inv = ToolInvocation::for_test("call-1");
+        inv.spill_dir = Some(spill.path());
+
+        let out = bounded(inv, NOISY_COMMAND).await.unwrap();
+
+        assert!(out.len() <= CAP, "{} bytes", out.len());
+        assert!(
+            out.contains("ERROR: boom") && out.contains("LAST_STDOUT_LINE"),
+            "{out}"
+        );
+        let stdout_path = spill.path().join("call-1.stdout");
+        let stderr_path = spill.path().join("call-1.stderr");
+        assert!(
+            out.contains(&format!(
+                "stdout saved in full at {}",
+                stdout_path.display()
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "stderr saved in full at {}",
+                stderr_path.display()
+            )),
+            "{out}"
+        );
+
+        let expected = format!("{}LAST_STDOUT_LINE\n", PAD_LINE.repeat(25_000));
+        assert_eq!(std::fs::read(&stdout_path).unwrap(), expected.as_bytes());
+        assert_eq!(
+            std::fs::read_to_string(&stderr_path).unwrap(),
+            "ERROR: boom\n"
+        );
+        let mode = std::fs::metadata(&stdout_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_that_fits_leaves_no_files_and_no_paths() {
+        let spill = TempDir::new().unwrap();
+        let mut inv = ToolInvocation::for_test("call-1");
+        inv.spill_dir = Some(spill.path());
+
+        let out = bounded(inv, "echo hello; echo oops >&2").await.unwrap();
+
+        assert_eq!(out, "exit_code: 0\nstdout:\nhello\n\nstderr:\noops\n");
+        assert_eq!(std::fs::read_dir(spill.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saved_streams_are_redacted_like_the_result() {
+        let spill = TempDir::new().unwrap();
+        let secret = "sk-live-0123456789abcdef";
+        let redactor = Redactor::new(&std::collections::BTreeMap::from([(
+            "KEY".to_string(),
+            secret.to_string(),
+        )]));
+        let mut inv = ToolInvocation::for_test("call-1");
+        inv.spill_dir = Some(spill.path());
+        inv.redactor = Some(&redactor);
+        let command = format!(
+            "echo {secret}; yes 'stdout line padding padding padding padding' | head -n 25000; echo {secret} >&2"
+        );
+
+        let out = bounded(inv, &command).await.unwrap();
+
+        assert!(!out.contains("sk-live"), "{out}");
+        for name in ["call-1.stdout", "call-1.stderr"] {
+            let saved = std::fs::read_to_string(spill.path().join(name)).unwrap();
+            assert!(!saved.contains("sk-live"), "{name} holds a secret");
+            assert!(saved.contains("***"), "{name}: {saved:.80}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_privacy_policy_gets_no_stream_files() {
+        let spill = TempDir::new().unwrap();
+        let middleware = crate::middleware::ResolvedMiddleware {
+            pii: Some(Default::default()),
+            ..Default::default()
+        };
+        let mut inv = ToolInvocation::for_test("call-1");
+        inv.spill_dir = Some(spill.path());
+        inv.middleware = Some(&middleware);
+
+        let out = bounded(inv, NOISY_COMMAND).await.unwrap();
+
+        assert!(!out.contains("saved in full"), "{out}");
+        assert_eq!(std::fs::read_dir(spill.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timeout_keeps_the_result_within_the_cap() {
+        let spill = TempDir::new().unwrap();
+        let mut inv = ToolInvocation::for_test("call-1");
+        inv.spill_dir = Some(spill.path());
+        let err = BashHandler::default()
+            .invoke_bounded(
+                inv,
+                json!({
+                    "command": "yes 'stdout line padding padding padding padding' | head -n 25000; echo ERROR: late >&2; sleep 100",
+                    "timeout_secs": 1,
+                }),
+                CAP,
+            )
+            .await
+            .expect_err("the command is killed");
+
+        let ToolError::Recoverable {
+            kind: RecoverableKind::Timeout,
+            message,
+            ..
+        } = err
+        else {
+            panic!("expected a timeout, got {err:?}");
+        };
+        assert!(message.len() <= CAP, "{} bytes", message.len());
+        assert!(
+            message.starts_with("command timed out after 1s\nstderr:\nERROR: late"),
+            "{message}"
+        );
+        assert!(message.contains("stdout saved in full"), "{message}");
+    }
+
+    #[test]
+    fn description_states_what_the_handler_does() {
+        let description = BashHandler::default().description().to_owned();
+        let mut facts = vec![
+            "exit_code".to_owned(),
+            format!("default {DEFAULT_TIMEOUT_SECS}"),
+            format!("1 to {MAX_TIMEOUT_SECS}"),
+            "Read, Grep and Edit".to_owned(),
+        ];
+        facts.extend(SAFE_ENV_VARS.iter().map(ToString::to_string));
+        for fact in &facts {
+            assert!(
+                description.contains(fact),
+                "missing `{fact}` in: {description}"
+            );
+        }
     }
 }

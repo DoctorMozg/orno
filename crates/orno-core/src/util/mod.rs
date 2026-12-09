@@ -5,6 +5,7 @@ pub(crate) mod child_guard;
 pub(crate) mod git;
 #[cfg(unix)]
 pub(crate) mod process_group;
+pub(crate) mod spill;
 pub mod tape;
 #[cfg(test)]
 pub(crate) mod trace_capture;

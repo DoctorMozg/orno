@@ -912,6 +912,7 @@ mod tests {
             sink,
             redactor: Arc::new(Redactor::default()),
             body_excerpt_max_bytes: 2048,
+            spill: None,
             tools: vec![Arc::new(loopback_handler())],
         })
         .with_resolver(Arc::new(FixedResolver(IpAddr::from([93, 184, 216, 34]))));

@@ -51,6 +51,7 @@ fn agent_with(
         sink: Arc::new(InMemorySink::new()),
         redactor: Arc::new(Redactor::default()),
         body_excerpt_max_bytes: 256,
+        spill: None,
         tools,
     })
 }

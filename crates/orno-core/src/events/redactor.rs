@@ -201,6 +201,15 @@ impl Redactor {
         Arc::clone(&self.patterns.read().unwrap_or_else(PoisonError::into_inner))
     }
 
+    /// An owned redactor with the patterns registered so far, for a task
+    /// that cannot borrow `self`. Secrets registered later do not reach it.
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> Self {
+        Self {
+            patterns: RwLock::new(self.current()),
+        }
+    }
+
     /// Add a secret that only exists after construction, such as an
     /// `OAuth` access token. Secrets registered earlier stay covered, and an empty
     /// one is ignored for the reason [`Self::new`] gives.
@@ -246,7 +255,7 @@ impl Redactor {
 
     /// Byte ranges to redact, ascending. Overlapping matches merge into one
     /// range; adjacent ones stay separate so each secret keeps its marker.
-    fn secret_spans(&self, s: &str) -> Vec<(usize, usize)> {
+    pub(crate) fn secret_spans(&self, s: &str) -> Vec<(usize, usize)> {
         let patterns = self.current();
         let Some(ac) = patterns.ac.as_ref() else {
             return Vec::new();
