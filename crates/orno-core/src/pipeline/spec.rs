@@ -306,6 +306,11 @@ impl PipelineSpec {
     /// headers and `bash_env.set`, MCP env, headers and auth, and command env.
     fn secret_strings(&self) -> Vec<(String, &SecretString)> {
         let mut out = self.credential_strings(true);
+        for (agent, cfg) in &self.agents {
+            for (key, value) in &cfg.policy.bash_env.set {
+                out.push((format!("agents.{agent}.policy.bash_env.set.{key}"), value));
+            }
+        }
         for (name, cmd) in &self.commands {
             for (key, value) in &cmd.env {
                 out.push((format!("commands.{name}.env.{key}"), value));
@@ -319,9 +324,6 @@ impl PipelineSpec {
         for (agent, cfg) in &self.agents {
             for (header, value) in &cfg.headers {
                 out.push((format!("agents.{agent}.headers.{header}"), value));
-            }
-            for (key, value) in &cfg.policy.bash_env.set {
-                out.push((format!("agents.{agent}.policy.bash_env.set.{key}"), value));
             }
         }
         for (name, server) in &self.mcp_servers {
@@ -395,10 +397,8 @@ impl PipelineSpec {
         out
     }
 
-    /// Literal credential text in the spec, keyed by where it sits, for the
-    /// run's `Redactor`: agent and MCP headers, agent `bash_env.set`, MCP auth (with
-    /// the Basic `user:password` pair), and env values named or shaped like a credential.
-    /// References are covered through the secret values they name.
+    /// Literal credential text keyed by path, for the run's `Redactor`: headers, MCP auth (Basic
+    /// as `user:password`), and env or `bash_env.set` values named or shaped like a credential.
     #[must_use]
     pub fn literal_credentials(&self) -> BTreeMap<String, String> {
         let mut out: BTreeMap<String, String> = self
@@ -427,8 +427,8 @@ impl PipelineSpec {
         out
     }
 
-    /// Validation warnings: the agent checks plus literals under
-    /// credential-shaped env names, which belong in a secret.
+    /// Validation warnings: the agent checks plus literals under credential-shaped
+    /// env and `bash_env.set` names, which belong in a secret.
     #[must_use]
     pub fn warnings(&self) -> Vec<String> {
         let literal_env = self
@@ -472,24 +472,33 @@ impl PipelineSpec {
             .collect()
     }
 
-    /// MCP stdio and command env entries, with their path and name.
+    /// MCP stdio env, agent `bash_env.set` and command env entries, with their path and name.
     fn env_strings(&self) -> Vec<(String, &str, &SecretString)> {
         let stdio = self
             .mcp_servers
             .iter()
             .filter_map(|(name, server)| match server {
-                McpServerConfig::Stdio(stdio) => Some((format!("mcp_servers.{name}"), &stdio.env)),
+                McpServerConfig::Stdio(stdio) => {
+                    Some((format!("mcp_servers.{name}.env"), &stdio.env))
+                },
                 McpServerConfig::Http(_) => None,
             });
+        let bash_env = self.agents.iter().map(|(name, agent)| {
+            (
+                format!("agents.{name}.policy.bash_env.set"),
+                &agent.policy.bash_env.set,
+            )
+        });
         let commands = self
             .commands
             .iter()
-            .map(|(name, command)| (format!("commands.{name}"), &command.env));
+            .map(|(name, command)| (format!("commands.{name}.env"), &command.env));
         stdio
+            .chain(bash_env)
             .chain(commands)
             .flat_map(|(at, env)| {
                 env.iter()
-                    .map(move |(key, value)| (format!("{at}.env.{key}"), key.as_str(), value))
+                    .map(move |(key, value)| (format!("{at}.{key}"), key.as_str(), value))
             })
             .collect()
     }
