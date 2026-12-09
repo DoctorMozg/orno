@@ -1171,3 +1171,31 @@ async fn agent_output_carries_run_cumulative_cache_counts() {
         (100, 5, 78)
     );
 }
+
+#[tokio::test]
+async fn pii_agent_output_carries_no_cache_counts() {
+    let (_, output) = response_received_wire(
+        cache_usage(true, Some(5)),
+        (*response_privacy(PrivacyAction::Redact)).clone(),
+    )
+    .await;
+
+    assert_eq!(
+        (output.cache_read_tokens, output.cache_write_tokens),
+        (0, 0)
+    );
+    let usage = output.usage.expect("the reply reported usage");
+    assert_eq!(
+        (
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+            usage.cache_write_1h_tokens
+        ),
+        (None, None, None)
+    );
+    // Plain token counts stay visible under pii.
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.total_tokens),
+        (100, 5, 105)
+    );
+}

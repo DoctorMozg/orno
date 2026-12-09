@@ -851,7 +851,12 @@ impl LoopAgent {
                 // Redaction works on whole replies, so it cannot span stream chunks.
                 debug!(node.id = %st.node_id, "pii middleware set, not streaming the turn");
             }
-            return transport.prepare_protected(llm_req, &req.middleware).await;
+            // Preparation can probe the endpoint; no request has started, so a
+            // cancel here has no `LlmRequestFailed` to pair.
+            let preparation = transport.prepare_protected(llm_req, &req.middleware);
+            return unless_cancelled(req.cancel.as_ref(), preparation)
+                .await
+                .unwrap_or_else(|| Err(st.cancelled()));
         }
         Ok(match (&req.stream, kind) {
             (Some(observer), RequestKind::Turn { .. }) => {
@@ -960,10 +965,14 @@ impl LoopAgent {
                 u64::from(usage.input_tokens),
                 u64::from(usage.output_tokens),
             );
-            st.budget.record_cache(
-                u64::from(usage.cache_read_tokens.unwrap_or(0)),
-                u64::from(usage.cache_write_tokens.unwrap_or(0)),
-            );
+            // Cache counts reveal shared prompt prefixes; skipping them here keeps a
+            // pii call's counts out of every scope up the chain, not just its own.
+            if st.req.middleware.pii.is_none() {
+                st.budget.record_cache(
+                    u64::from(usage.cache_read_tokens.unwrap_or(0)),
+                    u64::from(usage.cache_write_tokens.unwrap_or(0)),
+                );
+            }
             let charged = st.req.price.map_or(u64::from(usage.total_tokens), |price| {
                 price.budget_tokens(usage)
             });
@@ -1013,23 +1022,32 @@ impl LoopAgent {
 
     /// `json` is the validated `Respond` value; the call's text output is
     /// then its compact serialization, so callers that read `output`
-    /// still see the answer.
+    /// still see the answer. Under `pii` the output carries no cache counts,
+    /// including those a plain subagent added to this call's scope.
     fn finish(
         st: &RunState<'_>,
         response: LlmResponse,
         iteration: u32,
         json: Option<Value>,
     ) -> AgentOutput {
+        let pii = st.req.middleware.pii.is_some();
+        let mut usage = response.usage;
+        if pii && let Some(usage) = &mut usage {
+            usage.cache_read_tokens = None;
+            usage.cache_write_tokens = None;
+            usage.cache_write_1h_tokens = None;
+        }
+        let cache = |count: u64| if pii { 0 } else { count };
         AgentOutput {
             content: json.as_ref().map_or(response.content, Value::to_string),
             finish_reason: response.finish_reason,
-            usage: response.usage,
+            usage,
             iterations: iteration,
             total_tokens: st.budget.tokens_used(),
             input_tokens: st.budget.input_tokens_used(),
             output_tokens: st.budget.output_tokens_used(),
-            cache_read_tokens: st.budget.cache_read_tokens_used(),
-            cache_write_tokens: st.budget.cache_write_tokens_used(),
+            cache_read_tokens: cache(st.budget.cache_read_tokens_used()),
+            cache_write_tokens: cache(st.budget.cache_write_tokens_used()),
             total_cost_usd: st.req.price.map(|_| st.budget.cost_used_usd()),
             effort: st.last_effort.lock().ok().and_then(|last| last.clone()),
             state: final_state(st.state_buffer),

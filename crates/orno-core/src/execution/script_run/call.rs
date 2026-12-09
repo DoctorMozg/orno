@@ -957,8 +957,8 @@ impl CallEnv {
     }
 }
 
-/// The call's spend for its recording. Cache counts reveal shared prompt
-/// prefixes, so a call under `pii` records none, as on `llm_response_received`.
+/// The call's spend for its recording. A call under `pii` records no cache
+/// counts, though its scope can still hold those of a plain subagent.
 pub(super) fn usage_of(scope: Option<&BudgetScope>, pii: bool) -> CallUsage {
     let Some(scope) = scope else {
         return CallUsage::default();
