@@ -1674,6 +1674,33 @@
       "description": "Token counts for one LLM call.",
       "type": "object",
       "properties": {
+        "cache_read_tokens": {
+          "description": "Part of `prompt_tokens` served from the provider cache, when reported.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "cache_write_1h_tokens": {
+          "description": "Part of `cache_write_tokens` written with the one-hour TTL, when the\nprovider reports the split.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "cache_write_tokens": {
+          "description": "Part of `prompt_tokens` written to the provider cache, when reported.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
         "completion_tokens": {
           "description": "Tokens in the reply.",
           "type": "integer",

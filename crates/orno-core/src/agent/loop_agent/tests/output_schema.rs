@@ -166,7 +166,7 @@ fn empty_reply() -> LlmResponse {
             prompt_tokens: 40,
             completion_tokens: 900,
             total_tokens: 940,
-            cache_read_tokens: None,
+            ..Default::default()
         }),
         ..LlmResponse::default()
     }

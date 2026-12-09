@@ -379,6 +379,9 @@ class RunFailureMcpServerFailed(TypedDict):
 class Usage(TypedDict):
     """Token counts for one LLM call."""
 
+    cache_read_tokens: NotRequired[int | None]
+    cache_write_1h_tokens: NotRequired[int | None]
+    cache_write_tokens: NotRequired[int | None]
     completion_tokens: int
     prompt_tokens: int
     total_tokens: int

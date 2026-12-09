@@ -1659,6 +1659,7 @@ fn opt_in_cache_usage_is_separate_from_charge_and_disabled_wire_shape() {
         } else {
             usage.remove("prompt_tokens_details");
         }
+        let expected = expected_usage(read, write);
         let mut observed = Vec::new();
         for enabled in [None, Some(false), Some(true)] {
             let result = run_cache_telemetry(dir.path(), enabled, provider_reply.clone());
@@ -1668,7 +1669,7 @@ fn opt_in_cache_usage_is_separate_from_charge_and_disabled_wire_shape() {
             let events = result.events("llm_response_received");
             assert_eq!(events.len(), 1);
             let response = events[0];
-            assert_eq!(response["usage"]["total_tokens"], 6);
+            assert_eq!(response["usage"], expected);
             assert_eq!(response["cost_usd"], 8.0);
             assert_eq!(
                 result.output()["usage"],
@@ -1683,7 +1684,7 @@ fn opt_in_cache_usage_is_separate_from_charge_and_disabled_wire_shape() {
                     })
                 );
             } else {
-                assert_legacy_llm_wire_shape(&result);
+                assert_legacy_llm_wire_shape(&result, &expected);
             }
             let wire_events: Vec<_> = result
                 .envelopes
@@ -1707,6 +1708,17 @@ fn opt_in_cache_usage_is_separate_from_charge_and_disabled_wire_shape() {
     }
 }
 
+/// Cache counts reach `usage` whatever `cache_telemetry` says; a None or zero count is omitted.
+fn expected_usage(read: Option<u32>, write: Option<u32>) -> Value {
+    let mut usage = json!({"prompt_tokens":4,"completion_tokens":2,"total_tokens":6});
+    for (field, count) in [("cache_read_tokens", read), ("cache_write_tokens", write)] {
+        if let Some(count) = count.filter(|&count| count > 0) {
+            usage[field] = json!(count);
+        }
+    }
+    usage
+}
+
 fn run_cache_telemetry(cwd: &Path, enabled: Option<bool>, provider_reply: Value) -> Run {
     let upstream = Upstream::start();
     let mut plan = spec(&upstream.url, &[]);
@@ -1721,7 +1733,7 @@ fn run_cache_telemetry(cwd: &Path, enabled: Option<bool>, provider_reply: Value)
     run(upstream, &plan, vec![provider_reply], cwd)
 }
 
-fn assert_legacy_llm_wire_shape(run: &Run) {
+fn assert_legacy_llm_wire_shape(run: &Run, usage: &Value) {
     assert_eq!(provider_cap(&run.requests[0]), 8192);
     assert!(run.requests[0].get("max_tokens").is_none());
     assert!(
@@ -1748,7 +1760,7 @@ fn assert_legacy_llm_wire_shape(run: &Run) {
         **response,
         json!({
             "type":"llm_response_received","run_id":run_id,"node_id":"a#1",
-            "finish_reason":"stop","usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6},
+            "finish_reason":"stop","usage":usage,
             "cost_usd":8.0,"content_excerpt":"done complete@fixture.test"
         })
     );

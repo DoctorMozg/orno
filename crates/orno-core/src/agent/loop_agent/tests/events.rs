@@ -5,6 +5,7 @@ use crate::error::{AgentError, LlmError};
 use crate::events::{Event, EventEnvelope, InMemorySink, LlmFailure, Redactor};
 use crate::llm::{DummyTransport, LlmRequest, LlmResponse, LlmTransport, ScriptedTransport, Usage};
 use crate::middleware::ResolvedMiddleware;
+use crate::middleware::cache::{CacheTtl, PromptCacheSettings};
 use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
 use crate::pipeline::Price;
 use std::collections::BTreeMap;
@@ -402,7 +403,7 @@ async fn paid_privacy_block_preserves_one_charge_and_terminal_lifecycle() {
             prompt_tokens: 7,
             completion_tokens: 3,
             total_tokens: 10,
-            cache_read_tokens: None,
+            ..Default::default()
         });
         let agent = LoopAgent::with_defaults(
             Arc::new(ScriptedTransport::new(vec![response])),
@@ -503,7 +504,7 @@ async fn blocked_paid_summary_is_charged_once_without_a_follow_up_send() {
             prompt_tokens: 7,
             completion_tokens: 3,
             total_tokens: 10,
-            cache_read_tokens: None,
+            ..Default::default()
         });
         let transport = Arc::new(RecordingScriptedTransport::new(vec![
             tool_turn("summary-first"),
@@ -931,4 +932,137 @@ async fn prompt_excerpt_truncates_at_configured_cap() {
         prompt.starts_with("AAAA"),
         "excerpt must keep the head of the prompt: {prompt:?}",
     );
+}
+
+/// Per million tokens: input 1M, output 2M, read 0.1M, 5m write 1.25M, 1h write 2M,
+/// so a token costs its price in USD.
+const CACHE_PRICE: Price = Price {
+    input_usd_per_mtok: 1_000_000.0,
+    output_usd_per_mtok: 2_000_000.0,
+    cache_read_usd_per_mtok: Some(100_000.0),
+    cache_write_usd_per_mtok: Some(1_250_000.0),
+    cache_write_1h_usd_per_mtok: Some(2_000_000.0),
+};
+
+/// 100 prompt tokens (30 reads, 20 writes) and 5 completion tokens.
+fn cache_usage(cached: bool, writes_1h: Option<u32>) -> Usage {
+    Usage {
+        prompt_tokens: 100,
+        completion_tokens: 5,
+        total_tokens: 105,
+        cache_read_tokens: cached.then_some(30),
+        cache_write_tokens: cached.then_some(20),
+        cache_write_1h_tokens: writes_1h,
+    }
+}
+
+/// Runs one priced call that reports `usage` and returns its `llm_response_received` wire form.
+async fn response_received_wire(
+    usage: Usage,
+    middleware: ResolvedMiddleware,
+) -> (serde_json::Value, AgentOutput) {
+    let sink = Arc::new(InMemorySink::new());
+    let mut response = ScriptedTransport::text_response("cached answer");
+    response.usage = Some(usage);
+    let agent = LoopAgent::with_defaults(
+        Arc::new(ScriptedTransport::new(vec![response])),
+        sink.clone(),
+    );
+    let mut req = request();
+    req.price = Some(CACHE_PRICE);
+    req.middleware = Arc::new(middleware);
+    let output = agent
+        .run("run_test", "cache_usage", req)
+        .await
+        .result
+        .unwrap();
+    let events = sink.snapshot();
+    let [received]: [&Event; 1] = events
+        .iter()
+        .map(|envelope| &envelope.event)
+        .filter(|event| matches!(event, Event::LlmResponseReceived { .. }))
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    (serde_json::to_value(received).unwrap(), output)
+}
+
+// Cached cost: fresh 50 * 1 + reads 30 * 0.1 + 5m writes 15 * 1.25 + 1h writes 5 * 2 + out 5 * 2
+// = 50 + 3 + 18.75 + 10 + 10 = 91.75. Uncached: 100 + 10 = 110.
+#[rstest::rstest]
+#[case::cached(
+    true,
+    false,
+    serde_json::json!({
+        "prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105,
+        "cache_read_tokens": 30, "cache_write_tokens": 20, "cache_write_1h_tokens": 5,
+    }),
+    91.75,
+)]
+#[case::uncached(
+    false,
+    false,
+    serde_json::json!({"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105}),
+    110.0,
+)]
+// pii hides the cache counts from the event but not from pricing.
+#[case::cached_under_pii(
+    true,
+    true,
+    serde_json::json!({"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105}),
+    91.75,
+)]
+#[tokio::test]
+async fn cache_write_counts_reach_the_response_event_unless_pii_is_active(
+    #[case] cached: bool,
+    #[case] pii: bool,
+    #[case] expected_usage: serde_json::Value,
+    #[case] expected_cost: f64,
+) {
+    let middleware = if pii {
+        (*response_privacy(PrivacyAction::Redact)).clone()
+    } else {
+        ResolvedMiddleware::default()
+    };
+
+    let (wire, output) =
+        response_received_wire(cache_usage(cached, cached.then_some(5)), middleware).await;
+
+    assert_eq!(output.content, "cached answer");
+    assert_eq!(wire["usage"], expected_usage);
+    let wire_cost = wire["cost_usd"].as_f64().unwrap();
+    assert!(
+        (wire_cost - expected_cost).abs() < 1e-9,
+        "expected {expected_cost}, got {wire_cost}"
+    );
+    assert!((output.total_cost_usd.unwrap() - expected_cost).abs() < 1e-9);
+}
+
+// Unsplit writes, 20 of them: 5m cost = fresh 50 + reads 3 + 20 * 1.25 + out 10 = 88;
+// 1h cost = 50 + 3 + 20 * 2 + 10 = 103. A reported split wins over the TTL: 91.75.
+#[rstest::rstest]
+#[case::no_prompt_cache(None, None, 88.0)]
+#[case::default_ttl(Some(PromptCacheSettings { ttl: None }), None, 88.0)]
+#[case::five_minute_ttl(Some(PromptCacheSettings { ttl: Some(CacheTtl::FiveMinutes) }), None, 88.0)]
+#[case::one_hour_ttl(Some(PromptCacheSettings { ttl: Some(CacheTtl::OneHour) }), None, 103.0)]
+#[case::one_hour_ttl_with_split(Some(PromptCacheSettings { ttl: Some(CacheTtl::OneHour) }), Some(5), 91.75)]
+#[tokio::test]
+async fn cache_write_without_a_ttl_split_is_priced_at_the_prompt_cache_ttl(
+    #[case] prompt_cache: Option<PromptCacheSettings>,
+    #[case] writes_1h: Option<u32>,
+    #[case] expected_cost: f64,
+) {
+    let middleware = ResolvedMiddleware {
+        prompt_cache,
+        ..ResolvedMiddleware::default()
+    };
+
+    let (wire, output) = response_received_wire(cache_usage(true, writes_1h), middleware).await;
+
+    let wire_cost = wire["cost_usd"].as_f64().unwrap();
+    assert!(
+        (wire_cost - expected_cost).abs() < 1e-9,
+        "expected {expected_cost}, got {wire_cost}"
+    );
+    assert!((output.total_cost_usd.unwrap() - expected_cost).abs() < 1e-9);
 }

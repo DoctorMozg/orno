@@ -25,6 +25,7 @@ use crate::llm::{
     LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall, PreparedCompletion,
 };
 use crate::middleware::budget::{self, ContextBudgetError, ContextFit};
+use crate::middleware::cache::CacheTtl;
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::middleware::{ResolvedMiddleware, compress};
 use crate::tool::mcp_handler::{check_json_cap, check_rendered_json};
@@ -775,13 +776,22 @@ impl LoopAgent {
         } else {
             (None, String::new())
         };
+        let mut usage = response.usage.clone();
+        if req.middleware.pii.is_some()
+            && let Some(usage) = &mut usage
+        {
+            // Cache counts reveal whether a prompt shares a prefix with earlier ones.
+            usage.cache_read_tokens = None;
+            usage.cache_write_tokens = None;
+            usage.cache_write_1h_tokens = None;
+        }
         self.config
             .sink
             .record(Event::LlmResponseReceived {
                 run_id: st.run_id.to_string(),
                 node_id: st.node_id.to_string(),
                 finish_reason,
-                usage: response.usage.clone(),
+                usage,
                 reported_usage: req.middleware.cache_telemetry.and(response.reported_usage),
                 cost_usd: Self::response_cost(st, &response),
                 content_excerpt,
@@ -897,10 +907,17 @@ impl LoopAgent {
         AgentError::from(error)
     }
 
-    /// `None` without a price or without reported usage.
+    /// `None` without a price or without reported usage. Writes reported
+    /// without a TTL split are priced at the agent's `prompt_cache` TTL.
     fn response_cost(st: &RunState<'_>, response: &LlmResponse) -> Option<f64> {
         let (price, usage) = st.req.price.zip(response.usage.as_ref())?;
-        Some(price.cost_usd(usage))
+        let ttl = st
+            .req
+            .middleware
+            .prompt_cache
+            .and_then(|cache| cache.ttl)
+            .unwrap_or(CacheTtl::FiveMinutes);
+        Some(price.cost_usd_with_write_ttl(usage, ttl))
     }
 
     fn charge_usage(st: &RunState<'_>, response: &LlmResponse) -> Result<(), AgentError> {

@@ -80,7 +80,7 @@ reports rule counts and masks sensitive settings.
 | `compression` | `{}` | Shrinks eligible repeated log lines or repeated items in JSON arrays on the model-facing copy. It preserves unique evidence, call IDs and the event's original safe excerpt. |
 | `context_budget` | `{ window_tokens, completion_reserve, tools? }` | Optionally selects a subset of authorized schemas, reserves completion room, and evicts complete eligible turns. Protected input that cannot fit fails before transport. See [Context fitting](#context-fitting) for how tokens are estimated and turns evicted. |
 | `pii` | `{ fields?, recognizers? }` | Applies local redaction or blocking to matched values before disclosure or effects. Incomplete Bash streams are replaced with omission metadata. The complete sibling still follows its own privacy checks. |
-| `cache_telemetry` | `{}` | Includes optional provider cache observations on response events. Existing billing and budget counters keep using their normalized usage and configured prices. |
+| `cache_telemetry` | `{}` | Adds the raw provider counts as `reported_usage` on `llm_response_received` events. Billing and budget counters keep using the normalized `usage` and configured prices. |
 | `prompt_cache` | `{ ttl? }` | Asks providers whose prompt cache is opt-in to cache each request's prefix. See [Prompt caching](#prompt-caching). |
 
 The model-visible selection intersects the allowlist. Dispatch still applies the
@@ -145,8 +145,15 @@ longer-lived entry never follows a shorter one, as Anthropic requires.
 `openrouter` with an `anthropic/` model gets only the top-level control.
 
 OpenAI and DeepSeek models cache repeated prefixes on their own, and Orno sends
-nothing extra for them or for Ollama. Enable `cache_telemetry` to see cache
-reads and writes on `llm_response_received` events.
+nothing extra for them or for Ollama.
+
+When the provider reports them, `usage` on `llm_response_received` events
+carries `cache_read_tokens`, `cache_write_tokens` and `cache_write_1h_tokens`,
+the one-hour share of the writes. All three are omitted when the agent uses
+`pii`. `cost_usd` prices writes at `cache_write_usd_per_mtok` and
+`cache_write_1h_usd_per_mtok`; writes reported without a TTL split are priced
+at the agent's `prompt_cache` TTL, `5m` when unset. Enable `cache_telemetry`
+to also get the raw provider counts as `reported_usage`.
 
 ## Command filter packs
 

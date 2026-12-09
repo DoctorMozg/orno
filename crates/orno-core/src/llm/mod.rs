@@ -461,7 +461,7 @@ impl LlmResponse {
 }
 
 /// Token counts for one LLM call.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct Usage {
     /// Tokens in the request.
     pub prompt_tokens: u32,
@@ -470,10 +470,15 @@ pub struct Usage {
     /// Sum charged against the token budget.
     pub total_tokens: u32,
     /// Part of `prompt_tokens` served from the provider cache, when reported.
-    /// Priced, never emitted: cache observations reach events only through
-    /// opt-in `cache_telemetry`.
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_tokens: Option<u32>,
+    /// Part of `prompt_tokens` written to the provider cache, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u32>,
+    /// Part of `cache_write_tokens` written with the one-hour TTL, when the
+    /// provider reports the split.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_tokens: Option<u32>,
 }
 
 /// Every LLM call goes through this trait; implementations wrap a

@@ -299,6 +299,15 @@ export interface RunFailureMcpServerFailed {
 
 /** Token counts for one LLM call. */
 export interface Usage {
+  /** Part of `prompt_tokens` served from the provider cache, when reported. */
+  readonly cache_read_tokens?: number | null;
+  /**
+   * Part of `cache_write_tokens` written with the one-hour TTL, when the
+   * provider reports the split.
+   */
+  readonly cache_write_1h_tokens?: number | null;
+  /** Part of `prompt_tokens` written to the provider cache, when reported. */
+  readonly cache_write_tokens?: number | null;
   /** Tokens in the reply. */
   readonly completion_tokens: number;
   /** Tokens in the request. */

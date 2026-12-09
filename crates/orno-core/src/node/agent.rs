@@ -317,7 +317,7 @@ mod tests {
                 prompt_tokens: 3,
                 completion_tokens: 4,
                 total_tokens: 7,
-                cache_read_tokens: None,
+                ..Default::default()
             }),
             iterations: 0,
             total_tokens: 7,

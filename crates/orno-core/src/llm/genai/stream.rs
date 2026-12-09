@@ -353,7 +353,8 @@ mod tests {
     // Over the shared 512-byte API-error cap with room for the marker, so a cut body is shorter.
     const LONG_MESSAGE_BYTES: usize = 600;
 
-    type UsageCounts = (u32, u32, u32, Option<u32>);
+    /// Prompt, completion, total, cache reads, cache writes and the 1h share of writes.
+    type UsageCounts = (u32, u32, u32, Option<u32>, Option<u32>, Option<u32>);
     type ReportedCounts = (Option<u32>, Option<u32>, Option<u32>, Option<u32>);
 
     fn provider_transport(provider: &str) -> GenAiTransport {
@@ -634,6 +635,8 @@ mod tests {
                 usage.completion_tokens,
                 usage.total_tokens,
                 usage.cache_read_tokens,
+                usage.cache_write_tokens,
+                usage.cache_write_1h_tokens,
             )
         })
     }
@@ -671,7 +674,7 @@ mod tests {
 
         assert_eq!(texts, ["Good", "bye, ", "world"]);
         assert_eq!(response.content, "Goodbye, world");
-        assert_eq!(usage_counts(&response), Some((12, 5, 17, None)));
+        assert_eq!(usage_counts(&response), Some((12, 5, 17, None, None, None)));
         assert_eq!(response.finish_reason.as_deref(), Some("end_turn"));
         assert!(response.tool_calls.is_empty());
     }
@@ -855,6 +858,54 @@ mod tests {
         );
         assert_eq!(usage_counts(&stream_reply), usage_counts(&complete_reply));
         assert_eq!(stream_reply.content, "goodbye");
+    }
+
+    /// 20 fresh input tokens, 30 cache reads and 50 cache writes, 40 of them for 1h.
+    fn anthropic_cache_usage(output_tokens: u32) -> Value {
+        json!({
+            "input_tokens": 20,
+            "output_tokens": output_tokens,
+            "cache_read_input_tokens": 30,
+            "cache_creation_input_tokens": 50,
+            "cache_creation": {"ephemeral_5m_input_tokens": 10, "ephemeral_1h_input_tokens": 40},
+        })
+    }
+
+    #[tokio::test]
+    async fn cache_write_counts_from_an_anthropic_reply_reach_usage() {
+        let body = json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude",
+            "content": [{"type": "text", "text": "goodbye"}], "stop_reason": "end_turn",
+            "stop_sequence": null, "usage": anthropic_cache_usage(7),
+        });
+
+        let reply = completed(body).await;
+
+        // genai's prompt count is input + reads + writes: 20 + 30 + 50; total adds the 7 output.
+        assert_eq!(
+            usage_counts(&reply),
+            Some((100, 7, 107, Some(30), Some(50), Some(40)))
+        );
+    }
+
+    // Anthropic repeats the cache totals in `message_delta` without the TTL breakdown.
+    #[rstest]
+    #[case::totals_repeated_in_delta(json!({
+        "input_tokens": 20, "output_tokens": 7,
+        "cache_read_input_tokens": 30, "cache_creation_input_tokens": 50,
+    }))]
+    #[case::output_only_delta(json!({"output_tokens": 7}))]
+    #[tokio::test]
+    async fn cache_write_counts_from_an_anthropic_stream_reach_usage(#[case] end_usage: Value) {
+        let body = text_stream(&["good", "bye"], anthropic_cache_usage(1), end_usage);
+
+        let (reply, _) = streamed(body).await;
+
+        assert_eq!(
+            usage_counts(&reply),
+            Some((100, 7, 107, Some(30), Some(50), Some(40)))
+        );
+        assert_eq!(reply.content, "goodbye");
     }
 
     #[rstest]

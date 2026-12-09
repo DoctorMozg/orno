@@ -204,7 +204,7 @@ async fn summary_tokens_count_against_the_budget() {
         prompt_tokens: 900,
         completion_tokens: 200,
         total_tokens: 1100,
-        cache_read_tokens: None,
+        ..Default::default()
     });
     let transport = Arc::new(RecordingScriptedTransport::new(vec![
         tool_turn("c1"),
@@ -282,7 +282,7 @@ async fn provider_usage_calibrates_the_next_context_fit(
             prompt_tokens,
             completion_tokens: 5,
             total_tokens: prompt_tokens + 5,
-            cache_read_tokens: None,
+            ..Default::default()
         });
     }
     let transport = Arc::new(RecordingScriptedTransport::new(vec![

@@ -141,7 +141,7 @@ async fn max_tokens_decrements_across_iterations() {
             prompt_tokens: 200,
             completion_tokens: 200,
             total_tokens: 400,
-            cache_read_tokens: None,
+            ..Default::default()
         }),
         tool_calls: vec![OrnoChatToolCall {
             call_id: "c1".into(),
@@ -157,7 +157,7 @@ async fn max_tokens_decrements_across_iterations() {
             prompt_tokens: 0,
             completion_tokens: 0,
             total_tokens: 0,
-            cache_read_tokens: None,
+            ..Default::default()
         }),
         ..LlmResponse::default()
     };
@@ -617,7 +617,7 @@ async fn token_budget_exhausted_before_iteration_does_not_call_transport() {
             prompt_tokens: 200,
             completion_tokens: 200,
             total_tokens: 400,
-            cache_read_tokens: None,
+            ..Default::default()
         }),
         tool_calls: vec![OrnoChatToolCall {
             call_id: "c1".into(),

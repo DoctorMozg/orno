@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::PipelineError;
 use crate::llm::{Effort, EndpointOverride, Usage};
 use crate::middleware::MiddlewareConfig;
+use crate::middleware::cache::CacheTtl;
 use crate::tool::ToolEffect;
 
 use super::secret::{RedactedValues, SecretString};
@@ -174,22 +175,37 @@ pub struct Price {
 }
 
 impl Price {
-    /// Cost of one call's reported usage.
+    /// Cost of one call's reported usage; writes without a TTL split count as 5m.
     #[must_use]
     pub fn cost_usd(self, usage: &Usage) -> f64 {
-        let cached = self.discounted_cache_reads(usage);
-        let fresh = usage.prompt_tokens - cached;
-        let cache_price = self
-            .cache_read_usd_per_mtok
-            .unwrap_or(self.input_usd_per_mtok);
-        (f64::from(fresh) * self.input_usd_per_mtok
-            + f64::from(cached) * cache_price
+        self.cost_usd_with_write_ttl(usage, CacheTtl::FiveMinutes)
+    }
+
+    /// Cost of one call's reported usage, pricing cache writes the provider
+    /// reported without a 5m/1h split at `unsplit_writes`.
+    #[must_use]
+    pub fn cost_usd_with_write_ttl(self, usage: &Usage, unsplit_writes: CacheTtl) -> f64 {
+        let prompt = usage.prompt_tokens;
+        let reads = usage.cache_read_tokens.unwrap_or(0).min(prompt);
+        let writes = usage.cache_write_tokens.unwrap_or(0).min(prompt - reads);
+        let writes_1h = match usage.cache_write_1h_tokens {
+            Some(reported) => reported.min(writes),
+            None if unsplit_writes == CacheTtl::OneHour => writes,
+            None => 0,
+        };
+        let fresh = prompt - reads - writes;
+        let input = self.input_usd_per_mtok;
+        (f64::from(fresh) * input
+            + f64::from(reads) * self.cache_read_usd_per_mtok.unwrap_or(input)
+            + f64::from(writes - writes_1h) * self.cache_write_usd_per_mtok.unwrap_or(input)
+            + f64::from(writes_1h) * self.cache_write_1h_usd_per_mtok.unwrap_or(input)
             + f64::from(usage.completion_tokens) * self.output_usd_per_mtok)
             / 1_000_000.0
     }
 
     /// Tokens one call charges against `max_total_tokens`: a cached prompt
-    /// token counts at the ratio of the cache-read price to the input price.
+    /// token counts at the ratio of the cache-read price to the input price,
+    /// a cache write counts 1:1.
     #[must_use]
     pub fn budget_tokens(self, usage: &Usage) -> u64 {
         let total = u64::from(usage.total_tokens);
@@ -893,6 +909,7 @@ mod unknown_field_tests {
 #[cfg(test)]
 mod price_tests {
     use super::*;
+    use crate::middleware::cache::CacheTtl;
     use rstest::rstest;
 
     const CACHED: Price = Price {
@@ -907,13 +924,15 @@ mod price_tests {
         ..CACHED
     };
 
-    /// 100k prompt tokens, 80k of them from cache, and 10k completion tokens.
-    fn usage(cache_read_tokens: Option<u32>) -> Usage {
+    /// 100k prompt tokens and 10k completion tokens with the given cache reads, writes and 1h writes.
+    fn usage(reads: Option<u32>, writes: Option<u32>, writes_1h: Option<u32>) -> Usage {
         Usage {
             prompt_tokens: 100_000,
             completion_tokens: 10_000,
             total_tokens: 110_000,
-            cache_read_tokens,
+            cache_read_tokens: reads,
+            cache_write_tokens: writes,
+            cache_write_1h_tokens: writes_1h,
         }
     }
 
@@ -927,7 +946,7 @@ mod price_tests {
         #[case] cost: f64,
         #[case] tokens: u64,
     ) {
-        let usage = usage(cached);
+        let usage = usage(cached, None, None);
         assert!(
             (price.cost_usd(&usage) - cost).abs() < 1e-9,
             "{}",
@@ -938,8 +957,76 @@ mod price_tests {
 
     #[test]
     fn a_cache_count_above_the_prompt_is_capped_at_the_prompt() {
-        let usage = usage(Some(500_000));
+        let usage = usage(Some(500_000), None, None);
         assert_eq!(CACHED.budget_tokens(&usage), 10_000 + 10_000);
         assert!((CACHED.cost_usd(&usage) - (0.1 + 0.2)).abs() < 1e-9);
+    }
+
+    /// Anthropic-style premiums: 5m writes at 1.25x input, 1h writes at 2x.
+    const WRITE_PRICED: Price = Price {
+        cache_write_usd_per_mtok: Some(12.5),
+        cache_write_1h_usd_per_mtok: Some(20.0),
+        ..CACHED
+    };
+    const FIVE_MINUTE_PRICED: Price = Price {
+        cache_write_1h_usd_per_mtok: None,
+        ..WRITE_PRICED
+    };
+
+    // Per million tokens: input 10, output 20, read 1, 5m write 12.5, 1h write 20.
+    // Output is always 10k * 20 = 0.2.
+    #[rstest]
+    // fresh 70k * 10 = 0.7, reads 30k * 1 = 0.03.
+    #[case::reads(WRITE_PRICED, usage(Some(30_000), None, None), CacheTtl::FiveMinutes, 0.7 + 0.03 + 0.2)]
+    // fresh 80k * 10 = 0.8, writes 20k * 12.5 = 0.25.
+    #[case::five_minute_writes(WRITE_PRICED, usage(None, Some(20_000), None), CacheTtl::FiveMinutes, 0.8 + 0.25 + 0.2)]
+    // The 1h split wins over the TTL: fresh 0.8, 1h writes 20k * 20 = 0.4.
+    #[case::one_hour_writes(WRITE_PRICED, usage(None, Some(20_000), Some(20_000)), CacheTtl::FiveMinutes, 0.8 + 0.4 + 0.2)]
+    // fresh 50k * 10 = 0.5, reads 0.03, 5m writes 15k * 12.5 = 0.1875, 1h writes 5k * 20 = 0.1.
+    #[case::mixed_split(WRITE_PRICED, usage(Some(30_000), Some(20_000), Some(5_000)), CacheTtl::OneHour, 0.5 + 0.03 + 0.1875 + 0.1 + 0.2)]
+    // No split reported, 5m TTL: all 20k writes at 12.5 = 0.25.
+    #[case::missing_split_ttl_5m(WRITE_PRICED, usage(None, Some(20_000), None), CacheTtl::FiveMinutes, 0.8 + 0.25 + 0.2)]
+    // No split reported, 1h TTL: all 20k writes at 20 = 0.4.
+    #[case::missing_split_ttl_1h(WRITE_PRICED, usage(None, Some(20_000), None), CacheTtl::OneHour, 0.8 + 0.4 + 0.2)]
+    // An unset 1h price falls back to input: 20k * 10 = 0.2.
+    #[case::unset_1h_price(FIVE_MINUTE_PRICED, usage(None, Some(20_000), Some(20_000)), CacheTtl::OneHour, 0.8 + 0.2 + 0.2)]
+    // 2.3.0 formula: (100k - 30k reads) * 10 = 0.7, reads 30k * 1 = 0.03; writes at input.
+    #[case::unset_write_prices_5m(CACHED, usage(Some(30_000), Some(20_000), Some(5_000)), CacheTtl::FiveMinutes, 0.7 + 0.03 + 0.2)]
+    #[case::unset_write_prices_1h(CACHED, usage(Some(30_000), Some(20_000), None), CacheTtl::OneHour, 0.7 + 0.03 + 0.2)]
+    // 2.3.0 formula without any cache price: 100k * 10 = 1.0.
+    #[case::unset_cache_prices(UNCACHED, usage(Some(30_000), Some(20_000), Some(5_000)), CacheTtl::OneHour, 1.0 + 0.2)]
+    // Writes are capped at the prompt: 100k * 12.5 = 1.25, nothing fresh.
+    #[case::writes_above_the_prompt(WRITE_PRICED, usage(None, Some(200_000), None), CacheTtl::FiveMinutes, 1.25 + 0.2)]
+    fn cache_write_cost_uses_the_write_prices(
+        #[case] price: Price,
+        #[case] usage: Usage,
+        #[case] ttl: CacheTtl,
+        #[case] cost: f64,
+    ) {
+        let priced = price.cost_usd_with_write_ttl(&usage, ttl);
+        assert!(
+            (priced - cost).abs() < 1e-9,
+            "expected {cost}, got {priced}"
+        );
+        let default_ttl = price.cost_usd_with_write_ttl(&usage, CacheTtl::FiveMinutes);
+        assert!(
+            (price.cost_usd(&usage) - default_ttl).abs() < 1e-9,
+            "cost_usd prices unsplit writes as 5m: {} vs {default_ttl}",
+            price.cost_usd(&usage)
+        );
+    }
+
+    #[rstest]
+    // Writes cost more than input but still count 1:1.
+    #[case::writes_only(WRITE_PRICED, usage(None, Some(20_000), Some(5_000)), 110_000)]
+    // Reads keep the 1/10 ratio: 110k - 30k + 3k; writes 1:1.
+    #[case::reads_and_writes(WRITE_PRICED, usage(Some(30_000), Some(20_000), Some(5_000)), 83_000)]
+    #[case::unset_write_prices(CACHED, usage(Some(30_000), Some(20_000), None), 83_000)]
+    fn cache_write_tokens_count_one_to_one_against_the_token_budget(
+        #[case] price: Price,
+        #[case] usage: Usage,
+        #[case] tokens: u64,
+    ) {
+        assert_eq!(price.budget_tokens(&usage), tokens);
     }
 }
