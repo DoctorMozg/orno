@@ -171,7 +171,7 @@ fn events() -> Vec<Event> {
                 prompt_tokens: 1,
                 completion_tokens: 2,
                 total_tokens: 3,
-                cache_read_tokens: None,
+                ..Default::default()
             }),
             reported_usage: Some(ReportedUsage {
                 input_tokens: Some(1),
@@ -181,6 +181,22 @@ fn events() -> Vec<Event> {
             }),
             cost_usd: Some(0.25),
             content_excerpt: s("hello"),
+        },
+        Event::LlmResponseReceived {
+            run_id: run_id(),
+            node_id: node_id(),
+            finish_reason: Some(s("stop")),
+            usage: Some(Usage {
+                prompt_tokens: 100,
+                completion_tokens: 2,
+                total_tokens: 102,
+                cache_read_tokens: Some(30),
+                cache_write_tokens: Some(20),
+                cache_write_1h_tokens: Some(5),
+            }),
+            reported_usage: None,
+            cost_usd: Some(0.5),
+            content_excerpt: s("cached"),
         },
         Event::LlmResponseReceived {
             run_id: run_id(),

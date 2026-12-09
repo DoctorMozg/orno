@@ -42,7 +42,7 @@ impl LlmTransport for DummyTransport {
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 total_tokens: 0,
-                cache_read_tokens: None,
+                ..Default::default()
             }),
             ..LlmResponse::default()
         })
@@ -77,7 +77,7 @@ impl ScriptedTransport {
                 prompt_tokens: 10,
                 completion_tokens: 5,
                 total_tokens: 15,
-                cache_read_tokens: None,
+                ..Default::default()
             }),
             ..LlmResponse::default()
         }
@@ -96,7 +96,7 @@ impl ScriptedTransport {
                 prompt_tokens: 10,
                 completion_tokens: 5,
                 total_tokens: 15,
-                cache_read_tokens: None,
+                ..Default::default()
             }),
             tool_calls: vec![OrnoChatToolCall {
                 call_id: call_id.into(),

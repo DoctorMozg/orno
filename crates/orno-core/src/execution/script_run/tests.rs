@@ -74,7 +74,7 @@ pub(super) fn text_reply(text: &str) -> LlmResponse {
             prompt_tokens: 10,
             completion_tokens: 5,
             total_tokens: 15,
-            cache_read_tokens: None,
+            ..Default::default()
         }),
         ..LlmResponse::default()
     }

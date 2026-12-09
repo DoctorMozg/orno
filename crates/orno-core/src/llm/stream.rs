@@ -73,6 +73,7 @@ pub(crate) mod tests {
                 completion_tokens: 4,
                 total_tokens: 15,
                 cache_read_tokens: Some(3),
+                ..Default::default()
             }),
             reasoning: vec![ReasoningPart::Signature {
                 signature: "sig".into(),
@@ -110,7 +111,6 @@ pub(crate) mod tests {
             .await
             .expect("the fake never fails");
 
-        // `Usage::cache_read_tokens` is never serialized, so it is compared on its own.
         assert_eq!(
             serde_json::to_value(&streamed).unwrap(),
             serde_json::to_value(canned_reply()).unwrap()

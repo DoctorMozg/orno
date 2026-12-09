@@ -159,7 +159,7 @@ async fn parent_token_budget_covers_subagent_spend() {
             prompt_tokens: 40,
             completion_tokens: 40,
             total_tokens: 80,
-            cache_read_tokens: None,
+            ..Default::default()
         }),
         ..LlmResponse::default()
     };
@@ -265,7 +265,7 @@ async fn parent_token_budget_breach_on_subagent_overrun() {
             prompt_tokens: 40,
             completion_tokens: 40,
             total_tokens: 80,
-            cache_read_tokens: None,
+            ..Default::default()
         }),
         ..LlmResponse::default()
     };
@@ -278,7 +278,7 @@ async fn parent_token_budget_breach_on_subagent_overrun() {
             prompt_tokens: 15,
             completion_tokens: 15,
             total_tokens: 30,
-            cache_read_tokens: None,
+            ..Default::default()
         }),
         ..LlmResponse::default()
     };
@@ -438,7 +438,7 @@ async fn grandchild_token_spend_trips_the_root_budget() {
         prompt_tokens: 75,
         completion_tokens: 75,
         total_tokens: 150,
-        cache_read_tokens: None,
+        ..Default::default()
     });
     let transport = Arc::new(RecordingScriptedTransport::new(vec![
         tool_calls_response(&[("c1", "subagent_child", serde_json::json!({"prompt": "go"}))]),

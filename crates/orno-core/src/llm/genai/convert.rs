@@ -465,16 +465,20 @@ pub(super) fn convert_usage(u: &genai::chat::Usage) -> Option<Usage> {
     if prompt == 0 && completion == 0 && total == 0 {
         return None;
     }
-    let cache_read = u
-        .prompt_tokens_details
-        .as_ref()
-        .map(|details| nonneg(details.cached_tokens))
-        .filter(|&cached| cached > 0);
+    let details = u.prompt_tokens_details.as_ref();
+    let positive = |n: u32| (n > 0).then_some(n);
+    let cache_read = details.and_then(|d| positive(nonneg(d.cached_tokens)));
+    let cache_write = details.and_then(|d| positive(nonneg(d.cache_creation_tokens)));
+    let cache_write_1h = details
+        .and_then(|d| d.cache_creation_details.as_ref())
+        .and_then(|split| positive(nonneg(split.ephemeral_1h_tokens)));
     Some(Usage {
         prompt_tokens: prompt,
         completion_tokens: completion,
         total_tokens: total,
         cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        cache_write_1h_tokens: cache_write_1h,
     })
 }
 
@@ -1092,6 +1096,46 @@ mod tests {
             completion_tokens_details: None,
         };
         assert_eq!(convert_usage(&u).unwrap().cache_read_tokens, Some(80));
+    }
+
+    #[rstest::rstest]
+    #[case::both_ttls(Some(50), Some((Some(10), Some(40))), (Some(50), Some(40)))]
+    #[case::five_minute_only(Some(50), Some((Some(50), None)), (Some(50), None))]
+    #[case::no_ttl_split(Some(50), None, (Some(50), None))]
+    #[case::no_writes(None, None, (None, None))]
+    #[case::zero_writes(Some(0), Some((None, Some(0))), (None, None))]
+    fn cache_write_counts_come_from_prompt_tokens_details(
+        #[case] creation: Option<i32>,
+        #[case] split: Option<(Option<i32>, Option<i32>)>,
+        #[case] expected: (Option<u32>, Option<u32>),
+    ) {
+        let u = genai::chat::Usage {
+            prompt_tokens: Some(100),
+            completion_tokens: Some(5),
+            total_tokens: Some(105),
+            prompt_tokens_details: Some(genai::chat::PromptTokensDetails {
+                cached_tokens: Some(30),
+                cache_creation_tokens: creation,
+                cache_creation_details: split.map(|(five_minute, one_hour)| {
+                    genai::chat::CacheCreationDetails {
+                        ephemeral_5m_tokens: five_minute,
+                        ephemeral_1h_tokens: one_hour,
+                    }
+                }),
+                ..Default::default()
+            }),
+            completion_tokens_details: None,
+        };
+        let usage = convert_usage(&u).unwrap();
+        assert_eq!(
+            (
+                usage.cache_read_tokens,
+                usage.cache_write_tokens,
+                usage.cache_write_1h_tokens
+            ),
+            (Some(30), expected.0, expected.1)
+        );
+        assert_eq!(usage.prompt_tokens, 100);
     }
 
     #[test]

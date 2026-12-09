@@ -100,7 +100,7 @@ async fn retry_once_second_parse_error_on_same_call_id_terminates_with_parse_fai
             prompt_tokens: 10,
             completion_tokens: 5,
             total_tokens: 15,
-            cache_read_tokens: None,
+            ..Default::default()
         }),
         tool_calls: vec![same_call.clone(), same_call],
         ..LlmResponse::default()
