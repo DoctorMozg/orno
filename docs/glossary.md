@@ -76,7 +76,7 @@ Vocabulary you will see in the docs, in the codebase, and in event logs. Terms a
 
 **Subagent tool.** The synthetic tool exposed for delegating to a child agent. Reference form: `subagent.<agent-name>`. Argument shape: `{ prompt: string }`.
 
-**Effect class.** Declared category of side-effects a tool can produce. Builtins are classified statically (`Read` is local read-only, `Bash` is mutations plus network, etc.). MCP tools take the effect their server declares in `effect`, mutations plus network by default, because orno cannot introspect a remote server's per-tool semantics.
+**Effect class.** Declared category of side-effects a tool can produce. Builtins are classified statically (`Read` is local read-only, `Bash` is mutations plus network, etc.). MCP tools take the effect their server declares in `effect`, mutations plus network by default. orno relies on that declaration because it cannot introspect a remote server's per-tool semantics.
 
 **`SetState`.** Builtin tool that writes single-level keys on the call's own state. Gated by `policy.allow_context_writes`. The script reads them as `result.state`.
 

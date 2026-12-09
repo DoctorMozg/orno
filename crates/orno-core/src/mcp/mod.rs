@@ -109,6 +109,12 @@ pub trait McpClient: Send + Sync + std::fmt::Debug {
     /// tool handler turns into model feedback rather than a terminal error.
     async fn call_tool(&self, tool: &str, args: Value) -> Result<McpToolCallResult, McpError>;
 
+    /// Whether a call starting now would still be sent; `false` once the run
+    /// deadline has passed, so callers can skip recording a send that never happens.
+    async fn has_time_left(&self) -> bool {
+        true
+    }
+
     /// Invoke `tools/call` while retaining content boundaries for privacy checks.
     /// Clients implementing only `call_tool` supply their flattened text as one block.
     async fn call_tool_with_content(

@@ -859,7 +859,7 @@ pub fn warnings(agents: &BTreeMap<String, AgentConfig>) -> Vec<String> {
         .map(|(name, _)| {
             format!(
                 "agent `{name}` lists MCP tools but declares `roots`/`allowed_domains`; \
-                 MCP servers run out of process and only URLs in their arguments are gated"
+                 MCP servers run out of process; only URLs in the arguments of tools whose server effect includes network are gated"
             )
         });
     unused_domains.chain(unscoped_mcp).collect()
