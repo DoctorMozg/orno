@@ -13,7 +13,10 @@ use crate::llm::genai::has_legacy_effort_suffix;
 use crate::tool::net_guard::{is_blocked_ip, literal_ip};
 use crate::tool::{JAILED_BUILTINS, ToolEffect, builtin_effect};
 
-use super::schema::{AgentConfig, AgentPolicy, McpAuthConfig, McpServerConfig, OnHistoryOverflow};
+use super::schema::{
+    AgentConfig, AgentPolicy, McpAuthConfig, McpDefaults, McpServerConfig, OnHistoryOverflow,
+    RetryPolicy,
+};
 use super::secret::SecretString;
 
 /// One error is reported as is, several as a numbered list.
@@ -232,6 +235,51 @@ pub(crate) fn validate_mcp_servers(
     }
 }
 
+pub(crate) fn validate_mcp_defaults(defaults: &McpDefaults, errors: &mut Vec<String>) {
+    if defaults.call_timeout_secs == Some(0) {
+        errors.push("mcp_defaults: `call_timeout_secs` must be greater than zero".to_string());
+    }
+}
+
+/// `at` names the scope, `retry` for the plan or `agents.<name>.retry`.
+pub(crate) fn validate_retry(at: &str, retry: &RetryPolicy, errors: &mut Vec<String>) {
+    if !(1..=10).contains(&retry.max_attempts) {
+        errors.push(format!("{at}.max_attempts must be between 1 and 10"));
+    }
+    if retry.base_delay_ms == 0 {
+        errors.push(format!("{at}.base_delay_ms must be greater than zero"));
+    }
+    if retry.max_delay_ms < retry.base_delay_ms {
+        errors.push(format!(
+            "{at}.max_delay_ms must be at least base_delay_ms ({})",
+            retry.base_delay_ms
+        ));
+    }
+}
+
+/// `window` is the agent's effective context budget window, if any: a
+/// response that fills it leaves no room for the prompt.
+pub(crate) fn validate_output_cap(
+    name: &str,
+    policy: &AgentPolicy,
+    window: Option<u32>,
+    errors: &mut Vec<String>,
+) {
+    let Some(cap) = policy.max_output_tokens else {
+        return;
+    };
+    if cap == 0 {
+        errors.push(format!("agent `{name}`: max_output_tokens must be > 0"));
+    } else if let Some(window) = window
+        && cap >= window
+    {
+        errors.push(format!(
+            "agent `{name}`: max_output_tokens ({cap}) must be below the context budget's \
+             window_tokens ({window})"
+        ));
+    }
+}
+
 pub(crate) fn validate_agents(
     agents: &BTreeMap<String, AgentConfig>,
     mcp_servers: &BTreeMap<String, McpServerConfig>,
@@ -258,6 +306,9 @@ pub(crate) fn validate_agents(
         validate_output_schema(name, config, errors);
         validate_endpoint(name, config, errors);
         validate_cost(name, config, errors);
+        if let Some(retry) = &config.retry {
+            validate_retry(&format!("agents.{name}.retry"), retry, errors);
+        }
         for tool in &config.allowed_tools {
             validate_tool(name, config, tool, (agents, mcp_servers), errors);
         }
@@ -304,6 +355,11 @@ fn validate_cost(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
             ("input_usd_per_mtok", Some(price.input_usd_per_mtok)),
             ("output_usd_per_mtok", Some(price.output_usd_per_mtok)),
             ("cache_read_usd_per_mtok", price.cache_read_usd_per_mtok),
+            ("cache_write_usd_per_mtok", price.cache_write_usd_per_mtok),
+            (
+                "cache_write_1h_usd_per_mtok",
+                price.cache_write_1h_usd_per_mtok,
+            ),
         ]
         .into_iter()
         .filter_map(|(field, value)| Some((field, value?)))
@@ -494,22 +550,19 @@ fn validate_tool(
         }
     } else if tool.starts_with("mcp.") {
         match mcp_tool_parts(tool) {
-            Some((server, _)) => {
-                if mcp_servers.contains_key(server) {
-                    // The server runs out of process, so its effects are unknown
-                    // and gated like Bash.
-                    check_effect(
-                        agent,
-                        tool,
-                        ToolEffect::MutationsAndNetwork,
-                        &config.policy,
-                        errors,
-                    );
-                } else {
-                    errors.push(format!(
-                        "agent `{agent}` allowed_tools: `{tool}` references undeclared MCP server `{server}`"
-                    ));
-                }
+            Some((server, _)) => match mcp_servers.get(server) {
+                // The server runs out of process, so the author's declared
+                // effect is the only grant; it defaults to both gates, like Bash.
+                Some(cfg) => check_effect(
+                    agent,
+                    tool,
+                    ToolEffect::from(cfg.effect()),
+                    &config.policy,
+                    errors,
+                ),
+                None => errors.push(format!(
+                    "agent `{agent}` allowed_tools: `{tool}` references undeclared MCP server `{server}`"
+                )),
             },
             _ => errors.push(format!(
                 "agent `{agent}` allowed_tools: `{tool}` is not a valid mcp tool reference \

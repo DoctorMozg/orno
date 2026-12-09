@@ -34,6 +34,17 @@
         }
       ]
     },
+    "mcp_defaults": {
+      "description": "Defaults for MCP servers that do not set their own.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/McpDefaults"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "mcp_servers": {
       "description": "MCP servers; those an agent references are spawned at run start and\ntorn down at run end.",
       "type": "object",
@@ -45,6 +56,17 @@
     "middleware": {
       "description": "Defaults for agents and run-level middleware.",
       "$ref": "#/$defs/MiddlewareConfig"
+    },
+    "retry": {
+      "description": "Retry policy for every agent's LLM calls; an agent's `retry` overrides it.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RetryPolicy"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "additionalProperties": false,
@@ -118,6 +140,17 @@
           "description": "`LlmTransport` provider key. Default in v0.1 is `openrouter`.",
           "type": "string"
         },
+        "retry": {
+          "description": "Retry policy for this agent's LLM calls; overrides the plan's `retry`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "system": {
           "description": "Optional system prompt.",
           "type": [
@@ -185,6 +218,15 @@
           ],
           "format": "uint",
           "default": 4194304,
+          "minimum": 0
+        },
+        "max_output_tokens": {
+          "description": "Cap on the tokens the model may generate in one response. Must be\nbelow `window_tokens` when a context budget applies.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
           "minimum": 0
         },
         "max_subagent_depth": {
@@ -398,6 +440,31 @@
         },
         {
           "$ref": "#/$defs/DisabledMiddleware"
+        }
+      ]
+    },
+    "DeclaredEffect": {
+      "description": "The side effects a pipeline author grants a tool orno cannot inspect.",
+      "oneOf": [
+        {
+          "description": "No side effects; needs neither gate.",
+          "type": "string",
+          "const": "read_only"
+        },
+        {
+          "description": "Network access; needs `allow_network`.",
+          "type": "string",
+          "const": "network"
+        },
+        {
+          "description": "Local mutations; needs `allow_mutations`.",
+          "type": "string",
+          "const": "mutations"
+        },
+        {
+          "description": "Both; needs both gates.",
+          "type": "string",
+          "const": "mutations_and_network"
         }
       ]
     },
@@ -625,6 +692,22 @@
         }
       ]
     },
+    "McpDefaults": {
+      "description": "Plan-wide defaults for MCP servers.",
+      "type": "object",
+      "properties": {
+        "call_timeout_secs": {
+          "description": "Per-call `tools/call` timeout in seconds for servers that do not set\ntheir own; a server's value wins, then this, then 30.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "McpServerConfig": {
       "description": "MCP server declaration. Two transports in v0.1: stdio subprocess and\nHTTP.",
       "oneOf": [
@@ -647,6 +730,10 @@
               "items": {
                 "type": "string"
               }
+            },
+            "effect": {
+              "description": "Side effects of this server's tools. MCP tool annotations are not\nread: this is the only grant, and the default assumes both.",
+              "$ref": "#/$defs/DeclaredEffect"
             },
             "env": {
               "type": "object",
@@ -698,6 +785,10 @@
               "format": "uint64",
               "default": null,
               "minimum": 0
+            },
+            "effect": {
+              "description": "Side effects of this server's tools. MCP tool annotations are not\nread: this is the only grant, and the default assumes both.",
+              "$ref": "#/$defs/DeclaredEffect"
             },
             "headers": {
               "type": "object",
@@ -824,6 +915,22 @@
       "properties": {
         "cache_read_usd_per_mtok": {
           "description": "Price of prompt tokens served from the provider cache.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "cache_write_1h_usd_per_mtok": {
+          "description": "Price of prompt tokens written to the provider cache with the 1-hour\nTTL; unset means the input price. Anthropic charges 2x input.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "cache_write_usd_per_mtok": {
+          "description": "Price of prompt tokens written to the provider cache with the 5-minute\nTTL; unset means the input price. Anthropic charges 1.25x input.",
           "type": [
             "number",
             "null"
@@ -957,6 +1064,36 @@
             "pattern"
           ]
         }
+      ]
+    },
+    "RetryPolicy": {
+      "description": "Retries of a failed LLM call: up to `max_attempts` attempts in all, with\nexponential backoff from `base_delay_ms` capped at `max_delay_ms`. Which\nfailures are retried is fixed, not configurable.",
+      "type": "object",
+      "properties": {
+        "base_delay_ms": {
+          "description": "Delay before the first retry, in milliseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "max_attempts": {
+          "description": "Attempts including the first, 1 to 10.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_delay_ms": {
+          "description": "Upper bound on any single delay, in milliseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "max_attempts",
+        "base_delay_ms",
+        "max_delay_ms"
       ]
     },
     "SandboxSpec": {

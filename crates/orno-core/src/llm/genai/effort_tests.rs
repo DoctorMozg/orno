@@ -15,6 +15,7 @@ fn transport_for(provider: &str) -> GenAiTransport {
         base_url: None,
         headers: BTreeMap::new(),
         price: None,
+        retry: None,
         middleware: Default::default(),
         policy: tests::default_policy(),
     };

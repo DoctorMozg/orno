@@ -36,6 +36,7 @@ class SandboxSpec(TypedDict):
 class AgentPolicy(TypedDict):
     max_iterations: int
     max_total_tokens: int
+    max_output_tokens: NotRequired[int]
     max_tool_calls: int
     max_subagent_depth: int
     allow_mutations: bool
@@ -57,6 +58,21 @@ class Price(TypedDict):
     input_usd_per_mtok: float
     output_usd_per_mtok: float
     cache_read_usd_per_mtok: NotRequired[float]
+    cache_write_usd_per_mtok: NotRequired[float]  # 5-minute TTL; unset: input price
+    cache_write_1h_usd_per_mtok: NotRequired[float]  # 1-hour TTL; unset: input price
+
+
+class RetryPolicy(TypedDict):
+    """LLM call retries; defaults are 3 attempts, 500 ms base and 8000 ms max delay."""
+
+    max_attempts: int
+    base_delay_ms: int
+    max_delay_ms: int
+
+
+DeclaredEffect: TypeAlias = Literal[
+    "read_only", "network", "mutations", "mutations_and_network"
+]
 
 
 class ToggleMiddlewareSettings(TypedDict):
@@ -129,6 +145,7 @@ class AgentConfig(TypedDict):
     base_url: NotRequired[str | None]
     headers: NotRequired[dict[str, SecretValue]]
     price: NotRequired[Price | None]
+    retry: NotRequired[RetryPolicy]
     middleware: NotRequired[MiddlewareConfig]
 
 
@@ -160,6 +177,7 @@ class McpStdioConfig(TypedDict):
     env: NotRequired[dict[str, SecretValue]]
     call_timeout_secs: NotRequired[int | None]  # seconds per tools/call, default 30
     startup_timeout_secs: NotRequired[int | None]
+    effect: NotRequired[DeclaredEffect]
 
 
 class McpHttpConfig(TypedDict):
@@ -169,6 +187,7 @@ class McpHttpConfig(TypedDict):
     auth: NotRequired[McpBearerAuth | McpBasicAuth | McpNoAuth | None]
     call_timeout_secs: NotRequired[int | None]  # seconds per tools/call, default 30
     startup_timeout_secs: NotRequired[int | None]
+    effect: NotRequired[DeclaredEffect]
 
 
 class SpecBudget(TypedDict):
@@ -177,6 +196,10 @@ class SpecBudget(TypedDict):
     max_cmd_calls: NotRequired[int | None]
     max_total_tokens: NotRequired[int | None]
     max_cost_usd: NotRequired[float | None]
+
+
+class McpDefaults(TypedDict, total=False):
+    call_timeout_secs: int  # for servers without their own, default 30
 
 
 class GitSpec(TypedDict):
@@ -194,6 +217,8 @@ class PlanSpec(TypedDict):
     mcp_servers: NotRequired[dict[str, McpStdioConfig | McpHttpConfig]]
     git: NotRequired[GitSpec | None]
     middleware: NotRequired[MiddlewareConfig]
+    retry: NotRequired[RetryPolicy]
+    mcp_defaults: NotRequired[McpDefaults]
 
 
 class EventEnvelope(TypedDict):

@@ -12,6 +12,8 @@ const PRICE: Price = Price {
     input_usd_per_mtok: 10.0,
     output_usd_per_mtok: 20.0,
     cache_read_usd_per_mtok: None,
+    cache_write_usd_per_mtok: None,
+    cache_write_1h_usd_per_mtok: None,
 };
 
 /// A call of 10k prompt and 5k completion tokens costs exactly 0.20 USD at `PRICE`.

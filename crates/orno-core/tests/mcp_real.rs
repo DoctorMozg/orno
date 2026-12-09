@@ -12,7 +12,7 @@
 #![allow(clippy::print_stderr)] // skip-tracing in integration tests
 
 use orno_core::mcp::{McpClient, RmcpClient};
-use orno_core::pipeline::schema::McpStdioConfig;
+use orno_core::pipeline::schema::{DeclaredEffect, McpStdioConfig};
 
 /// Pinned so a new upstream release cannot change the server under test.
 const FILESYSTEM_SERVER_PACKAGE: &str = "@modelcontextprotocol/server-filesystem@2.4.2";
@@ -53,6 +53,7 @@ fn filesystem_server_config(allowed_dir: &str) -> McpStdioConfig {
         env: std::collections::BTreeMap::new(),
         call_timeout_secs: None,
         startup_timeout_secs: None,
+        effect: DeclaredEffect::default(),
     }
 }
 

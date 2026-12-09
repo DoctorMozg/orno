@@ -9,7 +9,7 @@
 #![allow(clippy::print_stderr)] // skip-tracing in integration tests
 
 use orno_core::mcp::{McpClient, RmcpClient};
-use orno_core::pipeline::schema::McpStdioConfig;
+use orno_core::pipeline::schema::{DeclaredEffect, McpStdioConfig};
 
 /// A minimal Python3 MCP server. Handles `initialize`, the
 /// `notifications/initialized` notification, `tools/list`, and `tools/call`.
@@ -120,6 +120,7 @@ fn fake_server_config() -> McpStdioConfig {
         env: std::collections::BTreeMap::new(),
         call_timeout_secs: None,
         startup_timeout_secs: None,
+        effect: DeclaredEffect::default(),
     }
 }
 
@@ -335,6 +336,7 @@ async fn rmcp_client_empty_command_returns_spawn_error() {
         env: std::collections::BTreeMap::new(),
         call_timeout_secs: None,
         startup_timeout_secs: None,
+        effect: DeclaredEffect::default(),
     };
     let mut client = RmcpClient::new_stdio("empty".to_string(), &cfg).expect("client builds");
     let err = client.initialize().await.unwrap_err();
@@ -353,7 +355,7 @@ async fn rmcp_client_empty_command_returns_spawn_error() {
 
 mod http_transport {
     use orno_core::mcp::{McpClient, RmcpClient};
-    use orno_core::pipeline::schema::{McpAuthConfig, McpHttpConfig};
+    use orno_core::pipeline::schema::{DeclaredEffect, McpAuthConfig, McpHttpConfig};
     use std::collections::BTreeMap;
     use std::error::Error as _;
     use wiremock::matchers::{header, method, path};
@@ -386,6 +388,7 @@ mod http_transport {
             headers: BTreeMap::new(),
             call_timeout_secs: None,
             startup_timeout_secs: None,
+            effect: DeclaredEffect::default(),
         };
 
         let mut client =
@@ -422,6 +425,7 @@ mod http_transport {
             headers: BTreeMap::new(),
             call_timeout_secs: None,
             startup_timeout_secs: None,
+            effect: DeclaredEffect::default(),
         };
 
         let mut client =
@@ -456,6 +460,7 @@ mod http_transport {
             headers,
             call_timeout_secs: None,
             startup_timeout_secs: None,
+            effect: DeclaredEffect::default(),
         };
 
         let mut client =
@@ -487,6 +492,7 @@ mod http_transport {
             headers: BTreeMap::new(),
             call_timeout_secs: None,
             startup_timeout_secs: None,
+            effect: DeclaredEffect::default(),
         };
 
         let mut client =
@@ -511,6 +517,7 @@ mod http_transport {
             headers,
             call_timeout_secs: None,
             startup_timeout_secs: None,
+            effect: DeclaredEffect::default(),
         };
 
         let mut client =

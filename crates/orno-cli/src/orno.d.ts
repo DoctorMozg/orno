@@ -329,11 +329,29 @@ interface Price {
   output_usd_per_mtok: number;
   /** Price of prompt tokens read from the provider cache; omitted means the input price. */
   cache_read_usd_per_mtok?: number;
+  /** Price of prompt tokens written to the cache with the 5-minute TTL; omitted means the input price. */
+  cache_write_usd_per_mtok?: number;
+  /** Price of prompt tokens written to the cache with the 1-hour TTL; omitted means the input price. */
+  cache_write_1h_usd_per_mtok?: number;
 }
+
+/** Retries of a failed LLM call with exponential backoff. Default 3 / 500 / 8000. */
+interface RetryPolicy {
+  /** Attempts including the first, 1 to 10. */
+  max_attempts: number;
+  base_delay_ms: number;
+  /** At least `base_delay_ms`. */
+  max_delay_ms: number;
+}
+
+/** Side effects granted to tools orno cannot inspect; the default needs both gates. */
+type DeclaredEffect = "read_only" | "network" | "mutations" | "mutations_and_network";
 
 interface AgentPolicy {
   max_iterations: number;
   max_total_tokens: number;
+  /** Tokens the model may generate per response; below `window_tokens` under a context budget. */
+  max_output_tokens?: number;
   max_tool_calls: number;
   max_subagent_depth: number;
   allow_mutations: boolean;
@@ -400,6 +418,8 @@ interface AgentConfig {
   base_url?: string | null;
   headers?: Record<string, SecretString>;
   price?: Price | null;
+  /** Overrides the plan's `retry` for this agent. */
+  retry?: RetryPolicy;
   /** An object replaces that plugin's settings, false disables it, and omission inherits. */
   middleware?: MiddlewareConfig;
 }
@@ -449,6 +469,8 @@ type McpServerConfig =
       call_timeout_secs?: number | null;
       /** Seconds the whole startup (spawn, then `tools/list`) may take. Default 30. */
       startup_timeout_secs?: number | null;
+      /** Side effects of the server's tools; tool annotations are not read. */
+      effect?: DeclaredEffect;
     }
   | {
       transport: "http";
@@ -459,6 +481,8 @@ type McpServerConfig =
       call_timeout_secs?: number | null;
       /** Seconds the whole startup (connect, then `tools/list`) may take. Default 30. */
       startup_timeout_secs?: number | null;
+      /** Side effects of the server's tools; tool annotations are not read. */
+      effect?: DeclaredEffect;
     };
 
 interface SpecBudget {
@@ -470,6 +494,12 @@ interface SpecBudget {
   max_total_tokens?: number | null;
   /** Needs a `price` on every agent. */
   max_cost_usd?: number | null;
+}
+
+/** Plan-wide MCP server defaults. */
+interface McpDefaults {
+  /** `tools/call` timeout for servers that set none; a server's value wins, then this, then 30. */
+  call_timeout_secs?: number;
 }
 
 /** Opt-in git access; without it the script has no worktrees or merges. */
@@ -491,4 +521,7 @@ interface PlanSpec {
   git?: GitSpec | null;
   /** Middleware defaults for agents and run-level processing. */
   middleware?: MiddlewareConfig;
+  /** Retry policy for every agent's LLM calls. */
+  retry?: RetryPolicy;
+  mcp_defaults?: McpDefaults;
 }

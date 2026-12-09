@@ -795,3 +795,384 @@ mod credential_env_warnings {
         );
     }
 }
+
+mod price_cache_write {
+    use super::*;
+
+    fn with_price(rates: Value) -> Value {
+        let mut price = json!({ "input_usd_per_mtok": 3.0, "output_usd_per_mtok": 15.0 });
+        for (key, value) in rates.as_object().expect("rates are an object") {
+            price[key] = value.clone();
+        }
+        let mut cfg = agent(&[]);
+        cfg["price"] = price;
+        spec(json!({ "a": cfg }), json!({}))
+    }
+
+    fn priced(rates: Value) -> PipelineSpec {
+        check(with_price(rates)).expect("valid price")
+    }
+
+    #[test]
+    fn price_cache_write_rates_are_parsed() {
+        let parsed = priced(json!({
+            "cache_write_usd_per_mtok": 3.75, "cache_write_1h_usd_per_mtok": 6.0,
+        }));
+        let price = parsed.agents["a"].price.expect("price is set");
+        assert_eq!(price.cache_write_usd_per_mtok, Some(3.75));
+        assert_eq!(price.cache_write_1h_usd_per_mtok, Some(6.0));
+    }
+
+    #[test]
+    fn price_cache_write_rates_default_to_unset() {
+        let price = priced(json!({})).agents["a"].price.expect("price is set");
+        assert_eq!(price.cache_write_usd_per_mtok, None);
+        assert_eq!(price.cache_write_1h_usd_per_mtok, None);
+    }
+
+    #[test]
+    fn price_cache_write_zero_rates_are_accepted() {
+        let parsed = priced(json!({
+            "cache_write_usd_per_mtok": 0.0, "cache_write_1h_usd_per_mtok": 0.0,
+        }));
+        let price = parsed.agents["a"].price.expect("price is set");
+        assert_eq!(price.cache_write_usd_per_mtok, Some(0.0));
+        assert_eq!(price.cache_write_1h_usd_per_mtok, Some(0.0));
+    }
+
+    #[rstest]
+    fn price_cache_write_negative_rate_is_rejected(
+        #[values("cache_write_usd_per_mtok", "cache_write_1h_usd_per_mtok")] field: &str,
+    ) {
+        let err = rejection(with_price(json!({ field: -0.1 })));
+        assert!(
+            err.contains(&format!("price.{field} must be a finite number >= 0")),
+            "{err}"
+        );
+    }
+}
+
+mod max_output_tokens {
+    use super::*;
+
+    fn budget(window: u32) -> Value {
+        json!({ "context_budget": { "window_tokens": window, "completion_reserve": 100 } })
+    }
+
+    fn capped(cap: Option<u32>, plan_window: Option<u32>, agent_window: Option<u32>) -> Value {
+        let patch = cap.map_or_else(|| json!({}), |cap| json!({ "max_output_tokens": cap }));
+        let mut cfg = agent_with(&[], patch);
+        if let Some(window) = agent_window {
+            cfg["middleware"] = budget(window);
+        }
+        let mut value = spec(json!({ "a": cfg }), json!({}));
+        if let Some(window) = plan_window {
+            value["middleware"] = budget(window);
+        }
+        value
+    }
+
+    #[rstest]
+    #[case::omitted(None, None, None)]
+    #[case::one(Some(1), None, None)]
+    #[case::large_without_context_budget(Some(100_000), None, None)]
+    #[case::below_agent_window(Some(999), None, Some(1000))]
+    #[case::below_plan_window(Some(999), Some(1000), None)]
+    #[case::agent_window_overrides_plan_window(Some(5000), Some(1000), Some(8000))]
+    fn max_output_tokens_is_accepted(
+        #[case] cap: Option<u32>,
+        #[case] plan_window: Option<u32>,
+        #[case] agent_window: Option<u32>,
+    ) {
+        let parsed = check(capped(cap, plan_window, agent_window)).expect("valid cap");
+        assert_eq!(parsed.agents["a"].policy.max_output_tokens, cap);
+    }
+
+    #[test]
+    fn max_output_tokens_ignores_a_plan_budget_the_agent_disables() {
+        let mut value = capped(Some(100_000), Some(1000), None);
+        value["agents"]["a"]["middleware"] = json!({ "context_budget": false });
+        let parsed = check(value).expect("the agent has no context budget");
+        assert_eq!(parsed.agents["a"].policy.max_output_tokens, Some(100_000));
+    }
+
+    #[test]
+    fn max_output_tokens_zero_is_rejected() {
+        let err = rejection(capped(Some(0), None, None));
+        assert!(err.contains("max_output_tokens"), "{err}");
+    }
+
+    #[rstest]
+    #[case::equal_to_agent_window(1000, None, Some(1000))]
+    #[case::above_agent_window(5000, None, Some(1000))]
+    #[case::equal_to_plan_window(1000, Some(1000), None)]
+    #[case::above_plan_window(5000, Some(1000), None)]
+    #[case::above_agent_window_below_plan_window(5000, Some(8000), Some(1000))]
+    fn max_output_tokens_not_below_window_is_rejected(
+        #[case] cap: u32,
+        #[case] plan_window: Option<u32>,
+        #[case] agent_window: Option<u32>,
+    ) {
+        let err = rejection(capped(Some(cap), plan_window, agent_window));
+        assert!(
+            err.contains("max_output_tokens") && err.contains("window_tokens"),
+            "{err}"
+        );
+    }
+}
+
+mod retry {
+    use super::*;
+    use crate::pipeline::RetryPolicy;
+
+    const fn retry_policy(max_attempts: u32, base_delay_ms: u64, max_delay_ms: u64) -> RetryPolicy {
+        RetryPolicy {
+            max_attempts,
+            base_delay_ms,
+            max_delay_ms,
+        }
+    }
+
+    const DEFAULT_RETRY: RetryPolicy = retry_policy(3, 500, 8000);
+    const PLAN_RETRY: RetryPolicy = retry_policy(2, 100, 1000);
+    const AGENT_RETRY: RetryPolicy = retry_policy(5, 200, 4000);
+
+    fn retry_json(attempts: u32, base: u64, max: u64) -> Value {
+        json!({ "max_attempts": attempts, "base_delay_ms": base, "max_delay_ms": max })
+    }
+
+    fn retry_policy_json(retry: RetryPolicy) -> Value {
+        retry_json(retry.max_attempts, retry.base_delay_ms, retry.max_delay_ms)
+    }
+
+    fn with_retry(scope: &str, retry: Value) -> Value {
+        match scope {
+            "plan" => {
+                let mut value = spec(json!({ "a": agent(&[]) }), json!({}));
+                value["retry"] = retry;
+                value
+            },
+            "agent" => {
+                let mut cfg = agent(&[]);
+                cfg["retry"] = retry;
+                spec(json!({ "a": cfg }), json!({}))
+            },
+            other => unreachable!("unknown retry scope `{other}`"),
+        }
+    }
+
+    #[test]
+    fn retry_policy_default_is_three_attempts_from_500_to_8000_ms() {
+        assert_eq!(RetryPolicy::default(), DEFAULT_RETRY);
+    }
+
+    #[rstest]
+    #[case::defaults(retry_json(3, 500, 8000))]
+    #[case::one_attempt(retry_json(1, 500, 8000))]
+    #[case::ten_attempts(retry_json(10, 500, 8000))]
+    #[case::smallest_base(retry_json(3, 1, 1))]
+    #[case::equal_delays(retry_json(3, 500, 500))]
+    fn retry_in_range_is_accepted(#[values("plan", "agent")] scope: &str, #[case] retry: Value) {
+        check(with_retry(scope, retry)).expect("retry is valid");
+    }
+
+    #[rstest]
+    #[case::zero_attempts(retry_json(0, 500, 8000), "max_attempts")]
+    #[case::eleven_attempts(retry_json(11, 500, 8000), "max_attempts")]
+    #[case::zero_base(retry_json(3, 0, 8000), "base_delay_ms")]
+    #[case::max_below_base(retry_json(3, 500, 499), "max_delay_ms")]
+    fn retry_out_of_range_is_rejected(
+        #[values("plan", "agent")] scope: &str,
+        #[case] retry: Value,
+        #[case] field: &str,
+    ) {
+        let err = rejection(with_retry(scope, retry));
+        assert!(err.contains(field), "{err}");
+    }
+
+    #[rstest]
+    #[case::agent_over_plan(Some(PLAN_RETRY), Some(AGENT_RETRY), AGENT_RETRY, PLAN_RETRY)]
+    #[case::plan_over_default(Some(PLAN_RETRY), None, PLAN_RETRY, PLAN_RETRY)]
+    #[case::agent_without_plan(None, Some(AGENT_RETRY), AGENT_RETRY, DEFAULT_RETRY)]
+    #[case::built_in_default(None, None, DEFAULT_RETRY, DEFAULT_RETRY)]
+    fn resolved_retry_prefers_agent_then_plan_then_default(
+        #[case] plan: Option<RetryPolicy>,
+        #[case] own: Option<RetryPolicy>,
+        #[case] expected_custom: RetryPolicy,
+        #[case] expected_plain: RetryPolicy,
+    ) {
+        let mut custom = agent(&[]);
+        if let Some(own) = own {
+            custom["retry"] = retry_policy_json(own);
+        }
+        let mut value = spec(json!({ "custom": custom, "plain": agent(&[]) }), json!({}));
+        if let Some(plan) = plan {
+            value["retry"] = retry_policy_json(plan);
+        }
+        let parsed = check(value).expect("valid spec");
+
+        assert_eq!(
+            parsed.resolved_retry("custom"),
+            expected_custom,
+            "retry resolved for agent `custom`"
+        );
+        assert_eq!(
+            parsed.resolved_retry("plain"),
+            expected_plain,
+            "retry resolved for agent `plain`, which never sets its own"
+        );
+    }
+}
+
+mod declared_effect {
+    use super::*;
+    use crate::pipeline::DeclaredEffect;
+    use crate::tool::ToolEffect;
+
+    #[test]
+    fn declared_effect_defaults_to_mutations_and_network() {
+        let effect = DeclaredEffect::default();
+        assert!(
+            matches!(effect, DeclaredEffect::MutationsAndNetwork),
+            "{effect:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::read_only("read_only", ToolEffect::ReadOnly)]
+    #[case::network("network", ToolEffect::Network)]
+    #[case::mutations("mutations", ToolEffect::Mutations)]
+    #[case::mutations_and_network("mutations_and_network", ToolEffect::MutationsAndNetwork)]
+    fn declared_effect_maps_to_the_tool_effect(#[case] name: &str, #[case] expected: ToolEffect) {
+        let declared: DeclaredEffect =
+            serde_json::from_value(json!(name)).expect("known effect name");
+        assert_eq!(ToolEffect::from(declared), expected);
+    }
+
+    #[test]
+    fn declared_effect_unknown_name_is_rejected() {
+        let server = json!({ "transport": "stdio", "command": ["srv"], "effect": "write" });
+        let err = rejection(spec(json!({}), json!({ "srv": server })));
+        assert!(err.contains("write"), "{err}");
+    }
+}
+
+mod mcp_effect {
+    use super::*;
+
+    const NEEDS_MUTATIONS: &str = "requires mutations but allow_mutations is false";
+    const NEEDS_NETWORK: &str = "requires network but allow_network is false";
+
+    fn server(transport: &str, effect: Option<&str>) -> Value {
+        let mut cfg = match transport {
+            "stdio" => stdio(),
+            "http" => json!({ "transport": "http", "url": "https://mcp.example" }),
+            other => unreachable!("unknown transport `{other}`"),
+        };
+        if let Some(effect) = effect {
+            cfg["effect"] = json!(effect);
+        }
+        cfg
+    }
+
+    #[rstest]
+    #[case::read_only_without_gates(Some("read_only"), "mcp.srv.*", (false, false), &[])]
+    #[case::read_only_concrete_tool(Some("read_only"), "mcp.srv.tool", (false, false), &[])]
+    #[case::default_without_gates(None, "mcp.srv.*", (false, false), &[NEEDS_MUTATIONS, NEEDS_NETWORK])]
+    #[case::default_with_both_gates(None, "mcp.srv.*", (true, true), &[])]
+    #[case::network_without_network(Some("network"), "mcp.srv.tool", (true, false), &[NEEDS_NETWORK])]
+    #[case::network_with_network(Some("network"), "mcp.srv.*", (false, true), &[])]
+    #[case::mutations_without_mutations(Some("mutations"), "mcp.srv.*", (false, true), &[NEEDS_MUTATIONS])]
+    #[case::mutations_with_mutations(Some("mutations"), "mcp.srv.tool", (true, false), &[])]
+    #[case::both_without_mutations(Some("mutations_and_network"), "mcp.srv.*", (false, true), &[NEEDS_MUTATIONS])]
+    #[case::both_without_network(Some("mutations_and_network"), "mcp.srv.*", (true, false), &[NEEDS_NETWORK])]
+    #[case::both_with_both_gates(Some("mutations_and_network"), "mcp.srv.tool", (true, true), &[])]
+    fn mcp_effect_is_gated_by_the_declared_class(
+        #[values("stdio", "http")] transport: &str,
+        #[case] effect: Option<&str>,
+        #[case] tool: &str,
+        #[case] (mutations, network): (bool, bool),
+        #[case] expected: &[&str],
+    ) {
+        let cfg = agent_with(
+            &[tool],
+            json!({ "allow_mutations": mutations, "allow_network": network }),
+        );
+        let result = check(spec(
+            json!({ "a": cfg }),
+            json!({ "srv": server(transport, effect) }),
+        ));
+        if expected.is_empty() {
+            result.expect("the declared effect is granted");
+            return;
+        }
+        let err = result.expect_err("the declared effect is not granted");
+        for needle in [NEEDS_MUTATIONS, NEEDS_NETWORK] {
+            assert_eq!(
+                err.contains(&format!("`{tool}` {needle}")),
+                expected.contains(&needle),
+                "{needle}: {err}"
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::ro_is_read_only("ro", "mcp.rw.tool", "mcp.ro.*")]
+    #[case::rw_is_read_only("rw", "mcp.ro.*", "mcp.rw.tool")]
+    fn mcp_effect_is_looked_up_per_server(
+        #[case] read_only_server: &str,
+        #[case] denied: &str,
+        #[case] granted: &str,
+    ) {
+        let effect = |name: &str| (name == read_only_server).then_some("read_only");
+        let servers = json!({
+            "ro": server("stdio", effect("ro")),
+            "rw": server("stdio", effect("rw")),
+        });
+        let cfg = agent(&["mcp.ro.*", "mcp.rw.tool"]);
+        let err = rejection(spec(json!({ "a": cfg }), servers));
+        assert!(
+            err.contains(&format!("`{denied}` {NEEDS_MUTATIONS}")),
+            "{err}"
+        );
+        assert!(!err.contains(&format!("`{granted}`")), "{err}");
+    }
+}
+
+mod mcp_defaults {
+    use super::*;
+
+    #[test]
+    fn mcp_defaults_omitted_are_unset() {
+        let parsed = check(spec(json!({}), json!({}))).expect("valid spec");
+        assert!(parsed.mcp_defaults.is_none());
+    }
+
+    #[rstest]
+    #[case::empty(json!({}), None)]
+    #[case::smallest_timeout(json!({ "call_timeout_secs": 1 }), Some(1))]
+    #[case::positive_timeout(json!({ "call_timeout_secs": 5 }), Some(5))]
+    fn mcp_defaults_are_accepted(#[case] defaults: Value, #[case] expected_timeout: Option<u64>) {
+        let mut value = spec(json!({}), json!({}));
+        value["mcp_defaults"] = defaults;
+        let parsed = check(value).expect("mcp_defaults are valid");
+        let stored = parsed.mcp_defaults.expect("mcp_defaults are set");
+        assert_eq!(stored.call_timeout_secs, expected_timeout);
+    }
+
+    #[rstest]
+    #[case::zero_timeout(
+        json!({ "call_timeout_secs": 0 }),
+        "`call_timeout_secs` must be greater than zero"
+    )]
+    #[case::unknown_key(json!({ "startup_timeout_secs": 5 }), "startup_timeout_secs")]
+    fn mcp_defaults_invalid_are_rejected(#[case] defaults: Value, #[case] needle: &str) {
+        let mut value = spec(json!({}), json!({}));
+        value["mcp_defaults"] = defaults;
+        let err = rejection(value);
+        assert!(
+            err.contains("mcp_defaults") && err.contains(needle),
+            "{err}"
+        );
+    }
+}
