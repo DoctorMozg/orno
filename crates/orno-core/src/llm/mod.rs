@@ -42,11 +42,17 @@ pub(crate) fn is_provider_auth_header(provider: &str, name: &str) -> bool {
 #[serde(rename_all = "UPPERCASE")]
 #[non_exhaustive]
 pub enum Effort {
+    /// Reasoning off, where the model can turn it off.
     None,
+    /// The lowest reasoning level.
     Low,
+    /// A moderate reasoning level.
     Medium,
+    /// A high reasoning level.
     High,
+    /// Above `HIGH`, for models that offer it.
     XHigh,
+    /// The highest reasoning level the model offers.
     Max,
 }
 
@@ -92,8 +98,8 @@ impl<'de> Deserialize<'de> for Effort {
 pub struct EffortResolution {
     /// The agent's configured effort.
     pub requested: Effort,
-    /// Provider keyword actually sent (`"none"`, `"minimal"`, `"low"`, `"medium"`,
-    /// `"high"`, `"xhigh"` or `"max"`); `None` leaves the endpoint default.
+    /// The level the transport selected for this model (`"none"`, `"minimal"`, `"low"`,
+    /// `"medium"`, `"high"`, `"xhigh"` or `"max"`); `None` leaves the endpoint default.
     pub resolved: Option<String>,
 }
 

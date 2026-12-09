@@ -16,6 +16,18 @@ export type BudgetKind =
   | "wall_clock"
   | "worktrees";
 
+/**
+ * Requested reasoning effort, in increasing order. Each provider maps it
+ * onto the settings the configured model supports.
+ */
+export type Effort =
+  | "NONE"
+  | "LOW"
+  | "MEDIUM"
+  | "HIGH"
+  | "XHIGH"
+  | "MAX";
+
 /** How one queued branch fared in a `ctx.merge` call. */
 export type MergeStatus =
   | "merged"
@@ -44,20 +56,13 @@ export type ToolDenialCode =
   | "sandbox_unavailable"
   | "subagent_root_escape";
 
-/**
- * Requested reasoning effort, in increasing order. Each provider maps it
- * onto the settings the configured model supports.
- */
-export interface Effort {
-}
-
 /** The effort a request asked for and the level the transport sends for it. */
 export interface EffortResolution {
   /** The agent's configured effort. */
   readonly requested: Effort;
   /**
-   * Provider keyword actually sent (`"none"`, `"minimal"`, `"low"`, `"medium"`,
-   * `"high"`, `"xhigh"` or `"max"`); `None` leaves the endpoint default.
+   * The level the transport selected for this model (`"none"`, `"minimal"`, `"low"`,
+   * `"medium"`, `"high"`, `"xhigh"` or `"max"`); `None` leaves the endpoint default.
    */
   readonly resolved: string | null;
 }

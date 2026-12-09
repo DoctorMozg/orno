@@ -1316,6 +1316,116 @@ async fn replay_of_cached_calls_reproduces_run_finished_usage() {
     );
 }
 
+/// Echo reply that reports 4 cache-read and 2 cache-write prompt tokens.
+fn cache_hit_reply(req: &crate::llm::LlmRequest) -> Result<crate::llm::LlmResponse, LlmError> {
+    let mut reply = text_reply(&format!("echo: {}", req.prompt));
+    let usage = reply.usage.as_mut().expect("text_reply reports usage");
+    usage.cache_read_tokens = Some(4);
+    usage.cache_write_tokens = Some(2);
+    Ok(reply)
+}
+
+fn cached_call_script(pii: bool) -> Script {
+    let mut spec = spec_json(&budget(4, 30));
+    if pii {
+        spec["middleware"]["pii"] = email_pii("redact");
+    }
+    script(&spec, "await ctx.agent.lens('one'); return 1;")
+}
+
+/// The recorded line of the single `lens#1` call.
+fn recorded_lens_call(path: &Path) -> (String, Value) {
+    let line = lines(path)
+        .into_iter()
+        .find(|line| line.contains("\"node_id\":\"lens#1\""))
+        .expect("lens#1 recorded");
+    let entry = serde_json::from_str(&line).expect("recorded JSON");
+    (line, entry)
+}
+
+#[tokio::test]
+async fn tape_pii_call_omits_cache_counts() {
+    let dir = tmp();
+    let rec = dir.path().join("pii.ndjson");
+
+    let done = record(
+        &cached_call_script(true),
+        FakeTransport::new(cache_hit_reply),
+        &rec,
+    )
+    .await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    let (line, entry) = recorded_lens_call(&rec);
+    assert_eq!(
+        entry["usage"],
+        json!({ "total_tokens": 15, "input_tokens": 10, "output_tokens": 5 })
+    );
+    // Cache counts reveal shared prompt prefixes; no part of the line may carry them.
+    assert!(!line.contains("cache_read_tokens"), "{line}");
+    assert!(!line.contains("cache_write_tokens"), "{line}");
+}
+
+#[tokio::test]
+async fn tape_without_pii_keeps_cache_counts() {
+    let dir = tmp();
+    let rec = dir.path().join("plain.ndjson");
+
+    let done = record(
+        &cached_call_script(false),
+        FakeTransport::new(cache_hit_reply),
+        &rec,
+    )
+    .await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    let (_, entry) = recorded_lens_call(&rec);
+    assert_eq!(
+        entry["usage"],
+        json!({
+            "total_tokens": 15,
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cache_read_tokens": 4,
+            "cache_write_tokens": 2,
+        })
+    );
+}
+
+#[tokio::test]
+async fn tape_pii_replay_reproduces_run_finished_usage() {
+    let dir = tmp();
+    let rec = dir.path().join("pii.ndjson");
+    let original = record(
+        &cached_call_script(true),
+        FakeTransport::new(cache_hit_reply),
+        &rec,
+    )
+    .await;
+    assert!(original.outcome.ok, "{:?}", original.outcome);
+    let recorded_usage = original.events.last().expect("events")["event"]["usage"].clone();
+
+    let silent = FakeTransport::new(|_| panic!("replay reached the model"));
+    let again = replay(
+        &cached_call_script(true),
+        silent.clone(),
+        &rec,
+        OnMiss::Fail,
+    )
+    .await;
+
+    assert!(again.outcome.ok, "{:?}", again.outcome);
+    assert!(again.outcome.error.is_none(), "{:?}", again.outcome.error);
+    assert!(silent.prompts().is_empty());
+    let finished = &again.events.last().expect("events")["event"];
+    assert_eq!(finished["type"], "run_finished");
+    assert_eq!(finished["usage"], recorded_usage);
+    assert_eq!(
+        finished["usage"],
+        json!({ "input_tokens": 10, "output_tokens": 5, "total_tokens": 15 })
+    );
+}
+
 #[tokio::test]
 async fn a_killed_loop_resumes_without_new_calls_for_finished_ones() {
     let make = || script(&spec_json(&budget(8, 30)), LOOP);

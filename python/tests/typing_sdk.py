@@ -36,6 +36,7 @@ from orno import (
     run,
     worker_info,
 )
+from orno._events import EffortResolution
 
 
 def plan(ctx: PlanContext) -> PlanSpec:
@@ -216,3 +217,5 @@ RUN_TIMEOUT: WorkerTimeoutDetails = {
     "budget_secs": 30.0,
     "margin_secs": 60.0,
 }
+
+HIGH_EFFORT: EffortResolution = {"requested": "HIGH", "resolved": "high"}

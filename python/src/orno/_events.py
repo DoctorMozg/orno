@@ -98,6 +98,9 @@ BudgetKind: TypeAlias = Literal[
 ]
 
 
+Effort: TypeAlias = Literal["NONE", "LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"]
+
+
 MergeStatus: TypeAlias = Literal["merged", "conflict", "verify_failed"]
 
 
@@ -116,14 +119,6 @@ ToolDenialCode: TypeAlias = Literal[
     "sandbox_unavailable",
     "subagent_root_escape",
 ]
-
-
-class Effort(TypedDict):
-    """Requested reasoning effort, in increasing order. Each provider maps it
-    onto the settings the configured model supports.
-    """
-
-    pass
 
 
 class EffortResolution(TypedDict):

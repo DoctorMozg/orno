@@ -295,7 +295,13 @@ impl CallEnv {
             match call.kind {
                 HostKind::Agent => {
                     match prepared_input.unwrap_or_else(|| self.admit_input(call, policy)) {
-                        Ok(input) => self.run_agent(call, &exec, input, call_budget).await,
+                        Ok(input) => {
+                            let mut output = self
+                                .run_agent(call, &exec, input, call_budget.clone())
+                                .await;
+                            output.usage = usage_of(call_budget.as_deref(), policy.pii.is_some());
+                            output
+                        },
                         Err(failure) => CallOutput::rejected(failure),
                     }
                 },
@@ -587,16 +593,13 @@ impl CallEnv {
         let result = self
             .execute_agent(call, &call.node_id(), exec, request)
             .await;
-        let usage = usage_of(call_budget.as_deref());
         let result = match result {
             Ok(result) => result,
             Err(limit) => {
-                let mut output = CallOutput::rejected(NodeFailure::TimedOut {
+                return CallOutput::rejected(NodeFailure::TimedOut {
                     limit_secs: limit.as_secs(),
                     stderr_tail: None,
                 });
-                output.usage = usage;
-                return output;
             },
         };
         let failure = match result.map(Self::agent_result) {
@@ -604,7 +607,7 @@ impl CallEnv {
                 return CallOutput {
                     failure: None,
                     js: Ok(js),
-                    usage,
+                    usage: CallUsage::default(),
                 };
             },
             Ok(Err(failure)) => {
@@ -613,9 +616,7 @@ impl CallEnv {
             },
             Err(err) => Self::executor_failure(&err),
         };
-        let mut output = CallOutput::rejected(failure);
-        output.usage = usage;
-        output
+        CallOutput::rejected(failure)
     }
 
     /// Admit active, structured input before a tape hit can settle the call.
@@ -956,17 +957,20 @@ impl CallEnv {
     }
 }
 
-pub(super) fn usage_of(scope: Option<&BudgetScope>) -> CallUsage {
+/// The call's spend for its recording. Cache counts reveal shared prompt
+/// prefixes, so a call under `pii` records none, as on `llm_response_received`.
+pub(super) fn usage_of(scope: Option<&BudgetScope>, pii: bool) -> CallUsage {
     let Some(scope) = scope else {
         return CallUsage::default();
     };
+    let cache = |count: u64| if pii { 0 } else { count };
     let cost = scope.cost_used_usd();
     CallUsage {
         total_tokens: scope.tokens_used(),
         input_tokens: scope.input_tokens_used(),
         output_tokens: scope.output_tokens_used(),
-        cache_read_tokens: scope.cache_read_tokens_used(),
-        cache_write_tokens: scope.cache_write_tokens_used(),
+        cache_read_tokens: cache(scope.cache_read_tokens_used()),
+        cache_write_tokens: cache(scope.cache_write_tokens_used()),
         cost_usd: (cost > 0.0).then_some(cost),
     }
 }

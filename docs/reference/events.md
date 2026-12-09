@@ -221,7 +221,7 @@ Emitted immediately before the transport is called. Carries provider and model i
 
 `system_excerpt` is `null` (not `""`) when the agent declared no system prompt.
 
-`effort` is present only when the agent sets [`effort`](pipeline-js.md#effort). `requested` is the configured level. `resolved` is the provider keyword actually sent (`none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`), which differs from `requested` when the model lacks that level. `resolved: null` means the endpoint default: orno knows no effort settings for the model, or an Anthropic budget-thinking model's completion cap is too small for thinking.
+`effort` is present only when the agent sets [`effort`](pipeline-js.md#effort). `requested` is the configured level. `resolved` is the level the transport selected for this model (`none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`), which differs from `requested` when the model lacks that level. It is orno's level name, not necessarily a provider keyword: Ollama receives it as a level or an on/off switch, and Anthropic budget-thinking models as a token budget. `resolved: null` means the endpoint default: orno knows no effort settings for the model, or an Anthropic budget-thinking model's completion cap is too small for thinking.
 
 Excerpts are bounded by the engine's excerpt cap and pass through the per-run redactor, so secret values never reach the wire.
 
