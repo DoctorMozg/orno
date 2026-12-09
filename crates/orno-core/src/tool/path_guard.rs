@@ -16,6 +16,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::error::ToolError;
 use crate::events::ToolDenialCode;
 use crate::pipeline::{Root, RootMode};
+use crate::sandbox::root_write_modes;
 
 use super::fs_util::run_blocking;
 
@@ -107,19 +108,191 @@ pub(super) fn resolve_in_root(root: &Path, requested: &str) -> Result<PathBuf, T
     Ok(canon_existing.join(tail))
 }
 
-/// What a jailed tool does with a path. Reads may land in any root; writes
-/// need an `rw` one.
+/// What a jailed tool does with a path. Reads may land in any root; a write
+/// needs the most specific root holding the path to be `rw`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Access {
     Read,
     Write,
 }
 
+fn display_roots(roots: &[Root]) -> String {
+    roots
+        .iter()
+        .map(|r| r.path().display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Same hop bound as Linux `MAXSYMLINKS`.
+const MAX_LINK_HOPS: usize = 40;
+
+/// Every place a missing `ro` root can appear: its own path and, through each
+/// dangling link on the way, the link's target. `None` when one is unknowable.
+fn ro_root_locations(path: &Path) -> Option<Vec<PathBuf>> {
+    let mut abs = normalize_path(&std::path::absolute(path).ok()?);
+    let mut locations = Vec::new();
+    for _ in 0..=MAX_LINK_HOPS {
+        // Unlike `resolve_in_root`, step past a dangling link to its parent, so
+        // the root still covers its own lexical path.
+        let (ancestor, canon_ancestor) = abs
+            .ancestors()
+            .find_map(|a| a.canonicalize().ok().map(|canon| (a, canon)))?;
+        let tail = abs
+            .strip_prefix(ancestor)
+            .expect("ancestor is a prefix of the path it came from");
+        // The tail does not exist, so the OS cannot resolve `..` in it, and a
+        // lexical reduction would misplace a `..` that follows a symlink.
+        if tail.components().any(|c| c == Component::ParentDir) {
+            return None;
+        }
+        locations.push(canon_ancestor.join(tail));
+        match follow_dangling_link(ancestor, &canon_ancestor, tail) {
+            Ok(Some(next)) => abs = next,
+            Ok(None) => return Some(locations),
+            Err(e) => {
+                tracing::debug!(
+                    root.path = %path.display(),
+                    error = %e,
+                    "cannot read a dangling link on the way to a read-only root",
+                );
+                return None;
+            },
+        }
+    }
+    tracing::debug!(
+        root.path = %path.display(),
+        max_hops = MAX_LINK_HOPS,
+        "read-only root sits behind too many dangling links",
+    );
+    None
+}
+
+/// The path `ancestor/tail` would take if the dangling link at its first missing
+/// component were followed; `Ok(None)` when that component is no link.
+fn follow_dangling_link(
+    ancestor: &Path,
+    canon_ancestor: &Path,
+    tail: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    let mut rest = tail.components();
+    let Some(first) = rest.next() else {
+        return Ok(None);
+    };
+    let link = ancestor.join(first);
+    let is_link = link
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink());
+    if !is_link {
+        return Ok(None);
+    }
+    let target = std::fs::read_link(&link)?;
+    tracing::debug!(
+        link.path = %link.display(),
+        link.target = %target.display(),
+        "read-only root also covers a dangling link's target",
+    );
+    // A relative target resolves against the directory holding the link.
+    Ok(Some(normalize_path(
+        &canon_ancestor.join(target).join(rest.as_path()),
+    )))
+}
+
+/// Where `root` sits for a write check; empty for an `rw` root that cannot be
+/// resolved, which is skipped (it must not decide for paths inside an `ro` root).
+fn write_root_locations(root: &Root) -> Result<Vec<PathBuf>, ToolError> {
+    match root.mode() {
+        RootMode::Rw => match root.path().canonicalize() {
+            Ok(location) => Ok(vec![location]),
+            Err(e) => {
+                tracing::debug!(
+                    root.path = %root.path().display(),
+                    error = %e,
+                    "skipping an rw root that cannot be resolved",
+                );
+                Ok(Vec::new())
+            },
+        },
+        RootMode::Ro => ro_root_locations(root.path()).ok_or_else(|| {
+            denied(
+                ToolDenialCode::ReadOnlyRoot,
+                format!(
+                    "the read-only root `{}` cannot be located, so no write can be checked against it",
+                    root.path().display(),
+                ),
+            )
+        }),
+    }
+}
+
+/// A missing or relocated `rw` root is skipped; an unlocatable `ro` root denies every write.
+fn check_writable(roots: &[Root], resolved: &Path) -> Result<(), ToolError> {
+    let locations = roots
+        .iter()
+        .map(write_root_locations)
+        .collect::<Result<Vec<_>, _>>()?;
+    let modes = root_write_modes(roots, &locations);
+    let mut deciding: Option<(&Root, RootMode, usize)> = None;
+    for ((root, root_locations), mode) in roots.iter().zip(&locations).zip(modes) {
+        let Some(mode) = mode else {
+            continue;
+        };
+        let deepest = root_locations
+            .iter()
+            .filter(|location| resolved.starts_with(location))
+            .map(|location| location.components().count())
+            .max();
+        let Some(depth) = deepest else {
+            continue;
+        };
+        let wins = deciding.is_none_or(|(_, best_mode, best_depth)| {
+            depth > best_depth || (depth == best_depth && best_mode == RootMode::Rw)
+        });
+        if wins {
+            deciding = Some((root, mode, depth));
+        }
+    }
+    match deciding {
+        Some((_, RootMode::Rw, _)) => Ok(()),
+        Some((root, _, _)) => {
+            tracing::debug!(
+                file.path = %resolved.display(),
+                root.path = %root.path().display(),
+                root.mode = ?root.mode(),
+                "write denied by the deepest read-only root"
+            );
+            let reason = if root.mode() == RootMode::Rw {
+                format!(
+                    "path `{}` is inside a read-only root, which the `rw` root `{}` now resolves into without being declared under it",
+                    resolved.display(),
+                    root.path().display(),
+                )
+            } else {
+                format!(
+                    "path `{}` is inside the read-only root `{}`; writes need an `rw` root",
+                    resolved.display(),
+                    root.path().display(),
+                )
+            };
+            Err(denied(ToolDenialCode::ReadOnlyRoot, reason))
+        },
+        None => Err(denied(
+            ToolDenialCode::OutsideRoots,
+            format!(
+                "path `{}` is outside the allowed roots [{}]",
+                resolved.display(),
+                display_roots(roots),
+            ),
+        )),
+    }
+}
+
 /// Resolve `requested` against the declared `roots`. A relative path is
 /// joined to `roots[0]`; an absolute path may land inside any root. A
-/// [`Access::Write`] succeeds when some `rw` root holds the path, even if
-/// an `ro` root holds it too. Empty `roots` is a denial, never an
-/// unrestricted pass.
+/// [`Access::Write`] needs the deepest root holding the resolved path to be
+/// `rw`, with `ro` winning a tie; a relative path takes its mode from that
+/// deepest root too, not from `roots[0]`. Empty `roots` is a denial, never
+/// an unrestricted pass.
 pub(super) fn resolve_in_roots(
     roots: &[Root],
     requested: &str,
@@ -139,29 +312,18 @@ pub(super) fn resolve_in_roots(
     };
 
     let mut first_failure = None;
-    let mut read_only_hit = None;
     for root in candidates {
         match resolve_in_root(root.path(), requested) {
-            Ok(resolved) if access == Access::Read || root.mode() == RootMode::Rw => {
-                return Ok(resolved);
-            },
             Ok(resolved) => {
-                read_only_hit.get_or_insert((root, resolved));
+                if access == Access::Write {
+                    check_writable(roots, &resolved)?;
+                }
+                return Ok(resolved);
             },
             Err(e) => {
                 first_failure.get_or_insert(e);
             },
         }
-    }
-    if let Some((root, resolved)) = read_only_hit {
-        return Err(denied(
-            ToolDenialCode::ReadOnlyRoot,
-            format!(
-                "path `{}` is inside the read-only root `{}`; writes need an `rw` root",
-                resolved.display(),
-                root.path().display(),
-            ),
-        ));
     }
     let failure = first_failure.expect("a candidate root either resolved or failed");
     if candidates.len() == 1 {
@@ -174,11 +336,7 @@ pub(super) fn resolve_in_roots(
             ToolDenialCode::OutsideRoots,
             format!(
                 "path `{requested}` is outside the allowed roots [{}]",
-                roots
-                    .iter()
-                    .map(|r| r.path().display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                display_roots(roots),
             ),
         )),
         other => Err(other),
@@ -547,20 +705,29 @@ mod tests {
     }
 
     /// `rw/` and `ro/` side by side, `rw/nested_ro/` an `ro` root inside the
-    /// `rw` one, and `outside/` under no root.
+    /// `rw` one, `ro/nested_rw/` an `rw` root inside the `ro` one, and `outside/`.
     fn mixed_roots() -> (tempfile::TempDir, Vec<Root>) {
         let base = tempfile::TempDir::new().expect("create base");
-        for dir in ["rw/nested_ro", "ro", "outside"] {
+        for dir in ["rw/nested_ro", "ro/nested_rw", "outside"] {
             fs::create_dir_all(base.path().join(dir)).expect("mkdir");
         }
         fs::write(base.path().join("ro/existing.txt"), b"x").expect("seed");
         fs::write(base.path().join("rw/nested_ro/f.txt"), b"x").expect("seed");
+        fs::write(base.path().join("ro/nested_rw/g.txt"), b"x").expect("seed");
         let roots = vec![
             Root::rw(base.path().join("rw")),
             Root::ro(base.path().join("ro")),
             Root::ro(base.path().join("rw/nested_ro")),
+            Root::rw(base.path().join("ro/nested_rw")),
         ];
         (base, roots)
+    }
+
+    fn assert_denied(got: Result<PathBuf, ToolError>, want: ToolDenialCode) -> String {
+        match got {
+            Err(ToolError::Denied { code, reason }) if code == want => reason,
+            other => panic!("expected {want:?}, got {other:?}"),
+        }
     }
 
     #[rstest::rstest]
@@ -581,7 +748,33 @@ mod tests {
     )]
     #[case::read_in_ro_root("ro/existing.txt", Access::Read, Ok(()))]
     #[case::write_rw_root_beside_ro_root("rw/new.txt", Access::Write, Ok(()))]
-    #[case::write_ro_root_nested_in_rw_root("rw/nested_ro/f.txt", Access::Write, Ok(()))]
+    #[case::write_ro_root_nested_in_rw_root_is_denied(
+        "rw/nested_ro/f.txt",
+        Access::Write,
+        Err(ToolDenialCode::ReadOnlyRoot)
+    )]
+    #[case::write_new_path_in_ro_root_nested_in_rw_root(
+        "rw/nested_ro/new/x.txt",
+        Access::Write,
+        Err(ToolDenialCode::ReadOnlyRoot)
+    )]
+    #[case::read_ro_root_nested_in_rw_root("rw/nested_ro/f.txt", Access::Read, Ok(()))]
+    #[case::write_rw_root_nested_in_ro_root("ro/nested_rw/g.txt", Access::Write, Ok(()))]
+    #[case::write_new_file_in_rw_root_nested_in_ro_root(
+        "ro/nested_rw/new.txt",
+        Access::Write,
+        Ok(())
+    )]
+    #[case::write_ro_sibling_sharing_a_prefix_with_nested_rw_root(
+        "ro/nested_rw.txt",
+        Access::Write,
+        Err(ToolDenialCode::ReadOnlyRoot)
+    )]
+    #[case::write_rw_sibling_sharing_a_prefix_with_nested_ro_root(
+        "rw/nested_ro2/x.txt",
+        Access::Write,
+        Ok(())
+    )]
     #[case::write_outside_all_roots(
         "outside/x.txt",
         Access::Write,
@@ -649,5 +842,373 @@ mod tests {
         );
         assert_eq!(read.expect("readable"), ro_file.canonicalize().unwrap());
         assert_eq!(dir.expect("readable"), ro_dir.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn path_guard_relative_write_into_a_nested_ro_root_is_denied() {
+        let (_base, roots) = mixed_roots();
+        let nested_ro = roots[2].path().display().to_string();
+
+        let reason = assert_denied(
+            resolve_in_roots(&roots, "nested_ro/new.txt", Access::Write),
+            ToolDenialCode::ReadOnlyRoot,
+        );
+
+        assert!(reason.contains(&nested_ro), "{reason}");
+    }
+
+    #[test]
+    fn path_guard_relative_read_into_a_nested_ro_root_is_allowed() {
+        let (base, roots) = mixed_roots();
+
+        let resolved = resolve_in_roots(&roots, "nested_ro/f.txt", Access::Read).expect("readable");
+
+        assert_eq!(
+            resolved,
+            base.path()
+                .canonicalize()
+                .unwrap()
+                .join("rw/nested_ro/f.txt")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_guard_symlink_into_a_nested_ro_root_stays_read_only() {
+        let (base, roots) = mixed_roots();
+        let link = base.path().join("rw/link_to_nested_ro");
+        std::os::unix::fs::symlink(base.path().join("rw/nested_ro"), &link).expect("symlink");
+
+        let got = resolve_in_roots(&roots, link.join("f.txt").to_str().unwrap(), Access::Write);
+
+        assert_denied(got, ToolDenialCode::ReadOnlyRoot);
+    }
+
+    // `ro` must win whichever of the two entries comes first.
+    #[rstest::rstest]
+    #[case::rw_listed_first([RootMode::Rw, RootMode::Ro])]
+    #[case::ro_listed_first([RootMode::Ro, RootMode::Rw])]
+    fn path_guard_directory_listed_both_ro_and_rw_is_read_only(#[case] modes: [RootMode; 2]) {
+        let d = tempfile::TempDir::new().expect("create tempdir");
+        let roots: Vec<Root> = modes
+            .iter()
+            .map(|mode| match mode {
+                RootMode::Rw => Root::rw(d.path()),
+                RootMode::Ro => Root::ro(d.path()),
+            })
+            .collect();
+
+        let got = resolve_in_roots(
+            &roots,
+            d.path().join("x.txt").to_str().unwrap(),
+            Access::Write,
+        );
+
+        assert_denied(got, ToolDenialCode::ReadOnlyRoot);
+    }
+
+    #[test]
+    fn path_guard_write_cannot_create_a_missing_nested_ro_root() {
+        let d = tempfile::TempDir::new().expect("create tempdir");
+        let vendor = d.path().join("vendor");
+        let roots = vec![Root::rw(d.path()), Root::ro(&vendor)];
+
+        let got = resolve_in_roots(
+            &roots,
+            vendor.join("x.txt").to_str().unwrap(),
+            Access::Write,
+        );
+
+        assert_denied(got, ToolDenialCode::ReadOnlyRoot);
+        assert!(!vendor.exists());
+    }
+
+    #[test]
+    fn path_guard_missing_extra_root_does_not_block_other_writes() {
+        let d = tempfile::TempDir::new().expect("create tempdir");
+        let roots = vec![Root::rw(d.path()), Root::ro(d.path().join("vendor"))];
+
+        let resolved = resolve_in_roots(
+            &roots,
+            d.path().join("src.txt").to_str().unwrap(),
+            Access::Write,
+        )
+        .expect("a missing ro root only covers its own path");
+
+        assert_eq!(resolved, d.path().canonicalize().unwrap().join("src.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_guard_dangling_ro_root_does_not_block_other_writes() {
+        let d = tempfile::TempDir::new().expect("create tempdir");
+        let vendor = d.path().join("vendor");
+        std::os::unix::fs::symlink(d.path().join("missing"), &vendor).expect("symlink");
+        let roots = vec![Root::rw(d.path()), Root::ro(&vendor)];
+
+        let elsewhere = resolve_in_roots(
+            &roots,
+            d.path().join("src.txt").to_str().unwrap(),
+            Access::Write,
+        );
+        let through_link = resolve_in_roots(
+            &roots,
+            vendor.join("x.txt").to_str().unwrap(),
+            Access::Write,
+        );
+
+        assert_eq!(
+            elsewhere.expect("a dangling ro root only covers its own path"),
+            d.path().canonicalize().unwrap().join("src.txt")
+        );
+        assert!(through_link.is_err(), "{through_link:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_guard_dangling_ro_root_still_covers_its_own_path() {
+        let d = tempfile::TempDir::new().expect("create tempdir");
+        let vendor = d.path().join("vendor");
+        std::os::unix::fs::symlink(d.path().join("missing"), &vendor).expect("symlink");
+        let roots = vec![Root::rw(d.path()), Root::ro(&vendor)];
+        let d_canon = d.path().canonicalize().unwrap();
+
+        let under_link = check_writable(&roots, &d_canon.join("vendor/x.txt"));
+        let elsewhere = check_writable(&roots, &d_canon.join("src.txt"));
+
+        assert!(
+            matches!(
+                under_link,
+                Err(ToolError::Denied {
+                    code: ToolDenialCode::ReadOnlyRoot,
+                    ..
+                })
+            ),
+            "{under_link:?}"
+        );
+        elsewhere.expect("writes outside the dangling root are allowed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_guard_dangling_ro_root_target_is_read_only() {
+        let d = tempfile::TempDir::new().expect("create tempdir");
+        let vendor = d.path().join("vendor");
+        std::os::unix::fs::symlink(d.path().join("gen"), &vendor).expect("symlink");
+        let roots = vec![Root::rw(d.path()), Root::ro(&vendor)];
+
+        let into_target = resolve_in_roots(
+            &roots,
+            d.path().join("gen/x.txt").to_str().unwrap(),
+            Access::Write,
+        );
+        let elsewhere = resolve_in_roots(
+            &roots,
+            d.path().join("src.txt").to_str().unwrap(),
+            Access::Write,
+        );
+
+        assert_denied(into_target, ToolDenialCode::ReadOnlyRoot);
+        assert_eq!(
+            elsewhere.expect("other writes are unaffected"),
+            d.path().canonicalize().unwrap().join("src.txt")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_guard_dangling_ancestor_link_target_of_ro_root_is_read_only() {
+        let d = tempfile::TempDir::new().expect("create tempdir");
+        std::os::unix::fs::symlink(d.path().join("b"), d.path().join("a")).expect("symlink");
+        let roots = vec![Root::rw(d.path()), Root::ro(d.path().join("a/vendor"))];
+
+        let got = resolve_in_roots(
+            &roots,
+            d.path().join("b/vendor/x.txt").to_str().unwrap(),
+            Access::Write,
+        );
+
+        assert_denied(got, ToolDenialCode::ReadOnlyRoot);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_guard_relative_dangling_link_target_of_ro_root_is_read_only() {
+        let d = tempfile::TempDir::new().expect("create tempdir");
+        fs::create_dir(d.path().join("third_party")).expect("mkdir");
+        let vendor = d.path().join("third_party/vendor");
+        std::os::unix::fs::symlink("../gen", &vendor).expect("symlink");
+        let roots = vec![Root::rw(d.path()), Root::ro(&vendor)];
+
+        let got = resolve_in_roots(
+            &roots,
+            d.path().join("gen/x.txt").to_str().unwrap(),
+            Access::Write,
+        );
+
+        assert_denied(got, ToolDenialCode::ReadOnlyRoot);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_guard_ro_root_behind_a_link_loop_blocks_every_write() {
+        let d = tempfile::TempDir::new().expect("create tempdir");
+        std::os::unix::fs::symlink(d.path().join("loop_b"), d.path().join("loop_a"))
+            .expect("symlink");
+        std::os::unix::fs::symlink(d.path().join("loop_a"), d.path().join("loop_b"))
+            .expect("symlink");
+        let roots = vec![Root::rw(d.path()), Root::ro(d.path().join("loop_a"))];
+
+        let reason = assert_denied(
+            resolve_in_roots(
+                &roots,
+                d.path().join("src.txt").to_str().unwrap(),
+                Access::Write,
+            ),
+            ToolDenialCode::ReadOnlyRoot,
+        );
+
+        assert!(reason.contains("cannot be located"), "{reason}");
+    }
+
+    #[test]
+    fn path_guard_relative_write_into_an_rw_root_nested_in_a_nested_ro_root_is_allowed() {
+        let d = tempfile::TempDir::new().expect("create tempdir");
+        fs::create_dir_all(d.path().join("vendor/gen")).expect("mkdir");
+        let roots = vec![
+            Root::rw(d.path()),
+            Root::ro(d.path().join("vendor")),
+            Root::rw(d.path().join("vendor/gen")),
+        ];
+
+        let resolved = resolve_in_roots(&roots, "vendor/gen/x.txt", Access::Write)
+            .expect("the deepest root is rw");
+
+        assert_eq!(
+            resolved,
+            d.path().canonicalize().unwrap().join("vendor/gen/x.txt")
+        );
+    }
+
+    #[test]
+    fn path_guard_ro_root_with_dotdot_in_its_missing_part_blocks_every_write() {
+        let d = tempfile::TempDir::new().expect("create tempdir");
+        let roots = vec![Root::rw(d.path()), Root::ro(d.path().join("x/../vendor"))];
+        let into_ro = d.path().join("vendor/a.txt");
+        let elsewhere = d.path().join("src.txt");
+
+        for target in [&into_ro, &elsewhere] {
+            let reason = assert_denied(
+                resolve_in_roots(&roots, target.to_str().unwrap(), Access::Write),
+                ToolDenialCode::ReadOnlyRoot,
+            );
+            assert!(reason.contains("cannot be located"), "{reason}");
+        }
+        let read = resolve_in_roots(&roots, elsewhere.to_str().unwrap(), Access::Read)
+            .expect("reads are untouched");
+        assert_eq!(read, d.path().canonicalize().unwrap().join("src.txt"));
+    }
+
+    #[test]
+    fn path_guard_existing_ro_root_with_dotdot_is_located_by_the_os() {
+        let d = tempfile::TempDir::new().expect("create tempdir");
+        for dir in ["x", "vendor"] {
+            fs::create_dir(d.path().join(dir)).expect("mkdir");
+        }
+        let roots = vec![Root::rw(d.path()), Root::ro(d.path().join("x/../vendor"))];
+
+        let into_ro = resolve_in_roots(
+            &roots,
+            d.path().join("vendor/a.txt").to_str().unwrap(),
+            Access::Write,
+        );
+        let elsewhere = resolve_in_roots(
+            &roots,
+            d.path().join("src.txt").to_str().unwrap(),
+            Access::Write,
+        );
+
+        assert_denied(into_ro, ToolDenialCode::ReadOnlyRoot);
+        assert_eq!(
+            elsewhere.expect("other writes are unaffected"),
+            d.path().canonicalize().unwrap().join("src.txt")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_guard_rw_root_linked_into_an_ro_root_it_is_not_declared_under_is_read_only() {
+        let d = tempfile::TempDir::new().expect("create tempdir");
+        fs::create_dir_all(d.path().join("vendor/sub")).expect("mkdir");
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(d.path().join("vendor/sub"), &link).expect("symlink");
+        let roots = vec![
+            Root::rw(d.path()),
+            Root::ro(d.path().join("vendor")),
+            Root::rw(&link),
+        ];
+
+        for target in [link.join("x.rs"), d.path().join("vendor/sub/x.rs")] {
+            let got = resolve_in_roots(&roots, target.to_str().unwrap(), Access::Write);
+            assert_denied(got, ToolDenialCode::ReadOnlyRoot);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_guard_rw_root_declared_inside_an_ro_root_stays_writable_through_a_link() {
+        let d = tempfile::TempDir::new().expect("create tempdir");
+        fs::create_dir_all(d.path().join("vendor/real_gen")).expect("mkdir");
+        let generated = d.path().join("vendor/gen");
+        std::os::unix::fs::symlink(d.path().join("vendor/real_gen"), &generated).expect("symlink");
+        let roots = vec![
+            Root::rw(d.path()),
+            Root::ro(d.path().join("vendor")),
+            Root::rw(&generated),
+        ];
+
+        let resolved = resolve_in_roots(
+            &roots,
+            generated.join("x.rs").to_str().unwrap(),
+            Access::Write,
+        )
+        .expect("an rw root configured inside the ro root decides");
+
+        assert_eq!(
+            resolved,
+            d.path()
+                .canonicalize()
+                .unwrap()
+                .join("vendor/real_gen/x.rs")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_guard_relocated_nested_rw_root_is_skipped_for_writes() {
+        let d = tempfile::TempDir::new().expect("create tempdir");
+        for dir in ["a/b", "outside"] {
+            fs::create_dir_all(d.path().join(dir)).expect("mkdir");
+        }
+        let generated = d.path().join("a/b/gen");
+        std::os::unix::fs::symlink(d.path().join("outside"), &generated).expect("symlink");
+        let roots = vec![Root::rw(d.path().join("a")), Root::rw(&generated)];
+
+        let write = resolve_in_roots(
+            &roots,
+            generated.join("x.rs").to_str().unwrap(),
+            Access::Write,
+        );
+        let inside = resolve_in_roots(
+            &roots,
+            d.path().join("a/b/y.rs").to_str().unwrap(),
+            Access::Write,
+        );
+
+        assert_denied(write, ToolDenialCode::OutsideRoots);
+        assert!(
+            inside.is_ok(),
+            "the enclosing root stays writable: {inside:?}"
+        );
     }
 }

@@ -89,28 +89,52 @@ fn open_network(policy: &mut AgentPolicy) {
     policy.allow_network = true;
 }
 
-/// Fixed `rw` and `ro` dirs under the system temp dir, with `ro/doc.txt` seeded once per process.
-fn mixed_roots() -> &'static (PathBuf, PathBuf) {
-    static DIRS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+struct MixedRoots {
+    _base: tempfile::TempDir,
+    rw: PathBuf,
+    ro: PathBuf,
+    nested_ro: PathBuf,
+}
+
+/// `rw/`, `ro/doc.txt` and `rw/vendor/doc.txt` in one temp dir per test process.
+fn mixed_roots() -> &'static MixedRoots {
+    static DIRS: OnceLock<MixedRoots> = OnceLock::new();
     DIRS.get_or_init(|| {
-        let base = std::env::temp_dir().join("orno-tool-denials-read-only-root");
-        let (rw, ro) = (base.join("rw"), base.join("ro"));
-        for dir in [&rw, &ro] {
+        let base = tempfile::TempDir::new().expect("create tempdir");
+        let (rw, ro) = (base.path().join("rw"), base.path().join("ro"));
+        let nested_ro = rw.join("vendor");
+        for dir in [&ro, &nested_ro] {
             std::fs::create_dir_all(dir).expect("mkdir");
         }
         std::fs::write(ro.join("doc.txt"), "hello world").expect("seed");
-        (rw, ro)
+        std::fs::write(nested_ro.join("doc.txt"), "hello world").expect("seed");
+        MixedRoots {
+            _base: base,
+            rw,
+            ro,
+            nested_ro,
+        }
     })
 }
 
 fn mutate_with_mixed_roots(policy: &mut AgentPolicy) {
-    let (rw, ro) = mixed_roots();
+    let dirs = mixed_roots();
     policy.allow_mutations = true;
-    policy.roots = vec![Root::rw(rw), Root::ro(ro)];
+    policy.roots = vec![Root::rw(&dirs.rw), Root::ro(&dirs.ro)];
+}
+
+fn mutate_with_nested_ro_root(policy: &mut AgentPolicy) {
+    let dirs = mixed_roots();
+    policy.allow_mutations = true;
+    policy.roots = vec![Root::rw(&dirs.rw), Root::ro(&dirs.nested_ro)];
 }
 
 fn in_ro_root(name: &str) -> String {
-    mixed_roots().1.join(name).display().to_string()
+    mixed_roots().ro.join(name).display().to_string()
+}
+
+fn in_nested_ro_root(name: &str) -> String {
+    mixed_roots().nested_ro.join(name).display().to_string()
 }
 
 #[rstest]
@@ -138,6 +162,8 @@ fn in_ro_root(name: &str) -> String {
 #[case::outside_roots(Refusal { policy: |p| p.roots = vec![Root::rw(std::env::temp_dir())], ..refusal(Arc::new(ReadHandler), "Read", json!({ "path": "../secret.txt" })) }, "Read", ToolDenialCode::OutsideRoots, true)]
 #[case::read_only_root_write(Refusal { policy: mutate_with_mixed_roots, ..refusal(Arc::new(WriteHandler), "Write", json!({ "path": in_ro_root("new.txt"), "content": "x" })) }, "Write", ToolDenialCode::ReadOnlyRoot, true)]
 #[case::read_only_root_edit(Refusal { policy: mutate_with_mixed_roots, ..refusal(Arc::new(EditHandler), "Edit", json!({ "path": in_ro_root("doc.txt"), "old_string": "world", "new_string": "there" })) }, "Edit", ToolDenialCode::ReadOnlyRoot, true)]
+#[case::read_only_root_nested_write(Refusal { policy: mutate_with_nested_ro_root, ..refusal(Arc::new(WriteHandler), "Write", json!({ "path": in_nested_ro_root("new.txt"), "content": "x" })) }, "Write", ToolDenialCode::ReadOnlyRoot, true)]
+#[case::read_only_root_nested_relative_edit(Refusal { policy: mutate_with_nested_ro_root, ..refusal(Arc::new(EditHandler), "Edit", json!({ "path": "vendor/doc.txt", "old_string": "world", "new_string": "there" })) }, "Edit", ToolDenialCode::ReadOnlyRoot, true)]
 #[case::symlink(refusal(Arc::new(DenyingTool(ToolDenialCode::Symlink)), "DenyingTool", json!({})), "DenyingTool", ToolDenialCode::Symlink, true)]
 #[case::no_roots(refusal(Arc::new(DenyingTool(ToolDenialCode::NoRoots)), "DenyingTool", json!({})), "DenyingTool", ToolDenialCode::NoRoots, true)]
 #[case::sandbox(refusal(Arc::new(DenyingTool(ToolDenialCode::SandboxUnavailable)), "DenyingTool", json!({})), "DenyingTool", ToolDenialCode::SandboxUnavailable, true)]

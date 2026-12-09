@@ -40,14 +40,16 @@ A tool whose effect class is not satisfied by the active `AgentPolicy` is denied
 
 Each entry in `policy.roots` is `rw` or `ro`, and the mode decides what a tool may do there:
 
-| Tool                    | In an `rw` root       | In an `ro` root                           |
-| ----------------------- | --------------------- | ----------------------------------------- |
-| `Read`, `Grep`, `Glob`  | allowed               | allowed                                   |
-| `Write`, `Edit`         | allowed               | denied with `reason_code: read_only_root` |
-| `Bash` `cwd`            | allowed in `roots[0]` | allowed in `roots[0]` (a `cwd` is a read) |
-| sandboxed `Bash` writes | mounted writable      | mounted read-only                         |
+| Tool                    | In an `rw` root       | In an `ro` root                                                   |
+| ----------------------- | --------------------- | ----------------------------------------------------------------- |
+| `Read`, `Grep`, `Glob`  | allowed               | allowed                                                           |
+| `Write`, `Edit`         | allowed               | denied with `reason_code: read_only_root`                         |
+| `Bash` `cwd`            | allowed in `roots[0]` | allowed when the `ro` root lies in `roots[0]` (a `cwd` is a read) |
+| sandboxed `Bash` writes | mounted writable      | mounted read-only                                                 |
 
-A write succeeds when any `rw` root holds the path, so an `ro` root nested inside an `rw` root stays writable through the outer root. A path that no root holds is `outside_roots`. A sandboxed `Bash` gets a bind for every root its `sandbox` does not list: `--ro-bind` for an `ro` root, `--bind` for an `rw` one. A root the `sandbox` lists keeps the mode listed there. All read-only binds are mounted before the writable ones, so an `rw` root inside an `ro` one stays writable, as with the file tools, and a writable bind also covers any read-only path beneath it.
+The most specific root decides: a path's mode comes from the deepest root that holds it once symlinks are resolved, so an `ro` root nested inside an `rw` root is read-only and an `rw` root nested inside an `ro` root is writable. That exception needs the nesting to be declared: an `rw` root whose resolved location lies in an `ro` root, while its declared path does not lie under that root's declared path, counts as read-only, so a symlink made at run time cannot open the `ro` root. An `rw` root declared under another root whose resolved location has moved out of that root decides nothing, so a nested `rw` root that is itself a symlink to somewhere outside its parent root is not writable. A relative path resolves against `roots[0]`, and the root holding the result still decides. When the same directory is listed with both modes, `ro` wins. A path that no root holds is `outside_roots`. An `rw` root that does not exist yet decides nothing, so a write cannot create it inside an `ro` root. An `ro` root that does not exist yet still covers its own path, so a write cannot create it either. When that path runs through a dangling symlink, the root also covers the link's target, so a write cannot create the target and fill the root through it. An `ro` root that cannot be located at all, such as a code-built one with `..` in its missing part or one behind more than 40 dangling links, denies every write with `read_only_root`.
+
+A sandboxed `Bash` gets a bind for every root its `sandbox` does not list: `--ro-bind` for an `ro` root, `--bind` for an `rw` one. Each call takes a root's mode from the rules above, so an `rw` root that counts as read-only gets `--ro-bind` and one that decides nothing gets no bind. Each call also refuses, with `sandbox_unavailable`, a `sandbox` `rw` path that resolves inside an `ro` root, or one that reaches an `ro` root through a symlink, unless it lies in an `rw` root declared inside that `ro` root. It also refuses a `sandbox` `rw` path reached through a symlink that resolves outside every writable root, which covers a parent's `ro` root that a subagent does not hold. An `rw` root the `sandbox` lists keeps the listed mode. An `ro` root is always bound read-only, even when the `sandbox` lists it under `rw`. Derived binds never make Bash's write surface wider than the `sandbox` lists: an `rw` root that holds a listed path is bound read-only, so only the listed `rw` paths are writable in it, and an `rw` root inside a listed path gets no bind of its own. Binds are mounted shallowest first, so a deeper path always lands on top: an `ro` root or `ro` path inside a writable one stays read-only. Every directory above an `ro` path, up to the outermost writable mount holding it and across nested `rw` mounts, is also mounted writable in place, which leaves it as writable as before but means Bash cannot rename it to move the read-only mount away and fill the root's path. A path listed with both modes is mounted read-only. An `ro` root reached through a symlink that sits in a writable mount, either the root itself or one of its parent directories, refuses the call with `sandbox_unavailable`: the read-only bind lands on the link's target, so Bash could replace the link and write under the root's path.
 
 ## Recoverable and terminal tool errors
 
@@ -72,13 +74,13 @@ Run a shell command via `/bin/sh -c`. Its effect class is **`MutationsAndNetwork
 | -------------- | ------- | -------- | ------- | --------------------------------------------------------------------------------------------- |
 | `command`      | string  | yes      | —       | Shell command to execute.                                                                     |
 | `timeout_secs` | integer | no       | `60`    | Per-call wall-clock cap, 1 to 600. A value outside the range is a terminal `ToolError::Invocation`. |
-| `cwd`          | string  | no       | `roots[0]` | Working directory, resolved inside `policy.roots[0]` as a read, so an `ro` `roots[0]` is fine. Denied when `roots` is empty. Without it the shell starts in `roots[0]`, or in orno's working directory when `roots` is empty. |
+| `cwd`          | string  | no       | `roots[0]` | Working directory, resolved inside `policy.roots[0]` as a read. Denied when `roots` is empty. Without it the shell starts in `roots[0]`, or in orno's working directory when `roots` is empty. |
 
 Output is a single string: `exit_code: <n>\nstdout:\n<stdout>\nstderr:\n<stderr>`. When a signal kills the child, it reports `exit_code: signal (signal: <n>)`. Each stream is capped at 256 KiB, and when a cap fires a `[stdout truncated at 262144 bytes]` line (likewise for stderr) is prepended. A non-zero exit is **not** an error: it shows up in the tool result and the loop continues. Timeouts are recoverable: the model gets `error: command timed out after <n>s` followed by the partial stdout and stderr.
 
 The shell starts with a cleared environment holding only `PATH`, `HOME`, `USER`, `TMPDIR`, `LANG`, `LC_ALL` and `TERM`, so provider keys are not visible to it. It runs in its own process group, and the group is killed when the command exits, times out, or is cancelled. A background process the command started does not outlive it.
 
-A shell reaches any host and path, so `allowed_domains` and `roots` do not bind it. Validation rejects an agent that lists `Bash` with either set unless `policy.unconfined_shell: true` acknowledges that, or a `policy.sandbox` covers it: every `rw` path absolute and inside `roots`, and `network: false` when `allowed_domains` is set. With a sandbox the shell runs under bubblewrap and starts in `cwd` or else `roots[0]`, and every root the sandbox omits is mounted with its mode (see [Root modes](#root-modes)). See [Security](../security.md#bubblewrap-sandbox). The run refuses to start when `bwrap` is missing.
+A shell reaches any host and path, so `allowed_domains` and `roots` do not bind it. Validation rejects an agent that lists `Bash` with either set unless `policy.unconfined_shell: true` acknowledges that, or a `policy.sandbox` covers it: every `rw` path absolute, inside `roots` and clear of every `ro` root, and `network: false` when `allowed_domains` is set. With a sandbox the shell runs under bubblewrap and starts in `cwd` or else `roots[0]`, and the roots are mounted as described in [Root modes](#root-modes). See [Security](../security.md#bubblewrap-sandbox). The run refuses to start when `bwrap` is missing.
 
 ```json
 { "command": "git diff --stat HEAD~1..HEAD", "timeout_secs": 10 }
@@ -100,7 +102,7 @@ Returns the file's text, decoded lossily so invalid UTF-8 never fails the call. 
 
 ### `Edit`
 
-Replace a unique substring in a file. The effect class is **`Mutations`**, and the file is jailed to `policy.roots`, with the same multi-root resolution as `Read`. The file must sit in an `rw` root; one held only by `ro` roots is denied with `read_only_root`.
+Replace a unique substring in a file. The effect class is **`Mutations`**, and the file is jailed to `policy.roots`, with the same multi-root resolution as `Read`. The path's most specific root must be `rw`; a path whose most specific root is `ro` is denied with `read_only_root`, even inside an enclosing `rw` root.
 
 | Field        | Type   | Required | Default | Description                |
 | ------------ | ------ | -------- | ------- | -------------------------- |
@@ -120,7 +122,7 @@ Replace a unique substring in a file. The effect class is **`Mutations`**, and t
 
 ### `Write`
 
-Write content to a file. The effect class is **`Mutations`**, and the path is jailed to `policy.roots` with the same multi-root resolution as `Read`. The path must sit in an `rw` root; one held only by `ro` roots is denied with `read_only_root`. Parent directories are created only inside a root.
+Write content to a file. The effect class is **`Mutations`**, and the path is jailed to `policy.roots` with the same multi-root resolution as `Read`. The path's most specific root must be `rw`; a path whose most specific root is `ro` is denied with `read_only_root`, even inside an enclosing `rw` root. Parent directories are created only inside a root.
 
 | Field     | Type   | Required | Default | Description                                     |
 | --------- | ------ | -------- | ------- | ----------------------------------------------- |
@@ -216,7 +218,7 @@ Delegate a sub-task to a child agent loop. The tool takes its effect class from 
 
 Wire-form name: `subagent_<name>` (dots collapsed to underscores for provider compatibility). `allowed_tools` and event logs use the dotted form.
 
-The child runs a fresh loop with its own configuration from `agents.<name>` in the spec. Recursion is bounded by `policy.max_subagent_depth` on the **parent**. A depth-exhausted dispatch fires `Event::SubagentDepthExceeded`, never enters the child, and feeds a denial string back to the parent. `max_total_tokens` and `max_tool_calls` cover the whole tree: the child's spend and tool calls count against the root and every ancestor. Iterations stay per loop. The call itself must be listed in the parent's `allowed_tools` like any other tool.
+The child runs a fresh loop with its own configuration from `agents.<name>` in the spec. Recursion is bounded by `policy.max_subagent_depth` on the **parent**. A depth-exhausted dispatch fires `Event::SubagentDepthExceeded`, never enters the child, and feeds a denial string back to the parent. `max_total_tokens` and `max_tool_calls` cover the whole tree: the child's spend and tool calls count against the root and every ancestor. Iterations stay per loop. The call itself must be listed in the parent's `allowed_tools` like any other tool. Validation keeps the child's `roots` inside the parent's (see [allowed_tools](pipeline-js.md#allowed_tools)). At call time the child's roots are checked again on their canonical paths, so a symlink cannot carry a child `rw` root into a parent `ro` root; a refusal is `subagent_root_escape`.
 
 ```js
 reviewer: {

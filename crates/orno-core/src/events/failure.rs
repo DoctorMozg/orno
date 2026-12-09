@@ -76,7 +76,7 @@ pub enum ToolDenialCode {
     DnsFailed,
     /// A path escapes the agent's `roots`, `..` included.
     OutsideRoots,
-    /// A write lands only inside `ro` roots.
+    /// A write lands in a path whose most specific root is `ro`, or an `ro` root cannot be located.
     ReadOnlyRoot,
     /// A path is malformed or names something other than a regular file.
     InvalidPath,
@@ -86,7 +86,7 @@ pub enum ToolDenialCode {
     NoRoots,
     /// The `Bash` sandbox could not start.
     SandboxUnavailable,
-    /// A subagent's roots are not inside its parent's roots.
+    /// A subagent's roots are not inside its parent's, or an `rw` child root overlaps a parent `ro` root.
     SubagentRootEscape,
 }
 

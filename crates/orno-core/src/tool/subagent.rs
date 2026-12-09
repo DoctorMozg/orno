@@ -19,13 +19,14 @@
 //! `Event::SubagentDepthExceeded` and never reaches
 //! [`SubagentHandler::invoke`].
 
-use std::path::Component;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tracing::{debug, instrument, warn};
 
+use super::fs_util::run_blocking;
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::agent::output_schema::OutputSchema;
 use crate::agent::{Agent, AgentOutput, AgentRequest, LoopAgent};
@@ -34,6 +35,7 @@ use crate::events::{Event, EventSink};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::pipeline::{AgentConfig, AgentPolicy, Root, RootMode};
+use crate::sandbox::overlaps_ro_root;
 
 #[derive(Clone)]
 pub struct SubagentHandler {
@@ -175,41 +177,104 @@ impl SubagentHandler {
         Ok(content)
     }
 
-    /// Refuse a child whose roots are not inside the calling parent's: an
-    /// `rw` child root needs an `rw` parent root, an `ro` one any parent root.
-    /// Spec validation checks this too; this guards a spec built in code.
-    fn check_child_roots(&self, inv: &ToolInvocation<'_>) -> Result<(), ToolError> {
+    /// Run `check_child_roots` off the async runtime, since it canonicalizes every root.
+    async fn check_child_roots_blocking(&self, inv: &ToolInvocation<'_>) -> Result<(), ToolError> {
         // An unjailed parent does not constrain its children.
         if inv.roots.is_empty() {
             return Ok(());
         }
-        for child in &self.child_config.policy.roots {
-            let root = child.path();
-            let escapes = root.components().any(|c| c == Component::ParentDir)
-                || !inv.roots.iter().any(|parent| admits(parent, child));
-            if escapes {
-                warn!(
-                    subagent.child = %self.child_agent_name,
-                    subagent.root = %root.display(),
-                    "subagent root is outside the parent's roots",
-                );
-                return Err(ToolError::Denied {
-                    code: crate::events::ToolDenialCode::SubagentRootEscape,
-                    reason: format!(
-                        "subagent `{}` root `{}` is not inside any parent root that allows its mode",
-                        self.child_agent_name,
-                        root.display(),
-                    ),
-                });
-            }
-        }
-        Ok(())
+        let child_name = self.child_agent_name.clone();
+        let parents = inv.roots.to_vec();
+        let children = self.child_config.policy.roots.clone();
+        run_blocking("Subagent", move || {
+            check_child_roots(&child_name, &parents, &children)
+        })
+        .await
     }
 }
 
-fn admits(parent: &Root, child: &Root) -> bool {
-    child.path().starts_with(parent.path())
-        && (child.mode() == RootMode::Ro || parent.mode() == RootMode::Rw)
+/// Refuse a child whose canonical roots escape the parent's: an `rw` child root needs an
+/// `rw` parent root and must stay clear of every parent `ro` root; an `ro` one needs any parent root.
+fn check_child_roots(
+    child_name: &str,
+    parents: &[Root],
+    children: &[Root],
+) -> Result<(), ToolError> {
+    if parents.is_empty() {
+        return Ok(());
+    }
+    // Canonical paths, so a symlinked child root cannot slip past the lexical spec check.
+    let mut canonical_parents = Vec::with_capacity(parents.len());
+    for parent in parents {
+        let canonical = parent.path().canonicalize().map_err(|e| {
+            warn!(
+                subagent.child = %child_name,
+                subagent.parent_root = %parent.path().display(),
+                "parent root cannot be resolved, refusing the subagent",
+            );
+            root_escape(format!(
+                "subagent `{child_name}` cannot be checked: parent root `{}` cannot be resolved ({e})",
+                parent.path().display(),
+            ))
+        })?;
+        canonical_parents.push((canonical, parent.mode()));
+    }
+    for child in children {
+        let root = child.path();
+        if root.components().any(|c| c == Component::ParentDir) {
+            return Err(not_admitted(child_name, root));
+        }
+        let canonical = root.canonicalize().map_err(|e| {
+            warn!(
+                subagent.child = %child_name,
+                subagent.root = %root.display(),
+                "subagent root cannot be resolved",
+            );
+            root_escape(format!(
+                "subagent `{child_name}` root `{}` cannot be resolved ({e})",
+                root.display(),
+            ))
+        })?;
+        if !child_root_admitted(&canonical_parents, &canonical, child.mode()) {
+            return Err(not_admitted(child_name, root));
+        }
+    }
+    Ok(())
+}
+
+fn not_admitted(child_name: &str, root: &Path) -> ToolError {
+    warn!(
+        subagent.child = %child_name,
+        subagent.root = %root.display(),
+        "subagent root is outside the parent's roots",
+    );
+    root_escape(format!(
+        "subagent `{child_name}` root `{}` is not inside any parent root that allows its mode, or overlaps a parent `ro` root",
+        root.display(),
+    ))
+}
+
+fn root_escape(reason: String) -> ToolError {
+    ToolError::Denied {
+        code: crate::events::ToolDenialCode::SubagentRootEscape,
+        reason,
+    }
+}
+
+/// Mirrors validation's `overlapping_ro_root`: an `rw` child root may not equal, contain or
+/// lie under a parent `ro` root, or a write through it could land in that `ro` root.
+fn child_root_admitted(parents: &[(PathBuf, RootMode)], child: &Path, mode: RootMode) -> bool {
+    match mode {
+        RootMode::Rw => {
+            parents
+                .iter()
+                .any(|(p, m)| *m == RootMode::Rw && child.starts_with(p))
+                && !parents
+                    .iter()
+                    .any(|(p, m)| *m == RootMode::Ro && overlaps_ro_root(child, p))
+        },
+        RootMode::Ro => parents.iter().any(|(p, _)| child.starts_with(p)),
+    }
 }
 
 #[async_trait]
@@ -284,7 +349,7 @@ impl ToolHandler for SubagentHandler {
         })?;
 
         let child_depth = inv.depth + 1;
-        self.check_child_roots(&inv)?;
+        self.check_child_roots_blocking(&inv).await?;
         let endpoint = self
             .child_config
             .endpoint()
@@ -416,7 +481,9 @@ fn effect_from_policy(policy: &AgentPolicy) -> ToolEffect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::{OnHistoryOverflow, OnParseError};
+    use crate::events::ToolDenialCode;
+    use crate::pipeline::{OnHistoryOverflow, OnParseError, Root, RootMode};
+    use std::path::Path;
 
     fn policy(allow_mutations: bool, allow_network: bool) -> AgentPolicy {
         AgentPolicy {
@@ -490,27 +557,200 @@ mod tests {
         )
     }
 
-    // Parent: rw `/work/repo`, ro `/work/docs`.
-    #[rstest::rstest]
-    #[case::rw_inside_parent_rw(vec![Root::rw("/work/repo/sub")], None)]
-    #[case::ro_inside_parent_rw(vec![Root::rw("/work/repo"), Root::ro("/work/repo/vendor")], None)]
-    #[case::ro_inside_parent_ro(vec![Root::rw("/work/repo"), Root::ro("/work/docs/api")], None)]
-    #[case::rw_inside_parent_ro(vec![Root::rw("/work/docs/api")], Some(crate::events::ToolDenialCode::SubagentRootEscape))]
-    #[case::later_rw_inside_parent_ro(vec![Root::rw("/work/repo"), Root::rw("/work/docs")], Some(crate::events::ToolDenialCode::SubagentRootEscape))]
-    #[case::outside_every_parent_root(vec![Root::ro("/elsewhere")], Some(crate::events::ToolDenialCode::SubagentRootEscape))]
-    fn subagent_child_roots_respect_parent_root_modes(
-        #[case] child_roots: Vec<Root>,
-        #[case] expected: Option<crate::events::ToolDenialCode>,
-    ) {
-        let parent_roots = [Root::rw("/work/repo"), Root::ro("/work/docs")];
-        let inv = ToolInvocation::for_test_with_roots("call-1", &parent_roots);
+    /// `repo/{sub,vendor/x,src}`, `docs/api` and `elsewhere` under one temp dir, so roots canonicalize.
+    fn parent_tree() -> tempfile::TempDir {
+        let base = tempfile::TempDir::new().expect("create tempdir");
+        for dir in [
+            "repo/sub",
+            "repo/vendor/x",
+            "repo/src",
+            "docs/api",
+            "elsewhere",
+        ] {
+            std::fs::create_dir_all(base.path().join(dir)).expect("mkdir");
+        }
+        base
+    }
 
-        let got = child_with_roots(child_roots).check_child_roots(&inv);
+    fn under(base: &Path, roots: &[(&str, RootMode)]) -> Vec<Root> {
+        roots
+            .iter()
+            .map(|&(rel, mode)| match mode {
+                RootMode::Rw => Root::rw(base.join(rel)),
+                RootMode::Ro => Root::ro(base.join(rel)),
+            })
+            .collect()
+    }
 
+    fn check(parent: &[Root], child: Vec<Root>) -> Result<(), ToolError> {
+        let inv = ToolInvocation::for_test_with_roots("call-1", parent);
+        let handler = child_with_roots(child);
+        check_child_roots(
+            &handler.child_agent_name,
+            inv.roots,
+            &handler.child_config.policy.roots,
+        )
+    }
+
+    fn assert_outcome(got: Result<(), ToolError>, expected: Option<ToolDenialCode>) {
         match (got, expected) {
             (Ok(()), None) => {},
             (Err(ToolError::Denied { code, .. }), Some(want)) => assert_eq!(code, want),
             (got, want) => panic!("expected denial {want:?}, got {got:?}"),
         }
+    }
+
+    const ESCAPE: Option<ToolDenialCode> = Some(ToolDenialCode::SubagentRootEscape);
+
+    // Parent: rw `repo`, ro `docs`.
+    #[rstest::rstest]
+    #[case::rw_inside_parent_rw(&[("repo/sub", RootMode::Rw)], None)]
+    #[case::ro_inside_parent_rw(&[("repo", RootMode::Rw), ("repo/vendor", RootMode::Ro)], None)]
+    #[case::ro_inside_parent_ro(&[("repo", RootMode::Rw), ("docs/api", RootMode::Ro)], None)]
+    #[case::rw_inside_parent_ro(&[("docs/api", RootMode::Rw)], ESCAPE)]
+    #[case::later_rw_inside_parent_ro(&[("repo", RootMode::Rw), ("docs", RootMode::Rw)], ESCAPE)]
+    #[case::outside_every_parent_root(&[("elsewhere", RootMode::Ro)], ESCAPE)]
+    #[case::missing_child_root(&[("repo/gone", RootMode::Rw)], ESCAPE)]
+    #[case::dotdot_in_child_root(&[("repo/sub/../src", RootMode::Rw)], ESCAPE)]
+    fn subagent_child_roots_respect_parent_root_modes(
+        #[case] child: &[(&str, RootMode)],
+        #[case] expected: Option<ToolDenialCode>,
+    ) {
+        let base = parent_tree();
+        let parent = under(
+            base.path(),
+            &[("repo", RootMode::Rw), ("docs", RootMode::Ro)],
+        );
+
+        assert_outcome(check(&parent, under(base.path(), child)), expected);
+    }
+
+    // Parent: rw `repo`, ro `repo/vendor`, built in code (validation refuses the overlap).
+    #[rstest::rstest]
+    #[case::rw_containing_parent_ro(&[("repo", RootMode::Rw)], ESCAPE)]
+    #[case::rw_equal_to_parent_ro(&[("repo/vendor", RootMode::Rw)], ESCAPE)]
+    #[case::rw_under_parent_ro(&[("repo/vendor/x", RootMode::Rw)], ESCAPE)]
+    #[case::rw_beside_parent_ro(&[("repo/src", RootMode::Rw)], None)]
+    #[case::ro_containing_parent_ro(&[("repo", RootMode::Ro)], None)]
+    #[case::copy_of_parent_roots(&[("repo", RootMode::Rw), ("repo/vendor", RootMode::Ro)], ESCAPE)]
+    fn subagent_child_roots_against_a_nested_parent_ro_root(
+        #[case] child: &[(&str, RootMode)],
+        #[case] expected: Option<ToolDenialCode>,
+    ) {
+        let base = parent_tree();
+        let parent = under(
+            base.path(),
+            &[("repo", RootMode::Rw), ("repo/vendor", RootMode::Ro)],
+        );
+
+        assert_outcome(check(&parent, under(base.path(), child)), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subagent_child_rw_root_symlinked_to_a_nested_parent_ro_root_is_refused() {
+        let base = parent_tree();
+        std::os::unix::fs::symlink(
+            base.path().join("repo/vendor"),
+            base.path().join("repo/link"),
+        )
+        .expect("symlink");
+        let parent = under(
+            base.path(),
+            &[("repo", RootMode::Rw), ("repo/vendor", RootMode::Ro)],
+        );
+
+        let got = check(&parent, under(base.path(), &[("repo/link", RootMode::Rw)]));
+
+        assert_outcome(got, ESCAPE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subagent_child_rw_root_symlinked_to_a_parent_ro_root_is_refused() {
+        let base = parent_tree();
+        std::os::unix::fs::symlink(base.path().join("docs"), base.path().join("repo/docs_link"))
+            .expect("symlink");
+        let parent = under(
+            base.path(),
+            &[("repo", RootMode::Rw), ("docs", RootMode::Ro)],
+        );
+
+        let got = check(
+            &parent,
+            under(base.path(), &[("repo/docs_link", RootMode::Rw)]),
+        );
+
+        assert_outcome(got, ESCAPE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subagent_child_ro_root_symlinked_outside_every_parent_root_is_refused() {
+        let base = parent_tree();
+        std::os::unix::fs::symlink(
+            base.path().join("elsewhere"),
+            base.path().join("repo/out_link"),
+        )
+        .expect("symlink");
+        let parent = under(
+            base.path(),
+            &[("repo", RootMode::Rw), ("docs", RootMode::Ro)],
+        );
+
+        let got = check(
+            &parent,
+            under(base.path(), &[("repo/out_link", RootMode::Ro)]),
+        );
+
+        assert_outcome(got, ESCAPE);
+    }
+
+    #[test]
+    fn subagent_unresolvable_parent_root_refuses_the_child() {
+        let base = parent_tree();
+        let parent = under(
+            base.path(),
+            &[("repo", RootMode::Rw), ("gone", RootMode::Ro)],
+        );
+
+        let got = check(&parent, under(base.path(), &[("repo/sub", RootMode::Ro)]));
+
+        match got {
+            Err(ToolError::Denied {
+                code: ToolDenialCode::SubagentRootEscape,
+                reason,
+            }) => assert!(reason.contains("cannot be resolved"), "{reason}"),
+            other => panic!("expected subagent_root_escape, got {other:?}"),
+        }
+    }
+
+    // The delegation-time check passes; the child then relinks its nested `rw` root out of its parent root.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subagent_child_cannot_write_through_a_relocated_nested_rw_root() {
+        let base = parent_tree();
+        std::fs::create_dir_all(base.path().join("repo/sub/b/gen")).expect("mkdir");
+        let parent = under(
+            base.path(),
+            &[("repo", RootMode::Rw), ("repo/vendor", RootMode::Ro)],
+        );
+        let child = under(
+            base.path(),
+            &[("repo/sub", RootMode::Rw), ("repo/sub/b/gen", RootMode::Rw)],
+        );
+        assert_outcome(check(&parent, child.clone()), None);
+        let generated = base.path().join("repo/sub/b/gen");
+        std::fs::remove_dir(&generated).expect("rmdir");
+        std::os::unix::fs::symlink(base.path().join("repo/vendor/x"), &generated).expect("symlink");
+        let args =
+            json!({ "path": generated.join("evil.rs").display().to_string(), "content": "x" });
+
+        let got = crate::tool::WriteHandler
+            .invoke(ToolInvocation::for_test_with_roots("call-2", &child), args)
+            .await;
+
+        assert!(matches!(got, Err(ToolError::Denied { .. })), "{got:?}");
+        assert!(!base.path().join("repo/vendor/x/evil.rs").exists());
     }
 }
