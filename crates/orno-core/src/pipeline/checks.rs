@@ -13,7 +13,10 @@ use crate::llm::genai::has_legacy_effort_suffix;
 use crate::tool::net_guard::{is_blocked_ip, literal_ip};
 use crate::tool::{JAILED_BUILTINS, ToolEffect, builtin_effect};
 
-use super::schema::{AgentConfig, AgentPolicy, McpAuthConfig, McpServerConfig, OnHistoryOverflow};
+use super::schema::{
+    AgentConfig, AgentPolicy, MAX_RECOVERY_RETRIES, McpAuthConfig, McpServerConfig,
+    OnHistoryOverflow, OnIterationLimit,
+};
 use super::secret::SecretString;
 
 /// One error is reported as is, several as a numbered list.
@@ -276,6 +279,35 @@ fn validate_budgets(name: &str, config: &AgentConfig, errors: &mut Vec<String>) 
         errors.push(format!(
             "agent `{name}`: max_tool_calls is 0 but agent has allowed_tools"
         ));
+    }
+    for (field, value) in [
+        ("max_parse_retries", Some(policy.max_parse_retries)),
+        ("max_output_corrections", policy.max_output_corrections),
+    ] {
+        if value.is_some_and(|v| v > MAX_RECOVERY_RETRIES) {
+            errors.push(format!(
+                "agent `{name}`: {field} must be at most {MAX_RECOVERY_RETRIES}"
+            ));
+        }
+    }
+    if policy.max_output_corrections.is_some() && config.output_schema.is_none() {
+        errors.push(format!(
+            "agent `{name}`: max_output_corrections needs an output_schema"
+        ));
+    }
+    if policy.on_iteration_limit == OnIterationLimit::WrapUp {
+        if config.output_schema.is_some() {
+            errors.push(format!(
+                "agent `{name}`: on_iteration_limit `wrap_up` conflicts with output_schema, \
+                 which already keeps the last turn for `Respond`"
+            ));
+        }
+        if policy.max_iterations < 2 {
+            errors.push(format!(
+                "agent `{name}`: on_iteration_limit `wrap_up` needs max_iterations >= 2, \
+                 because the warning rides on an earlier turn's tool result"
+            ));
+        }
     }
     if policy.on_history_overflow == OnHistoryOverflow::Summarize
         && policy.max_message_history_bytes.is_none()

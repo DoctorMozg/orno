@@ -56,7 +56,7 @@ Vocabulary you will see in the docs, in the codebase, and in event logs. Terms a
 
 **Subagent depth.** `policy.max_subagent_depth` is the number of delegation levels still allowed below an agent: a subagent call is allowed while it is at least 1, and each child must declare at most its parent's value minus 1.
 
-**`on_parse_error`.** What the loop does when the model returns malformed JSON for a tool call's arguments. `fail` terminates. `retry_once` feeds the parse error back as a tool result and loops once more.
+**`max_parse_retries`.** How many malformed tool-call argument payloads the loop feeds back to the model as tool results. The next one terminates the call. The default is 0.
 
 **`output_schema`.** A JSON Schema on an agent for its final answer. The agent finishes through a synthetic `Respond` tool and the validated value comes back as `result.json`.
 

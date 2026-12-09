@@ -42,7 +42,7 @@ export function plan() {
           allow_network: false,
           // A worktree call swaps this root for the worktree's own path.
           roots: ["."],
-          on_parse_error: "retry_once",
+          max_parse_retries: 1,
         },
       },
     },

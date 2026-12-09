@@ -187,6 +187,25 @@
           "default": 4194304,
           "minimum": 0
         },
+        "max_output_corrections": {
+          "description": "Corrective turns an `output_schema` agent gets for an invalid or\nmissing `Respond` before the call fails with `OutputSchemaViolation`.\n`None` means [`DEFAULT_OUTPUT_CORRECTIONS`]; needs an `output_schema`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "default": null,
+          "maximum": 255,
+          "minimum": 0
+        },
+        "max_parse_retries": {
+          "description": "Malformed tool-argument payloads fed back to the model before the\nnext one fails the call with `ParseFailed`. Counted per agent loop.",
+          "type": "integer",
+          "format": "uint8",
+          "default": 0,
+          "maximum": 255,
+          "minimum": 0
+        },
         "max_subagent_depth": {
           "type": "integer",
           "format": "uint32",
@@ -217,8 +236,20 @@
           "$ref": "#/$defs/OnHistoryOverflow",
           "default": "truncate"
         },
-        "on_parse_error": {
-          "$ref": "#/$defs/OnParseError"
+        "on_iteration_limit": {
+          "description": "What happens when the last iteration is reached without an answer.",
+          "$ref": "#/$defs/OnIterationLimit",
+          "default": "fail"
+        },
+        "on_tool_denied": {
+          "description": "What a handler-raised denial (a path outside `roots`, a blocked\naddress) does. Config-level denials the model cannot fix always fail.",
+          "$ref": "#/$defs/DenialRecovery",
+          "default": "fail"
+        },
+        "on_unknown_tool": {
+          "description": "What a call to a tool missing from `allowed_tools` does.",
+          "$ref": "#/$defs/DenialRecovery",
+          "default": "fail"
         },
         "roots": {
           "description": "Filesystem roots the `Read` / `Write` / `Edit` / `Grep` / `Glob`\nbuiltins are jailed to. When the agent's `allowed_tools` list\ncontains any of those names, this list must be non-empty —\n`LoopAgent` rejects with `AgentError::InvalidPolicy` at run start.\nAn absolute path must sit inside some root; a relative path\nresolves against `roots[0]`, which is also the default search\ndirectory for `Grep` / `Glob` and the base for Bash `cwd`.",
@@ -253,8 +284,7 @@
         "max_tool_calls",
         "max_subagent_depth",
         "allow_mutations",
-        "allow_network",
-        "on_parse_error"
+        "allow_network"
       ]
     },
     "CacheTelemetrySettings": {
@@ -398,6 +428,21 @@
         },
         {
           "$ref": "#/$defs/DisabledMiddleware"
+        }
+      ]
+    },
+    "DenialRecovery": {
+      "description": "Whether a refused tool call ends the agent call or goes back to the model.",
+      "oneOf": [
+        {
+          "description": "End the call with a `tool_denied` failure.",
+          "type": "string",
+          "const": "fail"
+        },
+        {
+          "description": "Return the denial as the tool result and keep looping. The call is\nstill charged, so `max_tool_calls` bounds repeated denials.",
+          "type": "string",
+          "const": "feedback"
         }
       ]
     },
@@ -771,18 +816,18 @@
         }
       ]
     },
-    "OnParseError": {
-      "description": "What the loop does when the model returns malformed JSON for a\ntool-call argument payload.",
+    "OnIterationLimit": {
+      "description": "What the loop does when it reaches `max_iterations`.",
       "oneOf": [
         {
-          "description": "Terminate the node with `AgentError::ParseFailed`.",
+          "description": "Fail with `IterationLimitExceeded` if the last turn still calls tools.",
           "type": "string",
           "const": "fail"
         },
         {
-          "description": "Feed the parse error back as a tool-result message and loop once\nmore. Further parse errors terminate.",
+          "description": "Warn the model in the tool result before its last turn to answer\nwith what it has. A tool call on the last turn still fails.",
           "type": "string",
-          "const": "retry_once"
+          "const": "wrap_up"
         }
       ]
     },

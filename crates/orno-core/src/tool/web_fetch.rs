@@ -819,7 +819,7 @@ mod tests {
         let policy = serde_json::from_value(json!({
             "max_iterations":2,"max_total_tokens":1000,"max_tool_calls":1,
             "max_subagent_depth":0,"allow_mutations":false,"allow_network":true,
-            "on_parse_error":"fail","allowed_domains":["good.test"]
+            "max_parse_retries":0,"allowed_domains":["good.test"]
         }))
         .unwrap();
         let middleware: MiddlewareConfig = serde_json::from_value(json!({

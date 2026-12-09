@@ -68,7 +68,7 @@ test("native agent middleware protects structured SDK input and reports cache us
         middleware: { pii: { ...pii, fields: [{ id: "private", pointer: "/input/private", action }] } },
         policy: {
           max_iterations: 1, max_total_tokens: 8192, max_tool_calls: 0,
-          max_subagent_depth: 0, allow_mutations: false, allow_network: false, on_parse_error: "fail",
+          max_subagent_depth: 0, allow_mutations: false, allow_network: false,
         },
       },
     },

@@ -241,6 +241,7 @@ mod tests {
             sandbox: None,
             middleware: None,
             redactor: None,
+            output_cap: None,
         }
     }
 

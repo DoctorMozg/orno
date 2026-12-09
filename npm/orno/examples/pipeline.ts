@@ -108,7 +108,7 @@ function configureAgent(options: AgentOptions): AgentConfig {
       // Orno classifies MCP tools as both mutating and networked.
       allow_mutations: options.mcp !== undefined,
       allow_network: options.mcp !== undefined,
-      on_parse_error: "retry_once",
+      max_parse_retries: 1,
     },
   };
 }

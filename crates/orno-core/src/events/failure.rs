@@ -88,6 +88,17 @@ pub enum ToolDenialCode {
     SubagentRootEscape,
 }
 
+impl ToolDenialCode {
+    /// Whether the model can avoid this denial by changing its request.
+    /// Configuration faults and unlisted tools have their own handling.
+    pub(crate) fn model_can_fix(self) -> bool {
+        !matches!(
+            self,
+            Self::NotListed | Self::NoRoots | Self::SandboxUnavailable | Self::SubagentRootEscape
+        )
+    }
+}
+
 /// The human `reason` for a call to a tool missing from `allowed_tools`.
 pub(crate) const NOT_LISTED_REASON: &str = "tool is not listed in allowed_tools";
 

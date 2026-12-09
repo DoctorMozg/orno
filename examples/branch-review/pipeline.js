@@ -126,7 +126,7 @@ function agent(tier, { effort, systemPrompt, schema, tools, policy, cache = fals
       max_subagent_depth: 0,
       allow_mutations: false,
       allow_network: false,
-      on_parse_error: "retry_once",
+      max_parse_retries: 1,
       // A single huge Read result costs again on every later turn.
       max_tool_output_bytes: 65536,
       ...policy,

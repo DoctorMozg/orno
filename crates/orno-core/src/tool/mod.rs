@@ -190,6 +190,9 @@ pub struct ToolInvocation<'a> {
     pub middleware: Option<&'a ResolvedMiddleware>,
     /// Configured credential redaction, applied alongside local privacy.
     pub redactor: Option<&'a Redactor>,
+    /// Byte cap the loop head-truncates this call's output to. `Read` sizes
+    /// its chunk to fit, so its continuation marker survives. `None` outside a `LoopAgent`.
+    pub output_cap: Option<usize>,
 }
 
 impl fmt::Debug for ToolInvocation<'_> {
@@ -324,6 +327,7 @@ impl<'a> ToolInvocation<'a> {
             sandbox: None,
             middleware: None,
             redactor: None,
+            output_cap: None,
         }
     }
 
@@ -343,6 +347,7 @@ impl<'a> ToolInvocation<'a> {
             sandbox: None,
             middleware: None,
             redactor: None,
+            output_cap: None,
         }
     }
 }

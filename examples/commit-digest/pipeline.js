@@ -52,7 +52,7 @@ export function plan() {
           roots: ["."],
           // Bash can reach any host and path, so the domain and root limits do not bind it.
           unconfined_shell: true,
-          on_parse_error: "retry_once",
+          max_parse_retries: 1,
         },
       },
       // The parent's max_subagent_depth of 1 lets this child run once and no
@@ -69,7 +69,6 @@ export function plan() {
           max_subagent_depth: 0,
           allow_mutations: false,
           allow_network: false,
-          on_parse_error: "fail",
         },
       },
       next_steps: {
@@ -84,7 +83,6 @@ export function plan() {
           max_subagent_depth: 0,
           allow_mutations: false,
           allow_network: false,
-          on_parse_error: "fail",
         },
       },
     },

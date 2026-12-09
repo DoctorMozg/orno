@@ -162,6 +162,35 @@ async fn read_of_missing_file_returns_error_result_and_loop_reaches_final_answer
 }
 
 #[tokio::test]
+async fn read_over_the_output_cap_keeps_its_continuation_marker() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let contents = "a line of the file\n".repeat(500);
+    std::fs::write(tmp.path().join("big.txt"), contents).unwrap();
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_calls_response(&[("c1", "Read", json!({ "path": "big.txt" }))]),
+        text_response("done"),
+    ]));
+    let agent = agent_with(transport.clone(), vec![Arc::new(ReadHandler)]);
+    let mut req = request();
+    req.policy.max_iterations = 3;
+    req.policy.roots = vec![tmp.path().to_path_buf()];
+    req.policy.max_tool_output_bytes = Some(1024);
+    req.allowed_tools = vec!["Read".into()];
+
+    agent
+        .run("run_test", "n", req)
+        .await
+        .expect("read succeeds");
+
+    let fed_back = last_tool_result(&transport, 1);
+    assert!(fed_back.len() <= 1024, "{} bytes", fed_back.len());
+    assert!(
+        !fed_back.ends_with('…') && fed_back.contains("read on with offset="),
+        "marker must survive the loop cap: {fed_back}",
+    );
+}
+
+#[tokio::test]
 async fn read_outside_the_jail_still_terminates() {
     let tmp = tempfile::TempDir::new().unwrap();
     let transport = Arc::new(RecordingScriptedTransport::new(vec![tool_calls_response(

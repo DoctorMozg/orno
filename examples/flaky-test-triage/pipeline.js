@@ -79,7 +79,7 @@ export function plan(ctx) {
           roots: [REPO_ROOT],
           // Bash can reach any host and path, so the domain and root limits do not bind it.
           unconfined_shell: true,
-          on_parse_error: "retry_once",
+          max_parse_retries: 1,
           // Drops the oldest turns once file reads and test output pile up.
           max_message_history_bytes: 100000,
         },

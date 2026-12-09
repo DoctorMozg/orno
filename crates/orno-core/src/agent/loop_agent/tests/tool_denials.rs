@@ -1,4 +1,5 @@
-//! Every refusal path emits exactly one typed `ToolDenied` event.
+//! Every refusal path emits exactly one typed `ToolDenied` event, and the
+//! `feedback` recovery policies keep the loop going only on fixable ones.
 
 use std::sync::Arc;
 
@@ -7,14 +8,15 @@ use rstest::rstest;
 use serde_json::{Value, json};
 
 use super::helpers::{
-    DottedMutationTool, EchoTool, FixedResolver, agent_with_tools, request, text_response,
-    tool_calls_response,
+    DottedMutationTool, EchoTool, FixedResolver, RecordingScriptedTransport, agent_with_tools,
+    request, text_response, tool_calls_response,
 };
 use crate::agent::Agent;
 use crate::error::{AgentError, ToolError};
-use crate::events::{Event, InMemorySink, ToolDenialCode};
+use crate::events::{BudgetKind, Event, InMemorySink, ToolDenialCode};
+use crate::llm::OrnoChatMessage;
 use crate::llm::dummy::ScriptedTransport;
-use crate::pipeline::AgentPolicy;
+use crate::pipeline::{AgentPolicy, DenialRecovery};
 use crate::tool::net_guard::HostResolver;
 use crate::tool::{ReadHandler, ToolEffect, ToolHandler, ToolInvocation};
 
@@ -120,6 +122,77 @@ async fn every_refusal_emits_one_typed_tool_denied(
     #[case] code: ToolDenialCode,
     #[case] terminal: bool,
 ) {
+    assert_refusal(case, DenialRecovery::Fail, declared, code, terminal).await;
+}
+
+#[rstest]
+#[case::not_listed(refusal(echo(ToolEffect::ReadOnly), "HackerTool", json!({})), "HackerTool", ToolDenialCode::NotListed, false)]
+#[case::outside_roots(Refusal { policy: |p| p.roots = vec![std::env::temp_dir()], ..refusal(Arc::new(ReadHandler), "Read", json!({ "path": "../secret.txt" })) }, "Read", ToolDenialCode::OutsideRoots, false)]
+#[case::symlink(refusal(Arc::new(DenyingTool(ToolDenialCode::Symlink)), "DenyingTool", json!({})), "DenyingTool", ToolDenialCode::Symlink, false)]
+#[case::invalid_path(refusal(Arc::new(DenyingTool(ToolDenialCode::InvalidPath)), "DenyingTool", json!({})), "DenyingTool", ToolDenialCode::InvalidPath, false)]
+#[case::blocked_address(refusal(Arc::new(DenyingTool(ToolDenialCode::BlockedAddress)), "DenyingTool", json!({})), "DenyingTool", ToolDenialCode::BlockedAddress, false)]
+#[case::no_roots(refusal(Arc::new(DenyingTool(ToolDenialCode::NoRoots)), "DenyingTool", json!({})), "DenyingTool", ToolDenialCode::NoRoots, true)]
+#[case::sandbox(refusal(Arc::new(DenyingTool(ToolDenialCode::SandboxUnavailable)), "DenyingTool", json!({})), "DenyingTool", ToolDenialCode::SandboxUnavailable, true)]
+#[case::subagent_root(refusal(Arc::new(DenyingTool(ToolDenialCode::SubagentRootEscape)), "DenyingTool", json!({})), "DenyingTool", ToolDenialCode::SubagentRootEscape, true)]
+#[tokio::test]
+async fn feedback_recovers_only_denials_the_model_can_fix(
+    #[case] case: Refusal,
+    #[case] declared: &str,
+    #[case] code: ToolDenialCode,
+    #[case] terminal: bool,
+) {
+    assert_refusal(case, DenialRecovery::Feedback, declared, code, terminal).await;
+}
+
+#[tokio::test]
+async fn fed_back_denial_reaches_the_model_and_still_costs_a_tool_call() {
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_calls_response(&[("c1", "HackerTool", json!({}))]),
+        tool_calls_response(&[("c2", "HackerTool", json!({}))]),
+        text_response("unreachable"),
+    ]));
+    let agent = agent_with_tools(
+        transport.clone(),
+        Arc::new(InMemorySink::new()),
+        vec![echo(ToolEffect::ReadOnly)],
+    );
+    let mut req = request();
+    req.policy.on_unknown_tool = DenialRecovery::Feedback;
+    req.policy.max_iterations = 3;
+    req.policy.max_tool_calls = 1;
+    req.allowed_tools = vec!["EchoTool".to_owned()];
+
+    let err = agent
+        .run("run_test", "review#1", req)
+        .await
+        .expect_err("the second unknown call has no tool call left");
+
+    assert!(
+        matches!(
+            err,
+            AgentError::BudgetExceeded {
+                kind: BudgetKind::ToolCalls
+            }
+        ),
+        "{err:?}"
+    );
+    let second_turn = &transport.messages_seen()[1];
+    assert!(
+        second_turn.iter().any(|m| matches!(
+            m,
+            OrnoChatMessage::ToolResult { content, .. } if content.contains("not listed in allowed_tools")
+        )),
+        "{second_turn:?}"
+    );
+}
+
+async fn assert_refusal(
+    case: Refusal,
+    recovery: DenialRecovery,
+    declared: &str,
+    code: ToolDenialCode,
+    terminal: bool,
+) {
     let sink = Arc::new(InMemorySink::new());
     let declared_tool = case.tool.name().to_owned();
     let transport = ScriptedTransport::new(vec![
@@ -131,6 +204,8 @@ async fn every_refusal_emits_one_typed_tool_denied(
     let mut req = request();
     req.policy.max_iterations = 3;
     req.policy.max_tool_calls = 3;
+    req.policy.on_tool_denied = recovery;
+    req.policy.on_unknown_tool = recovery;
     (case.policy)(&mut req.policy);
     req.allowed_tools = vec![declared_tool];
 

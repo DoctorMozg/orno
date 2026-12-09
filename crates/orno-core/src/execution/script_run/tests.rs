@@ -88,7 +88,7 @@ fn agent_cfg(system: Option<&str>) -> Value {
             "max_subagent_depth": 0,
             "allow_mutations": false,
             "allow_network": false,
-            "on_parse_error": "fail",
+            "max_parse_retries": 0,
         },
     });
     if let Some(system) = system {
@@ -786,11 +786,11 @@ async fn unedited_agent_input_keeps_legacy_fence_bytes_and_request_hash() {
     for (pii, expected_hash) in [
         (
             json!(false),
-            "a4b57058ce5d421e675d4438b00df996691c615b25ec9edbc965ba41655a0310",
+            "bffddbfa4c2c3ede16f447a2130e4b60563d44444653b6a9c58407e381033b42",
         ),
         (
             json!({ "fields": [{ "id": "absent", "pointer": "/input/absent", "action": "redact" }] }),
-            "6e7c5e21c33ef161df027bfef18c687467a429f3b96e46f4e46c56b4107e2f21",
+            "dce2a4a8eddd26ff9edeee404c1f53cda7ee0ba1a4a1b3d2f07b3007ba70c96a",
         ),
     ] {
         spec["agents"]["lens"]["middleware"]["pii"] = pii;

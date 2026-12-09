@@ -331,8 +331,7 @@ pub enum AgentError {
         decision: crate::middleware::privacy::Decision,
     },
 
-    /// A tool's arguments failed to parse and `on_parse_error: fail`
-    /// was set.
+    /// A tool's arguments failed to parse and `max_parse_retries` is spent.
     #[error("tool `{tool}` arguments failed to parse: {error}")]
     ParseFailed { tool: String, error: String },
 

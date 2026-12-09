@@ -39,4 +39,4 @@ The synthesizer writes `target/orno-release-notes/<CURR_TAG>.md`, so the repo's 
 
 - The commit log keeps merge commits, because their subjects (`Merge pull request #NNN`) carry the PR numbers. Squash merges carry them as `(#NNN)` in the title.
 - The enricher has a generous `max_tool_calls: 150` budget because each PR in the range costs one `WebFetch`. Bring the cap down for small ranges.
-- The synthesizer's `on_parse_error: "fail"` means a malformed intermediate terminates the run loudly rather than producing half-written notes.
+- The synthesizer leaves `max_parse_retries` at its default of 0, so a malformed intermediate terminates the run loudly rather than producing half-written notes.

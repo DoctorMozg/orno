@@ -11,8 +11,7 @@ use super::{PipelineSpec, checks};
 fn policy() -> Value {
     json!({
         "max_iterations": 3, "max_total_tokens": 1000, "max_tool_calls": 5,
-        "max_subagent_depth": 0, "allow_mutations": false, "allow_network": false,
-        "on_parse_error": "fail"
+        "max_subagent_depth": 0, "allow_mutations": false, "allow_network": false
     })
 }
 
@@ -311,6 +310,32 @@ fn summarize_needs_a_history_cap(
             "{err}"
         ),
         (Ok(_), false) => {},
+        (other, _) => panic!("unexpected result: {other:?}"),
+    }
+}
+
+fn schema_agent(policy_patch: Value) -> Value {
+    let mut cfg = agent_with(&[], policy_patch);
+    cfg["output_schema"] = json!({ "type": "object" });
+    cfg
+}
+
+#[rstest]
+#[case::parse_retries_too_high(agent_with(&[], json!({ "max_parse_retries": 11 })), Some("max_parse_retries must be at most 10"))]
+#[case::parse_retries_at_cap(agent_with(&[], json!({ "max_parse_retries": 10 })), None)]
+#[case::corrections_too_high(schema_agent(json!({ "max_output_corrections": 11 })), Some("max_output_corrections must be at most 10"))]
+#[case::corrections_without_schema(agent_with(&[], json!({ "max_output_corrections": 1 })), Some("max_output_corrections needs an output_schema"))]
+#[case::corrections_with_schema(schema_agent(json!({ "max_output_corrections": 0 })), None)]
+#[case::wrap_up_with_schema(schema_agent(json!({ "on_iteration_limit": "wrap_up" })), Some("conflicts with output_schema"))]
+#[case::wrap_up_single_iteration(agent_with(&[], json!({ "on_iteration_limit": "wrap_up", "max_iterations": 1 })), Some("needs max_iterations >= 2"))]
+#[case::wrap_up_plain(agent_with(&[], json!({ "on_iteration_limit": "wrap_up" })), None)]
+#[case::feedback_modes(agent_with(&[], json!({ "on_tool_denied": "feedback", "on_unknown_tool": "feedback" })), None)]
+#[case::removed_on_parse_error(agent_with(&[], json!({ "on_parse_error": "fail" })), Some("on_parse_error"))]
+fn recovery_policies_are_checked(#[case] agent: Value, #[case] rejected_for: Option<&str>) {
+    let result = check(spec(json!({ "a": agent }), json!({})));
+    match (result, rejected_for) {
+        (Err(err), Some(expected)) => assert!(err.contains(expected), "{err}"),
+        (Ok(_), None) => {},
         (other, _) => panic!("unexpected result: {other:?}"),
     }
 }
