@@ -126,6 +126,7 @@ fn read_for_edit(path: &Path) -> Result<String, ToolError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::ToolDenialCode;
     use crate::pipeline::Root;
 
     use serde_json::json;
@@ -431,6 +432,63 @@ mod tests {
             )
             .await
             .expect("edit succeeds");
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello there");
+    }
+
+    #[tokio::test]
+    async fn edit_in_a_read_only_root_is_denied_and_leaves_the_file() {
+        let rw = TempDir::new().expect("create tempdir");
+        let ro = TempDir::new().expect("create tempdir");
+        let path = ro.path().join("doc.txt");
+        std::fs::write(&path, "hello world").expect("seed file");
+        let roots = vec![Root::rw(rw.path()), Root::ro(ro.path())];
+
+        let err = EditHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({
+                    "path": path.to_str().unwrap(),
+                    "old_string": "world",
+                    "new_string": "there",
+                }),
+            )
+            .await
+            .expect_err("an ro root is not writable");
+
+        assert!(
+            matches!(
+                err,
+                ToolError::Denied {
+                    code: ToolDenialCode::ReadOnlyRoot,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello world");
+    }
+
+    #[tokio::test]
+    async fn edit_in_an_ro_root_nested_inside_an_rw_root_is_allowed() {
+        let rw = TempDir::new().expect("create tempdir");
+        let nested = rw.path().join("vendor");
+        std::fs::create_dir(&nested).expect("mkdir");
+        let path = nested.join("doc.txt");
+        std::fs::write(&path, "hello world").expect("seed file");
+        let roots = vec![Root::rw(rw.path()), Root::ro(&nested)];
+
+        EditHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({
+                    "path": path.to_str().unwrap(),
+                    "old_string": "world",
+                    "new_string": "there",
+                }),
+            )
+            .await
+            .expect("the enclosing rw root makes it writable");
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello there");
     }

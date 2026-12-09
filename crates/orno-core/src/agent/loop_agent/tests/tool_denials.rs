@@ -1,6 +1,7 @@
 //! Every refusal path emits exactly one typed `ToolDenied` event.
 
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use rstest::rstest;
@@ -16,7 +17,9 @@ use crate::events::{Event, InMemorySink, ToolDenialCode};
 use crate::llm::dummy::ScriptedTransport;
 use crate::pipeline::{AgentPolicy, Root};
 use crate::tool::net_guard::HostResolver;
-use crate::tool::{ReadHandler, ToolEffect, ToolHandler, ToolInvocation};
+use crate::tool::{
+    EditHandler, ReadHandler, ToolEffect, ToolHandler, ToolInvocation, WriteHandler,
+};
 
 #[derive(Debug)]
 struct FailingResolver;
@@ -86,6 +89,30 @@ fn open_network(policy: &mut AgentPolicy) {
     policy.allow_network = true;
 }
 
+/// Fixed `rw` and `ro` dirs under the system temp dir, with `ro/doc.txt` seeded once per process.
+fn mixed_roots() -> &'static (PathBuf, PathBuf) {
+    static DIRS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+    DIRS.get_or_init(|| {
+        let base = std::env::temp_dir().join("orno-tool-denials-read-only-root");
+        let (rw, ro) = (base.join("rw"), base.join("ro"));
+        for dir in [&rw, &ro] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        std::fs::write(ro.join("doc.txt"), "hello world").expect("seed");
+        (rw, ro)
+    })
+}
+
+fn mutate_with_mixed_roots(policy: &mut AgentPolicy) {
+    let (rw, ro) = mixed_roots();
+    policy.allow_mutations = true;
+    policy.roots = vec![Root::rw(rw), Root::ro(ro)];
+}
+
+fn in_ro_root(name: &str) -> String {
+    mixed_roots().1.join(name).display().to_string()
+}
+
 #[rstest]
 #[case::not_listed(refusal(echo(ToolEffect::ReadOnly), "HackerTool", json!({})), "HackerTool", ToolDenialCode::NotListed, true)]
 #[case::mutations(refusal(echo(ToolEffect::Mutations), "EchoTool", json!({})), "EchoTool", ToolDenialCode::EffectDisallowed, false)]
@@ -109,6 +136,8 @@ fn open_network(policy: &mut AgentPolicy) {
 #[case::resolved_ip(Refusal { resolver: Arc::new(FixedResolver(std::net::IpAddr::from([10, 0, 0, 1]))), ..network("http://inside.test/", open_network) }, "EchoTool", ToolDenialCode::BlockedAddress, false)]
 #[case::dns_failed(Refusal { resolver: Arc::new(FailingResolver), ..network("http://gone.test/", open_network) }, "EchoTool", ToolDenialCode::DnsFailed, false)]
 #[case::outside_roots(Refusal { policy: |p| p.roots = vec![Root::rw(std::env::temp_dir())], ..refusal(Arc::new(ReadHandler), "Read", json!({ "path": "../secret.txt" })) }, "Read", ToolDenialCode::OutsideRoots, true)]
+#[case::read_only_root_write(Refusal { policy: mutate_with_mixed_roots, ..refusal(Arc::new(WriteHandler), "Write", json!({ "path": in_ro_root("new.txt"), "content": "x" })) }, "Write", ToolDenialCode::ReadOnlyRoot, true)]
+#[case::read_only_root_edit(Refusal { policy: mutate_with_mixed_roots, ..refusal(Arc::new(EditHandler), "Edit", json!({ "path": in_ro_root("doc.txt"), "old_string": "world", "new_string": "there" })) }, "Edit", ToolDenialCode::ReadOnlyRoot, true)]
 #[case::symlink(refusal(Arc::new(DenyingTool(ToolDenialCode::Symlink)), "DenyingTool", json!({})), "DenyingTool", ToolDenialCode::Symlink, true)]
 #[case::no_roots(refusal(Arc::new(DenyingTool(ToolDenialCode::NoRoots)), "DenyingTool", json!({})), "DenyingTool", ToolDenialCode::NoRoots, true)]
 #[case::sandbox(refusal(Arc::new(DenyingTool(ToolDenialCode::SandboxUnavailable)), "DenyingTool", json!({})), "DenyingTool", ToolDenialCode::SandboxUnavailable, true)]
@@ -268,4 +297,13 @@ async fn a_subagent_depth_denial_records_no_reason_code() {
 
     assert_eq!(recorded, vec![("c1".to_owned(), None)]);
     assert!(wire[0].get("reason_code").is_none(), "{}", wire[0]);
+}
+
+#[test]
+fn read_only_root_code_has_its_wire_name() {
+    assert_eq!(
+        serde_json::to_value(ToolDenialCode::ReadOnlyRoot).expect("serializes"),
+        json!("read_only_root")
+    );
+    assert!(ToolDenialCode::ALL.contains(&ToolDenialCode::ReadOnlyRoot));
 }

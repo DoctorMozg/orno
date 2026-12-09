@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, instrument};
 
 use super::fs_util::{MAX_FILE_BYTES, open_nofollow, run_blocking};
-use super::path_guard::jail_path;
+use super::path_guard::{Access, jail_path};
 use super::search_util::{PathMatcher, canonical_primary_root, walk_files};
 use super::{ToolEffect, ToolHandler, ToolInvocation, protect_jail_diagnostic};
 use crate::error::ToolError;
@@ -97,7 +97,7 @@ impl ToolHandler for GrepHandler {
                 error
             }
         };
-        let search_root = jail_path(inv.roots, path.as_deref().unwrap_or("."))
+        let search_root = jail_path(inv.roots, path.as_deref().unwrap_or("."), Access::Read)
             .await
             .map_err(safe_error)?;
         let primary_root =
@@ -692,6 +692,24 @@ mod tests {
             },
             other => panic!("expected Denied, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn read_only_root_is_searchable_by_absolute_path() {
+        let rw = sample_tree();
+        let ro = TempDir::new().unwrap();
+        std::fs::write(ro.path().join("lib.rs"), "needle in ro\n").unwrap();
+        let roots = [Root::rw(rw.path()), Root::ro(ro.path())];
+
+        let out = grep(
+            &roots,
+            json!({"pattern": "needle", "path": ro.path().to_str().unwrap()}),
+        )
+        .await
+        .expect("an ro root is searchable");
+
+        let shown = ro.path().canonicalize().unwrap().join("lib.rs");
+        assert_eq!(out, format!("{}:1:needle in ro\n", shown.display()));
     }
 
     #[test]

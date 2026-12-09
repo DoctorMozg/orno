@@ -15,7 +15,7 @@ use tokio::process::Command;
 use tracing::subscriber::{NoSubscriber, with_default};
 use tracing::{debug, instrument, warn};
 
-use super::path_guard::jail_path;
+use super::path_guard::{Access, jail_path};
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::{RecoverableKind, SandboxError, ToolError};
 use crate::events::{Redactor, ToolDenialCode, truncate_excerpt};
@@ -118,11 +118,22 @@ impl BashHandler {
             Some(dir) => dir.to_path_buf(),
             None => std::env::current_dir().map_err(|e| ToolError::from_io("Bash", "cwd", e))?,
         };
+        // Bash writes are confined by the mounts alone, so roots the sandbox
+        // omits are bound with their own mode instead of staying invisible.
+        let spec = spec
+            .with_root_binds(inv.roots)
+            .map_err(|e| sandbox_denied(&e))?;
+        debug!(
+            sandbox.ro = spec.ro.len(),
+            sandbox.rw = spec.rw.len(),
+            roots = inv.roots.len(),
+            "sandbox binds derived from roots"
+        );
         // The wrapper logs its resolved cwd. Keep that trace out of Bash
         // diagnostics, including legacy calls that can use a credential as cwd.
         with_default(NoSubscriber::default(), || {
             bwrap.wrap(
-                spec,
+                &spec,
                 &start,
                 "/bin/sh",
                 &["-c".to_string(), script.to_string()],
@@ -289,7 +300,9 @@ async fn bash_workdir(
                  no jail boundary is configured for this agent"
             .to_string(),
     })?;
-    jail_path(std::slice::from_ref(root), dir).await.map(Some)
+    jail_path(std::slice::from_ref(root), dir, Access::Read)
+        .await
+        .map(Some)
 }
 
 pub(crate) struct BashCapture {
@@ -825,6 +838,25 @@ mod tests {
             out.contains(expected),
             "output should contain root path {expected}: {out}",
         );
+    }
+
+    // A `cwd` is a read: an ro root jails it but does not refuse it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cwd_inside_a_read_only_root_is_allowed() {
+        let root = TempDir::new().expect("create root");
+        let canonical = root.path().canonicalize().expect("canonicalize");
+        let roots = vec![Root::ro(root.path())];
+
+        let out = BashHandler::default()
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "command": "pwd -P", "cwd": root.path().to_str().unwrap() }),
+            )
+            .await
+            .expect("cwd in an ro root must succeed");
+
+        assert!(out.contains(canonical.to_str().expect("utf8")), "{out}");
     }
 
     /// F16 regression: switching from `try_join!` to `join!` must still

@@ -320,11 +320,12 @@ Emitted exactly once for every refused tool call: by the policy gate (effect fla
 | `domain_not_allowed` | no, yes from `WebFetch` | Host missing from a non-empty `allowed_domains` | `` allowed_domains does not contain `<host>` `` |
 | `dns_failed` | no | DNS lookup failed for a host that is not allowlisted | `` DNS resolution failed for host `<host>`: <error> `` |
 | `outside_roots` | yes | A path escapes `roots`, or contains `..` | `` path `<path>` is outside the allowed root `<root>` `` |
+| `read_only_root` | yes | `Write` or `Edit` targets a path held only by `ro` roots | `` path `<path>` is inside the read-only root `<root>`; writes need an `rw` root `` |
 | `invalid_path` | yes | Empty path, no file name, or not a regular file | `` path `<path>` is not a regular file `` |
 | `symlink` | yes | A file handler refused to follow a symlink | `` refusing to follow a symlink at `<path>` `` |
 | `no_roots` | yes | The tool needs `roots` and the agent has none | `` Bash `cwd` requires a non-empty `roots` list; … `` |
 | `sandbox_unavailable` | yes | Sandboxed `Bash` couldn't start | `sandboxed Bash cannot start: …` |
-| `subagent_root_escape` | yes | A subagent's roots aren't inside its parent's | `` subagent `<name>` root `<path>` is not inside any parent root `` |
+| `subagent_root_escape` | yes | A subagent's roots aren't inside its parent's, or an `rw` child root sits in no parent `rw` root | `` subagent `<name>` root `<path>` is not inside any parent root that allows its mode `` |
 
 `effect_disallowed` is the one code whose `reason` is stable: it is exactly the flag, as in the table. For `WebFetch`, the policy gate checks the URL first (non-terminal); the handler checks redirect targets and ends the loop. Network reasons pass through the redactor and PII middleware first, and become `network policy` when redaction leaves nothing. A tool name that the PII middleware matches is refused as `privacy_blocked` with no `tool_denied` event.
 
@@ -589,7 +590,7 @@ Carried on `node_finished.failure` exactly when `ok: false`, and copied onto the
 | `node_payload_failure`     | `exit_code?`, `signal?`, `stderr_tail?`                    | A command exited non-zero or was killed. A normal exit sets `exit_code` and `signal` is null. A Unix signal sets `signal` and leaves `exit_code` null. |
 | `iteration_limit_exceeded` | `max_iterations`                                           | The agent used every iteration without a `stop` finish.                                                                                     |
 | `budget_exceeded`          | `budget_kind`                                              | A limit broke. From an agent: `tokens`, `tool_calls`, `cost`. Run-level kinds also appear here when a call crosses the run cap.            |
-| `tool_denied`              | `tool_name`, `reason`, `reason_code`                       | A terminal refusal ended the loop: a tool missing from `allowed_tools` (`not_listed`), a path outside `roots`, a symlink, missing roots, a sandbox that couldn't start, a `WebFetch` redirect target. `tool_name` is the declared name. Preceded by a `tool_denied` event with `terminal: true`. See the [codes](#tool_denied). |
+| `tool_denied`              | `tool_name`, `reason`, `reason_code`                       | A terminal refusal ended the loop: a tool missing from `allowed_tools` (`not_listed`), a path outside `roots`, a write into an `ro` root (`read_only_root`), a symlink, missing roots, a sandbox that couldn't start, a `WebFetch` redirect target. `tool_name` is the declared name. Preceded by a `tool_denied` event with `terminal: true`. See the [codes](#tool_denied). |
 | `output_schema_violation`  | `errors`                                                   | The agent never delivered a `Respond` call matching `output_schema` within the correction budget. Last attempt's violations.               |
 | `timed_out`                | `limit_secs`, `stderr_tail?` (commands)                    | The call's `timeout_secs` elapsed. Preceded by a `node_timed_out` event.                                                                    |
 | `privacy_blocked`          |                                                            | Local privacy policy refused the payload or an effectful transformation.                                                                    |

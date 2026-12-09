@@ -699,4 +699,131 @@ mod linux {
         assert!(matches!(err, ToolError::Denied { .. }), "{err:?}");
         assert!(!rw.path().join("ran").exists());
     }
+
+    fn canonical_tmp() -> (TempDir, PathBuf) {
+        let dir = tmp();
+        let path = dir.path().canonicalize().expect("canonical");
+        (dir, path)
+    }
+
+    #[tokio::test]
+    async fn bash_tool_binds_roots_the_sandbox_omits_by_mode() {
+        let ((_a, rw), (_b, ro)) = (canonical_tmp(), canonical_tmp());
+        let roots = vec![Root::rw(&rw), Root::ro(&ro)];
+        let handler = BashHandler::with_sandbox(Some(bwrap()));
+        let sandbox = spec(&[], &[], false);
+        let blocked = ro.join("x");
+        let made = rw.join("y");
+
+        let denied = bash(
+            &handler,
+            &sandbox,
+            &roots,
+            json!({ "command": format!("touch {}", blocked.display()) }),
+        )
+        .await
+        .expect("runs");
+        let allowed = bash(
+            &handler,
+            &sandbox,
+            &roots,
+            json!({ "command": format!("touch {}", made.display()) }),
+        )
+        .await
+        .expect("runs");
+
+        assert!(!denied.contains("exit_code: 0"), "{denied}");
+        assert!(!blocked.exists(), "an ro root must not be writable");
+        assert!(allowed.contains("exit_code: 0"), "{allowed}");
+        assert!(made.exists(), "an rw root must be writable");
+    }
+
+    #[tokio::test]
+    async fn bash_tool_ro_root_nested_in_an_rw_root_stays_writable() {
+        let (_a, rw) = canonical_tmp();
+        let nested = rw.join("vendor");
+        std::fs::create_dir(&nested).expect("mkdir");
+        let roots = vec![Root::rw(&rw), Root::ro(&nested)];
+        let target = nested.join("x");
+
+        let out = bash(
+            &BashHandler::with_sandbox(Some(bwrap())),
+            &spec(&[], &[], false),
+            &roots,
+            json!({ "command": format!("touch {}", target.display()) }),
+        )
+        .await
+        .expect("runs");
+
+        assert!(out.contains("exit_code: 0"), "{out}");
+        assert!(
+            target.exists(),
+            "the enclosing rw root wins, as in the path jail"
+        );
+    }
+
+    /// `/bin/echo` stands in for bwrap and prints the command line it was given.
+    fn echo_bwrap() -> BashHandler {
+        BashHandler::with_sandbox(Some(Arc::new(
+            Bwrap::at(Path::new("/bin/echo")).expect("echo exists"),
+        )))
+    }
+
+    #[tokio::test]
+    async fn bash_tool_derived_root_binds_use_the_root_mode() {
+        let ((_a, rw), (_b, ro)) = (canonical_tmp(), canonical_tmp());
+        let roots = vec![Root::rw(&rw), Root::ro(&ro)];
+
+        let out = bash(
+            &echo_bwrap(),
+            &spec(&[], &[], false),
+            &roots,
+            json!({ "command": "true" }),
+        )
+        .await
+        .expect("runs");
+
+        let read_only_mount = format!(" --ro-bind {0} {0} ", ro.display());
+        let writable_mount = format!(" --bind {0} {0} ", rw.display());
+        assert!(
+            out.contains(&read_only_mount),
+            "missing `{read_only_mount}`: {out}"
+        );
+        assert!(
+            out.contains(&writable_mount),
+            "missing `{writable_mount}`: {out}"
+        );
+        assert!(
+            !out.contains(&format!(" --bind {0} {0} ", ro.display())),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_tool_root_listed_in_the_sandbox_keeps_its_sandbox_mount() {
+        let ((_a, rw), (_b, ro)) = (canonical_tmp(), canonical_tmp());
+        let roots = vec![Root::rw(&rw), Root::ro(&ro)];
+
+        let out = bash(
+            &echo_bwrap(),
+            &spec(&[&rw], &[], false),
+            &roots,
+            json!({ "command": "true" }),
+        )
+        .await
+        .expect("runs");
+
+        assert!(
+            out.contains(&format!(" --ro-bind {0} {0} ", rw.display())),
+            "{out}"
+        );
+        assert!(
+            !out.contains(&format!(" --bind {0} {0} ", rw.display())),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(" --ro-bind {0} {0} ", ro.display())),
+            "{out}"
+        );
+    }
 }

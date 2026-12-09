@@ -1787,6 +1787,11 @@
           "const": "outside_roots"
         },
         {
+          "description": "A write lands only inside `ro` roots.",
+          "type": "string",
+          "const": "read_only_root"
+        },
+        {
           "description": "A path is malformed or names something other than a regular file.",
           "type": "string",
           "const": "invalid_path"

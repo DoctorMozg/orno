@@ -248,7 +248,7 @@ async fn jail_mutation_target(
     inv: &ToolInvocation<'_>,
     requested: &str,
 ) -> Result<PathBuf, ToolError> {
-    let resolution = path_guard::jail_file(inv.roots, requested).await;
+    let resolution = path_guard::jail_file(inv.roots, requested, path_guard::Access::Write).await;
     if !inv.has_identity_protection() {
         return resolution;
     }
