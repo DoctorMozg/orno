@@ -8,28 +8,58 @@ use tracing::warn;
 
 use crate::error::ToolError;
 
+/// Which entries the walkers skip by default; both switches reveal more.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct WalkOptions {
+    pub(super) include_hidden: bool,
+    pub(super) no_ignore: bool,
+}
+
 /// Files visited in stable path order, honoring `.gitignore`, `.ignore` and
-/// hidden-file rules. Symlinks are not followed, so a link inside a root
-/// cannot lead the walk out of it.
-pub(super) fn walk_files(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+/// hidden-file rules unless `options` relax them.
+pub(super) fn walk_files(
+    dir: &Path,
+    options: WalkOptions,
+) -> impl Iterator<Item = PathBuf> + use<> {
+    walk_paths(dir, options, false)
+}
+
+/// Like [`walk_files`], optionally yielding directories too (never `dir`
+/// itself). Symlinks are not followed, so a link inside a root cannot lead
+/// the walk out of it. `.git` is never entered, even with hidden files shown.
+pub(super) fn walk_paths(
+    dir: &Path,
+    options: WalkOptions,
+    include_dirs: bool,
+) -> impl Iterator<Item = PathBuf> + use<> {
     // `require_git(false)`: a checkout without `.git` (tarball, CI cache)
     // must still have its `.gitignore` honored. `git_global(false)`: the
     // host's personal ignore file must not change what a recorded run sees.
-    WalkBuilder::new(dir)
+    let mut builder = WalkBuilder::new(dir);
+    builder
         .require_git(false)
         .git_global(false)
+        .hidden(!options.include_hidden)
         .sort_by_file_path(Ord::cmp)
-        .build()
-        .filter_map(|entry| match entry {
-            Ok(entry) => entry
-                .file_type()
-                .is_some_and(|t| t.is_file())
-                .then(|| entry.into_path()),
-            Err(error) => {
-                warn!(%error, "skipping unreadable entry during tool walk");
-                None
-            },
-        })
+        .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git");
+    if options.no_ignore {
+        builder
+            .ignore(false)
+            .git_ignore(false)
+            .git_exclude(false)
+            .parents(false);
+    }
+    builder.build().filter_map(move |entry| match entry {
+        Ok(entry) => {
+            let kind = entry.file_type()?;
+            let wanted = kind.is_file() || (include_dirs && kind.is_dir() && entry.depth() > 0);
+            wanted.then(|| entry.into_path())
+        },
+        Err(error) => {
+            warn!(%error, "skipping unreadable entry during tool walk");
+            None
+        },
+    })
 }
 
 /// Compiled glob applied to a file's path relative to the search directory.
@@ -118,6 +148,22 @@ pub(super) mod fixtures {
         write("ignored/x.rs", b"needle ignored\n");
         write(".hidden/h.rs", b"needle hidden\n");
         write("bin.dat", b"needle\0\x01\n");
+        tmp
+    }
+
+    /// Hidden and gitignored content that only the relaxed walks see:
+    /// `.github/workflows/ci.yml` and `target/debug/out.txt`.
+    pub(crate) fn hidden_and_ignored_tree() -> TempDir {
+        let tmp = TempDir::new().expect("create tempdir");
+        let write = |rel: &str, body: &str| {
+            let path = tmp.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).expect("mkdir");
+            std::fs::write(path, body).expect("seed file");
+        };
+        write("src/main.rs", "name: build\n");
+        write(".github/workflows/ci.yml", "name: build\n");
+        write(".gitignore", "target/\n");
+        write("target/debug/out.txt", "name: build\n");
         tmp
     }
 
