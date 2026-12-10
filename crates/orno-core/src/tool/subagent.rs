@@ -518,8 +518,8 @@ impl ToolHandler for SubagentHandler {
             output_schema: self.child_config.output_schema.clone(),
             endpoint,
             retry: self.child_retry,
-            // The parent call's own timeout is not reachable from the invocation, only the run's.
-            deadline: self.run_deadline,
+            // The child may not outlive the parent call nor the run, whichever ends first.
+            deadline: earliest(inv.deadline, self.run_deadline),
             price: self.child_config.price,
             // Cancelled by the parent dropping this future, not by a signal of its own.
             cancel: None,
@@ -611,6 +611,13 @@ fn effect_from_policy(policy: &AgentPolicy) -> ToolEffect {
         (true, false) => ToolEffect::Mutations,
         (false, true) => ToolEffect::Network,
         (true, true) => ToolEffect::MutationsAndNetwork,
+    }
+}
+
+fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -997,5 +1004,77 @@ mod tests {
 
         assert!(matches!(got, Err(ToolError::Denied { .. })), "{got:?}");
         assert!(!base.path().join("repo/vendor/x/evil.rs").exists());
+    }
+
+    /// Answers every request at once and records the deadline each one carried.
+    #[derive(Default)]
+    struct DeadlineRecorder {
+        seen: std::sync::Mutex<Vec<Option<Instant>>>,
+    }
+
+    #[async_trait]
+    impl crate::llm::LlmTransport for DeadlineRecorder {
+        async fn complete(
+            &self,
+            req: crate::llm::LlmRequest,
+        ) -> Result<crate::llm::LlmResponse, crate::error::LlmError> {
+            self.seen.lock().expect("recorder mutex").push(req.deadline);
+            Ok(crate::llm::LlmResponse {
+                content: "child done".into(),
+                finish_reason: Some("stop".to_string()),
+                ..crate::llm::LlmResponse::default()
+            })
+        }
+    }
+
+    // Offsets from one `now`; the child must carry the earlier of the two deadlines.
+    #[rstest::rstest]
+    #[case::call_deadline_before_run_deadline(Some(1), Some(60), Some(1))]
+    #[case::run_deadline_before_call_deadline(Some(60), Some(1), Some(1))]
+    #[case::call_deadline_only(Some(1), None, Some(1))]
+    #[case::run_deadline_only(None, Some(60), Some(60))]
+    #[case::neither(None, None, None)]
+    #[tokio::test]
+    async fn subagent_child_deadline_is_the_earlier_of_call_and_run_deadlines(
+        #[case] call_secs: Option<u64>,
+        #[case] run_secs: Option<u64>,
+        #[case] expected_secs: Option<u64>,
+    ) {
+        let now = Instant::now();
+        let at = |secs: Option<u64>| secs.map(|s| now + std::time::Duration::from_secs(s));
+        let transport = Arc::new(DeadlineRecorder::default());
+        let sink: Arc<dyn EventSink> = Arc::new(crate::events::InMemorySink::new());
+        let agent = Arc::new(LoopAgent::new(crate::agent::loop_agent::LoopAgentConfig {
+            transport: transport.clone(),
+            sink: sink.clone(),
+            redactor: Arc::new(crate::events::Redactor::default()),
+            body_excerpt_max_bytes: 256,
+            tools: Vec::new(),
+        }));
+        let mut handler = SubagentHandler::new(
+            "subagent.child".into(),
+            "child".into(),
+            child_with_roots(Vec::new()).child_config,
+            Arc::downgrade(&agent),
+            sink,
+        );
+        if let Some(run_deadline) = at(run_secs) {
+            handler = handler.with_run_deadline(run_deadline);
+        }
+
+        let out = handler
+            .invoke(
+                ToolInvocation {
+                    deadline: at(call_secs),
+                    ..ToolInvocation::for_test("c1")
+                },
+                json!({ "prompt": "go" }),
+            )
+            .await
+            .expect("the child answers");
+
+        assert_eq!(out, "child done");
+        let seen = transport.seen.lock().expect("recorder mutex").clone();
+        assert_eq!(seen, vec![at(expected_secs)]);
     }
 }

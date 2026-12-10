@@ -4,6 +4,7 @@
 //! handlers assume they are already cleared to act.
 
 pub mod bash;
+pub mod command;
 pub mod edit;
 mod fs_util;
 pub mod glob;
@@ -22,6 +23,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -38,6 +40,7 @@ use crate::sandbox::{Bwrap, SandboxSpec};
 use net_guard::DomainRules;
 
 pub use bash::BashHandler;
+pub use command::{CommandToolHandler, command_tool_handlers};
 pub use edit::EditHandler;
 pub use glob::GlobHandler;
 pub use grep::GrepHandler;
@@ -203,6 +206,9 @@ pub struct ToolInvocation<'a> {
     pub middleware: Option<&'a ResolvedMiddleware>,
     /// Configured credential redaction, applied alongside local privacy.
     pub redactor: Option<&'a Redactor>,
+    /// Wall-clock end of the calling agent call, from `AgentRequest::deadline`.
+    /// `None` outside a `LoopAgent` and for calls without a deadline.
+    pub deadline: Option<Instant>,
 }
 
 impl fmt::Debug for ToolInvocation<'_> {
@@ -346,6 +352,7 @@ impl<'a> ToolInvocation<'a> {
             sandbox: None,
             middleware: None,
             redactor: None,
+            deadline: None,
         }
     }
 
@@ -368,6 +375,7 @@ impl<'a> ToolInvocation<'a> {
             sandbox: None,
             middleware: None,
             redactor: None,
+            deadline: None,
         }
     }
 }

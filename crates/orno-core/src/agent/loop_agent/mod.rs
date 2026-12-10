@@ -470,6 +470,7 @@ pub fn wire_name(tool_name: &str) -> String {
 pub(crate) mod tests {
     mod arc_invariant;
     mod cancel;
+    mod command_tools;
     mod cost_budget;
     mod events;
     pub(crate) mod helpers;

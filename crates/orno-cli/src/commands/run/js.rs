@@ -20,14 +20,13 @@ use orno_core::node::shell::ShellExecutor;
 use orno_core::node::worktree::WorktreeExecutor;
 use orno_core::pipeline::checks::check_endpoint;
 use orno_core::pipeline::{GitSpec, PipelineSpec, expand_agent_wildcards};
-use orno_core::sandbox::Bwrap;
 use orno_core::script::ScriptVm;
 use tokio::task::JoinSet;
 use tracing::instrument::WithSubscriber;
 
 use super::agent::{
-    BuildLoopAgentArgs, GitExecutors, assemble_builtin_tools, build_agent_executor, build_registry,
-    prepare_sandboxes,
+    BuildLoopAgentArgs, GitExecutors, ToolAssembly, assemble_builtin_tools, build_agent_executor,
+    build_registry, prepare_sandboxes,
 };
 use super::js_tape::{HeaderInputs, open_resume, start_recording};
 use super::sdk;
@@ -284,8 +283,24 @@ async fn run_prepared(
 
     expand_agent_wildcards(&mut spec.agents, &server_tool_names);
 
-    let builtin_tools =
-        assemble_builtin_tools(&redactor, body_excerpt_max_bytes, mcp_tools, bwrap.clone());
+    // One executor for `ctx.cmd` and the `cmd.<name>` tools, so both share caps, sink and sandbox.
+    let shell = Arc::new(
+        ShellExecutor::with_config(
+            sink.clone(),
+            runner_config.max_node_output_bytes,
+            Arc::clone(&redactor),
+        )
+        .with_private_capture(spec.middleware.resolve(None).pii.is_some())
+        .with_sandbox(bwrap.clone()),
+    );
+    let builtin_tools = assemble_builtin_tools(ToolAssembly {
+        redactor: &redactor,
+        body_excerpt_max_bytes,
+        mcp_tools,
+        bwrap,
+        commands: &spec.commands,
+        shell: &shell,
+    })?;
     let runner = assemble_runner(
         BuildLoopAgentArgs {
             transport,
@@ -299,7 +314,7 @@ async fn run_prepared(
             ),
         },
         runner_config,
-        bwrap,
+        shell,
         git.clone(),
     )?;
 
@@ -395,20 +410,11 @@ struct GitRun {
 fn assemble_runner(
     loop_args: BuildLoopAgentArgs<'_>,
     runner_config: RunnerConfig,
-    bwrap: Option<Arc<Bwrap>>,
+    shell: Arc<ShellExecutor>,
     git: Option<GitRun>,
 ) -> Result<ScriptRunner> {
     let sink = loop_args.sink.clone();
     let redactor = Arc::clone(&loop_args.redactor);
-    let shell = Arc::new(
-        ShellExecutor::with_config(
-            sink.clone(),
-            runner_config.max_node_output_bytes,
-            Arc::clone(&redactor),
-        )
-        .with_private_capture(loop_args.spec.middleware.resolve(None).pii.is_some())
-        .with_sandbox(bwrap),
-    );
     let git = git
         .map(
             |GitRun {
