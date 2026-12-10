@@ -75,6 +75,14 @@ function toolResultText(request) {
   return textOf(results[0].content);
 }
 
+// The tool_result of an ok:false reply. orno sends no `is_error` flag to Anthropic, so the
+// error shape is the evidence: its "error: " prefix around the SDK's `${name}: ${message}`.
+function toolErrorText(request) {
+  const text = toolResultText(request);
+  assert.match(text, /^error: [A-Za-z]*Error: /);
+  return text;
+}
+
 // One `helper` call scripted to use `callback.lookup` once, then answer `done`.
 async function askWithTools(fake, plan, tools, cwd) {
   fake.reply({ toolCalls: [{ name: "callback_lookup", input: { q: "ada" } }] });
@@ -135,6 +143,34 @@ test("callback tool exception goes to the model and the run finishes", { skip },
   assert.ok(toolResultText(fake.requests[1]).includes("no user named ada"));
   assert.ok(logged.some((line) => line.includes("no user named ada")), logged.join("\n"));
 });
+
+function cyclicUser() {
+  const user = { name: "ada" };
+  user.self = user;
+  return user;
+}
+
+// Results JSON cannot carry must still answer the model; the tool sets no timeout_secs,
+// so a missing tool_result hangs the agent and the node:test timeout fails the test.
+for (const [label, result, cause] of [
+  ["a BigInt", () => ({ n: 10n }), /bigint/i],
+  ["a cyclic object", cyclicUser, /cycl/i],
+]) {
+  test(`callback tool returning ${label} gives the model an error`, { skip, timeout: 20_000 }, async (t) => {
+    const fake = await withFake(t);
+    const lookup = async () => result();
+    const logged = [];
+    // t.mock restores console.error even when the test times out.
+    t.mock.method(console, "error", (...args) => logged.push(args.map(String).join(" ")));
+
+    const answer = await askWithTools(fake, callbackPlan(fake.baseUrl), { lookup }, tempDir(t));
+
+    assert.equal(answer.text, "done");
+    assert.equal(fake.requests.length, 2);
+    assert.match(toolErrorText(fake.requests[1]), cause);
+    assert.ok(logged.some((line) => line.includes("lookup")), logged.join("\n"));
+  });
+}
 
 test("callback tool past its timeout gives the model a timeout", { skip }, async (t) => {
   const fake = await withFake(t);

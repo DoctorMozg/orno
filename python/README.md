@@ -149,6 +149,11 @@ gives the model a timeout error. `orno run` cannot serve callback tools and
 refuses such a plan. See
 [Tools › `callback.<name>`](https://github.com/DoctorMozg/orno/blob/master/docs/reference/tools.md#callbackname).
 
+A synchronous function runs on the event loop, like `on_event`, so the whole
+session waits until it returns: no events, no other calls and no other tool
+results move in the meantime. Write slow or blocking handlers as `async def`, or
+offload the blocking part with `await asyncio.to_thread(...)`.
+
 ## Python differences
 
 The SDK follows the JavaScript pipeline API with a few Python idioms:

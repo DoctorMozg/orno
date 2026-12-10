@@ -291,23 +291,25 @@ function callError(detail: unknown): Error {
   return new OrnoError(detail.message, detail);
 }
 
-function jsonOutput(value: unknown, seen: Set<object>): JsonValue {
+// `source` names what produced the value, `run()` or a callback tool, in the error messages.
+function jsonOutput(value: unknown, source: string, seen: Set<object>): JsonValue {
   if (value === null || typeof value === "boolean" || typeof value === "string") return value;
   if (typeof value === "number") {
-    if (!Number.isFinite(value)) throw new TypeError("run() must return finite numbers");
+    if (!Number.isFinite(value)) throw new TypeError(`${source} must return finite numbers`);
     return value;
   }
-  if (typeof value !== "object") throw new TypeError("run() must return JSON values");
-  if (seen.has(value)) throw new TypeError("run() cannot return a cyclic value");
+  if (typeof value === "bigint") throw new TypeError(`${source} cannot return a BigInt`);
+  if (typeof value !== "object") throw new TypeError(`${source} must return JSON values`);
+  if (seen.has(value)) throw new TypeError(`${source} cannot return a cyclic value`);
   seen.add(value);
   try {
-    if (Array.isArray(value)) return Array.from(value, (item: unknown) => jsonOutput(item, seen));
+    if (Array.isArray(value)) return Array.from(value, (item: unknown) => jsonOutput(item, source, seen));
     if (!isRecord(value) || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) {
-      throw new TypeError("run() must return plain JSON objects");
+      throw new TypeError(`${source} must return plain JSON objects`);
     }
     const entries = [];
     for (const [key, item] of Object.entries(value)) {
-      if (item !== undefined) entries.push([key, jsonOutput(item, seen)] as const);
+      if (item !== undefined) entries.push([key, jsonOutput(item, source, seen)] as const);
     }
     return Object.fromEntries(entries);
   } finally {
@@ -406,7 +408,8 @@ export async function run<P extends PlanSpec>(
     try {
       const handler = tools[call.tool];
       if (handler === undefined) throw new Error(`no handler for callback tool ${call.tool}`);
-      reply = { ok: true, content: (await handler(call.args)) ?? null };
+      const result = (await handler(call.args)) ?? null;
+      reply = { ok: true, content: jsonOutput(result, `callback tool ${call.tool}`, new Set()) };
     } catch (error) {
       console.error(`Orno callback tool ${call.tool} threw; the model receives the error:`, error);
       const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
@@ -416,7 +419,8 @@ export async function run<P extends PlanSpec>(
     try {
       engine.send({ type: "tool_result", id: call.id, ...reply });
     } catch {
-      // The worker is gone; the run's own error reports that.
+      // Only a disconnected worker lands here, as the reply is already JSON; the run's own
+      // error reports that.
     }
   };
 
@@ -425,7 +429,7 @@ export async function run<P extends PlanSpec>(
       const value = await callback(context);
       if (!stopped) {
         engine.send(value === undefined ? { type: "finish" }
-          : { type: "finish", output: jsonOutput(value, new Set()) });
+          : { type: "finish", output: jsonOutput(value, "run()", new Set()) });
         returned = { output: value };
       }
     } catch (error) {

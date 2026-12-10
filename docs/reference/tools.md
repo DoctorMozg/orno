@@ -373,11 +373,12 @@ A name uses only ASCII letters, digits, `_` and `-`. The SDK checks that its `to
 The model's arguments, always a JSON object, go to the host as a `tool_call` frame and the function receives them as its one argument. It may be synchronous or `async`. The result:
 
 - The function returns: a string is the tool result as is, any other JSON value its compact JSON.
-- The function raises: a recoverable `tool_reported` error with `<ExceptionType>: <message>`. The host logs the exception with its traceback (Python: the `orno` logger; npm: `console.error`). The agent continues.
+- The function raises, or (npm) returns a value that is not plain JSON, such as a `BigInt` or a cycle: a recoverable `tool_reported` error with `<ExceptionType>: <message>`. The host logs the exception with its traceback (Python: the `orno` logger; npm: `console.error`). The agent continues.
 - No answer within the limit: a recoverable `timeout` error. The limit is `timeout_secs`, shortened to what is left of the calling agent call's deadline. A call made after that deadline has passed is not sent. A late answer is ignored.
 - The host goes away while the call waits: `ToolError::Invocation`, which ends the node.
+- The agent call ends while the tool call waits (cancelled, over budget, or a sibling failed): orno stops waiting and drops the call. The protocol has no cancel frame, so the host function keeps running and its answer is ignored.
 
-Wire-form name: `callback_<name>`. The result goes through the same `max_tool_output_bytes` cap and redaction as every tool result, and a recording keeps it inside the agent call's entry, so replay needs no host.
+Wire-form name: `callback_<name>`. The result goes through the same `max_tool_output_bytes` cap and redaction as every tool result. Recording is not supported for runs with callback tools: `orno run` refuses such plans and the SDKs have no record option.
 
 ## Tool dispatch flow
 
