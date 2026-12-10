@@ -143,8 +143,8 @@ fn warn_if_ollama_remote(endpoint: &str) {
 /// Build a client pinned to one adapter and endpoint, so `provider:
 /// anthropic` with `model: gpt-5` fails at the provider instead of
 /// silently routing to `OpenAI` by genai's prefix detection. The auth is
-/// captured by clone, so the resolver never consults `std::env` at
-/// request time.
+/// captured by clone; only an `AuthData::FromEnv` one, left for a key absent
+/// at construction, makes genai read the environment on each request.
 pub(super) fn pinned_client(
     endpoint: &Endpoint,
     auth: &AuthData,
@@ -246,17 +246,15 @@ fn override_target(
     Ok((Endpoint::from_owned(endpoint), auth, adapter))
 }
 
-/// Client for an agent whose `base_url` replaces the provider default.
+/// Client for an agent whose `base_url` replaces the provider default. `keys`
+/// already holds any env key resolved at construction, so the environment is
+/// not read again: a later read could send a key the redactor never saw.
 pub(super) fn build_override_client(
     provider: &str,
     base_url: &str,
-    secrets: &BTreeMap<String, String>,
-    env_key_fallback: bool,
+    keys: &BTreeMap<String, String>,
 ) -> Result<Client, LlmError> {
-    let (endpoint, auth, adapter) =
-        override_target(provider, base_url, secrets, env_key_fallback, |name| {
-            std::env::var(name).ok()
-        })?;
+    let (endpoint, auth, adapter) = override_target(provider, base_url, keys, false, |_| None)?;
     pinned_client(&endpoint, &auth, adapter)
 }
 
@@ -435,6 +433,15 @@ fn map_genai_error_with(
     {
         return status_to_error(provider, model, status, &redact(body));
     }
+    // genai cuts the body at 4 KiB before orno sees it, so a key across the
+    // cut would survive redaction as a fragment; only the head is kept.
+    if let Some((status, content_type)) = not_sse_reply(&err) {
+        return LlmError::Transport(Box::new(GenAiErrorAdapter(format!(
+            "stream response is not server-sent events (status {status}, content type `{}`); \
+             body dropped",
+            redact(content_type),
+        ))));
+    }
     let mapped = match err {
         G::HttpError { status, body, .. } => {
             return status_to_error(provider, model, status.as_u16(), &redact(&body));
@@ -470,6 +477,21 @@ fn map_genai_error_with(
         LlmError::ConfigError(text) => LlmError::ConfigError(redact(&text)),
         LlmError::ParseError(text) => LlmError::ParseError(redact(&text)),
         other => other,
+    }
+}
+
+/// Status and content type of a non-SSE stream reply, bare or still boxed in `WebStream`.
+fn not_sse_reply(err: &genai::Error) -> Option<(u16, &str)> {
+    match err {
+        genai::Error::StreamResponseNotSse {
+            status,
+            content_type,
+            ..
+        } => Some((status.as_u16(), content_type)),
+        genai::Error::WebStream { error, .. } => {
+            error.downcast_ref::<genai::Error>().and_then(not_sse_reply)
+        },
+        _ => None,
     }
 }
 

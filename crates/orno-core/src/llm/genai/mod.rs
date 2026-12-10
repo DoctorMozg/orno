@@ -69,8 +69,8 @@ type ClientKey = (String, String);
 pub struct GenAiTransport {
     clients: HashMap<String, Arc<Client>>,
     protected_client: Client,
-    /// Kept to build override clients on first use; holds credentials, so
-    /// `Debug` never prints it.
+    /// The secrets map plus the env keys resolved at construction, kept to build
+    /// override clients on first use; holds credentials, so `Debug` never prints it.
     secrets: BTreeMap<String, String>,
     /// Scrubs `secrets` from provider error text, which may echo a key or header.
     redactor: crate::events::Redactor,
@@ -151,40 +151,45 @@ impl GenAiTransport {
         options: GenAiTransportOptions,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, LlmError> {
-        let mut clients: HashMap<String, Arc<Client>> = HashMap::new();
+        let mut names: Vec<&str> = Vec::new();
         for provider in providers {
-            if clients.contains_key(provider) {
-                continue;
+            if !names.contains(&provider) {
+                names.push(provider);
             }
-            let client = build_client(provider, secrets, options.env_key_fallback)?;
-            clients.insert(provider.to_owned(), Arc::new(client));
         }
-        let redactor = crate::events::Redactor::new(secrets);
+        // Env keys are read once here so the key a client sends is always one the redactor holds.
+        let mut keys = secrets.clone();
         if options.env_key_fallback {
             let mut env_keys = 0_usize;
-            for provider in clients.keys() {
+            for provider in &names {
                 let Some(env) = provider_api_key_env(provider) else {
                     continue;
                 };
-                if secrets.contains_key(env) {
+                if keys.contains_key(env) {
                     continue;
                 }
                 if let Some(value) = lookup(env).filter(|value| !value.is_empty()) {
-                    redactor.register(&value);
+                    keys.insert(env.to_owned(), value);
                     env_keys += 1;
                 }
             }
             tracing::debug!(
                 env_keys,
-                "registered env-resolved provider keys for redaction"
+                "resolved provider keys from the environment for clients and redaction"
             );
         } else {
             tracing::debug!("LLM provider keys come from the secrets map only");
         }
+        let mut clients: HashMap<String, Arc<Client>> = HashMap::new();
+        for provider in names {
+            let client = build_client(provider, &keys, options.env_key_fallback)?;
+            clients.insert(provider.to_owned(), Arc::new(client));
+        }
+        let redactor = crate::events::Redactor::new(&keys);
         Ok(Self {
             clients,
             protected_client: routes::redirect_free_client()?,
-            secrets: secrets.clone(),
+            secrets: keys,
             redactor,
             options,
             overridden: Mutex::new(HashMap::new()),
@@ -198,14 +203,16 @@ impl GenAiTransport {
         let base_url = req.endpoint.as_deref().and_then(|e| e.base_url.as_deref());
         let Some(base_url) = base_url else {
             self.require_mapped_key(&req.provider)?;
-            return self.clients.get(&*req.provider).cloned().ok_or_else(|| {
-                LlmError::ConfigError(format!(
-                    "provider `{}` was not registered at transport construction — known: {}",
-                    req.provider,
-                    KNOWN_PROVIDERS.join(", "),
-                ))
-            });
+            return self
+                .clients
+                .get(&*req.provider)
+                .cloned()
+                .ok_or_else(|| unregistered_provider(&req.provider));
         };
+        // Only a registered provider had its env key resolved and handed to the redactor.
+        if !self.clients.contains_key(&*req.provider) {
+            return Err(unregistered_provider(&req.provider));
+        }
         let mut cache = self
             .overridden
             .lock()
@@ -218,7 +225,6 @@ impl GenAiTransport {
             &req.provider,
             base_url,
             &self.secrets,
-            self.options.env_key_fallback,
         )?);
         tracing::debug!(
             llm.provider = %req.provider,
@@ -245,6 +251,14 @@ impl GenAiTransport {
             _ => Ok(()),
         }
     }
+}
+
+fn unregistered_provider(provider: &str) -> LlmError {
+    tracing::debug!(llm.provider = %provider, "provider not registered at transport construction");
+    LlmError::ConfigError(format!(
+        "provider `{provider}` was not registered at transport construction — known: {}",
+        KNOWN_PROVIDERS.join(", "),
+    ))
 }
 
 #[async_trait]
@@ -924,6 +938,46 @@ mod tests {
 
         assert!(Arc::ptr_eq(&first, &second));
         assert!(!Arc::ptr_eq(&first, &transport.clients["openai"]));
+    }
+
+    #[tokio::test]
+    async fn base_url_for_an_unregistered_provider_is_refused_without_a_request() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let transport = GenAiTransport::from_providers(["anthropic"], &BTreeMap::new()).unwrap();
+        let default_err = transport
+            .complete(LlmRequest::from_prompt("openai", "gpt-5", "hi"))
+            .await
+            .expect_err("openai was not registered");
+        let mut req = LlmRequest::from_prompt("openai", "gpt-5", "hi");
+        req.retry = RetryPolicy {
+            max_attempts: 1,
+            ..RetryPolicy::default()
+        };
+        req.endpoint = Some(Arc::new(EndpointOverride {
+            base_url: Some(format!("{}/v1", server.uri())),
+            headers: BTreeMap::new(),
+        }));
+
+        let err = transport
+            .complete(req)
+            .await
+            .expect_err("a base_url does not register a provider");
+
+        match (&err, &default_err) {
+            (LlmError::ConfigError(msg), LlmError::ConfigError(default_msg)) => {
+                assert_eq!(msg, default_msg);
+                assert!(msg.contains("`openai` was not registered"), "{msg}");
+            },
+            other => panic!("expected the default path's ConfigError, got {other:?}"),
+        }
+        let seen = server.received_requests().await.expect("recording is on");
+        assert!(seen.is_empty(), "the mock was called: {seen:?}");
     }
 
     #[test]
@@ -2039,6 +2093,15 @@ mod env_key_fallback_option_tests {
             !text.contains(ENV_KEY_SENTINEL),
             "an env-resolved key reached the error text: {text}"
         );
+        // The key the redactor knows is the key that was sent.
+        let seen = server.received_requests().await.expect("recording is on");
+        let sent_key = seen
+            .first()
+            .expect("the call reached the mock")
+            .headers
+            .get("x-api-key")
+            .map(|value| value.to_str().unwrap().to_string());
+        assert_eq!(sent_key.as_deref(), Some(ENV_KEY_SENTINEL));
     }
 
     #[test]
