@@ -1522,9 +1522,15 @@ mod tests {
                 .await
                 .expect_err("an unresolved secret handle must not run silently");
 
+            let ToolError::Invocation { name, source } = &err else {
+                panic!("expected ToolError::Invocation, got {err:?}");
+            };
+            assert_eq!(name, "Bash");
+            // The variable is `TOKEN`; `API_TOKEN` is only the secret it refers to.
+            let message = format!("{err}: {source}");
             assert!(
-                matches!(err, ToolError::Invocation { .. } | ToolError::Denied { .. }),
-                "got {err:?}"
+                message.replace("API_TOKEN", "").contains("TOKEN"),
+                "{message}"
             );
             assert!(!marker.exists(), "the command ran without TOKEN");
         }
