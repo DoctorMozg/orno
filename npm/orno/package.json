@@ -1,6 +1,6 @@
 {
   "name": "@doctormozg/orno",
-  "version": "2.3.0",
+  "version": "3.0.0",
   "description": "Run Orno pipelines from JavaScript or TypeScript",
   "type": "module",
   "license": "AGPL-3.0-only",
@@ -38,10 +38,10 @@
     "access": "public"
   },
   "optionalDependencies": {
-    "@doctormozg/orno-darwin-arm64": "2.3.0",
-    "@doctormozg/orno-linux-arm64": "2.3.0",
-    "@doctormozg/orno-linux-x64": "2.3.0",
-    "@doctormozg/orno-win32-x64": "2.3.0"
+    "@doctormozg/orno-darwin-arm64": "3.0.0",
+    "@doctormozg/orno-linux-arm64": "3.0.0",
+    "@doctormozg/orno-linux-x64": "3.0.0",
+    "@doctormozg/orno-win32-x64": "3.0.0"
   },
   "devDependencies": {
     "@types/node": "18.19.130",
