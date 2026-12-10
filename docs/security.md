@@ -89,6 +89,12 @@ The environment (including secrets set on a command) reaches the child through t
 
 A sandboxed `Bash` replaces `unconfined_shell` when its confinement is real: every `rw` path is absolute, inside `roots` and clear of every `ro` root, and `network: false` when `allowed_domains` is set. Anything less still needs `unconfined_shell: true`. `sandbox::prepare` runs the `roots` checks at run start; an embedder that builds a `SandboxSpec` by hand must pass it through `sandbox::prepare`, or those checks do not apply. Whatever `unconfined_shell` says, every `Bash` call refuses an `rw` path that resolves inside an `ro` root or reaches one through a symlink, and a symlinked `rw` path that resolves outside every writable root, so a link made since validation, by the agent or by a parent holding an `ro` root the agent cannot see, cannot reopen an `ro` root.
 
+Three more call-time checks keep an `ro` root read-only for specs built in code, which skip validation:
+
+- A root or `sandbox` path with a `..` component is refused before binds are ordered. Its lexical depth would not match where it lands, so a writable bind could otherwise cover an `ro` root.
+- `Bash` without a `sandbox` is denied with `read_only_root` when the agent has an `ro` root.
+- A subagent of a parent with an `ro` root that lists `Bash` is refused with `subagent_root_escape` unless it has its own `roots`, a `sandbox` and no `unconfined_shell`. Validation rejects the same pipeline.
+
 Residual risks:
 
 - `ro` and the system directories are readable, so a shell can read any file in them. `roots` limits the file tools, not reads from the shell.

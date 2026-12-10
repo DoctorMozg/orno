@@ -21,7 +21,7 @@ use crate::error::{RecoverableKind, SandboxError, ToolError};
 use crate::events::{Redactor, ToolDenialCode, truncate_excerpt};
 use crate::middleware::command::{self, CapturedOutput, CommandIdentity, Termination};
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
-use crate::pipeline::Root;
+use crate::pipeline::{Root, RootMode};
 use crate::sandbox::{Bwrap, SandboxSpec, missing_bwrap};
 use crate::util::child_guard::{CaptureOptions, ChildGuard, Collected, Finished, StreamCapture};
 
@@ -92,6 +92,20 @@ impl BashHandler {
     ) -> Result<Command, ToolError> {
         if let Some(spec) = inv.sandbox {
             return self.sandboxed_command(spec, inv, script, workdir);
+        }
+        // Validation already demands a sandbox here; a code-built policy must not bypass it.
+        if let Some(ro) = inv.roots.iter().find(|root| root.mode() == RootMode::Ro) {
+            warn!(
+                root.path = %ro.path().display(),
+                "refusing unsandboxed Bash next to a read-only root"
+            );
+            return Err(ToolError::Denied {
+                code: ToolDenialCode::ReadOnlyRoot,
+                reason: format!(
+                    "Bash needs a `sandbox` to keep the read-only root `{}` read-only",
+                    ro.path().display(),
+                ),
+            });
         }
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c").arg(script);
@@ -840,17 +854,27 @@ mod tests {
         );
     }
 
-    // A `cwd` is a read: an ro root jails it but does not refuse it.
-    #[cfg(unix)]
+    // A `cwd` is a read: an ro root jails it but does not refuse it. Bash next to an
+    // ro root needs a sandbox, so this runs under bubblewrap.
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
     #[tokio::test]
     async fn cwd_inside_a_read_only_root_is_allowed() {
         let root = TempDir::new().expect("create root");
         let canonical = root.path().canonicalize().expect("canonicalize");
         let roots = vec![Root::ro(root.path())];
+        let sandbox = SandboxSpec {
+            ro: Vec::new(),
+            rw: Vec::new(),
+            network: false,
+        };
+        let bwrap = Bwrap::locate().expect("bubblewrap is required to run the sandbox tests");
 
-        let out = BashHandler::default()
+        let out = BashHandler::with_sandbox(Some(Arc::new(bwrap)))
             .invoke(
-                ToolInvocation::for_test_with_roots("call-1", &roots),
+                ToolInvocation {
+                    sandbox: Some(&sandbox),
+                    ..ToolInvocation::for_test_with_roots("call-1", &roots)
+                },
                 json!({ "command": "pwd -P", "cwd": root.path().to_str().unwrap() }),
             )
             .await
@@ -1309,6 +1333,32 @@ mod tests {
                 reason,
             } => assert!(reason.contains("`sandbox` cargo feature"), "{reason}"),
             other => panic!("expected a SandboxUnavailable denial, got {other:?}"),
+        }
+        assert!(!marker.exists(), "the call ran unconfined");
+    }
+
+    #[tokio::test]
+    async fn bash_without_a_sandbox_next_to_an_ro_root_is_denied() {
+        let dir = TempDir::new().expect("tempdir");
+        let vendor = dir.path().join("vendor");
+        std::fs::create_dir(&vendor).expect("mkdir");
+        let roots = vec![Root::rw(dir.path()), Root::ro(&vendor)];
+        let marker = vendor.join("ran");
+
+        let err = BashHandler::default()
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "command": format!("touch {}", marker.display()) }),
+            )
+            .await
+            .expect_err("an unsandboxed shell next to an ro root must be denied");
+
+        match err {
+            ToolError::Denied {
+                code: ToolDenialCode::ReadOnlyRoot,
+                reason,
+            } => assert!(reason.contains("needs a `sandbox`"), "{reason}"),
+            other => panic!("expected a ReadOnlyRoot denial, got {other:?}"),
         }
         assert!(!marker.exists(), "the call ran unconfined");
     }

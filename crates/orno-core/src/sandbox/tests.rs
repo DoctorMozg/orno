@@ -1451,4 +1451,57 @@ mod linux {
         }
         assert!(!evil.exists(), "the ro root was written");
     }
+
+    // Code-built specs that skipped `prepare`: lexically deeper than the `ro` root, so a
+    // depth-sorted writable bind would land on top of it.
+    #[rstest]
+    #[case::dotdot_rw_root(true)]
+    #[case::dotdot_sandbox_rw_path(false)]
+    #[tokio::test]
+    async fn bash_tool_refuses_dotdot_roots_and_sandbox_paths(#[case] in_root: bool) {
+        let (_a, w) = canonical_tmp();
+        for dir in ["vendor/src", "vendor/x", "build"] {
+            std::fs::create_dir_all(w.join(dir)).expect("mkdir");
+        }
+        let mut roots = vec![Root::rw(&w), Root::ro(w.join("vendor"))];
+        let sandbox = if in_root {
+            roots.push(Root::rw(w.join("build/../vendor/src")));
+            spec(&[], &[], false)
+        } else {
+            spec(&[], &[&w.join("vendor/x/../..")], false)
+        };
+        let evil = w.join("vendor/src/evil");
+
+        let got = bash(
+            &BashHandler::with_sandbox(Some(bwrap())),
+            &sandbox,
+            &roots,
+            json!({ "command": format!("touch {}", evil.display()) }),
+        )
+        .await;
+
+        match got {
+            Err(ToolError::Denied {
+                code: ToolDenialCode::SandboxUnavailable,
+                reason,
+            }) => assert!(reason.contains("`..`"), "{reason}"),
+            other => panic!("expected sandbox_unavailable, got {other:?}"),
+        }
+        assert!(!evil.exists(), "the ro root was written");
+    }
+
+    #[test]
+    fn sandbox_args_refuse_a_dotdot_path_before_ordering_binds() {
+        let (_a, w) = canonical_tmp();
+        let sandbox = spec(&[&w.join("vendor")], &[&w.join("vendor/x/../..")], false);
+
+        let err = bwrap()
+            .wrap(&sandbox, &w, "/bin/true", &[])
+            .expect_err("a `..` path must not reach bwrap");
+
+        assert!(
+            matches!(&err, SandboxError::InvalidPath { field: "rw", reason, .. } if reason.contains("`..`")),
+            "{err:?}"
+        );
+    }
 }
