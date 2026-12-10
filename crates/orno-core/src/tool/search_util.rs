@@ -1,22 +1,28 @@
 //! Walk, glob and path-display helpers shared by `Grep` and `Glob`.
 
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::error::ToolError;
-use crate::pipeline::Root;
+use crate::pipeline::{Root, SearchPolicy};
 
-/// Files visited in stable path order, honoring `.gitignore`, `.ignore` and
-/// hidden-file rules. Symlinks are not followed, so a link inside a root
-/// cannot lead the walk out of it.
-pub(super) fn walk_files(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
-    // `require_git(false)`: a checkout without `.git` (tarball, CI cache)
-    // must still have its `.gitignore` honored. `git_global(false)`: the
-    // host's personal ignore file must not change what a recorded run sees.
+/// Files visited in stable path order under the agent's `search` policy.
+/// Symlinks are not followed, so a link inside a root cannot lead the walk
+/// out of it.
+pub(super) fn walk_files(dir: &Path, opts: SearchPolicy) -> impl Iterator<Item = PathBuf> + use<> {
+    // Only ignore files inside the root count: not the ones above it, nor the host's global
+    // file. `require_git(false)` keeps `.gitignore` honored in a checkout without `.git`.
     WalkBuilder::new(dir)
+        .hidden(!opts.hidden)
+        .parents(false)
+        .ignore(opts.respect_ignore)
+        .git_ignore(opts.respect_ignore)
+        .git_exclude(opts.respect_ignore)
         .require_git(false)
         .git_global(false)
         .sort_by_file_path(Ord::cmp)
@@ -31,6 +37,43 @@ pub(super) fn walk_files(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
                 None
             },
         })
+}
+
+/// Files under `dir` that the ignore rules kept out of [`walk_files`] and
+/// that pass `wanted`; zero when the policy does not respect ignore files.
+pub(super) fn count_ignored(
+    dir: &Path,
+    opts: SearchPolicy,
+    wanted: impl Fn(&Path) -> bool,
+) -> usize {
+    if !opts.respect_ignore {
+        return 0;
+    }
+    // A full second walk keeps the count exact even when the search itself stopped early.
+    let kept: HashSet<PathBuf> = walk_files(dir, opts).collect();
+    let unfiltered = SearchPolicy {
+        respect_ignore: false,
+        ..opts
+    };
+    let skipped = walk_files(dir, unfiltered)
+        .filter(|file| !kept.contains(file) && wanted(file))
+        .count();
+    debug!(
+        search.skipped = skipped,
+        "counted paths skipped by ignore rules"
+    );
+    skipped
+}
+
+/// End a tool result with the skipped-count line when ignore rules hid any path.
+pub(super) fn push_skipped_line(out: &mut String, skipped: usize) {
+    if skipped == 0 {
+        return;
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let _ = write!(out, "({skipped} paths skipped by ignore rules)");
 }
 
 /// Compiled glob applied to a file's path relative to the search directory.
@@ -128,5 +171,57 @@ pub(super) mod fixtures {
 
     pub(crate) fn roots_of(dirs: &[&TempDir]) -> Vec<Root> {
         dirs.iter().map(|d| Root::rw(d.path())).collect()
+    }
+
+    /// The parent `*` must no longer hide `plain.rs`; `.secret/` is hidden and ignored so the
+    /// skipped count shows whether it honors the hidden setting.
+    pub(crate) struct ParentIgnoreTree {
+        _tmp: TempDir,
+        pub(crate) root: std::path::PathBuf,
+    }
+
+    impl ParentIgnoreTree {
+        pub(crate) fn roots(&self) -> Vec<Root> {
+            vec![Root::rw(&self.root)]
+        }
+    }
+
+    pub(crate) fn parent_ignore_tree(parent_ignore_file: &str) -> ParentIgnoreTree {
+        let tmp = TempDir::new().expect("create tempdir");
+        let write = |rel: &str, body: &str| {
+            let path = tmp.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).expect("mkdir");
+            std::fs::write(path, body).expect("seed file");
+        };
+        write(parent_ignore_file, "*\n");
+        write("root/.gitignore", "ignored.rs\nbuild/\n.secret/\n");
+        write("root/plain.rs", "needle plain\n");
+        write("root/ignored.rs", "needle ignored\n");
+        write("root/build/out1.rs", "needle build one\n");
+        write("root/build/out2.rs", "needle build two\n");
+        write("root/.hidden/h.rs", "needle hidden\n");
+        write("root/.secret/s.rs", "needle secret\n");
+        let root = tmp.path().join("root");
+        ParentIgnoreTree { _tmp: tmp, root }
+    }
+
+    #[test]
+    fn parent_ignore_tree_puts_the_star_rule_above_the_walk_root() {
+        for name in [".gitignore", ".ignore"] {
+            let tree = parent_ignore_tree(name);
+            let parent = tree.root.parent().expect("root has a parent");
+            assert_eq!(std::fs::read_to_string(parent.join(name)).unwrap(), "*\n");
+            assert!(!tree.root.join(".ignore").exists());
+            for rel in [
+                "plain.rs",
+                "ignored.rs",
+                "build/out1.rs",
+                ".hidden/h.rs",
+                ".secret/s.rs",
+            ] {
+                let body = std::fs::read_to_string(tree.root.join(rel)).unwrap();
+                assert!(body.contains("needle"), "{rel}: {body}");
+            }
+        }
     }
 }

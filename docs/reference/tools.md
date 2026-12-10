@@ -91,7 +91,11 @@ Run a shell command via `/bin/sh -c`. Its effect class is **`MutationsAndNetwork
 
 Output is a single string: `exit_code: <n>\nstdout:\n<stdout>\nstderr:\n<stderr>`. When a signal kills the child, it reports `exit_code: signal (signal: <n>)`. Each stream is capped at 256 KiB, and when a cap fires a `[stdout truncated at 262144 bytes]` line (likewise for stderr) is prepended. A non-zero exit is **not** an error: it shows up in the tool result and the loop continues. Timeouts are recoverable: the model gets `error: command timed out after <n>s` followed by the partial stdout and stderr.
 
-The shell starts with a cleared environment holding only `PATH`, `HOME`, `USER`, `TMPDIR`, `LANG`, `LC_ALL` and `TERM`, so provider keys are not visible to it. It runs in its own process group, and the group is killed when the command exits, times out, or is cancelled. A background process the command started does not outlive it.
+The shell starts with a cleared environment holding only `PATH`, `HOME`, `USER`, `TMPDIR`, `LANG`, `LC_ALL` and `TERM`, so provider keys are not visible to it. The agent's `policy.bash_env` extends that list, in this order: the allowlist first, then each name in `pass` copied from orno's own environment when it is set there, then each `set` entry. A later step overrides an earlier one, so `set` wins. A `set` value is a string or a secret handle (`secret("NAME")`). Secret values are redacted from the tool output, and so is a literal whose name or value looks like a credential. A handle that was never resolved fails the call with `ToolError::Invocation` before the shell starts, and the message names the variable, not a value. `bash_env` applies with and without a `sandbox` and does not change what the sandbox mounts. Validation rejects `LD_*` and `DYLD_*` names, and `PATH` in `set` without a `sandbox`.
+
+Every value `pass` or `set` hands the shell can be exfiltrated. The command can read it and send it to any host it reaches, and redaction only hides the value in the tool output the model sees, which an encoded copy gets past. Unless the agent's `sandbox` has `network: false`, assume whoever controls the prompt can read every passed or set value.
+
+The shell runs in its own process group, and the group is killed when the command exits, times out, or is cancelled. A background process the command started does not outlive it.
 
 A shell reaches any host and path, so `allowed_domains` and `roots` do not bind it. Validation rejects an agent that lists `Bash` with either set unless `policy.unconfined_shell: true` acknowledges that, or a `policy.sandbox` covers it: every `rw` path absolute, inside `roots` and clear of every `ro` root, and `network: false` when `allowed_domains` is set. With a sandbox the shell runs under bubblewrap and starts in `cwd` or else `roots[0]`, and the roots are mounted as described in [Root modes](#root-modes). See [Security](../security.md#bubblewrap-sandbox). The run refuses to start when `bwrap` is missing.
 
@@ -160,7 +164,14 @@ Search file contents with a regular expression. It is **`ReadOnly`** and jailed 
 | `case_insensitive` | boolean | no       | `false`      | Match case-insensitively.                                                                            |
 | `max_results`      | integer | no       | `200`        | Matching lines to return, 1 to 2000. Larger values are clamped to 2000.                              |
 
-Returns one `path:line:text` line per match, in path order. Paths under `roots[0]` are relative to it, so they can be passed straight to `Read`. A match under another root is shown as an absolute path. `.gitignore` and `.ignore` files are honored even outside a git checkout, hidden files and directories are skipped, and symlinks are not followed. Files over 10 MiB are skipped, and so are binary files: a NUL byte in the first 8 KiB skips the file, and a later one stops the scan of it. A line longer than 500 bytes is clipped with a `[line truncated]` marker. When the limit is hit the output ends with `[truncated: showing first <n> matches; ...]`, and with no match it is `No matches found.`. An invalid regex or glob is `ToolError::InvalidArgs`.
+Returns one `path:line:text` line per match, in path order. Paths under `roots[0]` are relative to it, so they can be passed straight to `Read`. A match under another root is shown as an absolute path. Hidden and ignored files follow the agent's search policy, described below, and symlinks are not followed. Files over 10 MiB are skipped, and so are binary files: a NUL byte in the first 8 KiB skips the file, and a later one stops the scan of it. A line longer than 500 bytes is clipped with a `[line truncated]` marker. When the limit is hit the output ends with `[truncated: showing first <n> matches; ...]`, and with no match it is `No matches found.`. An invalid regex or glob is `ToolError::InvalidArgs`.
+
+The agent's `policy.search` decides which files the walk visits, for `Grep` and `Glob` alike. The pipeline author sets it, and the model's arguments cannot change it:
+
+- `hidden` (default `false`): visit hidden files and directories.
+- `respect_ignore` (default `true`): skip what `.gitignore` and `.ignore` files exclude, even outside a git checkout.
+
+Only ignore files in the searched directory (`path`, or `roots[0]`) and below it count. Since 3.0, ignore files above it no longer apply, so a `*` rule in a parent directory does not hide the tree. When `respect_ignore` is on and the rules skipped files the call would otherwise have searched, the output ends with a line such as `(3 paths skipped by ignore rules)`. The line comes last, after `No matches found.` or the truncation note. The count covers ignored files that pass `glob`, whatever their contents, and includes hidden ones only when `hidden` is on. With nothing skipped, or with `respect_ignore` off, there is no such line.
 
 ```json
 { "pattern": "TODO\\(", "glob": "*.rs", "path": "crates" }
@@ -175,7 +186,7 @@ List files whose path matches a glob. It is **`ReadOnly`** and jailed to `policy
 | `pattern` | string | yes      | —          | Glob matched against paths relative to `path`, such as `**/*.rs`. `*` does not cross `/`.     |
 | `path`    | string | no       | `roots[0]` | Directory to search. Relative paths resolve against `roots[0]`.                              |
 
-Returns matching file paths, one per line, sorted, with the same path display, ignore-file, hidden-file and symlink rules as `Grep`. Output is capped at 2000 paths, followed by `[truncated: showing first 2000 of <n> matches; ...]`. With no match it is `No files matched.`.
+Returns matching file paths, one per line, sorted, with the same path display, search policy and symlink rules as `Grep`. Output is capped at 2000 paths, followed by `[truncated: showing first 2000 of <n> matches; ...]`. With no match it is `No files matched.`. The `(<n> paths skipped by ignore rules)` line works as for `Grep` and counts ignored files that match `pattern`.
 
 ```json
 { "pattern": "**/*.toml", "path": "crates" }
