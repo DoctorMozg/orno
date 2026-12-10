@@ -39,7 +39,8 @@ pub(super) struct ToolAssembly<'a> {
 /// Construct the built-in tool vector (`orno_core::tool::BUILTIN_TOOLS`),
 /// then the per-MCP-server tool handlers already produced by
 /// `spawn_mcp_servers`, then one `cmd.<name>` handler per command with a
-/// `tool` block, then one `callback.<name>` handler per callback tool. `LoopAgent` gates each call against the per-agent
+/// `tool` block, then one `callback.<name>` handler per callback tool.
+/// `LoopAgent` gates each call against the per-agent
 /// `AgentPolicy.allowed_tools` list, so an agent that does not opt into a
 /// handler cannot reach it: this vector is the availability ceiling, not
 /// the default. `SetState` shares the run-level redactor so secret leaves

@@ -158,11 +158,14 @@ await run(() => plan, pipeline, { tools: { lookup } });
 ```
 
 A function may be synchronous or `async`. A string result goes to the model as
-is, and any other JSON value as compact JSON. When the function throws, the
-model receives `<name>: <message>` as a tool error and the SDK reports the error
-with its stack through `console.error`. A call that outlives `timeout_secs`
-gives the model a timeout error. `orno run` cannot serve callback tools and
-refuses such a plan. See
+is, and any other JSON value as compact JSON. A result must be plain JSON, as
+for `run()`: a `BigInt`, a cycle, a non-finite number or a class instance such
+as a `Date` counts as a failure. When the function throws or its result is not
+JSON, the model receives `<ErrorName>: <message>` as a tool error, where
+`<ErrorName>` is the error's `name` (such as `TypeError`), not the tool's, and
+the SDK reports the error with its stack through `console.error`. A call that
+outlives `timeout_secs` gives the model a timeout error. `orno run` cannot
+serve callback tools and refuses such a plan. See
 [Tools › `callback.<name>`](https://github.com/DoctorMozg/orno/blob/master/docs/reference/tools.md#callbackname).
 
 ## Middleware

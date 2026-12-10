@@ -1054,6 +1054,7 @@ mod tests {
             "the command tool description keeps its non-secret text"
         );
     }
+
     /// Agent `a` may call `callback.lookup`; `literal` is a `bash_env.set` value, and both
     /// canaries sit in the tool's description and `secret` inside its `input_schema`.
     fn callback_plan(literal: &str, secret: &str) -> Value {

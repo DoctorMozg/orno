@@ -119,6 +119,19 @@ impl CallbackHub {
     }
 }
 
+/// Removes a call's pending entry however its `invoke` ends, including when the future is
+/// dropped mid-call; the host function itself keeps running.
+struct PendingGuard<'a> {
+    hub: &'a CallbackHub,
+    id: u64,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.hub.forget(self.id);
+    }
+}
+
 /// A declared callback tool as the agent tool `callback.<name>`.
 pub struct CallbackToolHandler {
     tool_name: String,
@@ -228,6 +241,7 @@ impl ToolHandler for CallbackToolHandler {
         let Some((id, waiting)) = self.hub.send(call) else {
             return Err(self.host_gone());
         };
+        let _pending = PendingGuard { hub: &self.hub, id };
         debug!(
             callback.id = id,
             timeout_ms = limit.map(|limit| limit.as_millis()),
@@ -236,7 +250,6 @@ impl ToolHandler for CallbackToolHandler {
         let answer = match limit {
             Some(limit) => {
                 let Ok(answer) = tokio::time::timeout(limit, waiting).await else {
-                    self.hub.forget(id);
                     debug!(callback.id = id, "callback tool timed out");
                     return Err(self.recoverable(
                         RecoverableKind::Timeout,
@@ -513,6 +526,29 @@ mod tests {
         assert!(
             matches!(result, Err(ToolError::Invocation { .. })),
             "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_dropped_invoke_clears_its_pending_entry() {
+        let (handler, hub, mut rx) = lookup(None);
+        // async_trait boxes the future, so dropping it drops the in-flight call.
+        let mut invoke = handler.invoke(invocation(), json!({ "q": "a" }));
+
+        let call = tokio::select! {
+            result = &mut invoke => panic!("no reply was sent, yet invoke finished: {result:?}"),
+            call = rx.recv() => call.expect("the handler sent a call"),
+        };
+        assert!(
+            hub.lock().pending.contains_key(&call.id),
+            "the in-flight call is pending"
+        );
+
+        drop(invoke);
+
+        assert!(
+            hub.lock().pending.is_empty(),
+            "a cancelled call leaves no pending entry"
         );
     }
 
