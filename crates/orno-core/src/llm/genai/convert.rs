@@ -463,7 +463,7 @@ fn map_genai_error_with(
         },
         G::StreamParse { serde_error, .. } => LlmError::ParseError(serde_error.to_string()),
         G::SerdeJson(e) => LlmError::ParseError(e.to_string()),
-        other => LlmError::Transport(Box::new(GenAiErrorAdapter(other))),
+        other => LlmError::Transport(Box::new(GenAiErrorAdapter(redact(&other.to_string())))),
     };
     match mapped {
         LlmError::Rejected(text) => LlmError::Rejected(redact(&text)),
@@ -853,15 +853,14 @@ pub(super) fn orno_tool_to_genai(t: &OrnoChatTool) -> Tool {
         .with_schema(t.schema.clone())
 }
 
-/// Wrapper so `genai::Error` can cross the `std::error::Error` trait
-/// object boundary required by `LlmError::Transport`. `genai::Error`
-/// implements `Display` via `derive_more`; we forward both.
+/// The `Display` text of a `genai::Error` behind `LlmError::Transport`,
+/// redacted up front because variants such as a non-SSE stream body echo response text.
 #[derive(Debug)]
-struct GenAiErrorAdapter(genai::Error);
+struct GenAiErrorAdapter(String);
 
 impl std::fmt::Display for GenAiErrorAdapter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
+        f.write_str(&self.0)
     }
 }
 

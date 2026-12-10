@@ -140,6 +140,17 @@ impl GenAiTransport {
         secrets: &BTreeMap<String, String>,
         options: GenAiTransportOptions,
     ) -> Result<Self, LlmError> {
+        Self::from_providers_with_env(providers, secrets, options, |name| std::env::var(name).ok())
+    }
+
+    /// [`Self::from_providers_with_options`] with `lookup` as the environment,
+    /// so the keys the fallback would send can join the redactor.
+    fn from_providers_with_env<'a>(
+        providers: impl IntoIterator<Item = &'a str>,
+        secrets: &BTreeMap<String, String>,
+        options: GenAiTransportOptions,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, LlmError> {
         let mut clients: HashMap<String, Arc<Client>> = HashMap::new();
         for provider in providers {
             if clients.contains_key(provider) {
@@ -148,14 +159,33 @@ impl GenAiTransport {
             let client = build_client(provider, secrets, options.env_key_fallback)?;
             clients.insert(provider.to_owned(), Arc::new(client));
         }
-        if !options.env_key_fallback {
+        let redactor = crate::events::Redactor::new(secrets);
+        if options.env_key_fallback {
+            let mut env_keys = 0_usize;
+            for provider in clients.keys() {
+                let Some(env) = provider_api_key_env(provider) else {
+                    continue;
+                };
+                if secrets.contains_key(env) {
+                    continue;
+                }
+                if let Some(value) = lookup(env).filter(|value| !value.is_empty()) {
+                    redactor.register(&value);
+                    env_keys += 1;
+                }
+            }
+            tracing::debug!(
+                env_keys,
+                "registered env-resolved provider keys for redaction"
+            );
+        } else {
             tracing::debug!("LLM provider keys come from the secrets map only");
         }
         Ok(Self {
             clients,
             protected_client: routes::redirect_free_client()?,
             secrets: secrets.clone(),
-            redactor: crate::events::Redactor::new(secrets),
+            redactor,
             options,
             overridden: Mutex::new(HashMap::new()),
             effort: EffortResolver::default(),
@@ -1942,6 +1972,89 @@ mod env_key_fallback_option_tests {
         let out = transport.complete(req).await.expect("the mock answers");
 
         assert_eq!(out.content, "hello");
+    }
+
+    const ENV_KEY_SENTINEL: &str = "sk-env-only-6b1e0c4d-93f2-4a7e-b5d8-2c9f1e7a3b60";
+
+    type AskedNames = Arc<Mutex<Vec<String>>>;
+
+    /// An env source that answers `ANTHROPIC_API_KEY` and records every name asked.
+    fn recording_env() -> (AskedNames, impl Fn(&str) -> Option<String>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        let lookup = move |name: &str| {
+            log.lock().unwrap().push(name.to_string());
+            (name == "ANTHROPIC_API_KEY").then(|| ENV_KEY_SENTINEL.to_string())
+        };
+        (asked, lookup)
+    }
+
+    #[tokio::test]
+    async fn env_key_read_from_the_environment_is_redacted_from_errors() {
+        use std::fmt::Write as _;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "type": "error",
+                "error": {"type": "invalid_request_error", "message": format!("bad key {ENV_KEY_SENTINEL}")},
+            })))
+            .mount(&server)
+            .await;
+        let (_, lookup) = recording_env();
+        let transport = GenAiTransport::from_providers_with_env(
+            ["anthropic"],
+            &BTreeMap::new(),
+            GenAiTransportOptions::default(),
+            lookup,
+        )
+        .expect("anthropic is known");
+        let mut req = single_attempt(LlmRequest::from_prompt(
+            "anthropic",
+            "claude-sonnet-4-6",
+            "hi",
+        ));
+        req.endpoint = Some(Arc::new(EndpointOverride {
+            base_url: Some(format!("{}/v1", server.uri())),
+            headers: BTreeMap::new(),
+        }));
+
+        let err = transport
+            .complete(req)
+            .await
+            .expect_err("the mock rejects the call");
+
+        assert!(
+            matches!(err, LlmError::ApiError { status: 400, .. }),
+            "{err:?}"
+        );
+        let mut text = format!("{err}\n{err:?}");
+        let mut source = std::error::Error::source(&err);
+        while let Some(cause) = source {
+            write!(text, "\n{cause}\n{cause:?}").unwrap();
+            source = cause.source();
+        }
+        assert!(
+            !text.contains(ENV_KEY_SENTINEL),
+            "an env-resolved key reached the error text: {text}"
+        );
+    }
+
+    #[test]
+    fn env_key_fallback_off_never_reads_the_environment() {
+        let (asked, lookup) = recording_env();
+
+        GenAiTransport::from_providers_with_env(
+            ["anthropic", "openai"],
+            &BTreeMap::new(),
+            without_env_fallback(),
+            lookup,
+        )
+        .expect("construction succeeds without keys");
+
+        let asked = asked.lock().unwrap();
+        assert!(asked.is_empty(), "the environment was read for {asked:?}");
     }
 }
 
