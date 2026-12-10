@@ -7,7 +7,7 @@ Every tool an agent can call routes through a `ToolHandler` impl. Each handler d
 - A **JSON Schema** for arguments, generated from the handler's `*Args` struct via `schemars`.
 - A declared **effect class** that `LoopAgent` checks against the agent's `policy` before dispatch.
 
-This page documents the eight builtin tools, the synthetic `subagent.<name>` tool, and the wire form for MCP-advertised tools. The policy fields that gate them are in [Pipeline JS › policy](pipeline-js.md#policy).
+This page documents the eight builtin tools, the synthetic `subagent.<name>` tool, commands offered as `cmd.<name>` tools, and the wire form for MCP-advertised tools. The policy fields that gate them are in [Pipeline JS › policy](pipeline-js.md#policy).
 
 An agent only gets the tools listed in its `allowed_tools`. Omitting the field is the same as `[]`: the model is offered no tools, and any tool call ends the call with a `tool_denied` failure whose `reason_code` is `not_listed`. The one exception is `Respond`, offered whenever the agent declares `output_schema`.
 
@@ -34,6 +34,7 @@ A tool whose effect class is not satisfied by the active `AgentPolicy` is denied
 | `Edit`, `Write` | Require non-empty `roots` and keep the target's permissions. `Edit` refuses files over 10 MiB.                              |
 | `WebFetch` | `timeout_secs` 1 to 600 (default 30). 1 MiB response body. At most 5 redirect hops.                                           |
 | `SetState` | Serialized `state` at most `--stderr-tail-bytes` (default 2 KB).                                                              |
+| `cmd.<name>` | The command's `timeout_secs`, cut short by the calling agent call's deadline. `--max-node-output-bytes` (default 8 MiB) captured per stream, as for `ctx.cmd`. |
 | every tool | Output entering the conversation is capped by `policy.max_tool_output_bytes` (default 256 KiB), head-truncated with an ellipsis. |
 
 ## Root modes
@@ -71,9 +72,9 @@ A tool failure the model can act on is **recoverable**: the loop feeds it back a
 | Recoverable (returned to the model)                                              | Terminal (node fails)                                                              |
 | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
 | A missing file (`not_found`) or non-UTF-8 content a tool cannot use (`invalid_data`) | Path-jail and policy denials from inside a handler, `WebFetch` URL and redirect checks included (`ToolError::Denied`) |
-| `Bash`, `WebFetch` or MCP call timeout (`timeout`), where the `Bash` message includes partial output | Internal failures (`ToolError::Invocation`): spawn errors, connect-time address refusals, an MCP connection dropped mid-call |
+| `Bash`, `WebFetch`, `cmd.<name>` or MCP call timeout (`timeout`), where the `Bash` and `cmd.<name>` messages include partial output | Internal failures (`ToolError::Invocation`): spawn errors, connect-time address refusals, an MCP connection dropped mid-call |
 | `Edit` with zero or several matches (`no_match`)                                  | Oversize `SetState` (`ToolError::StateTooLarge`)                                    |
-| MCP result with `isError: true` (`tool_reported`)                                 | Malformed arguments (`ToolError::InvalidArgs`), unless `on_parse_error: retry_once` feeds the first one back (one parse-error retry per agent run, and the second parse error anywhere in the run terminates with `ParseFailed`) |
+| MCP result with `isError: true`, or a `cmd.<name>` that exits non-zero or is killed (`tool_reported`) | Malformed arguments (`ToolError::InvalidArgs`), unless `on_parse_error: retry_once` feeds the first one back (one parse-error retry per agent run, and the second parse error anywhere in the run terminates with `ParseFailed`) |
 
 Effect-class and domain denials by the loop itself are a third path: a `denied: ...` result plus `tool_denied`, never terminal. Every refusal, terminal or not, emits one `tool_denied` event with a [`reason_code`](events.md#tool_denied). See [errors.md](errors.md#toolerror) for the types.
 
@@ -292,6 +293,48 @@ agents: {
   },
 },
 ```
+
+### `cmd.<name>`
+
+A command declared under [`commands`](pipeline-js.md#commands) with a [`tool`](pipeline-js.md#command-tool) block is offered to agents as `cmd.<name>`. An agent reaches it only by listing `cmd.<name>` in `allowed_tools`, and validation accepts that entry only for a command that declares `tool`.
+
+```js
+commands: {
+  git_log: {
+    argv: ["git", "log", "--oneline", "-n", "20"],
+    sandbox: { ro: ["."], network: false },
+    tool: { description: "Recent commits, newest first.", effect: "read_only", allow_args: true },
+  },
+},
+agents: {
+  historian: {
+    allowed_tools: ["cmd.git_log"],
+    policy: { allow_mutations: false, allow_network: false /* ... */ },
+  },
+},
+```
+
+With `allow_args: true` the tool takes one optional field. With `allow_args: false` it takes no arguments, and a call that supplies `args` at all, even `[]`, is malformed (`ToolError::InvalidArgs`), so `on_parse_error` decides what happens. So is an unknown field, or an `args` that is not an array of strings. No process starts for a malformed call.
+
+| Field  | Type     | Required | Default | Description                                                                 |
+| ------ | -------- | -------- | ------- | --------------------------------------------------------------------------- |
+| `args` | string[] | no       | `[]`    | Appended to `argv` as separate arguments. Only with `allow_args: true`. No NUL bytes. |
+
+Wire-form name: `cmd_<name>`. `allowed_tools`, events and denials use the dotted form.
+
+The call runs through the same executor as `ctx.cmd.<name>()`, so `env`, `sandbox` and the per-stream output cap behave the same, and an over-cap stream emits `node_output_truncated` under the calling agent's node id. It never goes through a shell. The child starts in orno's working directory, also inside the sandbox. The limit is the command's `timeout_secs`, shortened to what is left of the calling agent call's own deadline (its `timeout_secs` or the run's). A call made after that deadline has passed does not start.
+
+The declared `effect` is the tool's effect class, checked by the loop like any other tool's: `mutations` needs `allow_mutations`, `network` needs `allow_network` and the domain rules apply to URLs in `args`. orno cannot see what the program does, so the declaration is the pipeline author's claim. `read_only` is the one effect orno enforces itself: validation requires the command's `sandbox` with `network: false` and no `rw` paths, so the program can neither write nor reach the network.
+
+The tool runs in the command's own `sandbox`, not the calling agent's. Next to an `ro` root, of the calling agent or of any agent that delegated to it, a command without a `sandbox` is denied with `read_only_root`, as `Bash` is. A sandboxed command is denied the same way when one of its `rw` paths equals, contains or lies inside such a root, once symlinks are resolved. A `read_only` command has no `rw` paths, so it always passes.
+
+The result:
+
+- Exit code 0: the tool result is `exit_code: 0`, then the stdout, then the stderr when it is non-empty.
+- Non-zero exit: a recoverable `tool_reported` error whose message carries `exit code <N>` and the last 4 KiB of stderr and of stdout. The model sees it and the agent continues.
+- Killed by a signal: a recoverable `tool_reported` error naming the signal.
+- Out of time: a recoverable `timeout` error with the output captured before the kill.
+- The program cannot start, or a sandboxed command meets a run with no `bwrap`: `ToolError::Invocation`, which ends the node.
 
 ## Tool dispatch flow
 

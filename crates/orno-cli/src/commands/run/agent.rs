@@ -12,28 +12,45 @@ use orno_core::agent::{LoopAgent, LoopAgentConfig};
 use orno_core::events::{EventSink, Redactor};
 use orno_core::llm::LlmTransport;
 use orno_core::node::agent::AgentExecutor;
+use orno_core::node::shell::ShellExecutor;
 use orno_core::node::{NodeExecutor, NodeRegistry};
-use orno_core::pipeline::PipelineSpec;
+use orno_core::pipeline::{CommandSpec, PipelineSpec};
 use orno_core::sandbox::{self, Bwrap};
-use orno_core::tool::{SubagentHandler, ToolHandler, builtin_handlers};
+use orno_core::tool::{SubagentHandler, ToolHandler, builtin_handlers, command_tool_handlers};
 
-/// Construct the built-in tool vector (`orno_core::tool::BUILTIN_TOOLS`)
-/// and append the per-MCP-server tool handlers already produced by
-/// `spawn_mcp_servers`. `LoopAgent` gates each call against the
-/// per-agent `AgentPolicy.allowed_tools` list, so an agent that does
-/// not opt into a handler cannot reach it: this vector is the
-/// availability ceiling, not the default. `SetState` shares
-/// the run-level redactor so secret leaves are scrubbed before
-/// state reaches the wire.
-pub(super) fn assemble_builtin_tools(
-    redactor: &Arc<Redactor>,
-    body_excerpt_max_bytes: usize,
-    mcp_tools: Vec<Arc<dyn ToolHandler>>,
-    bwrap: Option<Arc<Bwrap>>,
-) -> Vec<Arc<dyn ToolHandler>> {
+/// Inputs for [`assemble_builtin_tools`], grouped under the four-parameter threshold.
+pub(super) struct ToolAssembly<'a> {
+    pub redactor: &'a Arc<Redactor>,
+    pub body_excerpt_max_bytes: usize,
+    pub mcp_tools: Vec<Arc<dyn ToolHandler>>,
+    pub bwrap: Option<Arc<Bwrap>>,
+    pub commands: &'a BTreeMap<String, CommandSpec>,
+    /// The run's shell executor, shared with `ctx.cmd` so command tools get the same caps.
+    pub shell: &'a ShellExecutor,
+}
+
+/// Construct the built-in tool vector (`orno_core::tool::BUILTIN_TOOLS`),
+/// then the per-MCP-server tool handlers already produced by
+/// `spawn_mcp_servers`, then one `cmd.<name>` handler per command with a
+/// `tool` block. `LoopAgent` gates each call against the per-agent
+/// `AgentPolicy.allowed_tools` list, so an agent that does not opt into a
+/// handler cannot reach it: this vector is the availability ceiling, not
+/// the default. `SetState` shares the run-level redactor so secret leaves
+/// are scrubbed before state reaches the wire.
+pub(super) fn assemble_builtin_tools(args: ToolAssembly<'_>) -> Result<Vec<Arc<dyn ToolHandler>>> {
+    let ToolAssembly {
+        redactor,
+        body_excerpt_max_bytes,
+        mcp_tools,
+        bwrap,
+        commands,
+        shell,
+    } = args;
     let mut tools = builtin_handlers(redactor, body_excerpt_max_bytes, bwrap);
     tools.extend(mcp_tools);
     tools
+        .extend(command_tool_handlers(commands, shell).context("building the `cmd.<name>` tools")?);
+    Ok(tools)
 }
 
 /// Resolve every sandbox of a pipeline against the working directory, as
@@ -155,7 +172,8 @@ mod tests {
     use async_trait::async_trait;
     use orno_core::error::LlmError;
     use orno_core::events::InMemorySink;
-    use orno_core::llm::{LlmRequest, LlmResponse, OrnoChatToolCall};
+    use orno_core::llm::{LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatToolCall};
+    use orno_core::node::shell::ShellExecutor;
     use orno_core::node::{AgentNodeRequest, NodeRequest};
     use orno_core::pipeline::RetryPolicy;
     use serde_json::{Value, json};
@@ -173,10 +191,25 @@ mod tests {
         max_delay_ms: 4_000,
     };
 
-    /// Replays one script per model and records the retry policy each call carried.
+    /// Replays one script per model and records the retry policy and history each call carried.
     struct PerModelTransport {
         scripts: Mutex<HashMap<String, VecDeque<LlmResponse>>>,
         seen: Mutex<Vec<(String, RetryPolicy)>>,
+        messages: Mutex<Vec<Arc<Vec<OrnoChatMessage>>>>,
+    }
+
+    impl PerModelTransport {
+        fn new<const N: usize>(scripts: [(&str, Vec<LlmResponse>); N]) -> Arc<Self> {
+            let scripts = scripts
+                .into_iter()
+                .map(|(model, replies)| (model.to_string(), VecDeque::from(replies)))
+                .collect();
+            Arc::new(Self {
+                scripts: Mutex::new(scripts),
+                seen: Mutex::new(Vec::new()),
+                messages: Mutex::new(Vec::new()),
+            })
+        }
     }
 
     #[async_trait]
@@ -184,6 +217,10 @@ mod tests {
         async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
             let model = req.model.to_string();
             self.seen.lock().unwrap().push((model.clone(), req.retry));
+            self.messages
+                .lock()
+                .unwrap()
+                .push(Arc::clone(&req.messages));
             self.scripts
                 .lock()
                 .unwrap()
@@ -230,22 +267,16 @@ mod tests {
             fn_name: "subagent_helper".into(),
             fn_arguments: json!({"prompt": "go"}),
         }]);
-        Arc::new(PerModelTransport {
-            scripts: Mutex::new(HashMap::from([
-                (
-                    "lead-model".to_string(),
-                    VecDeque::from([delegate, LlmResponse::text("lead done")]),
-                ),
-                (
-                    "helper-model".to_string(),
-                    VecDeque::from([
-                        LlmResponse::text("helper done"),
-                        LlmResponse::text("helper again"),
-                    ]),
-                ),
-            ])),
-            seen: Mutex::new(Vec::new()),
-        })
+        PerModelTransport::new([
+            ("lead-model", vec![delegate, LlmResponse::text("lead done")]),
+            (
+                "helper-model",
+                vec![
+                    LlmResponse::text("helper done"),
+                    LlmResponse::text("helper again"),
+                ],
+            ),
+        ])
     }
 
     #[tokio::test]
@@ -280,5 +311,78 @@ mod tests {
         ]
         .map(|(model, retry)| (model.to_string(), retry));
         assert_eq!(seen, expected);
+    }
+
+    /// `caller` may call `cmd.echo`, a fixed-argv command that prints `hello-from-cmd`.
+    fn command_tool_spec() -> PipelineSpec {
+        let mut caller = agent("caller-model", &["cmd.echo"], 0);
+        caller["policy"]["allow_mutations"] = json!(true);
+        caller["policy"]["allow_network"] = json!(true);
+        let plan = json!({
+            "budget": { "max_agent_calls": 1, "timeout_secs": 60 },
+            "commands": {
+                "echo": {
+                    "argv": ["echo", "hello-from-cmd"],
+                    "tool": {
+                        "description": "Say hello.",
+                        "effect": "mutations_and_network",
+                        "allow_args": false,
+                    },
+                },
+            },
+            "agents": { "caller": caller },
+        });
+        PipelineSpec::from_plan_value(plan, &[]).expect("plan is valid")
+    }
+
+    /// A command with a `tool` block reaches the model through the run's assembled tool set.
+    #[tokio::test]
+    async fn command_tools_are_registered_for_agents() {
+        let spec = command_tool_spec();
+        let call_echo = LlmResponse::tool_calls(vec![OrnoChatToolCall {
+            call_id: "c1".into(),
+            fn_name: "cmd_echo".into(),
+            fn_arguments: json!({}),
+        }]);
+        let transport =
+            PerModelTransport::new([("caller-model", vec![call_echo, LlmResponse::text("done")])]);
+        let redactor = Arc::new(Redactor::default());
+        let builtin_tools = assemble_builtin_tools(ToolAssembly {
+            redactor: &redactor,
+            body_excerpt_max_bytes: 256,
+            mcp_tools: Vec::new(),
+            bwrap: None,
+            commands: &spec.commands,
+            shell: &ShellExecutor::default(),
+        })
+        .expect("literal commands assemble");
+        let executor = build_agent_executor(BuildLoopAgentArgs {
+            transport: transport.clone(),
+            builtin_tools,
+            spec: &spec,
+            sink: Arc::new(InMemorySink::new()),
+            redactor,
+            body_excerpt_max_bytes: 256,
+            run_deadline: None,
+        });
+
+        let call =
+            AgentNodeRequest::for_call("caller", "say hello".into(), &spec.agents["caller"], None)
+                .expect("no secrets to resolve");
+        executor
+            .execute("run_test", "caller#1", NodeRequest::Agent(Box::new(call)))
+            .await
+            .expect("the agent calls cmd.echo and finishes");
+
+        let messages = transport.messages.lock().unwrap().clone();
+        assert_eq!(messages.len(), 2, "one tool call, then the final answer");
+        let fed_back = messages[1]
+            .iter()
+            .find_map(|m| match m {
+                OrnoChatMessage::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .expect("the second request carries the tool result");
+        assert!(fed_back.contains("hello-from-cmd"), "{fed_back}");
     }
 }
