@@ -452,8 +452,11 @@ fn status_to_error(provider: &str, model: &str, status: u16, body: &str) -> LlmE
             provider: provider.to_string(),
             model: model.to_string(),
         },
-        429 => LlmError::RateLimited {
-            provider: provider.to_string(),
+        // A spend limit is a billing stop the script must read, not throttling to wait out.
+        429 if !serde_json::from_str::<Value>(body).is_ok_and(|body| is_spend_limit(&body)) => {
+            LlmError::RateLimited {
+                provider: provider.to_string(),
+            }
         },
         _ => LlmError::ApiError {
             provider: provider.to_string(),

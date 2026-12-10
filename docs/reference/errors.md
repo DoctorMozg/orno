@@ -135,16 +135,16 @@ Raised at the `LlmTransport` seam and mirrored to `LlmFailure` on the event wire
 | --------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | `Rejected`      | `String` (tuple variant)                                        | The transport refused the request before it left the process. Wire form: `LlmFailure::Other`.                                             |
 | `AuthFailed`    | `provider: String`                                              | HTTP 401/403. Wire form: `LlmFailure::AuthFailed`. A missing API key is a `ConfigError` instead.                                          |
-| `RateLimited`   | `provider: String`                                              | HTTP 429. Retried (see [LLM retries](#llm-retries)) unless the body reports `error_code: enforced_spend_limit_reached`. It surfaces once the attempts are spent. Wire form: `LlmFailure::RateLimited`. |
+| `RateLimited`   | `provider: String`                                              | HTTP 429, except a spend limit (see `ApiError`). Retried (see [LLM retries](#llm-retries)); it surfaces once the attempts are spent or the next wait would reach the deadline. Wire form: `LlmFailure::RateLimited`. |
 | `ModelNotFound` | `provider: String`, `model: String`                             | HTTP 404 whose body mentions the model. Any other 404 is an `ApiError`. Wire form: `LlmFailure::ModelNotFound`.                           |
-| `ApiError`      | `provider: String`, `status: u16`, `body: String`               | Any other HTTP failure. 408, 409, 425 and 500-599 are retried first (see [LLM retries](#llm-retries)). The in-memory body is capped at 512 bytes. Wire form: `LlmFailure::ApiError { status, body_excerpt }`. |
+| `ApiError`      | `provider: String`, `status: u16`, `body: String`               | Any other HTTP failure. 408, 409, 425 and 500-599 are retried first (see [LLM retries](#llm-retries)). A 429 whose body reports `error_code: enforced_spend_limit_reached` is an `ApiError` with status 429, never retried, so the script can read the body. The in-memory body is capped at 512 bytes. Wire form: `LlmFailure::ApiError { status, body_excerpt }`. |
 | `Transport`     | `#[source] Box<dyn Error + Send + Sync>` (tuple variant)        | Network, timeout or other transport problem. Connect and network-timeout failures are retried (see [LLM retries](#llm-retries)). Each attempt is cut off after 5 minutes and a timed-out attempt is not retried. Wire form: `LlmFailure::Transport`, with the error text capped like `body_excerpt`. |
 | `ConfigError`   | `String` (tuple variant)                                        | Misconfiguration caught before any network call: unknown provider, or a missing API key (the message names the env var to set). Wire form: `LlmFailure::ConfigError`. |
 | `ParseError`    | `String` (tuple variant)                                        | The provider returned a payload the adapter could not parse. Wire form: `LlmFailure::ParseError`.                                         |
 
 ### LLM retries
 
-The transport retries a failed LLM call when the response status is 408, 409, 425, 429 or 500-599 (Anthropic's 529 included), or when the connection failed or timed out. Two responses are never retried: one with the header `x-should-retry: false`, and a 429 whose body reports `error_code: enforced_spend_limit_reached`, inside the `error` object or beside it. Any other status fails on the first attempt.
+The transport retries a failed LLM call when the response status is 408, 409, 425, 429 or 500-599 (Anthropic's 529 included), or when the connection failed or timed out. Two responses are never retried: one with the header `x-should-retry: false`, and a 429 whose body reports `error_code: enforced_spend_limit_reached`, inside the `error` object or beside it. That spend-limit 429 surfaces as `api_error` with status 429, not `rate_limited`, because waiting does not lift it. Any other status fails on the first attempt.
 
 The `retry` policy sets the limits, at plan level and per agent; an agent's own `retry` wins over the plan's:
 
@@ -152,7 +152,7 @@ The `retry` policy sets the limits, at plan level and per agent; an agent's own 
 - `retry.base_delay_ms` (default 500) is the wait before the first retry. Each later wait doubles, with jitter that draws it from [d/2, d].
 - `retry.max_delay_ms` (default 8000) caps every wait.
 
-A `retry-after` header, in seconds or as an HTTP date, replaces the backoff for that wait and is still capped by `max_delay_ms`. A call's `timeout_secs` and the run's timeout cut a wait short. A streamed call is retried only before its first text delta reaches the caller; after that, a retry would repeat text.
+A `retry-after` header, in seconds or as an HTTP date, replaces the backoff for that wait and is still capped by `max_delay_ms`. A wait that would end at or past the deadline, the call's `timeout_secs` or the run's `budget.timeout_secs`, whichever comes first, is not taken: the call fails at once with the last provider error. A subagent's waits are bounded by the run's deadline only. A streamed call is retried only before its first text delta reaches the caller; after that, a retry would repeat text.
 
 ## `ToolError`
 

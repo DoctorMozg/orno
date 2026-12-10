@@ -21,6 +21,7 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -58,6 +59,8 @@ pub struct SubagentHandler {
     child_middleware: Arc<ResolvedMiddleware>,
     /// Retry policy of the child's LLM calls; [`Self::with_retry`] sets the plan-resolved one.
     child_retry: RetryPolicy,
+    /// Run's wall-clock end, capping the child's LLM retry waits; set by [`Self::with_run_deadline`].
+    run_deadline: Option<Instant>,
     /// Effect class derived once from `child_config.policy` at
     /// construction. Pipeline-load compose-down already guarantees
     /// child.policy ≤ parent.policy on both axes, so returning the
@@ -115,6 +118,7 @@ impl SubagentHandler {
             child_config,
             child_middleware,
             child_retry,
+            run_deadline: None,
             declared_effect,
             parent,
             sink,
@@ -132,6 +136,13 @@ impl SubagentHandler {
     #[must_use]
     pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
         self.child_retry = retry;
+        self
+    }
+
+    /// Cap the child's LLM retry waits at the run's wall-clock end.
+    #[must_use]
+    pub fn with_run_deadline(mut self, deadline: Instant) -> Self {
+        self.run_deadline = Some(deadline);
         self
     }
 
@@ -507,6 +518,8 @@ impl ToolHandler for SubagentHandler {
             output_schema: self.child_config.output_schema.clone(),
             endpoint,
             retry: self.child_retry,
+            // The parent call's own timeout is not reachable from the invocation, only the run's.
+            deadline: self.run_deadline,
             price: self.child_config.price,
             // Cancelled by the parent dropping this future, not by a signal of its own.
             cancel: None,

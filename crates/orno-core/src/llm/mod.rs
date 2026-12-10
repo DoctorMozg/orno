@@ -13,6 +13,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -165,6 +166,10 @@ pub struct LlmRequest {
     /// Retries of a failed call. Skipped on the wire so tape keys stay stable.
     #[serde(skip)]
     pub retry: crate::pipeline::RetryPolicy,
+    /// When the call's or run's wall clock ends; a retry wait reaching it is not taken.
+    /// Runtime-only, so request hashes and tapes do not change.
+    #[serde(skip)]
+    pub deadline: Option<Instant>,
 }
 
 impl LlmRequest {
@@ -189,6 +194,7 @@ impl LlmRequest {
             prompt_cache: None,
             endpoint: None,
             retry: crate::pipeline::RetryPolicy::default(),
+            deadline: None,
         }
     }
 

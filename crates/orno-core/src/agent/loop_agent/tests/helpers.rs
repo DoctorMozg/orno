@@ -98,6 +98,7 @@ pub(crate) fn request() -> AgentRequest {
         output_schema: None,
         endpoint: None,
         retry: RetryPolicy::default(),
+        deadline: None,
         price: None,
         cancel: None,
         stream: None,

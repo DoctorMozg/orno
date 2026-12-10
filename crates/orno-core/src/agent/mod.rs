@@ -15,6 +15,7 @@ pub mod loop_agent;
 pub(crate) mod output_schema;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -114,6 +115,10 @@ pub struct AgentRequest {
     /// Runtime configuration, so never serialized: request hashes stay stable.
     #[serde(skip)]
     pub retry: RetryPolicy,
+    /// When the call's or run's wall clock ends; copied onto every LLM request so a retry
+    /// wait reaching it is not taken. Runtime-only, so request hashes and tapes do not change.
+    #[serde(skip)]
+    pub deadline: Option<Instant>,
     /// Model price; `None` leaves this agent's calls without a cost.
     #[serde(default)]
     pub price: Option<Price>,
@@ -147,6 +152,7 @@ impl std::fmt::Debug for AgentRequest {
             .field("output_schema", &self.output_schema)
             .field("endpoint", &self.endpoint)
             .field("retry", &self.retry)
+            .field("deadline", &self.deadline)
             .field("price", &self.price)
             .field("cancel", &self.cancel)
             .field("stream", &self.stream.is_some())

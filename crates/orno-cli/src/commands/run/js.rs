@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -294,6 +294,9 @@ async fn run_prepared(
             sink: sink.clone(),
             redactor,
             body_excerpt_max_bytes,
+            run_deadline: Some(
+                (started_at + Duration::from_secs(spec.budget.timeout_secs)).into_std(),
+            ),
         },
         runner_config,
         bwrap,

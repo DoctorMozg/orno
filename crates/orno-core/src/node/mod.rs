@@ -16,7 +16,7 @@ pub use registry::NodeRegistry;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -82,6 +82,10 @@ pub struct AgentNodeRequest {
     /// Runtime handle, never serialized.
     #[serde(skip)]
     pub parent_budget: Option<Arc<BudgetScope>>,
+    /// End of this call's own timeout, set by the JS runner. Runtime-only, so
+    /// request hashes and tapes do not change.
+    #[serde(skip)]
+    pub deadline: Option<Instant>,
 }
 
 impl AgentNodeRequest {
@@ -110,6 +114,7 @@ impl AgentNodeRequest {
             endpoint: cfg.endpoint()?,
             price: cfg.price,
             parent_budget,
+            deadline: None,
         })
     }
 
