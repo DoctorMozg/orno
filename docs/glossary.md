@@ -60,7 +60,7 @@ Vocabulary you will see in the docs, in the codebase, and in event logs. Terms a
 
 **`output_schema`.** A JSON Schema on an agent for its final answer. The agent finishes through a synthetic `Respond` tool and the validated value comes back as `result.json`.
 
-**`AgentResult`.** What `await ctx.agent.<name>(...)` resolves with: `text`, `json`, `state`, `usage` and `finish_reason`.
+**`AgentResult`.** What `await ctx.agent.<name>(...)` resolves with: `text`, `json`, `state`, `usage`, `finish_reason` and `transcript`, the messages the call added. Pass `transcript` as `history` on the next call to continue the conversation.
 
 **`CmdResult`.** What `await ctx.cmd.<name>(...)` resolves with: `ok`, `exit_code`, `signal`, `timed_out`, `stdout` and `stderr`. A failing command still resolves, so read `ok` to see whether it succeeded.
 

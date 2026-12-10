@@ -463,8 +463,8 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BashEnv {
-    /// Variables set to these values. A value may be a secret handle, and
-    /// every literal is redacted like a credential.
+    /// Variables set to these values. A value may be a secret handle, which is
+    /// always redacted; a literal only when its name or value looks like a credential.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub set: BTreeMap<String, SecretString>,
     /// Variables copied from orno's own environment when present.

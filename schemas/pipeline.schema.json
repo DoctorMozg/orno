@@ -326,7 +326,7 @@
           }
         },
         "set": {
-          "description": "Variables set to these values. A value may be a secret handle, and\nevery literal is redacted like a credential.",
+          "description": "Variables set to these values. A value may be a secret handle, which is\nalways redacted; a literal only when its name or value looks like a credential.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/SecretString"

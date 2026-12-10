@@ -165,6 +165,42 @@ async fn anthropic_uses_advertised_max_even_without_xhigh() {
 }
 
 #[rstest::rstest]
+#[case::default_version(None, "2026-10-21")]
+#[case::declared_version(Some("2099-01-01"), "2099-01-01")]
+#[tokio::test]
+async fn anthropic_effort_probe_sends_the_models_api_version(
+    #[case] declared: Option<&str>,
+    #[case] expected: &str,
+) {
+    let server = MockServer::start().await;
+    let model = "claude-sonnet-4-6";
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/models/{model}")))
+        .and(header("anthropic-version", expected))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": model,
+            "capabilities": {"effort": {"high": {"supported": true}}}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_completion(
+        &server,
+        "anthropic",
+        json!({"output_config": {"effort": "high"}}),
+        1,
+    )
+    .await;
+    let mut request = request(&server, "anthropic", model, Some(Effort::High));
+    if let Some(version) = declared {
+        Arc::make_mut(request.endpoint.as_mut().unwrap())
+            .headers
+            .insert("anthropic-version".into(), version.into());
+    }
+    transport_for("anthropic").complete(request).await.unwrap();
+}
+
+#[rstest::rstest]
 #[case(json!(["low", "medium", "high"]), Effort::None, json!("low"))]
 #[case(json!([false, true]), Effort::None, json!(false))]
 #[case(json!([false, true]), Effort::Max, json!(true))]

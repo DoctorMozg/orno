@@ -310,13 +310,14 @@ impl std::fmt::Display for RunFailure {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum LlmFailure {
-    /// HTTP 401/403 or pre-flight `RequiresApiKey` / `NoAuthData`.
+    /// HTTP 401/403. A missing key is a pre-flight `ConfigError`, not this.
     /// Provider name is not duplicated here — the parent event
     /// already carries it.
     AuthFailed,
-    /// HTTP 429. Callers may want to retry; v0.1 does not retry.
+    /// HTTP 429 that is not a spend limit (that is an `ApiError`). Reported only
+    /// after the call's `retry` attempts are spent.
     RateLimited,
-    /// HTTP 404 on the chat endpoint. Usually a model-name typo.
+    /// HTTP 404 whose body mentions the model. Any other 404 is an `ApiError`.
     ModelNotFound,
     /// Any other HTTP failure. `body_excerpt` is bounded by the
     /// engine's `max_output_bytes` (the same cap that bounds shell

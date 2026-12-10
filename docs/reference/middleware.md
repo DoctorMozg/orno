@@ -132,7 +132,9 @@ models, sent either to the `anthropic` provider or through `openrouter` with an
 request, so every turn of an agent loop reads the earlier turns from the cache.
 Set `ttl: "1h"` to keep an entry for an hour instead of five minutes. Anthropic
 bills a cache write above the normal input price (1.25 times for `5m` and twice
-that for `1h`), and a cache read at a small fraction of it. An agent that makes
+that for `1h`), and a cache read at a small fraction of it, 0.1 times on most
+models ([prompt caching pricing](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)).
+An agent that makes
 only one request pays the write without a later read, so turn the control off
 for single-shot agents.
 
@@ -150,9 +152,15 @@ nothing extra for them or for Ollama.
 When the provider reports them, `usage` on `llm_response_received` events
 carries `cache_read_tokens`, `cache_write_tokens` and `cache_write_1h_tokens`,
 the one-hour share of the writes. All three are omitted when the agent uses
-`pii`. `cost_usd` prices writes at `cache_write_usd_per_mtok` and
-`cache_write_1h_usd_per_mtok`; writes reported without a TTL split are priced
-at the agent's `prompt_cache` TTL, `5m` when unset. Enable `cache_telemetry`
+`pii`. `cost_usd` prices writes at `cache_write_usd_per_mtok` (five minutes) and
+`cache_write_1h_usd_per_mtok` (one hour), and reads at `cache_read_usd_per_mtok`.
+Each price field of the agent's [`price`](pipeline-js.md#agents) falls back to
+`input_usd_per_mtok` when unset, so leave them out and writes cost the plain
+input rate, below what Anthropic charges. For Anthropic, set the writes to
+1.25 times and 2 times the input price
+(`crates/orno-core/src/pipeline/schema.rs`, `cost_usd_with_write_ttl`).
+Writes reported without a TTL split are priced at the agent's `prompt_cache`
+TTL, `5m` when unset. Enable `cache_telemetry`
 to also get the raw provider counts as `reported_usage`.
 
 ## Command filter packs

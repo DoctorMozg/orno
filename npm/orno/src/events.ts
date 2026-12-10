@@ -69,7 +69,7 @@ export interface EffortResolution {
 }
 
 /**
- * HTTP 401/403 or pre-flight `RequiresApiKey` / `NoAuthData`.
+ * HTTP 401/403. A missing key is a pre-flight `ConfigError`, not this.
  * Provider name is not duplicated here — the parent event
  * already carries it.
  */
@@ -77,12 +77,15 @@ export interface LlmFailureAuthFailed {
   readonly kind: "auth_failed";
 }
 
-/** HTTP 429. Callers may want to retry; v0.1 does not retry. */
+/**
+ * HTTP 429 that is not a spend limit (that is an `ApiError`). Reported only
+ * after the call's `retry` attempts are spent.
+ */
 export interface LlmFailureRateLimited {
   readonly kind: "rate_limited";
 }
 
-/** HTTP 404 on the chat endpoint. Usually a model-name typo. */
+/** HTTP 404 whose body mentions the model. Any other 404 is an `ApiError`. */
 export interface LlmFailureModelNotFound {
   readonly kind: "model_not_found";
 }
@@ -663,12 +666,8 @@ export interface SubagentCompletedEvent {
 }
 
 /**
- * Emitted when a subagent dispatch returned `AgentError`. The error
- * is rendered with the full `Display` chain (`{:#}`) so downstream
- * consumers see the cause without a follow-up query. The parent
- * loop still feeds the failure back to its LLM as a denial-style
- * `ToolResult` string under the effects strictness dimension; this event records the
- * structured observability trail for the failure itself.
+ * The child `child_agent` of node `parent_node_id` failed; `error` is its `{:#}` chain after the parent's privacy policy (empty if blocked).
+ * The parent's model gets an `error: subagent` tool result and its loop continues, unless a hook aborted the run.
  */
 export interface SubagentFailedEvent {
   readonly type: "subagent_failed";
