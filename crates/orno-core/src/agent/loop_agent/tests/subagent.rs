@@ -1142,3 +1142,25 @@ async fn subagent_web_only_leaf_without_roots_is_admitted_under_an_ro_ancestor()
     assert_eq!(completed_depth(&events, "leaf"), Some(2));
     assert_eq!(answer, "parent done");
 }
+
+// A root not created yet says nothing about a child that touches no files.
+#[tokio::test]
+async fn subagent_web_only_leaf_without_roots_is_admitted_under_a_missing_ro_root() {
+    let base = chain_tree();
+    let leaf = chain_agent("leaf", &["WebFetch"]);
+
+    let (events, answer) = run_chain(
+        vec![
+            Root::ro(base.path()),
+            Root::ro(base.path().join("not-created-yet")),
+        ],
+        Vec::new(),
+        leaf,
+        vec![text_response("leaf done")],
+    )
+    .await;
+
+    assert_eq!(leaf_denial(&events), None);
+    assert_eq!(completed_depth(&events, "leaf"), Some(1));
+    assert_eq!(answer, "parent done");
+}

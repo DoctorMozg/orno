@@ -115,7 +115,8 @@ pub(crate) fn build_agent_executor(args: BuildLoopAgentArgs<'_>) -> AgentExecuto
                     weak.clone(),
                     sink.clone(),
                 )
-                .with_middleware(Arc::clone(&middleware[name])),
+                .with_middleware(Arc::clone(&middleware[name]))
+                .with_retry(spec.resolved_retry(name)),
             ));
         }
         LoopAgent::new(LoopAgentConfig {
@@ -126,5 +127,147 @@ pub(crate) fn build_agent_executor(args: BuildLoopAgentArgs<'_>) -> AgentExecuto
             tools,
         })
     });
-    AgentExecutor::from_agent(loop_agent).with_middleware(middleware)
+    let retry = spec
+        .agents
+        .keys()
+        .map(|name| (name.clone(), spec.resolved_retry(name)))
+        .collect();
+    AgentExecutor::from_agent(loop_agent)
+        .with_middleware(middleware)
+        .with_retry(retry)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use orno_core::error::LlmError;
+    use orno_core::events::InMemorySink;
+    use orno_core::llm::{LlmRequest, LlmResponse, OrnoChatToolCall};
+    use orno_core::node::{AgentNodeRequest, NodeRequest};
+    use orno_core::pipeline::RetryPolicy;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    const PLAN_RETRY: RetryPolicy = RetryPolicy {
+        max_attempts: 2,
+        base_delay_ms: 100,
+        max_delay_ms: 1_000,
+    };
+    const LEAD_RETRY: RetryPolicy = RetryPolicy {
+        max_attempts: 5,
+        base_delay_ms: 200,
+        max_delay_ms: 4_000,
+    };
+
+    /// Replays one script per model and records the retry policy each call carried.
+    struct PerModelTransport {
+        scripts: Mutex<HashMap<String, VecDeque<LlmResponse>>>,
+        seen: Mutex<Vec<(String, RetryPolicy)>>,
+    }
+
+    #[async_trait]
+    impl LlmTransport for PerModelTransport {
+        async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+            let model = req.model.to_string();
+            self.seen.lock().unwrap().push((model.clone(), req.retry));
+            self.scripts
+                .lock()
+                .unwrap()
+                .get_mut(&model)
+                .and_then(VecDeque::pop_front)
+                .ok_or_else(|| LlmError::Rejected(format!("no reply left for `{model}`")))
+        }
+    }
+
+    fn retry_json(retry: RetryPolicy) -> Value {
+        json!({
+            "max_attempts": retry.max_attempts,
+            "base_delay_ms": retry.base_delay_ms,
+            "max_delay_ms": retry.max_delay_ms,
+        })
+    }
+
+    fn agent(model: &str, tools: &[&str], depth: u32) -> Value {
+        json!({
+            "model": model, "provider": "openai", "allowed_tools": tools,
+            "policy": {
+                "max_iterations": 3, "max_total_tokens": 1000, "max_tool_calls": 2,
+                "max_subagent_depth": depth, "allow_mutations": false, "allow_network": false,
+                "on_parse_error": "fail",
+            },
+        })
+    }
+
+    /// `lead` overrides the plan's retry and delegates to `helper`, which does not.
+    fn spec() -> PipelineSpec {
+        let mut lead = agent("lead-model", &["subagent.helper"], 1);
+        lead["retry"] = retry_json(LEAD_RETRY);
+        let plan = json!({
+            "budget": { "max_agent_calls": 2, "timeout_secs": 60 },
+            "retry": retry_json(PLAN_RETRY),
+            "agents": { "lead": lead, "helper": agent("helper-model", &[], 0) },
+        });
+        PipelineSpec::from_plan_value(plan, &[]).expect("plan is valid")
+    }
+
+    fn transport() -> Arc<PerModelTransport> {
+        let delegate = LlmResponse::tool_calls(vec![OrnoChatToolCall {
+            call_id: "c1".into(),
+            fn_name: "subagent_helper".into(),
+            fn_arguments: json!({"prompt": "go"}),
+        }]);
+        Arc::new(PerModelTransport {
+            scripts: Mutex::new(HashMap::from([
+                (
+                    "lead-model".to_string(),
+                    VecDeque::from([delegate, LlmResponse::text("lead done")]),
+                ),
+                (
+                    "helper-model".to_string(),
+                    VecDeque::from([
+                        LlmResponse::text("helper done"),
+                        LlmResponse::text("helper again"),
+                    ]),
+                ),
+            ])),
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[tokio::test]
+    async fn retry_agent_override_beats_the_plan_for_root_and_subagent_calls() {
+        let spec = spec();
+        let transport = transport();
+        let executor = build_agent_executor(BuildLoopAgentArgs {
+            transport: transport.clone(),
+            builtin_tools: Vec::new(),
+            spec: &spec,
+            sink: Arc::new(InMemorySink::new()),
+            redactor: Arc::new(Redactor::default()),
+            body_excerpt_max_bytes: 256,
+        });
+
+        for (name, node_id) in [("lead", "lead#1"), ("helper", "helper#1")] {
+            let call = AgentNodeRequest::for_call(name, "start".into(), &spec.agents[name], None)
+                .expect("no secrets to resolve");
+            executor
+                .execute("run_test", node_id, NodeRequest::Agent(Box::new(call)))
+                .await
+                .unwrap_or_else(|err| panic!("`{name}` runs: {err:?}"));
+        }
+
+        let seen = transport.seen.lock().unwrap().clone();
+        let expected = [
+            ("lead-model", LEAD_RETRY),
+            ("helper-model", PLAN_RETRY),
+            ("lead-model", LEAD_RETRY),
+            ("helper-model", PLAN_RETRY),
+        ]
+        .map(|(model, retry)| (model.to_string(), retry));
+        assert_eq!(seen, expected);
+    }
 }

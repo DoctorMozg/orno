@@ -476,6 +476,7 @@ pub(crate) mod tests {
     mod history_compaction;
     mod hooks;
     mod images;
+    mod llm_request_fields;
     mod output_schema;
     mod parse_retry;
     mod raw_blocks;

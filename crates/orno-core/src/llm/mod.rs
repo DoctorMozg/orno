@@ -162,6 +162,9 @@ pub struct LlmRequest {
     /// credentials never reach a tape and tape keys stay stable.
     #[serde(skip)]
     pub endpoint: Option<Arc<EndpointOverride>>,
+    /// Retries of a failed call. Skipped on the wire so tape keys stay stable.
+    #[serde(skip)]
+    pub retry: crate::pipeline::RetryPolicy,
 }
 
 impl LlmRequest {
@@ -185,6 +188,7 @@ impl LlmRequest {
             tools: Arc::new(Vec::new()),
             prompt_cache: None,
             endpoint: None,
+            retry: crate::pipeline::RetryPolicy::default(),
         }
     }
 
@@ -670,6 +674,26 @@ mod tests {
             !wire.contains("sk-live-1") && !wire.contains("proxy.example"),
             "{wire}"
         );
+    }
+
+    // Tapes key LLM calls by the serialized request, so the retry policy must stay off the wire.
+    #[test]
+    fn llm_request_retry_policy_leaves_the_wire_unchanged() {
+        let mut req = LlmRequest::from_prompt("anthropic", "claude-sonnet-4-6", "hi");
+        req.max_tokens = Some(64);
+        let before = serde_json::to_string(&req).expect("serializes");
+
+        req.retry = crate::pipeline::RetryPolicy {
+            max_attempts: 7,
+            base_delay_ms: 11,
+            max_delay_ms: 1_300,
+        };
+        let after = serde_json::to_string(&req).expect("serializes");
+
+        assert_eq!(after, before);
+        assert!(!after.contains("max_attempts"), "{after}");
+        let back: LlmRequest = serde_json::from_str(&after).expect("deserializes");
+        assert_eq!(back.retry, crate::pipeline::RetryPolicy::default());
     }
 
     #[test]

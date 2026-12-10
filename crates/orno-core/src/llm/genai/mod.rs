@@ -32,7 +32,7 @@ use crate::error::{AgentError, LlmError};
 use crate::llm::KNOWN_PROVIDERS;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::cache::CacheTtl;
-use crate::pipeline::AgentConfig;
+use crate::pipeline::{AgentConfig, RetryPolicy};
 
 use super::{
     EndpointOverride, LlmRequest, LlmResponse, LlmTransport, OrnoChatToolCall, PreparedCompletion,
@@ -42,7 +42,7 @@ pub use convert::provider_api_key_env;
 use convert::{
     build_client, build_override_client, check_tool_result_images, convert_reported_usage,
     convert_usage, is_transient_genai_error, map_genai_error, orno_msg_to_genai,
-    orno_tool_to_genai, raw_from_genai, reasoning_from_genai, request_headers,
+    orno_tool_to_genai, raw_from_genai, reasoning_from_genai, request_headers, retry_after,
 };
 use effort::EffortResolver;
 use routes::PreparedRoutes;
@@ -54,17 +54,6 @@ pub(crate) fn has_legacy_effort_suffix(provider: &str, model: &str) -> bool {
             || (provider == "anthropic" && model.ends_with("-None")))
 }
 
-/// How many *additional* attempts the transport will make after the
-/// initial call fails on a transient error. Each retry doubles the
-/// nominal delay, starting at [`RETRY_BASE_DELAY_MS`]. The total budget
-/// across all attempts is bounded so a 503-storm cannot block a node
-/// for longer than its declared `timeout:` would otherwise allow.
-const LLM_RETRY_MAX_ATTEMPTS: u32 = 3;
-/// Nominal backoff before the first retry. Doubled per attempt:
-/// 500 ms, 1 s, 2 s. Each delay `d` is jittered into `[d/2, d]` so
-/// parallel nodes hitting the same 429 do not retry in lockstep; the
-/// worst case stays at 3.5 s of wall-clock retry budget.
-const RETRY_BASE_DELAY_MS: u64 = 500;
 /// Ceiling on one `exec_chat` attempt. Reasoning models can think for
 /// minutes before the first byte, so this is generous; it exists to cut
 /// a connection that hangs forever, not to bound normal latency.
@@ -444,14 +433,6 @@ fn build_chat(req: &LlmRequest) -> ChatRequest {
     chat
 }
 
-/// Drive `exec_chat` with bounded exponential backoff on transient
-/// failures (HTTP 429/5xx, connect/timeout transport errors). Permanent
-/// errors (auth, model-not-found, payload problems) short-circuit on
-/// the first attempt — retrying a 401 only delays the inevitable and
-/// burns the operator's rate-limit budget. `exec_chat` consumes its
-/// `ChatRequest`, so a retry rebuilds it from `req` instead of every
-/// attempt paying for a clone up front. An attempt that exceeds
-/// [`LLM_REQUEST_TIMEOUT`] is not retried.
 fn chat_model(req: &LlmRequest) -> (&str, Option<ReasoningEffort>) {
     if req.effort.is_none() {
         legacy_effort(&req.provider, &req.model)
@@ -460,6 +441,13 @@ fn chat_model(req: &LlmRequest) -> (&str, Option<ReasoningEffort>) {
     }
 }
 
+/// Drive `exec_chat` under `req.retry`: transient failures (see
+/// [`is_transient_genai_error`]) are retried until `max_attempts` attempts
+/// have run, waiting [`retry_delay`] between them. Permanent errors (auth,
+/// model-not-found, payload problems) short-circuit on the first attempt.
+/// `exec_chat` consumes its `ChatRequest`, so a retry rebuilds it from `req`
+/// instead of every attempt paying for a clone up front. An attempt that
+/// exceeds [`LLM_REQUEST_TIMEOUT`] is not retried.
 async fn exec_chat_with_retry(
     client: &Client,
     req: &LlmRequest,
@@ -471,48 +459,60 @@ async fn exec_chat_with_retry(
     let target: ModelSpec = target.map_or_else(|| model.into(), Into::into);
     let legacy_options = legacy_effort.map(|effort| options.clone().with_reasoning_effort(effort));
     let options = legacy_options.as_ref().unwrap_or(options);
-    let mut attempt: u32 = 0;
+    let mut attempt: u32 = 1;
     loop {
         // genai can trace raw bodies and echo malformed values in adapter logs.
         // Scope the suppression to this SDK call and log safe metadata here.
         let call = client
             .exec_chat(target.clone(), build_chat(req), Some(options))
             .with_subscriber(Dispatch::none());
-        match within(LLM_REQUEST_TIMEOUT, call).await? {
+        let err = match within(LLM_REQUEST_TIMEOUT, call).await? {
             Ok(resp) => return Ok(resp),
-            Err(err) => {
-                let transient = is_transient_genai_error(&err);
-                if attempt < LLM_RETRY_MAX_ATTEMPTS && transient {
-                    let status = err.status().map(|status| status.as_u16());
-                    drop(err);
-                    let delay_ms = retry_delay_ms(attempt);
-                    tracing::warn!(
-                        llm.provider = %provider,
-                        llm.model = %model,
-                        attempt = attempt + 1,
-                        max_attempts = LLM_RETRY_MAX_ATTEMPTS,
-                        delay_ms,
-                        http.status_code = status,
-                        "LLM transient error; retrying after backoff",
-                    );
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                    attempt += 1;
-                    continue;
-                }
-                return Err(map_genai_error(provider, model, err));
-            },
+            Err(err) => err,
+        };
+        if attempt < req.retry.max_attempts && is_transient_genai_error(&err) {
+            let status = err.status().map(|status| status.as_u16());
+            let delay = retry_delay(&req.retry, attempt, retry_after(&err));
+            drop(err);
+            tracing::warn!(
+                llm.provider = %provider,
+                llm.model = %model,
+                attempt,
+                max_attempts = req.retry.max_attempts,
+                delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                http.status_code = status,
+                "LLM transient error; retrying after backoff",
+            );
+            tokio::time::sleep(delay).await;
+            attempt += 1;
+            continue;
         }
+        return Err(map_genai_error(provider, model, err));
     }
 }
 
-/// Backoff before retry number `attempt + 1`: the doubled base delay, jittered.
-fn retry_delay_ms(attempt: u32) -> u64 {
+/// Wait after failed attempt number `attempt` (1-based): the provider's
+/// `retry-after` when it sent one, else the base delay doubled per earlier
+/// retry and jittered. Either way at most `max_delay_ms`; the per-call and
+/// run timeouts cancel a wait that outlives them.
+fn retry_delay(policy: &RetryPolicy, attempt: u32, retry_after: Option<Duration>) -> Duration {
+    let cap = Duration::from_millis(policy.max_delay_ms);
+    if let Some(wait) = retry_after {
+        return wait.min(cap);
+    }
+    let doubling = 1u64
+        .checked_shl(attempt.saturating_sub(1))
+        .unwrap_or(u64::MAX);
+    let nominal = policy
+        .base_delay_ms
+        .saturating_mul(doubling)
+        .min(policy.max_delay_ms);
     #[expect(
         clippy::cast_possible_truncation,
         reason = "the low 64 random bits are the intended jitter source"
     )]
     let random = ulid::Ulid::generate().random() as u64;
-    jittered_delay_ms(RETRY_BASE_DELAY_MS.saturating_mul(1u64 << attempt), random)
+    Duration::from_millis(jittered_delay_ms(nominal, random))
 }
 
 /// Spread a nominal backoff `base_ms` over `[base_ms/2, base_ms]` using
@@ -1332,7 +1332,7 @@ mod cache_usage_tests {
         let unavailable = complete_openai_template(
             ResponseTemplate::new(503)
                 .set_body_json(json!({"error": {"message": RETRY_BODY_CANARY}})),
-            u64::from(LLM_RETRY_MAX_ATTEMPTS + 1),
+            u64::from(RetryPolicy::default().max_attempts),
         )
         .await
         .expect_err("503 responses exhaust the retry budget");
@@ -1384,7 +1384,7 @@ mod cache_usage_tests {
             .count();
         assert_eq!(
             retry_warnings,
-            usize::try_from(LLM_RETRY_MAX_ATTEMPTS).unwrap()
+            usize::try_from(RetryPolicy::default().max_attempts - 1).unwrap()
         );
         let canaries = [
             SUCCESS_CANARY,
@@ -2290,5 +2290,355 @@ mod reasoning_tests {
             server.received_requests().await.unwrap().is_empty(),
             "no request may reach the provider"
         );
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use crate::agent::loop_agent::tests::helpers;
+    use crate::agent::{Agent, LoopAgent};
+    use crate::events::InMemorySink;
+    use crate::pipeline::RetryPolicy;
+    use rstest::rstest;
+    use serde_json::{Value, json};
+    use std::time::Instant;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const ANTHROPIC_ROUTE: &str = "/v1/messages";
+    const OPENAI_ROUTE: &str = "/v1/chat/completions";
+    // Short delays so a retried test stays fast; the retry-after cases raise the ceiling.
+    const FAST: RetryPolicy = RetryPolicy {
+        max_attempts: 3,
+        base_delay_ms: 1,
+        max_delay_ms: 20,
+    };
+
+    fn transport(provider: &str) -> GenAiTransport {
+        let secrets = provider_api_key_env(provider)
+            .map(|key| (key.to_string(), "loopback-key".to_string()))
+            .into_iter()
+            .collect();
+        GenAiTransport::from_providers([provider], &secrets).unwrap()
+    }
+
+    fn endpoint(server: &MockServer) -> Option<Arc<EndpointOverride>> {
+        Some(Arc::new(EndpointOverride {
+            base_url: Some(format!("{}/v1", server.uri())),
+            headers: BTreeMap::new(),
+        }))
+    }
+
+    fn request(server: &MockServer, retry: RetryPolicy) -> LlmRequest {
+        let mut req = LlmRequest::from_prompt("anthropic", "claude-sonnet-4-6", "hi");
+        req.endpoint = endpoint(server);
+        req.retry = retry;
+        req
+    }
+
+    fn answer() -> Value {
+        json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude",
+            "content": [{"type": "text", "text": "hello"}], "stop_reason": "end_turn",
+            "usage": {"input_tokens": 5, "output_tokens": 2},
+        })
+    }
+
+    fn anthropic_error(error_type: &str) -> Value {
+        json!({"type": "error", "error": {"type": error_type, "message": "try later"}})
+    }
+
+    /// `reply` for the first `failures` requests, then a good answer.
+    async fn mount_then_answer(server: &MockServer, reply: ResponseTemplate, failures: u64) {
+        Mock::given(method("POST"))
+            .and(path(ANTHROPIC_ROUTE))
+            .respond_with(reply)
+            .up_to_n_times(failures)
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(ANTHROPIC_ROUTE))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer()))
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_always(server: &MockServer, reply: ResponseTemplate) {
+        Mock::given(method("POST"))
+            .and(path(ANTHROPIC_ROUTE))
+            .respond_with(reply)
+            .mount(server)
+            .await;
+    }
+
+    async fn requests(server: &MockServer) -> usize {
+        server.received_requests().await.unwrap().len()
+    }
+
+    #[rstest]
+    #[case::overloaded_529(529, anthropic_error("overloaded_error"))]
+    #[case::conflict_409(409, anthropic_error("invalid_request_error"))]
+    #[case::request_timeout_408(408, anthropic_error("timeout_error"))]
+    #[case::too_early_425(425, anthropic_error("api_error"))]
+    #[case::rate_limited_429(429, anthropic_error("rate_limit_error"))]
+    #[case::rate_limited_429_with_another_error_code(
+        429,
+        rate_limit_with_error_code("concurrency_limit")
+    )]
+    #[case::internal_error_500(500, anthropic_error("api_error"))]
+    #[case::unavailable_503(503, anthropic_error("api_error"))]
+    #[tokio::test]
+    async fn retry_transient_status_then_success_takes_two_requests(
+        #[case] status: u16,
+        #[case] body: Value,
+    ) {
+        let server = MockServer::start().await;
+        let failure = ResponseTemplate::new(status).set_body_json(body);
+        mount_then_answer(&server, failure, 1).await;
+
+        let response = transport("anthropic")
+            .complete(request(&server, FAST))
+            .await
+            .unwrap_or_else(|err| panic!("a {status} must be retried into the answer: {err:?}"));
+
+        assert_eq!(response.content, "hello");
+        assert_eq!(requests(&server).await, 2);
+    }
+
+    /// Only `enforced_spend_limit_reached` stops a 429 from being retried.
+    fn rate_limit_with_error_code(code: &str) -> Value {
+        json!({"type": "error", "error": {
+            "type": "rate_limit_error", "message": "slow down", "error_code": code,
+        }})
+    }
+
+    /// The HTTP status the error stands for, when its variant carries one.
+    fn status_of(err: &LlmError) -> Option<u16> {
+        match err {
+            LlmError::ApiError { status, .. } => Some(*status),
+            LlmError::AuthFailed { .. } => Some(401),
+            LlmError::RateLimited { .. } => Some(429),
+            _ => None,
+        }
+    }
+
+    fn spend_limit_nested() -> Value {
+        json!({"type": "error", "error": {
+            "type": "rate_limit_error",
+            "message": "You have reached your specified workspace API usage limits.",
+            "error_code": "enforced_spend_limit_reached",
+        }})
+    }
+
+    fn spend_limit_top_level() -> Value {
+        json!({
+            "error_code": "enforced_spend_limit_reached",
+            "error": {"type": "rate_limit_error", "message": "Spend limit reached."},
+        })
+    }
+
+    // `None` leaves the error kind of a spend-limit 429 to the implementation.
+    #[rstest]
+    #[case::server_error_with_x_should_retry_false(
+        ResponseTemplate::new(500)
+            .insert_header("x-should-retry", "false")
+            .set_body_json(anthropic_error("api_error")),
+        Some(500)
+    )]
+    #[case::spend_limit_429_nested_error_code(
+        ResponseTemplate::new(429).set_body_json(spend_limit_nested()),
+        None
+    )]
+    #[case::spend_limit_429_top_level_error_code(
+        ResponseTemplate::new(429).set_body_json(spend_limit_top_level()),
+        None
+    )]
+    #[case::bad_request_400(
+        ResponseTemplate::new(400).set_body_json(anthropic_error("invalid_request_error")),
+        Some(400)
+    )]
+    #[case::unauthorized_401(
+        ResponseTemplate::new(401).set_body_json(anthropic_error("authentication_error")),
+        Some(401)
+    )]
+    #[tokio::test]
+    async fn retry_is_skipped_for_a_non_retryable_response(
+        #[case] reply: ResponseTemplate,
+        #[case] expected_status: Option<u16>,
+    ) {
+        let server = MockServer::start().await;
+        mount_always(&server, reply).await;
+
+        let err = transport("anthropic")
+            .complete(request(&server, FAST))
+            .await
+            .expect_err("the only attempt fails");
+
+        if expected_status.is_some() {
+            assert_eq!(status_of(&err), expected_status, "{err:?}");
+        }
+        assert_eq!(requests(&server).await, 1);
+    }
+
+    #[rstest]
+    #[case::single_attempt(1)]
+    #[case::three_attempts_include_the_first(3)]
+    #[tokio::test]
+    async fn retry_max_attempts_bounds_the_total_requests(#[case] max_attempts: u32) {
+        let server = MockServer::start().await;
+        mount_always(
+            &server,
+            ResponseTemplate::new(503).set_body_json(anthropic_error("api_error")),
+        )
+        .await;
+        let policy = RetryPolicy {
+            max_attempts,
+            ..FAST
+        };
+
+        let err = transport("anthropic")
+            .complete(request(&server, policy))
+            .await
+            .expect_err("every attempt fails");
+
+        assert!(
+            matches!(err, LlmError::ApiError { status: 503, .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            requests(&server).await,
+            usize::try_from(max_attempts).unwrap()
+        );
+    }
+
+    /// An HTTP-date `secs` seconds from now, in the IMF-fixdate form servers send.
+    fn http_date_in(secs: i64) -> String {
+        let at = time::OffsetDateTime::now_utc() + time::Duration::seconds(secs);
+        let weekday = at.weekday().to_string();
+        let month = at.month().to_string();
+        format!(
+            "{}, {:02} {} {} {:02}:{:02}:{:02} GMT",
+            &weekday[..3],
+            at.day(),
+            &month[..3],
+            at.year(),
+            at.hour(),
+            at.minute(),
+            at.second(),
+        )
+    }
+
+    // The backoff alone would wait at most 20 ms; only the header explains a full second.
+    #[rstest]
+    #[case::delta_seconds("1".to_string())]
+    #[case::http_date(http_date_in(3))]
+    #[tokio::test]
+    async fn retry_after_header_delays_the_next_attempt(#[case] retry_after: String) {
+        let server = MockServer::start().await;
+        let failure = ResponseTemplate::new(503)
+            .insert_header("retry-after", retry_after.as_str())
+            .set_body_json(anthropic_error("api_error"));
+        mount_then_answer(&server, failure, 1).await;
+        let policy = RetryPolicy {
+            max_delay_ms: 5_000,
+            ..FAST
+        };
+
+        let started = Instant::now();
+        let response = transport("anthropic")
+            .complete(request(&server, policy))
+            .await
+            .expect("the retry reaches the answer");
+
+        assert_eq!(response.content, "hello");
+        assert_eq!(requests(&server).await, 2);
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "retry-after `{retry_after}` was not honored: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_after_is_capped_by_max_delay_ms() {
+        let server = MockServer::start().await;
+        let failure = ResponseTemplate::new(503)
+            .insert_header("retry-after", "60")
+            .set_body_json(anthropic_error("api_error"));
+        mount_then_answer(&server, failure, 1).await;
+        let policy = RetryPolicy {
+            max_delay_ms: 50,
+            ..FAST
+        };
+
+        let transport = transport("anthropic");
+        let call = transport.complete(request(&server, policy));
+        let outcome = tokio::time::timeout(Duration::from_secs(10), call).await;
+
+        let response = outcome
+            .expect("a 60 s retry-after must be cut to max_delay_ms")
+            .expect("the retry reaches the answer");
+        assert_eq!(response.content, "hello");
+    }
+
+    fn openai_answer() -> Value {
+        json!({
+            "model": "gpt-4o",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "hello"},
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+        })
+    }
+
+    /// Runs one agent turn against an `OpenAI`-dialect mock and returns the body it sent.
+    /// `gpt-4o` keeps the cap under the `max_tokens` key.
+    async fn sent_turn_body(max_output_tokens: Option<u32>, max_total_tokens: u64) -> Value {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(OPENAI_ROUTE))
+            .respond_with(ResponseTemplate::new(200).set_body_json(openai_answer()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let agent =
+            LoopAgent::with_defaults(Arc::new(transport("openai")), Arc::new(InMemorySink::new()));
+        let mut req = helpers::request();
+        req.model = Arc::from("gpt-4o");
+        req.endpoint = endpoint(&server);
+        req.policy.max_total_tokens = max_total_tokens;
+        req.policy.max_output_tokens = max_output_tokens;
+
+        let out = agent
+            .run("run_test", "n", req)
+            .await
+            .result
+            .expect("the mock answers");
+        assert_eq!(out.content, "hello");
+        let seen = server.received_requests().await.unwrap();
+        serde_json::from_slice(&seen[0].body).unwrap()
+    }
+
+    #[rstest]
+    #[case::max_output_tokens_is_the_smallest_bound(Some(321), 4_000_000, Some(321))]
+    #[case::unset_with_a_large_budget_sends_no_cap(None, 4_000_000, None)]
+    #[case::small_budget_below_max_output_tokens(Some(5_000), 1_000, Some(1_000))]
+    #[tokio::test]
+    async fn completion_cap_reaches_the_wire_as_max_tokens(
+        #[case] max_output_tokens: Option<u32>,
+        #[case] max_total_tokens: u64,
+        #[case] expected: Option<u64>,
+    ) {
+        let body = sent_turn_body(max_output_tokens, max_total_tokens).await;
+
+        assert_eq!(
+            body.get("max_tokens").and_then(Value::as_u64),
+            expected,
+            "{body}"
+        );
+        assert!(body.get("max_completion_tokens").is_none(), "{body}");
     }
 }

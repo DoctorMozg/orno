@@ -106,6 +106,37 @@ async fn truncate_drops_the_oldest_turn_and_reports_it() {
     );
 }
 
+// The summary call is built apart from the turn requests; it must keep the agent's retry policy.
+#[tokio::test]
+async fn summarize_retry_policy_reaches_the_summary_request() {
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_turn("c1"),
+        tool_turn("c2"),
+        summary("read c1, nothing found"),
+        summary("done"),
+    ]));
+    let mut req = capped_request(OnHistoryOverflow::Summarize, 2);
+    req.retry = super::llm_request_fields::CUSTOM_RETRY;
+
+    let out = agent(transport.clone(), Arc::new(InMemorySink::new()))
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("loop must complete");
+
+    assert_eq!(out.content, "done");
+    assert!(
+        transport.systems_seen()[2]
+            .as_deref()
+            .is_some_and(|s| s.contains("compress")),
+        "the third call must be the summary"
+    );
+    assert_eq!(
+        transport.retry_seen(),
+        [super::llm_request_fields::CUSTOM_RETRY; 4]
+    );
+}
+
 #[tokio::test]
 async fn summarize_replaces_the_oldest_turn_with_a_summary() {
     let sink = Arc::new(InMemorySink::new());

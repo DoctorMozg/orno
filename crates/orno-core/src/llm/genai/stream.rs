@@ -3,7 +3,6 @@
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use futures_core::Stream;
 use genai::chat::{
@@ -14,10 +13,11 @@ use serde_json::{Map, Value};
 use tracing::Dispatch;
 use tracing::instrument::WithSubscriber;
 
-use super::convert::{is_transient_genai_error, map_genai_error};
+use super::convert::{
+    is_spend_limit, is_transient_genai_error, is_transient_status, map_genai_error, retry_after,
+};
 use super::{
-    LLM_REQUEST_TIMEOUT, LLM_RETRY_MAX_ATTEMPTS, build_chat, chat_model,
-    chat_response_to_llm_response, retry_delay_ms, within,
+    LLM_REQUEST_TIMEOUT, build_chat, chat_model, chat_response_to_llm_response, retry_delay, within,
 };
 use crate::error::LlmError;
 use crate::llm::{LlmRequest, LlmResponse, StreamDelta, StreamObserver};
@@ -48,7 +48,7 @@ pub(super) async fn exec_chat_stream_with_retry(
     if let Some(effort) = legacy_effort {
         options = options.with_reasoning_effort(effort);
     }
-    let mut attempt: u32 = 0;
+    let mut attempt: u32 = 1;
     loop {
         let mut forwarded = false;
         let call = stream_once(client, req, &options, observer, &mut forwarded);
@@ -64,20 +64,20 @@ pub(super) async fn exec_chat_stream_with_retry(
                 llm.model = %model,
                 "LLM stream failed after delivering output; not retrying",
             );
-        } else if attempt < LLM_RETRY_MAX_ATTEMPTS && is_transient(&err) {
+        } else if attempt < req.retry.max_attempts && is_transient(&err) {
             let status = err.status().map(|status| status.as_u16());
+            let delay = retry_delay(&req.retry, attempt, retry_after(&err));
             drop(err);
-            let delay_ms = retry_delay_ms(attempt);
             tracing::warn!(
                 llm.provider = %provider,
                 llm.model = %model,
-                attempt = attempt + 1,
-                max_attempts = LLM_RETRY_MAX_ATTEMPTS,
-                delay_ms,
+                attempt,
+                max_attempts = req.retry.max_attempts,
+                delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
                 http.status_code = status,
                 "LLM stream transient error; retrying after backoff",
             );
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            tokio::time::sleep(delay).await;
             attempt += 1;
             continue;
         }
@@ -237,20 +237,15 @@ fn unbox_stream_error(err: genai::Error) -> genai::Error {
     }
 }
 
+/// An in-band error event is classified by the status it stands for; it
+/// has no headers, so only its body can veto a retry.
 fn is_transient(err: &genai::Error) -> bool {
     match err {
-        genai::Error::HttpError { status, .. } => is_transient_status(status.as_u16()),
-        genai::Error::ChatResponse { body, .. } => {
-            error_event_status(body).is_some_and(is_transient_status)
-        },
+        genai::Error::ChatResponse { body, .. } => error_event_status(body).is_some_and(|status| {
+            is_transient_status(status) && !(status == 429 && is_spend_limit(body))
+        }),
         other => is_transient_genai_error(other),
     }
-}
-
-/// Retry policy for an HTTP-equivalent status. Unlike the shared classifier,
-/// any 5xx counts, Anthropic's 529 "overloaded" included.
-fn is_transient_status(status: u16) -> bool {
-    matches!(status, 408 | 425 | 429 | 500..=599)
 }
 
 /// HTTP status an error event stands for. Reads Anthropic's whole frame and
@@ -995,10 +990,10 @@ mod tests {
         server.verify().await;
     }
 
-    // Same status mapping as `complete`; 4 requests are the first try plus 3 retries.
+    // Same status mapping as `complete`; the default policy makes 3 attempts in all.
     #[rstest]
     #[case::bad_request_400(400, "invalid_request_error", 1)]
-    #[case::unavailable_503_until_retries_run_out(503, "api_error", 4)]
+    #[case::unavailable_503_until_retries_run_out(503, "api_error", 3)]
     #[tokio::test]
     async fn a_status_error_is_returned_after_the_expected_attempts(
         #[case] status: u16,
@@ -1074,7 +1069,7 @@ mod tests {
         server.verify().await;
     }
 
-    // 4 requests are the first try plus 3 retries, as for an HTTP 429.
+    // The default policy makes 3 attempts in all, as for an HTTP 429.
     #[rstest]
     #[case::anthropic(
         "anthropic",
@@ -1102,7 +1097,7 @@ mod tests {
         #[case] body: String,
     ) {
         let server = MockServer::start().await;
-        mount_stream_at(&server, route, body, None, 4).await;
+        mount_stream_at(&server, route, body, None, 3).await;
 
         let (result, texts) = stream_with(&server, provider, model).await;
 
@@ -1448,7 +1443,7 @@ mod tests {
         #[case(404, false)]
         #[case(413, false)]
         #[case(407, false)]
-        #[case(409, false)]
+        #[case(409, true)]
         #[case(499, false)]
         #[case(600, false)]
         fn is_transient_status_matches_the_retry_policy(
@@ -1565,6 +1560,146 @@ mod tests {
 
             assert!(sink.take_body().is_some());
             assert!(sink.take_body().is_none());
+        }
+    }
+
+    mod retry_policy {
+        use super::*;
+        use crate::pipeline::RetryPolicy;
+
+        const FAST: RetryPolicy = RetryPolicy {
+            max_attempts: 3,
+            base_delay_ms: 1,
+            max_delay_ms: 20,
+        };
+
+        async fn stream_with_policy(
+            server: &MockServer,
+            retry: RetryPolicy,
+        ) -> (Result<LlmResponse, LlmError>, Vec<String>) {
+            let observer = RecordingObserver::default();
+            let mut req = request(server);
+            req.retry = retry;
+            let result = transport().stream(req, &observer).await;
+            (result, observer.texts())
+        }
+
+        async fn mount_reply(server: &MockServer, reply: ResponseTemplate, limit: Option<u64>) {
+            let mut mock = Mock::given(method("POST"))
+                .and(path(ANTHROPIC_ROUTE))
+                .respond_with(reply);
+            if let Some(limit) = limit {
+                mock = mock.up_to_n_times(limit);
+            }
+            mock.mount(server).await;
+        }
+
+        fn error_reply(status: u16, error_type: &str) -> ResponseTemplate {
+            ResponseTemplate::new(status).set_body_json(
+                json!({"type": "error", "error": {"type": error_type, "message": "try later"}}),
+            )
+        }
+
+        async fn requests(server: &MockServer) -> usize {
+            server.received_requests().await.unwrap().len()
+        }
+
+        #[rstest]
+        #[case::overloaded_529(529, "overloaded_error")]
+        #[case::conflict_409(409, "invalid_request_error")]
+        #[tokio::test]
+        async fn stream_retry_after_a_transient_status_succeeds_on_the_second_request(
+            #[case] status: u16,
+            #[case] error_type: &str,
+        ) {
+            let server = MockServer::start().await;
+            mount_reply(&server, error_reply(status, error_type), Some(1)).await;
+            mount_reply(&server, sse_reply(hello_stream()), None).await;
+
+            let (result, texts) = stream_with_policy(&server, FAST).await;
+
+            let response =
+                result.unwrap_or_else(|err| panic!("a {status} must be retried: {err:?}"));
+            assert_eq!(response.content, "Goodbye");
+            assert_eq!(texts, ["Good", "bye"]);
+            assert_eq!(requests(&server).await, 2);
+        }
+
+        #[tokio::test]
+        async fn stream_retry_is_skipped_when_x_should_retry_is_false() {
+            let server = MockServer::start().await;
+            let reply = error_reply(500, "api_error").insert_header("x-should-retry", "false");
+            mount_reply(&server, reply, None).await;
+
+            let (result, texts) = stream_with_policy(&server, FAST).await;
+
+            let err = result.expect_err("the provider said not to retry");
+            assert!(
+                matches!(err, LlmError::ApiError { status: 500, .. }),
+                "{err:?}"
+            );
+            assert!(texts.is_empty(), "{texts:?}");
+            assert_eq!(requests(&server).await, 1);
+        }
+
+        #[tokio::test]
+        async fn stream_retry_after_header_delays_the_next_attempt() {
+            let server = MockServer::start().await;
+            let reply = error_reply(503, "api_error").insert_header("retry-after", "1");
+            mount_reply(&server, reply, Some(1)).await;
+            mount_reply(&server, sse_reply(hello_stream()), None).await;
+            let policy = RetryPolicy {
+                max_delay_ms: 5_000,
+                ..FAST
+            };
+
+            let started = std::time::Instant::now();
+            let (result, _) = stream_with_policy(&server, policy).await;
+
+            assert_eq!(result.expect("the retry streams").content, "Goodbye");
+            assert_eq!(requests(&server).await, 2);
+            assert!(
+                started.elapsed() >= std::time::Duration::from_secs(1),
+                "retry-after was not honored: {:?}",
+                started.elapsed()
+            );
+        }
+
+        #[tokio::test]
+        async fn stream_retry_is_skipped_for_a_spend_limit_429() {
+            let server = MockServer::start().await;
+            let body = json!({"type": "error", "error": {
+                "type": "rate_limit_error",
+                "message": "You have reached your specified workspace API usage limits.",
+                "error_code": "enforced_spend_limit_reached",
+            }});
+            mount_reply(
+                &server,
+                ResponseTemplate::new(429).set_body_json(body),
+                None,
+            )
+            .await;
+
+            let (result, texts) = stream_with_policy(&server, FAST).await;
+
+            result.expect_err("a spend limit does not lift on retry");
+            assert!(texts.is_empty(), "{texts:?}");
+            assert_eq!(requests(&server).await, 1);
+        }
+
+        #[tokio::test]
+        async fn stream_retry_max_attempts_one_sends_a_single_request() {
+            let server = MockServer::start().await;
+            mount_reply(&server, error_reply(529, "overloaded_error"), None).await;
+            let policy = RetryPolicy {
+                max_attempts: 1,
+                ..FAST
+            };
+
+            let (result, _) = stream_with_policy(&server, policy).await;
+
+            result.expect_err("the only attempt fails");
+            assert_eq!(requests(&server).await, 1);
         }
     }
 }

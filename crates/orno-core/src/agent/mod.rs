@@ -24,7 +24,7 @@ use crate::llm::{
     Effort, EffortResolution, EndpointOverride, OrnoChatMessage, StreamObserver, Usage,
 };
 use crate::middleware::ResolvedMiddleware;
-use crate::pipeline::schema::{AgentPolicy, Price, Root};
+use crate::pipeline::schema::{AgentPolicy, Price, RetryPolicy, Root};
 
 pub use budget::BudgetScope;
 pub use cancel::{CancelHandle, CancelSignal, cancel_pair};
@@ -110,6 +110,10 @@ pub struct AgentRequest {
     /// credentials, so it is never serialized.
     #[serde(skip)]
     pub endpoint: Option<Arc<EndpointOverride>>,
+    /// Effective retry policy of this agent's LLM calls, resolved by the caller.
+    /// Runtime configuration, so never serialized: request hashes stay stable.
+    #[serde(skip)]
+    pub retry: RetryPolicy,
     /// Model price; `None` leaves this agent's calls without a cost.
     #[serde(default)]
     pub price: Option<Price>,
@@ -142,6 +146,7 @@ impl std::fmt::Debug for AgentRequest {
             .field("ancestor_roots", &self.ancestor_roots)
             .field("output_schema", &self.output_schema)
             .field("endpoint", &self.endpoint)
+            .field("retry", &self.retry)
             .field("price", &self.price)
             .field("cancel", &self.cancel)
             .field("stream", &self.stream.is_some())
@@ -254,6 +259,22 @@ mod tests {
             state: None,
             json: None,
         }
+    }
+
+    #[test]
+    fn agent_request_retry_policy_leaves_the_wire_unchanged() {
+        let mut req = crate::agent::loop_agent::tests::helpers::request();
+        let before = serde_json::to_value(&req).expect("serializes");
+
+        req.retry = crate::pipeline::RetryPolicy {
+            max_attempts: 7,
+            base_delay_ms: 11,
+            max_delay_ms: 1_300,
+        };
+        let after = serde_json::to_value(&req).expect("serializes");
+
+        assert_eq!(after, before);
+        assert!(after.get("retry").is_none(), "{after}");
     }
 
     #[test]
