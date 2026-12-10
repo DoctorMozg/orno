@@ -14,13 +14,15 @@ use tracing::Dispatch;
 use tracing::instrument::WithSubscriber;
 
 use super::convert::{
-    is_spend_limit, is_transient_genai_error, is_transient_status, map_genai_error, retry_after,
+    is_spend_limit, is_transient_genai_error, is_transient_status, map_genai_error_redacted,
+    retry_after,
 };
 use super::{
     LLM_REQUEST_TIMEOUT, build_chat, chat_model, chat_response_to_llm_response, retry_delay,
     retry_wait_reaches_deadline, within,
 };
 use crate::error::LlmError;
+use crate::events::Redactor;
 use crate::llm::{LlmRequest, LlmResponse, StreamDelta, StreamObserver};
 
 /// Ollama reports usage as top-level fields of its final `done` line.
@@ -37,6 +39,7 @@ pub(super) async fn exec_chat_stream_with_retry(
     req: &LlmRequest,
     options: ChatOptions,
     observer: &dyn StreamObserver,
+    redactor: &Redactor,
 ) -> Result<LlmResponse, LlmError> {
     let provider = req.provider.as_ref();
     let (model, legacy_effort) = chat_model(req);
@@ -69,7 +72,7 @@ pub(super) async fn exec_chat_stream_with_retry(
             let status = err.status().map(|status| status.as_u16());
             let delay = retry_delay(&req.retry, attempt, retry_after(&err));
             if retry_wait_reaches_deadline(req, delay, status) {
-                return Err(map_stream_error(provider, model, err));
+                return Err(map_stream_error(provider, model, err, redactor));
             }
             drop(err);
             tracing::warn!(
@@ -85,7 +88,7 @@ pub(super) async fn exec_chat_stream_with_retry(
             attempt += 1;
             continue;
         }
-        return Err(map_stream_error(provider, model, err));
+        return Err(map_stream_error(provider, model, err, redactor));
     }
 }
 
@@ -297,15 +300,19 @@ fn status_for_error_name(name: &str) -> Option<u16> {
     Some(status)
 }
 
-fn map_stream_error(provider: &str, model: &str, err: genai::Error) -> LlmError {
-    match err {
+fn map_stream_error(
+    provider: &str,
+    model: &str,
+    err: genai::Error,
+    redactor: &Redactor,
+) -> LlmError {
+    let err = match err {
         // Events map like their HTTP status, so a script sees the kind `complete` gives, except
         // quota (402 here, never retried; 429 there) and `slow_down` (429 here; OpenAI sends 503).
-        genai::Error::ChatResponse { body, .. } => {
-            map_genai_error(provider, model, error_event_as_http(body))
-        },
-        other => map_genai_error(provider, model, other),
-    }
+        genai::Error::ChatResponse { body, .. } => error_event_as_http(body),
+        other => other,
+    };
+    map_genai_error_redacted(provider, model, err, redactor)
 }
 
 /// The HTTP error an in-band error event stands for, so the shared mapper
@@ -1463,6 +1470,7 @@ mod tests {
                 "anthropic",
                 MODEL,
                 event_error(Value::String("upstream exploded".into())),
+                &crate::events::Redactor::default(),
             );
 
             assert!(
@@ -1495,7 +1503,12 @@ mod tests {
         ) {
             let (_, frame) = error_frame(error_type, message);
 
-            let err = map_stream_error("anthropic", MODEL, event_error(frame));
+            let err = map_stream_error(
+                "anthropic",
+                MODEL,
+                event_error(frame),
+                &crate::events::Redactor::default(),
+            );
 
             assert_eq!(format!("{err:?}"), format!("{expected:?}"));
         }
@@ -1810,6 +1823,47 @@ mod tests {
             );
             assert_eq!(texts, ["Good", "bye"]);
             assert_eq!(requests(&server).await, 2);
+        }
+    }
+
+    mod without_top_level_marker {
+        use super::*;
+        use crate::llm::GenAiTransportOptions;
+
+        #[tokio::test]
+        async fn stream_without_top_level_cache_marker_keeps_the_explicit_breakpoints() {
+            let server = MockServer::start().await;
+            mount_stream(&server, hello_stream(), 1).await;
+            let secrets =
+                BTreeMap::from([("ANTHROPIC_API_KEY".to_string(), "loopback-key".to_string())]);
+            let options = GenAiTransportOptions {
+                top_level_cache_marker: false,
+                ..GenAiTransportOptions::default()
+            };
+            let transport =
+                GenAiTransport::from_providers_with_options(["anthropic"], &secrets, options)
+                    .unwrap();
+            let mut req = request(&server);
+            cached_agent(&mut req);
+
+            transport
+                .stream(req, &RecordingObserver::default())
+                .await
+                .expect("the mock streams a full message");
+
+            let body = body_without_stream(&completion_request(&server).await);
+            let expected = json!({"type": "ephemeral"});
+            assert_eq!(
+                body.pointer("/system/0/cache_control"),
+                Some(&expected),
+                "{body}"
+            );
+            assert_eq!(
+                body.pointer("/tools/1/cache_control"),
+                Some(&expected),
+                "{body}"
+            );
+            assert!(body.get("cache_control").is_none(), "{body}");
         }
     }
 }

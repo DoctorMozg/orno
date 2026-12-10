@@ -10,6 +10,7 @@ mod convert;
 mod effort;
 #[cfg(test)]
 mod effort_tests;
+mod options;
 mod routes;
 mod stream;
 
@@ -41,10 +42,11 @@ use super::{
 pub use convert::provider_api_key_env;
 use convert::{
     build_client, build_override_client, check_tool_result_images, convert_reported_usage,
-    convert_usage, is_transient_genai_error, map_genai_error, orno_msg_to_genai,
+    convert_usage, is_transient_genai_error, map_genai_error_redacted, orno_msg_to_genai,
     orno_tool_to_genai, raw_from_genai, reasoning_from_genai, request_headers, retry_after,
 };
 use effort::EffortResolver;
+pub use options::GenAiTransportOptions;
 use routes::PreparedRoutes;
 
 pub(crate) fn has_legacy_effort_suffix(provider: &str, model: &str) -> bool {
@@ -70,6 +72,9 @@ pub struct GenAiTransport {
     /// Kept to build override clients on first use; holds credentials, so
     /// `Debug` never prints it.
     secrets: BTreeMap<String, String>,
+    /// Scrubs `secrets` from provider error text, which may echo a key or header.
+    redactor: crate::events::Redactor,
+    options: GenAiTransportOptions,
     overridden: Mutex<HashMap<ClientKey, Arc<Client>>>,
     effort: EffortResolver,
 }
@@ -109,7 +114,8 @@ impl GenAiTransport {
         )
     }
 
-    /// Build the default client for each selected provider.
+    /// Build the default client for each selected provider, with
+    /// [`GenAiTransportOptions::default`].
     ///
     /// # Errors
     ///
@@ -118,18 +124,39 @@ impl GenAiTransport {
         providers: impl IntoIterator<Item = &'a str>,
         secrets: &BTreeMap<String, String>,
     ) -> Result<Self, LlmError> {
+        Self::from_providers_with_options(providers, secrets, GenAiTransportOptions::default())
+    }
+
+    /// Build the default client for each selected provider under the
+    /// embedder's `options`. Without the env-key fallback a provider whose key
+    /// is missing from `secrets` still builds, since its agents may all use a
+    /// `base_url`; its default-endpoint requests then fail with `ConfigError`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a provider is unknown or its client cannot be configured.
+    pub fn from_providers_with_options<'a>(
+        providers: impl IntoIterator<Item = &'a str>,
+        secrets: &BTreeMap<String, String>,
+        options: GenAiTransportOptions,
+    ) -> Result<Self, LlmError> {
         let mut clients: HashMap<String, Arc<Client>> = HashMap::new();
         for provider in providers {
             if clients.contains_key(provider) {
                 continue;
             }
-            let client = build_client(provider, secrets)?;
+            let client = build_client(provider, secrets, options.env_key_fallback)?;
             clients.insert(provider.to_owned(), Arc::new(client));
+        }
+        if !options.env_key_fallback {
+            tracing::debug!("LLM provider keys come from the secrets map only");
         }
         Ok(Self {
             clients,
             protected_client: routes::redirect_free_client()?,
             secrets: secrets.clone(),
+            redactor: crate::events::Redactor::new(secrets),
+            options,
             overridden: Mutex::new(HashMap::new()),
             effort: EffortResolver::default(),
         })
@@ -140,6 +167,7 @@ impl GenAiTransport {
     fn client_for(&self, req: &LlmRequest) -> Result<Arc<Client>, LlmError> {
         let base_url = req.endpoint.as_deref().and_then(|e| e.base_url.as_deref());
         let Some(base_url) = base_url else {
+            self.require_mapped_key(&req.provider)?;
             return self.clients.get(&*req.provider).cloned().ok_or_else(|| {
                 LlmError::ConfigError(format!(
                     "provider `{}` was not registered at transport construction — known: {}",
@@ -160,6 +188,7 @@ impl GenAiTransport {
             &req.provider,
             base_url,
             &self.secrets,
+            self.options.env_key_fallback,
         )?);
         tracing::debug!(
             llm.provider = %req.provider,
@@ -167,6 +196,24 @@ impl GenAiTransport {
         );
         cache.insert(key, Arc::clone(&client));
         Ok(client)
+    }
+
+    /// Without the env fallback, a keyed provider's default endpoint can only
+    /// use a key from the secrets map, so a missing one fails before any request.
+    fn require_mapped_key(&self, provider: &str) -> Result<(), LlmError> {
+        if self.options.env_key_fallback {
+            return Ok(());
+        }
+        match provider_api_key_env(provider) {
+            Some(env) if !self.secrets.contains_key(env) => {
+                tracing::debug!(llm.provider = %provider, "provider key missing from the secrets map");
+                Err(LlmError::ConfigError(format!(
+                    "no API key for provider `{provider}`: `{env}` is not in the secrets map, \
+                     and this transport does not read keys from the environment"
+                )))
+            },
+            _ => Ok(()),
+        }
     }
 }
 
@@ -183,7 +230,7 @@ impl LlmTransport for GenAiTransport {
         check_tool_result_images(&req)?;
         let client = self.client_for(&req)?;
         let options = self.chat_options(&client, &req, None).await;
-        send_chat(&client, req, options, None).await
+        send_chat(&client, req, options, None, &self.redactor).await
     }
 
     // Privacy-protected calls go through `prepare_protected` and never stream.
@@ -202,7 +249,7 @@ impl LlmTransport for GenAiTransport {
         check_tool_result_images(&req)?;
         let client = self.client_for(&req)?;
         let options = self.chat_options(&client, &req, None).await;
-        stream::exec_chat_stream_with_retry(&client, &req, options, observer).await
+        stream::exec_chat_stream_with_retry(&client, &req, options, observer, &self.redactor).await
     }
 
     async fn prepare_protected(
@@ -222,6 +269,7 @@ impl LlmTransport for GenAiTransport {
             req,
             options,
             Some(prepared.completion),
+            &self.redactor,
         )))
     }
 
@@ -255,10 +303,11 @@ async fn send_chat(
     req: LlmRequest,
     options: ChatOptions,
     target: Option<ServiceTarget>,
+    redactor: &crate::events::Redactor,
 ) -> Result<LlmResponse, LlmError> {
     // The adapter can normalize explicit zero and omission to the same value.
     let options = options.with_capture_raw_body(true);
-    let response = exec_chat_with_retry(client, &req, &options, target).await?;
+    let response = exec_chat_with_retry(client, &req, &options, target, redactor).await?;
     chat_response_to_llm_response(response, &req)
 }
 
@@ -293,7 +342,7 @@ impl GenAiTransport {
                 }
             })
             .await;
-        with_prompt_cache(req, options)
+        with_prompt_cache(req, options, self.options.top_level_cache_marker)
     }
 }
 
@@ -302,10 +351,21 @@ impl GenAiTransport {
 /// so every turn of an agent loop reads the turns before it from cache.
 /// Direct Anthropic calls also pin the tools and system prompt, see [`build_chat`].
 /// `OpenAI` and `DeepSeek` cache prefixes on their own.
-fn with_prompt_cache(req: &LlmRequest, mut options: ChatOptions) -> ChatOptions {
+fn with_prompt_cache(
+    req: &LlmRequest,
+    mut options: ChatOptions,
+    top_level_marker: bool,
+) -> ChatOptions {
     let Some(settings) = req.prompt_cache else {
         return options;
     };
+    if !top_level_marker {
+        tracing::debug!(
+            llm.provider = %req.provider,
+            "top-level cache marker switched off; explicit breakpoints only",
+        );
+        return options;
+    }
     let model = req.model.trim_start_matches('~');
     let explicit = match &*req.provider {
         "anthropic" => true,
@@ -454,6 +514,7 @@ async fn exec_chat_with_retry(
     req: &LlmRequest,
     options: &ChatOptions,
     target: Option<ServiceTarget>,
+    redactor: &crate::events::Redactor,
 ) -> Result<ChatResponse, LlmError> {
     let provider = req.provider.as_ref();
     let (model, legacy_effort) = chat_model(req);
@@ -475,7 +536,7 @@ async fn exec_chat_with_retry(
             let status = err.status().map(|status| status.as_u16());
             let delay = retry_delay(&req.retry, attempt, retry_after(&err));
             if retry_wait_reaches_deadline(req, delay, status) {
-                return Err(map_genai_error(provider, model, err));
+                return Err(map_genai_error_redacted(provider, model, err, redactor));
             }
             drop(err);
             tracing::warn!(
@@ -491,7 +552,7 @@ async fn exec_chat_with_retry(
             attempt += 1;
             continue;
         }
-        return Err(map_genai_error(provider, model, err));
+        return Err(map_genai_error_redacted(provider, model, err, redactor));
     }
 }
 
@@ -1691,12 +1752,196 @@ mod prompt_cache_tests {
         req.prompt_cache = ON;
         let options = ChatOptions::default().with_extra_body(json!({"reasoning_effort": "high"}));
 
-        let body = with_prompt_cache(&req, options).extra_body.unwrap();
+        let body = with_prompt_cache(&req, options, true).extra_body.unwrap();
 
         assert_eq!(
             body,
             json!({"reasoning_effort": "high", "cache_control": {"type": "ephemeral"}})
         );
+    }
+
+    mod without_top_level_marker {
+        use super::*;
+        use crate::llm::GenAiTransportOptions;
+
+        async fn sent_body_without_marker(mut req: LlmRequest) -> Value {
+            let provider = req.provider.clone();
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer(&provider)))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let secrets = provider_api_key_env(&provider)
+                .map(|key| (key.to_string(), "loopback-key".to_string()))
+                .into_iter()
+                .collect();
+            let options = GenAiTransportOptions {
+                top_level_cache_marker: false,
+                ..GenAiTransportOptions::default()
+            };
+            let transport =
+                GenAiTransport::from_providers_with_options([&*provider], &secrets, options)
+                    .unwrap();
+            req.endpoint = Some(Arc::new(EndpointOverride {
+                base_url: Some(format!("{}/v1", server.uri())),
+                headers: BTreeMap::new(),
+            }));
+            transport.complete(req).await.expect("mock answers");
+            let seen = server.received_requests().await.unwrap();
+            serde_json::from_slice(&seen[0].body).unwrap()
+        }
+
+        #[tokio::test]
+        async fn top_level_cache_marker_off_keeps_the_anthropic_explicit_breakpoints() {
+            let req = agent_request(
+                "anthropic",
+                "claude-sonnet-4-6",
+                HOUR,
+                Some("be brief"),
+                &["Read", "Edit"],
+            );
+
+            let body = sent_body_without_marker(req).await;
+
+            let expected = json!({"type": "ephemeral", "ttl": "1h"});
+            assert_eq!(
+                body["system"][0].get("cache_control"),
+                Some(&expected),
+                "{body}"
+            );
+            assert_eq!(
+                body["tools"][1].get("cache_control"),
+                Some(&expected),
+                "{body}"
+            );
+            assert!(body["tools"][0].get("cache_control").is_none(), "{body}");
+            assert!(body.get("cache_control").is_none(), "{body}");
+        }
+
+        #[rstest]
+        #[case::openrouter_claude("openrouter", "anthropic/claude-sonnet-4.6")]
+        #[case::openrouter_alias("openrouter", "~anthropic/claude-sonnet-latest")]
+        #[tokio::test]
+        async fn top_level_cache_marker_off_sends_openrouter_claude_no_cache_control(
+            #[case] provider: &str,
+            #[case] model: &str,
+        ) {
+            let req = agent_request(provider, model, ON, Some("be brief"), &["Read", "Edit"]);
+
+            let body = sent_body_without_marker(req).await;
+
+            assert!(!has_cache_control(&body), "{body}");
+            assert_eq!(body["tools"].as_array().map(Vec::len), Some(2), "{body}");
+        }
+
+        #[test]
+        fn transport_options_default_keeps_both_behaviors_on() {
+            let options = GenAiTransportOptions::default();
+            assert!(options.env_key_fallback);
+            assert!(options.top_level_cache_marker);
+        }
+    }
+}
+
+#[cfg(test)]
+mod env_key_fallback_option_tests {
+    use super::*;
+    use crate::llm::GenAiTransportOptions;
+    use crate::llm::stream::tests::RecordingObserver;
+    use serde_json::json;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn without_env_fallback() -> GenAiTransportOptions {
+        GenAiTransportOptions {
+            env_key_fallback: false,
+            ..GenAiTransportOptions::default()
+        }
+    }
+
+    fn single_attempt(mut req: LlmRequest) -> LlmRequest {
+        req.retry = RetryPolicy {
+            max_attempts: 1,
+            ..RetryPolicy::default()
+        };
+        req
+    }
+
+    // Holds whether or not ANTHROPIC_API_KEY is exported: the env is never consulted.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn env_key_fallback_off_without_a_secret_is_a_config_error(
+        #[values(false, true)] streaming: bool,
+    ) {
+        let transport = GenAiTransport::from_providers_with_options(
+            ["anthropic"],
+            &BTreeMap::new(),
+            without_env_fallback(),
+        )
+        .expect("construction succeeds; a base_url agent may not need the key");
+        let req = single_attempt(LlmRequest::from_prompt(
+            "anthropic",
+            "claude-sonnet-4-6",
+            "hi",
+        ));
+
+        let call = async {
+            if streaming {
+                transport.stream(req, &RecordingObserver::default()).await
+            } else {
+                transport.complete(req).await
+            }
+        };
+        let err = tokio::time::timeout(Duration::from_secs(30), call)
+            .await
+            .expect("a missing key fails without waiting on a provider")
+            .expect_err("no key in the secrets map and no env fallback");
+
+        match &err {
+            LlmError::ConfigError(msg) => {
+                assert!(msg.contains("anthropic"), "{msg}");
+                assert!(msg.contains("ANTHROPIC_API_KEY"), "{msg}");
+            },
+            other => panic!("expected ConfigError, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn env_key_fallback_off_sends_the_secret_map_key_to_a_base_url() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("x-api-key", "sk-from-map"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "msg_1", "type": "message", "role": "assistant", "model": "claude",
+                "content": [{"type": "text", "text": "hello"}], "stop_reason": "end_turn",
+                "usage": {"input_tokens": 5, "output_tokens": 2},
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let secrets =
+            BTreeMap::from([("ANTHROPIC_API_KEY".to_string(), "sk-from-map".to_string())]);
+        let transport = GenAiTransport::from_providers_with_options(
+            ["anthropic"],
+            &secrets,
+            without_env_fallback(),
+        )
+        .unwrap();
+        let mut req = single_attempt(LlmRequest::from_prompt(
+            "anthropic",
+            "claude-sonnet-4-6",
+            "hi",
+        ));
+        req.endpoint = Some(Arc::new(EndpointOverride {
+            base_url: Some(format!("{}/v1", server.uri())),
+            headers: BTreeMap::new(),
+        }));
+
+        let out = transport.complete(req).await.expect("the mock answers");
+
+        assert_eq!(out.content, "hello");
     }
 }
 

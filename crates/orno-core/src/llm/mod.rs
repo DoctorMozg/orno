@@ -25,7 +25,7 @@ use crate::middleware::cache::{PromptCacheSettings, ReportedUsage};
 
 pub use dummy::DummyTransport;
 pub use dummy::ScriptedTransport;
-pub use genai::{GenAiTransport, provider_api_key_env};
+pub use genai::{GenAiTransport, GenAiTransportOptions, provider_api_key_env};
 pub use stream::{StreamDelta, StreamObserver};
 
 /// Every `provider` value an agent may name.

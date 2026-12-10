@@ -29,7 +29,7 @@ workspace = true
 test-transport = []
 
 [dependencies]
-orno-core = { workspace = true, features = ["script", "mcp", "sandbox"] }
+orno-core = { workspace = true, features = ["script", "mcp", "mcp-auth", "sandbox"] }
 
 anyhow = { workspace = true }
 async-trait = { workspace = true }

@@ -170,6 +170,8 @@ orno reads the token endpoint from the server's own OAuth metadata, fetches a to
 
 The key must match `algorithm`: `RS256`, `RS384` or `RS512` for an RSA key, `ES256` or `ES384` for an EC key. A PEM key has several lines, so supply it through the process environment. A `--secrets-file` line cannot hold it. The assertion header carries `alg` and `typ` but no `kid`, so an identity provider that looks keys up by `kid` or certificate thumbprint may reject it. Only the client-credentials grant exists here: no browser login and no per-user tokens.
 
+The `oauth_*` kinds need the orno-core `mcp-auth` cargo feature. It is on by default and always on in the `orno` CLI. An embedder that builds orno-core without it can still validate such a pipeline, but `RmcpClient::new_http` refuses the server with a handshake error that names the server, the auth kind and the missing feature. `bearer`, `basic` and plain headers work without it.
+
 **A custom header on an http server:**
 
 ```js
