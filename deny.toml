@@ -19,10 +19,12 @@ feature-depth = 1
 version = 2
 yanked  = "warn"
 ignore = [
-    # Unmaintained notice, not a vulnerability. oauth2 (rmcp's `auth` feature,
-    # used for MCP OAuth client credentials) depends on chrono unconditionally.
+    # Unmaintained notice, not a vulnerability. chrono comes only via oauth2
+    # from rmcp `auth`, which orno-core enables only with its `mcp-auth`
+    # feature (default, and enabled by orno-cli). A `default-features = false`
+    # build without `mcp-auth` links neither oauth2 nor chrono.
     # Drop this ignore once oauth2 or rmcp moves off chrono.
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; only reachable via oauth2 in rmcp auth" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; only reachable via oauth2 in rmcp auth, behind orno-core's mcp-auth feature" },
 ]
 
 # --- License policy (AGPL-3.0 project; only permissive deps allowed) ---

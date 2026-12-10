@@ -61,6 +61,7 @@ jobs:
       - run: cargo test -p orno-core --no-default-features --lib --locked
       - run: cargo check -p orno-core --no-default-features --features script --locked
       - run: cargo check -p orno-core --no-default-features --features mcp --locked
+      - run: cargo check -p orno-core --no-default-features --features mcp-auth --locked
       - run: cargo check -p orno-core --no-default-features --features sandbox --locked
 
   docs:

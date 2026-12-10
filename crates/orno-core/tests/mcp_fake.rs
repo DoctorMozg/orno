@@ -9,9 +9,10 @@
 #![allow(clippy::print_stderr)] // skip-tracing in integration tests
 
 use orno_core::error::McpError;
-use orno_core::mcp::{McpClient, RmcpClient};
+use orno_core::mcp::{InvalidMcpTimeout, McpClient, RmcpClient};
 use orno_core::pipeline::schema::{DeclaredEffect, McpDefaults, McpHttpConfig, McpStdioConfig};
 use rstest::rstest;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 /// A minimal Python3 MCP server. Handles `initialize`, the
@@ -584,6 +585,297 @@ async fn rmcp_client_empty_command_returns_spawn_error() {
         msg.contains("empty") || msg.to_lowercase().contains("spawn") || msg.contains("command"),
         "error should mention the server or spawn failure: {msg}"
     );
+}
+
+/// The fake server spawned by the test itself, as an embedder would; `env`
+/// adds the fake's knobs. Killed on drop so a failed assertion leaks nothing.
+fn host_spawned_server(env: &[(&str, &str)]) -> tokio::process::Child {
+    tokio::process::Command::new("python3")
+        .args(["-c", FAKE_MCP_SCRIPT])
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("python3 spawns")
+}
+
+fn client_over_host_pipes(server: &str, child: &mut tokio::process::Child) -> RmcpClient {
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let stdin = child.stdin.take().expect("stdin is piped");
+    RmcpClient::from_pipes(server.to_string(), stdout, stdin)
+}
+
+fn assert_spent_pipes(err: &McpError, server: &str) {
+    match err {
+        McpError::SpawnFailed {
+            server: named,
+            source,
+        } => {
+            assert_eq!(named, server, "{err:?}");
+            assert!(
+                source.to_string().to_lowercase().contains("pipe"),
+                "the refusal should say the host pipes were used: {source}"
+            );
+        },
+        other => panic!("a second initialize on spent host pipes must be SpawnFailed: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn rmcp_client_from_pipes_serves_a_host_spawned_server_without_signaling_it() {
+    if !tool_available("python3") {
+        eprintln!("skipping mcp_fake: python3 not available");
+        return;
+    }
+    let mut child = host_spawned_server(&[]);
+    let mut client = client_over_host_pipes("host", &mut child);
+
+    let tools = client
+        .initialize()
+        .await
+        .expect("initialize over host pipes");
+    assert_eq!(
+        tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        ["echo"]
+    );
+    let result = client
+        .call_tool("echo", serde_json::json!({"message": "via host pipes"}))
+        .await
+        .expect("echo over host pipes");
+    assert!(result.ok, "{result:?}");
+    assert_eq!(result.content, "via host pipes");
+    client.shutdown().await.expect("shutdown");
+
+    // The fake leaves its stdin loop on EOF and exits 0; a signal would mean orno killed it.
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("the server exits once orno closes its end of stdin")
+        .expect("wait on the host's child");
+    assert_eq!(status.code(), Some(0), "{status:?}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        assert_eq!(status.signal(), None, "orno signaled a host-owned server");
+    }
+}
+
+#[tokio::test]
+async fn rmcp_client_from_pipes_are_spent_after_a_failed_handshake() {
+    // An immediate EOF fails the handshake without any server process.
+    let mut client =
+        RmcpClient::from_pipes("spent".to_string(), tokio::io::empty(), tokio::io::sink())
+            .with_startup_timeout(Some(Duration::from_secs(2)))
+            .expect("a non-zero startup timeout is accepted");
+
+    let first = tokio::time::timeout(Duration::from_secs(10), client.initialize())
+        .await
+        .expect("a closed pipe fails the handshake promptly");
+    assert!(first.is_err(), "EOF cannot complete a handshake: {first:?}");
+
+    let second = client
+        .initialize()
+        .await
+        .expect_err("the host pipes were already used");
+    assert_spent_pipes(&second, "spent");
+}
+
+#[tokio::test]
+async fn rmcp_client_from_pipes_handshake_is_bounded_by_the_startup_timeout() {
+    if !tool_available("python3") {
+        eprintln!("skipping mcp_fake: python3 not available");
+        return;
+    }
+    let mut child = host_spawned_server(&[("FAKE_MCP_NEVER_ANSWER", "1")]);
+    let mut client = client_over_host_pipes("host-silent", &mut child)
+        .with_startup_timeout(Some(Duration::from_secs(1)))
+        .expect("a non-zero startup timeout is accepted");
+
+    let started = Instant::now();
+    let err = client
+        .initialize()
+        .await
+        .expect_err("a server that never answers cannot start");
+
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        startup_limit(&err).map(|(secs, _)| secs),
+        Some(1),
+        "{err:?}"
+    );
+    let again = client
+        .initialize()
+        .await
+        .expect_err("timed-out pipes are spent");
+    assert_spent_pipes(&again, "host-silent");
+}
+
+/// Each of the two startup steps waits `delay_secs`, under a config `startup_timeout_secs`.
+fn slow_start_config(delay_secs: &str, config_secs: u64) -> McpStdioConfig {
+    let mut cfg = fake_server_config();
+    cfg.env
+        .insert("FAKE_MCP_RESPONSE_DELAY".to_string(), delay_secs.into());
+    cfg.startup_timeout_secs = Some(config_secs);
+    cfg
+}
+
+#[tokio::test]
+async fn rmcp_client_timeout_off_startup_setter_wins_over_the_config() {
+    if !tool_available("python3") {
+        eprintln!("skipping mcp_fake: python3 not available");
+        return;
+    }
+    let mut client = RmcpClient::new_stdio("fake".to_string(), &slow_start_config("1.5", 30), None)
+        .expect("client builds")
+        .with_startup_timeout(Some(Duration::from_secs(1)))
+        .expect("a non-zero startup timeout is accepted");
+
+    let started = Instant::now();
+    let err = client
+        .initialize()
+        .await
+        .expect_err("3s of startup steps overrun the 1s embedder limit");
+
+    assert_eq!(
+        startup_limit(&err).map(|(secs, _)| secs),
+        Some(1),
+        "{err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn rmcp_client_timeout_off_startup_none_lets_a_slow_server_start() {
+    if !tool_available("python3") {
+        eprintln!("skipping mcp_fake: python3 not available");
+        return;
+    }
+    // The config's 1s alone would fail this start (see the startup_timeout test above).
+    let mut client = RmcpClient::new_stdio("fake".to_string(), &slow_start_config("0.7", 1), None)
+        .expect("client builds")
+        .with_startup_timeout(None)
+        .expect("None switches the startup timeout off");
+
+    let tools = client
+        .initialize()
+        .await
+        .expect("no startup timeout wraps the 1.4s handshake");
+    assert_eq!(tools.len(), 1);
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn rmcp_client_timeout_off_call_none_waits_for_the_slow_tool() {
+    if !tool_available("python3") {
+        eprintln!("skipping mcp_fake: python3 not available");
+        return;
+    }
+    let mut client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(1)), None)
+        .expect("client builds")
+        .with_call_timeout(None)
+        .expect("None switches the call timeout off");
+    client.initialize().await.expect("initialize");
+
+    let result = client
+        .call_tool("slow", serde_json::json!({}))
+        .await
+        .expect("no call timeout cuts the 3s tool");
+
+    assert!(result.ok, "{result:?}");
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn rmcp_client_timeout_off_call_setter_wins_over_a_longer_config() {
+    if !tool_available("python3") {
+        eprintln!("skipping mcp_fake: python3 not available");
+        return;
+    }
+    let mut client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(30)), None)
+        .expect("client builds")
+        .with_call_timeout(Some(Duration::from_secs(1)))
+        .expect("a non-zero call timeout is accepted");
+    client.initialize().await.expect("initialize");
+
+    let started = Instant::now();
+    let err = client
+        .call_tool("slow", serde_json::json!({}))
+        .await
+        .expect_err("the 1s embedder limit cuts the 3s tool");
+    let elapsed = started.elapsed();
+    client.shutdown().await.expect("shutdown");
+
+    assert_eq!(call_timed_out(&err), Some(("fake", "slow", 1)), "{err:?}");
+    assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn rmcp_client_timeout_off_call_is_still_cut_by_the_run_deadline() {
+    if !tool_available("python3") {
+        eprintln!("skipping mcp_fake: python3 not available");
+        return;
+    }
+    let mut client = RmcpClient::new_stdio("fake".to_string(), &extra_tools_config(Some(30)), None)
+        .expect("client builds")
+        .with_call_timeout(None)
+        .expect("None switches the call timeout off");
+    client.initialize().await.expect("initialize");
+    let mut client = client.with_run_deadline(Instant::now() + Duration::from_secs(1));
+
+    let started = Instant::now();
+    let err = client
+        .call_tool("slow", serde_json::json!({}))
+        .await
+        .expect_err("the run deadline still bounds an unlimited call");
+    let elapsed = started.elapsed();
+    client.shutdown().await.expect("shutdown");
+
+    assert_eq!(call_timed_out(&err), Some(("fake", "slow", 1)), "{err:?}");
+    assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+}
+
+fn assert_zero_refused(err: &InvalidMcpTimeout, setting: &str, other: &str) {
+    let shown = err.to_string();
+    assert!(shown.contains(setting), "should name `{setting}`: {shown}");
+    assert!(!shown.contains(other), "names the wrong setting: {shown}");
+    assert!(
+        shown.contains("None"),
+        "should say None switches it off: {shown}"
+    );
+    let _: &dyn std::error::Error = err;
+}
+
+#[test]
+fn rmcp_client_timeout_off_rejects_zero_call_timeout() {
+    let client = RmcpClient::new_stdio("fake".to_string(), &fake_server_config(), None)
+        .expect("client builds");
+
+    let err = client
+        .with_call_timeout(Some(Duration::ZERO))
+        .expect_err("zero is neither a limit nor `off`");
+
+    assert_zero_refused(&err, "call_timeout", "startup_timeout");
+}
+
+#[test]
+fn rmcp_client_timeout_off_rejects_zero_startup_timeout() {
+    let client = RmcpClient::new_stdio("fake".to_string(), &fake_server_config(), None)
+        .expect("client builds");
+
+    let err = client
+        .with_startup_timeout(Some(Duration::ZERO))
+        .expect_err("zero is neither a limit nor `off`");
+
+    assert_zero_refused(&err, "startup_timeout", "call_timeout");
 }
 
 // `wiremock` cannot fake the full streamable-HTTP handshake, so these tests

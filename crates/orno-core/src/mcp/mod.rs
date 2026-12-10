@@ -11,7 +11,7 @@
 //! run orchestration in `orno-cli/src/commands/run/mod.rs`, NOT inside the
 //! client — the client's job is protocol, not observability.
 
-#[cfg(feature = "mcp")]
+#[cfg(feature = "mcp-auth")]
 mod oauth;
 #[cfg(feature = "mcp")]
 pub mod rmcp_client;
@@ -24,6 +24,17 @@ use serde_json::Value;
 pub use rmcp_client::RmcpClient;
 
 use crate::error::McpError;
+
+/// A zero limit passed to an [`RmcpClient`] timeout setter. Zero is not a
+/// usable limit; pass `None` to switch that timeout off.
+#[cfg(feature = "mcp")]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{setting}` cannot be zero; pass `None` to switch it off")]
+#[non_exhaustive]
+pub struct InvalidMcpTimeout {
+    /// The rejected setting: `call_timeout` or `startup_timeout`.
+    pub setting: &'static str,
+}
 
 /// A tool advertised by an MCP server's `tools/list` response.
 ///

@@ -16,11 +16,13 @@ description = "Core library for orno, a CI-native runner for strict agentic loop
 workspace = true
 
 [features]
-default = ["script", "mcp", "sandbox"]
+default = ["script", "mcp", "mcp-auth", "sandbox"]
 # The JS pipeline VM (`script`, `execution::script_run`).
 script = ["dep:rquickjs"]
 # The rmcp-backed `RmcpClient`; the `McpClient` seam stays without it.
 mcp = ["dep:rmcp", "dep:process-wrap"]
+# OAuth client credentials for http MCP servers; links oauth2 and chrono.
+mcp-auth = ["mcp", "rmcp/auth", "rmcp/auth-client-credentials-jwt"]
 # Bubblewrap confinement; without it a configured sandbox is refused.
 sandbox = []
 
