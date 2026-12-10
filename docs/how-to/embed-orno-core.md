@@ -220,18 +220,73 @@ Set `output_schema` to a JSON Schema to get a validated answer in `AgentOutput.j
 
 A pipeline runs the plan-time checks in `pipeline/checks.rs` before any call. A `LoopAgent` you build yourself never runs them, and the rules below have no run-time counterpart. Apply them yourself:
 
-- **Shell confinement.** `Bash` next to `allowed_domains` or `rw` roots, with no `sandbox` and no `unconfined_shell: true`, is not refused, so the shell reaches any host and any path. Give `Bash` a `sandbox` and a located `Bwrap`, or keep it away from `allowed_domains` and `roots` rules. A `sandbox` on an agent without `Bash`, and an invalid `sandbox` spec, pass unnoticed too.
-- **Sandbox paths beside an `ro` root.** Each sandbox `rw` path must be absolute, inside an `rw` root, and clear of every `ro` root. `Bash` with an `ro` root and no sandbox is still denied per call.
+- **Shell confinement.** With `Bash` allowed and no `unconfined_shell: true`, a pipeline refuses `allowed_domains` or `rw` roots unless a `sandbox` confines the shell. A direct embed refuses nothing, so the shell reaches any host and any path. A `sandbox` confines it only when both hold:
+  - Next to `allowed_domains`, the sandbox has `network: false`. With `network: true` the shell shares the host network, and domain rules do not bind it.
+  - Next to `rw` roots, every sandbox `rw` path is absolute and inside an `rw` root. With an `ro` root, each `rw` path must also be clear of every `ro` root, and `Bash` needs a sandbox even with `unconfined_shell: true`. `Bash` with an `ro` root and no sandbox is still denied per call.
+
+  A `sandbox` on an agent without `Bash`, and an invalid `sandbox` spec, pass unnoticed too.
 - **`bash_env`.** Names must be non-empty, free of `=` and NUL, and not `LD_*` or `DYLD_*` loader variables. `set` values must be free of NUL, and `set.PATH` needs a `sandbox`.
 - **Roots.** No root may contain `..`, because the jail check is lexical and lets `/work/../etc` through. `roots[0]` must be `rw`, since relative paths and the Bash cwd resolve against it.
 - **Budgets.** `max_total_tokens` above 0, `max_tool_calls` above 0 whenever tools are allowed, `max_message_history_bytes` set when `on_history_overflow` is `summarize`, and `max_output_tokens` above 0 and below the context budget's `window_tokens`.
 - **Cost.** `max_cost_usd` must be finite and above 0, and every price field finite and at least 0. Without `AgentRequest.price`, the `max_cost_usd` cap is not enforced: the loop logs a `tracing` warning per response and carries on. Give a price to the agent and to every subagent it can reach.
 - **Model and endpoint.** `effort` must not be combined with a legacy effort suffix on the model name, and the provider must be a known one. To check an endpoint override, call `pipeline::checks::check_endpoint(agent, base_url, headers)`, which is `pub`.
 - **Middleware.** The `middleware` settings are not validated.
-- **Subagents.** A child must not set an `allow_*` flag its parent lacks, and its `max_subagent_depth` must be at most the parent's minus one. A child's roots and its shell beside an ancestor's `ro` root are still checked on each call.
-- **Warnings.** `pipeline::checks::warnings` (domain lists under `allow_network: false`, MCP tools next to roots or domains) never runs.
+- **Subagents.** A child's `max_subagent_depth` must be at most the parent's minus one. A child with `allow_mutations` or `allow_network` beyond its parent's is still caught at run time: its subagent tool carries the child's effect, so the parent's policy denies each call to it. Only an `allow_context_writes` beyond the parent's goes unchecked. A child's roots and its shell beside an ancestor's `ro` root are still checked on each call.
+- **Warnings.** `pipeline::checks::warnings` (domain lists under `allow_network: false`, MCP tools next to roots or domains) never runs. It is `pub`, so call it with your agents as a `BTreeMap<String, AgentConfig>`.
 
 An effect mismatch, such as a `Mutations` tool under `allow_mutations: false`, is no up-front error either. It surfaces as a denied call.
+
+**A confined shell next to domain rules and an `rw` root** looks like this, checked with the same `pub` functions a pipeline uses:
+
+```rust
+use std::path::{Path, PathBuf};
+
+use orno_core::pipeline::RootMode;
+use orno_core::sandbox::{Bwrap, SandboxSite, prepare};
+
+let mut policy: AgentPolicy = serde_json::from_value(json!({
+    "max_iterations": 12,
+    "max_total_tokens": 200_000,
+    "max_tool_calls": 20,
+    "max_subagent_depth": 0,
+    "allow_mutations": true,
+    "allow_network": true,
+    "on_parse_error": "retry_once",
+    "allowed_domains": ["api.example.com"],
+    "roots": ["/srv/renders/job-42"],
+    // No network for the shell, and writes only inside the rw root.
+    "sandbox": {"rw": ["/srv/renders/job-42/out"], "network": false},
+}))?;
+
+let rw_roots: Vec<PathBuf> = policy
+    .roots
+    .iter()
+    .filter(|root| root.mode() == RootMode::Rw)
+    .map(|root| root.path().to_path_buf())
+    .collect();
+let mut errors: Vec<String> = Vec::new();
+if let Some(sandbox) = &policy.sandbox {
+    sandbox.check("sandbox", &mut errors);
+    if sandbox.network || !sandbox.rw_within(&rw_roots) {
+        errors.push("sandbox does not confine Bash".into());
+    }
+}
+if !errors.is_empty() {
+    return Err(errors.join("; ").into());
+}
+
+// Canonicalizes the paths, rechecks rw against the roots, and needs bwrap.
+let site = SandboxSite {
+    spec: policy.sandbox.as_mut().expect("set above"),
+    roots: Some(policy.roots.as_slice()),
+};
+let bwrap = prepare([site], Path::new("/srv/renders"), Bwrap::locate)?;
+let tools = builtin_handlers(&redactor, 2048, bwrap);
+```
+
+- `SandboxSpec::check(at, &mut errors)` reports shape problems without touching the file system. `at` prefixes each message.
+- `SandboxSpec::rw_within(&roots)` is `true` when every `rw` path is absolute and lexically inside one of `roots`.
+- `sandbox::prepare(sites, base, locate)` is the run-start step of a pipeline. It finds `bwrap` through `locate`, resolves relative paths against `base`, canonicalizes them, and rechecks `rw` against the roots once symlinks are followed. It fails with `SandboxError::FeatureDisabled` without the `sandbox` feature, and with a `SandboxError` when `bwrap` is missing or a path does not resolve. If you skip it, the paths stay unresolved and `rw` is never checked against the real directories. Either way the shell does not run unconfined: without a `Bwrap`, every sandboxed `Bash` call is denied.
 
 ## Carry history across calls
 
@@ -267,7 +322,7 @@ Two constants in `orno_core::agent` mark synthetic results:
 
 ## Gate the loop with hooks
 
-`LoopHooks` gives you three awaited callbacks. Each defaults to `Ok(())`, so implement only the ones you need. This one keeps a credit ledger and commits tool rows to your store:
+`LoopHooks` gives you three awaited callbacks. Each defaults to `Ok(())`, so implement only the ones you need. This one keeps a credit ledger and journals each finished tool call:
 
 ```rust
 use std::sync::Mutex;
@@ -280,6 +335,8 @@ use orno_core::llm::{OrnoChatMessage, OrnoChatToolCall};
 struct Ledger {
     paid_requests_left: AtomicU32,
     rows: Mutex<Vec<String>>,
+    // Write this to durable storage in a real app; see the restart note below.
+    journal: Mutex<Vec<(OrnoChatToolCall, OrnoChatMessage)>>,
 }
 
 #[async_trait]
@@ -296,25 +353,27 @@ impl LoopHooks for Ledger {
     async fn before_dispatch(&self, ctx: &HookContext<'_>, turn: &AssistantTurn<'_>) -> Result<(), HookAbort> {
         let mut rows = self.rows.lock().expect("ledger lock");
         for call in turn.calls {
-            rows.push(format!("{}#{} tool_use {} {}", ctx.node_id, ctx.iteration, call.fn_name, call.fn_arguments));
+            // Arguments here are raw (no `pii` filter, no secret redaction), so log names only.
+            rows.push(format!("{}#{} tool_use {} {}", ctx.node_id, ctx.iteration, call.call_id, call.fn_name));
         }
         Ok(())
     }
 
     async fn after_result(
         &self,
-        _ctx: &HookContext<'_>,
+        ctx: &HookContext<'_>,
         call: &OrnoChatToolCall,
         result: &OrnoChatMessage,
     ) -> Result<(), HookAbort> {
-        if let OrnoChatMessage::ToolResult { content, .. } = result {
-            self.rows.lock().expect("ledger lock").push(format!("result {} {content}", call.call_id));
+        // `call` has protected arguments and `result` is the exact `ToolResult` the transcript gets.
+        if ctx.depth == 0 {
+            self.journal.lock().expect("ledger lock").push((call.clone(), result.clone()));
         }
         Ok(())
     }
 }
 
-let ledger = Ledger { paid_requests_left: AtomicU32::new(40), rows: Mutex::default() };
+let ledger = Ledger { paid_requests_left: AtomicU32::new(40), rows: Mutex::default(), journal: Mutex::default() };
 let agent = LoopAgent::new(config).with_hooks(Arc::new(ledger));
 ```
 
@@ -326,6 +385,7 @@ let agent = LoopAgent::new(config).with_hooks(Arc::new(ledger));
 
 - A `HookAbort` ends the root call with `AgentError::HookAborted { hook, reason }`, where `hook` is the method name.
 - Subagents run the same hooks with `ctx.depth > 0` and their own `agent_name`. An abort at any depth ends the root call.
+- `before_dispatch` arguments are raw: they skip the `pii` middleware and secret redaction. Redact them before you store them, or store from `after_result`, whose `call` is the protected copy the transcript records.
 - `after_result` never sees the `INTERRUPTED_TOOL_RESULT` closures. Reconcile those from the transcript.
 - Hooks are awaited without a timeout. The root agent's hooks are not raced against a cancel, but a subagent's hooks run inside its tool future, and a cancel drops that future mid-await. Make hook side effects idempotent or atomic. Keep human waits out of hooks and put them in a tool.
 
@@ -337,17 +397,19 @@ let agent = LoopAgent::new(config).with_hooks(Arc::new(ledger));
 use orno_core::AgentError;
 use orno_core::agent::cancel_pair;
 
+// One pair per call: a cancel stays in force for every later call holding this signal.
 let (handle, signal) = cancel_pair();
 req.cancel = Some(signal);
 
-// Elsewhere: a UI button, a shutdown hook, or a timer at the deadline.
+// Elsewhere: a UI button, a shutdown hook, or this timer at the deadline.
 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
-tokio::spawn(async move {
+let timer = tokio::spawn(async move {
     tokio::time::sleep_until(deadline).await;
     handle.cancel();
 });
 
 let run = agent.run(&job_id, &step_id, req).await;
+timer.abort();   // the call is over; a late cancel would hit nothing
 if matches!(run.result, Err(AgentError::Cancelled)) {
     // Store history ++ transcript and resume from it later.
 }
@@ -355,7 +417,7 @@ if matches!(run.result, Err(AgentError::Cancelled)) {
 
 The timer needs tokio's `time` feature.
 
-- `cancel()` is idempotent and also cancels calls that start later with a clone of the same signal. Dropping the handle cancels nothing.
+- `cancel()` is idempotent and stays in force: it cancels every call holding a signal of the pair, now and later. Create a fresh pair for each call. Dropping the handle cancels nothing.
 - A cancel drops whatever is running: an LLM request, a tool future, or a whole subagent loop. No model request follows it.
 - The call returns `AgentError::Cancelled`. The transcript closes every open call with `INTERRUPTED_TOOL_RESULT`, so `history ++ transcript` is a valid history.
 - To resume, pass that history with a new `initial_prompt`, or with an empty one to let the model continue.
@@ -407,7 +469,11 @@ impl ToolHandler for ApproveRender {
 }
 ```
 
-This needs tokio's `sync` feature. If your process restarts while the gate waits, the stored history ends in an open `ToolCalls` turn, and the next call closes it as interrupted.
+This needs tokio's `sync` feature.
+
+**A restart loses the call in progress.** The recipes in this guide store a call's transcript only after `agent.run` returns. If your process restarts while the gate waits, the call's transcript is never returned, so the whole call is lost, including tool calls in it that already ran. An agent resumed from the last stored history may run them again.
+
+To narrow that, write each finished call to durable storage from `after_result`, as the ledger's `journal` does. After a restart, its `call_id`s tell you which calls already ran, so you can skip or deduplicate their side effects. To also rebuild the lost turn, store an `OrnoChatMessage::ToolCalls { calls, reasoning, raw }` with the journaled calls, followed by their results in order. Take `raw` from `before_dispatch`. Take `reasoning` from it only when the request has no `pii` middleware: under `pii` the transcript stores a filtered copy that no hook sees, so drop the reasoning or skip the rebuild.
 
 ## Stream text deltas
 
@@ -441,7 +507,7 @@ req.stream = Some(Arc::new(ToUi(tx)));
 
 **Raw blocks.** Provider content orno does not model, such as Anthropic's `server_tool_use`, comes back as `RawBlock { provider, model, data }` on `OrnoChatMessage::Assistant { raw, .. }` and `ToolCalls { raw, .. }`. Store them with the history. They are sent back only on requests to the same `provider`, and only non-streamed replies carry them, so leave `stream` unset for agents that depend on them.
 
-**Images in a user turn.** `initial_prompt` is text only. To send an image with the task, put a `User` message with images last in the history and leave the prompt empty. That pushed message is not in `run.transcript`, so store it yourself, before the transcript:
+**Images in a user turn.** `initial_prompt` is text only. To send an image with the task, put a `User` message with images last in the history and leave the prompt empty. That pushed message is not in `run.transcript`, so store it yourself, before you call `agent.run`:
 
 ```rust
 use orno_core::llm::ImagePart;
@@ -451,12 +517,12 @@ let image_msg = OrnoChatMessage::User {
     images: vec![ImagePart::base64("image/png", keyframe_b64)?],
 };
 history.push(image_msg.clone());
+// The transcript starts after the pushed turn, so store that turn before the call.
+store.append(&conversation_id, &[image_msg]).await?;
 req.history = history;
 req.initial_prompt = "".into();
 
 let run = agent.run(&job_id, &step_id, req).await;
-// The transcript starts after the pushed turn, so store that turn first.
-store.append(&conversation_id, &[image_msg]).await?;
 store.append(&conversation_id, &run.transcript).await?;
 ```
 
@@ -571,7 +637,7 @@ This needs tokio's `process` feature. Add the handlers to `LoopAgentConfig.tools
 | `with_call_timeout(Option<Duration>)`    | No per-call limit. A deadline set with `with_run_deadline(Instant)` still cuts calls. | `Err(InvalidMcpTimeout { setting: "call_timeout" })`    |
 | `with_startup_timeout(Option<Duration>)` | Handshake and `tools/list` may take as long as the server needs.                    | `Err(InvalidMcpTimeout { setting: "startup_timeout" })` |
 
-`McpToolHandler` does not read `ToolInvocation.deadline`, so with `with_call_timeout(None)` and no `with_run_deadline`, only a cancel stops a hung server.
+`McpToolHandler` does not read `ToolInvocation.deadline`, so with `with_call_timeout(None)` and no `with_run_deadline`, only a cancel stops a hung server. Bound a hung render with the per-call cancel timer from [cancel and resume](#cancel-and-resume).
 
 A call that runs out of time returns `McpError::CallTimedOut`, which the model sees as a tool error, and the loop continues. If startup runs out of time, `initialize` fails with `McpError::HandshakeFailed`, whose source is an `McpStartupTimeout`. When that limit is under a second, `McpStartupTimeout.limit_secs` reports it rounded up to whole seconds.
 
