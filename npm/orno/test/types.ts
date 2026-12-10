@@ -1,9 +1,9 @@
 import {
   EVENT_TYPES, isEvent, isReportedUsage, OrnoError, run, version, workerInfo, type AgentConfig, type AgentResult,
   type BudgetKind, type ChatMessage, type Effort, type EffortResolution, type EventEnvelope, type EventType,
-  type KnownEvent, type McpDefaults, type MiddlewareConfig, type ReportedUsage, type RunResult, type RunUsage,
-  type TokenUsage, type ToolDenialCode, type Plan, type PlanContext, type PlanSpec, type RunContext,
-  type WorkerTimeoutDetails,
+  type KnownEvent, type McpDefaults, type MiddlewareConfig, type RawBlock, type ReportedUsage,
+  type RunResult, type RunUsage, type TokenUsage, type ToolDenialCode, type Plan, type PlanContext,
+  type PlanSpec, type RunContext, type WorkerTimeoutDetails,
 } from "@doctormozg/orno";
 import type { Effort as EventEffort, EffortResolution as EventEffortResolution } from "../dist/events.js";
 
@@ -120,6 +120,19 @@ void run(middlewarePlan, async (ctx) => {
   });
   // @ts-expect-error A chat message role is user, assistant, tool_calls or tool_result.
   await ctx.agent.review("x", { history: [{ role: "system", content: "x" }] });
+  const block: RawBlock = { provider: "anthropic", model: "claude-sonnet-4-5", data: { type: "server_tool_use" } };
+  await ctx.agent.review("x", {
+    history: [
+      { role: "tool_calls", calls: [{ call_id: "c1", fn_name: "Read", fn_arguments: {} }], raw: [block] },
+      { role: "tool_result", call_id: "c1", content: "ok" },
+      { role: "assistant", content: "done", raw: [block] },
+    ],
+  });
+  // @ts-expect-error Only assistant and tool_calls messages carry raw provider blocks.
+  await ctx.agent.review("x", { history: [{ role: "user", content: "x", raw: [block] }] });
+  // @ts-expect-error A raw block names the provider it came from.
+  const unnamed: RawBlock = { model: "claude-sonnet-4-5", data: {} };
+  void unnamed;
   return third.text;
 });
 

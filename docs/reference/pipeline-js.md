@@ -476,12 +476,14 @@ const third = await ctx.agent.chat("Which one is most urgent?", {
 
 `history` is the earlier conversation the call continues. Each message is one of:
 
-| Message       | Shape                                                                                   |
-| ------------- | --------------------------------------------------------------------------------------- |
-| user          | `{ role: "user", content: string }`                                                     |
-| assistant     | `{ role: "assistant", content: string }`                                                |
-| tool calls    | `{ role: "tool_calls", calls: [{ call_id, fn_name, fn_arguments }], reasoning?: unknown[] }` |
-| tool result   | `{ role: "tool_result", call_id: string, content: string }`                             |
+| Message       | Shape                                                                                                          |
+| ------------- | -------------------------------------------------------------------------------------------------------------- |
+| user          | `{ role: "user", content: string }`                                                                            |
+| assistant     | `{ role: "assistant", content: string, raw?: RawBlock[] }`                                                     |
+| tool calls    | `{ role: "tool_calls", calls: [{ call_id, fn_name, fn_arguments }], reasoning?: unknown[], raw?: RawBlock[] }` |
+| tool result   | `{ role: "tool_result", call_id: string, content: string }`                                                    |
+
+`raw` holds `{ provider, model, data }` blocks Orno does not model, such as Anthropic's `server_tool_use`. Orno keeps them and sends them back unchanged, only to the same provider.
 
 The new prompt follows the history. `prompt` may be `""` only when the history is not empty. A `history` that is not an array, or holds a message with an unknown role, rejects with a `TypeError`. Orno parses every message and fails the call with `executor_error` when one is malformed, naming `history` or `history[i]` but not the message content. An absent history is an empty one. A `null` history rejects with a `TypeError` in a pipeline script, because the script prelude accepts only `undefined` or an array. Below the script layer, a `null` payload counts as empty. When the history ends with a `tool_calls` turn whose calls have no results, Orno closes each open call with an `interrupted` tool result.
 

@@ -148,13 +148,32 @@ def _transcript_calls(message: Mapping[str, JsonValue], where: str) -> None:
         raise OrnoError(f"Orno sent a {where} whose 'reasoning' is not a list")
 
 
+def _transcript_raw(message: Mapping[str, JsonValue], where: str) -> None:
+    if "raw" not in message:
+        return
+    raw = message["raw"]
+    if not isinstance(raw, list):
+        raise OrnoError(f"Orno sent a {where} whose 'raw' is not a list")
+    for index, value in enumerate(raw):
+        block_where = f"{where}.raw[{index}]"
+        block = json_object(value, block_where)
+        _transcript_text(block, "provider", block_where)
+        _transcript_text(block, "model", block_where)
+        if "data" not in block:
+            raise OrnoError(f"Orno sent a {block_where} without 'data'")
+
+
 def _chat_message(value: JsonValue, where: str) -> ChatMessage:
     message = json_object(value, where)
     match message.get("role"):
-        case "user" | "assistant":
+        case "user":
             _transcript_text(message, "content", where)
+        case "assistant":
+            _transcript_text(message, "content", where)
+            _transcript_raw(message, where)
         case "tool_calls":
             _transcript_calls(message, where)
+            _transcript_raw(message, where)
         case "tool_result":
             _transcript_text(message, "call_id", where)
             _transcript_text(message, "content", where)
