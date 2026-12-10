@@ -14,7 +14,7 @@ pub use schema::{
     RetryPolicy, Root, RootMode, SearchPolicy,
 };
 pub use secret::{SecretRef, SecretString, credential_env_key};
-pub use spec::{CommandSpec, CommandTool, PipelineSpec, SpecBudget};
+pub use spec::{CallbackToolSpec, CommandSpec, CommandTool, PipelineSpec, SpecBudget};
 pub use wildcards::expand_agent_wildcards;
 
 #[cfg(test)]

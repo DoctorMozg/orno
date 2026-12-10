@@ -14,9 +14,12 @@ use orno_core::llm::LlmTransport;
 use orno_core::node::agent::AgentExecutor;
 use orno_core::node::shell::ShellExecutor;
 use orno_core::node::{NodeExecutor, NodeRegistry};
-use orno_core::pipeline::{CommandSpec, PipelineSpec};
+use orno_core::pipeline::{CallbackToolSpec, CommandSpec, PipelineSpec};
 use orno_core::sandbox::{self, Bwrap};
-use orno_core::tool::{SubagentHandler, ToolHandler, builtin_handlers, command_tool_handlers};
+use orno_core::tool::{
+    CallbackHub, SubagentHandler, ToolHandler, builtin_handlers, callback_tool_handlers,
+    command_tool_handlers,
+};
 
 /// Inputs for [`assemble_builtin_tools`], grouped under the four-parameter threshold.
 pub(super) struct ToolAssembly<'a> {
@@ -28,12 +31,15 @@ pub(super) struct ToolAssembly<'a> {
     pub commands: &'a BTreeMap<String, CommandSpec>,
     /// The run's shell executor, shared with `ctx.cmd` so command tools get the same caps.
     pub shell: &'a ShellExecutor,
+    pub callback_tools: &'a BTreeMap<String, CallbackToolSpec>,
+    /// The SDK session's hub; `None` outside an SDK session, where no callback tool is built.
+    pub callbacks: Option<&'a Arc<CallbackHub>>,
 }
 
 /// Construct the built-in tool vector (`orno_core::tool::BUILTIN_TOOLS`),
 /// then the per-MCP-server tool handlers already produced by
 /// `spawn_mcp_servers`, then one `cmd.<name>` handler per command with a
-/// `tool` block. `LoopAgent` gates each call against the per-agent
+/// `tool` block, then one `callback.<name>` handler per callback tool. `LoopAgent` gates each call against the per-agent
 /// `AgentPolicy.allowed_tools` list, so an agent that does not opt into a
 /// handler cannot reach it: this vector is the availability ceiling, not
 /// the default. `SetState` shares the run-level redactor so secret leaves
@@ -46,6 +52,8 @@ pub(super) fn assemble_builtin_tools(args: ToolAssembly<'_>) -> Result<Vec<Arc<d
         bwrap,
         commands,
         shell,
+        callback_tools,
+        callbacks,
     } = args;
     let mut tools = builtin_handlers(redactor, body_excerpt_max_bytes, bwrap);
     tools.extend(mcp_tools);
@@ -53,6 +61,9 @@ pub(super) fn assemble_builtin_tools(args: ToolAssembly<'_>) -> Result<Vec<Arc<d
         command_tool_handlers(commands, shell, body_excerpt_max_bytes)
             .context("building the `cmd.<name>` tools")?,
     );
+    if let Some(hub) = callbacks {
+        tools.extend(callback_tool_handlers(callback_tools, hub));
+    }
     Ok(tools)
 }
 
@@ -357,6 +368,8 @@ mod tests {
             bwrap: None,
             commands: &spec.commands,
             shell: &ShellExecutor::default(),
+            callback_tools: &spec.callback_tools,
+            callbacks: None,
         })
         .expect("literal commands assemble");
         let executor = build_agent_executor(BuildLoopAgentArgs {

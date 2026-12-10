@@ -49,7 +49,15 @@ class Finished(TypedDict):
     error: NotRequired[str]
 
 
-EngineFrame: TypeAlias = Ready | Started | Event | Reply | Finished
+class ToolCall(TypedDict):
+    type: Literal["tool_call"]
+    id: int
+    tool: str
+    args: dict[str, JsonValue]
+    agent_node_id: str
+
+
+EngineFrame: TypeAlias = Ready | Started | Event | Reply | Finished | ToolCall
 
 
 def json_object(value: JsonValue, label: str) -> dict[str, JsonValue]:
@@ -114,6 +122,14 @@ def decode_frame(line: bytes) -> EngineFrame:
                     "ok": field(value, "ok", bool),
                     "value": value["value"],
                 }
+        case "tool_call":
+            return {
+                "type": "tool_call",
+                "id": field(value, "id", int),
+                "tool": field(value, "tool", str),
+                "args": json_object(value.get("args"), "tool call arguments"),
+                "agent_node_id": field(value, "agent_node_id", str),
+            }
         case "finished":
             if field(value, "ok", bool):
                 return {"type": "finished", "ok": True}

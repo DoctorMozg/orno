@@ -4,7 +4,7 @@ import { EngineProcess } from "./process.js";
 import type { RunUsage } from "./events.js";
 import {
   isRecord, isRunUsage, readFrame, type CallFrame, type EngineFrame, type EventEnvelope, type FailFrame,
-  type JsonValue, type StartFrame,
+  type JsonValue, type StartFrame, type ToolCallFrame,
 } from "./protocol.js";
 import type { OrnoError as PipelineCallError, PlanSpec, SecretRef } from "./pipeline-types.js";
 
@@ -34,6 +34,9 @@ type JsonData<T> =
 
 type ValidReturn<T> = [Awaited<T>] extends [JsonData<Awaited<T>> | void] ? unknown : never;
 
+/** Serves the plan's `callback_tools` entry of the same name; agents call it as `callback.<name>`. */
+export type CallbackToolFn = (args: Record<string, JsonValue>) => JsonValue | Promise<JsonValue>;
+
 export interface RunSignal {
   readonly aborted: boolean;
   addEventListener(type: "abort", listener: () => void, options: { once: true }): void;
@@ -59,6 +62,8 @@ export interface RunOptions {
   excerptBytes?: number;
   /** `orno run --max-node-output-bytes`. */
   maxNodeOutputBytes?: number;
+  /** One function per entry of the plan's `callback_tools`; the keys must match exactly. */
+  tools?: Readonly<Record<string, CallbackToolFn>>;
 }
 
 export interface RunResult<Result> {
@@ -197,6 +202,29 @@ function secretMap(secrets: unknown): Readonly<Record<string, string>> {
   return Object.freeze({ ...secrets } as Record<string, string>);
 }
 
+function toolMap(tools: unknown): Readonly<Record<string, CallbackToolFn>> {
+  if (tools === undefined) return Object.freeze({});
+  if (!isRecord(tools) || ![Object.prototype, null].includes(Object.getPrototypeOf(tools))) {
+    throw new TypeError("tools must be a plain object mapping callback tool names to functions");
+  }
+  for (const [name, handler] of Object.entries(tools)) {
+    if (typeof handler !== "function") throw new TypeError(`tool ${JSON.stringify(name)} must be a function`);
+  }
+  return Object.freeze({ ...tools } as Record<string, CallbackToolFn>);
+}
+
+/** Every declared callback tool needs a handler, and every handler a declaration. */
+function checkTools(plan: Record<string, unknown>, tools: Readonly<Record<string, CallbackToolFn>>): void {
+  const declared = isRecord(plan.callback_tools) ? Object.keys(plan.callback_tools) : [];
+  const given = Object.keys(tools);
+  const missing = declared.filter((name) => !Object.hasOwn(tools, name)).sort();
+  const extra = given.filter((name) => !declared.includes(name)).sort();
+  const problems: string[] = [];
+  if (missing.length > 0) problems.push(`no handler in tools for callback_tools ${missing.join(", ")}`);
+  if (extra.length > 0) problems.push(`tools handlers ${extra.join(", ")} have no callback_tools declaration`);
+  if (problems.length > 0) throw new Error(`The tools do not match the plan: ${problems.join("; ")}`);
+}
+
 function checkOnEvent(onEvent: unknown, policy: unknown): void {
   if (policy !== undefined && policy !== "log" && policy !== "raise") {
     throw new TypeError(`onEventError must be "log" or "raise", got ${String(policy)}`);
@@ -308,6 +336,7 @@ export async function run<P extends PlanSpec>(
     );
   }
   const secrets = secretMap(options.secrets);
+  const tools = toolMap(options.tools);
   checkOnEvent(options.onEvent, options.onEventError);
   const env = Object.freeze({ ...options.env });
   const spawnedAt = performance.now();
@@ -371,6 +400,26 @@ export async function run<P extends PlanSpec>(
     });
   };
 
+  // A handler failure goes to the model as a tool error; the run carries on.
+  const callTool = async (call: ToolCallFrame): Promise<void> => {
+    let reply: { ok: boolean; content: JsonValue };
+    try {
+      const handler = tools[call.tool];
+      if (handler === undefined) throw new Error(`no handler for callback tool ${call.tool}`);
+      reply = { ok: true, content: (await handler(call.args)) ?? null };
+    } catch (error) {
+      console.error(`Orno callback tool ${call.tool} threw; the model receives the error:`, error);
+      const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      reply = { ok: false, content: reason };
+    }
+    if (stopped) return;
+    try {
+      engine.send({ type: "tool_result", id: call.id, ...reply });
+    } catch {
+      // The worker is gone; the run's own error reports that.
+    }
+  };
+
   const invoke = async (context: RunContext<P>): Promise<void> => {
     try {
       const value = await callback(context);
@@ -404,6 +453,7 @@ export async function run<P extends PlanSpec>(
             }
             throw error;
           }
+          checkTools(value, tools);
           handshake = { ctx: createRunContext<P>(base, value, dispatch), runId: frame.runId };
           engine.send(startFrame(value, env, secrets, options));
           const runPhase = runDeadline(value, timeoutSecs, elapsedSecs());
@@ -443,6 +493,10 @@ export async function run<P extends PlanSpec>(
         case "finished":
           terminal = frame;
           stop();
+          break;
+        case "tool_call":
+          if (!started) throw new Error("Orno sent a tool call before the run started");
+          void callTool(frame);
           break;
       }
     }

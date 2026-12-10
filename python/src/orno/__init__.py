@@ -81,7 +81,14 @@ from ._events import (
     WorktreeCreatedEvent,
     is_event,
 )
-from ._run import EventCallback, EventErrorPolicy, Plan, RunCallback, run
+from ._run import (
+    CallbackToolFn,
+    EventCallback,
+    EventErrorPolicy,
+    Plan,
+    RunCallback,
+    run,
+)
 from ._types import (
     AgentConfig,
     AgentPolicy,
@@ -89,6 +96,7 @@ from ._types import (
     AssistantMessage,
     BashEnv,
     BuiltinPiiRecognizer,
+    CallbackToolSpec,
     ChatMessage,
     ChatToolCall,
     CommandResult,
@@ -154,6 +162,8 @@ __all__ = [
     "BashEnv",
     "BudgetKind",
     "BuiltinPiiRecognizer",
+    "CallbackToolFn",
+    "CallbackToolSpec",
     "ChatMessage",
     "ChatToolCall",
     "CommandCall",

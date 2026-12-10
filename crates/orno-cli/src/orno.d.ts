@@ -492,6 +492,18 @@ interface CommandTool {
   allow_args?: boolean;
 }
 
+/** A tool an SDK host serves with its own function; agents call it as `callback.<name>`. */
+interface CallbackTool {
+  /** What the model reads; must not be blank. */
+  description: string;
+  /** JSON Schema object of the arguments, shown to the model as is. */
+  input_schema: Record<string, unknown>;
+  /** Side effects of the host function, checked against the calling agent's gates. */
+  effect: DeclaredEffect;
+  /** Seconds the host may take to answer; the calling agent's deadline caps it. */
+  timeout_secs?: number | null;
+}
+
 type JwtAlgorithm = "RS256" | "RS384" | "RS512" | "ES256" | "ES384";
 
 type McpAuthConfig =
@@ -577,6 +589,8 @@ interface PlanSpec {
   budget: SpecBudget;
   agents?: Record<string, AgentConfig>;
   commands?: Record<string, CommandSpec>;
+  /** Served only by the SDKs (`tools` run option); keys use letters, digits, `_` and `-`. */
+  callback_tools?: Record<string, CallbackTool>;
   mcp_servers?: Record<string, McpServerConfig>;
   git?: GitSpec | null;
   /** Middleware defaults for agents and run-level processing. */

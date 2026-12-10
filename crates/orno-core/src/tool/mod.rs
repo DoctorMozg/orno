@@ -4,6 +4,7 @@
 //! handlers assume they are already cleared to act.
 
 pub mod bash;
+pub mod callback;
 pub mod command;
 pub mod edit;
 mod fs_util;
@@ -40,6 +41,9 @@ use crate::sandbox::{Bwrap, SandboxSpec};
 use net_guard::DomainRules;
 
 pub use bash::BashHandler;
+pub use callback::{
+    CallbackCall, CallbackHub, CallbackReply, CallbackToolHandler, callback_tool_handlers,
+};
 pub use command::{CommandToolHandler, command_tool_handlers};
 pub use edit::EditHandler;
 pub use glob::GlobHandler;

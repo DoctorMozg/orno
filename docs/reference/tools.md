@@ -7,7 +7,7 @@ Every tool an agent can call routes through a `ToolHandler` impl. Each handler d
 - A **JSON Schema** for arguments, generated from the handler's `*Args` struct via `schemars`.
 - A declared **effect class** that `LoopAgent` checks against the agent's `policy` before dispatch.
 
-This page documents the eight builtin tools, the synthetic `subagent.<name>` tool, commands offered as `cmd.<name>` tools, and the wire form for MCP-advertised tools. The policy fields that gate them are in [Pipeline JS › policy](pipeline-js.md#policy).
+This page documents the eight builtin tools, the synthetic `subagent.<name>` tool, commands offered as `cmd.<name>` tools, SDK host functions offered as `callback.<name>` tools, and the wire form for MCP-advertised tools. The policy fields that gate them are in [Pipeline JS › policy](pipeline-js.md#policy).
 
 An agent only gets the tools listed in its `allowed_tools`. Omitting the field is the same as `[]`: the model is offered no tools, and any tool call ends the call with a `tool_denied` failure whose `reason_code` is `not_listed`. The one exception is `Respond`, offered whenever the agent declares `output_schema`.
 
@@ -35,6 +35,7 @@ A tool whose effect class is not satisfied by the active `AgentPolicy` is denied
 | `WebFetch` | `timeout_secs` 1 to 600 (default 30). 1 MiB response body. At most 5 redirect hops.                                           |
 | `SetState` | Serialized `state` at most `--stderr-tail-bytes` (default 2 KB).                                                              |
 | `cmd.<name>` | The command's `timeout_secs`, cut short by the calling agent call's deadline. `--max-node-output-bytes` (default 8 MiB) captured per stream, as for `ctx.cmd`. |
+| `callback.<name>` | The tool's `timeout_secs`, cut short by the calling agent call's deadline; without one, only that deadline. |
 | every tool | Output entering the conversation is capped by `policy.max_tool_output_bytes` (default 256 KiB), head-truncated with an ellipsis. |
 
 ## Root modes
@@ -72,9 +73,9 @@ A tool failure the model can act on is **recoverable**: the loop feeds it back a
 | Recoverable (returned to the model)                                              | Terminal (node fails)                                                              |
 | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
 | A missing file (`not_found`) or non-UTF-8 content a tool cannot use (`invalid_data`) | Path-jail and policy denials from inside a handler, `WebFetch` URL and redirect checks included (`ToolError::Denied`) |
-| `Bash`, `WebFetch`, `cmd.<name>` or MCP call timeout (`timeout`), where the `Bash` and `cmd.<name>` messages include partial output | Internal failures (`ToolError::Invocation`): spawn errors, connect-time address refusals, an MCP connection dropped mid-call |
+| `Bash`, `WebFetch`, `cmd.<name>`, `callback.<name>` or MCP call timeout (`timeout`), where the `Bash` and `cmd.<name>` messages include partial output | Internal failures (`ToolError::Invocation`): spawn errors, connect-time address refusals, an MCP connection dropped mid-call, an SDK host gone while a `callback.<name>` call waits |
 | `Edit` with zero or several matches (`no_match`)                                  | Oversize `SetState` (`ToolError::StateTooLarge`)                                    |
-| MCP result with `isError: true`, or a `cmd.<name>` that exits non-zero or is killed (`tool_reported`) | Malformed arguments (`ToolError::InvalidArgs`), unless `on_parse_error: retry_once` feeds the first one back (one parse-error retry per agent run, and the second parse error anywhere in the run terminates with `ParseFailed`) |
+| MCP result with `isError: true`, a `cmd.<name>` that exits non-zero or is killed, or a `callback.<name>` function that raises (`tool_reported`) | Malformed arguments (`ToolError::InvalidArgs`), unless `on_parse_error: retry_once` feeds the first one back (one parse-error retry per agent run, and the second parse error anywhere in the run terminates with `ParseFailed`) |
 
 Effect-class and domain denials by the loop itself are a third path: a `denied: ...` result plus `tool_denied`, never terminal. Every refusal, terminal or not, emits one `tool_denied` event with a [`reason_code`](events.md#tool_denied). See [errors.md](errors.md#toolerror) for the types.
 
@@ -338,6 +339,45 @@ The result:
 - Out of time: a recoverable `timeout` error with the output captured before the kill.
 - The program cannot start: `ToolError::Invocation`, which ends the node.
 - The sandbox cannot start, for example in a run with no `bwrap`: denied with `sandbox_unavailable` (`ToolError::Denied`), as `Bash` is, which ends the node. No process starts.
+
+### `callback.<name>`
+
+A tool declared under [`callback_tools`](pipeline-js.md#spec-shape) is served by a function of the SDK host that runs the pipeline, and is offered to agents as `callback.<name>`. Only the Python and npm SDKs can serve one: `orno run` and `orno validate` refuse a plan that declares any.
+
+```python
+async def lookup(args: dict[str, orno.JsonValue]) -> orno.JsonValue:
+    return directory[args["q"]]
+
+plan = {
+    "callback_tools": {"lookup": {
+        "description": "Look a user up by name.",
+        "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}},
+        "effect": "read_only",
+        "timeout_secs": 10,
+    }},
+    "agents": {"helper": {"allowed_tools": ["callback.lookup"], ...}},
+    ...
+}
+await orno.run(lambda _: plan, callback, tools={"lookup": lookup})
+```
+
+| Field          | Type    | Required | Description                                                                 |
+| -------------- | ------- | -------- | --------------------------------------------------------------------------- |
+| `description`  | string  | yes      | What the model reads; must not be blank.                                    |
+| `input_schema` | object  | yes      | JSON Schema of the arguments, shown to the model as is. Must compile.       |
+| `effect`       | string  | yes      | `read_only`, `network`, `mutations` or `mutations_and_network`.             |
+| `timeout_secs` | integer | no       | Seconds the function may take; greater than zero.                           |
+
+A name uses only ASCII letters, digits, `_` and `-`. The SDK checks that its `tools` keys equal the plan's `callback_tools` keys and raises before the run starts when they differ. An agent reaches the tool only by listing `callback.<name>` in `allowed_tools`, and the declared `effect` is checked against its gates as for `cmd.<name>`: orno cannot see what the function does, so the declaration is the pipeline author's claim.
+
+The model's arguments, always a JSON object, go to the host as a `tool_call` frame and the function receives them as its one argument. It may be synchronous or `async`. The result:
+
+- The function returns: a string is the tool result as is, any other JSON value its compact JSON.
+- The function raises: a recoverable `tool_reported` error with `<ExceptionType>: <message>`. The host logs the exception with its traceback (Python: the `orno` logger; npm: `console.error`). The agent continues.
+- No answer within the limit: a recoverable `timeout` error. The limit is `timeout_secs`, shortened to what is left of the calling agent call's deadline. A call made after that deadline has passed is not sent. A late answer is ignored.
+- The host goes away while the call waits: `ToolError::Invocation`, which ends the node.
+
+Wire-form name: `callback_<name>`. The result goes through the same `max_tool_output_bytes` cap and redaction as every tool result, and a recording keeps it inside the agent call's entry, so replay needs no host.
 
 ## Tool dispatch flow
 
