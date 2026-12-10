@@ -182,6 +182,10 @@ pub struct ToolInvocation<'a> {
     /// An absolute path must sit inside some root; a relative one
     /// resolves against `roots[0]`. Non-file handlers ignore this field.
     pub roots: &'a [Root],
+    /// Roots of every ancestor of the calling agent that declared any, from
+    /// `AgentRequest::ancestor_roots`. `SubagentHandler` holds a child to each set
+    /// as well as to `roots`. Empty outside a subagent (and in unit tests).
+    pub ancestor_roots: &'a [Arc<[Root]>],
     /// The calling agent's `search` policy for `Grep` / `Glob`. The default
     /// outside a `LoopAgent` (unit tests).
     pub search: SearchPolicy,
@@ -335,6 +339,7 @@ impl<'a> ToolInvocation<'a> {
             state_handle: None,
             budget: None,
             roots: &[],
+            ancestor_roots: &[],
             search: SearchPolicy::default(),
             bash_env: &NO_BASH_ENV,
             domains: DomainRules::default(),
@@ -356,6 +361,7 @@ impl<'a> ToolInvocation<'a> {
             state_handle: None,
             budget: None,
             roots,
+            ancestor_roots: &[],
             search: SearchPolicy::default(),
             bash_env: &NO_BASH_ENV,
             domains: DomainRules::default(),

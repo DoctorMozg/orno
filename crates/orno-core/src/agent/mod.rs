@@ -24,7 +24,7 @@ use crate::llm::{
     Effort, EffortResolution, EndpointOverride, OrnoChatMessage, StreamObserver, Usage,
 };
 use crate::middleware::ResolvedMiddleware;
-use crate::pipeline::schema::{AgentPolicy, Price};
+use crate::pipeline::schema::{AgentPolicy, Price, Root};
 
 pub use budget::BudgetScope;
 pub use cancel::{CancelHandle, CancelSignal, cancel_pair};
@@ -97,6 +97,11 @@ pub struct AgentRequest {
     /// A runtime handle, so it is never serialized.
     #[serde(skip)]
     pub parent_budget: Option<Arc<BudgetScope>>,
+    /// Roots of every ancestor that declared any, set by `SubagentHandler` for a
+    /// child. Each delegation is checked against every set, not only the
+    /// caller's. Empty on a root request; runtime state, so never serialized.
+    #[serde(skip)]
+    pub ancestor_roots: Vec<Arc<[Root]>>,
     /// Schema the final answer must satisfy. When set, the agent exposes
     /// the synthetic `Respond` tool and finishes through it.
     #[serde(default)]
@@ -134,6 +139,7 @@ impl std::fmt::Debug for AgentRequest {
             .field("allowed_tools", &self.allowed_tools)
             .field("depth", &self.depth)
             .field("parent_budget", &self.parent_budget)
+            .field("ancestor_roots", &self.ancestor_roots)
             .field("output_schema", &self.output_schema)
             .field("endpoint", &self.endpoint)
             .field("price", &self.price)

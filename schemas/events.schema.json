@@ -1787,12 +1787,12 @@
           "const": "outside_roots"
         },
         {
-          "description": "A write lands in a path whose most specific root is `ro`, or an `ro` root cannot be located.",
+          "description": "A write lands in a path whose most specific root is `ro`, an `ro` root cannot be located,\nor `Bash` has no `sandbox` while the agent has an `ro` root.",
           "type": "string",
           "const": "read_only_root"
         },
         {
-          "description": "A path is malformed or names something other than a regular file.",
+          "description": "A path is malformed or names something other than a regular file, or a root contains `..`.",
           "type": "string",
           "const": "invalid_path"
         },
@@ -1812,7 +1812,7 @@
           "const": "sandbox_unavailable"
         },
         {
-          "description": "A subagent's roots are not inside its parent's, or an `rw` child root overlaps a parent `ro` root.",
+          "description": "A subagent's roots or `sandbox` `rw` paths escape those of its parent or any rooted ancestor,\nor it lists `Bash` without sandboxed roots while one of them has an `ro` root.",
           "type": "string",
           "const": "subagent_root_escape"
         }

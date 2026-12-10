@@ -177,18 +177,28 @@ impl SubagentHandler {
         Ok(content)
     }
 
-    /// Run `check_child_roots` off the async runtime, since it canonicalizes every root.
-    async fn check_child_roots_blocking(&self, inv: &ToolInvocation<'_>) -> Result<(), ToolError> {
-        // An unjailed parent does not constrain its children.
-        if inv.roots.is_empty() {
-            return Ok(());
+    /// Hold the child to the caller's roots and to every rooted ancestor's, and return
+    /// those sets for the child to pass on. Runs off the async runtime: it canonicalizes.
+    async fn check_child_roots_blocking(
+        &self,
+        inv: &ToolInvocation<'_>,
+    ) -> Result<Vec<Arc<[Root]>>, ToolError> {
+        let mut sets = inv.ancestor_roots.to_vec();
+        // An unjailed caller adds no constraint of its own.
+        if !inv.roots.is_empty() {
+            sets.push(Arc::from(inv.roots));
         }
-        check_child_shell(&self.child_agent_name, inv.roots, &self.child_config)?;
+        if sets.is_empty() {
+            return Ok(sets);
+        }
         let child_name = self.child_agent_name.clone();
-        let parents = inv.roots.to_vec();
-        let children = self.child_config.policy.roots.clone();
+        let child = self.child_config.clone();
         run_blocking("Subagent", move || {
-            check_child_roots(&child_name, &parents, &children)
+            for parents in &sets {
+                check_child_shell(&child_name, parents, &child)?;
+                check_child_roots(&child_name, parents, &child.policy.roots)?;
+            }
+            Ok(sets)
         })
         .await
     }
@@ -208,14 +218,13 @@ fn check_child_shell(
         return Ok(());
     }
     let policy = &child.policy;
-    let gap = if policy.roots.is_empty() {
-        "declares no `roots`"
-    } else if policy.sandbox.is_none() {
-        "has no `sandbox`"
-    } else if policy.unconfined_shell {
-        "sets `unconfined_shell`"
-    } else {
-        return Ok(());
+    let gap = match &policy.sandbox {
+        _ if policy.roots.is_empty() => "declares no `roots`",
+        None => "has no `sandbox`",
+        Some(_) if policy.unconfined_shell => "sets `unconfined_shell`",
+        Some(sandbox) => {
+            return check_child_sandbox_rw(child_name, parents, &policy.roots, &sandbox.rw);
+        },
     };
     warn!(
         subagent.child = %child_name,
@@ -226,6 +235,62 @@ fn check_child_shell(
         "subagent `{child_name}` lists `Bash` but {gap}, so its shell could write into the parent's read-only root `{}`",
         ro.path().display(),
     )))
+}
+
+/// A confined child's shell still writes through its `sandbox.rw` mounts, so each must
+/// resolve inside one of the child's `rw` roots and clear of every parent `ro` root.
+fn check_child_sandbox_rw(
+    child_name: &str,
+    parents: &[Root],
+    children: &[Root],
+    sandbox_rw: &[PathBuf],
+) -> Result<(), ToolError> {
+    if sandbox_rw.is_empty() {
+        return Ok(());
+    }
+    let resolve = |path: &Path, what: &str| {
+        path.canonicalize().map_err(|e| {
+            warn!(
+                subagent.child = %child_name,
+                subagent.path = %path.display(),
+                "subagent sandbox check cannot resolve a path, refusing the subagent",
+            );
+            root_escape(format!(
+                "subagent `{child_name}` cannot be checked: {what} `{}` cannot be resolved ({e})",
+                path.display(),
+            ))
+        })
+    };
+    let resolve_roots = |roots: &[Root], mode: RootMode, what: &str| {
+        roots
+            .iter()
+            .filter(|root| root.mode() == mode)
+            .map(|root| resolve(root.path(), what))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let child_rw = resolve_roots(children, RootMode::Rw, "root")?;
+    let parent_ro = resolve_roots(parents, RootMode::Ro, "parent root")?;
+    for path in sandbox_rw {
+        let resolved = resolve(path, "sandbox `rw` path")?;
+        let problem = if !child_rw.iter().any(|root| resolved.starts_with(root)) {
+            "is outside every `rw` root of the subagent".to_owned()
+        } else if let Some(ro) = parent_ro.iter().find(|ro| overlaps_ro_root(&resolved, ro)) {
+            format!("overlaps the parent's read-only root `{}`", ro.display())
+        } else {
+            continue;
+        };
+        warn!(
+            subagent.child = %child_name,
+            subagent.sandbox_rw = %path.display(),
+            "refusing a subagent whose sandbox could write into a parent ro root",
+        );
+        return Err(root_escape(format!(
+            "subagent `{child_name}` sandbox `rw` path `{}` resolves to `{}`, which {problem}",
+            path.display(),
+            resolved.display(),
+        )));
+    }
+    Ok(())
 }
 
 /// Refuse a child whose canonical roots escape the parent's: an `rw` child root needs an
@@ -384,7 +449,7 @@ impl ToolHandler for SubagentHandler {
         })?;
 
         let child_depth = inv.depth + 1;
-        self.check_child_roots_blocking(&inv).await?;
+        let ancestor_roots = self.check_child_roots_blocking(&inv).await?;
         let endpoint = self
             .child_config
             .endpoint()
@@ -417,6 +482,7 @@ impl ToolHandler for SubagentHandler {
             // Charging the parent's scope is what makes token and tool-call
             // limits hold across the whole subagent tree.
             parent_budget: inv.budget.clone(),
+            ancestor_roots,
             output_schema: self.child_config.output_schema.clone(),
             endpoint,
             price: self.child_config.price,
@@ -818,6 +884,55 @@ mod tests {
         let child = shaped_child(base.path(), Shape::BashNoRoots);
 
         assert_outcome(check_child_shell("child", &parent, &child), None);
+    }
+
+    // Parent: rw `repo`, ro `repo/vendor`; the child's rw root `repo/sub` is fine, its sandbox mount may not be.
+    #[rstest::rstest]
+    #[case::sandbox_rw_over_the_parent_ro_root("repo", ESCAPE)]
+    #[case::sandbox_rw_on_the_parent_ro_root("repo/vendor", ESCAPE)]
+    #[case::sandbox_rw_outside_the_child_rw_root("repo/src", ESCAPE)]
+    #[case::sandbox_rw_inside_the_child_rw_root("repo/sub", None)]
+    fn subagent_child_sandbox_rw_must_stay_in_its_rw_roots_and_off_parent_ro_roots(
+        #[case] sandbox_rw: &str,
+        #[case] expected: Option<ToolDenialCode>,
+    ) {
+        let base = parent_tree();
+        let parent = under(
+            base.path(),
+            &[("repo", RootMode::Rw), ("repo/vendor", RootMode::Ro)],
+        );
+        let mut child = shaped_child(base.path(), Shape::BashSandboxed);
+        child.policy.sandbox = Some(crate::sandbox::SandboxSpec {
+            ro: Vec::new(),
+            rw: vec![base.path().join(sandbox_rw)],
+            network: false,
+        });
+
+        assert_outcome(check_child_shell("child", &parent, &child), expected);
+    }
+
+    // Lexically inside the child's rw root `repo/sub`, canonically the parent's ro root.
+    #[cfg(unix)]
+    #[test]
+    fn subagent_child_sandbox_rw_symlinked_into_the_parent_ro_root_is_refused() {
+        let base = parent_tree();
+        std::os::unix::fs::symlink(
+            base.path().join("repo/vendor"),
+            base.path().join("repo/sub/link"),
+        )
+        .expect("symlink");
+        let parent = under(
+            base.path(),
+            &[("repo", RootMode::Rw), ("repo/vendor", RootMode::Ro)],
+        );
+        let mut child = shaped_child(base.path(), Shape::BashSandboxed);
+        child.policy.sandbox = Some(crate::sandbox::SandboxSpec {
+            ro: Vec::new(),
+            rw: vec![base.path().join("repo/sub/link")],
+            network: false,
+        });
+
+        assert_outcome(check_child_shell("child", &parent, &child), ESCAPE);
     }
 
     // The delegation-time check passes; the child then relinks its nested `rw` root out of its parent root.

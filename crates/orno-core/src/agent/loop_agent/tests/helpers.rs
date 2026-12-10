@@ -94,6 +94,7 @@ pub(crate) fn request() -> AgentRequest {
         allowed_tools: Vec::new(),
         depth: 0,
         parent_budget: None,
+        ancestor_roots: Vec::new(),
         output_schema: None,
         endpoint: None,
         price: None,
