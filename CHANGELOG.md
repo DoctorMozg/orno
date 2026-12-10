@@ -5,6 +5,82 @@ one line per change under Features, Improvements, Changes, Fixes and Breaking
 changes, with a link to its PR or commit.
 The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 3.0.0 - 2026-12-10
+
+### Features
+
+- Agent `history` and `transcript`: a call continues an earlier conversation from `AgentRequest.history` and returns the messages it added in `AgentRun.transcript`. JS agent calls take a `history` option and resolve with `transcript`. See [Carry history across calls](docs/how-to/embed-orno-core.md#carry-history-across-calls). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `LoopHooks` on `LoopAgent` (`before_llm_call`, `before_dispatch`, `after_result`), awaited for the root agent and every subagent. A `HookAbort` at any depth ends the run. See [Gate the loop with hooks](docs/how-to/embed-orno-core.md#gate-the-loop-with-hooks). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- Embedder cancellation through `cancel_pair`, `CancelHandle` and `AgentRequest.cancel`. A cancelled call closes its open tool calls with `INTERRUPTED_TOOL_RESULT`, so `history` plus `transcript` resumes it. See [Cancel and resume](docs/how-to/embed-orno-core.md#cancel-and-resume). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `orno-core` cargo features `script`, `mcp`, `mcp-auth` and `sandbox`, all on by default. See [Pick cargo features](docs/how-to/embed-orno-core.md#pick-cargo-features). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `no-default-features` CI job: checks, lints and tests `orno-core` with no default features, and checks each feature on its own. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `LlmTransport::stream` and `StreamObserver`: model text deltas reach the observer set on `AgentRequest.stream`. The default `stream` calls `complete`. See [Stream text deltas](docs/how-to/embed-orno-core.md#stream-text-deltas). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- Provider blocks orno does not model, such as Anthropic's `server_tool_use`, are kept as `RawBlock` (`raw` on `OrnoChatMessage::Assistant` and `OrnoChatMessage::ToolCalls`, `LlmResponse.raw_blocks`) and sent back on requests to the same provider. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- Images in user messages and tool results: `ImagePart` on `OrnoChatMessage::User` and `OrnoChatMessage::ToolResult`, and `ToolOutput.images` from `ToolHandler::invoke_output`. See [Keep raw blocks and send images](docs/how-to/embed-orno-core.md#keep-raw-blocks-and-send-images). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `prompt_cache` with the `anthropic` provider marks explicit cache breakpoints after the tool definitions and after the system prompt. See [Prompt caching](docs/reference/middleware.md#prompt-caching). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- SDK types for `history` and `transcript` (Python `ChatMessage`), and the `examples/multi-turn` pipeline. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `price.cache_write_usd_per_mtok` and `price.cache_write_1h_usd_per_mtok` price cache writes. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `run_finished.usage` carries the run's token and cost totals. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- SDK `RunResult.usage`, and `spend` in the error details of a failed run. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `worker_info()` (Python) and `workerInfo()` (npm), and the SDK version as `orno.__version__` (Python) and `version` (npm). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `run_started.orno_version`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `llm_request_started.effort`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- SDK run options `max_parallel`, `excerpt_bytes` and `max_node_output_bytes` (`maxParallel`, `excerptBytes`, `maxNodeOutputBytes` in npm). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- Plan-level `mcp_defaults` with `call_timeout_secs` for servers that set none. See [mcp_defaults](docs/reference/pipeline-js.md#mcp_defaults). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- Per-server MCP `effect`: `read_only`, `network`, `mutations` or `mutations_and_network` (default). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- Read-only roots: `policy.roots` entries `{ path, mode: "ro" | "rw" }`. See [Root modes](docs/reference/tools.md#root-modes). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `policy.search` (`hidden`, `respect_ignore`) controls how `Grep` and `Glob` walk the roots. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `policy.bash_env` (`set`, `pass`) sets the `Bash` environment. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `retry` at plan level and per agent: `max_attempts`, `base_delay_ms`, `max_delay_ms`. See [retry](docs/reference/pipeline-js.md#retry). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `policy.max_output_tokens` caps the tokens per response. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `cmd.<name>` tools: a command with a `tool` block is offered to agents. See [`cmd.<name>`](docs/reference/tools.md#cmdname). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `callback.<name>` tools from `callback_tools`, served by SDK callbacks. See [`callback.<name>`](docs/reference/tools.md#callbackname). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `FakeLlm` offline test helper in `orno.testing` (Python) and `@doctormozg/orno/testing` (npm). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- Python source distribution (sdist) on PyPI. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `mcp-auth` cargo feature: rmcp OAuth client credentials for http MCP servers, on by default. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `RmcpClient::from_pipes` for MCP servers the host spawns. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `RmcpClient::with_call_timeout` and `RmcpClient::with_startup_timeout`, where `None` switches the timeout off. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `GenAiTransportOptions` (`env_key_fallback`, `top_level_cache_marker`) and `GenAiTransport::from_providers_with_options`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+
+### Improvements
+
+- SDK worker timeouts report the `phase` (`handshake` or `run`) and the real deadline. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- Callback exceptions keep their type and traceback. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- A call to an unknown agent or command name lists the declared ones. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- LLM retries honor `retry-after`, in seconds or as an HTTP date, capped by `retry.max_delay_ms`. See [LLM retries](docs/reference/errors.md#llm-retries). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- Docs: the capability probe, JSON Schema handling and the `tool_choice` rationale. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+
+### Changes
+
+- A failing `on_event` callback is logged and no longer aborts the run, and `on_event_error` (`onEventError` in npm) set to `"raise"` aborts it. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- Completions and the models probe use the named Anthropic API-version constants `ANTHROPIC_API_VERSION` and `ANTHROPIC_MODELS_API_VERSION`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- The default LLM retry budget is 3 requests in total (`retry.max_attempts: 3` counts the first try), and 2.x made up to 4 (1 + 3 retries). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- Sandboxed `Bash` binds the agent's `rw` roots writable even when `sandbox.rw` omits them. See [Bubblewrap sandbox](docs/security.md#bubblewrap-sandbox). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- SDK callback results must be plain JSON in both SDKs, and other values (`Date` or `toJSON` objects in npm, `NaN`, cycles) are reported as `tool_reported`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+
+### Fixes
+
+- HTTP 529 and other 5xx responses were not retried. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `WebFetch` connect-time DNS refusals are reported as `executor_error` instead of `tool_denied`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- Secrets-map values are redacted from provider error bodies in `LlmError` and `AgentError` text. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+
+### Breaking changes
+
+- `Agent::run` returns `AgentRun { transcript, result }` instead of a `Result`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `AgentRequest` has new fields, including `history`, `cancel` and `stream`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `OrnoChatMessage::User` and `OrnoChatMessage::ToolResult` gained `images`, and `OrnoChatMessage::Assistant` and `OrnoChatMessage::ToolCalls` gained `raw`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `LlmResponse` gained `raw_blocks`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `builtin_handlers` depends on the cargo features: without `sandbox`, a sandboxed `Bash` call is denied even when a `Bwrap` is passed. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- New `AgentError` variants `HookAborted` and `Cancelled`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- Event `usage` fields renamed: `prompt_tokens` to `input_tokens`, `completion_tokens` to `output_tokens`. 2.x recordings still replay. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- An MCP `tools/call` timeout returns to the model as a recoverable tool error. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `Grep` and `Glob` no longer apply ignore files above the walk root. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- Cache token counts (`cache_read_tokens`, `cache_write_tokens`, `cache_write_1h_tokens`) appear in event `usage` by default, and are omitted under `pii`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- An agent with an `ro` root that lists `Bash` without a `sandbox` fails validation, and such a call is denied with `read_only_root`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `schema_version` 10 on `run_started`, `run_finished`, `llm_request_started`, `llm_response_received` and `tool_call_recorded`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- MCP OAuth (`oauth_client_secret`, `oauth_private_key_jwt`) needs the `orno-core` feature `mcp-auth`, and `--no-default-features --features mcp` builds refuse such servers. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- 2.x readers cannot read 3.0 recordings and event streams: the usage fields are renamed, and `run_started.orno_version` and `run_finished.usage` are required. 3.0 still replays 2.x recordings. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+
 ## 2.3.0 - 2026-12-07
 
 ### Features

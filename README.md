@@ -18,7 +18,7 @@ One bad prompt and an agent loop in CI will burn a weekend of tokens, hit endpoi
 - **The contract is data.** `plan()` returns the limits as a plain object, orno validates it before anything runs and enforces it at runtime. No policy library to keep in sync, and no place for the script to quietly disable the limits.
 - **One binary, one JS file.** There's no server, database or scheduler to babysit. Drop the binary on a runner and call it.
 - **Two streams, no parser.** NDJSON events go to stdout and tracing JSON to stderr. Pipe stdout into `jq`, Splunk, or Datadog as-is. The streams never cross.
-- **A GitHub Action you pin like any other.** Put `DoctorMozg/orno@v2.3.0` in the workflow, add a secrets file alongside, done.
+- **A GitHub Action you pin like any other.** Put `DoctorMozg/orno@v3.0.0` in the workflow, add a secrets file alongside, done.
 
 ## The five strictness dimensions
 
@@ -43,10 +43,10 @@ On top of the per-agent policy, the spec's `budget` caps the whole run: agent ca
 Grab the latest release binary for your platform:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/DoctorMozg/orno/v2.3.0/install.sh | bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/DoctorMozg/orno/v3.0.0/install.sh | bash
 ```
 
-The script pulls `orno` from GitHub Releases and drops it into `${CARGO_HOME:-$HOME/.cargo}/bin`. Override the destination with `ORNO_INSTALL_DIR=/path/to/bin`, or pin a version with `ORNO_VERSION=v2.3.0`.
+The script pulls `orno` from GitHub Releases and drops it into `${CARGO_HOME:-$HOME/.cargo}/bin`. Override the destination with `ORNO_INSTALL_DIR=/path/to/bin`, or pin a version with `ORNO_VERSION=v3.0.0`.
 
 Supported targets: `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (static, for any Linux distribution), `aarch64-apple-darwin`, and `x86_64-pc-windows-msvc` (via Git Bash). Releases before v2.3.0 ship only `x86_64-unknown-linux-gnu` for Linux, which the script picks for those versions.
 
@@ -69,7 +69,7 @@ an `orno` binary on `PATH`, for example one built with `cargo install orno`. [Ru
 Run an orno pipeline from a workflow without bringing your own binary:
 
 ```yaml
-- uses: DoctorMozg/orno@v2.3.0
+- uses: DoctorMozg/orno@v3.0.0
   with:
     pipeline: examples/hello/pipeline.js
     command: run                # run | plan | validate | replay (default: run)
@@ -79,7 +79,7 @@ Run an orno pipeline from a workflow without bringing your own binary:
 
 `pipeline` is the file handed to the subcommand, so with `command: replay` it is the recording. `secrets-file` is forwarded as `--secrets-file`, which only `orno run` accepts.
 
-Pin to a tagged release (`@v2.3.0`) when you want the run reproducible. Pin to the major tag (`@v2`) if you'd rather take non-breaking patches as they ship. The action installs orno into the runner's tool cache and runs the pipeline. Stdout is NDJSON and stderr is tracing JSON, the same shape you'd see invoking it locally.
+Pin to a tagged release (`@v3.0.0`) when you want the run reproducible. Pin to the major tag (`@v3`) if you'd rather take non-breaking patches as they ship. The action installs orno into the runner's tool cache and runs the pipeline. Stdout is NDJSON and stderr is tracing JSON, the same shape you'd see invoking it locally.
 
 ### Build from source
 
