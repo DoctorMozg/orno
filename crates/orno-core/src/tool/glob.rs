@@ -348,6 +348,25 @@ mod tests {
         assert_eq!(out, expected);
     }
 
+    #[rstest]
+    #[case::ignore_off(policy(true, false))]
+    #[case::ignore_on(policy(true, true))]
+    #[tokio::test]
+    async fn git_directory_is_never_listed_even_with_hidden_on(#[case] search: SearchPolicy) {
+        let tmp = TempDir::new().unwrap();
+        for rel in [".git/config", ".git/HEAD", ".hidden/h.rs", "a.rs"] {
+            let path = tmp.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "needle\n").unwrap();
+        }
+
+        let out = glob_with_policy(&roots_of(&[&tmp]), search, json!({"pattern": "**/*"}))
+            .await
+            .unwrap();
+
+        assert_eq!(out, ".hidden/h.rs\na.rs");
+    }
+
     #[test]
     fn handler_metadata_matches_the_contract() {
         assert_eq!(GlobHandler.name(), "Glob");

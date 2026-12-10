@@ -18,7 +18,7 @@ use tracing::{debug, instrument};
 use super::fs_util::{MAX_FILE_BYTES, open_nofollow, run_blocking};
 use super::path_guard::{Access, jail_path};
 use super::search_util::{
-    PathMatcher, canonical_primary_root, count_ignored, push_skipped_line, walk_files,
+    PathMatcher, Skipped, canonical_primary_root, count_ignored, push_skipped_line, walk_files,
 };
 use super::{ToolEffect, ToolHandler, ToolInvocation, protect_jail_diagnostic};
 use crate::error::ToolError;
@@ -264,7 +264,7 @@ impl Query {
     }
 
     /// Ignored files the search would have scanned; content plays no part in the count.
-    fn skipped(&self, search_root: &Path) -> usize {
+    fn skipped(&self, search_root: &Path) -> Skipped {
         count_ignored(search_root, self.policy, |file| {
             self.wants(search_root, file)
         })
@@ -277,7 +277,7 @@ impl Query {
     }
 }
 
-fn finish_search(mut out: String, truncated: bool, skipped: usize, limit: usize) -> String {
+fn finish_search(mut out: String, truncated: bool, skipped: Skipped, limit: usize) -> String {
     if truncated {
         let _ = writeln!(
             out,
@@ -453,11 +453,11 @@ mod tests {
     #[rstest]
     #[case::case_sensitive_skips_ignored_hidden_binary(
         json!({"pattern": "needle"}),
-        "a.rs:2:let needle = 1;\n(1 paths skipped by ignore rules)"
+        "a.rs:2:let needle = 1;\n(1 paths skipped by ignore rules)\n"
     )]
     #[case::case_insensitive(
         json!({"pattern": "needle", "case_insensitive": true}),
-        "a.rs:2:let needle = 1;\nsub/b.rs:1:Needle here\n(1 paths skipped by ignore rules)"
+        "a.rs:2:let needle = 1;\nsub/b.rs:1:Needle here\n(1 paths skipped by ignore rules)\n"
     )]
     #[case::extension_glob_matches_any_depth(
         json!({"pattern": "(?i)needle|nothing", "glob": "*.txt"}),
@@ -659,7 +659,7 @@ mod tests {
 
         assert_eq!(
             out,
-            "a.rs:2:let needle = 1;\n(1 paths skipped by ignore rules)"
+            "a.rs:2:let needle = 1;\n(1 paths skipped by ignore rules)\n"
         );
     }
 
@@ -699,7 +699,7 @@ mod tests {
 
         assert_eq!(
             out,
-            "a.rs:2:let needle = 1;\n(1 paths skipped by ignore rules)"
+            "a.rs:2:let needle = 1;\n(1 paths skipped by ignore rules)\n"
         );
     }
 
@@ -836,11 +836,11 @@ mod tests {
         assert_eq!(out.lines().collect::<Vec<_>>(), expected, "{out}");
     }
 
-    // Exact strings: the footer is the last line, with no trailing newline after it.
+    // Exact strings: the footer ends with a newline only when the text before it did.
     #[rstest]
     #[case::footer_follows_the_last_hit(
         json!({"pattern": "needle"}),
-        "plain.rs:1:needle plain\n(3 paths skipped by ignore rules)"
+        "plain.rs:1:needle plain\n(3 paths skipped by ignore rules)\n"
     )]
     #[case::content_is_not_part_of_the_count(
         json!({"pattern": "zzz-absent"}),
@@ -889,7 +889,34 @@ mod tests {
             out,
             "plain.rs:1:needle one\n\
              [truncated: showing first 1 matches; narrow `pattern`, `path` or `glob`]\n\
-             (3 paths skipped by ignore rules)"
+             (3 paths skipped by ignore rules)\n"
+        );
+    }
+
+    #[rstest]
+    #[case::ignore_off(policy(true, false))]
+    #[case::ignore_on(policy(true, true))]
+    #[tokio::test]
+    async fn git_directory_is_never_searched_even_with_hidden_on(#[case] search: SearchPolicy) {
+        let tmp = TempDir::new().unwrap();
+        for (rel, body) in [
+            (".git/config", "needle in git config\n"),
+            (".git/HEAD", "needle in head\n"),
+            (".hidden/h.rs", "needle hidden\n"),
+            ("a.rs", "let needle = 1;\n"),
+        ] {
+            let path = tmp.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+
+        let out = grep_with_policy(&roots_of(&[&tmp]), search, json!({"pattern": "needle"}))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            out,
+            ".hidden/h.rs:1:needle hidden\na.rs:1:let needle = 1;\n"
         );
     }
 
