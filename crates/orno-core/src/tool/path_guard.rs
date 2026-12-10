@@ -287,6 +287,24 @@ fn check_writable(roots: &[Root], resolved: &Path) -> Result<(), ToolError> {
     }
 }
 
+/// A `..` in a root would make its lexical depth and nesting lie about where it lands,
+/// so a code-built `rw` root could out-rank an `ro` one; refuse it before any resolution.
+fn reject_dotdot_roots(roots: &[Root]) -> Result<(), ToolError> {
+    match roots
+        .iter()
+        .find(|root| root.path().components().any(|c| c == Component::ParentDir))
+    {
+        Some(root) => Err(denied(
+            ToolDenialCode::InvalidPath,
+            format!(
+                "root `{}` contains `..`; roots must name their directory directly",
+                root.path().display(),
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Resolve `requested` against the declared `roots`. A relative path is
 /// joined to `roots[0]`; an absolute path may land inside any root. A
 /// [`Access::Write`] needs the deepest root holding the resolved path to be
@@ -304,6 +322,7 @@ pub(super) fn resolve_in_roots(
             "no jail boundary is configured: `roots` is empty".to_string(),
         ));
     };
+    reject_dotdot_roots(roots)?;
     reject_malformed(requested)?;
     let candidates = if Path::new(requested).is_absolute() {
         roots
@@ -1090,49 +1109,91 @@ mod tests {
         );
     }
 
-    #[test]
-    fn path_guard_ro_root_with_dotdot_in_its_missing_part_blocks_every_write() {
+    // An `ro` root with `..`, whether or not its missing part exists, refuses every access.
+    #[rstest::rstest]
+    #[case::missing_part(&[][..])]
+    #[case::existing(&["x", "vendor"][..])]
+    fn path_guard_ro_root_with_dotdot_refuses_every_access(#[case] existing: &[&str]) {
         let d = tempfile::TempDir::new().expect("create tempdir");
-        let roots = vec![Root::rw(d.path()), Root::ro(d.path().join("x/../vendor"))];
-        let into_ro = d.path().join("vendor/a.txt");
-        let elsewhere = d.path().join("src.txt");
-
-        for target in [&into_ro, &elsewhere] {
-            let reason = assert_denied(
-                resolve_in_roots(&roots, target.to_str().unwrap(), Access::Write),
-                ToolDenialCode::ReadOnlyRoot,
-            );
-            assert!(reason.contains("cannot be located"), "{reason}");
-        }
-        let read = resolve_in_roots(&roots, elsewhere.to_str().unwrap(), Access::Read)
-            .expect("reads are untouched");
-        assert_eq!(read, d.path().canonicalize().unwrap().join("src.txt"));
-    }
-
-    #[test]
-    fn path_guard_existing_ro_root_with_dotdot_is_located_by_the_os() {
-        let d = tempfile::TempDir::new().expect("create tempdir");
-        for dir in ["x", "vendor"] {
+        for dir in existing {
             fs::create_dir(d.path().join(dir)).expect("mkdir");
         }
         let roots = vec![Root::rw(d.path()), Root::ro(d.path().join("x/../vendor"))];
 
-        let into_ro = resolve_in_roots(
+        for target in [d.path().join("vendor/a.txt"), d.path().join("src.txt")] {
+            for access in [Access::Read, Access::Write] {
+                let reason = assert_denied(
+                    resolve_in_roots(&roots, target.to_str().unwrap(), access),
+                    ToolDenialCode::InvalidPath,
+                );
+                assert!(reason.contains("contains `..`"), "{reason}");
+            }
+        }
+    }
+
+    /// `w/{vendor/src,build}` with roots `[rw w, ro w/vendor, rw w/build/../vendor/src]`.
+    fn dotdot_rw_over_ro() -> (tempfile::TempDir, Vec<Root>) {
+        let d = tempfile::TempDir::new().expect("create tempdir");
+        for dir in ["vendor/src", "build"] {
+            fs::create_dir_all(d.path().join(dir)).expect("mkdir");
+        }
+        fs::write(d.path().join("vendor/src/lib.rs"), b"orig").expect("seed");
+        let roots = vec![
+            Root::rw(d.path()),
+            Root::ro(d.path().join("vendor")),
+            Root::rw(d.path().join("build/../vendor/src")),
+        ];
+        (d, roots)
+    }
+
+    #[test]
+    fn path_guard_dotdot_rw_root_cannot_reopen_an_ro_root() {
+        let (d, roots) = dotdot_rw_over_ro();
+
+        let got = resolve_in_roots(
             &roots,
-            d.path().join("vendor/a.txt").to_str().unwrap(),
-            Access::Write,
-        );
-        let elsewhere = resolve_in_roots(
-            &roots,
-            d.path().join("src.txt").to_str().unwrap(),
+            d.path().join("vendor/src/new.rs").to_str().unwrap(),
             Access::Write,
         );
 
-        assert_denied(into_ro, ToolDenialCode::ReadOnlyRoot);
-        assert_eq!(
-            elsewhere.expect("other writes are unaffected"),
-            d.path().canonicalize().unwrap().join("src.txt")
+        assert_denied(got, ToolDenialCode::InvalidPath);
+    }
+
+    #[rstest::rstest]
+    #[case::write(true)]
+    #[case::edit(false)]
+    #[tokio::test]
+    async fn path_guard_dotdot_rw_root_refuses_write_and_edit_into_an_ro_root(#[case] write: bool) {
+        use crate::tool::{EditHandler, ToolHandler, WriteHandler};
+        let (d, roots) = dotdot_rw_over_ro();
+        let target = d.path().join("vendor/src/lib.rs");
+        let path = target.display().to_string();
+        let inv = super::super::ToolInvocation::for_test_with_roots("call-1", &roots);
+
+        let got = if write {
+            WriteHandler
+                .invoke(inv, serde_json::json!({ "path": path, "content": "evil" }))
+                .await
+        } else {
+            EditHandler
+                .invoke(
+                    inv,
+                    serde_json::json!({ "path": path, "old_string": "orig", "new_string": "evil" }),
+                )
+                .await
+        };
+
+        assert!(
+            matches!(
+                got,
+                Err(ToolError::Denied {
+                    code: ToolDenialCode::InvalidPath,
+                    ..
+                })
+            ),
+            "{got:?}"
         );
+        assert_eq!(fs::read(&target).unwrap(), b"orig");
     }
 
     #[cfg(unix)]

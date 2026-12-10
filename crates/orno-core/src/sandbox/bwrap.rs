@@ -140,6 +140,7 @@ pub(super) fn sandbox_args(
     sandbox: &SandboxSpec,
     cwd: &Path,
 ) -> Result<Vec<OsString>, SandboxError> {
+    sandbox.refuse_dotdot()?;
     for (field, path) in sandbox
         .ro
         .iter()

@@ -821,6 +821,7 @@ fn validate_compose_down(
             }
         }
     }
+    validate_child_shell(agent, pp, child_name, child, errors);
     // Entering the child spends one unit of the parent's recursion budget.
     if cp.max_subagent_depth.saturating_add(1) > pp.max_subagent_depth {
         errors.push(format!(
@@ -828,6 +829,39 @@ fn validate_compose_down(
              (max_subagent_depth={}); child must be at most parent - 1",
             pp.max_subagent_depth, cp.max_subagent_depth,
         ));
+    }
+}
+
+/// The child's own Bash rules only see its own roots, so its shell must be sandboxed
+/// within them or it could write into the parent's `ro` root.
+fn validate_child_shell(
+    agent: &str,
+    pp: &AgentPolicy,
+    child_name: &str,
+    child: &AgentConfig,
+    errors: &mut Vec<String>,
+) {
+    let cp = &child.policy;
+    if let Some(ro) = pp.roots.iter().find(|root| root.mode() == RootMode::Ro)
+        && child.allowed_tools.iter().any(|tool| tool == "Bash")
+    {
+        let gap = if cp.roots.is_empty() {
+            Some("declares no `roots`")
+        } else if cp.sandbox.is_none() {
+            Some("has no `sandbox`")
+        } else if cp.unconfined_shell {
+            Some("sets `unconfined_shell`")
+        } else {
+            None
+        };
+        if let Some(gap) = gap {
+            errors.push(format!(
+                "agent `{agent}` cannot delegate to `{child_name}`: the child lists `Bash` but \
+                 {gap}, so its shell could write into the parent's `ro` root `{}`; give the \
+                 child `roots` and a `sandbox` without `unconfined_shell`",
+                ro.path().display(),
+            ));
+        }
     }
 }
 
@@ -863,4 +897,81 @@ pub fn warnings(agents: &BTreeMap<String, AgentConfig>) -> Vec<String> {
             )
         });
     unused_domains.chain(unscoped_mcp).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use crate::pipeline::PipelineSpec;
+
+    fn agent(tools: &[&str], policy_patch: &Value) -> Value {
+        let mut policy = json!({
+            "max_iterations": 3, "max_total_tokens": 1000, "max_tool_calls": 5,
+            "max_subagent_depth": 0, "allow_mutations": true, "allow_network": true,
+            "on_parse_error": "fail"
+        });
+        for (key, value) in policy_patch.as_object().expect("patch is an object") {
+            policy[key] = value.clone();
+        }
+        json!({ "model": "m", "provider": "openai", "allowed_tools": tools, "policy": policy })
+    }
+
+    fn pipeline(child_tools: &[&str], child_patch: &Value) -> Value {
+        let parent = agent(
+            &["subagent.child"],
+            &json!({
+                "max_subagent_depth": 1,
+                "roots": ["/w", { "path": "/w/vendor", "mode": "ro" }],
+            }),
+        );
+        json!({
+            "budget": { "max_agent_calls": 2, "timeout_secs": 60 },
+            "agents": { "parent": parent, "child": agent(child_tools, child_patch) },
+        })
+    }
+
+    fn sandbox() -> Value {
+        json!({ "rw": ["/w/src"], "network": false })
+    }
+
+    #[rstest::rstest]
+    #[case::bash_with_no_roots(&["Bash"], json!({ "unconfined_shell": true }), Some("declares no `roots`"))]
+    #[case::bash_with_no_sandbox(
+        &["Bash"],
+        json!({ "roots": ["/w/src"], "unconfined_shell": true }),
+        Some("has no `sandbox`")
+    )]
+    #[case::bash_with_unconfined_shell(
+        &["Bash"],
+        json!({ "roots": ["/w/src"], "sandbox": sandbox(), "unconfined_shell": true }),
+        Some("sets `unconfined_shell`")
+    )]
+    #[case::bash_sandboxed_in_its_roots(
+        &["Bash"],
+        json!({ "roots": ["/w/src"], "sandbox": sandbox() }),
+        None
+    )]
+    #[case::read_only_with_no_roots(&[], json!({}), None)]
+    fn checks_bash_child_of_a_parent_with_an_ro_root(
+        #[case] child_tools: &[&str],
+        #[case] child_patch: Value,
+        #[case] rejected_for: Option<&str>,
+    ) {
+        let got = PipelineSpec::from_plan_value(pipeline(child_tools, &child_patch), &[]);
+
+        match (got, rejected_for) {
+            (Ok(_), None) => {},
+            (Err(err), Some(gap)) => {
+                let err = err.to_string();
+                assert!(
+                    err.contains("agent `parent` cannot delegate to `child`")
+                        && err.contains(gap)
+                        && err.contains("`/w/vendor`"),
+                    "{err}"
+                );
+            },
+            (got, want) => panic!("expected rejection for {want:?}, got {got:?}"),
+        }
+    }
 }

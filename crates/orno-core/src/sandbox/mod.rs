@@ -81,6 +81,10 @@ impl SandboxSpec {
     /// Errors: `SandboxError::InvalidPath` for an unresolvable root or `rw` path, an `rw` path overlapping
     /// an `ro` root, or an `ro` root behind a symlink Bash could replace in a writable mount.
     pub(crate) fn with_root_binds(&self, roots: &[Root]) -> Result<Self, SandboxError> {
+        self.refuse_dotdot()?;
+        if let Some(root) = roots.iter().find(|root| has_dotdot(root.path())) {
+            return Err(invalid_root(root.path(), DOTDOT_REASON));
+        }
         let mut spec = self.clone();
         let explicit = self.ro.iter().chain(&self.rw);
         let locations = roots
@@ -125,6 +129,21 @@ impl SandboxSpec {
             spec.refuse_replaceable_link(root.path())?;
         }
         Ok(spec)
+    }
+
+    /// Refuses a listed path with `..` before any depth sort or overlap check, which compare
+    /// components lexically and would misplace it; `resolve` refuses it too, but may be skipped.
+    fn refuse_dotdot(&self) -> Result<(), SandboxError> {
+        for (field, paths) in [("ro", &self.ro), ("rw", &self.rw)] {
+            if let Some(path) = paths.iter().find(|path| has_dotdot(path)) {
+                return Err(SandboxError::InvalidPath {
+                    path: path.display().to_string(),
+                    field,
+                    reason: DOTDOT_REASON.to_string(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Refuses a listed `rw` path that would mount writable inside an `ro` root at call time, so a
@@ -262,6 +281,12 @@ impl SandboxSpec {
     }
 }
 
+const DOTDOT_REASON: &str = "contains `..`, which would escape the declared location";
+
+fn has_dotdot(path: &Path) -> bool {
+    path.components().any(|c| c == Component::ParentDir)
+}
+
 fn invalid_root(path: &Path, reason: &str) -> SandboxError {
     SandboxError::InvalidPath {
         path: path.display().to_string(),
@@ -285,8 +310,8 @@ fn shape_problem(path: &Path) -> Option<&'static str> {
     if path.to_string_lossy().contains('\0') {
         return Some("contains a NUL byte");
     }
-    if path.components().any(|c| c == Component::ParentDir) {
-        return Some("contains `..`, which would escape the declared location");
+    if has_dotdot(path) {
+        return Some(DOTDOT_REASON);
     }
     if path.parent().is_none() && path.is_absolute() {
         return Some("is the file system root; list the directories the command needs");

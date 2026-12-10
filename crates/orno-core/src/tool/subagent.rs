@@ -183,6 +183,7 @@ impl SubagentHandler {
         if inv.roots.is_empty() {
             return Ok(());
         }
+        check_child_shell(&self.child_agent_name, inv.roots, &self.child_config)?;
         let child_name = self.child_agent_name.clone();
         let parents = inv.roots.to_vec();
         let children = self.child_config.policy.roots.clone();
@@ -191,6 +192,40 @@ impl SubagentHandler {
         })
         .await
     }
+}
+
+/// Refuse a Bash-capable child of a parent with an `ro` root unless the child's own
+/// sandboxed roots confine it: without them its shell could write into that root.
+fn check_child_shell(
+    child_name: &str,
+    parents: &[Root],
+    child: &AgentConfig,
+) -> Result<(), ToolError> {
+    let Some(ro) = parents.iter().find(|root| root.mode() == RootMode::Ro) else {
+        return Ok(());
+    };
+    if !child.allowed_tools.iter().any(|tool| tool == "Bash") {
+        return Ok(());
+    }
+    let policy = &child.policy;
+    let gap = if policy.roots.is_empty() {
+        "declares no `roots`"
+    } else if policy.sandbox.is_none() {
+        "has no `sandbox`"
+    } else if policy.unconfined_shell {
+        "sets `unconfined_shell`"
+    } else {
+        return Ok(());
+    };
+    warn!(
+        subagent.child = %child_name,
+        subagent.parent_root = %ro.path().display(),
+        "refusing a Bash subagent that could write into a parent ro root",
+    );
+    Err(root_escape(format!(
+        "subagent `{child_name}` lists `Bash` but {gap}, so its shell could write into the parent's read-only root `{}`",
+        ro.path().display(),
+    )))
 }
 
 /// Refuse a child whose canonical roots escape the parent's: an `rw` child root needs an
@@ -723,6 +758,66 @@ mod tests {
             }) => assert!(reason.contains("cannot be resolved"), "{reason}"),
             other => panic!("expected subagent_root_escape, got {other:?}"),
         }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Shape {
+        BashNoRoots,
+        BashNoSandbox,
+        BashUnconfined,
+        BashSandboxed,
+        WebOnlyNoRoots,
+    }
+
+    fn shaped_child(base: &Path, shape: Shape) -> AgentConfig {
+        let mut config = child_with_roots(under(base, &[("repo/sub", RootMode::Rw)])).child_config;
+        config.allowed_tools = vec!["Bash".to_string()];
+        config.policy.sandbox = Some(crate::sandbox::SandboxSpec {
+            ro: Vec::new(),
+            rw: Vec::new(),
+            network: false,
+        });
+        match shape {
+            Shape::BashNoRoots => config.policy.roots.clear(),
+            Shape::BashNoSandbox => config.policy.sandbox = None,
+            Shape::BashUnconfined => config.policy.unconfined_shell = true,
+            Shape::BashSandboxed => {},
+            Shape::WebOnlyNoRoots => {
+                config.allowed_tools = vec!["WebFetch".to_string()];
+                config.policy.roots.clear();
+                config.policy.sandbox = None;
+            },
+        }
+        config
+    }
+
+    #[rstest::rstest]
+    #[case::bash_with_no_roots(Shape::BashNoRoots, ESCAPE)]
+    #[case::bash_with_no_sandbox(Shape::BashNoSandbox, ESCAPE)]
+    #[case::bash_with_unconfined_shell(Shape::BashUnconfined, ESCAPE)]
+    #[case::bash_sandboxed_in_its_roots(Shape::BashSandboxed, None)]
+    #[case::web_only_with_no_roots(Shape::WebOnlyNoRoots, None)]
+    fn subagent_bash_child_of_a_parent_with_an_ro_root_needs_sandboxed_roots(
+        #[case] shape: Shape,
+        #[case] expected: Option<ToolDenialCode>,
+    ) {
+        let base = parent_tree();
+        let parent = under(
+            base.path(),
+            &[("repo", RootMode::Rw), ("docs", RootMode::Ro)],
+        );
+        let child = shaped_child(base.path(), shape);
+
+        assert_outcome(check_child_shell("child", &parent, &child), expected);
+    }
+
+    #[test]
+    fn subagent_bash_child_without_roots_is_fine_under_an_all_rw_parent() {
+        let base = parent_tree();
+        let parent = under(base.path(), &[("repo", RootMode::Rw)]);
+        let child = shaped_child(base.path(), Shape::BashNoRoots);
+
+        assert_outcome(check_child_shell("child", &parent, &child), None);
     }
 
     // The delegation-time check passes; the child then relinks its nested `rw` root out of its parent root.
