@@ -18,12 +18,14 @@ use crate::error::{AgentError, NodeError};
 use crate::events::EventSink;
 use crate::llm::{LlmTransport, OrnoChatMessage};
 use crate::middleware::ResolvedMiddleware;
+use crate::pipeline::RetryPolicy;
 
 use super::{AgentNodeRequest, NodeExecutor, NodeRequest, NodeResponse};
 
 pub struct AgentExecutor {
     agent: Arc<dyn Agent>,
     middleware: BTreeMap<String, Arc<ResolvedMiddleware>>,
+    retry: BTreeMap<String, RetryPolicy>,
 }
 
 impl AgentExecutor {
@@ -35,6 +37,7 @@ impl AgentExecutor {
         Self {
             agent,
             middleware: BTreeMap::new(),
+            retry: BTreeMap::new(),
         }
     }
 
@@ -45,6 +48,14 @@ impl AgentExecutor {
         middleware: BTreeMap<String, Arc<ResolvedMiddleware>>,
     ) -> Self {
         self.middleware = middleware;
+        self
+    }
+
+    /// Use each agent's effective retry policy for its root calls; an agent
+    /// missing from `retry` gets [`RetryPolicy::default`].
+    #[must_use]
+    pub fn with_retry(mut self, retry: BTreeMap<String, RetryPolicy>) -> Self {
+        self.retry = retry;
         self
     }
 
@@ -109,6 +120,7 @@ impl NodeExecutor for AgentExecutor {
         } = *agent_node;
 
         let middleware = self.middleware.get(&agent).cloned().unwrap_or_default();
+        let retry = self.retry.get(&agent).copied().unwrap_or_default();
         let agent_req = AgentRequest {
             middleware: Arc::clone(&middleware),
             agent_name: agent,
@@ -130,6 +142,7 @@ impl NodeExecutor for AgentExecutor {
             ancestor_roots: Vec::new(),
             output_schema: output_schema.map(|schema| *schema),
             endpoint,
+            retry,
             price,
             // Script runs keep SIGINT and per-call timeouts; only embedders cancel this way.
             cancel: None,

@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use genai::adapter::AdapterKind;
 use genai::chat::{
@@ -16,7 +17,10 @@ use genai::chat::{
 };
 use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use genai::{Client, ModelIden, ServiceTarget};
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde_json::{Value, json};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc2822;
 
 use crate::error::LlmError;
 use crate::llm::{
@@ -284,44 +288,86 @@ pub(super) fn build_client(
     pinned_client(&endpoint, &auth, adapter)
 }
 
-/// Classify a `genai::Error` as transient (worth retrying) vs
-/// permanent. HTTP 429 + 5xx are the canonical retry codes; lower-level
-/// network errors (connect failures, idle-timeouts) are wrapped by
-/// genai inside `WebAdapterCall` / `WebModelCall` / `WebStream`, so the
-/// match descends one layer to the embedded `webc::Error::Reqwest` and
-/// asks reqwest itself.
-///
-/// Any non-HTTP, non-network class (parse errors, auth, model-not-found,
-/// internal adapter bugs) is treated as permanent — retrying a 401 only
-/// burns the operator's rate-limit budget, and a `ParseError` will
-/// reproduce on the same payload.
+/// Whether a failed call is worth another attempt: a response with an [`is_transient_status`]
+/// status the provider did not veto, or a connect or timeout failure. Anything else is permanent.
 pub(super) fn is_transient_genai_error(err: &genai::Error) -> bool {
     use genai::Error as G;
-    match err {
-        G::HttpError { status, .. } => {
-            matches!(status.as_u16(), 408 | 425 | 429 | 500 | 502 | 503 | 504)
-        },
+    let response = match err {
+        G::HttpError { status, body, .. } => Some((status.as_u16(), body.as_str())),
         G::WebAdapterCall { webc_error, .. } | G::WebModelCall { webc_error, .. } => {
-            is_transient_webc_error(webc_error)
+            webc_status(webc_error)
         },
-        G::WebStream { error, .. } => {
-            // The boxed error chain may carry a `reqwest::Error` —
-            // unwrap one level to check `is_connect`/`is_timeout`. If the
-            // chain is opaque, treat as permanent so we don't spin on
-            // an unknown failure class.
-            error
-                .downcast_ref::<reqwest::Error>()
-                .is_some_and(|e| e.is_connect() || e.is_timeout())
+        _ => None,
+    };
+    if let Some((status, body)) = response {
+        if !is_transient_status(status) {
+            return false;
+        }
+        if err.headers().is_some_and(provider_forbids_retry) {
+            tracing::debug!(
+                http.status_code = status,
+                "provider sent x-should-retry: false; not retrying",
+            );
+            return false;
+        }
+        // Only a 429 can be a spend limit, so other bodies are never parsed.
+        let spend_limit = status == 429
+            && serde_json::from_str::<Value>(body).is_ok_and(|body| is_spend_limit(&body));
+        if spend_limit {
+            tracing::debug!(
+                http.status_code = status,
+                "provider spend limit reached; not retrying",
+            );
+        }
+        return !spend_limit;
+    }
+    match err {
+        G::WebAdapterCall { webc_error, .. } | G::WebModelCall { webc_error, .. } => {
+            matches!(webc_error, genai::webc::Error::Reqwest(e) if e.is_connect() || e.is_timeout())
         },
+        // The boxed chain may carry a `reqwest::Error`; an opaque one is
+        // permanent so an unknown failure class never spins.
+        G::WebStream { error, .. } => error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_connect() || e.is_timeout()),
         _ => false,
     }
 }
 
-fn is_transient_webc_error(err: &genai::webc::Error) -> bool {
-    if let Some((status, _)) = webc_status(err) {
-        return matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504);
+/// Statuses worth another attempt, as Anthropic's SDK retries them: 408,
+/// 409, 425, 429 and every 5xx, Anthropic's 529 "overloaded" included.
+pub(super) fn is_transient_status(status: u16) -> bool {
+    matches!(status, 408 | 409 | 425 | 429 | 500..=599)
+}
+
+/// A spend-limit 429 does not lift on retry. Providers put `error_code`
+/// inside the `error` object or beside it.
+pub(super) fn is_spend_limit(body: &Value) -> bool {
+    let reached = |value: &Value| {
+        value.get("error_code").and_then(Value::as_str) == Some("enforced_spend_limit_reached")
+    };
+    reached(body) || body.get("error").is_some_and(reached)
+}
+
+fn provider_forbids_retry(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-should-retry")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("false"))
+}
+
+/// The wait a failed response asked for in `retry-after`, as delta-seconds
+/// or an HTTP-date. A date already past asks for no wait at all.
+pub(super) fn retry_after(err: &genai::Error) -> Option<Duration> {
+    let value = err.headers()?.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = value.parse::<f64>() {
+        return Duration::try_from_secs_f64(secs).ok();
     }
-    matches!(err, genai::webc::Error::Reqwest(e) if e.is_connect() || e.is_timeout())
+    let Ok(at) = OffsetDateTime::parse(value, &Rfc2822) else {
+        tracing::debug!("unparsable retry-after header; using the backoff instead");
+        return None;
+    };
+    Some(Duration::try_from(at - OffsetDateTime::now_utc()).unwrap_or(Duration::ZERO))
 }
 
 /// HTTP status and body of a non-2xx response, which genai reports as

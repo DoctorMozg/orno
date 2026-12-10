@@ -109,6 +109,11 @@ impl LoopAgent {
         max_bytes: usize,
     ) -> Result<String, AgentError> {
         let ceiling = u32::try_from((max_bytes / BYTES_PER_TOKEN).max(1)).unwrap_or(u32::MAX);
+        let ceiling = st
+            .req
+            .policy
+            .max_output_tokens
+            .map_or(ceiling, |max| max.min(ceiling));
         let middleware = &st.req.middleware;
         let task = if middleware.pii.is_some() {
             let mut task = st.req.initial_prompt.to_string();
@@ -134,6 +139,7 @@ impl LoopAgent {
             // A one-off summary has no later request to reuse its prefix.
             prompt_cache: None,
             endpoint: st.req.endpoint.clone(),
+            retry: st.req.retry,
         };
         // Preserve tool identity for the Read exemption and field rules
         // before the history is flattened into the summary prompt.

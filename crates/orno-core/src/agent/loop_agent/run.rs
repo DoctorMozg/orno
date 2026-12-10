@@ -621,10 +621,15 @@ impl LoopAgent {
     }
 
     fn build_llm_request(st: &RunState<'_>) -> Result<LlmRequest, AgentError> {
-        // A large budget is left to the provider's default output cap; it is
-        // still enforced after the response by `charge_usage`.
-        let max_tokens =
-            Self::completion_cap(st, None)?.filter(|cap| *cap <= MAX_BUDGET_DERIVED_CAP);
+        let max_output_tokens = st.req.policy.max_output_tokens;
+        let cap = Self::completion_cap(st, max_output_tokens)?;
+        // Without an explicit cap a large budget is left to the provider's default
+        // output limit; `charge_usage` still enforces it after the response.
+        let max_tokens = if max_output_tokens.is_some() {
+            cap
+        } else {
+            cap.filter(|cap| *cap <= MAX_BUDGET_DERIVED_CAP)
+        };
         Ok(LlmRequest {
             provider: Arc::clone(&st.req.provider),
             model: Arc::clone(&st.req.model),
@@ -642,6 +647,7 @@ impl LoopAgent {
             tools: Arc::clone(&st.declared_tools),
             prompt_cache: st.req.middleware.prompt_cache,
             endpoint: st.req.endpoint.clone(),
+            retry: st.req.retry,
         })
     }
 

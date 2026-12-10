@@ -34,7 +34,7 @@ use crate::error::{AgentError, ToolError};
 use crate::events::{Event, EventSink};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
-use crate::pipeline::{AgentConfig, AgentPolicy, Root, RootMode};
+use crate::pipeline::{AgentConfig, AgentPolicy, RetryPolicy, Root, RootMode};
 use crate::sandbox::overlaps_ro_root;
 
 #[derive(Clone)]
@@ -56,6 +56,8 @@ pub struct SubagentHandler {
     /// the child's policy.
     child_config: AgentConfig,
     child_middleware: Arc<ResolvedMiddleware>,
+    /// Retry policy of the child's LLM calls; [`Self::with_retry`] sets the plan-resolved one.
+    child_retry: RetryPolicy,
     /// Effect class derived once from `child_config.policy` at
     /// construction. Pipeline-load compose-down already guarantees
     /// child.policy ≤ parent.policy on both axes, so returning the
@@ -106,11 +108,13 @@ impl SubagentHandler {
     ) -> Self {
         let declared_effect = effect_from_policy(&child_config.policy);
         let child_middleware = Arc::new(child_config.middleware.resolve(None));
+        let child_retry = child_config.retry.unwrap_or_default();
         Self {
             tool_name,
             child_agent_name,
             child_config,
             child_middleware,
+            child_retry,
             declared_effect,
             parent,
             sink,
@@ -121,6 +125,13 @@ impl SubagentHandler {
     #[must_use]
     pub fn with_middleware(mut self, middleware: Arc<ResolvedMiddleware>) -> Self {
         self.child_middleware = middleware;
+        self
+    }
+
+    /// Attach the child's retry policy resolved against the plan's.
+    #[must_use]
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.child_retry = retry;
         self
     }
 
@@ -189,6 +200,16 @@ impl SubagentHandler {
             sets.push(Arc::from(inv.roots));
         }
         if sets.is_empty() {
+            return Ok(sets);
+        }
+        // No child roots and no shell leave nothing to check, so a parent root not created yet
+        // must not refuse the child.
+        let child = &self.child_config;
+        if child.policy.roots.is_empty() && !child.allowed_tools.iter().any(|tool| tool == "Bash") {
+            debug!(
+                subagent.child = %self.child_agent_name,
+                "subagent has no roots and no shell; skipping the root checks",
+            );
             return Ok(sets);
         }
         let child_name = self.child_agent_name.clone();
@@ -485,6 +506,7 @@ impl ToolHandler for SubagentHandler {
             ancestor_roots,
             output_schema: self.child_config.output_schema.clone(),
             endpoint,
+            retry: self.child_retry,
             price: self.child_config.price,
             // Cancelled by the parent dropping this future, not by a signal of its own.
             cancel: None,
