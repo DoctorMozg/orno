@@ -1367,6 +1367,7 @@ impl LoopAgent {
             middleware: Some(&st.req.middleware),
             redactor: Some(&self.config.redactor),
             deadline: st.req.deadline,
+            workspace: st.req.workspace.as_deref(),
         };
         let call = ToolCall {
             handler: handler.as_ref(),

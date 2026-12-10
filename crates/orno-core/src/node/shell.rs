@@ -483,6 +483,7 @@ mod tests {
             price: None,
             parent_budget: None,
             deadline: None,
+            workspace: None,
         }));
 
         let err = exec

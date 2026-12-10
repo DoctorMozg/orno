@@ -12,15 +12,13 @@ use serde_json::{Value, json};
 use tracing::{debug, instrument, warn};
 
 use super::{ToolEffect, ToolHandler, ToolInvocation};
-use crate::error::{PipelineError, RecoverableKind, ToolError};
-use crate::events::ToolDenialCode;
+use crate::error::{NodeError, PipelineError, RecoverableKind, SandboxError, ToolError};
+use crate::events::{ToolDenialCode, truncate_tail};
+use crate::execution::RunnerConfig;
 use crate::node::shell::ShellExecutor;
-use crate::node::{NodeExecutor, NodeRequest, ShellNodeRequest};
+use crate::node::{NodeExecutor, NodeRequest, ShellNodeRequest, move_sandbox_into};
 use crate::pipeline::{CommandSpec, Root, RootMode};
 use crate::sandbox::{SandboxSpec, overlaps_ro_root};
-
-/// Bytes of each stream a failed command reports back to the model.
-const FAILURE_TAIL_BYTES: usize = 4 * 1024;
 
 /// A declared command as the agent tool `cmd.<name>`. Arguments the model
 /// supplies are appended to the fixed `argv`; no shell is interposed.
@@ -35,10 +33,12 @@ pub struct CommandToolHandler {
     timeout: Option<Duration>,
     sandbox: Option<SandboxSpec>,
     shell: ShellExecutor,
+    stderr_tail_bytes: usize,
 }
 
 impl CommandToolHandler {
-    /// The tool for command `name`, or `None` when it declares no `tool` block.
+    /// The tool for command `name`, or `None` when it declares no `tool` block. A failure
+    /// reports the same stream tail as `ctx.cmd` by default; see [`Self::with_stderr_tail_bytes`].
     ///
     /// Errors: `PipelineError::UnresolvedSecret` when an env value is still a secret
     /// handle, `PipelineError::Validation` for an empty `argv`.
@@ -72,7 +72,16 @@ impl CommandToolHandler {
             timeout: spec.timeout_secs.map(Duration::from_secs),
             sandbox: spec.sandbox.clone(),
             shell,
+            stderr_tail_bytes: RunnerConfig::default().max_output_bytes,
         }))
+    }
+
+    /// Report at most `bytes` of each stream's tail when the command fails, as the run's
+    /// `--stderr-tail-bytes` does for `ctx.cmd`.
+    #[must_use]
+    pub fn with_stderr_tail_bytes(mut self, bytes: usize) -> Self {
+        self.stderr_tail_bytes = bytes;
+        self
     }
 
     fn invalid(&self, message: impl Into<String>) -> ToolError {
@@ -113,14 +122,18 @@ impl CommandToolHandler {
 
     /// Bash's read-only-root rule: an unconfined command could write anywhere, and a sandboxed
     /// one writes through its `rw` mounts, which must stay clear of every caller and ancestor `ro` root.
-    fn check_ro_roots(&self, inv: &ToolInvocation<'_>) -> Result<(), ToolError> {
+    fn check_ro_roots(
+        &self,
+        inv: &ToolInvocation<'_>,
+        sandbox: Option<&SandboxSpec>,
+    ) -> Result<(), ToolError> {
         let mut ro_roots = inv
             .roots
             .iter()
             .chain(inv.ancestor_roots.iter().flat_map(|roots| roots.iter()))
             .filter(|root| root.mode() == RootMode::Ro)
             .map(Root::path);
-        let Some(sandbox) = &self.sandbox else {
+        let Some(sandbox) = sandbox else {
             return match ro_roots.next() {
                 Some(ro) => Err(self.ro_root_denial(
                     ro,
@@ -167,6 +180,53 @@ impl CommandToolHandler {
         ToolError::Denied {
             code: ToolDenialCode::ReadOnlyRoot,
             reason,
+        }
+    }
+
+    /// The declared sandbox, its mounts moved into `workspace` as `ctx.cmd` moves them. A
+    /// sandbox without `rw` mounts keeps the worktree read-only instead of gaining it as `rw`.
+    fn sandbox_in(&self, workspace: Option<&Path>) -> Option<SandboxSpec> {
+        let mut sandbox = self.sandbox.clone()?;
+        let Some(dir) = workspace else {
+            return Some(sandbox);
+        };
+        let read_only = sandbox.rw.is_empty();
+        let here = std::env::current_dir().ok();
+        move_sandbox_into(&mut sandbox, here.as_deref(), dir);
+        if read_only {
+            sandbox.rw.retain(|path| path != dir);
+            if !sandbox.ro.iter().any(|path| path == dir) {
+                sandbox.ro.push(dir.to_path_buf());
+            }
+        }
+        Some(sandbox)
+    }
+
+    /// A sandbox that cannot start is denied like Bash's; any other executor failure is an
+    /// invocation error.
+    fn launch_failure(&self, error: NodeError) -> ToolError {
+        let sandbox_error = match &error {
+            NodeError::Execution { source, .. } => source.downcast_ref::<SandboxError>(),
+            _ => None,
+        };
+        if let Some(sandbox_error) = sandbox_error {
+            warn!(
+                tool.name = %self.tool_name,
+                error = %sandbox_error,
+                "sandboxed command tool cannot start"
+            );
+            return ToolError::Denied {
+                code: ToolDenialCode::SandboxUnavailable,
+                reason: format!(
+                    "sandboxed `{}` cannot start: {sandbox_error}",
+                    self.tool_name
+                ),
+            };
+        }
+        warn!(tool.name = %self.tool_name, "command tool could not run");
+        ToolError::Invocation {
+            name: self.tool_name.clone(),
+            source: Box::new(error),
         }
     }
 
@@ -227,7 +287,11 @@ impl CommandToolHandler {
         let mut message = format!("`{}` {headline}", self.tool_name);
         for (stream, text) in [("stderr", stderr), ("stdout", stdout)] {
             if !text.is_empty() {
-                let _ = write!(message, "\n{stream} (tail):\n{}", tail(text));
+                let _ = write!(
+                    message,
+                    "\n{stream} (tail):\n{}",
+                    truncate_tail(text, self.stderr_tail_bytes)
+                );
             }
         }
         Err(self.recoverable(kind, message))
@@ -239,17 +303,6 @@ fn located(path: &Path) -> PathBuf {
     path.canonicalize()
         .or_else(|_| std::path::absolute(path))
         .unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// The last [`FAILURE_TAIL_BYTES`] of `text`, cut forward to a character boundary.
-fn tail(text: &str) -> &str {
-    let Some(mut start) = text.len().checked_sub(FAILURE_TAIL_BYTES) else {
-        return text;
-    };
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    &text[start..]
 }
 
 #[async_trait]
@@ -282,12 +335,14 @@ impl ToolHandler for CommandToolHandler {
     )]
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
         let extra = self.parse_args(args)?;
-        self.check_ro_roots(&inv)?;
+        let sandbox = self.sandbox_in(inv.workspace);
+        self.check_ro_roots(&inv, sandbox.as_ref())?;
         let limit = self.time_limit(inv.deadline)?;
         debug!(
             args = extra.len(),
             timeout_ms = limit.map(|limit| limit.as_millis()),
-            sandboxed = self.sandbox.is_some(),
+            sandboxed = sandbox.is_some(),
+            workspace = inv.workspace.map(|dir| dir.display().to_string()),
             "running command tool"
         );
         let request = NodeRequest::Shell(ShellNodeRequest {
@@ -296,36 +351,32 @@ impl ToolHandler for CommandToolHandler {
             stdin: None,
             env: self.env.clone(),
             timeout: limit,
-            sandbox: self.sandbox.clone(),
-            cwd: None,
+            sandbox,
+            cwd: inv.workspace.map(Path::to_path_buf),
         });
         // The caller's ids, so truncation envelopes attribute the output to the agent call.
         let response = self
             .shell
             .execute(inv.run_id, inv.node_id, request)
             .await
-            .map_err(|source| {
-                warn!(tool.name = %self.tool_name, "command tool could not run");
-                ToolError::Invocation {
-                    name: self.tool_name.clone(),
-                    source: Box::new(source),
-                }
-            })?;
+            .map_err(|error| self.launch_failure(error))?;
         self.render(&response.output, limit)
     }
 }
 
-/// One handler per command in `commands` that declares `tool`, in map order.
+/// One handler per command in `commands` that declares `tool`, in map order, each reporting
+/// at most `stderr_tail_bytes` of a failed command's streams.
 ///
 /// Errors: as [`CommandToolHandler::new`].
 pub fn command_tool_handlers(
     commands: &BTreeMap<String, CommandSpec>,
     shell: &ShellExecutor,
+    stderr_tail_bytes: usize,
 ) -> Result<Vec<Arc<dyn ToolHandler>>, PipelineError> {
     let mut handlers: Vec<Arc<dyn ToolHandler>> = Vec::new();
     for (name, spec) in commands {
         if let Some(handler) = CommandToolHandler::new(name, spec, shell.clone())? {
-            handlers.push(Arc::new(handler));
+            handlers.push(Arc::new(handler.with_stderr_tail_bytes(stderr_tail_bytes)));
         }
     }
     Ok(handlers)

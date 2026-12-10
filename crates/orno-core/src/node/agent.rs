@@ -129,6 +129,7 @@ impl NodeExecutor for AgentExecutor {
             price,
             parent_budget,
             deadline,
+            workspace,
         } = *agent_node;
 
         let middleware = self.middleware.get(&agent).cloned().unwrap_or_default();
@@ -161,6 +162,7 @@ impl NodeExecutor for AgentExecutor {
             cancel: None,
             // Scripts get the finished result; only embedders stream.
             stream: None,
+            workspace,
         };
 
         let run = self.agent.run(run_id, node_id, agent_req).await;
@@ -252,6 +254,8 @@ mod tests {
         transcript: Vec<OrnoChatMessage>,
         /// The `history` of the request it was run with.
         seen_history: std::sync::Mutex<Option<Vec<OrnoChatMessage>>>,
+        /// The `workspace` of each request it was run with.
+        seen_workspace: std::sync::Mutex<Vec<Option<std::path::PathBuf>>>,
     }
 
     impl FakeAgent {
@@ -264,6 +268,7 @@ mod tests {
                 result: std::sync::Mutex::new(Some(Ok(out))),
                 transcript,
                 seen_history: std::sync::Mutex::new(None),
+                seen_workspace: std::sync::Mutex::new(Vec::new()),
             })
         }
 
@@ -272,6 +277,7 @@ mod tests {
                 result: std::sync::Mutex::new(Some(Err(err))),
                 transcript: Vec::new(),
                 seen_history: std::sync::Mutex::new(None),
+                seen_workspace: std::sync::Mutex::new(Vec::new()),
             })
         }
     }
@@ -285,6 +291,7 @@ mod tests {
                 .unwrap()
                 .take()
                 .expect("FakeAgent called more than once");
+            self.seen_workspace.lock().unwrap().push(req.workspace);
             *self.seen_history.lock().unwrap() = Some(req.history);
             AgentRun {
                 transcript: self.transcript.clone(),
@@ -360,6 +367,7 @@ mod tests {
             price: None,
             parent_budget: None,
             deadline: None,
+            workspace: None,
         }))
     }
 
@@ -607,6 +615,28 @@ mod tests {
             serde_json::to_value(&seen).expect("history serializes"),
             expected
         );
+    }
+
+    #[rstest::rstest]
+    #[case::bound(Some("/wt/a"))]
+    #[case::unbound(None)]
+    #[tokio::test]
+    async fn forwards_the_bound_workspace_to_the_agent_request(#[case] bound: Option<&str>) {
+        let fake = FakeAgent::ok(text_output("hello"));
+        let exec = AgentExecutor::from_agent(fake.clone());
+        let NodeRequest::Agent(mut node) = agent_node_request() else {
+            unreachable!("agent_node_request builds an agent request");
+        };
+        if let Some(dir) = bound {
+            node.bind_workspace(std::path::Path::new(dir));
+        }
+
+        exec.execute("run_test", "n", NodeRequest::Agent(node))
+            .await
+            .expect("adapter must run the agent");
+
+        let seen = fake.seen_workspace.lock().unwrap().clone();
+        assert_eq!(seen, [bound.map(std::path::PathBuf::from)]);
     }
 
     #[tokio::test]

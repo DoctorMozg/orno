@@ -209,6 +209,9 @@ pub struct ToolInvocation<'a> {
     /// Wall-clock end of the calling agent call, from `AgentRequest::deadline`.
     /// `None` outside a `LoopAgent` and for calls without a deadline.
     pub deadline: Option<Instant>,
+    /// Worktree the calling agent call is bound to, from `AgentRequest::workspace`;
+    /// `cmd.*` tools start there. `None` for unbound calls and outside a `LoopAgent`.
+    pub workspace: Option<&'a std::path::Path>,
 }
 
 impl fmt::Debug for ToolInvocation<'_> {
@@ -353,6 +356,7 @@ impl<'a> ToolInvocation<'a> {
             middleware: None,
             redactor: None,
             deadline: None,
+            workspace: None,
         }
     }
 
@@ -376,6 +380,7 @@ impl<'a> ToolInvocation<'a> {
             middleware: None,
             redactor: None,
             deadline: None,
+            workspace: None,
         }
     }
 }

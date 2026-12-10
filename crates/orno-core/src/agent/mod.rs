@@ -14,6 +14,7 @@ mod cancel;
 pub mod loop_agent;
 pub(crate) mod output_schema;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -130,6 +131,10 @@ pub struct AgentRequest {
     /// [`AgentOutput::content`] and not redacted. Summaries and calls under `pii` never stream.
     #[serde(skip)]
     pub stream: Option<Arc<dyn StreamObserver>>,
+    /// Worktree a workspace-bound call works in; `cmd.*` tools start there. `None` for an
+    /// unbound call. Runtime-only, so request hashes and tapes do not change.
+    #[serde(skip)]
+    pub workspace: Option<PathBuf>,
 }
 
 // Manual so the observer trait needs no `Debug`; it prints as present or absent.
@@ -156,6 +161,7 @@ impl std::fmt::Debug for AgentRequest {
             .field("price", &self.price)
             .field("cancel", &self.cancel)
             .field("stream", &self.stream.is_some())
+            .field("workspace", &self.workspace)
             .finish()
     }
 }

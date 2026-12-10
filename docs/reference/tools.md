@@ -322,19 +322,22 @@ With `allow_args: true` the tool takes one optional field. With `allow_args: fal
 
 Wire-form name: `cmd_<name>`. `allowed_tools`, events and denials use the dotted form.
 
-The call runs through the same executor as `ctx.cmd.<name>()`, so `env`, `sandbox` and the per-stream output cap behave the same, and an over-cap stream emits `node_output_truncated` under the calling agent's node id. It never goes through a shell. The child starts in orno's working directory, also inside the sandbox. The limit is the command's `timeout_secs`, shortened to what is left of the calling agent call's own deadline (its `timeout_secs` or the run's). A call made after that deadline has passed does not start.
+The call runs through the same executor as `ctx.cmd.<name>()`, so `env`, `sandbox` and the per-stream output cap behave the same, and an over-cap stream emits `node_output_truncated` under the calling agent's node id. It never goes through a shell. Each run counts against the calling agent's `max_tool_calls`, not the run's `max_cmd_calls`. The limit is the command's `timeout_secs`, shortened to what is left of the calling agent call's own deadline (its `timeout_secs` or the run's). A call made after that deadline has passed does not start.
 
-The declared `effect` is the tool's effect class, checked by the loop like any other tool's: `mutations` needs `allow_mutations`, `network` needs `allow_network` and the domain rules apply to URLs in `args`. orno cannot see what the program does, so the declaration is the pipeline author's claim. `read_only` is the one effect orno enforces itself: validation requires the command's `sandbox` with `network: false` and no `rw` paths, so the program can neither write nor reach the network.
+Without [`workspace`](pipeline-js.md#workspace) the child starts in orno's working directory, also inside the sandbox. When the calling agent call is bound with `ctx.agent.<name>(prompt, { workspace })`, the child starts in the worktree, and so do the commands of every subagent the call delegates to. The command's `sandbox` mounts move as they do for a bound `ctx.cmd`: mounts under orno's working directory move to the same relative path in the worktree, and the worktree becomes writable. A command with no `rw` paths, which every `read_only` command is, keeps the worktree read-only.
 
-The tool runs in the command's own `sandbox`, not the calling agent's. Next to an `ro` root, of the calling agent or of any agent that delegated to it, a command without a `sandbox` is denied with `read_only_root`, as `Bash` is. A sandboxed command is denied the same way when one of its `rw` paths equals, contains or lies inside such a root, once symlinks are resolved. A `read_only` command has no `rw` paths, so it always passes.
+The declared `effect` is the tool's effect class, checked by the loop like any other tool's: `mutations` needs `allow_mutations`, `network` needs `allow_network`, and the domain and blocked-address checks apply only to `args` entries that are whole `http` or `https` URLs: an entry such as `--url=https://example.com` or a bare host name is not checked. orno cannot see what the program does, so the declaration is the pipeline author's claim. `read_only` is the one effect orno enforces itself: validation requires the command's `sandbox` with `network: false` and no `rw` paths, so the program can neither write nor reach the network.
+
+The tool runs in the command's own `sandbox`, not the calling agent's. Next to an `ro` root, of the calling agent or of any agent that delegated to it, a command without a `sandbox` is denied with `read_only_root`, as `Bash` is. A sandboxed command is denied the same way when one of its `rw` paths equals, contains or lies inside such a root, once symlinks are resolved. A `read_only` command has no `rw` paths, so it always passes. For a workspace-bound call the check runs against the mounts after they move into the worktree.
 
 The result:
 
 - Exit code 0: the tool result is `exit_code: 0`, then the stdout, then the stderr when it is non-empty.
-- Non-zero exit: a recoverable `tool_reported` error whose message carries `exit code <N>` and the last 4 KiB of stderr and of stdout. The model sees it and the agent continues.
+- Non-zero exit: a recoverable `tool_reported` error whose message carries `exit code <N>` and the last `--stderr-tail-bytes` (default 2048) bytes of stderr and of stdout, as for `ctx.cmd`; a longer stream is cut at the front and marked with `…`. The model sees it and the agent continues.
 - Killed by a signal: a recoverable `tool_reported` error naming the signal.
 - Out of time: a recoverable `timeout` error with the output captured before the kill.
-- The program cannot start, or a sandboxed command meets a run with no `bwrap`: `ToolError::Invocation`, which ends the node.
+- The program cannot start: `ToolError::Invocation`, which ends the node.
+- The sandbox cannot start, for example in a run with no `bwrap`: denied with `sandbox_unavailable` (`ToolError::Denied`), as `Bash` is, which ends the node. No process starts.
 
 ## Tool dispatch flow
 
