@@ -1349,6 +1349,7 @@ impl LoopAgent {
             state_handle: Some(StateHandle::new(st.state_buffer)),
             budget: Some(Arc::clone(&st.budget)),
             roots: &st.req.policy.roots,
+            ancestor_roots: &st.req.ancestor_roots,
             search: st.req.policy.search,
             bash_env: &st.req.policy.bash_env,
             domains: DomainRules {

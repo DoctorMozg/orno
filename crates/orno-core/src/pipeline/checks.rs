@@ -1,7 +1,7 @@
 //! Semantic checks behind [`super::PipelineSpec::validate`]. Every function
 //! appends to a shared error list so one run reports every problem at once.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 
@@ -322,6 +322,7 @@ pub(crate) fn validate_agents(
             validate_tool(name, config, tool, &declared, errors);
         }
     }
+    validate_transitive_roots(agents, errors);
 }
 
 fn validate_budgets(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
@@ -783,45 +784,11 @@ fn validate_compose_down(
             ));
         }
     }
-    // An unjailed parent does not constrain its children. A child may write
-    // only where its parent may, and read wherever its parent may.
+    // An unjailed parent does not constrain its children.
     if !pp.roots.is_empty() {
-        for child_root in &cp.roots {
-            let path = child_root.path();
-            match child_root.mode() {
-                RootMode::Rw => {
-                    if !pp
-                        .roots
-                        .iter()
-                        .any(|root| root.mode() == RootMode::Rw && path.starts_with(root.path()))
-                    {
-                        errors.push(format!(
-                            "agent `{agent}` cannot delegate to `{child_name}`: subagent `rw` root \
-                             `{}` is not a subdirectory of any parent `rw` root",
-                            path.display(),
-                        ));
-                    } else if let Some(ro) = overlapping_ro_root(path, &pp.roots) {
-                        errors.push(format!(
-                            "agent `{agent}` cannot delegate to `{child_name}`: subagent `rw` root \
-                             `{}` overlaps parent `ro` root `{}`",
-                            path.display(),
-                            ro.display(),
-                        ));
-                    }
-                },
-                RootMode::Ro => {
-                    if !pp.roots.iter().any(|root| path.starts_with(root.path())) {
-                        errors.push(format!(
-                            "agent `{agent}` cannot delegate to `{child_name}`: subagent root `{}` \
-                             is not a subdirectory of any parent root",
-                            path.display(),
-                        ));
-                    }
-                },
-            }
-        }
+        let delegation = format!("agent `{agent}` cannot delegate to `{child_name}`");
+        validate_child_roots(&delegation, &pp.roots, child, errors);
     }
-    validate_child_shell(agent, pp, child_name, child, errors);
     // Entering the child spends one unit of the parent's recursion budget.
     if cp.max_subagent_depth.saturating_add(1) > pp.max_subagent_depth {
         errors.push(format!(
@@ -832,17 +799,58 @@ fn validate_compose_down(
     }
 }
 
+/// Holds `child` to one delegating agent's `roots`: it may write only where that agent
+/// may, read wherever it may, and run Bash beside an `ro` root only when sandboxed.
+fn validate_child_roots(
+    delegation: &str,
+    roots: &[Root],
+    child: &AgentConfig,
+    errors: &mut Vec<String>,
+) {
+    for child_root in &child.policy.roots {
+        let path = child_root.path();
+        match child_root.mode() {
+            RootMode::Rw => {
+                if !roots
+                    .iter()
+                    .any(|root| root.mode() == RootMode::Rw && path.starts_with(root.path()))
+                {
+                    errors.push(format!(
+                        "{delegation}: subagent `rw` root `{}` is not a subdirectory of any \
+                         parent `rw` root",
+                        path.display(),
+                    ));
+                } else if let Some(ro) = overlapping_ro_root(path, roots) {
+                    errors.push(format!(
+                        "{delegation}: subagent `rw` root `{}` overlaps parent `ro` root `{}`",
+                        path.display(),
+                        ro.display(),
+                    ));
+                }
+            },
+            RootMode::Ro => {
+                if !roots.iter().any(|root| path.starts_with(root.path())) {
+                    errors.push(format!(
+                        "{delegation}: subagent root `{}` is not a subdirectory of any parent root",
+                        path.display(),
+                    ));
+                }
+            },
+        }
+    }
+    validate_child_shell(delegation, roots, child, errors);
+}
+
 /// The child's own Bash rules only see its own roots, so its shell must be sandboxed
-/// within them or it could write into the parent's `ro` root.
+/// within them or it could write into the delegating agent's `ro` root.
 fn validate_child_shell(
-    agent: &str,
-    pp: &AgentPolicy,
-    child_name: &str,
+    delegation: &str,
+    roots: &[Root],
     child: &AgentConfig,
     errors: &mut Vec<String>,
 ) {
     let cp = &child.policy;
-    if let Some(ro) = pp.roots.iter().find(|root| root.mode() == RootMode::Ro)
+    if let Some(ro) = roots.iter().find(|root| root.mode() == RootMode::Ro)
         && child.allowed_tools.iter().any(|tool| tool == "Bash")
     {
         let gap = if cp.roots.is_empty() {
@@ -856,11 +864,50 @@ fn validate_child_shell(
         };
         if let Some(gap) = gap {
             errors.push(format!(
-                "agent `{agent}` cannot delegate to `{child_name}`: the child lists `Bash` but \
-                 {gap}, so its shell could write into the parent's `ro` root `{}`; give the \
-                 child `roots` and a `sandbox` without `unconfined_shell`",
+                "{delegation}: the child lists `Bash` but {gap}, so its shell could write into \
+                 the delegating agent's `ro` root `{}`; give the child `roots` and a `sandbox` \
+                 without `unconfined_shell`",
                 ro.path().display(),
             ));
+        }
+    }
+}
+
+/// Holds every descendant to each rooted ancestor's roots, not just its direct parent's,
+/// since a root-less or `rw`-only middle agent says nothing about the ancestor's `ro` roots.
+fn validate_transitive_roots(agents: &BTreeMap<String, AgentConfig>, errors: &mut Vec<String>) {
+    for (ancestor, config) in agents.iter().filter(|(_, c)| !c.policy.roots.is_empty()) {
+        // Breadth-first, so a direct child (already checked by compose-down) is seen first
+        // and each descendant is reported once, on its shortest chain; `seen` also ends cycles.
+        let mut seen = BTreeSet::from([ancestor.as_str()]);
+        let mut queue = VecDeque::from([(config, Vec::<&str>::new())]);
+        while let Some((delegator, through)) = queue.pop_front() {
+            let children = delegator
+                .allowed_tools
+                .iter()
+                .filter_map(|tool| tool.strip_prefix("subagent."));
+            for child_name in children {
+                let Some(child) = agents.get(child_name) else {
+                    continue;
+                };
+                if !seen.insert(child_name) {
+                    continue;
+                }
+                if !through.is_empty() {
+                    let via = through
+                        .iter()
+                        .map(|name| format!("`{name}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let delegation = format!(
+                        "agent `{ancestor}` cannot delegate (through {via}) to `{child_name}`"
+                    );
+                    validate_child_roots(&delegation, &config.policy.roots, child, errors);
+                }
+                let mut next = through.clone();
+                next.push(child_name);
+                queue.push_back((child, next));
+            }
         }
     }
 }
@@ -922,7 +969,7 @@ mod tests {
             &["subagent.child"],
             &json!({
                 "max_subagent_depth": 1,
-                "roots": ["/w", { "path": "/w/vendor", "mode": "ro" }],
+                "roots": ro_vendor_roots(),
             }),
         );
         json!({
@@ -973,5 +1020,146 @@ mod tests {
             },
             (got, want) => panic!("expected rejection for {want:?}, got {got:?}"),
         }
+    }
+
+    fn ro_vendor_roots() -> Value {
+        json!(["/w", { "path": "/w/vendor", "mode": "ro" }])
+    }
+
+    // `parent` -> `mid` (with `mid_roots`) -> `leaf`.
+    fn chain(
+        parent_roots: &Value,
+        mid_roots: &Value,
+        leaf_tools: &[&str],
+        leaf_patch: &Value,
+    ) -> Value {
+        json!({
+            "budget": { "max_agent_calls": 3, "timeout_secs": 60 },
+            "agents": {
+                "parent": agent(
+                    &["subagent.mid"],
+                    &json!({ "max_subagent_depth": 2, "roots": parent_roots }),
+                ),
+                "mid": agent(
+                    &["subagent.leaf"],
+                    &json!({ "max_subagent_depth": 1, "roots": mid_roots }),
+                ),
+                "leaf": agent(leaf_tools, leaf_patch),
+            },
+        })
+    }
+
+    fn assert_rejected_naming(
+        got: Result<PipelineSpec, crate::error::PipelineError>,
+        needles: Option<&[&str]>,
+    ) {
+        match (got, needles) {
+            (Ok(_), None) => {},
+            (Err(err), Some(needles)) => {
+                let err = err.to_string();
+                assert!(
+                    needles.iter().all(|needle| err.contains(needle)),
+                    "{needles:?} in {err}"
+                );
+            },
+            (got, needles) => panic!("expected rejection naming {needles:?}, got {got:?}"),
+        }
+    }
+
+    const PARENT_LEAF_VENDOR: Option<&[&str]> = Some(&["`parent`", "`leaf`", "/w/vendor"]);
+
+    // `mid` declares no roots, so `leaf` answers to `parent`, its nearest jailing ancestor.
+    #[rstest::rstest]
+    #[case::rw_leaf_root_on_the_ro_root(
+        ro_vendor_roots(),
+        &["Write"],
+        json!({ "roots": ["/w/vendor"] }),
+        PARENT_LEAF_VENDOR
+    )]
+    #[case::unconfined_bash_leaf_without_roots(
+        ro_vendor_roots(),
+        &["Bash"],
+        json!({ "unconfined_shell": true }),
+        PARENT_LEAF_VENDOR
+    )]
+    #[case::web_only_leaf_without_roots(ro_vendor_roots(), &["WebFetch"], json!({}), None)]
+    #[case::rw_leaf_root_in_an_all_rw_chain(
+        json!(["/w"]),
+        &["Write"],
+        json!({ "roots": ["/w/src"] }),
+        None
+    )]
+    #[case::unconfined_bash_leaf_in_an_all_rw_chain(
+        json!(["/w"]),
+        &["Bash"],
+        json!({ "unconfined_shell": true }),
+        None
+    )]
+    fn checks_a_grandchild_against_its_nearest_jailing_ancestor(
+        #[case] parent_roots: Value,
+        #[case] leaf_tools: &[&str],
+        #[case] leaf_patch: Value,
+        #[case] rejected_naming: Option<&[&str]>,
+    ) {
+        let plan = chain(&parent_roots, &json!([]), leaf_tools, &leaf_patch);
+
+        assert_rejected_naming(PipelineSpec::from_plan_value(plan, &[]), rejected_naming);
+    }
+
+    // `mid` has its own rw-only root `/w/src`; `leaf` must satisfy both `mid` and `parent`.
+    #[rstest::rstest]
+    #[case::rw_leaf_root_inside_the_mid_root(&["Write"], json!({ "roots": ["/w/src/x"] }), None)]
+    #[case::rw_leaf_root_outside_the_mid_root(
+        &["Write"],
+        json!({ "roots": ["/w/other"] }),
+        Some(&["`mid`", "`leaf`", "/w/other"][..])
+    )]
+    #[case::unconfined_bash_leaf_without_roots(
+        &["Bash"],
+        json!({ "unconfined_shell": true }),
+        PARENT_LEAF_VENDOR
+    )]
+    fn checks_a_grandchild_against_every_jailing_ancestor(
+        #[case] leaf_tools: &[&str],
+        #[case] leaf_patch: Value,
+        #[case] rejected_naming: Option<&[&str]>,
+    ) {
+        let plan = chain(
+            &ro_vendor_roots(),
+            &json!(["/w/src"]),
+            leaf_tools,
+            &leaf_patch,
+        );
+
+        assert_rejected_naming(PipelineSpec::from_plan_value(plan, &[]), rejected_naming);
+    }
+
+    // Depth strictly decreases along every edge, so the depth rule rejects any
+    // cycle; validation must still return rather than walk the cycle forever.
+    #[test]
+    fn checks_cyclic_delegation_below_an_ro_root_is_rejected_by_the_depth_rule() {
+        let plan = json!({
+            "budget": { "max_agent_calls": 3, "timeout_secs": 60 },
+            "agents": {
+                "parent": agent(
+                    &["subagent.a"],
+                    &json!({ "max_subagent_depth": 2, "roots": ro_vendor_roots() }),
+                ),
+                "a": agent(&["subagent.b"], &json!({ "max_subagent_depth": 1 })),
+                "b": agent(&["subagent.a"], &json!({})),
+            },
+        });
+
+        let err = PipelineSpec::from_plan_value(plan, &[])
+            .expect_err("a cycle cannot pass the depth rule")
+            .to_string();
+
+        assert!(
+            err.contains(
+                "agent `b` (max_subagent_depth=0) cannot delegate to `a` (max_subagent_depth=1); \
+                 child must be at most parent - 1"
+            ),
+            "{err}"
+        );
     }
 }

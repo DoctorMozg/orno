@@ -127,6 +127,7 @@ impl NodeExecutor for AgentExecutor {
             // A root call has no parent loop to charge; it charges the
             // run-level scope. Children get theirs from `SubagentHandler`.
             parent_budget,
+            ancestor_roots: Vec::new(),
             output_schema: output_schema.map(|schema| *schema),
             endpoint,
             price,
