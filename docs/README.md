@@ -31,6 +31,7 @@ Task-shaped recipes. Pick the one that matches what you're trying to do.
 - [Debug a failed run](how-to/debug-failure.md): reading the streams, identifying the failure kind, replaying a recording.
 - [Run parallel coders](how-to/run-parallel-coders.md): one agent per git worktree, landed through the merge queue behind a test command.
 - [Generate a pipeline](how-to/generate-a-pipeline.md): have a model draft `pipeline.js`, then review it before `orno run`.
+- [Embed orno-core](how-to/embed-orno-core.md): drive `LoopAgent` from Rust with your own history store, hooks, cancellation and MCP servers.
 
 ## Reference
 
