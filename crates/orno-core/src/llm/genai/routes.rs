@@ -14,6 +14,9 @@ use super::convert::{map_genai_error, provider_api_key_env, request_headers};
 use super::effort::MetadataProbe;
 use super::{GenAiTransport, chat_model};
 
+/// `anthropic-version` for completions; 2026-10-21 rejects `temperature`, `top_p` and `top_k`.
+pub(super) const ANTHROPIC_API_VERSION: &str = "2023-06-01";
+
 pub(super) struct PreparedRoutes {
     pub(super) completion: ServiceTarget,
     pub(super) probe: Option<MetadataProbe>,
@@ -50,6 +53,8 @@ impl GenAiTransport {
         } else {
             target.auth.single_key_value()
         };
+        // Read even with `env_key_fallback` off: these keys only feed the destination
+        // check below, so a URL cannot carry one; they never authenticate a request.
         let environment_keys = self
             .clients
             .keys()
@@ -67,7 +72,7 @@ impl GenAiTransport {
         );
         let completion = check_completion_destination(req, &target, middleware, &secrets)?;
 
-        // Materialize the same key for both sends, even when it came from the environment.
+        // Materialize the same key for both sends, even when `env_key_fallback` took it from the environment.
         if let Ok(key) = &key
             && target.model.adapter_kind != AdapterKind::Ollama
         {
@@ -169,9 +174,10 @@ fn completion_headers(
     // defaults and use their own case-sensitive overlay after auth normalization.
     let mut headers = match adapter {
         AdapterKind::OpenAI => Headers::from(("Authorization", format!("Bearer {key}"))),
-        AdapterKind::Anthropic => {
-            Headers::from([("x-api-key", key), ("anthropic-version", "2023-06-01")])
-        },
+        AdapterKind::Anthropic => Headers::from([
+            ("x-api-key", key),
+            ("anthropic-version", ANTHROPIC_API_VERSION),
+        ]),
         AdapterKind::Ollama => Headers::default(),
         _ => return Err(unresolved_destination()),
     };

@@ -682,7 +682,7 @@
           ]
         },
         {
-          "description": "Emitted when a subagent dispatch returned `AgentError`. The error\nis rendered with the full `Display` chain (`{:#}`) so downstream\nconsumers see the cause without a follow-up query. The parent\nloop still feeds the failure back to its LLM as a denial-style\n`ToolResult` string under the effects strictness dimension; this event records the\nstructured observability trail for the failure itself.",
+          "description": "The child `child_agent` of node `parent_node_id` failed; `error` is its `{:#}` chain after the parent's privacy policy (empty if blocked).\nThe parent's model gets an `error: subagent` tool result and its loop continues, unless a hook aborted the run.",
           "type": "object",
           "properties": {
             "child_agent": {
@@ -1122,7 +1122,7 @@
       "description": "Why an LLM transport call failed. Carried on\n`Event::LlmRequestFailed` so downstream alerting can branch on\nfailure class (auth, rate-limit, model-not-found, …) without\nregex-matching the human-readable error chain on\n`NodeFailure::ExecutorError`. Mirrors the typed variants of\n`crate::error::LlmError`; new error kinds get matching variants\nhere, with `Other` as the catch-all so non-matching inputs degrade\nto a string rather than disappearing.",
       "oneOf": [
         {
-          "description": "HTTP 401/403 or pre-flight `RequiresApiKey` / `NoAuthData`.\nProvider name is not duplicated here — the parent event\nalready carries it.",
+          "description": "HTTP 401/403. A missing key is a pre-flight `ConfigError`, not this.\nProvider name is not duplicated here — the parent event\nalready carries it.",
           "type": "object",
           "properties": {
             "kind": {
@@ -1135,7 +1135,7 @@
           ]
         },
         {
-          "description": "HTTP 429. Callers may want to retry; v0.1 does not retry.",
+          "description": "HTTP 429 that is not a spend limit (that is an `ApiError`). Reported only\nafter the call's `retry` attempts are spent.",
           "type": "object",
           "properties": {
             "kind": {
@@ -1148,7 +1148,7 @@
           ]
         },
         {
-          "description": "HTTP 404 on the chat endpoint. Usually a model-name typo.",
+          "description": "HTTP 404 whose body mentions the model. Any other 404 is an `ApiError`.",
           "type": "object",
           "properties": {
             "kind": {

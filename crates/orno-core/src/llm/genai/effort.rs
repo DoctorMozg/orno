@@ -15,6 +15,8 @@ use crate::llm::{Effort, EffortResolution, EndpointOverride, LlmRequest};
 const ISSUE_URL: &str = "https://github.com/DoctorMozg/orno/issues/new";
 const METADATA_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
+/// `anthropic-version` for the models probe, which reads the capability fields this version returns.
+pub(super) const ANTHROPIC_MODELS_API_VERSION: &str = "2026-10-21";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Level {
@@ -367,7 +369,7 @@ fn metadata_auth(mut request: RequestBuilder, auth: &AuthData, req: &LlmRequest)
                 .any(|key| key.eq_ignore_ascii_case("anthropic-version"))
         })
     {
-        request = request.header("anthropic-version", "2026-10-21");
+        request = request.header("anthropic-version", ANTHROPIC_MODELS_API_VERSION);
     }
     if let Some(headers) = headers {
         for (name, value) in headers {

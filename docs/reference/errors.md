@@ -112,6 +112,7 @@ The agent loop raises these. Each variant maps to one of the [five strictness di
 | `ParseFailed`            | `tool: String`, `error: String`                     | A tool's arguments failed to parse and `on_parse_error: fail` was set, or `retry_once` was already spent: one parse-error retry per agent run. The second parse error anywhere in the run terminates with `ParseFailed`. |
 | `Tool`                   | `name: String`, `#[source] ToolError`               | A tool handler returned a terminal `ToolError`. Recoverable errors never reach this variant. They are fed back to the model.                                           |
 | `Llm`                    | `#[from] LlmError` (tuple variant)                  | The transport returned `LlmError`. Terminates the node.                                                                                                                |
+| `HookAborted`            | `hook: String`, `reason: String`                    | An embedder's `LoopHooks` method returned `HookAbort`. `hook` is `before_llm_call`, `before_dispatch` or `after_result`, and it counts when the hook ran in a subagent at any depth. Reported as `executor_error`, not a typed failure. |
 
 ## `SandboxError`
 
@@ -121,11 +122,12 @@ Raised when a configured sandbox cannot be applied. The first three stop a run b
 | --------------------- | --------------------------------------------------------------------------------------------- |
 | `UnsupportedPlatform` | A sandbox is configured on a non-Linux platform.                                              |
 | `BwrapNotFound`       | No `bwrap` executable on `PATH`. Install bubblewrap.                                          |
-| `InvalidPath`         | A `ro` / `rw` path is missing, has `..`, or cannot be resolved.                               |
+| `InvalidPath`         | A sandbox path (`path`, from `field`: `ro`, `rw` or `roots`) is empty, has a NUL byte or `..`, is the file system root, is relative where an absolute path is required, or cannot be resolved to an existing path. |
 | `RwOutsideRoots`      | An `rw` path resolves (through symlinks) outside the agent's `roots`.                         |
 | `WorkdirNotMounted`   | The command's working directory is in no `ro` / `rw` path.                                    |
 | `Workdir`             | The working directory could not be resolved on the host.                                      |
 | `NotPrepared`         | A sandboxed call reached an executor built without `bwrap`. It fails rather than run open.    |
+| `FeatureDisabled`     | A sandbox is configured in a build compiled without the `sandbox` cargo feature. It can stop a run before it starts or fail a call. |
 
 ## `LlmError`
 
@@ -144,7 +146,7 @@ Raised at the `LlmTransport` seam and mirrored to `LlmFailure` on the event wire
 
 ### LLM retries
 
-The transport retries a failed LLM call when the response status is 408, 409, 425, 429 or 500-599 (Anthropic's 529 included), or when the connection failed or timed out. Two responses are never retried: one with the header `x-should-retry: false`, and a 429 whose body reports `error_code: enforced_spend_limit_reached`, inside the `error` object or beside it. That spend-limit 429 surfaces as `api_error` with status 429, not `rate_limited`, because waiting does not lift it. Any other status fails on the first attempt.
+The transport retries a failed LLM call when the response status is 408, 409, 425, 429 or 500-599 (Anthropic's 529 included), or when the connection failed or the HTTP client reported a timeout. The five-minute cut-off on each attempt is not retried. Two responses are never retried: one with the header `x-should-retry: false`, and a 429 whose body reports `error_code: enforced_spend_limit_reached`, inside the `error` object or beside it. That spend-limit 429 surfaces as `api_error` with status 429, not `rate_limited`, because waiting does not lift it. Any other status fails on the first attempt.
 
 The `retry` policy sets the limits, at plan level and per agent; an agent's own `retry` wins over the plan's:
 
@@ -166,6 +168,7 @@ A failing `ToolHandler::invoke` call returns one of these. `ToolError::is_recove
 | `InvalidArgs`   | `name: String`, `message: String`                                   | no          | The argument JSON did not match the tool's schema. With `on_parse_error: retry_once` there is one parse-error retry per agent run: the first is fed back to the model, and the second anywhere in the run terminates with `AgentError::ParseFailed`. Otherwise it becomes `ParseFailed` at once. |
 | `StateTooLarge` | `name: String`, `bytes: usize`, `cap: usize`                        | no          | A `SetState` write would push the call's `state` past `--stderr-tail-bytes`. The write is rejected and the previous state is kept.     |
 | `Denied`        | `code: ToolDenialCode`, `reason: String`                            | no          | A runtime safety check inside the handler refused the call: a path escaping `roots`, a symlink, empty `roots` for Read/Write/Edit/Grep/Glob, Bash `cwd` without `roots`, a sandbox that cannot start, a `WebFetch` URL or redirect target, a rendered subagent root outside the parent's roots. `code` becomes the event's [`reason_code`](events.md#tool_denied). Distinct from the effect-class gate, which feeds a `denied: ...` result back to the model and never terminates. |
+| `HookAborted`   | `hook: String`, `reason: String`                                    | no          | Raised only by the subagent tool when a subagent's hook stopped its run. The parent loop re-raises it as `AgentError::HookAborted`. |
 
 ### `RecoverableKind`
 
@@ -205,6 +208,10 @@ The Python and npm SDKs raise an `OrnoError` with kind `worker_timeout` when the
 | `margin_secs`  | `run` only       | The 60 seconds the SDK adds to the budget to cover MCP server startup and drain.                          |
 
 The run timer starts when the SDK sends `start`, so the message states the total deadline counted from spawn: the handshake time plus the run `timeout_secs`. The SDK then stops the worker as on any shutdown: stdin EOF, `SIGTERM` (POSIX), then a kill.
+
+## SDK `protocol`
+
+The Python and npm SDKs raise an `OrnoError` with kind `protocol` and `details` `{ "kind": "protocol" }` when the worker breaks the SDK protocol: the run ends without a `run_finished` event, or `run_finished` carries no valid `usage` on a run that did not fail (a failed run keeps its own failure kind). See `_run.py` in `python/src/orno` and `index.ts` in `npm/orno/src`.
 
 ## See also
 

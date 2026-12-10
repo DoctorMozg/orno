@@ -94,7 +94,8 @@ process and is responsible for its own logs and side effects.
 ## Call a model and an MCP tool
 
 Set `OPENROUTER_API_KEY` in your application environment. Each example passes
-that credential through its explicit worker environment in agent mode.
+that credential to the worker through its `secrets` map in agent mode, not
+through the worker environment.
 The reviewer puts its answer through an output schema and returns usage
 with the result. Use `--model` to select an available OpenRouter model.
 

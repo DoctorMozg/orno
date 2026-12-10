@@ -219,6 +219,7 @@ Events show it: `mcp_server_starting`, `mcp_server_handshaked`, then per call `m
 | A server crashes mid-run                    | An `mcp_server_crashed` event with the `reason`. The calling agent fails.                              |
 | A tool reports `isError: true`              | `mcp_tool_call_completed` with `ok: false`. The model gets `error: ...` and the loop continues.        |
 | A call gets no reply within its limit: `call_timeout_secs`, `mcp_defaults.call_timeout_secs` or 30, cut to what is left of `budget.timeout_secs` | `mcp_tool_call_completed` with `ok: false`. orno cancels the call on the server, and the model gets a `timeout` error saying ``MCP tool call timed out after 30s`` and that the call may have partly run. The loop continues. |
+| A call starts after the run's `budget.timeout_secs` has run out | Nothing is sent: no `mcp_tool_call_sent` or `mcp_tool_call_completed` event. The model gets a `timeout` error saying ``MCP tool call was not sent: the run's time budget ran out``. The loop continues. |
 | The transport drops mid-call                | `mcp_tool_call_completed` with `ok: false`. The agent call fails, and `run()` catches an `OrnoError` with `kind: "executor_error"`. |
 | A blocked `url` (non-loopback `http`, or a literal private, link-local or metadata IP) | Validation error. |
 

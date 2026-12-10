@@ -251,12 +251,8 @@ pub enum Event {
         iterations: u32,
         total_tokens: u64,
     },
-    /// Emitted when a subagent dispatch returned `AgentError`. The error
-    /// is rendered with the full `Display` chain (`{:#}`) so downstream
-    /// consumers see the cause without a follow-up query. The parent
-    /// loop still feeds the failure back to its LLM as a denial-style
-    /// `ToolResult` string under the effects strictness dimension; this event records the
-    /// structured observability trail for the failure itself.
+    /// The child `child_agent` of node `parent_node_id` failed; `error` is its `{:#}` chain after the parent's privacy policy (empty if blocked).
+    /// The parent's model gets an `error: subagent` tool result and its loop continues, unless a hook aborted the run.
     SubagentFailed {
         run_id: String,
         parent_node_id: String,

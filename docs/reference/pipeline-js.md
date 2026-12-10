@@ -87,7 +87,7 @@ A handle is accepted only in these fields. A handle elsewhere causes plan valida
 | Field                          | Example                                   |
 | ------------------------------ | ----------------------------------------- |
 | `agents.<name>.headers.<h>`    | `{ Authorization: secret("T") }`          |
-| `agents.<name>.policy.bash_env.set.<k>` | `Bash` environment (applied in a later release) |
+| `agents.<name>.policy.bash_env.set.<k>` | `Bash` environment |
 | `mcp_servers.<name>.env.<k>`   | stdio server environment                  |
 | `mcp_servers.<name>.headers.<h>` | http server header                      |
 | `mcp_servers.<name>.auth.token` / `auth.password` | bearer or basic auth   |
@@ -148,8 +148,10 @@ Retries of a failed LLM call. The plan-level `retry` applies to every agent; an 
 | Field           | Required | Type                     | Default | Meaning                                        |
 | --------------- | -------- | ------------------------ | ------- | ---------------------------------------------- |
 | `max_attempts`  | yes      | integer, 1 to 10         | 3       | Attempts, the first included.                  |
-| `base_delay_ms` | yes      | integer, at least 1      | 500     | Delay before the first retry; it grows exponentially. |
-| `max_delay_ms`  | yes      | integer, at least `base_delay_ms` | 8000 | Upper bound on one delay.                |
+| `base_delay_ms` | yes      | integer, at least 1      | 500     | Delay before the first retry; each later delay doubles, with jitter. |
+| `max_delay_ms`  | yes      | integer, at least `base_delay_ms` | 8000 | Upper bound on one delay, a `retry-after` wait included. |
+
+The defaults apply when no `retry` is declared. A `retry-after` response header, in seconds or as an HTTP date, replaces the backoff for that wait. Statuses, the deadline rule and streaming are in [LLM retries](errors.md#llm-retries); the implementation is `crates/orno-core/src/llm/genai/mod.rs` (`retry_delay`).
 
 ### agents
 
@@ -184,6 +186,24 @@ Orno uses provider capability metadata where available and falls back to documen
 
 The [hello example](../../examples/hello/) requests `NONE` for a short reply. The [PR review example](../../examples/pr-review/) requests `HIGH` for the reviewer and `MEDIUM` for each lens.
 
+##### Capability probe
+
+An agent with `effort` set and provider `anthropic`, `openrouter` or `ollama` makes one metadata request per model before its first completion. Orno reads the model's supported effort levels from the response (`crates/orno-core/src/llm/genai/effort.rs`, `MetadataProbe::plan`).
+
+| Provider     | Request                                  | Auth headers                                   |
+| ------------ | ---------------------------------------- | ---------------------------------------------- |
+| `anthropic`  | `GET {base_url}models/{model}`           | `x-api-key` and `anthropic-version: 2026-10-21` |
+| `openrouter` | `GET {base_url}models`, entry matched by id | `Authorization: Bearer`                     |
+| `ollama`     | `POST {base_url}api/show` with `{"model": ...}` | none                                    |
+
+The agent's `headers` are added to the request. A header named like a default one replaces it, so an `anthropic-version` or auth header you declare wins. The request has a 3 second timeout, follows no redirects, and reads at most 16 MiB of body (`METADATA_TIMEOUT`, `MAX_METADATA_BYTES`).
+
+Any failure (bad status, timeout, oversize or unparsable body) falls back to the built-in table of documented capabilities. When that has nothing either, orno logs "Reasoning effort is unknown or unsupported" and sends the request without an effort field, so the endpoint default applies. The result is cached for the transport's life, per provider, model and endpoint.
+
+The probe URL goes through the same [privacy and network checks](middleware.md#privacy-limits) as the completion URL, before any send (`crates/orno-core/src/llm/genai/routes.rs`, `prepare_routes`).
+
+Completions send `anthropic-version: 2023-06-01` because `2026-10-21` removes `temperature`, `top_p` and `top_k` and answers a request that sends them with 400 ([API versions](https://platform.claude.com/docs/en/api/versioning)). The two values are `ANTHROPIC_API_VERSION` (`routes.rs`) and `ANTHROPIC_MODELS_API_VERSION` (`effort.rs`). The probe sends the newer version because the [Models API reference](https://platform.claude.com/docs/en/api/models/retrieve) documents `capabilities.effort` and `capabilities.thinking.types` under it, and the probe sends no completion parameters. An `anthropic-version` header in the agent's `headers` overrides both.
+
 #### allowed_tools
 
 Entries are exact strings:
@@ -194,7 +214,7 @@ Entries are exact strings:
 | `mcp.<server>.<tool>`     | One tool of a declared MCP server.                        |
 | `mcp.<server>.*`          | Every tool the server advertises at handshake. Only a whole `*` segment is a wildcard. |
 | `subagent.<agent>`        | Delegate to another declared agent.                       |
-| `cmd.<command>`           | A declared command with a [`tool`](#command-tool) block. Validated now; the handler lands in a later release (C13). |
+| `cmd.<command>`           | A declared command with a [`tool`](#command-tool) block. See [`cmd.<name>`](tools.md#cmdname). |
 
 Checks at validation:
 
@@ -228,8 +248,8 @@ Required fields have no default. Defaults below are what `orno plan` prints.
 | `allowed_domains`           | no       | string[]                    | `[]`         | Host allowlist for `WebFetch` and URLs in the arguments of MCP tools whose server's `effect` includes network. Empty means no restriction. A domain matches itself and its subdomains. |
 | `blocked_domains`           | no       | string[]                    | `[]`         | Always wins over `allowed_domains`.                                     |
 | `roots`                     | no       | (string or `{ path, mode }`)[] | `[]`      | Directories the file tools are jailed to. A string is an `rw` root; `{ path, mode: "ro" \| "rw" }` sets the mode (both keys required). `roots[0]` must be `rw`. A relative root resolves against orno's working directory. A relative tool path resolves against `roots[0]`, which is also the default search directory and `Bash`'s base. No entry may contain `..`. The deepest root holding a path decides its mode: `Read`, `Grep` and `Glob` work in any root, `Write` and `Edit` need that root to be `rw` (`read_only_root` otherwise), and a sandboxed `Bash` mounts `ro` roots read-only. See [Root modes](tools.md#root-modes). |
-| `search`                    | no       | `{ hidden?, respect_ignore? }` | `{ hidden: false, respect_ignore: true }` | How `Grep` and `Glob` walk the roots: `hidden` visits dot files, `respect_ignore` honors `.gitignore` / `.ignore`. Both optional. Set by the author, never by the model. Validated now; the tools read it in a later release (C11). |
-| `bash_env`                  | no       | `{ set?, pass? }`           | none         | Environment for the `Bash` child: `set` maps names to a string or secret (a literal is redacted when its name or value looks like a credential, and a credential-shaped name holding a literal warns), `pass` lists names copied from orno's environment. Names must be non-empty without `=` or NUL; `LD_*` and `DYLD_*` are rejected; `PATH` in `set` needs a `sandbox`. Validated now; `Bash` applies it in a later release (C11). |
+| `search`                    | no       | `{ hidden?, respect_ignore? }` | `{ hidden: false, respect_ignore: true }` | How `Grep` and `Glob` walk the roots: `hidden` visits dot files, `respect_ignore` honors `.gitignore` / `.ignore`. Both optional. Set by the author, never by the model. With `respect_ignore` on, a search output ends with a `(<n> paths skipped by ignore rules)` line when ignore rules hid files; see [`Grep`](tools.md#grep). |
+| `bash_env`                  | no       | `{ set?, pass? }`           | none         | Environment for the `Bash` child: `set` maps names to a string or secret (a literal is redacted when its name or value looks like a credential, and a credential-shaped name holding a literal warns), `pass` lists names copied from orno's environment. Names must be non-empty without `=` or NUL; `LD_*` and `DYLD_*` are rejected; `PATH` in `set` needs a `sandbox`. `Bash` applies it as described in [tools](tools.md#bash); `set` wins over `pass`. |
 | `max_message_history_bytes` | no       | integer or `null`           | 4194304      | Soft cap on conversation size. Oldest whole turns are removed, but the newest turn is always kept. `null` disables it. |
 | `on_history_overflow`       | no       | `"truncate"` or `"summarize"` | `"truncate"` | `summarize` has the agent's model summarize removed turns (charged to the token budget). Needs a non-null `max_message_history_bytes`. |
 | `unconfined_shell`          | no       | boolean                     | `false`      | Accepts `Bash` next to `roots` or `allowed_domains`, which a shell escapes. |
@@ -241,7 +261,7 @@ Two warnings print to stderr and do not fail validation: domain lists with `allo
 
 #### output_schema
 
-A JSON Schema whose root has `"type": "object"`. The agent finishes by calling a synthetic `Respond` tool whose parameters are the schema, and the validated value comes back as `result.json`. An invalid `Respond` call or a plain-text finish gets corrective feedback, twice at most. The next failure ends the call with `output_schema_violation`. The last iteration and the last tool call are kept for `Respond`: on them any other tool call is answered with "not run" and is not charged, and the tool result before that turn tells the model so. An agent that explores too long still answers instead of failing with `budget_exceeded`. In a subagent tree every agent with an `output_schema` holds its call back on each limit it shares with its ancestors: a child's calls stop while the parent still needs its own, a subagent call whose child has a schema runs only when one more call is free for the child's `Respond`, and a child without a schema is told to reply with what it has. Provider-side `tool_choice` is not used, because several models reject a forced tool in thinking mode. Remote `$ref`s are not resolved. Validation rejects a schema that does not compile and `max_tool_calls: 0`.
+A JSON Schema whose root has `"type": "object"`. The agent finishes by calling a synthetic `Respond` tool whose parameters are the schema, and the validated value comes back as `result.json`. An invalid `Respond` call or a plain-text finish gets corrective feedback, twice at most. The next failure ends the call with `output_schema_violation`. The last iteration and the last tool call are kept for `Respond`: on them any other tool call is answered with "not run" and is not charged, and the tool result before that turn tells the model so. An agent that explores too long still answers instead of failing with `budget_exceeded`. In a subagent tree every agent with an `output_schema` holds its call back on each limit it shares with its ancestors: a child's calls stop while the parent still needs its own, a subagent call whose child has a schema runs only when one more call is free for the child's `Respond`, and a child without a schema is told to reply with what it has. Orno sends no `tool_choice`. Anthropic returns 400 for a forced one (`{"type":"any"}` or `{"type":"tool"}`) under manual extended thinking, and on Claude Opus 5.5, Sonnet 5.5 and the Fable and Mythos 5.x models whatever the thinking setting ([Define tools](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#forcing-tool-use)). The correction loop (`crates/orno-core/src/agent/output_schema.rs`, `MAX_CORRECTIONS = 2`) drives the model to `Respond`. Validation rejects a schema that does not compile and `max_tool_calls: 0`.
 
 ```js
 output_schema: {
@@ -274,6 +294,18 @@ const output_schema = s.object({
 | `s.string()`, `s.number()`, `s.integer()`, `s.boolean()`, `s.null()` | Build schemas for the corresponding JSON types. |
 
 Object fields and array items can also use raw JSON Schema fragments. `orno plan` prints the resulting schema, and `Respond` uses it for the same runtime validation as any `output_schema`. In the editor declarations, the validated `result.json` has type `unknown`.
+
+##### JSON Schema
+
+Orno compiles and validates `output_schema` with the `jsonschema` crate, pinned to 0.64.1 with default features off (`Cargo.toml`, `crates/orno-core/src/agent/output_schema.rs`).
+
+- A schema without `$schema` is Draft 2020-12. A `$schema` naming Draft 4, 6, 7 or 2019-09 selects that draft.
+- `format` is an annotation and is not enforced.
+- `$ref` resolves inside the schema only. Orno never fetches a remote `$ref`: the crate's retrieval features are off.
+- The root of an `output_schema` must have `"type": "object"`.
+- Orno forwards the schema to the provider unchanged (`OutputSchema::tool` clones it into the `Respond` tool). It does not rewrite keywords for a provider's subset.
+
+Orno does not send `strict: true`, so no provider-side schema subset applies to these tools. If you move the same schema to a strict-tools or structured-outputs setup, check it against [Anthropic's limits](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#json-schema-limitations): `oneOf`, `not`, recursive or external `$ref`s and numeric or length bounds are unsupported there, and every object needs `additionalProperties: false`.
 
 #### base_url and headers
 
@@ -327,7 +359,7 @@ Server names may not be underscore-prefixes of each other (`a` and `a_b`): wire 
 | `env`          | no       | map of name to string or secret | Added to the safe allowlist (`PATH`, `HOME`, `USER`, `TMPDIR`, `LANG`, `LC_ALL`, `TERM`). Names must be non-empty without `=` or NUL. |
 | `timeout_secs` | no       | integer, at least 1             | Default limit per call. A call's own `timeout_secs` wins.        |
 | `sandbox`      | no       | [sandbox](#sandbox)             | Runs the command under bubblewrap.                               |
-| `tool`         | no       | [command tool](#command-tool)   | Offers the command to agents as `cmd.<name>`. Validated now; the handler lands in a later release (C13). |
+| `tool`         | no       | [command tool](#command-tool)   | Offers the command to agents as `cmd.<name>`; see [`cmd.<name>`](tools.md#cmdname). |
 
 Output is captured per stream up to `--max-node-output-bytes` (default 8 MiB), redacted first.
 
@@ -448,7 +480,7 @@ const third = await ctx.agent.chat("Which one is most urgent?", {
 | tool calls    | `{ role: "tool_calls", calls: [{ call_id, fn_name, fn_arguments }], reasoning?: unknown[] }` |
 | tool result   | `{ role: "tool_result", call_id: string, content: string }`                             |
 
-The new prompt follows the history. `prompt` may be `""` only when the history is not empty. A `history` that is not an array, or holds a message with an unknown role, rejects with a `TypeError`. Orno parses every message and fails the call with `executor_error` when one is malformed, naming `history` or `history[i]` but not the message content. An absent or `null` history is an empty one. When the history ends with a `tool_calls` turn whose calls have no results, Orno closes each open call with an `interrupted` tool result.
+The new prompt follows the history. `prompt` may be `""` only when the history is not empty. A `history` that is not an array, or holds a message with an unknown role, rejects with a `TypeError`. Orno parses every message and fails the call with `executor_error` when one is malformed, naming `history` or `history[i]` but not the message content. An absent history is an empty one. A `null` history rejects with a `TypeError` in a pipeline script, because the script prelude accepts only `undefined` or an array. Below the script layer, a `null` payload counts as empty. When the history ends with a `tool_calls` turn whose calls have no results, Orno closes each open call with an `interrupted` tool result.
 
 `transcript` holds what the call added, in order: those `interrupted` results first when there are any, then the prompt as a user message when it is not empty, then the assistant and tool messages of the loop. `[...history, ...r.transcript]` is therefore the whole conversation so far.
 
@@ -532,7 +564,7 @@ const t = await ctx.cmd.tests([], { workspace: parser });
 
 | Call            | What changes                                                                                                   |
 | --------------- | -------------------------------------------------------------------------------------------------------------- |
-| `ctx.agent.*`   | The worktree replaces `policy.roots[0]` for this call. Other roots stay. An agent with no roots gets the worktree as its only root. Relative file-tool paths, `Grep`, `Glob` and `Bash` all start there. |
+| `ctx.agent.*`   | The worktree replaces `policy.roots[0]` for this call. Other roots stay. An agent with no roots gets the worktree as its only root. Relative file-tool paths, `Grep`, `Glob` and `Bash` all start there, and so do `cmd.<name>` tools, including those of every subagent the call delegates to. |
 | `ctx.cmd.*`     | The child starts in the worktree. Without `workspace` it starts in orno's working directory.                    |
 
 With a `sandbox`, the worktree is mounted writable, and mounts under the directory the call would otherwise work in move to the same relative path in the worktree, so the call cannot write your checkout through them. For an agent that directory is the old `roots[0]`, and for a command it is orno's working directory. A mount the worktree lacks is dropped, because bubblewrap refuses a missing path. That is how an untracked `target/` disappears from the sandbox. Mounts outside that directory stay as they were.

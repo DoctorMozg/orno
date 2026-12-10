@@ -243,6 +243,8 @@ Emitted immediately after a successful transport call.
 
 `finish_reason` is the provider-normalized value (`stop`, `length`, `tool_calls`, etc.) or `null` when the provider did not return one. `usage` is `null` when the provider did not return token counts. When the provider reports them, `usage` also carries `cache_read_tokens`, `cache_write_tokens` and `cache_write_1h_tokens` (the part of the writes made with the one-hour TTL), each a part of `input_tokens`. Under `pii` the three cache fields are omitted, since they reveal whether prompts share a prefix.
 
+Each count is a `u32`: genai reports per-response usage as `i32`, and orno clamps negative values to 0 when it converts a response (`convert_usage` in `crates/orno-core/src/llm/genai/convert.rs`). Run totals accumulate as `u64` with saturating adds (`crates/orno-core/src/agent/budget.rs`), so a large count cannot wrap and re-enable a spent budget.
+
 `cost_usd` is the call's cost from the agent's [`price`](pipeline-js.md#agents). Cache reads are priced at `cache_read_usd_per_mtok`, five-minute cache writes at `cache_write_usd_per_mtok` and one-hour writes at `cache_write_1h_usd_per_mtok`; each falls back to the input price when unset. Writes reported without a TTL split are priced at the agent's `prompt_cache` TTL, five minutes by default. The key is absent when the agent has no price or `usage` is `null`.
 
 Before version 10 the counts were named `prompt_tokens` and `completion_tokens`. Recordings made with those names still replay, and replayed events are written with the new names.
@@ -303,7 +305,7 @@ Emitted exactly once for every refused tool call: by the policy gate (effect fla
 | Field         | Type    | Description                                                                                                 |
 | ------------- | ------- | ----------------------------------------------------------------------------------------------------------- |
 | `node_id`     | string  | The agent call that made the tool call.                                                                     |
-| `tool_name`   | string  | The declared name (`subagent.child`, not the wire form `subagent_child`). For an unlisted tool, the name the model sent. |
+| `tool_name`   | string  | The declared name (`subagent.child`, not the wire form `subagent_child`; `cmd.<name>` for a command tool). For an unlisted tool, the name the model sent. |
 | `reason`      | string  | Human detail. Redacted; not a stable API.                                                                   |
 | `reason_code` | string  | The stable cause, one of the codes below.                                                                    |
 | `terminal`    | boolean | `true` when the refusal ended the agent loop with a [`tool_denied` failure](#nodefailure).                  |
@@ -320,7 +322,7 @@ Emitted exactly once for every refused tool call: by the policy gate (effect fla
 | `domain_not_allowed` | no, yes from `WebFetch` | Host missing from a non-empty `allowed_domains` | `` allowed_domains does not contain `<host>` `` |
 | `dns_failed` | no | DNS lookup failed for a host that is not allowlisted | `` DNS resolution failed for host `<host>`: <error> `` |
 | `outside_roots` | yes | A path escapes `roots`, or contains `..` | `` path `<path>` is outside the allowed root `<root>` `` |
-| `read_only_root` | yes | `Write` or `Edit` targets a path whose most specific root is `ro`, an `ro` root cannot be located, or `Bash` has no `sandbox` while the agent has an `ro` root | `` path `<path>` is inside the read-only root `<root>`; writes need an `rw` root ``, `` the read-only root `<root>` cannot be located, so no write can be checked against it ``, `` Bash needs a `sandbox` to keep the read-only root `<root>` read-only `` |
+| `read_only_root` | yes | `Write` or `Edit` targets a path whose most specific root is `ro`, an `ro` root cannot be located, or `Bash` has no `sandbox` while the agent has an `ro` root. A `cmd.<name>` tool is denied the same way: no `sandbox` next to an `ro` root, or an `rw` path that equals, contains or lies inside one | `` path `<path>` is inside the read-only root `<root>`; writes need an `rw` root ``, `` the read-only root `<root>` cannot be located, so no write can be checked against it ``, `` Bash needs a `sandbox` to keep the read-only root `<root>` read-only `` |
 | `invalid_path` | yes | Empty path, no file name, not a regular file, or a root with a `..` component | `` path `<path>` is not a regular file ``, `` root `<root>` contains `..`; roots must name their directory directly `` |
 | `symlink` | yes | A file handler refused to follow a symlink | `` refusing to follow a symlink at `<path>` `` |
 | `no_roots` | yes | The tool needs `roots` and the agent has none | `` Bash `cwd` requires a non-empty `roots` list; … `` |
@@ -610,7 +612,7 @@ Carried on `llm_request_failed.failure`. Internally tagged on `kind`, `#[non_exh
 | `kind`            | Fields                            | Cause                                                                                  |
 | ----------------- | --------------------------------- | -------------------------------------------------------------------------------------- |
 | `auth_failed`     | none                              | HTTP 401/403. The provider is on the parent envelope.                                  |
-| `rate_limited`    | none                              | HTTP 429, after the transport's retries.                                               |
+| `rate_limited`    | none                              | HTTP 429 that survived the transport's retries. A 429 whose body reports a spend limit is `api_error` instead. |
 | `model_not_found` | none                              | HTTP 404 whose body mentions the model.                                                |
 | `api_error`       | `status`, `body_excerpt`          | Any other HTTP failure. `body_excerpt` is head-truncated.                              |
 | `transport`       | `error`                           | Network, timeout or other client problem.                                              |
