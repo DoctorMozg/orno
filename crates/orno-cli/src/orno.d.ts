@@ -109,13 +109,20 @@ interface ImagePart {
   data: string;
 }
 
+/** A provider block orno does not model, sent back only to the same provider. */
+interface RawBlock {
+  provider: string;
+  model: string;
+  data: unknown;
+}
+
 /** One message of an agent conversation. */
 type ChatMessage =
   /** `images` are sent after the text. */
   | { role: "user"; content: string; images?: ImagePart[] }
-  | { role: "assistant"; content: string }
+  | { role: "assistant"; content: string; raw?: RawBlock[] }
   /** Each call needs its `tool_result` right after; `reasoning` is the provider's, and the parts privacy rules and secret redaction keep go back as is. */
-  | { role: "tool_calls"; calls: ChatToolCall[]; reasoning?: unknown[] }
+  | { role: "tool_calls"; calls: ChatToolCall[]; reasoning?: unknown[]; raw?: RawBlock[] }
   /** `images` are what the tool returned, sent after the text. */
   | { role: "tool_result"; call_id: string; content: string; images?: ImagePart[] };
 

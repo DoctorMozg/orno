@@ -382,6 +382,21 @@ describe("agent call payloads", () => {
     const result = await ctx.agent.chat("Read notes.txt");
     assert.deepEqual(result.transcript, notesTranscript());
   });
+
+  test("raw provider blocks survive the transcript and go back as history", async () => {
+    const raw = (type) => [{ provider: "anthropic", model: "claude-sonnet-4-5", data: { type, id: "srvtoolu_01" } }];
+    const rawTranscript = () => [
+      { role: "user", content: "When do we ship?" },
+      { ...notesTranscript()[1], raw: raw("server_tool_use") },
+      notesTranscript()[2],
+      { role: "assistant", content: "Friday.", raw: raw("web_search_tool_result") },
+    ];
+    const { ctx, sent } = contextWithDispatch({ transcript: rawTranscript() });
+    const first = await ctx.agent.chat("When do we ship?");
+    assert.deepEqual(first.transcript, rawTranscript());
+    await ctx.agent.chat("", { history: first.transcript });
+    assert.deepEqual(sent[1].history, rawTranscript());
+  });
 });
 
 describe("a hung worker", { concurrency: true, skip: process.platform === "win32" }, () => {
