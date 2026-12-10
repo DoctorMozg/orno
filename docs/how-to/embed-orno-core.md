@@ -473,7 +473,7 @@ This needs tokio's `sync` feature.
 
 **A restart loses the call in progress.** The recipes in this guide store a call's transcript only after `agent.run` returns. If your process restarts while the gate waits, the call's transcript is never returned, so the whole call is lost, including tool calls in it that already ran. An agent resumed from the last stored history may run them again.
 
-To narrow that, write each finished call to durable storage from `after_result`, as the ledger's `journal` does. After a restart, its `call_id`s tell you which calls already ran, so you can skip or deduplicate their side effects. To also rebuild the lost turn, store an `OrnoChatMessage::ToolCalls { calls, reasoning, raw }` with the journaled calls, followed by their results in order. Take `raw` from `before_dispatch`. Take `reasoning` from it only when the request has no `pii` middleware: under `pii` the transcript stores a filtered copy that no hook sees, so drop the reasoning or skip the rebuild.
+To narrow that, make side-effecting tools idempotent on an application key the handler checks itself, such as a domain job id, or the tool name plus its canonical arguments. Do not key on `call_id`: a resumed agent repeats its calls under new provider `call_id`s, so an id check never matches. Recording finished calls from `after_result`, as the ledger's `journal` does, still gives you an audit log, but not a dedup key: a call still running at the restart never reaches it, and the ledger skips subagent calls.
 
 ## Stream text deltas
 
