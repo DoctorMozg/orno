@@ -9,10 +9,10 @@ use std::time::Duration;
 use anyhow::Result;
 use async_trait::async_trait;
 
-use orno_core::events::{Event, EventSink, Redactor, RunFailure};
+use orno_core::events::{Event, EventSink, ORNO_VERSION, Redactor, RunFailure, RunUsage};
 use orno_core::mcp::{McpClient, McpTool, McpToolCallResult, McpToolReply, RmcpClient};
-use orno_core::pipeline::{McpServerConfig, PipelineSpec};
-use orno_core::tool::{McpToolHandler, McpToolHandlerConfig, ToolHandler};
+use orno_core::pipeline::{McpDefaults, McpServerConfig, PipelineSpec};
+use orno_core::tool::{McpToolHandler, McpToolHandlerConfig, ToolEffect, ToolHandler};
 use orno_core::{McpError, McpStartupTimeout};
 use serde_json::Value;
 use tokio::time::Instant;
@@ -58,6 +58,9 @@ impl McpClient for SharedMcpClient {
     async fn initialize(&mut self) -> Result<Vec<McpTool>, McpError> {
         self.inner.lock().await.initialize().await
     }
+    async fn has_time_left(&self) -> bool {
+        self.inner.lock().await.has_time_left().await
+    }
     async fn call_tool(&self, tool: &str, args: Value) -> Result<McpToolCallResult, McpError> {
         self.inner.lock().await.call_tool(tool, args).await
     }
@@ -93,9 +96,33 @@ pub(super) struct RunClock {
 }
 
 impl RunClock {
+    fn deadline(self) -> Instant {
+        self.started + Duration::from_secs(self.timeout_secs)
+    }
+
     fn remaining(self) -> Duration {
-        (self.started + Duration::from_secs(self.timeout_secs))
-            .saturating_duration_since(Instant::now())
+        self.deadline().saturating_duration_since(Instant::now())
+    }
+}
+
+/// What every MCP server of a run is started with: the run clock, which
+/// bounds startup and each call, and the plan's `mcp_defaults`.
+#[derive(Clone, Copy)]
+pub(super) struct McpLaunch<'a> {
+    pub clock: RunClock,
+    pub defaults: Option<&'a McpDefaults>,
+}
+
+impl<'a> McpLaunch<'a> {
+    /// The launch for a run of `spec` whose wall clock began at `started`.
+    pub(super) fn for_run(spec: &'a PipelineSpec, started: Instant) -> Self {
+        Self {
+            clock: RunClock {
+                started,
+                timeout_secs: spec.budget.timeout_secs,
+            },
+            defaults: spec.mcp_defaults.as_ref(),
+        }
     }
 }
 
@@ -127,7 +154,7 @@ pub(super) async fn spawn_mcp_servers(
     sink: &Arc<dyn EventSink>,
     run_id: &str,
     excerpts: ExcerptPolicy<'_>,
-    clock: RunClock,
+    launch: McpLaunch<'_>,
 ) -> Result<McpSpawn> {
     let mut mcp_clients: Vec<Arc<SharedMcpClient>> = Vec::new();
     let mut mcp_tools: Vec<Arc<dyn ToolHandler>> = Vec::new();
@@ -137,7 +164,7 @@ pub(super) async fn spawn_mcp_servers(
     let mut server_tool_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for &(server_name, server_cfg) in servers {
-        match init_one_mcp_server((server_name, server_cfg), sink, run_id, excerpts, clock).await {
+        match init_one_mcp_server((server_name, server_cfg), sink, run_id, excerpts, launch).await {
             Ok((shared, tools, tool_names)) => {
                 mcp_tools.extend(tools);
                 server_tool_names.insert(server_name.to_string(), tool_names);
@@ -165,7 +192,7 @@ async fn init_one_mcp_server(
     sink: &Arc<dyn EventSink>,
     run_id: &str,
     excerpts: ExcerptPolicy<'_>,
-    clock: RunClock,
+    launch: McpLaunch<'_>,
 ) -> Result<(Arc<SharedMcpClient>, Vec<Arc<dyn ToolHandler>>, Vec<String>), (String, anyhow::Error)>
 {
     let transport_label = match server_cfg {
@@ -180,27 +207,23 @@ async fn init_one_mcp_server(
     })
     .await;
 
-    let built: Result<Box<dyn McpClient>, McpError> = match server_cfg {
+    let built = match server_cfg {
         McpServerConfig::Stdio(cfg) => {
-            RmcpClient::new_stdio(server_name.to_string(), cfg).map(|client| {
-                Box::new(
-                    client
-                        .with_stderr_policy(Arc::clone(excerpts.redactor), excerpts.metadata_only),
-                ) as Box<dyn McpClient>
+            RmcpClient::new_stdio(server_name.to_string(), cfg, launch.defaults).map(|client| {
+                client.with_stderr_policy(Arc::clone(excerpts.redactor), excerpts.metadata_only)
             })
         },
         McpServerConfig::Http(cfg) => {
-            RmcpClient::new_http(server_name.to_string(), cfg).map(|client| {
-                Box::new(client.with_redactor(Arc::clone(excerpts.redactor))) as Box<dyn McpClient>
-            })
+            RmcpClient::new_http(server_name.to_string(), cfg, launch.defaults)
+                .map(|client| client.with_redactor(Arc::clone(excerpts.redactor)))
         },
         _ => {
             let reason = format!("unsupported MCP transport for server `{server_name}`");
             return Err((reason.clone(), anyhow::anyhow!(reason)));
         },
     };
-    let raw = match built {
-        Ok(client) => client,
+    let raw: Box<dyn McpClient> = match built {
+        Ok(client) => Box::new(client.with_run_deadline(launch.clock.deadline().into_std())),
         Err(e) => return Err(crashed(sink, run_id, server_name, e, excerpts).await),
     };
     let shared = Arc::new(SharedMcpClient {
@@ -209,7 +232,7 @@ async fn init_one_mcp_server(
         inner: tokio::sync::Mutex::new(raw),
     });
 
-    let tools = match initialize_within(&shared, clock).await {
+    let tools = match initialize_within(&shared, launch.clock).await {
         Ok(tools) => tools,
         Err(e) => return Err(crashed(sink, run_id, server_name, e, excerpts).await),
     };
@@ -222,7 +245,8 @@ async fn init_one_mcp_server(
     })
     .await;
 
-    let (handlers, tool_names) = build_mcp_handlers(server_name, &tools, &shared, sink, excerpts);
+    let (handlers, tool_names) =
+        build_mcp_handlers((server_name, server_cfg), &tools, &shared, sink, excerpts);
     Ok((shared, handlers, tool_names))
 }
 
@@ -284,11 +308,11 @@ fn mcp_crash_reason(err: &McpError, redactor: &Redactor) -> String {
 }
 
 /// Wrap every advertised MCP tool in an `McpToolHandler` bound to the
-/// shared client. Returns the handlers in declaration order alongside
-/// the captured tool names so the caller can populate the wildcard
-/// expansion map.
+/// shared client and carrying the server's declared effect. Returns the
+/// handlers in declaration order alongside the captured tool names so the
+/// caller can populate the wildcard expansion map.
 fn build_mcp_handlers(
-    server_name: &str,
+    (server_name, server_cfg): (&str, &McpServerConfig),
     tools: &[McpTool],
     shared: &Arc<SharedMcpClient>,
     sink: &Arc<dyn EventSink>,
@@ -296,6 +320,8 @@ fn build_mcp_handlers(
 ) -> (Vec<Arc<dyn ToolHandler>>, Vec<String>) {
     let mut handlers: Vec<Arc<dyn ToolHandler>> = Vec::with_capacity(tools.len());
     let mut tool_names: Vec<String> = Vec::with_capacity(tools.len());
+    let effect = ToolEffect::from(server_cfg.effect());
+    tracing::debug!(mcp.server = %server_name, mcp.effect = ?effect, "binding MCP tools to the declared effect");
     for tool in tools {
         tool_names.push(tool.name.clone());
         handlers.push(Arc::new(McpToolHandler::new(
@@ -307,6 +333,7 @@ fn build_mcp_handlers(
                 schema: tool.schema.clone(),
                 body_excerpt_max_bytes: excerpts.max_bytes,
                 redactor: Arc::clone(excerpts.redactor),
+                effect,
             },
             shared.clone() as Arc<dyn McpClient>,
             sink.clone(),
@@ -341,6 +368,7 @@ pub(super) async fn drain_mcp_servers(
 async fn emit_run_lifecycle_failure(sink: &Arc<dyn EventSink>, run_id: &str, failure: RunFailure) {
     sink.record(Event::RunStarted {
         run_id: run_id.to_string(),
+        orno_version: ORNO_VERSION.to_string(),
     })
     .await;
     sink.record(Event::RunFinished {
@@ -350,6 +378,8 @@ async fn emit_run_lifecycle_failure(sink: &Arc<dyn EventSink>, run_id: &str, fai
         output: None,
         error: Some(failure),
         kept_worktrees: Vec::new(),
+        // The script never started, so nothing was spent.
+        usage: RunUsage::default(),
     })
     .await;
 }
@@ -406,5 +436,257 @@ mod mcp_crash_reason_tests {
         assert!(reason.contains("***"), "{reason}");
         assert!(reason.contains("leaked"), "{reason}");
         assert!(!reason.contains("hunter2"), "{reason}");
+    }
+}
+
+#[cfg(test)]
+mod mcp_launch_tests {
+    use orno_core::events::InMemorySink;
+    use orno_core::tool::ToolEffect;
+    use serde_json::json;
+
+    use super::*;
+
+    /// Stdio MCP server advertising one tool, `slow`, that answers after
+    /// `argv[1]` seconds.
+    const SLOW_MCP_SERVER: &str = r#"
+import json, sys, time
+
+delay = float(sys.argv[1])
+
+def send(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        send(msg["id"], {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+                         "serverInfo": {"name": "slow-fixture", "version": "1"}})
+    elif method == "tools/list":
+        send(msg["id"], {"tools": [{"name": "slow", "description": "slow",
+                                    "inputSchema": {"type": "object"}}]})
+    elif method == "tools/call":
+        time.sleep(delay)
+        send(msg["id"], {"content": [], "isError": False})
+"#;
+
+    const SERVER: &str = "slowsrv";
+    const RUN_ID: &str = "run_x";
+    /// Far beyond every limit under test, so only a timeout can end the call early.
+    const SLOW_CALL_SECS: u64 = 10;
+
+    /// Under CI a missing python3 is a failure, so these tests cannot skip there.
+    fn python3_available() -> bool {
+        let found = std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(
+            found || std::env::var_os("CI").is_none(),
+            "python3 is required when CI is set"
+        );
+        found
+    }
+
+    /// A validated plan with one `read_only` server without its own call
+    /// timeout, the given `mcp_defaults` and run budget.
+    fn plan(mcp_defaults: Option<Value>, run_timeout_secs: u64) -> PipelineSpec {
+        let mut value = json!({
+            "budget": { "max_agent_calls": 1, "timeout_secs": run_timeout_secs },
+            "agents": {},
+            "mcp_servers": { SERVER: {
+                "transport": "stdio",
+                "command": ["python3", "-c", SLOW_MCP_SERVER, SLOW_CALL_SECS.to_string()],
+                "effect": "read_only",
+            } },
+        });
+        if let Some(defaults) = mcp_defaults {
+            value["mcp_defaults"] = defaults;
+        }
+        PipelineSpec::from_plan_value(value, &[]).expect("plan is valid")
+    }
+
+    #[test]
+    fn mcp_launch_for_run_takes_defaults_and_clock_from_the_spec() {
+        let spec = plan(Some(json!({ "call_timeout_secs": 7 })), 123);
+        let started = Instant::now();
+
+        let launch = McpLaunch::for_run(&spec, started);
+
+        let defaults = launch
+            .defaults
+            .expect("the plan's mcp_defaults reach the launch");
+        assert!(
+            std::ptr::eq(
+                defaults,
+                spec.mcp_defaults.as_ref().expect("plan sets them")
+            ),
+            "defaults must be the spec's own mcp_defaults"
+        );
+        assert_eq!(defaults.call_timeout_secs, Some(7));
+        assert_eq!(launch.clock.timeout_secs, spec.budget.timeout_secs);
+        assert_eq!(launch.clock.timeout_secs, 123);
+        assert_eq!(launch.clock.started, started);
+    }
+
+    #[test]
+    fn mcp_launch_for_run_without_mcp_defaults_has_none() {
+        let spec = plan(None, 60);
+
+        let launch = McpLaunch::for_run(&spec, Instant::now());
+
+        assert!(launch.defaults.is_none());
+        assert_eq!(launch.clock.timeout_secs, 60);
+    }
+
+    /// Spawns the plan's server through the CLI path with a run clock starting now.
+    async fn launch_slow_server(
+        default_call_secs: u64,
+        run_timeout_secs: u64,
+    ) -> (Arc<dyn EventSink>, McpSpawn) {
+        let spec = plan(
+            Some(json!({ "call_timeout_secs": default_call_secs })),
+            run_timeout_secs,
+        );
+        let cfg = &spec.mcp_servers[SERVER];
+        let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
+        let redactor = Arc::new(Redactor::new(&BTreeMap::new()));
+        let spawn = spawn_mcp_servers(
+            &[(SERVER, cfg)],
+            &sink,
+            RUN_ID,
+            ExcerptPolicy {
+                max_bytes: 1024,
+                redactor: &redactor,
+                metadata_only: false,
+            },
+            McpLaunch::for_run(&spec, Instant::now()),
+        )
+        .await
+        .expect("the fake MCP server starts");
+        (sink, spawn)
+    }
+
+    /// Launches the server, calls `slow` on the returned client, drains, and
+    /// returns the call's `(server, tool, after_secs)` timeout and duration.
+    async fn timed_out_slow_call(
+        default_call_secs: u64,
+        run_timeout_secs: u64,
+    ) -> ((String, String, u64), Duration) {
+        let (sink, (clients, _, _)) = launch_slow_server(default_call_secs, run_timeout_secs).await;
+        let started = Instant::now();
+        let err = clients[0]
+            .call_tool("slow", json!({}))
+            .await
+            .expect_err("the slow tool must be cut before it answers");
+        let elapsed = started.elapsed();
+        drain_mcp_servers(&sink, RUN_ID, &clients).await;
+        let timed_out = match err {
+            McpError::CallTimedOut {
+                server,
+                tool,
+                after_secs,
+                ..
+            } => (server, tool, after_secs),
+            other => panic!("expected CallTimedOut, got {other:?}"),
+        };
+        (timed_out, elapsed)
+    }
+
+    #[tokio::test]
+    async fn mcp_launch_gives_each_handler_its_server_declared_effect() {
+        if !python3_available() {
+            return;
+        }
+        let command = json!(["python3", "-c", SLOW_MCP_SERVER, SLOW_CALL_SECS.to_string()]);
+        // `dflt` omits `effect`, so it must get the schema default, not a hardcoded one.
+        let spec = PipelineSpec::from_plan_value(
+            json!({
+                "budget": { "max_agent_calls": 1, "timeout_secs": 600 },
+                "agents": {},
+                "mcp_servers": {
+                    "ro": { "transport": "stdio", "command": command, "effect": "read_only" },
+                    "net": { "transport": "stdio", "command": command, "effect": "network" },
+                    "dflt": { "transport": "stdio", "command": command },
+                },
+            }),
+            &[],
+        )
+        .expect("plan is valid");
+        let servers: Vec<(&str, &McpServerConfig)> = spec
+            .mcp_servers
+            .iter()
+            .map(|(name, cfg)| (name.as_str(), cfg))
+            .collect();
+        let sink: Arc<dyn EventSink> = Arc::new(InMemorySink::new());
+        let redactor = Arc::new(Redactor::new(&BTreeMap::new()));
+        let excerpts = ExcerptPolicy {
+            max_bytes: 1024,
+            redactor: &redactor,
+            metadata_only: false,
+        };
+        let (clients, handlers, _) = spawn_mcp_servers(
+            &servers,
+            &sink,
+            RUN_ID,
+            excerpts,
+            McpLaunch::for_run(&spec, Instant::now()),
+        )
+        .await
+        .expect("the fake MCP servers start");
+        drain_mcp_servers(&sink, RUN_ID, &clients).await;
+
+        let effects: BTreeMap<String, ToolEffect> = handlers
+            .iter()
+            .map(|h| (h.name().to_string(), h.effect()))
+            .collect();
+        let expected = BTreeMap::from([
+            ("mcp.dflt.slow".to_string(), ToolEffect::MutationsAndNetwork),
+            ("mcp.net.slow".to_string(), ToolEffect::Network),
+            ("mcp.ro.slow".to_string(), ToolEffect::ReadOnly),
+        ]);
+        assert_eq!(
+            effects, expected,
+            "each handler must carry its own server's declared effect"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_launch_applies_the_plan_default_call_timeout() {
+        if !python3_available() {
+            return;
+        }
+
+        let (timed_out, elapsed) = timed_out_slow_call(1, 600).await;
+
+        assert_eq!(timed_out, (SERVER.to_string(), "slow".to_string(), 1));
+        assert!(
+            elapsed < Duration::from_millis(2500),
+            "the 1s plan default did not cut the call: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_launch_clamps_calls_to_the_run_deadline() {
+        if !python3_available() {
+            return;
+        }
+
+        // Startup eats part of the 4s run clock, so the clamp lands anywhere in 1..=4s.
+        let (timed_out, elapsed) = timed_out_slow_call(30, 4).await;
+
+        let (server, tool, after_secs) = timed_out;
+        assert_eq!((server.as_str(), tool.as_str()), (SERVER, "slow"));
+        assert!(
+            (1..=4).contains(&after_secs),
+            "the 30s plan default must be clamped to the 4s run clock, got {after_secs}s"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the run deadline did not cut the 30s call: {elapsed:?}"
+        );
     }
 }

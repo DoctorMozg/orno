@@ -5,19 +5,24 @@ import inspect
 import logging
 import math
 import os
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import time
+import traceback
+import warnings
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from os import PathLike
 from types import MappingProxyType
-from typing import TypeAlias, cast
+from typing import Literal, TypeAlias, cast
 
-from ._binary import binary_path
+from ._binary import UNKNOWN_VERSION, binary_path, compatible, sdk_version
 from ._context import RunContext, create_run_context
+from ._events import RunUsage
 from ._protocol import (
     CallRequest,
     EngineFrame,
     Finished,
     Reply,
+    ToolCall,
     call_error,
     decode_frame,
     encode_frame,
@@ -31,11 +36,17 @@ from ._types import (
     PlanSpec,
     RunInfo,
     RunResult,
+    is_run_usage,
 )
 
 Plan: TypeAlias = Callable[[PlanContext], PlanSpec]
 RunCallback: TypeAlias = Callable[[RunContext], OutputT | Awaitable[OutputT]]
 EventCallback: TypeAlias = Callable[[EventEnvelope], None]
+# JsonValue is a recursive string alias, so the union stays a forward reference.
+CallbackToolFn: TypeAlias = Callable[
+    [dict[str, JsonValue]], "JsonValue | Awaitable[JsonValue]"
+]
+EventErrorPolicy: TypeAlias = Literal["log", "raise"]
 PathInput: TypeAlias = str | PathLike[str]
 
 _LOG = logging.getLogger(__name__)
@@ -50,10 +61,11 @@ _TIMEOUT_MARGIN = 60
 
 
 class _Worker:
-    def __init__(self, process: asyncio.subprocess.Process) -> None:
+    def __init__(self, process: asyncio.subprocess.Process, spawned: float) -> None:
         stdin, stdout, stderr = process.stdin, process.stdout, process.stderr
         assert stdin is not None and stdout is not None and stderr is not None
         self._process = process
+        self._spawned = spawned
         self._stdin = stdin
         self._stdout = stdout
         self._diagnostics = asyncio.create_task(self._read_diagnostics(stderr))
@@ -62,6 +74,7 @@ class _Worker:
     async def start(
         cls, cwd: PathInput | None, worker_env: Mapping[str, str] | None
     ) -> "_Worker":
+        spawned = time.monotonic()
         try:
             binary = binary_path()
             process = await asyncio.create_subprocess_exec(
@@ -80,7 +93,11 @@ class _Worker:
             _LOG.debug("Could not start Orno: %s", exc)
             raise OrnoError(f"Could not start Orno: {exc}") from exc
         _LOG.debug("Started Orno worker with PID %s", process.pid)
-        return cls(process)
+        return cls(process, spawned)
+
+    def elapsed(self) -> float:
+        """Seconds since the worker was spawned."""
+        return time.monotonic() - self._spawned
 
     @staticmethod
     async def _read_diagnostics(stderr: asyncio.StreamReader) -> str:
@@ -161,28 +178,134 @@ class _Worker:
 @dataclass(frozen=True, slots=True)
 class _Options:
     env: Mapping[str, str]
-    secrets: Sequence[str]
+    secrets: Mapping[str, str]
+    limits: Mapping[str, int]
     on_event: EventCallback | None
+    on_event_error: EventErrorPolicy
     timeout_secs: float | None
+    tools: Mapping[str, CallbackToolFn]
 
 
-def _worker_timeout(seconds: float, stage: str) -> OrnoError:
+def _handshake_timeout(elapsed: float) -> OrnoError:
     return OrnoError(
-        f"The Orno worker did not {stage} within {seconds:g} seconds",
+        "The Orno worker did not open the SDK session "
+        f"within {_HANDSHAKE_TIMEOUT:g} seconds",
         kind="worker_timeout",
-        details={"kind": "worker_timeout", "timeout_secs": seconds},
+        details={
+            "kind": "worker_timeout",
+            "phase": "handshake",
+            "elapsed_secs": elapsed,
+            "timeout_secs": _HANDSHAKE_TIMEOUT,
+        },
     )
 
 
-def _run_timeout(spec: PlanSpec, requested: float | None) -> float:
-    if requested is not None:
-        return requested
-    budget = spec.get("budget")
-    seconds = budget.get("timeout_secs") if isinstance(budget, dict) else None
-    if isinstance(seconds, int) and not isinstance(seconds, bool) and seconds > 0:
-        return seconds + _TIMEOUT_MARGIN
-    # The worker rejects an invalid budget before the run starts.
-    return _TIMEOUT_MARGIN
+@dataclass(frozen=True, slots=True)
+class _RunDeadline:
+    """The run-phase timer, armed once the start frame is sent."""
+
+    timeout: float
+    budget: int | None
+    armed_at: float
+
+    @classmethod
+    def arm(
+        cls, spec: PlanSpec, requested: float | None, armed_at: float
+    ) -> "_RunDeadline":
+        budget_spec = spec.get("budget")
+        seconds = (
+            budget_spec.get("timeout_secs") if isinstance(budget_spec, dict) else None
+        )
+        # The worker rejects an invalid budget before the run starts.
+        budget = (
+            seconds
+            if isinstance(seconds, int)
+            and not isinstance(seconds, bool)
+            and seconds > 0
+            else None
+        )
+        if requested is not None:
+            timeout = requested
+        else:
+            timeout = (budget or 0) + _TIMEOUT_MARGIN
+        return cls(timeout, budget, armed_at)
+
+    def expired(self, elapsed: float) -> OrnoError:
+        details: dict[str, JsonValue] = {
+            "kind": "worker_timeout",
+            "phase": "run",
+            "elapsed_secs": elapsed,
+            "timeout_secs": self.timeout,
+            "margin_secs": _TIMEOUT_MARGIN,
+        }
+        if self.budget is not None:
+            details["budget_secs"] = self.budget
+        total = self.armed_at + self.timeout
+        return OrnoError(
+            f"The Orno worker did not finish the run within {total:.1f} seconds "
+            f"of starting ({self.timeout:g} s run timeout after a "
+            f"{self.armed_at:.1f} s handshake)",
+            kind="worker_timeout",
+            details=details,
+        )
+
+
+def _invalid_usage(
+    event: Mapping[str, JsonValue], failure: dict[str, JsonValue] | None
+) -> OrnoError:
+    message = "Orno sent a run_finished event without valid usage"
+    kind = failure.get("kind") if failure is not None else None
+    # A failed run's own failure is the more useful error; the bad usage only adds context.
+    if event.get("ok") is False and isinstance(kind, str):
+        return OrnoError(message, kind=kind, details=failure)
+    return OrnoError(message, kind="protocol", details={"kind": "protocol"})
+
+
+def _warn_on_version_mismatch(worker: str) -> None:
+    sdk = sdk_version()
+    # A source checkout has no release version to compare.
+    if sdk != UNKNOWN_VERSION and not compatible(sdk, worker):
+        warnings.warn(
+            f"Orno worker version {worker} does not match the SDK version {sdk}; "
+            "their major.minor should be equal",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+
+def _deliver_event(options: _Options, envelope: EventEnvelope) -> None:
+    if options.on_event is None:
+        return
+    try:
+        result: object = options.on_event(envelope)
+        if inspect.isawaitable(result):
+            if inspect.iscoroutine(result):
+                result.close()
+            raise TypeError("on_event must be synchronous; it returned an awaitable")
+    except Exception:
+        if options.on_event_error == "raise":
+            raise
+        _LOG.warning(
+            "on_event raised for a %s event; the run continues",
+            envelope["event"].get("type"),
+            exc_info=True,
+        )
+
+
+def _check_tools(spec: PlanSpec, tools: Mapping[str, CallbackToolFn]) -> None:
+    """Every declared callback tool needs a handler, and every handler a declaration."""
+    declared_tools = spec.get("callback_tools")
+    declared = set(declared_tools) if isinstance(declared_tools, dict) else set()
+    missing = sorted(declared - set(tools))
+    extra = sorted(set(tools) - declared)
+    if not missing and not extra:
+        return
+    problems = []
+    if missing:
+        problems.append(f"no handler in tools= for callback_tools {missing}")
+    if extra:
+        problems.append(f"tools= handlers {extra} have no callback_tools declaration")
+    raise ValueError("The tools do not match the plan: " + "; ".join(problems))
 
 
 class _Session:
@@ -191,6 +314,46 @@ class _Session:
         self._pending: dict[int, asyncio.Future[JsonValue]] = {}
         self._next_id = 0
         self._stopped = False
+        self._callback_error: Exception | None = None
+        self._tools: Mapping[str, CallbackToolFn] = MappingProxyType({})
+        self._tool_tasks: set[asyncio.Task[None]] = set()
+
+    async def _call_tool(self, call: ToolCall) -> None:
+        name = call["tool"]
+        try:
+            candidate = self._tools[name](call["args"])
+            content = await candidate if isinstance(candidate, Awaitable) else candidate
+            reply = encode_frame(
+                {
+                    "type": "tool_result",
+                    "id": call["id"],
+                    "ok": True,
+                    "content": content,
+                }
+            )
+        except Exception as exc:
+            _LOG.warning(
+                "Callback tool %r raised; the model receives the error",
+                name,
+                exc_info=True,
+            )
+            reply = encode_frame(
+                {
+                    "type": "tool_result",
+                    "id": call["id"],
+                    "ok": False,
+                    "content": f"{type(exc).__name__}: {exc}",
+                }
+            )
+        try:
+            await self._worker.write(reply)
+        except OrnoError:
+            _LOG.debug("Orno ended before callback tool %r answered", name)
+
+    def _start_tool(self, call: ToolCall) -> None:
+        task = asyncio.create_task(self._call_tool(call))
+        self._tool_tasks.add(task)
+        task.add_done_callback(self._tool_tasks.discard)
 
     async def _dispatch(self, request: CallRequest) -> JsonValue:
         if self._stopped:
@@ -234,7 +397,7 @@ class _Session:
 
     async def _invoke(
         self, callback: RunCallback[OutputT], ctx: RunContext
-    ) -> RunResult[OutputT] | None:
+    ) -> tuple[OutputT] | None:
         try:
             try:
                 candidate = callback(ctx)
@@ -243,26 +406,38 @@ class _Session:
                 )
                 frame = encode_frame({"type": "finish", "output": output})
             except Exception as exc:
-                await self._worker.send({"type": "fail", "message": str(exc)})
+                self._callback_error = exc
+                # The worker keeps the stack's last lines, the innermost frames.
+                await self._worker.send(
+                    {
+                        "type": "fail",
+                        "message": str(exc),
+                        "error_type": type(exc).__name__,
+                        "stack": "".join(traceback.format_exception(exc)),
+                    }
+                )
                 return None
             await self._worker.write(frame)
             # Engine events contain a redacted copy. Preserve the caller's actual value.
-            return RunResult(ctx.run.id, output)
+            return (output,)
         except BaseException:
             self._worker.disconnect()
             raise
 
-    async def _start(self, plan: Plan, options: _Options) -> tuple[RunContext, float]:
+    async def _start(
+        self, plan: Plan, options: _Options
+    ) -> tuple[RunContext, _RunDeadline]:
         try:
             async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
                 frame = await self._worker.read()
         except TimeoutError:
-            raise _worker_timeout(_HANDSHAKE_TIMEOUT, "open the SDK session") from None
+            raise _handshake_timeout(self._worker.elapsed()) from None
         if frame is None:
             status = await self._worker.close()
             raise OrnoError(await self._worker.failure_message(status))
         if frame["type"] != "ready":
             raise OrnoError("Orno did not open the SDK session")
+        _warn_on_version_mismatch(frame["version"])
         base = PlanContext(options.env, RunInfo(frame["run_id"]))
         candidate: object = plan(base)
         if inspect.iscoroutine(candidate):
@@ -270,25 +445,32 @@ class _Session:
         if not isinstance(candidate, dict):
             raise TypeError("plan() must return a plan object synchronously")
         spec = cast(PlanSpec, candidate)
+        _check_tools(spec, options.tools)
+        self._tools = options.tools
         await self._worker.send(
             {
                 "type": "start",
                 "plan": spec,
                 "env": dict(options.env),
-                "secrets": list(options.secrets),
+                "secrets": dict(options.secrets),
+                **options.limits,
             }
         )
         context = create_run_context(base, spec, self._dispatch)
-        return context, _run_timeout(spec, options.timeout_secs)
+        run_deadline = _RunDeadline.arm(
+            spec, options.timeout_secs, self._worker.elapsed()
+        )
+        return context, run_deadline
 
     async def run(
         self, plan: Plan, callback: RunCallback[OutputT], options: _Options
     ) -> RunResult[OutputT]:
-        ctx, timeout = await self._start(plan, options)
-        invocation: asyncio.Task[RunResult[OutputT] | None] | None = None
+        ctx, run_deadline = await self._start(plan, options)
+        invocation: asyncio.Task[tuple[OutputT] | None] | None = None
         terminal: Finished | None = None
-        failure_details: Mapping[str, JsonValue] | None = None
-        deadline = asyncio.timeout(timeout)
+        failure_details: dict[str, JsonValue] | None = None
+        run_usage: RunUsage | None = None
+        deadline = asyncio.timeout(run_deadline.timeout)
         try:
             try:
                 async with deadline:
@@ -296,18 +478,25 @@ class _Session:
                         match frame["type"]:
                             case "event":
                                 event = frame["event"]["event"]
-                                if event.get("type") == "run_finished":
+                                finished = event.get("type") == "run_finished"
+                                if finished:
                                     details = event.get("error")
                                     if isinstance(details, dict):
                                         failure_details = details.copy()
-                                if options.on_event is not None:
-                                    options.on_event(frame["event"])
+                                _deliver_event(options, frame["event"])
+                                if finished:
+                                    usage = event.get("usage")
+                                    if not is_run_usage(usage):
+                                        raise _invalid_usage(event, failure_details)
+                                    run_usage = usage.copy()
                             case "started" if invocation is None:
                                 invocation = asyncio.create_task(
                                     self._invoke(callback, ctx)
                                 )
                             case "reply" if invocation is not None:
                                 self._reply(frame)
+                            case "tool_call" if invocation is not None:
+                                self._start_tool(frame)
                             case "finished" if invocation is not None:
                                 terminal = frame
                                 break
@@ -318,7 +507,7 @@ class _Session:
             except TimeoutError:
                 if not deadline.expired():
                     raise
-                raise _worker_timeout(timeout, "finish the run") from None
+                raise run_deadline.expired(self._worker.elapsed()) from None
 
             status = await self._worker.close()
             kind = failure_details.get("kind") if failure_details is not None else None
@@ -335,21 +524,90 @@ class _Session:
                     await invocation
                 message = await self._worker.failure_message(status)
             else:
-                result = await invocation
-                if result is None:
+                returned = await invocation
+                if returned is None:
                     raise OrnoError("Orno finished without a callback result")
-                return result
+                if run_usage is None:
+                    raise OrnoError(
+                        "Orno finished without a run_finished event",
+                        kind="protocol",
+                        details={"kind": "protocol"},
+                    )
+                return RunResult(ctx.run.id, returned[0], run_usage)
 
-            if isinstance(kind, str):
-                raise OrnoError(message, kind=kind, details=failure_details)
-            raise OrnoError(message)
+            if failure_details is not None and run_usage is not None:
+                # A RunUsage is a JSON object; dict invariance hides that from mypy.
+                failure_details["spend"] = cast(JsonValue, run_usage)
+            error = (
+                OrnoError(message, kind=kind, details=failure_details)
+                if isinstance(kind, str)
+                else OrnoError(message)
+            )
+            if self._callback_error is not None:
+                raise error from self._callback_error
+            raise error
         finally:
             # Cancel the task first so callbacks see a real task cancellation.
             if invocation is not None:
                 invocation.cancel()
+            tool_tasks = list(self._tool_tasks)
+            for task in tool_tasks:
+                task.cancel()
             self._stop()
             if invocation is not None:
                 await asyncio.gather(invocation, return_exceptions=True)
+            await asyncio.gather(*tool_tasks, return_exceptions=True)
+
+
+def _secret_map(secrets: object) -> dict[str, str]:
+    """Copy and check the secrets; messages name a bad secret, never its value."""
+    if not isinstance(secrets, Mapping):
+        raise TypeError(
+            f"secrets must map secret names to values, got {type(secrets).__name__}"
+        )
+    checked: dict[str, str] = {}
+    for name, value in cast(Mapping[object, object], secrets).items():
+        if not isinstance(name, str):
+            raise TypeError(f"secret names must be strings, got {type(name).__name__}")
+        if not name:
+            raise ValueError("a secret name is empty")
+        if "=" in name:
+            raise ValueError(f"secret name {name!r} contains '='")
+        if not isinstance(value, str):
+            raise TypeError(
+                f"secret {name!r} must have a string value, got {type(value).__name__}"
+            )
+        checked[name] = value
+    return checked
+
+
+def _tool_map(tools: object) -> Mapping[str, CallbackToolFn]:
+    if not isinstance(tools, Mapping):
+        raise TypeError(
+            f"tools must map callback tool names to functions, got {type(tools).__name__}"
+        )
+    checked: dict[str, CallbackToolFn] = {}
+    for name, handler in cast(Mapping[object, object], tools).items():
+        if not isinstance(name, str):
+            raise TypeError(f"tool names must be strings, got {type(name).__name__}")
+        if not callable(handler):
+            raise TypeError(f"tool {name!r} must be callable")
+        checked[name] = cast(CallbackToolFn, handler)
+    return MappingProxyType(checked)
+
+
+def _check_on_event(on_event: EventCallback | None, policy: object) -> None:
+    if policy not in ("log", "raise"):
+        raise ValueError(f"on_event_error must be 'log' or 'raise', got {policy!r}")
+    if on_event is None:
+        return
+    if not callable(on_event):
+        raise TypeError("on_event must be callable")
+    # Events are delivered inline from the read loop, which cannot await them.
+    if inspect.iscoroutinefunction(on_event) or inspect.iscoroutinefunction(
+        type(on_event).__call__
+    ):
+        raise TypeError("on_event must be a regular function, not a coroutine function")
 
 
 async def run(
@@ -359,20 +617,27 @@ async def run(
     cwd: PathInput | None = None,
     env: Mapping[str, str] | None = None,
     worker_env: Mapping[str, str] | None = None,
-    secrets: Sequence[str] = (),
+    secrets: Mapping[str, str] | None = None,
     on_event: EventCallback | None = None,
+    on_event_error: EventErrorPolicy = "log",
     timeout_secs: float | None = None,
+    max_parallel: int | None = None,
+    excerpt_bytes: int | None = None,
+    max_node_output_bytes: int | None = None,
+    tools: Mapping[str, CallbackToolFn] | None = None,
 ) -> RunResult[OutputT]:
     """Validate a plan and execute a Python callback with the native Orno engine.
 
     A supplied worker_env replaces the worker's inherited process environment.
-    The env mapping remains the pipeline data exposed in ctx.env. timeout_secs
-    bounds a hung worker and defaults to the budget's timeout_secs + 60.
+    The env mapping remains the pipeline data exposed in ctx.env. secrets maps
+    each declared secret name to its value. timeout_secs bounds a hung worker
+    and defaults to the budget's timeout_secs + 60. tools maps each of the
+    plan's callback_tools to the function that serves it.
     """
     if not callable(plan) or not callable(callback):
         raise TypeError("orno.run() requires plan and run callbacks")
-    if isinstance(secrets, str):
-        raise TypeError("secrets must be a sequence of names")
+    secret_values = _secret_map(MappingProxyType({}) if secrets is None else secrets)
+    _check_on_event(on_event, on_event_error)
     if timeout_secs is not None and (
         isinstance(timeout_secs, bool)
         or not isinstance(timeout_secs, int | float)
@@ -382,8 +647,25 @@ async def run(
         raise ValueError(
             f"timeout_secs must be a positive number of seconds, got {timeout_secs!r}"
         )
+    # The worker checks the ranges, exactly as for the matching `orno run` flags.
+    limits = {
+        name: value
+        for name, value in (
+            ("max_parallel", max_parallel),
+            ("excerpt_bytes", excerpt_bytes),
+            ("max_node_output_bytes", max_node_output_bytes),
+        )
+        if value is not None
+    }
+    tool_handlers = _tool_map(MappingProxyType({}) if tools is None else tools)
     options = _Options(
-        MappingProxyType(dict(env or {})), tuple(secrets), on_event, timeout_secs
+        env=MappingProxyType(dict(env or {})),
+        secrets=MappingProxyType(secret_values),
+        limits=MappingProxyType(limits),
+        on_event=on_event,
+        on_event_error=on_event_error,
+        timeout_secs=timeout_secs,
+        tools=tool_handlers,
     )
     worker = await _Worker.start(cwd, worker_env)
     try:

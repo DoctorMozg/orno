@@ -1,4 +1,4 @@
-import type { ReportedUsage } from "./events.js";
+import type { ReportedUsage, RunUsage } from "./events.js";
 import type { PlanSpec } from "./pipeline-types.js";
 
 export type JsonValue =
@@ -21,6 +21,18 @@ export function isReportedUsage(value: unknown): value is ReportedUsage {
     || (typeof count === "number" && Number.isSafeInteger(count) && count >= 0));
 }
 
+const isCount = (value: unknown): boolean =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+/** Check `run_finished.usage`: counts are non-negative integers and the cost a non-negative number. */
+export function isRunUsage(value: unknown): value is RunUsage {
+  if (!isRecord(value)) return false;
+  const { cost_usd: cost } = value;
+  return [value.input_tokens, value.output_tokens, value.total_tokens].every(isCount)
+    && [value.cache_read_tokens, value.cache_write_tokens].every((count) => count == null || isCount(count))
+    && (cost == null || (typeof cost === "number" && Number.isFinite(cost) && cost >= 0));
+}
+
 type HostKind = "agent" | "cmd" | "worktree" | "merge";
 
 export interface CallFrame {
@@ -33,19 +45,53 @@ export interface CallFrame {
   label?: string;
 }
 
+export interface StartFrame {
+  type: "start";
+  plan: PlanSpec;
+  env: Readonly<Record<string, string>>;
+  secrets: Readonly<Record<string, string>>;
+  max_parallel?: number;
+  excerpt_bytes?: number;
+  max_node_output_bytes?: number;
+}
+
+export interface FailFrame {
+  type: "fail";
+  message: string;
+  error_type: string;
+  stack: string;
+}
+
+export interface ToolResultFrame {
+  type: "tool_result";
+  id: number;
+  ok: boolean;
+  content: JsonValue;
+}
+
 export type ClientFrame =
-  | { type: "start"; plan: PlanSpec; env: Readonly<Record<string, string>>; secrets: readonly string[] }
+  | StartFrame
   | CallFrame
   | { type: "finish"; output?: JsonValue }
-  | { type: "fail"; message: string };
+  | FailFrame
+  | ToolResultFrame;
+
+export interface ToolCallFrame {
+  type: "tool_call";
+  id: number;
+  tool: string;
+  args: Record<string, JsonValue>;
+  agentNodeId: string;
+}
 
 export type EngineFrame =
-  | { type: "ready"; runId: string }
+  | { type: "ready"; runId: string; version: string }
   | { type: "started" }
   | { type: "event"; event: EventEnvelope }
   | { type: "reply"; id: number; ok: boolean; value: unknown }
   | { type: "finished"; ok: true }
-  | { type: "finished"; ok: false; error: string };
+  | { type: "finished"; ok: false; error: string }
+  | ToolCallFrame;
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -67,7 +113,9 @@ export function readFrame(line: string): EngineFrame {
   if (!isRecord(data)) throw new Error("Orno emitted a malformed SDK frame");
   switch (data.type) {
     case "ready":
-      if (typeof data.run_id === "string") return { type: "ready", runId: data.run_id };
+      if (typeof data.run_id === "string" && typeof data.version === "string") {
+        return { type: "ready", runId: data.run_id, version: data.version };
+      }
       break;
     case "started":
       return { type: "started" };
@@ -78,6 +126,15 @@ export function readFrame(line: string): EngineFrame {
       if (typeof data.id === "number" && Number.isSafeInteger(data.id) && data.id > 0
           && typeof data.ok === "boolean" && Object.hasOwn(data, "value")) {
         return { type: "reply", id: data.id, ok: data.ok, value: data.value };
+      }
+      break;
+    case "tool_call":
+      if (typeof data.id === "number" && Number.isSafeInteger(data.id) && data.id > 0
+          && typeof data.tool === "string" && isRecord(data.args) && typeof data.agent_node_id === "string") {
+        return {
+          type: "tool_call", id: data.id, tool: data.tool,
+          args: data.args as Record<string, JsonValue>, agentNodeId: data.agent_node_id,
+        };
       }
       break;
     case "finished":

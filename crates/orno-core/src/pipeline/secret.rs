@@ -148,10 +148,11 @@ pub fn credential_env_key(key: &str) -> bool {
 /// Shortest literal env value masked without a credential-shaped name.
 const MIN_OPAQUE_ENV_VALUE_LEN: usize = 16;
 
-/// A literal env value that looks like a token under an ordinary name: long,
-/// mixing letters and digits, or a URL with userinfo. Words, numbers and
-/// paths stay visible, since masking them rewrites ordinary command output.
-pub(super) fn opaque_env_value(value: &str) -> bool {
+/// An env value that looks like a token under an ordinary name: long, mixing
+/// letters and digits, or a URL with userinfo. Words, numbers and paths stay
+/// visible, since masking them rewrites ordinary command output.
+#[must_use]
+pub fn opaque_env_value(value: &str) -> bool {
     if value.contains(char::is_whitespace) {
         return false;
     }

@@ -66,9 +66,34 @@ the plan and applies the configured policies and budgets to calls made through
 `run_finished` event contains Orno's redacted copy.
 
 The optional third argument accepts `cwd` for the worker's directory,
-`env` for pipeline data available through `ctx.env`, `secrets` for declared
-secret names, `signal` to cancel the run, `onEvent` for structured events,
-and `timeoutSecs`.
+`env` for pipeline data available through `ctx.env`, `secrets` for secret
+values, `signal` to cancel the run, `onEvent` and `onEventError` for
+structured events, `timeoutSecs`, and the run limits `maxParallel`,
+`excerptBytes`, and `maxNodeOutputBytes`.
+
+`secrets` maps each secret name to its value, for example
+`{ OPENAI_API_KEY: key }`. Its keys are the names the plan may reference with
+`orno.secret(name)`, and a provider key such as `OPENAI_API_KEY` in the map
+authenticates that provider. The SDK sends the values to the worker over its
+stdin pipe, so the worker does not read them from its environment. Orno
+redacts every secret value: it never appears in events, recordings, logs,
+error messages or `OrnoError.details`. Names must be non-empty and must not
+contain `=`, and values must be strings. An array of names throws a
+`TypeError`.
+
+`maxParallel`, `excerptBytes`, and `maxNodeOutputBytes` set the limits of
+`orno run --max-parallel`, `--stderr-tail-bytes`, and
+`--max-node-output-bytes`. The worker checks them the same way, so
+`maxParallel: 0` fails the run with an error that names the option.
+
+`onEvent` runs synchronously for each event, so an `async` function throws a
+`TypeError` at entry. When it throws, the SDK emits a process warning and the
+run continues; set `onEventError: "raise"` to abort the run with the error
+instead.
+
+`ctx.agent` and `ctx.cmd` throw a `TypeError` such as
+`unknown agent 'x'; declared: a, b` when code reads a name the plan does not
+declare.
 
 When a run ends, by abort, failure, or the callback returning, any `ctx` call
 still pending in a callback rejects with an error named `AbortError`; its
@@ -80,6 +105,9 @@ error. Don't swallow it. See the `cancelled` row of
 `budget.timeout_secs` plus 60 seconds, since the worker enforces the budget
 itself after MCP setup. When it expires the SDK throws an `OrnoError` with kind
 `worker_timeout`. The worker must also open the SDK session within 30 seconds.
+The error's `details` follow `WorkerTimeoutDetails`: `phase` is `handshake` or
+`run`, and `elapsed_secs` counts from the worker's spawn (see the
+[error reference](https://github.com/DoctorMozg/orno/blob/master/docs/reference/errors.md#sdk-worker_timeout)).
 On shutdown the SDK closes the worker's stdin, waits 10 seconds, sends
 `SIGTERM` (POSIX only), waits 3 more seconds, then kills it. On POSIX the
 worker runs in its own process group, so terminal signals reach it only
@@ -87,17 +115,58 @@ through the SDK.
 
 Use `workerEnv` to give the worker a specific process environment. Pass
 `{}` to start without inherited application variables. Include variables
-the worker needs, such as `PATH` for commands or credentials for the
-selected provider. On Windows, Node may supply OS variables such as
-`SystemRoot`. Orno resolves `orno.secret(name)` against the worker
-environment. Your Node callbacks use the application's environment.
+the worker needs, such as `PATH` for commands. Pass credentials through
+`secrets` instead. On Windows, Node may supply OS variables such as
+`SystemRoot`. Your Node callbacks use the application's environment.
 
 When Orno reports a structured run failure, the SDK throws an `OrnoError`
 with `kind` and `details`. A run that exceeds its wall-clock budget has kind
 `budget_exceeded` and `details.budget_kind` of `wall_clock`.
 A failed `ctx.agent` or `ctx.cmd` call rejects with one too: it carries the
 call's `node_id` (`review#1`) and the node failure's fields, such as
-`tool_name` and `reason_code` for kind `tool_denied`.
+`tool_name` and `reason_code` for kind `tool_denied`. When the run callback
+throws, the `OrnoError` has kind `exception`, its `cause` is the thrown value,
+and `stack_tail` holds the top frames of its stack, redacted like any other
+diagnostic.
+
+`orno.workerInfo()` resolves to the worker `run()` would start, without
+opening a session: its `path`, its `source` (`env` for `ORNO_BINARY`, or
+`bundled`), its `version`, the SDK's `sdkVersion` (`orno.version`), and
+whether the two are `compatible`, which means the same major.minor. `run()`
+emits a process warning when they differ.
+
+## Callback tools
+
+A plan's `callback_tools` are agent tools served by your own functions. Pass
+one function per declared name in the `tools` option; the keys must match the
+plan's exactly, or `run()` throws an `Error` before the worker starts the run.
+An agent calls the tool as `callback.<name>` once it lists that name in
+`allowed_tools`.
+
+```ts
+const lookup: CallbackToolFn = async (args) => ({ name: args.q ?? null, role: "admin" });
+
+plan.callback_tools = {
+  lookup: {
+    description: "Look a user up by name.",
+    input_schema: { type: "object", properties: { q: { type: "string" } } },
+    effect: "read_only",
+    timeout_secs: 10,
+  },
+};
+await run(() => plan, pipeline, { tools: { lookup } });
+```
+
+A function may be synchronous or `async`. A string result goes to the model as
+is, and any other JSON value as compact JSON. A result must be plain JSON, as
+for `run()`: a `BigInt`, a cycle, a non-finite number or a class instance such
+as a `Date` counts as a failure. When the function throws or its result is not
+JSON, the model receives `<ErrorName>: <message>` as a tool error, where
+`<ErrorName>` is the error's `name` (such as `TypeError`), not the tool's, and
+the SDK reports the error with its stack through `console.error`. A call that
+outlives `timeout_secs` gives the model a timeout error. `orno run` cannot
+serve callback tools and refuses such a plan. See
+[Tools › `callback.<name>`](https://github.com/DoctorMozg/orno/blob/master/docs/reference/tools.md#callbackname).
 
 ## Middleware
 
@@ -155,6 +224,60 @@ the worker's protected copy. Cache telemetry appears on supported model
 responses and is separate from normalized billing and budget usage.
 See the [middleware reference](https://github.com/DoctorMozg/orno/blob/master/docs/reference/middleware.md)
 for all controls and their boundaries.
+
+## Testing offline
+
+`@doctormozg/orno/testing` exports `FakeLlm`, a local stand-in for the
+Anthropic Messages API, so a test can run a pipeline's agents without a model
+or network access. Point an `anthropic` agent's `base_url` at `fake.baseUrl`,
+queue replies with `fake.reply()`, and check what the agent sent through
+`fake.requests`:
+
+```js
+import assert from "node:assert/strict";
+import { run } from "@doctormozg/orno";
+import { FakeLlm } from "@doctormozg/orno/testing";
+
+const fake = await FakeLlm.start();
+try {
+  fake.reply({ text: "hello from fake" });
+  const { output } = await run(
+    () => ({
+      budget: { max_agent_calls: 1, timeout_secs: 30 },
+      agents: {
+        helper: {
+          provider: "anthropic",
+          model: "claude-test",
+          base_url: fake.baseUrl,
+          policy: {
+            max_iterations: 2,
+            max_total_tokens: 10_000,
+            max_tool_calls: 0,
+            max_subagent_depth: 0,
+            allow_network: false,
+            allow_mutations: false,
+            max_parse_retries: 0,
+          },
+        },
+      },
+    }),
+    async (ctx) => (await ctx.agent.helper("Say hello.")).text,
+  );
+  assert.equal(output, "hello from fake");
+  assert.equal(fake.requests[0]?.model, "claude-test");
+  console.log(fake.requests[0]?.messages);
+} finally {
+  await fake.close();
+}
+```
+
+No API key is needed while `base_url` is set. Replies are served in order. To
+script a tool call, queue `fake.reply({ toolCalls: [{ name: "Read", input:
+{ path: "notes.txt" } }] })` and then the text reply that follows it; `usage`
+sets the token counts the agent reports. When the queue runs out, the fake
+answers with HTTP 500 and a message naming `FakeLlm`. Orno retries a 500 a few
+times, then the agent call rejects with an `OrnoError`. Streaming calls are not
+supported.
 
 The CLI continues to run standalone pipeline files. Recording and replay of
 those files are available through the CLI.

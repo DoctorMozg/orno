@@ -22,7 +22,7 @@ use tracing::{instrument, warn};
 
 use crate::error::{NodeError, SandboxError};
 use crate::events::{Event, EventSink, Redactor};
-use crate::sandbox::{Bwrap, SandboxSpec};
+use crate::sandbox::{Bwrap, SandboxSpec, missing_bwrap};
 use crate::util::child_guard::{CaptureOptions, ChildGuard, Collected, Finished, StreamCapture};
 
 use super::{NodeExecutor, NodeRequest, NodeResponse, ShellNodeRequest};
@@ -56,8 +56,8 @@ pub struct ShellExecutor {
     /// is bounded so a secret straddling the cap cannot leak a prefix.
     redactor: Arc<Redactor>,
     private_capture: bool,
-    /// Wraps requests that carry a `sandbox`. `None` makes such a request
-    /// fail instead of running unconfined.
+    /// Wraps requests that carry a `sandbox`. `None`, or a build without the
+    /// `sandbox` feature, makes such a request fail instead of running unconfined.
     bwrap: Option<Arc<Bwrap>>,
 }
 
@@ -148,10 +148,7 @@ impl ShellExecutor {
             id: id.to_string(),
             source: Box::new(source),
         };
-        let bwrap = self
-            .bwrap
-            .as_ref()
-            .ok_or_else(|| fail(SandboxError::NotPrepared))?;
+        let bwrap = self.bwrap.as_ref().ok_or_else(|| fail(missing_bwrap()))?;
         let Launch { command, args, cwd } = launch;
         let cwd = match cwd {
             Some(dir) => dir.to_path_buf(),
@@ -390,6 +387,7 @@ mod tests {
         AgentPolicy {
             max_iterations: 1,
             max_total_tokens: 0,
+            max_output_tokens: None,
             max_cost_usd: None,
             max_tool_calls: 0,
             max_subagent_depth: 0,
@@ -405,6 +403,8 @@ mod tests {
             max_output_corrections: None,
             on_iteration_limit: Default::default(),
             roots: Vec::new(),
+            search: Default::default(),
+            bash_env: Default::default(),
             max_message_history_bytes: None,
             on_history_overflow: OnHistoryOverflow::Truncate,
             unconfined_shell: false,
@@ -475,6 +475,7 @@ mod tests {
         let req = NodeRequest::Agent(Box::new(AgentNodeRequest {
             agent: "x".to_string(),
             initial_prompt: String::new(),
+            history: Vec::new(),
             system: None,
             provider: "openai".into(),
             model: "gpt-5".into(),
@@ -485,6 +486,8 @@ mod tests {
             endpoint: None,
             price: None,
             parent_budget: None,
+            deadline: None,
+            workspace: None,
         }));
 
         let err = exec
@@ -931,5 +934,51 @@ mod tests {
             wait_until_gone(pid).await,
             "grandchild {pid} survived the timeout"
         );
+    }
+
+    // A sandbox-less build must refuse a sandboxed command, with or without a `Bwrap`, never run it open.
+    #[cfg(all(unix, not(feature = "sandbox")))]
+    #[rstest::rstest]
+    #[case::without_bwrap(false)]
+    #[case::with_bwrap(true)]
+    #[tokio::test]
+    async fn without_the_feature_a_sandboxed_command_is_refused(#[case] has_bwrap: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let bwrap = has_bwrap.then(|| Arc::new(Bwrap::for_test(Path::new("/nonexistent/bwrap"))));
+        let exec = ShellExecutor::default().with_sandbox(bwrap);
+        let req = NodeRequest::Shell(ShellNodeRequest {
+            command: "touch".into(),
+            args: vec![marker.display().to_string()],
+            stdin: None,
+            env: BTreeMap::new(),
+            timeout: None,
+            sandbox: Some(SandboxSpec {
+                ro: vec![],
+                rw: vec![std::path::PathBuf::from("/work")],
+                network: false,
+            }),
+            cwd: None,
+        });
+
+        let err = exec
+            .execute("run_test", "test_node", req)
+            .await
+            .expect_err("a sandboxed command must be refused");
+
+        match err {
+            NodeError::Execution { id, source } => {
+                assert_eq!(id, "test_node");
+                assert!(
+                    matches!(
+                        source.downcast_ref::<SandboxError>(),
+                        Some(SandboxError::FeatureDisabled)
+                    ),
+                    "{source:?}"
+                );
+            },
+            other => panic!("expected NodeError::Execution, got {other:?}"),
+        }
+        assert!(!marker.exists(), "the command ran unconfined");
     }
 }

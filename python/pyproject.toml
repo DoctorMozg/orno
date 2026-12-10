@@ -9,7 +9,7 @@ description = "Run Orno pipelines from Python"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "AGPL-3.0-only"
-# package_wheel.py copies the repository LICENSE here; PEP 639 forbids "..".
+# hatch_build.py copies the repository LICENSE here; PEP 639 forbids "..".
 license-files = ["LICENSE"]
 
 [project.urls]
@@ -21,9 +21,14 @@ orno = "orno._cli:main"
 [tool.hatch.version]
 source = "code"
 path = "hatch_build.py"
-expression = "cargo_version()"
+expression = "project_version()"
+
+# Both files are gitignored build outputs, so they must be listed to ship.
+[tool.hatch.build.targets.sdist]
+artifacts = ["/LICENSE", "/src/orno/_version.py"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/orno"]
+artifacts = ["/src/orno/_version.py"]
 
 [tool.hatch.build.targets.wheel.hooks.custom]

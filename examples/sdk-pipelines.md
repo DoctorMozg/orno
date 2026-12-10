@@ -47,8 +47,9 @@ The Python example prints the callback output directly. The npm example also
 prints the SDK's run ID alongside `output`. The event file shows call phases,
 labels, worktree and merge events, and the final result. Choose a fresh filename
 for each run. The examples check that Orno redacts a synthetic secret. In a real
-application, put declared secrets and provider credentials in the worker
-environment. Use `env` for pipeline inputs you want to expose through `ctx.env`.
+application, pass declared secrets and provider credentials by value in the
+`secrets` map; Orno redacts them from events, recordings and logs. Use `env`
+for pipeline inputs you want to expose through `ctx.env`.
 
 ## Run with installed packages
 
@@ -93,7 +94,8 @@ process and is responsible for its own logs and side effects.
 ## Call a model and an MCP tool
 
 Set `OPENROUTER_API_KEY` in your application environment. Each example passes
-that credential through its explicit worker environment in agent mode.
+that credential to the worker through its `secrets` map in agent mode, not
+through the worker environment.
 The reviewer puts its answer through an output schema and returns usage
 with the result. Use `--model` to select an available OpenRouter model.
 

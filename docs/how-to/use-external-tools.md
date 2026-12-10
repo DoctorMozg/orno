@@ -170,11 +170,12 @@ headers, and HTTP methods out of the model's arguments.
 
 ## Keep read-only agents and approvals separate
 
-Orno requires `allow_network: true` and `allow_mutations: true` for every MCP tool, including
-lookups. For an agent that must keep `allow_mutations: false`, fetch data in a declared command
-before the call and pass it as input. For an agent that needs MCP, use a short tool allowlist
-and enforce access with server-side permissions and scoped credentials. Orno's `roots` and
-`allowed_domains` do not constrain the server's filesystem or network. [MCP permissions](add-mcp-server.md#grant-both-effects)
+An MCP tool needs the policy flags its server's declared `effect` names. A server left at the
+default, `mutations_and_network`, needs both `allow_mutations: true` and `allow_network: true`.
+A lookup server declared `read_only` works for an agent that keeps `allow_mutations: false`.
+Orno does not verify the declaration, so use a short tool allowlist and enforce access with
+server-side permissions and scoped credentials. Orno's `roots` and `allowed_domains` do not
+constrain the server's filesystem or network. [MCP permissions](add-mcp-server.md#match-the-policy-to-the-servers-effect)
 
 For approvals in GitHub Actions, have the first job finish the Orno run and store the proposal
 as an artifact. Put the applying job behind `needs: propose` and `environment: production`

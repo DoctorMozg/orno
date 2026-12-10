@@ -68,8 +68,6 @@ def extract_binary(archive: Path, executable: Path) -> None:
 
 
 def build_wheel(executable: Path | None, platform_tag: str, destination: Path) -> Path:
-    # PEP 639 license files must sit inside the project, not under "..".
-    shutil.copyfile(PYTHON_PROJECT.parent / "LICENSE", PYTHON_PROJECT / "LICENSE")
     env = {**os.environ, "ORNO_WHEEL_PLATFORM": platform_tag}
     env.pop("ORNO_WHEEL_BINARY", None)
     if executable is not None:

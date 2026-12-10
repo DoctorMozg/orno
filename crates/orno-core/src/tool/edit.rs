@@ -126,6 +126,8 @@ fn read_for_edit(path: &Path) -> Result<String, ToolError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::ToolDenialCode;
+    use crate::pipeline::Root;
 
     use serde_json::json;
     use tempfile::TempDir;
@@ -137,7 +139,7 @@ mod tests {
         let tmp = TempDir::new().expect("create tempdir");
         let path = tmp.path().join("doc.txt");
         std::fs::write(&path, "hello world").expect("seed file");
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
 
         let handler = EditHandler;
         let result = handler
@@ -162,7 +164,7 @@ mod tests {
         let tmp = TempDir::new().expect("create tempdir");
         let path = tmp.path().join("doc.txt");
         std::fs::write(&path, "hello world").expect("seed file");
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
 
         let handler = EditHandler;
         let err = handler
@@ -199,7 +201,7 @@ mod tests {
         let tmp = TempDir::new().expect("create tempdir");
         let path = tmp.path().join("doc.txt");
         std::fs::write(&path, "foo bar foo baz").expect("seed file");
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
 
         let handler = EditHandler;
         let err = handler
@@ -296,7 +298,7 @@ mod tests {
         let path = tmp.path().join("run.sh");
         std::fs::write(&path, "echo old\n").expect("seed");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
 
         EditHandler
             .invoke(
@@ -323,7 +325,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
         let call = EditHandler.invoke(
             ToolInvocation::for_test_with_roots("call-1", &roots),
             json!({ "path": "pipe", "old_string": "a", "new_string": "b" }),
@@ -362,7 +364,7 @@ mod tests {
         let path = tmp.path().join("big");
         let file = std::fs::File::create(&path).expect("create big");
         file.set_len(MAX_FILE_BYTES + 1).expect("sparse extend");
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
 
         let err = EditHandler
             .invoke(
@@ -396,7 +398,7 @@ mod tests {
             .open(&path)
             .and_then(|f| f.set_len(MAX_FILE_BYTES))
             .expect("pad to cap");
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
 
         EditHandler
             .invoke(
@@ -417,7 +419,7 @@ mod tests {
         let second = TempDir::new().expect("create tempdir");
         let path = second.path().join("doc.txt");
         std::fs::write(&path, "hello world").expect("seed file");
-        let roots = vec![first.path().to_path_buf(), second.path().to_path_buf()];
+        let roots = vec![Root::rw(first.path()), Root::rw(second.path())];
 
         EditHandler
             .invoke(
@@ -432,5 +434,72 @@ mod tests {
             .expect("edit succeeds");
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello there");
+    }
+
+    #[tokio::test]
+    async fn edit_in_a_read_only_root_is_denied_and_leaves_the_file() {
+        let rw = TempDir::new().expect("create tempdir");
+        let ro = TempDir::new().expect("create tempdir");
+        let path = ro.path().join("doc.txt");
+        std::fs::write(&path, "hello world").expect("seed file");
+        let roots = vec![Root::rw(rw.path()), Root::ro(ro.path())];
+
+        let err = EditHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({
+                    "path": path.to_str().unwrap(),
+                    "old_string": "world",
+                    "new_string": "there",
+                }),
+            )
+            .await
+            .expect_err("an ro root is not writable");
+
+        assert!(
+            matches!(
+                err,
+                ToolError::Denied {
+                    code: ToolDenialCode::ReadOnlyRoot,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello world");
+    }
+
+    #[tokio::test]
+    async fn edit_in_an_ro_root_nested_inside_an_rw_root_is_denied() {
+        let rw = TempDir::new().expect("create tempdir");
+        let nested = rw.path().join("vendor");
+        std::fs::create_dir(&nested).expect("mkdir");
+        let path = nested.join("doc.txt");
+        std::fs::write(&path, "hello world").expect("seed file");
+        let roots = vec![Root::rw(rw.path()), Root::ro(&nested)];
+
+        let err = EditHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({
+                    "path": path.to_str().unwrap(),
+                    "old_string": "world",
+                    "new_string": "there",
+                }),
+            )
+            .await
+            .expect_err("the nested ro root is the most specific one");
+
+        assert!(
+            matches!(
+                err,
+                ToolError::Denied {
+                    code: ToolDenialCode::ReadOnlyRoot,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello world");
     }
 }

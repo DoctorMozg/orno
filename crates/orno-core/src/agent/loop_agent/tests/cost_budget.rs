@@ -1,10 +1,14 @@
-use super::helpers::{RecordingScriptedTransport, request, text_response, tool_calls_response};
+use super::helpers::{
+    EchoTool, RecordingScriptedTransport, agent_with_tools, request, text_response,
+    tool_calls_response,
+};
 use super::subagent::{agent_with_subagents, child_agent_config};
 use crate::agent::Agent;
 use crate::error::AgentError;
 use crate::events::{BudgetKind, Event, InMemorySink};
 use crate::llm::{LlmResponse, Usage};
 use crate::pipeline::Price;
+use crate::tool::ToolEffect;
 use std::sync::Arc;
 
 /// 10 USD per million input tokens and 20 per million output tokens.
@@ -12,15 +16,17 @@ const PRICE: Price = Price {
     input_usd_per_mtok: 10.0,
     output_usd_per_mtok: 20.0,
     cache_read_usd_per_mtok: None,
+    cache_write_usd_per_mtok: None,
+    cache_write_1h_usd_per_mtok: None,
 };
 
 /// A call of 10k prompt and 5k completion tokens costs exactly 0.20 USD at `PRICE`.
 fn billed(mut response: LlmResponse) -> LlmResponse {
     response.usage = Some(Usage {
-        prompt_tokens: 10_000,
-        completion_tokens: 5_000,
+        input_tokens: 10_000,
+        output_tokens: 5_000,
         total_tokens: 15_000,
-        cache_read_tokens: None,
+        ..Default::default()
     });
     response
 }
@@ -82,6 +88,7 @@ async fn child_spend_accumulates_into_the_parent_total() {
     let out = agent
         .run("run_test", "n", parent_request(1.0))
         .await
+        .result
         .expect("0.60 USD fits a 1.00 USD limit");
 
     let total = out.total_cost_usd.expect("a priced agent reports its cost");
@@ -111,6 +118,7 @@ async fn limit_is_breached_by_the_sum_across_the_tree() {
     let err = agent
         .run("run_test", "n", parent_request(0.5))
         .await
+        .result
         .expect_err("0.60 USD must trip a 0.50 USD limit");
 
     assert!(
@@ -140,6 +148,7 @@ async fn a_spent_limit_stops_the_next_call_before_it_is_made() {
     let err = agent
         .run("run_test", "n", parent_request(0.4))
         .await
+        .result
         .expect_err("0.40 USD is spent after two calls");
 
     assert!(
@@ -171,6 +180,7 @@ async fn unpriced_agent_reports_no_cost() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("no limit, no price");
 
     assert_eq!(out.total_cost_usd, None);
@@ -198,7 +208,7 @@ async fn cached_prompt_tokens_count_at_the_cache_price(
         ..PRICE
     });
 
-    let result = agent.run("run_test", "n", req).await;
+    let result = agent.run("run_test", "n", req).await.result;
 
     if fits {
         let out = result.expect("cache reads fit the cap at their price");
@@ -228,8 +238,84 @@ async fn missing_usage_leaves_the_response_unmetered() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("without a usage block nothing can be charged");
 
     assert_eq!(out.total_cost_usd, Some(0.0));
     assert_eq!(response_costs(&sink), vec![None]);
+}
+
+/// 10k prompt tokens, 8k of them unsplit cache writes, and 5k completion tokens.
+fn billed_with_cache_writes(mut response: LlmResponse) -> LlmResponse {
+    response.usage = Some(Usage {
+        input_tokens: 10_000,
+        output_tokens: 5_000,
+        total_tokens: 15_000,
+        cache_write_tokens: Some(8_000),
+        ..Default::default()
+    });
+    response
+}
+
+/// Five tool turns and a closing answer: six calls if no limit intervenes.
+fn cache_writing_script() -> Vec<LlmResponse> {
+    let mut script: Vec<_> = (1..=5)
+        .map(|n| {
+            billed_with_cache_writes(tool_calls_response(&[(
+                &format!("c{n}"),
+                "EchoTool",
+                serde_json::json!({}),
+            )]))
+        })
+        .collect();
+    script.push(billed_with_cache_writes(text_response("done")));
+    script
+}
+
+#[rstest::rstest]
+// Writes at the input price: 0.20 per call (as `billed`), so 0.80 > 0.70 on call 4.
+#[case::unset_write_prices(None, None, 4)]
+// fresh 2k * 10 = 0.02, writes 8k * 25 = 0.20, out 5k * 20 = 0.10: 0.32 per call, 0.96 on call 3.
+#[case::five_minute_price(Some(25.0), None, 3)]
+// Unsplit writes default to 5m, whose unset price is the input price: same as unset.
+#[case::only_one_hour_price(None, Some(40.0), 4)]
+#[tokio::test]
+async fn cache_write_prices_trip_the_cost_limit_earlier(
+    #[case] write_price: Option<f64>,
+    #[case] write_1h_price: Option<f64>,
+    #[case] calls_until_breach: usize,
+) {
+    let sink = Arc::new(InMemorySink::new());
+    let transport = Arc::new(RecordingScriptedTransport::new(cache_writing_script()));
+    let tool = Arc::new(EchoTool::new(ToolEffect::ReadOnly, "ok"));
+    let agent = agent_with_tools(transport.clone(), sink.clone(), vec![tool]);
+    let mut req = request();
+    req.policy.max_iterations = 10;
+    req.policy.max_tool_calls = 10;
+    req.policy.max_total_tokens = 1_000_000;
+    req.policy.max_cost_usd = Some(0.7);
+    req.allowed_tools = vec!["EchoTool".into()];
+    req.price = Some(Price {
+        cache_write_usd_per_mtok: write_price,
+        cache_write_1h_usd_per_mtok: write_1h_price,
+        ..PRICE
+    });
+
+    let err = agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect_err("six calls cost more than 0.70 USD at any write price");
+
+    assert!(
+        matches!(
+            err,
+            AgentError::BudgetExceeded {
+                kind: BudgetKind::Cost
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(transport.max_tokens_seen().len(), calls_until_breach);
+    assert_eq!(response_costs(&sink).len(), calls_until_breach);
 }

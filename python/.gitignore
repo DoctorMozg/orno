@@ -2,5 +2,6 @@ __pycache__/
 *.pyc
 /.venv/
 /dist/
-# Copied from the repository root by package_wheel.py.
+# Written by hatch_build.py when building from a checkout.
 /LICENSE
+/src/orno/_version.py

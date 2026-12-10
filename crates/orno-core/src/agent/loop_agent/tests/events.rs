@@ -3,8 +3,12 @@ use crate::agent::loop_agent::{DEFAULT_BODY_EXCERPT_BYTES, LoopAgent, LoopAgentC
 use crate::agent::{Agent, AgentOutput, AgentRequest, BudgetScope};
 use crate::error::{AgentError, LlmError};
 use crate::events::{Event, EventEnvelope, InMemorySink, LlmFailure, Redactor};
-use crate::llm::{DummyTransport, LlmRequest, LlmResponse, LlmTransport, ScriptedTransport, Usage};
+use crate::llm::{
+    DummyTransport, Effort, EffortResolution, LlmRequest, LlmResponse, LlmTransport,
+    ScriptedTransport, Usage,
+};
 use crate::middleware::ResolvedMiddleware;
+use crate::middleware::cache::{CacheTtl, PromptCacheSettings};
 use crate::middleware::privacy::{PiiSettings, PrivacyAction, Recognizer};
 use crate::pipeline::Price;
 use std::collections::BTreeMap;
@@ -14,6 +18,8 @@ const FIXTURE_PRICE: Price = Price {
     input_usd_per_mtok: 1_000_000.0,
     output_usd_per_mtok: 2_000_000.0,
     cache_read_usd_per_mtok: None,
+    cache_write_usd_per_mtok: None,
+    cache_write_1h_usd_per_mtok: None,
 };
 
 #[tokio::test]
@@ -24,6 +30,7 @@ async fn emits_request_and_response_events_in_order() {
     let out = agent
         .run("run_test", "n", request())
         .await
+        .result
         .expect("dummy transport always succeeds");
 
     assert!(out.content.contains("[dummy]"));
@@ -95,6 +102,7 @@ async fn transport_error_emits_llm_request_failed_before_propagating() {
     let err = agent
         .run("run_test", "n", request())
         .await
+        .result
         .expect_err("transport failure must propagate as AgentError");
     match err {
         AgentError::Llm(LlmError::AuthFailed { provider }) => assert_eq!(provider, "openai"),
@@ -128,7 +136,10 @@ async fn transport_error_emits_llm_request_failed_before_propagating() {
     );
     let start_wire = serde_json::to_value(&events[started]).unwrap();
     let failure_wire = serde_json::to_value(&events[failed]).unwrap();
-    assert_eq!(start_wire["schema_version"], 7);
+    assert_eq!(
+        start_wire["schema_version"], 10,
+        "llm_request_started is a schema 10 shape"
+    );
     assert_eq!(
         failure_wire,
         serde_json::json!({
@@ -215,7 +226,7 @@ async fn trace_agent_run(
         .finish();
     let result = async {
         tracing::trace!("agent response fixture trace capture");
-        agent.run("run_test", node_id, req).await
+        agent.run("run_test", node_id, req).await.result
     }
     .with_subscriber(subscriber)
     .await;
@@ -355,6 +366,7 @@ async fn provider_error_body_masks_configured_secrets_everywhere() {
     let error = agent
         .run("run_test", "n", request())
         .await
+        .result
         .expect_err("provider failure must propagate");
 
     let excerpt = sink
@@ -394,10 +406,10 @@ async fn paid_privacy_block_preserves_one_charge_and_terminal_lifecycle() {
         let sink = Arc::new(InMemorySink::new());
         let mut response = ScriptedTransport::text_response(format!("reply contains {RAW}"));
         response.usage = Some(Usage {
-            prompt_tokens: 7,
-            completion_tokens: 3,
+            input_tokens: 7,
+            output_tokens: 3,
             total_tokens: 10,
-            cache_read_tokens: None,
+            ..Default::default()
         });
         let agent = LoopAgent::with_defaults(
             Arc::new(ScriptedTransport::new(vec![response])),
@@ -465,8 +477,8 @@ fn assert_paid_response_lifecycle(events: &[EventEnvelope], protect: bool, raw: 
             cost_usd: Some(cost),
             ..
         } => {
-            assert_eq!(usage.prompt_tokens, 7);
-            assert_eq!(usage.completion_tokens, 3);
+            assert_eq!(usage.input_tokens, 7);
+            assert_eq!(usage.output_tokens, 3);
             assert!((*cost - 13.0).abs() < 1e-9);
             (run_id, node_id)
         },
@@ -495,10 +507,10 @@ async fn blocked_paid_summary_is_charged_once_without_a_follow_up_send() {
         let mut summary =
             ScriptedTransport::text_response(format!("summary retains {BLOCKED_SUMMARY_RAW}"));
         summary.usage = Some(Usage {
-            prompt_tokens: 7,
-            completion_tokens: 3,
+            input_tokens: 7,
+            output_tokens: 3,
             total_tokens: 10,
-            cache_read_tokens: None,
+            ..Default::default()
         });
         let transport = Arc::new(RecordingScriptedTransport::new(vec![
             tool_turn("summary-first"),
@@ -622,8 +634,8 @@ fn assert_paid_summary_lifecycle(events: &[EventEnvelope], protect: bool) {
                 } else {
                     (10, 5, 20.0)
                 };
-                assert_eq!(usage.prompt_tokens, input);
-                assert_eq!(usage.completion_tokens, output);
+                assert_eq!(usage.input_tokens, input);
+                assert_eq!(usage.output_tokens, output);
                 assert!((*cost - expected_cost).abs() < 1e-9);
                 (run_id, node_id)
             },
@@ -661,7 +673,11 @@ async fn cache_telemetry_does_not_invent_a_missing_provider_report() {
             cache_telemetry: enabled.then(Default::default),
             ..ResolvedMiddleware::default()
         });
-        let output = agent.run("run_test", "legacy_usage", req).await.unwrap();
+        let output = agent
+            .run("run_test", "legacy_usage", req)
+            .await
+            .result
+            .unwrap();
         assert_eq!(output.content, "stable answer");
         assert_eq!(
             (
@@ -684,7 +700,7 @@ async fn cache_telemetry_does_not_invent_a_missing_provider_report() {
         assert_eq!(wire["node_id"], "legacy_usage");
         assert_eq!(
             wire["usage"],
-            serde_json::json!({"prompt_tokens":10,"completion_tokens":5,"total_tokens":15})
+            serde_json::json!({"input_tokens":10,"output_tokens":5,"total_tokens":15})
         );
         assert_eq!(wire["cost_usd"], 20.0);
         if let (true, Some(report)) = (enabled, reported_usage) {
@@ -769,6 +785,7 @@ async fn system_excerpt_present_when_agent_config_declared_a_system_prompt() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("dummy transport always succeeds");
 
     let events = sink.snapshot();
@@ -810,6 +827,7 @@ async fn prompt_excerpt_redacts_known_secret_values() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("dummy transport always succeeds");
 
     let events = sink.snapshot();
@@ -896,6 +914,7 @@ async fn prompt_excerpt_truncates_at_configured_cap() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("dummy transport always succeeds");
 
     let events = sink.snapshot();
@@ -918,5 +937,265 @@ async fn prompt_excerpt_truncates_at_configured_cap() {
     assert!(
         prompt.starts_with("AAAA"),
         "excerpt must keep the head of the prompt: {prompt:?}",
+    );
+}
+
+/// Per million tokens: input 1M, output 2M, read 0.1M, 5m write 1.25M, 1h write 2M,
+/// so a token costs its price in USD.
+const CACHE_PRICE: Price = Price {
+    input_usd_per_mtok: 1_000_000.0,
+    output_usd_per_mtok: 2_000_000.0,
+    cache_read_usd_per_mtok: Some(100_000.0),
+    cache_write_usd_per_mtok: Some(1_250_000.0),
+    cache_write_1h_usd_per_mtok: Some(2_000_000.0),
+};
+
+/// 100 prompt tokens (30 reads, 20 writes) and 5 completion tokens.
+fn cache_usage(cached: bool, writes_1h: Option<u32>) -> Usage {
+    Usage {
+        input_tokens: 100,
+        output_tokens: 5,
+        total_tokens: 105,
+        cache_read_tokens: cached.then_some(30),
+        cache_write_tokens: cached.then_some(20),
+        cache_write_1h_tokens: writes_1h,
+    }
+}
+
+/// Runs one priced call that reports `usage` and returns its `llm_response_received` wire form.
+async fn response_received_wire(
+    usage: Usage,
+    middleware: ResolvedMiddleware,
+) -> (serde_json::Value, AgentOutput) {
+    let sink = Arc::new(InMemorySink::new());
+    let mut response = ScriptedTransport::text_response("cached answer");
+    response.usage = Some(usage);
+    let agent = LoopAgent::with_defaults(
+        Arc::new(ScriptedTransport::new(vec![response])),
+        sink.clone(),
+    );
+    let mut req = request();
+    req.price = Some(CACHE_PRICE);
+    req.middleware = Arc::new(middleware);
+    let output = agent
+        .run("run_test", "cache_usage", req)
+        .await
+        .result
+        .unwrap();
+    let events = sink.snapshot();
+    let [received]: [&Event; 1] = events
+        .iter()
+        .map(|envelope| &envelope.event)
+        .filter(|event| matches!(event, Event::LlmResponseReceived { .. }))
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    (serde_json::to_value(received).unwrap(), output)
+}
+
+// Cached cost: fresh 50 * 1 + reads 30 * 0.1 + 5m writes 15 * 1.25 + 1h writes 5 * 2 + out 5 * 2
+// = 50 + 3 + 18.75 + 10 + 10 = 91.75. Uncached: 100 + 10 = 110.
+#[rstest::rstest]
+#[case::cached(
+    true,
+    false,
+    serde_json::json!({
+        "input_tokens": 100, "output_tokens": 5, "total_tokens": 105,
+        "cache_read_tokens": 30, "cache_write_tokens": 20, "cache_write_1h_tokens": 5,
+    }),
+    91.75,
+)]
+#[case::uncached(
+    false,
+    false,
+    serde_json::json!({"input_tokens": 100, "output_tokens": 5, "total_tokens": 105}),
+    110.0,
+)]
+// pii hides the cache counts from the event but not from pricing.
+#[case::cached_under_pii(
+    true,
+    true,
+    serde_json::json!({"input_tokens": 100, "output_tokens": 5, "total_tokens": 105}),
+    91.75,
+)]
+#[tokio::test]
+async fn cache_write_counts_reach_the_response_event_unless_pii_is_active(
+    #[case] cached: bool,
+    #[case] pii: bool,
+    #[case] expected_usage: serde_json::Value,
+    #[case] expected_cost: f64,
+) {
+    let middleware = if pii {
+        (*response_privacy(PrivacyAction::Redact)).clone()
+    } else {
+        ResolvedMiddleware::default()
+    };
+
+    let (wire, output) =
+        response_received_wire(cache_usage(cached, cached.then_some(5)), middleware).await;
+
+    assert_eq!(output.content, "cached answer");
+    assert_eq!(wire["usage"], expected_usage);
+    let wire_cost = wire["cost_usd"].as_f64().unwrap();
+    assert!(
+        (wire_cost - expected_cost).abs() < 1e-9,
+        "expected {expected_cost}, got {wire_cost}"
+    );
+    assert!((output.total_cost_usd.unwrap() - expected_cost).abs() < 1e-9);
+}
+
+// Unsplit writes, 20 of them: 5m cost = fresh 50 + reads 3 + 20 * 1.25 + out 10 = 88;
+// 1h cost = 50 + 3 + 20 * 2 + 10 = 103. A reported split wins over the TTL: 91.75.
+#[rstest::rstest]
+#[case::no_prompt_cache(None, None, 88.0)]
+#[case::default_ttl(Some(PromptCacheSettings { ttl: None }), None, 88.0)]
+#[case::five_minute_ttl(Some(PromptCacheSettings { ttl: Some(CacheTtl::FiveMinutes) }), None, 88.0)]
+#[case::one_hour_ttl(Some(PromptCacheSettings { ttl: Some(CacheTtl::OneHour) }), None, 103.0)]
+#[case::one_hour_ttl_with_split(Some(PromptCacheSettings { ttl: Some(CacheTtl::OneHour) }), Some(5), 91.75)]
+#[tokio::test]
+async fn cache_write_without_a_ttl_split_is_priced_at_the_prompt_cache_ttl(
+    #[case] prompt_cache: Option<PromptCacheSettings>,
+    #[case] writes_1h: Option<u32>,
+    #[case] expected_cost: f64,
+) {
+    let middleware = ResolvedMiddleware {
+        prompt_cache,
+        ..ResolvedMiddleware::default()
+    };
+
+    let (wire, output) = response_received_wire(cache_usage(true, writes_1h), middleware).await;
+
+    let wire_cost = wire["cost_usd"].as_f64().unwrap();
+    assert!(
+        (wire_cost - expected_cost).abs() < 1e-9,
+        "expected {expected_cost}, got {wire_cost}"
+    );
+    assert!((output.total_cost_usd.unwrap() - expected_cost).abs() < 1e-9);
+}
+
+/// Scripted replies from a transport that reports the endpoint received `high`.
+struct HighEffortTransport(ScriptedTransport);
+
+#[async_trait::async_trait]
+impl LlmTransport for HighEffortTransport {
+    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        self.0.complete(req).await
+    }
+
+    async fn resolve_effort(
+        &self,
+        req: &LlmRequest,
+        _middleware: &ResolvedMiddleware,
+    ) -> Option<EffortResolution> {
+        req.effort.map(|requested| EffortResolution {
+            requested,
+            resolved: Some("high".into()),
+        })
+    }
+}
+
+#[rstest::rstest]
+#[case::substituted(
+    true,
+    Some(Effort::XHigh),
+    Some(EffortResolution { requested: Effort::XHigh, resolved: Some("high".into()) }),
+    Some(serde_json::json!({"requested": "XHIGH", "resolved": "high"})),
+)]
+#[case::in_process_default(
+    false,
+    Some(Effort::High),
+    Some(EffortResolution { requested: Effort::High, resolved: None }),
+    Some(serde_json::json!({"requested": "HIGH", "resolved": null})),
+)]
+#[case::no_effort(true, None, None, None)]
+#[tokio::test]
+async fn llm_request_started_reports_the_effort_the_transport_resolved(
+    #[case] resolving: bool,
+    #[case] effort: Option<Effort>,
+    #[case] expected: Option<EffortResolution>,
+    #[case] expected_wire: Option<serde_json::Value>,
+) {
+    let sink = Arc::new(InMemorySink::new());
+    let scripted = ScriptedTransport::new(vec![ScriptedTransport::text_response("answer")]);
+    let transport: Arc<dyn LlmTransport> = if resolving {
+        Arc::new(HighEffortTransport(scripted))
+    } else {
+        Arc::new(scripted)
+    };
+    let agent = LoopAgent::with_defaults(transport, sink.clone());
+    let mut req = request();
+    req.effort = effort;
+
+    let output = agent
+        .run("run_test", "effort", req)
+        .await
+        .result
+        .expect("scripted reply settles");
+
+    let events = sink.snapshot();
+    let [started]: [&Event; 1] = events
+        .iter()
+        .map(|envelope| &envelope.event)
+        .filter(|event| matches!(event, Event::LlmRequestStarted { .. }))
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("one request");
+    let Event::LlmRequestStarted { effort: seen, .. } = started else {
+        unreachable!("filtered to request starts");
+    };
+    assert_eq!(seen, &expected);
+    let wire = serde_json::to_value(started).unwrap();
+    assert_eq!(wire.get("effort").cloned(), expected_wire, "{wire}");
+    assert_eq!(
+        output.effort, expected,
+        "AgentOutput carries the last turn's effort"
+    );
+}
+
+#[tokio::test]
+async fn agent_output_carries_run_cumulative_cache_counts() {
+    let (_, output) =
+        response_received_wire(cache_usage(true, Some(5)), ResolvedMiddleware::default()).await;
+
+    assert_eq!(
+        (output.cache_read_tokens, output.cache_write_tokens),
+        (30, 20)
+    );
+    // total_tokens is the charged count: 105 raw - 30 cache reads + ceil(30 * 0.1) = 78.
+    assert_eq!(
+        (
+            output.input_tokens,
+            output.output_tokens,
+            output.total_tokens
+        ),
+        (100, 5, 78)
+    );
+}
+
+#[tokio::test]
+async fn pii_agent_output_carries_no_cache_counts() {
+    let (_, output) = response_received_wire(
+        cache_usage(true, Some(5)),
+        (*response_privacy(PrivacyAction::Redact)).clone(),
+    )
+    .await;
+
+    assert_eq!(
+        (output.cache_read_tokens, output.cache_write_tokens),
+        (0, 0)
+    );
+    let usage = output.usage.expect("the reply reported usage");
+    assert_eq!(
+        (
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+            usage.cache_write_1h_tokens
+        ),
+        (None, None, None)
+    );
+    // Plain token counts stay visible under pii.
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.total_tokens),
+        (100, 5, 105)
     );
 }

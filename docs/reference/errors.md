@@ -112,6 +112,7 @@ The agent loop raises these. Each variant maps to one of the [five strictness di
 | `ParseFailed`            | `tool: String`, `error: String`                     | A tool's arguments failed to parse and the run's `max_parse_retries` allowance (default 0) was spent. |
 | `Tool`                   | `name: String`, `#[source] ToolError`               | A tool handler returned a terminal `ToolError`. Recoverable errors never reach this variant. They are fed back to the model.                                           |
 | `Llm`                    | `#[from] LlmError` (tuple variant)                  | The transport returned `LlmError`. Terminates the node.                                                                                                                |
+| `HookAborted`            | `hook: String`, `reason: String`                    | An embedder's `LoopHooks` method returned `HookAbort`. `hook` is `before_llm_call`, `before_dispatch` or `after_result`, and it counts when the hook ran in a subagent at any depth. Reported as `executor_error`, not a typed failure. |
 
 ## `SandboxError`
 
@@ -121,11 +122,12 @@ Raised when a configured sandbox cannot be applied. The first three stop a run b
 | --------------------- | --------------------------------------------------------------------------------------------- |
 | `UnsupportedPlatform` | A sandbox is configured on a non-Linux platform.                                              |
 | `BwrapNotFound`       | No `bwrap` executable on `PATH`. Install bubblewrap.                                          |
-| `InvalidPath`         | A `ro` / `rw` path is missing, has `..`, or cannot be resolved.                               |
+| `InvalidPath`         | A sandbox path (`path`, from `field`: `ro`, `rw` or `roots`) is empty, has a NUL byte or `..`, is the file system root, is relative where an absolute path is required, or cannot be resolved to an existing path. |
 | `RwOutsideRoots`      | An `rw` path resolves (through symlinks) outside the agent's `roots`.                         |
 | `WorkdirNotMounted`   | The command's working directory is in no `ro` / `rw` path.                                    |
 | `Workdir`             | The working directory could not be resolved on the host.                                      |
 | `NotPrepared`         | A sandboxed call reached an executor built without `bwrap`. It fails rather than run open.    |
+| `FeatureDisabled`     | A sandbox is configured in a build compiled without the `sandbox` cargo feature. It can stop a run before it starts or fail a call. |
 
 ## `LlmError`
 
@@ -135,12 +137,24 @@ Raised at the `LlmTransport` seam and mirrored to `LlmFailure` on the event wire
 | --------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | `Rejected`      | `String` (tuple variant)                                        | The transport refused the request before it left the process. Wire form: `LlmFailure::Other`.                                             |
 | `AuthFailed`    | `provider: String`                                              | HTTP 401/403. Wire form: `LlmFailure::AuthFailed`. A missing API key is a `ConfigError` instead.                                          |
-| `RateLimited`   | `provider: String`                                              | HTTP 429. Retried like `Transport` (up to 3 times, jittered backoff). It surfaces once the retries are spent. Wire form: `LlmFailure::RateLimited`. |
+| `RateLimited`   | `provider: String`                                              | HTTP 429, except a spend limit (see `ApiError`). Retried (see [LLM retries](#llm-retries)); it surfaces once the attempts are spent or the next wait would reach the deadline. Wire form: `LlmFailure::RateLimited`. |
 | `ModelNotFound` | `provider: String`, `model: String`                             | HTTP 404 whose body mentions the model. Any other 404 is an `ApiError`. Wire form: `LlmFailure::ModelNotFound`.                           |
-| `ApiError`      | `provider: String`, `status: u16`, `body: String`               | Any other HTTP failure. 408, 425 and 5xx are retried like `Transport` first. The in-memory body is capped at 512 bytes. Wire form: `LlmFailure::ApiError { status, body_excerpt }`. |
-| `Transport`     | `#[source] Box<dyn Error + Send + Sync>` (tuple variant)        | Network, timeout or other transport problem. Connect and network-timeout failures are retried up to 3 times, backing off from 500 ms and doubling (±jitter: each delay is drawn from [d/2, d]). Each attempt is cut off after 5 minutes and a timed-out attempt is not retried. Wire form: `LlmFailure::Transport`, with the error text capped like `body_excerpt`. |
+| `ApiError`      | `provider: String`, `status: u16`, `body: String`               | Any other HTTP failure. 408, 409, 425 and 500-599 are retried first (see [LLM retries](#llm-retries)). A 429 whose body reports `error_code: enforced_spend_limit_reached` is an `ApiError` with status 429, never retried, so the script can read the body. The in-memory body is capped at 512 bytes. Wire form: `LlmFailure::ApiError { status, body_excerpt }`. |
+| `Transport`     | `#[source] Box<dyn Error + Send + Sync>` (tuple variant)        | Network, timeout or other transport problem. Connect and network-timeout failures are retried (see [LLM retries](#llm-retries)). A non-streamed attempt is cut off after 5 minutes. A streamed attempt is cut off when connect plus its first event take over 5 minutes, or when no event arrives for 5 minutes; a stream that keeps sending events has no total cap beyond the call or run timeout or a cancel. A timed-out attempt is not retried. Wire form: `LlmFailure::Transport`, with the error text capped like `body_excerpt`. |
 | `ConfigError`   | `String` (tuple variant)                                        | Misconfiguration caught before any network call: unknown provider, or a missing API key (the message names the env var to set). Wire form: `LlmFailure::ConfigError`. |
 | `ParseError`    | `String` (tuple variant)                                        | The provider returned a payload the adapter could not parse. Wire form: `LlmFailure::ParseError`.                                         |
+
+### LLM retries
+
+The transport retries a failed LLM call when the response status is 408, 409, 425, 429 or 500-599 (Anthropic's 529 included), or when the connection failed or the HTTP client reported a timeout. A timed-out attempt is not retried: a non-streamed attempt is cut off after five minutes, and a stream when connect plus its first event take over five minutes or when no event arrives for five minutes. A stream that keeps sending events has no total cap beyond the call or run timeout or a cancel. Two responses are never retried: one with the header `x-should-retry: false`, and a 429 whose body reports `error_code: enforced_spend_limit_reached`, inside the `error` object or beside it. That spend-limit 429 surfaces as `api_error` with status 429, not `rate_limited`, because waiting does not lift it. Any other status fails on the first attempt.
+
+The `retry` policy sets the limits, at plan level and per agent; an agent's own `retry` wins over the plan's:
+
+- `retry.max_attempts` counts every attempt, the first included (1 to 10, default 3).
+- `retry.base_delay_ms` (default 500) is the wait before the first retry. Each later wait doubles, with jitter that draws it from [d/2, d].
+- `retry.max_delay_ms` (default 8000) caps every wait.
+
+A `retry-after` header, in seconds or as an HTTP date, replaces the backoff for that wait and is still capped by `max_delay_ms`. A wait that would end at or past the deadline, the call's `timeout_secs` or the run's `budget.timeout_secs`, whichever comes first, is not taken: the call fails at once with the last provider error. A subagent's waits are bounded by the run's deadline only. A streamed call is retried only before its first text delta reaches the caller; after that, a retry would repeat text.
 
 ## `ToolError`
 
@@ -154,6 +168,7 @@ A failing `ToolHandler::invoke` call returns one of these. `ToolError::is_recove
 | `InvalidArgs`   | `name: String`, `message: String`                                   | no          | The argument JSON did not match the tool's schema. The first `max_parse_retries` of these in an agent run are fed back to the model, and the next one terminates with `AgentError::ParseFailed`. With the default of 0 it becomes `ParseFailed` at once. |
 | `StateTooLarge` | `name: String`, `bytes: usize`, `cap: usize`                        | no          | A `SetState` write would push the call's `state` past `--stderr-tail-bytes`. The write is rejected and the previous state is kept.     |
 | `Denied`        | `code: ToolDenialCode`, `reason: String`                            | no          | A runtime safety check inside the handler refused the call: a path escaping `roots`, a symlink, empty `roots` for Read/Write/Edit/Grep/Glob, Bash `cwd` without `roots`, a sandbox that cannot start, a `WebFetch` URL or redirect target, a rendered subagent root outside the parent's roots. `code` becomes the event's [`reason_code`](events.md#tool_denied). Distinct from the effect-class gate, which feeds a `denied: ...` result back to the model and never terminates. |
+| `HookAborted`   | `hook: String`, `reason: String`                                    | no          | Raised only by the subagent tool when a subagent's hook stopped its run. The parent loop re-raises it as `AgentError::HookAborted`. |
 
 ### `RecoverableKind`
 
@@ -163,7 +178,7 @@ Serialized as snake_case. A recording stores it, so a replayed recoverable failu
 | --------------- | ----------------------------------------------------------------------------------------------- |
 | `not_found`     | A path the model named does not exist (`Read`, `Edit`).                                         |
 | `invalid_data`  | A file exists but its content cannot be used as asked.                                          |
-| `timeout`       | `Bash` hit its `timeout_secs` (the message includes partial output) or `WebFetch` timed out.    |
+| `timeout`       | `Bash` hit its `timeout_secs` (the message includes partial output), `WebFetch` timed out, or an MCP call ran past its limit (`McpError::CallTimedOut`). |
 | `no_match`      | `Edit`'s `old_string` matched zero or several places.                                           |
 | `tool_reported` | An MCP tool returned `isError: true`.                                                           |
 
@@ -175,8 +190,28 @@ The MCP client returns these.
 | ---------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | `SpawnFailed`          | `server: String`, `#[source] Box<dyn Error + Send + Sync>`          | The MCP server subprocess failed to start (stdio transport).                                                           |
 | `HandshakeFailed`      | `server: String`, `#[source] Box<dyn Error + Send + Sync>`          | The `initialize` + `tools/list` handshake failed (for HTTP: bad URL, headers or auth. For stdio: process exited mid-handshake). |
-| `CallFailed`           | `server: String`, `tool: String`, `#[source] Box<dyn Error + Send + Sync>` | A `tools/call` request failed at the transport level: connection drop, or no reply within `call_timeout_secs`. |
+| `CallFailed`           | `server: String`, `tool: String`, `#[source] Box<dyn Error + Send + Sync>` | A `tools/call` request failed at the transport level, such as a connection drop. The agent loop treats it as terminal (`ToolError::Invocation`). |
+| `CallTimedOut`         | `server: String`, `tool: String`, `after_secs: u64`                 | No reply within the call's limit: the server's `call_timeout_secs`, else `mcp_defaults.call_timeout_secs`, else 30, cut to what is left of `budget.timeout_secs`. `after_secs` is the limit applied, rounded up to whole seconds. `after_secs: 0` means the run deadline had already passed, so the call was never sent. Otherwise the server is sent a cancel. The agent loop surfaces it to the model as `RecoverableKind::Timeout`, warning that the call may have partly run, or with `after_secs: 0` that the run's time budget ran out. |
 | `ToolError`            | `server: String`, `tool: String`, `message: String`                 | The server reported `isError: true`. The agent loop surfaces it to the model as `RecoverableKind::ToolReported`.       |
+
+## SDK `worker_timeout`
+
+The Python and npm SDKs raise an `OrnoError` with kind `worker_timeout` when the `orno sdk-run` worker stops answering. Its `details` (`WorkerTimeoutDetails` in both SDKs) say which timer fired:
+
+| Field          | Phase            | Meaning                                                                                                   |
+| -------------- | ---------------- | --------------------------------------------------------------------------------------------------------- |
+| `kind`         | both             | Always `worker_timeout`.                                                                                  |
+| `phase`        | both             | `handshake`: the worker did not send its `ready` frame. `run`: the run did not finish after `start`.     |
+| `elapsed_secs` | both             | Seconds from the worker's spawn to the timeout, including the handshake.                                 |
+| `timeout_secs` | both             | The timer that fired: 30 for the handshake; for the run, `budget_secs + margin_secs`, or the SDK's `timeout_secs` / `timeoutSecs` when given. |
+| `budget_secs`  | `run` only       | The plan's `budget.timeout_secs`. Present even when `timeout_secs` overrides the deadline.                |
+| `margin_secs`  | `run` only       | The 60 seconds the SDK adds to the budget to cover MCP server startup and drain.                          |
+
+The run timer starts when the SDK sends `start`, so the message states the total deadline counted from spawn: the handshake time plus the run `timeout_secs`. The SDK then stops the worker as on any shutdown: stdin EOF, `SIGTERM` (POSIX), then a kill.
+
+## SDK `protocol`
+
+The Python and npm SDKs raise an `OrnoError` with kind `protocol` and `details` `{ "kind": "protocol" }` when the worker breaks the SDK protocol: the run ends without a `run_finished` event, or `run_finished` carries no valid `usage` on a run that did not fail (a failed run keeps its own failure kind). See `_run.py` in `python/src/orno` and `index.ts` in `npm/orno/src`.
 
 ## See also
 

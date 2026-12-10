@@ -1,8 +1,11 @@
 import {
-  EVENT_TYPES, isEvent, isReportedUsage, OrnoError, run, type BudgetKind, type EventEnvelope,
-  type EventType, type KnownEvent, type MiddlewareConfig, type ReportedUsage, type ToolDenialCode,
-  type Plan, type PlanContext, type PlanSpec, type RunContext,
+  EVENT_TYPES, isEvent, isReportedUsage, OrnoError, run, version, workerInfo, type AgentConfig, type AgentResult,
+  type BudgetKind, type ChatMessage, type Effort, type EffortResolution, type EventEnvelope, type EventType,
+  type KnownEvent, type McpDefaults, type MiddlewareConfig, type ReportedUsage, type RunResult, type RunUsage,
+  type TokenUsage, type ToolDenialCode, type Plan, type PlanContext, type PlanSpec, type RunContext,
+  type WorkerTimeoutDetails,
 } from "@doctormozg/orno";
+import type { Effort as EventEffort, EffortResolution as EventEffortResolution } from "../dist/events.js";
 
 const result = await run(
   (ctx): { budget: PlanSpec["budget"]; commands: { greet: { argv: string[] } } } => {
@@ -100,6 +103,27 @@ const middlewarePlan = () => ({
 }) satisfies PlanSpec;
 
 void run(middlewarePlan, async (ctx) => {
+  const first = await ctx.agent.review("Read notes.txt");
+  const second = await ctx.agent.review("", { history: first.transcript ?? [] });
+  const history: ChatMessage[] = [
+    { role: "user", content: "Read notes.txt" },
+    {
+      role: "tool_calls",
+      calls: [{ call_id: "c1", fn_name: "Read", fn_arguments: { path: "notes.txt" } }],
+      reasoning: [{ type: "thinking" }],
+    },
+    { role: "tool_result", call_id: "c1", content: "ship on Friday" },
+    { role: "assistant", content: second.text },
+  ];
+  const third = await ctx.agent.review("and then?", {
+    history: [...history, ...(second.transcript ?? [])],
+  });
+  // @ts-expect-error A chat message role is user, assistant, tool_calls or tool_result.
+  await ctx.agent.review("x", { history: [{ role: "system", content: "x" }] });
+  return third.text;
+});
+
+void run(middlewarePlan, async (ctx) => {
   const review = await ctx.agent.review("Summarize findings", { input: { title: "Example" } });
   return review.text;
 }, { onEvent({ event }): void {
@@ -152,8 +176,107 @@ function narrowEvents({ event }: EventEnvelope): void {
   isEvent(event, "no_such_event");
   // Events from a newer engine still type-check: the envelope stays open.
   const future: EventEnvelope["event"] = { type: "from_a_newer_engine", detail: 1 };
-  const known: KnownEvent = { type: "run_started", run_id: "run_1" };
+  const known: KnownEvent = { type: "run_started", orno_version: "3.0.0", run_id: "run_1" };
   const types: readonly EventType[] = EVENT_TYPES;
   void future, known, types;
 }
 void narrowEvents;
+const effortLevels: Equal<EffortResolution["requested"], "NONE" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH" | "MAX"> = true;
+const configEffort: Equal<NonNullable<AgentConfig["effort"]>, Effort> = true;
+void effortLevels, configEffort;
+// The package's pipeline types and the generated event types describe one wire shape.
+const sameEffort: Equal<Effort, EventEffort> = true;
+const sameEffortResolution: Equal<EffortResolution, EventEffortResolution> = true;
+void sameEffort, sameEffortResolution;
+
+function inspectUsage(agent: AgentResult, finished: RunResult<null>): number {
+  const usage: TokenUsage = agent.usage;
+  // Absent when replaying a 2.3 tape, and the cache counts when the provider reports none.
+  const total: number | undefined = usage.total_tokens;
+  const cacheRead: number | null | undefined = usage.cache_read_tokens;
+  const cacheWrite: number | null | undefined = usage.cache_write_tokens;
+  // @ts-expect-error total_tokens may be absent.
+  const requiredTotal: number = usage.total_tokens;
+  // @ts-expect-error cache_read_tokens may be absent.
+  const requiredCacheRead: number = usage.cache_read_tokens;
+  const effort: EffortResolution | null | undefined = agent.effort;
+  if (agent.effort) {
+    const requested: Effort = agent.effort.requested;
+    const resolved: string | null = agent.effort.resolved;
+    void requested, resolved;
+  }
+  // @ts-expect-error effort is absent when the agent sets none.
+  const alwaysEffort: EffortResolution = agent.effort;
+  const runUsage: RunUsage = finished.usage;
+  const runTotal: number = finished.usage.total_tokens;
+  void total, cacheRead, cacheWrite, requiredTotal, requiredCacheRead, effort, alwaysEffort, runUsage;
+  return runTotal;
+}
+void inspectUsage;
+
+function spendOf(error: OrnoError): number | undefined {
+  const spend: RunUsage | undefined = error.details.spend;
+  return spend?.total_tokens;
+}
+void spendOf;
+
+const mcpDefaults: McpDefaults = { call_timeout_secs: null };
+// @ts-expect-error A call timeout is a number of seconds.
+const wrongMcpDefaults: McpDefaults = { call_timeout_secs: "30" };
+void mcpDefaults, wrongMcpDefaults;
+
+const withImages: ChatMessage[] = [
+  { role: "user", content: "Describe it.", images: [{ media_type: "image/png", data: "iVBORw0KGgo=" }] },
+  { role: "tool_result", call_id: "c1", content: "a chart", images: [{ media_type: "image/jpeg", data: "/9j/4AAQ" }] },
+];
+// @ts-expect-error An image needs its base64 data.
+const imageWithoutData: ChatMessage = { role: "user", content: "x", images: [{ media_type: "image/png" }] };
+// @ts-expect-error images is a list of images.
+const imagesNotAList: ChatMessage = { role: "user", content: "x", images: { media_type: "image/png", data: "iVBORw0KGgo=" } };
+void withImages, imageWithoutData, imagesNotAList;
+
+const secretMap: Record<string, string> = { API_TOKEN: "value" };
+void run(broadPlan, () => undefined, {
+  secrets: secretMap,
+  maxParallel: 2,
+  excerptBytes: 8192,
+  maxNodeOutputBytes: 1_000_000,
+  onEventError: "raise",
+});
+void run(broadPlan, () => undefined, { secrets: { API_TOKEN: "value" }, onEventError: "log" });
+// @ts-expect-error Secrets map names to values; a names list is the 2.x shape.
+void run(broadPlan, () => undefined, { secrets: ["API_TOKEN"] });
+// @ts-expect-error Secret values are strings.
+void run(broadPlan, () => undefined, { secrets: { API_TOKEN: 1 } });
+// @ts-expect-error onEventError is "log" or "raise".
+void run(broadPlan, () => undefined, { onEventError: "ignore" });
+
+const info = await workerInfo();
+const compatible: boolean = info.compatible;
+const workerVersion: string = info.version;
+const source: "env" | "bundled" | "path" = info.source;
+const sdkVersion: string = version;
+void compatible, workerVersion, source, sdkVersion;
+
+function timeoutPhase(details: WorkerTimeoutDetails): "handshake" | "run" {
+  const elapsed: number = details.elapsed_secs;
+  const timer: number = details.timeout_secs;
+  if (details.phase === "run") {
+    const budget: number | undefined = details.budget_secs;
+    const margin: number | undefined = details.margin_secs;
+    void budget, margin;
+  }
+  // @ts-expect-error A handshake timeout carries no budget_secs.
+  const unnarrowed: number = details.budget_secs;
+  void elapsed, timer, unnarrowed;
+  return details.phase;
+}
+void timeoutPhase;
+
+const handshakeTimeout: WorkerTimeoutDetails = {
+  kind: "worker_timeout", phase: "handshake", timeout_secs: 30, elapsed_secs: 30.01,
+};
+const runTimeout: WorkerTimeoutDetails = {
+  kind: "worker_timeout", phase: "run", timeout_secs: 0.5, elapsed_secs: 1.6, budget_secs: 30, margin_secs: 60,
+};
+void handshakeTimeout, runTimeout;

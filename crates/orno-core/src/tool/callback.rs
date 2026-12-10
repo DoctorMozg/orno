@@ -1,0 +1,586 @@
+//! `callback.<name>` tools: functions of the SDK host that runs the pipeline. A call
+//! goes out as a [`CallbackCall`] through a [`CallbackHub`] and waits for the host's
+//! [`CallbackReply`]; the SDK session carries both over its stdio protocol.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
+use tracing::{debug, instrument, warn};
+
+use super::{ToolEffect, ToolHandler, ToolInvocation};
+use crate::error::{RecoverableKind, ToolError};
+use crate::pipeline::CallbackToolSpec;
+
+/// One callback tool call on its way to the host.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallbackCall {
+    /// Pairs the host's reply with this call; unique per hub.
+    pub id: u64,
+    /// The bare tool name, `lookup` for `callback.lookup`.
+    pub tool: String,
+    /// The model's arguments, always a JSON object.
+    pub args: Value,
+    /// Node id of the agent call that made the tool call.
+    pub agent_node_id: String,
+}
+
+/// The host's answer to one [`CallbackCall`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallbackReply {
+    /// False when the host function failed; `content` then describes the failure.
+    pub ok: bool,
+    /// The function's result, or its failure text.
+    pub content: Value,
+}
+
+/// Routes callback calls to the host and replies back to the waiting handler.
+/// Shared by every callback handler of a run and by the session that talks to the host.
+#[derive(Debug)]
+pub struct CallbackHub {
+    next_id: AtomicU64,
+    state: Mutex<HubState>,
+}
+
+#[derive(Debug)]
+struct HubState {
+    /// `None` once the hub is closed.
+    calls: Option<mpsc::UnboundedSender<CallbackCall>>,
+    pending: HashMap<u64, oneshot::Sender<CallbackReply>>,
+}
+
+impl CallbackHub {
+    /// A hub and the receiver of the calls it sends to the host.
+    #[must_use]
+    pub fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<CallbackCall>) {
+        let (calls, receiver) = mpsc::unbounded_channel();
+        let hub = Self {
+            next_id: AtomicU64::new(1),
+            state: Mutex::new(HubState {
+                calls: Some(calls),
+                pending: HashMap::new(),
+            }),
+        };
+        (Arc::new(hub), receiver)
+    }
+
+    /// Hands `reply` to the call with `id`. A late or unknown id is ignored: its caller
+    /// already timed out.
+    pub fn resolve(&self, id: u64, reply: CallbackReply) {
+        let Some(waiting) = self.lock().pending.remove(&id) else {
+            debug!(callback.id = id, "ignoring a reply to no pending callback");
+            return;
+        };
+        if waiting.send(reply).is_err() {
+            debug!(callback.id = id, "the callback caller stopped waiting");
+        }
+    }
+
+    /// The host is gone: every pending call fails and later calls are refused.
+    pub fn close(&self) {
+        let mut state = self.lock();
+        state.calls = None;
+        let dropped = state.pending.len();
+        state.pending.clear();
+        if dropped > 0 {
+            warn!(
+                pending = dropped,
+                "callback host went away with calls pending"
+            );
+        }
+    }
+
+    /// Registers `call` and sends it; `None` when the hub is closed.
+    fn send(&self, mut call: CallbackCall) -> Option<(u64, oneshot::Receiver<CallbackReply>)> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        call.id = id;
+        let (reply, waiting) = oneshot::channel();
+        let mut state = self.lock();
+        let calls = state.calls.as_ref()?;
+        if calls.send(call).is_err() {
+            state.calls = None;
+            return None;
+        }
+        state.pending.insert(id, reply);
+        Some((id, waiting))
+    }
+
+    fn forget(&self, id: u64) {
+        self.lock().pending.remove(&id);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HubState> {
+        // No code panics while holding the lock, so a poisoned state is still consistent.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Removes a call's pending entry however its `invoke` ends, including when the future is
+/// dropped mid-call; the host function itself keeps running.
+struct PendingGuard<'a> {
+    hub: &'a CallbackHub,
+    id: u64,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.hub.forget(self.id);
+    }
+}
+
+/// A declared callback tool as the agent tool `callback.<name>`.
+pub struct CallbackToolHandler {
+    tool_name: String,
+    bare_name: String,
+    description: String,
+    input_schema: Value,
+    effect: ToolEffect,
+    timeout: Option<Duration>,
+    hub: Arc<CallbackHub>,
+}
+
+impl CallbackToolHandler {
+    /// The tool `callback.<name>` for `spec`, calling the host through `hub`.
+    #[must_use = "a handler does nothing until it is registered on an agent"]
+    pub fn new(name: &str, spec: &CallbackToolSpec, hub: Arc<CallbackHub>) -> Self {
+        Self {
+            tool_name: format!("callback.{name}"),
+            bare_name: name.to_string(),
+            description: spec.description.clone(),
+            input_schema: spec.input_schema.clone(),
+            effect: spec.effect.into(),
+            timeout: spec.timeout_secs.map(Duration::from_secs),
+            hub,
+        }
+    }
+
+    /// The tool's own `timeout_secs`, capped by what is left of the calling agent's call.
+    fn time_limit(&self, deadline: Option<Instant>) -> Result<Option<Duration>, ToolError> {
+        let left = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+        if left == Some(Duration::ZERO) {
+            return Err(self.recoverable(
+                RecoverableKind::Timeout,
+                "not started: the calling agent's deadline has passed".to_string(),
+            ));
+        }
+        Ok(match (self.timeout, left) {
+            (Some(own), Some(left)) => Some(own.min(left)),
+            (own, left) => own.or(left),
+        })
+    }
+
+    fn recoverable(&self, kind: RecoverableKind, message: String) -> ToolError {
+        ToolError::Recoverable {
+            name: self.tool_name.clone(),
+            kind,
+            message,
+        }
+    }
+
+    fn host_gone(&self) -> ToolError {
+        warn!(tool.name = %self.tool_name, "callback host is gone");
+        ToolError::Invocation {
+            name: self.tool_name.clone(),
+            source: Box::new(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the SDK host that serves callback tools disconnected",
+            )),
+        }
+    }
+}
+
+/// A JSON string as its text, anything else as compact JSON.
+fn content_text(content: Value) -> String {
+    match content {
+        Value::String(text) => text,
+        other => other.to_string(),
+    }
+}
+
+#[async_trait]
+impl ToolHandler for CallbackToolHandler {
+    fn name(&self) -> &str {
+        &self.tool_name
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    fn schema(&self) -> Value {
+        self.input_schema.clone()
+    }
+
+    fn effect(&self) -> ToolEffect {
+        self.effect
+    }
+
+    #[instrument(
+        name = "invoke",
+        skip(self, inv, args),
+        fields(tool.name = %self.tool_name, node.id = %inv.node_id, tool.call_id = %inv.call_id),
+    )]
+    async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
+        if !args.is_object() {
+            return Err(ToolError::InvalidArgs {
+                name: self.tool_name.clone(),
+                message: "arguments must be a JSON object".to_string(),
+            });
+        }
+        let limit = self.time_limit(inv.deadline)?;
+        let call = CallbackCall {
+            id: 0,
+            tool: self.bare_name.clone(),
+            args,
+            agent_node_id: inv.node_id.to_string(),
+        };
+        let Some((id, waiting)) = self.hub.send(call) else {
+            return Err(self.host_gone());
+        };
+        let _pending = PendingGuard { hub: &self.hub, id };
+        debug!(
+            callback.id = id,
+            timeout_ms = limit.map(|limit| limit.as_millis()),
+            "callback tool sent to the host"
+        );
+        let answer = match limit {
+            Some(limit) => {
+                let Ok(answer) = tokio::time::timeout(limit, waiting).await else {
+                    debug!(callback.id = id, "callback tool timed out");
+                    return Err(self.recoverable(
+                        RecoverableKind::Timeout,
+                        format!("`{}` timed out after {limit:.1?}", self.tool_name),
+                    ));
+                };
+                answer
+            },
+            None => waiting.await,
+        };
+        let Ok(reply) = answer else {
+            return Err(self.host_gone());
+        };
+        if reply.ok {
+            return Ok(content_text(reply.content));
+        }
+        debug!(callback.id = id, "callback tool reported a failure");
+        Err(self.recoverable(RecoverableKind::ToolReported, content_text(reply.content)))
+    }
+}
+
+/// One handler per declared callback tool, in map order, all calling the host through `hub`.
+#[must_use]
+pub fn callback_tool_handlers(
+    tools: &BTreeMap<String, CallbackToolSpec>,
+    hub: &Arc<CallbackHub>,
+) -> Vec<Arc<dyn ToolHandler>> {
+    tools
+        .iter()
+        .map(|(name, spec)| {
+            Arc::new(CallbackToolHandler::new(name, spec, Arc::clone(hub))) as Arc<dyn ToolHandler>
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use rstest::rstest;
+    use serde_json::{Value, json};
+
+    use super::{
+        CallbackCall, CallbackHub, CallbackReply, CallbackToolHandler, callback_tool_handlers,
+    };
+    use crate::error::{RecoverableKind, ToolError};
+    use crate::pipeline::CallbackToolSpec;
+    use crate::tool::{ToolEffect, ToolHandler, ToolInvocation};
+
+    fn spec(effect: &str, timeout_secs: Option<u64>) -> CallbackToolSpec {
+        let mut value = json!({
+            "description": "Look a user up by name.",
+            "input_schema": {
+                "type": "object",
+                "properties": { "q": { "type": "string" } },
+                "required": ["q"],
+            },
+            "effect": effect,
+        });
+        if let Some(secs) = timeout_secs {
+            value["timeout_secs"] = json!(secs);
+        }
+        serde_json::from_value(value).expect("literal callback tool spec")
+    }
+
+    fn lookup(timeout_secs: Option<u64>) -> (CallbackToolHandler, Arc<CallbackHub>, CallbackRx) {
+        let (hub, rx) = CallbackHub::new();
+        let handler =
+            CallbackToolHandler::new("lookup", &spec("read_only", timeout_secs), Arc::clone(&hub));
+        (handler, hub, rx)
+    }
+
+    type CallbackRx = tokio::sync::mpsc::UnboundedReceiver<CallbackCall>;
+
+    fn invocation() -> ToolInvocation<'static> {
+        ToolInvocation {
+            node_id: "helper#1",
+            ..ToolInvocation::for_test("c1")
+        }
+    }
+
+    /// Invokes `handler` while a fake host answers the first call with `reply`.
+    async fn answered(
+        handler: &CallbackToolHandler,
+        hub: &CallbackHub,
+        rx: &mut CallbackRx,
+        args: Value,
+        reply: CallbackReply,
+    ) -> (Result<String, ToolError>, CallbackCall) {
+        let host = async {
+            let call = rx.recv().await.expect("the handler sent a call");
+            hub.resolve(call.id, reply);
+            call
+        };
+        tokio::join!(handler.invoke(invocation(), args), host)
+    }
+
+    #[test]
+    fn callback_handler_exposes_name_description_and_input_schema() {
+        let (handler, _hub, _rx) = lookup(None);
+
+        assert_eq!(handler.name(), "callback.lookup");
+        assert_eq!(handler.description(), "Look a user up by name.");
+        assert_eq!(
+            handler.schema(),
+            spec("read_only", None).input_schema,
+            "the model sees the declared input_schema"
+        );
+    }
+
+    #[rstest]
+    #[case::read_only("read_only", ToolEffect::ReadOnly)]
+    #[case::network("network", ToolEffect::Network)]
+    #[case::mutations("mutations", ToolEffect::Mutations)]
+    #[case::both("mutations_and_network", ToolEffect::MutationsAndNetwork)]
+    fn callback_effect_is_the_declared_effect(
+        #[case] declared: &str,
+        #[case] expected: ToolEffect,
+    ) {
+        let (hub, _rx) = CallbackHub::new();
+        let handler = CallbackToolHandler::new("lookup", &spec(declared, None), hub);
+
+        assert_eq!(handler.effect(), expected);
+    }
+
+    #[tokio::test]
+    async fn callback_string_content_is_returned_verbatim() {
+        let (handler, hub, mut rx) = lookup(None);
+        let reply = CallbackReply {
+            ok: true,
+            content: json!("ada: admin since 2019"),
+        };
+
+        let (result, _) = answered(&handler, &hub, &mut rx, json!({ "q": "ada" }), reply).await;
+
+        assert_eq!(result.expect("ok reply"), "ada: admin since 2019");
+    }
+
+    #[tokio::test]
+    async fn callback_non_string_content_is_compact_json() {
+        let (handler, hub, mut rx) = lookup(None);
+        let reply = CallbackReply {
+            ok: true,
+            content: json!({ "answer": 42, "tags": ["x", "y"] }),
+        };
+
+        let (result, _) = answered(&handler, &hub, &mut rx, json!({ "q": "ada" }), reply).await;
+
+        assert_eq!(
+            result.expect("ok reply"),
+            r#"{"answer":42,"tags":["x","y"]}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_call_carries_the_bare_name_args_and_agent_node_id() {
+        let (handler, hub, mut rx) = lookup(None);
+        let reply = CallbackReply {
+            ok: true,
+            content: json!("x"),
+        };
+
+        let (_, call) = answered(&handler, &hub, &mut rx, json!({ "q": "ada" }), reply).await;
+
+        assert_eq!(call.tool, "lookup");
+        assert_eq!(call.args, json!({ "q": "ada" }));
+        assert_eq!(call.agent_node_id, "helper#1");
+    }
+
+    #[tokio::test]
+    async fn callback_ok_false_is_a_recoverable_tool_reported_error() {
+        let (handler, hub, mut rx) = lookup(None);
+        let reply = CallbackReply {
+            ok: false,
+            content: json!("LookupError: no user named ada"),
+        };
+
+        let (result, _) = answered(&handler, &hub, &mut rx, json!({ "q": "ada" }), reply).await;
+
+        match result {
+            Err(ToolError::Recoverable {
+                kind: RecoverableKind::ToolReported,
+                message,
+                ..
+            }) => assert!(message.contains("no user named ada"), "{message}"),
+            other => panic!("expected a recoverable ToolReported error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn callback_past_timeout_is_recoverable_and_a_late_reply_is_ignored() {
+        let (handler, hub, mut rx) = lookup(Some(1));
+
+        let started = Instant::now();
+        let (result, first) =
+            tokio::join!(handler.invoke(invocation(), json!({ "q": "a" })), async {
+                rx.recv().await.expect("the handler sent a call")
+            });
+
+        assert!(
+            matches!(
+                result,
+                Err(ToolError::Recoverable {
+                    kind: RecoverableKind::Timeout,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert!(started.elapsed().as_secs() < 5, "the 1 s timeout held");
+        hub.resolve(
+            first.id,
+            CallbackReply {
+                ok: true,
+                content: json!("late"),
+            },
+        );
+        let fresh = CallbackReply {
+            ok: true,
+            content: json!("fresh"),
+        };
+        let (second, call) = answered(&handler, &hub, &mut rx, json!({ "q": "b" }), fresh).await;
+        assert_ne!(call.id, first.id, "each call gets its own id");
+        assert_eq!(second.expect("the next call still works"), "fresh");
+    }
+
+    #[tokio::test]
+    async fn callback_after_the_agent_deadline_times_out_without_a_call() {
+        let (handler, _hub, mut rx) = lookup(None);
+        let inv = ToolInvocation {
+            deadline: Some(Instant::now()),
+            ..invocation()
+        };
+
+        let result = handler.invoke(inv, json!({ "q": "a" })).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(ToolError::Recoverable {
+                    kind: RecoverableKind::Timeout,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert!(rx.try_recv().is_err(), "no call reaches the host");
+    }
+
+    #[tokio::test]
+    async fn callback_on_a_closed_hub_is_a_terminal_invocation_error() {
+        let (handler, hub, _rx) = lookup(None);
+        hub.close();
+
+        let result = handler.invoke(invocation(), json!({ "q": "a" })).await;
+
+        assert!(
+            matches!(result, Err(ToolError::Invocation { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_pending_when_the_host_goes_away_is_a_terminal_invocation_error() {
+        let (handler, hub, mut rx) = lookup(None);
+
+        let (result, ()) = tokio::join!(handler.invoke(invocation(), json!({ "q": "a" })), async {
+            rx.recv().await.expect("the handler sent a call");
+            hub.close();
+        });
+
+        assert!(
+            matches!(result, Err(ToolError::Invocation { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_dropped_invoke_clears_its_pending_entry() {
+        let (handler, hub, mut rx) = lookup(None);
+        // async_trait boxes the future, so dropping it drops the in-flight call.
+        let mut invoke = handler.invoke(invocation(), json!({ "q": "a" }));
+
+        let call = tokio::select! {
+            result = &mut invoke => panic!("no reply was sent, yet invoke finished: {result:?}"),
+            call = rx.recv() => call.expect("the handler sent a call"),
+        };
+        assert!(
+            hub.lock().pending.contains_key(&call.id),
+            "the in-flight call is pending"
+        );
+
+        drop(invoke);
+
+        assert!(
+            hub.lock().pending.is_empty(),
+            "a cancelled call leaves no pending entry"
+        );
+    }
+
+    #[rstest]
+    #[case::string(json!("ada"))]
+    #[case::array(json!(["ada"]))]
+    #[case::null(Value::Null)]
+    #[tokio::test]
+    async fn callback_non_object_args_are_invalid(#[case] args: Value) {
+        let (handler, _hub, mut rx) = lookup(None);
+
+        let result = handler.invoke(invocation(), args).await;
+
+        assert!(
+            matches!(result, Err(ToolError::InvalidArgs { .. })),
+            "{result:?}"
+        );
+        assert!(rx.try_recv().is_err(), "no call reaches the host");
+    }
+
+    #[test]
+    fn callback_tool_handlers_builds_one_handler_per_declared_tool() {
+        let (hub, _rx) = CallbackHub::new();
+        let tools = BTreeMap::from([
+            ("lookup".to_string(), spec("read_only", None)),
+            ("notify".to_string(), spec("network", Some(5))),
+        ]);
+
+        let handlers = callback_tool_handlers(&tools, &hub);
+
+        let names: Vec<&str> = handlers.iter().map(|handler| handler.name()).collect();
+        assert_eq!(names, ["callback.lookup", "callback.notify"]);
+        assert_eq!(handlers[1].effect(), ToolEffect::Network);
+    }
+}

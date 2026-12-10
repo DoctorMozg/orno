@@ -36,4 +36,4 @@ The parent answers through `Respond`, and `run()` returns the validated verdict 
 - The parent has `max_subagent_depth: 1`, so each lens runs at depth 1 and cannot recurse further (each lens has its own `max_subagent_depth: 0`).
 - Token and tool-call budgets cover the whole subagent tree, so the parent's `max_total_tokens` (160k) and `max_tool_calls` (130) hold the three lenses' caps plus its own turns.
 - The parent has no `roots` and only `subagent.*` tools, so it can't read files itself. Because it has none, the compose-down check has no parent root to compare the lenses' `roots` against.
-- The lenses use no MCP tools. MCP tools are classified `MutationsAndNetwork` and need both `allow_mutations` and `allow_network`, which the compose-down rule forbids under a read-only parent. For MCP, see `mcp-http-demo/` and `flaky-test-triage/`.
+- The lenses use no MCP tools. MCP tools take their server's declared `effect`. A server left at the default needs both `allow_mutations` and `allow_network`, which the compose-down rule forbids under a read-only parent; a `read_only` server would not. For MCP, see `mcp-http-demo/` and `flaky-test-triage/`.

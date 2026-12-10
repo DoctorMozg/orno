@@ -26,8 +26,8 @@ use super::RunnerConfig;
 use crate::agent::BudgetScope;
 use crate::error::ScriptError;
 use crate::events::{
-    BudgetKind, CallMetadata, Event, EventSink, NodeFailure, Redactor, RunFailure,
-    truncate_excerpt, truncate_tail,
+    BudgetKind, CallMetadata, Event, EventSink, NodeFailure, ORNO_VERSION, Redactor, RunFailure,
+    RunUsage, truncate_excerpt, truncate_tail,
 };
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
@@ -35,7 +35,7 @@ use crate::node::NodeRegistry;
 use crate::node::worktree::with_worktree_privacy;
 use crate::pipeline::PipelineSpec;
 use crate::script::{HostCall, HostKind, RunParams, ScriptEvent, ScriptRun, ScriptVm, Thrown};
-use call::{CallEnv, CallOutput};
+use call::{AdmittedInput, CallEnv, CallOutput};
 pub use tape::{
     CallEntry, CallResult, CallUsage, OnMiss, ReplayTape, ScriptRef, ScriptTape,
     TAPE_FORMAT_VERSION, TapeHeader, TapePhase, TapeRecorder, digest_of, masked_secrets,
@@ -126,6 +126,7 @@ impl ScriptRunner {
         self.sink
             .record(Event::RunStarted {
                 run_id: inputs.run_id.clone(),
+                orno_version: ORNO_VERSION.to_string(),
             })
             .await;
 
@@ -148,6 +149,7 @@ impl ScriptRunner {
                     .pii
                     .is_some()
             });
+        let usage = run_usage(&driver.budget, defaults.pii.is_some() || metadata_only);
         let mut outcome = self.outcome_of(end, driver.failed, &defaults, metadata_only);
         outcome.kept_worktrees = self
             .finish_worktrees(
@@ -171,6 +173,7 @@ impl ScriptRunner {
                 output: outcome.output.clone(),
                 error: outcome.error.clone(),
                 kept_worktrees: outcome.kept_worktrees.clone(),
+                usage,
             })
             .await;
         outcome
@@ -393,6 +396,21 @@ impl End {
     }
 }
 
+/// The run's totals from its root budget scope. Cache counts reveal shared
+/// prompt prefixes, so any `pii` in the run keeps them off, as on `llm_response_received`.
+fn run_usage(budget: &BudgetScope, hide_cache: bool) -> RunUsage {
+    let cache = |count: u64| (!hide_cache && count > 0).then_some(count);
+    let cost = budget.cost_used_usd();
+    RunUsage {
+        input_tokens: budget.input_tokens_used(),
+        output_tokens: budget.output_tokens_used(),
+        total_tokens: budget.tokens_used(),
+        cache_read_tokens: cache(budget.cache_read_tokens_used()),
+        cache_write_tokens: cache(budget.cache_write_tokens_used()),
+        cost_usd: (cost > 0.0).then_some(cost),
+    }
+}
+
 fn stack_tail(stack: &str) -> String {
     let lines: Vec<&str> = stack.lines().collect();
     let from = lines.len().saturating_sub(STACK_TAIL_LINES);
@@ -408,13 +426,15 @@ struct Running {
     request_hash: String,
     /// Keep the agent's ledger alive even if joining its task returns no output.
     call_budget: Option<Arc<BudgetScope>>,
+    /// The call's policy has `pii`, so its recording keeps no cache counts.
+    pii: bool,
 }
 
 struct CallStart {
     running: Running,
     decision: Decision,
     policy: ResolvedMiddleware,
-    prepared_prompt: Option<Result<String, NodeFailure>>,
+    prepared_input: Option<Result<AdmittedInput, NodeFailure>>,
     identity_blocked: bool,
 }
 
@@ -588,7 +608,7 @@ impl<'a> Driver<'a> {
                 running,
                 decision,
                 policy,
-                prepared_prompt,
+                prepared_input,
                 identity_blocked,
             } = match self.prepare_call(&call, None) {
                 Ok(start) => start,
@@ -622,7 +642,7 @@ impl<'a> Driver<'a> {
                 let output = if identity_blocked {
                     CallOutput::rejected(NodeFailure::PrivacyBlocked)
                 } else {
-                    env.execute(&call, &policy, prepared_prompt, call_budget)
+                    env.execute(&call, &policy, prepared_input, call_budget)
                         .await
                 };
                 if let Some(recording) = legacy_recording {
@@ -643,13 +663,13 @@ impl<'a> Driver<'a> {
         let policy = self.env.policy(call);
         let mut node_id = call.node_id();
         let identity_blocked = self.identity_blocked(call, &node_id, &policy, ordered_node);
-        let prepared_prompt = if identity_blocked {
+        let prepared_input = if identity_blocked {
             node_id = call.identity_refusal_id();
             None
         } else {
             self.env.prepare_agent_input(call, &policy)
         };
-        let mut request_hash = self.env.request_hash(call, prepared_prompt.as_ref());
+        let mut request_hash = self.env.request_hash(call, prepared_input.as_ref());
         if identity_blocked {
             // A refusal must never match an older recording of a live dispatch.
             request_hash = blake3::Hasher::new_derive_key("orno host identity refusal v1")
@@ -691,12 +711,13 @@ impl<'a> Driver<'a> {
             metadata,
             request_hash,
             call_budget,
+            pii: policy.pii.is_some(),
         };
         Ok(CallStart {
             running,
             decision,
             policy,
-            prepared_prompt,
+            prepared_input,
             identity_blocked,
         })
     }
@@ -856,7 +877,7 @@ impl<'a> Driver<'a> {
                 ),
             };
             if let Some(running) = self.running.remove(&id) {
-                let usage = call::usage_of(running.call_budget.as_deref());
+                let usage = call::usage_of(running.call_budget.as_deref(), running.pii);
                 self.finish_unsettled(&running, failure.as_ref(), CallResult::Unsettled, usage)
                     .await;
             }

@@ -75,6 +75,7 @@ async fn one_parse_retry_feeds_invalid_args_back_as_tool_result() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("RetryOnce must feed back, loop continues");
     assert!(out.content.contains("done"));
 }
@@ -93,17 +94,15 @@ async fn one_parse_retry_second_parse_error_on_same_call_id_terminates_with_pars
         fn_arguments: serde_json::json!({}),
     };
     let dual_call = LlmResponse {
-        content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
-        reported_usage: None,
         usage: Some(Usage {
-            prompt_tokens: 10,
-            completion_tokens: 5,
+            input_tokens: 10,
+            output_tokens: 5,
             total_tokens: 15,
-            cache_read_tokens: None,
+            ..Default::default()
         }),
         tool_calls: vec![same_call.clone(), same_call],
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     };
     let transport = ScriptedTransport::new(vec![dual_call]);
 
@@ -123,6 +122,7 @@ async fn one_parse_retry_second_parse_error_on_same_call_id_terminates_with_pars
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("second InvalidArgs on same call_id must terminate");
     match err {
         AgentError::ParseFailed { tool, error } => {
@@ -187,6 +187,7 @@ async fn zero_parse_retries_terminates_on_first_invalid_args() {
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("max_parse_retries 0 must terminate on first InvalidArgs");
     match err {
         AgentError::ParseFailed { tool, .. } => assert_eq!(tool, "InvalidOnce"),
@@ -223,6 +224,7 @@ async fn parse_retries_are_spent_per_run_across_turns(#[case] retries: u8) {
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("the parse error after the allowance must terminate");
     match err {
         AgentError::ParseFailed { tool, error } => {

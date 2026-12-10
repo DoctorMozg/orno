@@ -1,8 +1,9 @@
 //! MCP client seam.
 //!
 //! Callers speak to [`McpClient`], never to `rmcp` directly. The concrete
-//! implementation ([`RmcpClient`]) wraps `rmcp` and maps its errors into
-//! [`McpError`]. No `rmcp` types reach orno-core's public surface.
+//! implementation (`RmcpClient`, behind the `mcp` feature) wraps `rmcp` and
+//! maps its errors into [`McpError`]. No `rmcp` types reach orno-core's
+//! public surface.
 //!
 //! The trait surface is intentionally minimal: `initialize` collapses
 //! spawn + handshake + `tools/list`; `call_tool` handles invocation;
@@ -10,16 +11,30 @@
 //! run orchestration in `orno-cli/src/commands/run/mod.rs`, NOT inside the
 //! client — the client's job is protocol, not observability.
 
+#[cfg(feature = "mcp-auth")]
 mod oauth;
+#[cfg(feature = "mcp")]
 pub mod rmcp_client;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[cfg(feature = "mcp")]
 pub use rmcp_client::RmcpClient;
 
 use crate::error::McpError;
+
+/// A zero limit passed to an [`RmcpClient`] timeout setter. Zero is not a
+/// usable limit; pass `None` to switch that timeout off.
+#[cfg(feature = "mcp")]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{setting}` cannot be zero; pass `None` to switch it off")]
+#[non_exhaustive]
+pub struct InvalidMcpTimeout {
+    /// The rejected setting: `call_timeout` or `startup_timeout`.
+    pub setting: &'static str,
+}
 
 /// A tool advertised by an MCP server's `tools/list` response.
 ///
@@ -66,13 +81,22 @@ pub(crate) struct McpProtocolError<'a> {
     pub data: Option<&'a Value>,
 }
 
+#[cfg(feature = "mcp")]
 pub(crate) use rmcp_client::protocol_error;
+
+// Without rmcp no transport error can carry an MCP protocol rejection.
+#[cfg(not(feature = "mcp"))]
+pub(crate) fn protocol_error<'a>(
+    _source: &'a (dyn std::error::Error + 'static),
+) -> Option<McpProtocolError<'a>> {
+    None
+}
 
 /// Protocol client seam. Dispatched as `Arc<dyn McpClient>` for tool
 /// invocations (`call_tool` takes `&self`) and as `Box<dyn McpClient>` for
 /// lifecycle management (`initialize`/`shutdown` take `&mut self`).
 ///
-/// Exactly one concrete implementation exists in v0.1: [`RmcpClient`], which
+/// Exactly one concrete implementation exists in v0.1: `RmcpClient`, which
 /// wraps the `rmcp` crate. Swapping to a hand-rolled client requires touching
 /// only `rmcp_client.rs`.
 #[async_trait]
@@ -92,7 +116,15 @@ pub trait McpClient: Send + Sync + std::fmt::Debug {
     /// matching the tool's advertised schema. Transport failures surface as
     /// [`McpError`]; protocol-level tool errors (server returned
     /// `isError: true`) surface as [`McpToolCallResult`]`{ ok: false, .. }`.
+    /// A call that outlives its limit is [`McpError::CallTimedOut`], which the
+    /// tool handler turns into model feedback rather than a terminal error.
     async fn call_tool(&self, tool: &str, args: Value) -> Result<McpToolCallResult, McpError>;
+
+    /// Whether a call starting now would still be sent; `false` once the run
+    /// deadline has passed, so callers can skip recording a send that never happens.
+    async fn has_time_left(&self) -> bool {
+        true
+    }
 
     /// Invoke `tools/call` while retaining content boundaries for privacy checks.
     /// Clients implementing only `call_tool` supply their flattened text as one block.

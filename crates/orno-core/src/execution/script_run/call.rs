@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tracing::instrument::WithSubscriber;
 
@@ -14,9 +15,9 @@ use crate::error::NodeError;
 use crate::events::{
     CallMetadata, Event, EventSink, NodeFailure, Redactor, truncate_excerpt, truncate_tail,
 };
-use crate::llm::Effort;
+use crate::llm::{Effort, OrnoChatMessage};
 use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::Boundary;
+use crate::middleware::privacy::{Boundary, FieldRule};
 use crate::node::worktree::{CreateError, with_worktree_privacy};
 use crate::node::{
     AgentNodeRequest, MergeBranch, MergeNodeRequest, NodeExecutor, NodeRegistry, NodeRequest,
@@ -74,6 +75,14 @@ impl CallOutput {
             ..Self::rejected(NodeFailure::PrivacyBlocked)
         }
     }
+}
+
+/// An agent call's input once privacy admitted it.
+pub(super) struct AdmittedInput {
+    /// The prompt the agent receives.
+    pub(super) prompt: String,
+    /// The `history` option, not yet parsed; `null` when the call gave none.
+    pub(super) history: Value,
 }
 
 /// Everything a call needs that outlives it.
@@ -140,7 +149,7 @@ impl CallEnv {
     pub(super) fn request_hash(
         &self,
         call: &HostCall,
-        prepared_prompt: Option<&Result<String, NodeFailure>>,
+        prepared_input: Option<&Result<AdmittedInput, NodeFailure>>,
     ) -> String {
         // A worktree call is bound to the repository, not to a budget the
         // user may raise to resume a run that ran out of worktrees.
@@ -167,8 +176,8 @@ impl CallEnv {
             ]),
         };
         let mut payload = portable_payload(&call.payload);
-        match prepared_prompt {
-            Some(Ok(prompt)) => payload["prompt"] = json!(prompt),
+        match prepared_input {
+            Some(Ok(input)) => payload["prompt"] = json!(input.prompt),
             // A refusal cannot reuse a recording made before structured admission.
             Some(Err(_)) => payload["input_refused"] = json!(true),
             None => {},
@@ -216,8 +225,10 @@ impl CallEnv {
     pub(super) fn replay_charge(&self, usage: CallUsage) {
         self.budget
             .record_split(usage.input_tokens, usage.output_tokens);
+        self.budget
+            .record_cache(usage.cache_read_tokens, usage.cache_write_tokens);
         // A breach shows through `over_limit` once the call settles.
-        let _ = self.budget.charge_tokens(usage.tokens);
+        let _ = self.budget.charge_tokens(usage.total_tokens);
         if let Some(cost) = usage.cost_usd {
             let _ = self.budget.charge_cost(cost);
         }
@@ -262,7 +273,7 @@ impl CallEnv {
         &self,
         call: &HostCall,
         policy: &ResolvedMiddleware,
-        prepared_prompt: Option<Result<String, NodeFailure>>,
+        prepared_input: Option<Result<AdmittedInput, NodeFailure>>,
         call_budget: Option<Arc<BudgetScope>>,
     ) -> CallOutput {
         let node_id = call.node_id();
@@ -283,8 +294,14 @@ impl CallEnv {
         let dispatch = async {
             match call.kind {
                 HostKind::Agent => {
-                    match prepared_prompt.unwrap_or_else(|| self.admit_prompt(call, policy)) {
-                        Ok(prompt) => self.run_agent(call, &exec, prompt, call_budget).await,
+                    match prepared_input.unwrap_or_else(|| self.admit_input(call, policy)) {
+                        Ok(input) => {
+                            let mut output = self
+                                .run_agent(call, &exec, input, call_budget.clone())
+                                .await;
+                            output.usage = usage_of(call_budget.as_deref(), policy.pii.is_some());
+                            output
+                        },
                         Err(failure) => CallOutput::rejected(failure),
                     }
                 },
@@ -374,10 +391,7 @@ impl CallEnv {
         policy: &ResolvedMiddleware,
     ) -> bool {
         let boundary = match call.kind {
-            HostKind::Agent => Boundary::Structured {
-                protected: &["/usage", "/finish_reason"],
-                is_valid: &|value| self.valid_agent_result(&call.name, value),
-            },
+            HostKind::Agent => return self.protect_agent_result(call, value, policy),
             HostKind::Cmd => Boundary::Structured {
                 protected: &["/ok", "/exit_code", "/signal", "/timed_out"],
                 is_valid: &|value| value["stdout"].is_string() && value["stderr"].is_string(),
@@ -397,6 +411,38 @@ impl CallEnv {
             },
         };
         self.redactor.protect_json(value, policy, boundary)
+    }
+
+    /// The transcript is protected per message, so the size cap applies to
+    /// each message rather than to the whole conversation.
+    fn protect_agent_result(
+        &self,
+        call: &HostCall,
+        value: &mut Value,
+        policy: &ResolvedMiddleware,
+    ) -> bool {
+        // Custom executors may return no transcript.
+        let transcript = take_array(value, "transcript");
+        let boundary = Boundary::Structured {
+            protected: &["/usage", "/finish_reason"],
+            is_valid: &|value| self.valid_agent_result(&call.name, value),
+        };
+        if !self.redactor.protect_json(value, policy, boundary) {
+            return false;
+        }
+        let Some(messages) = transcript else {
+            return true;
+        };
+        let guard = MessageGuard {
+            redactor: &self.redactor,
+            policy,
+            call,
+        };
+        let Some(messages) = guard.protect("transcript", messages) else {
+            return false;
+        };
+        value["transcript"] = Value::Array(messages);
+        true
     }
 
     fn valid_agent_result(&self, name: &str, value: &Value) -> bool {
@@ -515,15 +561,22 @@ impl CallEnv {
         &self,
         call: &HostCall,
         exec: &Arc<dyn NodeExecutor>,
-        prompt: String,
+        input: AdmittedInput,
         call_budget: Option<Arc<BudgetScope>>,
     ) -> CallOutput {
         let Some(cfg) = self.spec.agents.get(&call.name) else {
             return CallOutput::rejected(unknown("agent", &call.name));
         };
+        let history = match parse_history(&input.history) {
+            Ok(history) => history,
+            Err(error) => {
+                tracing::debug!(node.id = %call.node_id(), "agent call has a malformed history");
+                return CallOutput::rejected(NodeFailure::ExecutorError { error });
+            },
+        };
         let mut request =
-            match AgentNodeRequest::for_call(&call.name, prompt, cfg, call_budget.clone()) {
-                Ok(request) => request,
+            match AgentNodeRequest::for_call(&call.name, input.prompt, cfg, call_budget.clone()) {
+                Ok(request) => request.with_history(history),
                 Err(err) => {
                     return CallOutput::rejected(NodeFailure::ExecutorError {
                         error: err.to_string(),
@@ -540,30 +593,30 @@ impl CallEnv {
         let result = self
             .execute_agent(call, &call.node_id(), exec, request)
             .await;
-        let usage = usage_of(call_budget.as_deref());
         let result = match result {
             Ok(result) => result,
             Err(limit) => {
-                let mut output = CallOutput::rejected(NodeFailure::TimedOut {
+                return CallOutput::rejected(NodeFailure::TimedOut {
                     limit_secs: limit.as_secs(),
                     stderr_tail: None,
                 });
-                output.usage = usage;
-                return output;
             },
         };
-        match result {
-            Ok(resp) => CallOutput {
-                failure: None,
-                js: Ok(Self::agent_result(resp)),
-                usage,
+        let failure = match result.map(Self::agent_result) {
+            Ok(Ok(js)) => {
+                return CallOutput {
+                    failure: None,
+                    js: Ok(js),
+                    usage: CallUsage::default(),
+                };
             },
-            Err(err) => {
-                let mut output = CallOutput::rejected(Self::executor_failure(&err));
-                output.usage = usage;
-                output
+            Ok(Err(failure)) => {
+                tracing::debug!(node.id = %call.node_id(), "agent executor returned a malformed transcript");
+                failure
             },
-        }
+            Err(err) => Self::executor_failure(&err),
+        };
+        CallOutput::rejected(failure)
     }
 
     /// Admit active, structured input before a tape hit can settle the call.
@@ -571,10 +624,11 @@ impl CallEnv {
         &self,
         call: &HostCall,
         policy: &ResolvedMiddleware,
-    ) -> Option<Result<String, NodeFailure>> {
+    ) -> Option<Result<AdmittedInput, NodeFailure>> {
         let input = call.agent_input.as_ref()?;
         policy.pii.as_ref()?;
         Some((|| {
+            check_history_shape(call)?;
             if !input.inspectable {
                 return Err(NodeFailure::PrivacyBlocked);
             }
@@ -583,7 +637,7 @@ impl CallEnv {
             let mut payload = call.payload.clone();
             payload["prompt"] = json!(input.prompt);
             payload["input"] = original.clone();
-            self.admit_agent_payload(&mut payload, policy)?;
+            self.admit_agent_payload(call, &mut payload, policy)?;
 
             // Keep the JS serializer's exact JSON bytes whenever policy left them alone.
             let mut allowed = std::borrow::Cow::Borrowed(input.json.as_str());
@@ -593,35 +647,57 @@ impl CallEnv {
             let prompt = input.fence(payload["prompt"].as_str().unwrap_or_default(), &allowed);
             // A rule on the legacy /prompt field still covers the whole rendered prompt.
             let mut rendered = json!({ "prompt": prompt });
-            self.admit_agent_payload(&mut rendered, policy)?;
-            Ok(rendered["prompt"].as_str().unwrap_or_default().to_string())
+            self.admit_agent_payload(call, &mut rendered, policy)?;
+            Ok(AdmittedInput {
+                prompt: rendered["prompt"].as_str().unwrap_or_default().to_string(),
+                history: payload["history"].take(),
+            })
         })())
     }
 
-    fn admit_prompt(
+    fn admit_input(
         &self,
         call: &HostCall,
         policy: &ResolvedMiddleware,
-    ) -> Result<String, NodeFailure> {
+    ) -> Result<AdmittedInput, NodeFailure> {
+        check_history_shape(call)?;
         let mut payload = call.payload.clone();
-        self.admit_agent_payload(&mut payload, policy)?;
-        Ok(payload["prompt"].as_str().unwrap_or_default().to_string())
+        self.admit_agent_payload(call, &mut payload, policy)?;
+        Ok(AdmittedInput {
+            prompt: payload["prompt"].as_str().unwrap_or_default().to_string(),
+            history: payload["history"].take(),
+        })
     }
 
+    /// Callers run `check_history_shape` first, so a malformed history never
+    /// reaches the privacy steps here.
     fn admit_agent_payload(
         &self,
+        call: &HostCall,
         payload: &mut Value,
         policy: &ResolvedMiddleware,
     ) -> Result<(), NodeFailure> {
+        // History is protected per message below, so the size cap applies to each message.
+        let history = take_array(payload, "history");
         let boundary = Boundary::Structured {
             protected: &["/workspace", "/timeout_secs"],
             is_valid: &|value| value["prompt"].is_string(),
         };
-        if self.redactor.protect_json(payload, policy, boundary) {
-            Ok(())
-        } else {
-            Err(NodeFailure::PrivacyBlocked)
+        if !self.redactor.protect_json(payload, policy, boundary) {
+            return Err(NodeFailure::PrivacyBlocked);
         }
+        if let Some(messages) = history {
+            let guard = MessageGuard {
+                redactor: &self.redactor,
+                policy,
+                call,
+            };
+            let messages = guard
+                .protect("history", messages)
+                .ok_or(NodeFailure::PrivacyBlocked)?;
+            payload["history"] = Value::Array(messages);
+        }
+        Ok(())
     }
 
     /// Run the agent under the call's own `timeout_secs`; `Err` carries the
@@ -631,12 +707,15 @@ impl CallEnv {
         call: &HostCall,
         node_id: &str,
         exec: &Arc<dyn NodeExecutor>,
-        request: NodeRequest,
+        mut request: NodeRequest,
     ) -> Result<Result<NodeResponse, NodeError>, Duration> {
         let Some(limit) = timeout_of(&call.payload) else {
             return Ok(exec.execute(&self.run_id, node_id, request).await);
         };
         let started = Instant::now();
+        if let NodeRequest::Agent(agent) = &mut request {
+            agent.deadline = started.checked_add(limit);
+        }
         if let Ok(inner) =
             tokio::time::timeout(limit, exec.execute(&self.run_id, node_id, request)).await
         {
@@ -820,12 +899,21 @@ impl CallEnv {
     }
 
     /// Shape the executor's payload as the script's `AgentResult`.
-    fn agent_result(resp: NodeResponse) -> Value {
+    fn agent_result(resp: NodeResponse) -> Result<Value, NodeFailure> {
         let output = resp.output;
         let total = &output["total_usage"];
         let mut usage = Map::new();
         usage.insert("input_tokens".to_string(), total["input_tokens"].clone());
         usage.insert("output_tokens".to_string(), total["output_tokens"].clone());
+        if let Some(tokens) = total.get("total_tokens") {
+            usage.insert("total_tokens".to_string(), tokens.clone());
+        }
+        // Absent under `pii`; a zero count says nothing, so it stays off too.
+        for field in ["cache_read_tokens", "cache_write_tokens"] {
+            if let Some(count) = total.get(field).filter(|count| count.as_u64() != Some(0)) {
+                usage.insert(field.to_string(), count.clone());
+            }
+        }
         if let Some(cost) = output.get("cost_usd") {
             usage.insert("cost_usd".to_string(), cost.clone());
         }
@@ -839,8 +927,15 @@ impl CallEnv {
             output.get("state").cloned().unwrap_or_else(|| json!({})),
         );
         result.insert("usage".to_string(), Value::Object(usage));
+        if let Some(effort) = output.get("effort") {
+            result.insert("effort".to_string(), effort.clone());
+        }
         result.insert("finish_reason".to_string(), output["finish_reason"].clone());
-        Value::Object(result)
+        if let Some(transcript) = output.get("transcript") {
+            check_transcript(transcript)?;
+            result.insert("transcript".to_string(), transcript.clone());
+        }
+        Ok(Value::Object(result))
     }
 
     fn executor_failure(err: &NodeError) -> NodeFailure {
@@ -865,15 +960,20 @@ impl CallEnv {
     }
 }
 
-pub(super) fn usage_of(scope: Option<&BudgetScope>) -> CallUsage {
+/// The call's spend for its recording. A call under `pii` records no cache
+/// counts, though its scope can still hold those of a plain subagent.
+pub(super) fn usage_of(scope: Option<&BudgetScope>, pii: bool) -> CallUsage {
     let Some(scope) = scope else {
         return CallUsage::default();
     };
+    let cache = |count: u64| if pii { 0 } else { count };
     let cost = scope.cost_used_usd();
     CallUsage {
-        tokens: scope.tokens_used(),
+        total_tokens: scope.tokens_used(),
         input_tokens: scope.input_tokens_used(),
         output_tokens: scope.output_tokens_used(),
+        cache_read_tokens: cache(scope.cache_read_tokens_used()),
+        cache_write_tokens: cache(scope.cache_write_tokens_used()),
         cost_usd: (cost > 0.0).then_some(cost),
     }
 }
@@ -911,6 +1011,308 @@ fn portable_payload(payload: &Value) -> Value {
         }
     }
     payload
+}
+
+/// The `history` option as chat messages; `null` is an empty history. The
+/// error names the first bad message, never its content.
+fn parse_history(value: &Value) -> Result<Vec<OrnoChatMessage>, String> {
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(items) = value.as_array() else {
+        return Err("`history` must be an array of chat messages".to_string());
+    };
+    chat_messages(items)
+        .collect::<Result<_, _>>()
+        .map_err(|index| format!("`history[{index}]` is not a chat message"))
+}
+
+/// Each item parsed lazily as a chat message; `Err` is the item's index alone,
+/// since serde's text quotes the offending content.
+fn chat_messages(items: &[Value]) -> impl Iterator<Item = Result<OrnoChatMessage, usize>> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| OrnoChatMessage::deserialize(item).map_err(|_| index))
+}
+
+/// Runs before any privacy step, so neither a rewrite nor a refused input can
+/// mask a malformed `history` as `privacy_blocked`.
+fn check_history_shape(call: &HostCall) -> Result<(), NodeFailure> {
+    let Some(history) = call.payload.get("history") else {
+        return Ok(());
+    };
+    parse_history(history).map(drop).map_err(|error| {
+        tracing::debug!(node.id = %call.node_id(), "agent call has a malformed history");
+        NodeFailure::ExecutorError { error }
+    })
+}
+
+/// Rejects a `transcript` that is not a list of chat messages. The error never echoes
+/// serde's text, which quotes the offending content.
+fn check_transcript(value: &Value) -> Result<(), NodeFailure> {
+    let Some(items) = value.as_array() else {
+        return Err(NodeFailure::ExecutorError {
+            error:
+                "the agent executor returned a `transcript` that is not an array of chat messages"
+                    .to_string(),
+        });
+    };
+    chat_messages(items)
+        .try_for_each(|message| message.map(drop))
+        .map_err(|index| NodeFailure::ExecutorError {
+            error: format!("`transcript[{index}]` from the agent executor is not a chat message"),
+        })
+}
+
+/// Remove `key` from an object when it holds an array; any other value stays put.
+fn take_array(value: &mut Value, key: &str) -> Option<Vec<Value>> {
+    let map = value.as_object_mut()?;
+    if !map.get(key).is_some_and(Value::is_array) {
+        return None;
+    }
+    match map.remove(key) {
+        Some(Value::Array(items)) => Some(items),
+        _ => None,
+    }
+}
+
+/// `{field: [item]}`, so a field rule's list path reaches `item` at index 0.
+/// An array, not an index-keyed object: privacy scans object keys as text.
+fn in_slot(field: &str, item: Value) -> Value {
+    Value::Object(Map::from_iter([(
+        field.to_string(),
+        Value::Array(vec![item]),
+    )]))
+}
+
+/// The pointers a policy must not rewrite in the message at `at`.
+fn identity_pointers(at: &str, message: &Value) -> Vec<String> {
+    let calls = message
+        .get("calls")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let mut pointers = vec![format!("{at}/call_id")];
+    for k in 0..calls {
+        pointers.push(format!("{at}/calls/{k}/call_id"));
+        pointers.push(format!("{at}/calls/{k}/fn_name"));
+    }
+    pointers
+}
+
+/// The array index `serde_json` resolves `token` to; `-`, `01` and `+1` resolve to none.
+fn array_index(token: &str) -> Option<usize> {
+    let canonical = token.bytes().all(|byte| byte.is_ascii_digit())
+        && (token == "0" || !token.starts_with('0'));
+    canonical.then(|| token.parse().ok()).flatten()
+}
+
+/// The policy each message gets at slot 0: a rule on `/<field>/<i>/…` is
+/// rewritten to `/<field>/0/…` and applies to message `i` alone.
+struct SlotPolicies<'a> {
+    base: std::borrow::Cow<'a, ResolvedMiddleware>,
+    by_index: BTreeMap<usize, ResolvedMiddleware>,
+}
+
+impl<'a> SlotPolicies<'a> {
+    fn new(policy: &'a ResolvedMiddleware, field: &str) -> Self {
+        let prefix = format!("/{field}/");
+        let (listed, kept): (Vec<&FieldRule>, Vec<&FieldRule>) = policy
+            .pii
+            .iter()
+            .flat_map(|pii| &pii.fields)
+            .partition(|rule| rule.pointer.starts_with(&prefix));
+        if listed.is_empty() {
+            return Self {
+                base: std::borrow::Cow::Borrowed(policy),
+                by_index: BTreeMap::new(),
+            };
+        }
+        let mut rewritten = BTreeMap::<usize, Vec<FieldRule>>::new();
+        for rule in listed {
+            let rest = &rule.pointer[prefix.len()..];
+            let (token, tail) = rest.find('/').map_or((rest, ""), |at| rest.split_at(at));
+            // A token no array index resolves to matched nothing on the whole list either.
+            let Some(index) = array_index(token) else {
+                continue;
+            };
+            let mut rule = rule.clone();
+            rule.pointer = format!("{prefix}0{tail}");
+            rewritten.entry(index).or_default().push(rule);
+        }
+        let with_fields = |fields: Vec<FieldRule>| {
+            let mut scoped = policy.clone();
+            if let Some(pii) = scoped.pii.as_mut() {
+                pii.fields = fields;
+            }
+            scoped
+        };
+        let by_index = rewritten
+            .into_iter()
+            .map(|(index, rules)| {
+                (
+                    index,
+                    with_fields(kept.iter().copied().cloned().chain(rules).collect()),
+                )
+            })
+            .collect();
+        Self {
+            base: std::borrow::Cow::Owned(with_fields(kept.into_iter().cloned().collect())),
+            by_index,
+        }
+    }
+
+    fn at(&self, index: usize) -> &ResolvedMiddleware {
+        self.by_index.get(&index).unwrap_or(&self.base)
+    }
+}
+
+/// Protects chat messages one at a time, so the privacy size cap applies per message.
+struct MessageGuard<'a> {
+    redactor: &'a Redactor,
+    policy: &'a ResolvedMiddleware,
+    call: &'a HostCall,
+}
+
+impl MessageGuard<'_> {
+    /// The protected messages under `field`, or `None` when the policy blocks one of them.
+    fn protect(&self, field: &str, messages: Vec<Value>) -> Option<Vec<Value>> {
+        if self.policy.pii.is_none() && self.redactor.is_noop() {
+            return Some(messages);
+        }
+        let policies = SlotPolicies::new(self.policy, field);
+        let mut dropped = 0;
+        let mut staged = Vec::with_capacity(messages.len());
+        for (index, message) in messages.into_iter().enumerate() {
+            let (message, lost) = self.protect_one(field, index, message, policies.at(index))?;
+            dropped += lost;
+            staged.push(message);
+        }
+        if dropped > 0 {
+            tracing::info!(
+                node.id = %self.call.node_id(),
+                field,
+                dropped_parts = dropped,
+                "dropped reasoning the privacy policy would change"
+            );
+        }
+        Some(staged)
+    }
+
+    /// Message `index` under `policy`, with how many reasoning parts it lost.
+    fn protect_one(
+        &self,
+        field: &str,
+        index: usize,
+        mut message: Value,
+        policy: &ResolvedMiddleware,
+    ) -> Option<(Value, usize)> {
+        let mut dropped = 0;
+        let reasoning = take_array(&mut message, "reasoning").map(|parts| {
+            let total = parts.len();
+            let kept = self.kept_reasoning(field, parts, policy);
+            dropped = total - kept.len();
+            kept
+        });
+        let at = format!("/{field}/0");
+        let pointers = identity_pointers(&at, &message);
+        let protected = pointers.iter().map(String::as_str).collect::<Vec<_>>();
+        let boundary = Boundary::Structured {
+            protected: &protected,
+            is_valid: &|wrapper| {
+                wrapper
+                    .pointer(&at)
+                    .is_some_and(|message| OrnoChatMessage::deserialize(message).is_ok())
+            },
+        };
+        let mut wrapper = in_slot(field, message);
+        if !self.redactor.protect_json(&mut wrapper, policy, boundary) {
+            tracing::debug!(node.id = %self.call.node_id(), field, index, "privacy blocked a chat message");
+            return None;
+        }
+        let mut message = wrapper.pointer_mut(&at).map(Value::take)?;
+        if let (Some(kept), Some(map)) = (reasoning, message.as_object_mut())
+            && !kept.is_empty()
+        {
+            map.insert("reasoning".to_string(), Value::Array(kept));
+        }
+        Some((message, dropped))
+    }
+
+    /// PII rules see only readable reasoning; secrets are checked everywhere.
+    /// A changed text or signature drops all.
+    fn kept_reasoning(
+        &self,
+        field: &str,
+        parts: Vec<Value>,
+        policy: &ResolvedMiddleware,
+    ) -> Vec<Value> {
+        let mut kept = Vec::with_capacity(parts.len());
+        for (k, part) in parts.into_iter().enumerate() {
+            let mut redacted = part.clone();
+            self.redactor.redact_json(&mut redacted);
+            let unchanged = redacted == part
+                && (policy.pii.is_none()
+                    || readable_reasoning(&part)
+                        .is_none_or(|readable| self.unchanged_at(field, k, &readable, policy)));
+            if unchanged {
+                kept.push(part);
+            } else if matches!(part["type"].as_str(), Some("text" | "signature")) {
+                // A signature over altered thinking is invalid, and providers refuse unsigned thinking.
+                return Vec::new();
+            }
+        }
+        kept
+    }
+
+    /// Whether `policy` leaves `part` as is at `/<field>/0/reasoning/<k>`.
+    fn unchanged_at(
+        &self,
+        field: &str,
+        k: usize,
+        part: &Value,
+        policy: &ResolvedMiddleware,
+    ) -> bool {
+        let mut holder = vec![Value::Null; k];
+        holder.push(part.clone());
+        let mut wrapper = in_slot(field, json!({ "reasoning": holder }));
+        self.redactor
+            .protect_json(&mut wrapper, policy, Boundary::Content)
+            && wrapper.pointer(&format!("/{field}/0/reasoning/{k}")) == Some(part)
+    }
+}
+
+// Same denylist as `BLOCK_OPAQUE_KEYS` in `agent/loop_agent/turns.rs`.
+const REASONING_OPAQUE_KEYS: [&str; 7] = [
+    "type",
+    "id",
+    "index",
+    "format",
+    "signature",
+    "data",
+    "encrypted_content",
+];
+
+/// The part PII rules may scan: none for a signature or an opaque block, a block's
+/// readable entries in its own shape, any other part as is.
+fn readable_reasoning(part: &Value) -> Option<Value> {
+    match part["type"].as_str() {
+        Some("signature") => None,
+        Some("block") => {
+            let projection: Map<String, Value> = part["data"]
+                .as_object()?
+                .iter()
+                .filter(|(key, value)| {
+                    !REASONING_OPAQUE_KEYS.contains(&key.as_str())
+                        && !value.is_null()
+                        && value.as_str() != Some("")
+                })
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            (!projection.is_empty()).then(|| json!({ "type": "block", "data": projection }))
+        },
+        _ => Some(part.clone()),
+    }
 }
 
 fn timeout_of(payload: &Value) -> Option<Duration> {

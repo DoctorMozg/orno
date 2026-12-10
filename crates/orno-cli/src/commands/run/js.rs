@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -20,20 +20,20 @@ use orno_core::node::shell::ShellExecutor;
 use orno_core::node::worktree::WorktreeExecutor;
 use orno_core::pipeline::checks::check_endpoint;
 use orno_core::pipeline::{GitSpec, PipelineSpec, expand_agent_wildcards};
-use orno_core::sandbox::Bwrap;
 use orno_core::script::ScriptVm;
+use orno_core::tool::CallbackHub;
 use tokio::task::JoinSet;
 use tracing::instrument::WithSubscriber;
 
 use super::agent::{
-    BuildLoopAgentArgs, GitExecutors, assemble_builtin_tools, build_agent_executor, build_registry,
-    prepare_sandboxes,
+    BuildLoopAgentArgs, GitExecutors, ToolAssembly, assemble_builtin_tools, build_agent_executor,
+    build_registry, prepare_sandboxes,
 };
 use super::js_tape::{HeaderInputs, open_resume, start_recording};
 use super::sdk;
 use super::transport::build_transport;
 use super::{
-    ExcerptPolicy, RunClock, RunFlags, drain_mcp_servers, referenced_servers, runner_config,
+    ExcerptPolicy, McpLaunch, RunFlags, drain_mcp_servers, referenced_servers, runner_config,
     secrets, spawn_mcp_servers,
 };
 use crate::commands::{ShutdownSignals, progress::with_progress, script::load_script_deferred};
@@ -48,10 +48,21 @@ fn clock_now_ms() -> f64 {
     ms
 }
 
+/// Callback tools are host functions, so only an SDK session can serve them.
+pub(crate) fn refuse_callback_tools(spec: &PipelineSpec) -> Result<()> {
+    ensure!(
+        spec.callback_tools.is_empty(),
+        "`callback_tools` are served by the orno SDK (Python `orno.run(..., tools=...)` / \
+         npm `run(..., {{ tools }})`); `orno run` cannot call them"
+    );
+    Ok(())
+}
+
 pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
     let signals = ShutdownSignals::install();
     // Loading and plan() block on the VM thread; signals queue meanwhile.
     let loaded = tokio::task::block_in_place(|| load_script_deferred(path, &flags))?;
+    refuse_callback_tools(&loaded.spec)?;
     let spec = loaded
         .spec
         .resolve_secrets(&loaded.secrets)
@@ -69,6 +80,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         env: loaded.env,
         secrets: loaded.secrets,
         redactor,
+        callbacks: None,
     };
     run_prepared(
         signals,
@@ -84,21 +96,25 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
 
 pub async fn run_sdk() -> Result<()> {
     let mut signals = ShutdownSignals::install();
+    let (callbacks, callback_calls) = CallbackHub::new();
     let (session, request) = tokio::select! {
         biased;
         sig = signals.recv() => return Err(crate::commands::Interrupted(sig).into()),
-        result = sdk::Session::open() => result?,
+        result = sdk::Session::open(Arc::clone(&callbacks), callback_calls) => result?,
     };
     ensure!(
         request
             .secrets
-            .iter()
+            .keys()
             .all(|name| !request.env.contains_key(name)),
         "SDK pipeline secrets cannot also appear in env"
     );
-    let plan = PipelineSpec::from_plan_value(request.plan, &request.secrets)
+    let flags = request.run_flags()?;
+    // The SDK sends values, so the worker never reads secrets from its environment.
+    let secrets = request.secrets;
+    let declared: Vec<String> = secrets.keys().cloned().collect();
+    let plan = PipelineSpec::from_plan_value(request.plan, &declared)
         .context("validating the SDK pipeline plan")?;
-    let secrets = secrets::resolve_declared(&[], &request.secrets, &RunFlags::default())?.secrets;
     let spec = plan
         .resolve_secrets(&secrets)
         .context("resolving secrets of the SDK pipeline")?;
@@ -109,13 +125,7 @@ pub async fn run_sdk() -> Result<()> {
         env: request.env,
         secrets,
         redactor,
-    };
-    let defaults = RunnerConfig::default();
-    let flags = RunFlags {
-        max_output_bytes: defaults.max_output_bytes,
-        max_node_output_bytes: defaults.max_node_output_bytes,
-        max_parallel_calls: defaults.max_parallel_calls,
-        ..RunFlags::default()
+        callbacks: Some(callbacks),
     };
     run_prepared(signals, Runtime::Sdk(session), prepared, flags).await
 }
@@ -126,6 +136,8 @@ struct Prepared {
     env: BTreeMap<String, String>,
     secrets: BTreeMap<String, String>,
     redactor: Arc<Redactor>,
+    /// The SDK session's callback hub; `None` for `orno run`, which refuses callback tools.
+    callbacks: Option<Arc<CallbackHub>>,
 }
 
 enum Runtime<'a> {
@@ -149,6 +161,7 @@ async fn run_prepared(
         env,
         secrets,
         redactor,
+        callbacks,
     } = prepared;
     let (path, vm) = match &runtime {
         Runtime::File { path, vm } => (Some(*path), Some(*vm)),
@@ -253,10 +266,8 @@ async fn run_prepared(
     }
     // The run's wall clock starts before MCP startup, so a slow server
     // spends the run's `timeout_secs` rather than adding to it.
-    let run_clock = RunClock {
-        started: tokio::time::Instant::now(),
-        timeout_secs: spec.budget.timeout_secs,
-    };
+    let started_at = tokio::time::Instant::now();
+    let launch = McpLaunch::for_run(&spec, started_at);
     let servers = referenced_servers(&spec);
     let spawn = spawn_mcp_servers(
         &servers,
@@ -267,7 +278,7 @@ async fn run_prepared(
             redactor: &redactor,
             metadata_only: mcp_metadata_only,
         },
-        run_clock,
+        launch,
     );
     let disconnected = async {
         match &mut runtime {
@@ -290,8 +301,26 @@ async fn run_prepared(
 
     expand_agent_wildcards(&mut spec.agents, &server_tool_names);
 
-    let builtin_tools =
-        assemble_builtin_tools(&redactor, body_excerpt_max_bytes, mcp_tools, bwrap.clone());
+    // One executor for `ctx.cmd` and the `cmd.<name>` tools, so both share caps, sink and sandbox.
+    let shell = Arc::new(
+        ShellExecutor::with_config(
+            sink.clone(),
+            runner_config.max_node_output_bytes,
+            Arc::clone(&redactor),
+        )
+        .with_private_capture(spec.middleware.resolve(None).pii.is_some())
+        .with_sandbox(bwrap.clone()),
+    );
+    let builtin_tools = assemble_builtin_tools(ToolAssembly {
+        redactor: &redactor,
+        body_excerpt_max_bytes,
+        mcp_tools,
+        bwrap,
+        commands: &spec.commands,
+        shell: &shell,
+        callback_tools: &spec.callback_tools,
+        callbacks: callbacks.as_ref(),
+    })?;
     let runner = assemble_runner(
         BuildLoopAgentArgs {
             transport,
@@ -300,9 +329,12 @@ async fn run_prepared(
             sink: sink.clone(),
             redactor,
             body_excerpt_max_bytes,
+            run_deadline: Some(
+                (started_at + Duration::from_secs(spec.budget.timeout_secs)).into_std(),
+            ),
         },
         runner_config,
-        bwrap,
+        shell,
         git.clone(),
     )?;
 
@@ -316,7 +348,7 @@ async fn run_prepared(
             recorder: recorder.clone(),
             replay: resume,
         },
-        started_at: run_clock.started,
+        started_at,
     };
     // A signal that wins before the first poll leaves the runner without a
     // `RunStarted`, which the interrupt path then owes.
@@ -398,20 +430,11 @@ struct GitRun {
 fn assemble_runner(
     loop_args: BuildLoopAgentArgs<'_>,
     runner_config: RunnerConfig,
-    bwrap: Option<Arc<Bwrap>>,
+    shell: Arc<ShellExecutor>,
     git: Option<GitRun>,
 ) -> Result<ScriptRunner> {
     let sink = loop_args.sink.clone();
     let redactor = Arc::clone(&loop_args.redactor);
-    let shell = Arc::new(
-        ShellExecutor::with_config(
-            sink.clone(),
-            runner_config.max_node_output_bytes,
-            Arc::clone(&redactor),
-        )
-        .with_private_capture(loop_args.spec.middleware.resolve(None).pii.is_some())
-        .with_sandbox(bwrap),
-    );
     let git = git
         .map(
             |GitRun {

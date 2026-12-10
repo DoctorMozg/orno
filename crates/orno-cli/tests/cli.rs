@@ -1233,7 +1233,10 @@ fn run_emits_lifecycle_events() {
         .map(|e| e["seq"].as_u64().expect("seq"))
         .collect();
     assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
-    assert_eq!(events[0]["schema_version"], 7);
+    assert_eq!(
+        events[0]["schema_version"], 10,
+        "run_started is a schema 10 shape"
+    );
 }
 
 #[test]
@@ -1765,4 +1768,42 @@ fn second_signal_skips_graceful_drain() {
         elapsed < Duration::from_secs(3),
         "the second SIGINT must skip the MCP drain, but exit took {elapsed:?}",
     );
+}
+
+/// A plan whose agent may call `callback.lookup`, a tool only an SDK host can serve.
+fn callback_tools_spec() -> Value {
+    let mut user = agent("openai", &strict_policy());
+    user["allowed_tools"] = json!(["callback.lookup"]);
+    user["policy"]["max_tool_calls"] = json!(1);
+    json!({
+        "budget": budget(),
+        "agents": { "user": user },
+        "callback_tools": { "lookup": {
+            "description": "Look a user up by name.",
+            "input_schema": { "type": "object", "properties": { "q": { "type": "string" } } },
+            "effect": "read_only",
+        } },
+    })
+}
+
+#[test]
+fn run_refuses_callback_tools_naming_the_sdk() {
+    let (_dir, path) = write_script(&[], &callback_tools_spec(), "return 1;");
+    orno()
+        .args(["run", &path])
+        .assert()
+        .failure()
+        .stderr(contains("callback_tools"))
+        .stderr(contains("SDK"));
+}
+
+#[test]
+fn validate_refuses_callback_tools_naming_the_sdk() {
+    let (_dir, path) = write_script(&[], &callback_tools_spec(), "return 1;");
+    orno()
+        .args(["validate", &path])
+        .assert()
+        .failure()
+        .stderr(contains("callback_tools"))
+        .stderr(contains("SDK"));
 }

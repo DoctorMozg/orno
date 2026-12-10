@@ -16,13 +16,16 @@ use tokio::sync::mpsc;
 use tracing::{debug, instrument};
 
 use super::fs_util::{MAX_FILE_BYTES, open_nofollow, run_blocking};
-use super::path_guard::jail_path;
-use super::search_util::{PathMatcher, canonical_primary_root, walk_files};
+use super::path_guard::{Access, jail_path};
+use super::search_util::{
+    PathMatcher, Skipped, canonical_primary_root, count_ignored, push_skipped_line, walk_files,
+};
 use super::{ToolEffect, ToolHandler, ToolInvocation, protect_jail_diagnostic};
 use crate::error::ToolError;
 use crate::events::Redactor;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
+use crate::pipeline::SearchPolicy;
 
 const DEFAULT_MAX_RESULTS: u32 = 200;
 const HARD_MAX_RESULTS: u32 = 2000;
@@ -82,12 +85,16 @@ impl ToolHandler for GrepHandler {
             max_results,
         } = serde_json::from_value(args).map_err(|e| invalid_args(e.to_string()))?;
 
-        let regex = compile_regex(&pattern, case_insensitive.unwrap_or(false))?;
-        let matcher = glob
-            .as_deref()
-            .map(|g| PathMatcher::new("Grep", g, true))
-            .transpose()?;
-        let limit = effective_limit(max_results)?;
+        let query = Query {
+            regex: compile_regex(&pattern, case_insensitive.unwrap_or(false))?,
+            matcher: glob
+                .as_deref()
+                .map(|g| PathMatcher::new("Grep", g, true))
+                .transpose()?,
+            policy: inv.search,
+            limit: effective_limit(max_results)?,
+        };
+        let limit = query.limit;
 
         let pii = inv.pii_policy();
         let safe_error = |error| {
@@ -97,7 +104,7 @@ impl ToolHandler for GrepHandler {
                 error
             }
         };
-        let search_root = jail_path(inv.roots, path.as_deref().unwrap_or("."))
+        let search_root = jail_path(inv.roots, path.as_deref().unwrap_or("."), Access::Read)
             .await
             .map_err(safe_error)?;
         let primary_root =
@@ -115,18 +122,13 @@ impl ToolHandler for GrepHandler {
             debug!(search.root = %search_root.display(), search.limit = limit, "grep started");
             return run_blocking("Grep", move || {
                 let mut out = String::new();
-                let truncated = search(
-                    &regex,
-                    matcher.as_ref(),
-                    [&search_root, &primary_root],
-                    limit,
-                    |path, line, bytes| {
-                        let text = clip_line(String::from_utf8_lossy(bytes));
-                        let _ = writeln!(out, "{}:{line}:{text}", path.display());
-                        true
-                    },
-                );
-                Ok(finish_search(out, truncated, limit))
+                let truncated = query.search([&search_root, &primary_root], |path, line, bytes| {
+                    let text = clip_line(String::from_utf8_lossy(bytes));
+                    let _ = writeln!(out, "{}:{line}:{text}", path.display());
+                    true
+                });
+                let skipped = query.skipped(&search_root);
+                Ok(finish_search(out, truncated, skipped, limit))
             })
             .await;
         };
@@ -136,26 +138,21 @@ impl ToolHandler for GrepHandler {
         let (matches, mut received) = mpsc::channel(1);
         let scan = run_blocking("Grep", move || {
             // The shared walker and no-follow opener can log unchecked paths.
-            let truncated = tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
-                search(
-                    &regex,
-                    matcher.as_ref(),
-                    [&search_root, &primary_root],
-                    limit,
-                    |path, line, bytes| {
-                        let hit = match (path.to_str(), std::str::from_utf8(bytes)) {
-                            (Some(path), Ok(text)) => SearchHit::Text {
-                                path: path.to_owned(),
-                                line,
-                                text: text.to_owned(),
-                            },
-                            _ => SearchHit::UnsupportedEncoding,
-                        };
-                        matches.blocking_send(hit).is_ok()
-                    },
-                )
-            });
-            Ok(truncated)
+            tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                let truncated = query.search([&search_root, &primary_root], |path, line, bytes| {
+                    let hit = match (path.to_str(), std::str::from_utf8(bytes)) {
+                        (Some(path), Ok(text)) => SearchHit::Text {
+                            path: path.to_owned(),
+                            line,
+                            text: text.to_owned(),
+                        },
+                        _ => SearchHit::UnsupportedEncoding,
+                    };
+                    matches.blocking_send(hit).is_ok()
+                });
+                let skipped = query.skipped(&search_root);
+                Ok((truncated, skipped))
+            })
         });
         let render = async {
             let mut out = String::new();
@@ -176,8 +173,8 @@ impl ToolHandler for GrepHandler {
             }
             Ok(out)
         };
-        let (truncated, out) = tokio::try_join!(scan, render)?;
-        Ok(finish_search(out, truncated, limit))
+        let ((truncated, skipped), out) = tokio::try_join!(scan, render)?;
+        Ok(finish_search(out, truncated, skipped, limit))
     }
 }
 
@@ -227,39 +224,60 @@ fn protect_match(
     Ok(())
 }
 
-fn search(
-    regex: &Regex,
-    matcher: Option<&PathMatcher>,
-    [search_root, primary_root]: [&Path; 2],
+/// What one call searches for, applied to every file the walk visits.
+struct Query {
+    regex: Regex,
+    matcher: Option<PathMatcher>,
+    policy: SearchPolicy,
     limit: usize,
-    mut emit: impl FnMut(&Path, usize, &[u8]) -> bool,
-) -> bool {
-    let mut found = 0;
-
-    for file in walk_files(search_root) {
-        if matcher.is_some_and(|m| !m.is_match(search_root, &file)) {
-            continue;
-        }
-        let path = file.strip_prefix(primary_root).unwrap_or(&file);
-        let on_match = |line, bytes: &[u8]| {
-            // One match past the limit proves the output is truncated.
-            if found == limit {
-                return ControlFlow::Break(true);
-            }
-            if !emit(path, line, bytes) {
-                return ControlFlow::Break(false);
-            }
-            found += 1;
-            ControlFlow::Continue(())
-        };
-        if let ControlFlow::Break(truncated) = matching_lines(regex, &file, on_match) {
-            return truncated;
-        }
-    }
-    false
 }
 
-fn finish_search(mut out: String, truncated: bool, limit: usize) -> String {
+impl Query {
+    fn search(
+        &self,
+        [search_root, primary_root]: [&Path; 2],
+        mut emit: impl FnMut(&Path, usize, &[u8]) -> bool,
+    ) -> bool {
+        let mut found = 0;
+
+        for file in walk_files(search_root, self.policy) {
+            if !self.wants(search_root, &file) {
+                continue;
+            }
+            let path = file.strip_prefix(primary_root).unwrap_or(&file);
+            let on_match = |line, bytes: &[u8]| {
+                // One match past the limit proves the output is truncated.
+                if found == self.limit {
+                    return ControlFlow::Break(true);
+                }
+                if !emit(path, line, bytes) {
+                    return ControlFlow::Break(false);
+                }
+                found += 1;
+                ControlFlow::Continue(())
+            };
+            if let ControlFlow::Break(truncated) = matching_lines(&self.regex, &file, on_match) {
+                return truncated;
+            }
+        }
+        false
+    }
+
+    /// Ignored files the search would have scanned; content plays no part in the count.
+    fn skipped(&self, search_root: &Path) -> Skipped {
+        count_ignored(search_root, self.policy, |file| {
+            self.wants(search_root, file)
+        })
+    }
+
+    fn wants(&self, search_root: &Path, file: &Path) -> bool {
+        self.matcher
+            .as_ref()
+            .is_none_or(|m| m.is_match(search_root, file))
+    }
+}
+
+fn finish_search(mut out: String, truncated: bool, skipped: Skipped, limit: usize) -> String {
     if truncated {
         let _ = writeln!(
             out,
@@ -268,6 +286,7 @@ fn finish_search(mut out: String, truncated: bool, limit: usize) -> String {
     } else if out.is_empty() {
         out.push_str("No matches found.");
     }
+    push_skipped_line(&mut out, skipped);
     out
 }
 
@@ -352,8 +371,6 @@ fn clip_line(text: Cow<'_, str>) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use rstest::{fixture, rstest};
     use serde_json::json;
     use tempfile::TempDir;
@@ -361,14 +378,15 @@ mod tests {
     use super::*;
     use crate::error::RecoverableKind;
     use crate::middleware::MiddlewareConfig;
-    use crate::tool::search_util::fixtures::{roots_of, sample_tree};
+    use crate::pipeline::{Root, SearchPolicy};
+    use crate::tool::search_util::fixtures::{parent_ignore_tree, roots_of, sample_tree};
 
     #[fixture]
     fn tree() -> TempDir {
         sample_tree()
     }
 
-    async fn grep(roots: &[PathBuf], args: Value) -> Result<String, ToolError> {
+    async fn grep(roots: &[Root], args: Value) -> Result<String, ToolError> {
         GrepHandler
             .invoke(ToolInvocation::for_test_with_roots("call-1", roots), args)
             .await
@@ -393,7 +411,7 @@ mod tests {
             )
             .unwrap();
         }
-        let roots = [root.path().to_owned()];
+        let roots = [Root::rw(root.path())];
         let policy: MiddlewareConfig = serde_json::from_value(json!({"pii":{}})).unwrap();
         let policy = policy.resolve(None);
         let args = json!({"pattern": "needle"});
@@ -416,7 +434,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let other = TempDir::new().unwrap();
         let private = "missing-root@example.test";
-        let roots = [home.path().join(private), other.path().to_path_buf()];
+        let roots = [Root::rw(home.path().join(private)), Root::rw(other.path())];
         let policy: MiddlewareConfig = serde_json::from_value(json!({"pii":{}})).unwrap();
         let policy = policy.resolve(None);
         for middleware in [None, Some(&policy)] {
@@ -435,11 +453,11 @@ mod tests {
     #[rstest]
     #[case::case_sensitive_skips_ignored_hidden_binary(
         json!({"pattern": "needle"}),
-        "a.rs:2:let needle = 1;\n"
+        "a.rs:2:let needle = 1;\n(1 paths skipped by ignore rules)\n"
     )]
     #[case::case_insensitive(
         json!({"pattern": "needle", "case_insensitive": true}),
-        "a.rs:2:let needle = 1;\nsub/b.rs:1:Needle here\n"
+        "a.rs:2:let needle = 1;\nsub/b.rs:1:Needle here\n(1 paths skipped by ignore rules)\n"
     )]
     #[case::extension_glob_matches_any_depth(
         json!({"pattern": "(?i)needle|nothing", "glob": "*.txt"}),
@@ -457,7 +475,10 @@ mod tests {
         json!({"pattern": "main", "path": "a.rs"}),
         "a.rs:1:fn main() {}\n"
     )]
-    #[case::no_match(json!({"pattern": "zzz-absent"}), "No matches found.")]
+    #[case::no_match(
+        json!({"pattern": "zzz-absent"}),
+        "No matches found.\n(1 paths skipped by ignore rules)"
+    )]
     #[tokio::test]
     async fn searches_the_tree(tree: TempDir, #[case] args: Value, #[case] expected: &str) {
         let out = grep(&roots_of(&[&tree]), args).await.unwrap();
@@ -569,6 +590,11 @@ mod tests {
     #[case::bad_glob(json!({"pattern": "a", "glob": "[z-a"}), "invalid glob")]
     #[case::missing_pattern(json!({}), "pattern")]
     #[case::unknown_field(json!({"pattern": "a", "nope": 1}), "nope")]
+    #[case::hidden_is_not_a_model_argument(json!({"pattern": "a", "hidden": true}), "hidden")]
+    #[case::respect_ignore_is_not_a_model_argument(
+        json!({"pattern": "a", "respect_ignore": false}),
+        "respect_ignore"
+    )]
     #[tokio::test]
     async fn malformed_arguments_are_invalid_args(
         tree: TempDir,
@@ -631,7 +657,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(out, "a.rs:2:let needle = 1;\n");
+        assert_eq!(
+            out,
+            "a.rs:2:let needle = 1;\n(1 paths skipped by ignore rules)\n"
+        );
     }
 
     #[tokio::test]
@@ -668,7 +697,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(out, "a.rs:2:let needle = 1;\n");
+        assert_eq!(
+            out,
+            "a.rs:2:let needle = 1;\n(1 paths skipped by ignore rules)\n"
+        );
     }
 
     #[tokio::test]
@@ -693,6 +725,199 @@ mod tests {
             },
             other => panic!("expected Denied, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn read_only_root_is_searchable_by_absolute_path() {
+        let rw = sample_tree();
+        let ro = TempDir::new().unwrap();
+        std::fs::write(ro.path().join("lib.rs"), "needle in ro\n").unwrap();
+        let roots = [Root::rw(rw.path()), Root::ro(ro.path())];
+
+        let out = grep(
+            &roots,
+            json!({"pattern": "needle", "path": ro.path().to_str().unwrap()}),
+        )
+        .await
+        .expect("an ro root is searchable");
+
+        let shown = ro.path().canonicalize().unwrap().join("lib.rs");
+        assert_eq!(out, format!("{}:1:needle in ro\n", shown.display()));
+    }
+
+    async fn grep_with_policy(
+        roots: &[Root],
+        search: SearchPolicy,
+        args: Value,
+    ) -> Result<String, ToolError> {
+        let mut inv = ToolInvocation::for_test_with_roots("call-1", roots);
+        inv.search = search;
+        GrepHandler.invoke(inv, args).await
+    }
+
+    fn policy(hidden: bool, respect_ignore: bool) -> SearchPolicy {
+        SearchPolicy {
+            hidden,
+            respect_ignore,
+        }
+    }
+
+    const EVERY_HIT: &[&str] = &[
+        ".hidden/h.rs:1:needle hidden",
+        ".secret/s.rs:1:needle secret",
+        "build/out1.rs:1:needle build one",
+        "build/out2.rs:1:needle build two",
+        "ignored.rs:1:needle ignored",
+        "plain.rs:1:needle plain",
+    ];
+
+    #[rstest]
+    #[case::default_finds_parent_ignored_skips_hidden_and_in_tree_ignored(
+        policy(false, true),
+        &["plain.rs:1:needle plain", "(3 paths skipped by ignore rules)"]
+    )]
+    #[case::hidden_on_counts_the_hidden_ignored_file_too(
+        policy(true, true),
+        &[
+            ".hidden/h.rs:1:needle hidden",
+            "plain.rs:1:needle plain",
+            "(4 paths skipped by ignore rules)",
+        ]
+    )]
+    #[case::ignore_off_no_skipped_line(
+        policy(false, false),
+        &[
+            "build/out1.rs:1:needle build one",
+            "build/out2.rs:1:needle build two",
+            "ignored.rs:1:needle ignored",
+            "plain.rs:1:needle plain",
+        ]
+    )]
+    #[case::hidden_on_ignore_off_finds_everything(policy(true, false), EVERY_HIT)]
+    #[tokio::test]
+    async fn search_policy_controls_hidden_and_ignored_files(
+        #[values(".gitignore", ".ignore")] parent_ignore_file: &str,
+        #[case] search: SearchPolicy,
+        #[case] expected: &[&str],
+    ) {
+        let tree = parent_ignore_tree(parent_ignore_file);
+
+        let out = grep_with_policy(&tree.roots(), search, json!({"pattern": "needle"}))
+            .await
+            .unwrap();
+
+        assert_eq!(out.lines().collect::<Vec<_>>(), expected, "{out}");
+    }
+
+    #[rstest]
+    #[case::default_policy(
+        SearchPolicy::default(),
+        &["plain.rs:1:needle plain", "(3 paths skipped by ignore rules)"]
+    )]
+    #[case::hidden_on_ignore_off_has_no_skipped_line(policy(true, false), EVERY_HIT)]
+    #[tokio::test]
+    async fn private_search_applies_the_search_policy_and_skipped_line(
+        #[case] search: SearchPolicy,
+        #[case] expected: &[&str],
+    ) {
+        let tree = parent_ignore_tree(".gitignore");
+        let roots = tree.roots();
+        let middleware: MiddlewareConfig = serde_json::from_value(json!({"pii":{}})).unwrap();
+        let middleware = middleware.resolve(None);
+        let mut inv = ToolInvocation::for_test_with_roots("private-policy", &roots);
+        inv.middleware = Some(&middleware);
+        inv.search = search;
+
+        let out = GrepHandler
+            .invoke(inv, json!({"pattern": "needle"}))
+            .await
+            .unwrap();
+
+        assert_eq!(out.lines().collect::<Vec<_>>(), expected, "{out}");
+    }
+
+    // Exact strings: the footer ends with a newline only when the text before it did.
+    #[rstest]
+    #[case::footer_follows_the_last_hit(
+        json!({"pattern": "needle"}),
+        "plain.rs:1:needle plain\n(3 paths skipped by ignore rules)\n"
+    )]
+    #[case::content_is_not_part_of_the_count(
+        json!({"pattern": "zzz-absent"}),
+        "No matches found.\n(3 paths skipped by ignore rules)"
+    )]
+    #[case::count_only_paths_passing_the_glob(
+        json!({"pattern": "needle", "glob": "build/*"}),
+        "No matches found.\n(2 paths skipped by ignore rules)"
+    )]
+    #[case::no_line_when_no_ignored_path_passes_the_glob(
+        json!({"pattern": "needle", "glob": "*.txt"}),
+        "No matches found."
+    )]
+    #[case::no_line_when_nothing_matching_was_skipped(
+        json!({"pattern": "needle", "glob": "plain.rs"}),
+        "plain.rs:1:needle plain\n"
+    )]
+    #[tokio::test]
+    async fn skipped_count_line_counts_ignored_files_the_path_filter_would_search(
+        #[case] args: Value,
+        #[case] expected: &str,
+    ) {
+        let tree = parent_ignore_tree(".gitignore");
+
+        let out = grep_with_policy(&tree.roots(), SearchPolicy::default(), args)
+            .await
+            .unwrap();
+
+        assert_eq!(out, expected);
+    }
+
+    #[tokio::test]
+    async fn skipped_count_line_comes_after_the_truncation_note() {
+        let tree = parent_ignore_tree(".gitignore");
+        std::fs::write(tree.root.join("plain.rs"), "needle one\nneedle two\n").unwrap();
+
+        let out = grep_with_policy(
+            &tree.roots(),
+            SearchPolicy::default(),
+            json!({"pattern": "needle", "max_results": 1}),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            out,
+            "plain.rs:1:needle one\n\
+             [truncated: showing first 1 matches; narrow `pattern`, `path` or `glob`]\n\
+             (3 paths skipped by ignore rules)\n"
+        );
+    }
+
+    #[rstest]
+    #[case::ignore_off(policy(true, false))]
+    #[case::ignore_on(policy(true, true))]
+    #[tokio::test]
+    async fn git_directory_is_never_searched_even_with_hidden_on(#[case] search: SearchPolicy) {
+        let tmp = TempDir::new().unwrap();
+        for (rel, body) in [
+            (".git/config", "needle in git config\n"),
+            (".git/HEAD", "needle in head\n"),
+            (".hidden/h.rs", "needle hidden\n"),
+            ("a.rs", "let needle = 1;\n"),
+        ] {
+            let path = tmp.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+
+        let out = grep_with_policy(&roots_of(&[&tmp]), search, json!({"pattern": "needle"}))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            out,
+            ".hidden/h.rs:1:needle hidden\na.rs:1:let needle = 1;\n"
+        );
     }
 
     #[test]

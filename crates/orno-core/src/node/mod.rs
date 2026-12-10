@@ -16,15 +16,15 @@ pub use registry::NodeRegistry;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::BudgetScope;
 use crate::error::{NodeError, PipelineError};
-use crate::llm::{Effort, EndpointOverride};
-use crate::pipeline::schema::{AgentConfig, AgentPolicy, Price};
+use crate::llm::{Effort, EndpointOverride, OrnoChatMessage};
+use crate::pipeline::schema::{AgentConfig, AgentPolicy, Price, Root};
 use crate::sandbox::SandboxSpec;
 
 /// Input to a node. `#[non_exhaustive]` so the variant list can grow.
@@ -47,6 +47,9 @@ pub struct AgentNodeRequest {
     pub agent: String,
     /// First user message sent to the agent loop.
     pub initial_prompt: String,
+    /// Prior conversation the call continues; empty for a fresh one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<OrnoChatMessage>,
     /// System prompt. `None` when the agent config omits `system`.
     #[serde(default)]
     pub system: Option<String>,
@@ -79,6 +82,14 @@ pub struct AgentNodeRequest {
     /// Runtime handle, never serialized.
     #[serde(skip)]
     pub parent_budget: Option<Arc<BudgetScope>>,
+    /// End of this call's own timeout, set by the JS runner. Runtime-only, so
+    /// request hashes and tapes do not change.
+    #[serde(skip)]
+    pub deadline: Option<Instant>,
+    /// Worktree the call is bound to, set by [`Self::bind_workspace`]. Runtime-only, so
+    /// request hashes and tapes do not change.
+    #[serde(skip)]
+    pub workspace: Option<PathBuf>,
 }
 
 impl AgentNodeRequest {
@@ -96,6 +107,7 @@ impl AgentNodeRequest {
         Ok(Self {
             agent: name.to_string(),
             initial_prompt: prompt,
+            history: Vec::new(),
             system: cfg.system.clone(),
             provider: cfg.provider.clone(),
             model: cfg.model.clone(),
@@ -106,22 +118,33 @@ impl AgentNodeRequest {
             endpoint: cfg.endpoint()?,
             price: cfg.price,
             parent_budget,
+            deadline: None,
+            workspace: None,
         })
     }
 
-    /// Point the call at a worktree: it becomes the working root and, when
-    /// the agent has a sandbox, a writable mount. Any other roots stay.
-    /// Sandbox mounts under the old working root move to the same relative
-    /// path in the worktree, so the call cannot write the main checkout.
+    /// The same request continuing the conversation `history`.
+    #[must_use]
+    pub fn with_history(mut self, history: Vec<OrnoChatMessage>) -> Self {
+        self.history = history;
+        self
+    }
+
+    /// Point the call at a worktree: it becomes the working root, the
+    /// `workspace` its `cmd.*` tools start in and, when the agent has a
+    /// sandbox, a writable mount. Any other roots stay. Sandbox mounts under
+    /// the old working root move to the same relative path in the worktree,
+    /// so the call cannot write the main checkout.
     pub fn bind_workspace(&mut self, dir: &Path) {
+        self.workspace = Some(dir.to_path_buf());
         let old_root = if let Some(first) = self.policy.roots.first_mut() {
-            Some(std::mem::replace(first, dir.to_path_buf()))
+            Some(std::mem::replace(first, Root::rw(dir)))
         } else {
-            self.policy.roots.push(dir.to_path_buf());
+            self.policy.roots.push(Root::rw(dir));
             None
         };
         if let Some(sandbox) = self.policy.sandbox.as_mut() {
-            move_sandbox_into(sandbox, old_root.as_deref(), dir);
+            move_sandbox_into(sandbox, old_root.as_ref().map(Root::path), dir);
         }
     }
 }
@@ -261,5 +284,55 @@ pub trait NodeExecutor: Send + Sync {
             id: name.to_string(),
             source: "this executor has no workspaces".into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn agent_request() -> AgentNodeRequest {
+        let cfg: AgentConfig = serde_json::from_value(json!({
+            "model": "gpt-5",
+            "provider": "openai",
+            "policy": {
+                "max_iterations": 1,
+                "max_total_tokens": 1000,
+                "max_tool_calls": 0,
+                "max_subagent_depth": 0,
+                "allow_mutations": false,
+                "allow_network": false,
+                "max_parse_retries": 0,
+            },
+        }))
+        .expect("a minimal agent config deserializes");
+        AgentNodeRequest::for_call("coder", "go".into(), &cfg, None).expect("no secret headers")
+    }
+
+    #[test]
+    fn agent_request_for_call_is_not_bound_to_a_workspace() {
+        assert_eq!(agent_request().workspace, None);
+    }
+
+    #[test]
+    fn bind_workspace_records_the_worktree_on_the_agent_request() {
+        let mut request = agent_request();
+
+        request.bind_workspace(Path::new("/wt/a"));
+
+        assert_eq!(request.workspace, Some(PathBuf::from("/wt/a")));
+    }
+
+    // Request hashes and recordings are built from the serialized request.
+    #[test]
+    fn bound_workspace_stays_out_of_the_serialized_agent_request() {
+        let mut request = agent_request();
+
+        request.bind_workspace(Path::new("/wt/a"));
+
+        let value = serde_json::to_value(&request).expect("request serializes");
+        assert!(value.get("workspace").is_none(), "{value}");
     }
 }

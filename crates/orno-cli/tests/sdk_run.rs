@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 
 use serde_json::{Value, json};
@@ -23,13 +23,81 @@ fn read_past_events(stdout: &mut BufReader<ChildStdout>, events: &mut Vec<Value>
     }
 }
 
-fn sdk() -> std::process::Child {
-    Command::new(env!("CARGO_BIN_EXE_orno"))
-        .arg("sdk-run")
+fn sdk_command() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_orno"));
+    cmd.arg("sdk-run")
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::piped());
+    cmd
+}
+
+fn sdk() -> std::process::Child {
+    sdk_command().spawn().expect("launch Orno")
+}
+
+fn start_frame(plan: &Value, secrets: &Value) -> Value {
+    json!({"type": "start", "plan": plan, "env": {}, "secrets": secrets})
+}
+
+fn small_budget() -> Value {
+    json!({"budget": {"max_agent_calls": 1, "timeout_secs": 10}})
+}
+
+/// What a worker that refused `start` wrote before exiting: its frames and stderr.
+struct Refusal {
+    frames: Vec<Value>,
+    stderr: String,
+}
+
+/// Sends `start` to a fresh worker and expects it to exit without starting the
+/// callback. A worker that starts anyway is disconnected so the test fails fast.
+fn refused_start(start: &Value) -> Refusal {
+    let mut child = sdk_command()
+        .stderr(Stdio::piped())
         .spawn()
-        .expect("launch Orno")
+        .expect("launch Orno");
+    let mut stdin = child.stdin.take().expect("SDK stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
+    let mut stderr = child.stderr.take().expect("SDK stderr");
+    assert_eq!(read_message(&mut stdout)["type"], "ready");
+    send(&mut stdin, start);
+    let mut frames = Vec::new();
+    let mut line = String::new();
+    while stdout.read_line(&mut line).expect("read SDK stdout") > 0 {
+        let frame: Value = serde_json::from_str(&line).expect("SDK message");
+        line.clear();
+        let started = frame["type"] == "started";
+        frames.push(frame);
+        if started {
+            break;
+        }
+    }
+    drop(stdin);
+    for rest in stdout.lines() {
+        frames.push(serde_json::from_str(&rest.expect("read SDK stdout")).expect("SDK message"));
+    }
+    let mut text = String::new();
+    stderr.read_to_string(&mut text).expect("read SDK stderr");
+    let status = child.wait().expect("wait for Orno");
+    assert!(
+        frames.iter().all(|frame| frame["type"] != "started"),
+        "the worker started a run for {start}: {frames:?}"
+    );
+    assert!(!status.success(), "the worker accepted {start}");
+    Refusal {
+        frames,
+        stderr: text,
+    }
+}
+
+/// True when some stderr line names `option` together with the bare `value` token.
+fn names_option_and_value(stderr: &str, option: &str, value: &str) -> bool {
+    stderr.lines().any(|line| {
+        line.contains(option)
+            && line
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
+                .any(|token| token == value)
+    })
 }
 
 #[test]
@@ -50,7 +118,7 @@ fn drives_orno_from_callbacks_without_a_pipeline_file() {
                 "commands": {"git": {"argv": ["git", "--version"]}}
             },
             "env": {},
-            "secrets": []
+            "secrets": {}
         }),
     );
     assert_eq!(read_message(&mut stdout)["type"], "started");
@@ -101,7 +169,7 @@ fn budget_expires_while_the_external_callback_has_not_settled() {
             "type": "start",
             "plan": {"budget": {"max_agent_calls": 1, "timeout_secs": 1}},
             "env": {},
-            "secrets": []
+            "secrets": {}
         }),
     );
     assert_eq!(read_message(&mut stdout)["type"], "started");
@@ -127,7 +195,7 @@ fn refuses_an_invalid_plan_before_starting_the_callback() {
     assert_eq!(read_message(&mut stdout)["type"], "ready");
     send(
         &mut stdin,
-        &json!({"type": "start", "plan": {"spelling_error": true}, "env": {}, "secrets": []}),
+        &json!({"type": "start", "plan": {"spelling_error": true}, "env": {}, "secrets": {}}),
     );
     let mut trailing = String::new();
     assert_eq!(stdout.read_line(&mut trailing).expect("read SDK stdout"), 0);
@@ -165,7 +233,7 @@ fn closing_the_client_during_mcp_startup_stops_the_run() {
                 }}
             },
             "env": {},
-            "secrets": []
+            "secrets": {}
         }),
     );
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -186,4 +254,515 @@ fn closing_the_client_during_mcp_startup_stops_the_run() {
     child.kill().expect("stop unresponsive Orno");
     child.wait().expect("reap Orno");
     panic!("Orno kept waiting for the MCP server after the SDK disconnected");
+}
+
+#[test]
+fn ready_announces_the_worker_version_and_protocol() {
+    let mut child = sdk();
+    let stdin = child.stdin.take().expect("SDK stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
+
+    let ready = read_message(&mut stdout);
+
+    assert_eq!(ready["type"], "ready");
+    assert_eq!(ready["version"], env!("CARGO_PKG_VERSION"), "{ready}");
+    assert_eq!(ready["protocol"], 1, "{ready}");
+    drop(stdin);
+    child.wait().expect("wait for Orno");
+}
+
+#[test]
+fn an_out_of_range_run_option_is_refused_before_the_callback() {
+    let mut start = start_frame(&small_budget(), &json!({}));
+    start["max_parallel"] = json!(0);
+
+    let refusal = refused_start(&start);
+
+    assert!(
+        names_option_and_value(&refusal.stderr, "max_parallel", "0"),
+        "the error must name max_parallel and 0: {}",
+        refusal.stderr
+    );
+}
+
+#[test]
+fn a_failed_callback_reports_its_stack_tail_redacted() {
+    let canary = "sdk-stack-canary-5b2f";
+    let mut child = sdk();
+    let mut stdin = child.stdin.take().expect("SDK stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
+    assert_eq!(read_message(&mut stdout)["type"], "ready");
+    send(
+        &mut stdin,
+        &start_frame(&small_budget(), &json!({"API_TOKEN": canary})),
+    );
+    assert_eq!(read_message(&mut stdout)["type"], "started");
+
+    let stack = format!(
+        "Traceback (most recent call last):\n  File \"pipeline.py\", line 12, in explode\n    \
+         raise ValueError(token)\nValueError: bad input {canary}"
+    );
+    send(
+        &mut stdin,
+        &json!({"type": "fail", "message": "bad input", "error_type": "ValueError", "stack": stack}),
+    );
+    let mut events = Vec::new();
+    let finished = read_past_events(&mut stdout, &mut events);
+
+    assert_eq!(finished["type"], "finished");
+    assert_eq!(finished["ok"], false);
+    let run_finished = events.last().expect("run_finished event");
+    assert_eq!(run_finished["type"], "run_finished");
+    let error = &run_finished["error"];
+    assert_eq!(error["kind"], "exception", "{error}");
+    let tail = error["stack_tail"].as_str().expect("stack_tail");
+    assert!(tail.contains("in explode"), "{error}");
+    assert!(!tail.contains(canary), "{error}");
+    assert!(!finished.to_string().contains(canary), "{finished}");
+    drop(stdin);
+    child.wait().expect("wait for Orno");
+}
+
+#[cfg(unix)]
+#[test]
+fn secrets_arrive_by_value_and_stay_out_of_every_frame() {
+    let canary = "sdk-secret-by-value-6d1e";
+    let mut child = sdk_command()
+        .env_remove("API_TOKEN")
+        .spawn()
+        .expect("launch Orno");
+    let mut stdin = child.stdin.take().expect("SDK stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
+    assert_eq!(read_message(&mut stdout)["type"], "ready");
+    let plan = json!({
+        "budget": {"max_agent_calls": 1, "timeout_secs": 10},
+        "commands": {"measure": {
+            "argv": ["sh", "-c", "printf %s \"$API_TOKEN\" | wc -c"],
+            "env": {"API_TOKEN": {"$secret": "API_TOKEN"}}
+        }}
+    });
+    send(
+        &mut stdin,
+        &start_frame(&plan, &json!({"API_TOKEN": canary})),
+    );
+    assert_eq!(read_message(&mut stdout)["type"], "started");
+
+    send(
+        &mut stdin,
+        &json!({"type": "call", "id": 1, "kind": "cmd", "name": "measure", "payload": {"args": []}}),
+    );
+    let mut events = Vec::new();
+    let reply = read_past_events(&mut stdout, &mut events);
+    send(&mut stdin, &json!({"type": "finish", "output": canary}));
+    let finished = read_past_events(&mut stdout, &mut events);
+
+    assert_eq!(reply["ok"], true, "{reply}");
+    let measured = reply["value"]["stdout"].as_str().expect("command stdout");
+    assert_eq!(measured.trim(), canary.len().to_string(), "{reply}");
+    assert_eq!(finished["ok"], true, "{finished}");
+    for frame in events.iter().chain([&reply, &finished]) {
+        assert!(!frame.to_string().contains(canary), "{frame}");
+    }
+    drop(stdin);
+    assert!(child.wait().expect("wait for Orno").success());
+}
+
+#[test]
+fn malformed_secrets_are_refused_naming_the_name_never_the_value() {
+    // (secrets, env, text the error must contain, value that must never appear)
+    let cases = [
+        (
+            json!({"": "canary-empty-1"}),
+            json!({}),
+            "",
+            "canary-empty-1",
+        ),
+        (
+            json!({"API=TOKEN": "canary-equals-2"}),
+            json!({}),
+            "API=TOKEN",
+            "canary-equals-2",
+        ),
+        (
+            json!({"API_TOKEN": 271_828_182_845_u64}),
+            json!({}),
+            "API_TOKEN",
+            "271828182845",
+        ),
+        (
+            json!({"API_TOKEN": {"nested": "canary-object-3"}}),
+            json!({}),
+            "API_TOKEN",
+            "canary-object-3",
+        ),
+        (
+            json!({"API_TOKEN": "canary-in-env-4"}),
+            json!({"API_TOKEN": "plain"}),
+            "cannot also appear in env",
+            "canary-in-env-4",
+        ),
+    ];
+    for (secrets, env, named, value) in cases {
+        let mut start = start_frame(&small_budget(), &secrets);
+        start["env"] = env;
+
+        let refusal = refused_start(&start);
+
+        let stderr = &refusal.stderr;
+        if named.is_empty() {
+            assert!(
+                stderr.contains("empty") || stderr.contains("\"\""),
+                "an empty secret name must be reported as empty: {stderr}"
+            );
+        } else {
+            assert!(stderr.contains(named), "{secrets}: {stderr}");
+        }
+        assert!(
+            !stderr.contains(value),
+            "{secrets} leaked its value: {stderr}"
+        );
+        for frame in &refusal.frames {
+            assert!(!frame.to_string().contains(value), "{frame}");
+        }
+    }
+}
+
+#[test]
+fn a_secrets_list_or_string_is_refused() {
+    // 3.0 sends values, so the 2.x names list must not start a run.
+    for secrets in [json!(["API_TOKEN"]), json!("API_TOKEN")] {
+        refused_start(&start_frame(&small_budget(), &secrets));
+    }
+}
+
+#[cfg(not(feature = "test-transport"))]
+fn require_test_transport() {
+    panic!(
+        "this test needs the fake LLM transport: run with `--features test-transport` (or `--all-features`)"
+    );
+}
+
+#[cfg(feature = "test-transport")]
+fn require_test_transport() {}
+
+/// The `output_excerpt` of the one `Read` call an agent makes on a 6.8 KB file.
+fn read_excerpt(excerpt_bytes: Option<u64>) -> String {
+    require_test_transport();
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let big = dir.path().join("big.txt");
+    std::fs::write(&big, "0123456789abcdef\n".repeat(400)).expect("write big file");
+    let tape = dir.path().join("responses.json");
+    let replies = json!([
+        {"content": "", "finish_reason": "tool_calls", "tool_calls": [
+            {"call_id": "c1", "fn_name": "Read", "fn_arguments": {"path": big}}
+        ]},
+        {"content": "done", "finish_reason": "stop"}
+    ]);
+    std::fs::write(&tape, replies.to_string()).expect("write scripted replies");
+    let mut child = sdk_command()
+        .current_dir(dir.path())
+        .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+        .env("ORNO_TEST_SCRIPTED_TAPE", &tape)
+        .spawn()
+        .expect("launch Orno");
+    let mut stdin = child.stdin.take().expect("SDK stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
+    assert_eq!(read_message(&mut stdout)["type"], "ready");
+    let plan = json!({
+        "budget": {"max_agent_calls": 1, "timeout_secs": 20},
+        "agents": {"reader": {
+            "model": "m", "provider": "openai", "allowed_tools": ["Read"],
+            "policy": {"max_iterations": 2, "max_total_tokens": 100_000,
+                "max_tool_calls": 1, "max_subagent_depth": 0,
+                "allow_mutations": false, "allow_network": false,
+                "max_parse_retries": 0, "roots": [dir.path()]}
+        }}
+    });
+    let mut start = start_frame(&plan, &json!({}));
+    if let Some(bytes) = excerpt_bytes {
+        start["excerpt_bytes"] = json!(bytes);
+    }
+    send(&mut stdin, &start);
+    assert_eq!(read_message(&mut stdout)["type"], "started");
+    send(
+        &mut stdin,
+        &json!({"type": "call", "id": 1, "kind": "agent", "name": "reader",
+            "payload": {"prompt": "read big.txt"}}),
+    );
+    let mut events = Vec::new();
+    let reply = read_past_events(&mut stdout, &mut events);
+    assert_eq!(reply["ok"], true, "{reply}");
+    send(&mut stdin, &json!({"type": "finish"}));
+    read_past_events(&mut stdout, &mut events);
+    drop(stdin);
+    child.wait().expect("wait for Orno");
+    events
+        .iter()
+        .find(|event| event["type"] == "tool_call_recorded")
+        .and_then(|event| event["output_excerpt"].as_str())
+        .expect("the Read call was recorded")
+        .to_string()
+}
+
+#[test]
+fn excerpt_bytes_widens_the_recorded_tool_excerpt() {
+    let default = read_excerpt(None);
+    let widened = read_excerpt(Some(8192));
+
+    assert!(
+        default.len() < 2300,
+        "default cap is 2 KB: {}",
+        default.len()
+    );
+    assert!(
+        widened.len() > 2048,
+        "excerpt_bytes=8192: {}",
+        widened.len()
+    );
+    assert!(widened.len() <= 8192 + 64, "{}", widened.len());
+}
+
+/// How the test host answers the worker's `tool_call` frame.
+enum HostAnswer {
+    Result { ok: bool, content: Value },
+    Never,
+}
+
+/// What one agent call that uses `callback.lookup` put on the SDK session.
+struct CallbackRun {
+    tool_call: Value,
+    reply: Value,
+    finished: Value,
+    recorded_output: String,
+}
+
+/// Agent `helper` may call `callback.lookup`, optionally with its own `timeout_secs`.
+fn callback_plan(timeout_secs: Option<u64>) -> Value {
+    let mut lookup = json!({
+        "description": "Look a user up by name.",
+        "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}},
+        "effect": "read_only"
+    });
+    if let Some(secs) = timeout_secs {
+        lookup["timeout_secs"] = json!(secs);
+    }
+    json!({
+        "budget": {"max_agent_calls": 1, "timeout_secs": 30},
+        "agents": {"helper": {
+            "model": "m", "provider": "openai", "allowed_tools": ["callback.lookup"],
+            "policy": {"max_iterations": 2, "max_total_tokens": 100_000,
+                "max_tool_calls": 1, "max_subagent_depth": 0,
+                "allow_mutations": false, "allow_network": false,
+                "max_parse_retries": 0}
+        }},
+        "callback_tools": {"lookup": lookup}
+    })
+}
+
+/// A worker in `dir` whose agent `helper` already sent its `tool_call`; `events` holds what came before.
+struct PendingCallback {
+    child: std::process::Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    tool_call: Value,
+    events: Vec<Value>,
+}
+
+/// Starts a session on `callback_plan(timeout_secs)` and calls `helper`, which is scripted
+/// to call `callback.lookup` once and then answer `done`.
+fn pending_callback(dir: &std::path::Path, timeout_secs: Option<u64>) -> PendingCallback {
+    require_test_transport();
+    let tape = dir.join("responses.json");
+    let replies = json!([
+        {"content": "", "finish_reason": "tool_calls", "tool_calls": [
+            {"call_id": "c1", "fn_name": "callback_lookup", "fn_arguments": {"q": "ada"}}
+        ]},
+        {"content": "done", "finish_reason": "stop"}
+    ]);
+    std::fs::write(&tape, replies.to_string()).expect("write scripted replies");
+    let mut child = sdk_command()
+        .current_dir(dir)
+        .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+        .env("ORNO_TEST_SCRIPTED_TAPE", &tape)
+        .spawn()
+        .expect("launch Orno");
+    let mut stdin = child.stdin.take().expect("SDK stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
+    assert_eq!(read_message(&mut stdout)["type"], "ready");
+    let plan = callback_plan(timeout_secs);
+    send(&mut stdin, &start_frame(&plan, &json!({})));
+    let started = read_message(&mut stdout);
+    assert_eq!(started["type"], "started", "{started}");
+    send(
+        &mut stdin,
+        &json!({"type": "call", "id": 1, "kind": "agent", "name": "helper",
+            "payload": {"prompt": "who is ada?"}}),
+    );
+    let mut events = Vec::new();
+    let tool_call = read_past_events(&mut stdout, &mut events);
+    assert_eq!(tool_call["type"], "tool_call", "{tool_call}");
+    PendingCallback {
+        child,
+        stdin,
+        stdout,
+        tool_call,
+        events,
+    }
+}
+
+/// Drives agent `helper`, scripted to call `callback.lookup` once and then answer `done`,
+/// with the host answering the callback as `answer` says.
+fn run_callback_tool(timeout_secs: Option<u64>, answer: HostAnswer) -> CallbackRun {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let PendingCallback {
+        mut child,
+        mut stdin,
+        mut stdout,
+        tool_call,
+        mut events,
+    } = pending_callback(dir.path(), timeout_secs);
+    if let HostAnswer::Result { ok, content } = answer {
+        send(
+            &mut stdin,
+            &json!({"type": "tool_result", "id": tool_call["id"], "ok": ok, "content": content}),
+        );
+    }
+    let reply = read_past_events(&mut stdout, &mut events);
+    send(&mut stdin, &json!({"type": "finish"}));
+    let finished = read_past_events(&mut stdout, &mut events);
+    drop(stdin);
+    child.wait().expect("wait for Orno");
+    let recorded_output = events
+        .iter()
+        .find(|event| event["type"] == "tool_call_recorded")
+        .and_then(|event| event["output_excerpt"].as_str())
+        .expect("the callback call was recorded")
+        .to_string();
+    CallbackRun {
+        tool_call,
+        reply,
+        finished,
+        recorded_output,
+    }
+}
+
+#[test]
+fn callback_tool_call_goes_to_the_host_and_its_result_to_the_model() {
+    let run = run_callback_tool(
+        None,
+        HostAnswer::Result {
+            ok: true,
+            content: json!("ada: admin since 2019"),
+        },
+    );
+
+    let call = &run.tool_call;
+    assert!(call["id"].is_u64(), "{call}");
+    assert_eq!(call["tool"], "lookup", "{call}");
+    assert_eq!(call["args"], json!({"q": "ada"}), "{call}");
+    assert_eq!(call["agent_node_id"], "helper#1", "{call}");
+    assert_eq!(run.reply["type"], "reply", "{}", run.reply);
+    assert_eq!(run.reply["ok"], true, "{}", run.reply);
+    assert_eq!(run.reply["value"]["text"], "done", "{}", run.reply);
+    assert!(
+        run.recorded_output.contains("ada: admin since 2019"),
+        "{}",
+        run.recorded_output
+    );
+    assert_eq!(run.finished["ok"], true, "{}", run.finished);
+}
+
+#[test]
+fn callback_tool_failure_reaches_the_model_and_the_agent_finishes() {
+    let run = run_callback_tool(
+        None,
+        HostAnswer::Result {
+            ok: false,
+            content: json!("LookupError: no user named ada"),
+        },
+    );
+
+    assert_eq!(run.reply["ok"], true, "{}", run.reply);
+    assert_eq!(run.reply["value"]["text"], "done", "{}", run.reply);
+    assert!(
+        run.recorded_output.contains("no user named ada"),
+        "{}",
+        run.recorded_output
+    );
+    assert_eq!(run.finished["ok"], true, "{}", run.finished);
+}
+
+#[test]
+fn callback_tool_timeout_is_recoverable_and_the_agent_finishes() {
+    let started = std::time::Instant::now();
+    let run = run_callback_tool(Some(1), HostAnswer::Never);
+
+    assert_eq!(run.reply["ok"], true, "{}", run.reply);
+    assert_eq!(run.reply["value"]["text"], "done", "{}", run.reply);
+    let output = run.recorded_output.to_ascii_lowercase();
+    assert!(
+        output.contains("timed out") || output.contains("timeout"),
+        "{}",
+        run.recorded_output
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "the 1 s callback timeout, not the 30 s run budget, ended the wait"
+    );
+    assert_eq!(run.finished["ok"], true, "{}", run.finished);
+}
+
+#[test]
+fn callback_tool_pending_when_the_host_disconnects_ends_the_run() {
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let PendingCallback {
+        mut child,
+        stdin,
+        stdout,
+        mut events,
+        ..
+    } = pending_callback(dir.path(), None);
+    drop(stdin);
+    // Reads to EOF on its own thread, so a hung worker cannot block the test.
+    let rest = std::thread::spawn(move || {
+        stdout
+            .lines()
+            .map_while(Result::ok)
+            .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+            .collect::<Vec<_>>()
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try waiting for Orno") {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            child.kill().expect("stop the hung worker");
+            child.wait().expect("reap Orno");
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let frames = rest.join().expect("stdout reader thread");
+
+    let status = status.expect("the worker kept waiting for a host that disconnected");
+    assert!(
+        !status.success(),
+        "a run whose host vanished cannot succeed"
+    );
+    for frame in &frames {
+        if frame["type"] == "event" {
+            events.push(frame["event"]["event"].clone());
+        } else if frame["type"] == "finished" {
+            assert_eq!(frame["ok"], false, "{frame}");
+        }
+    }
+    for event in events
+        .iter()
+        .filter(|event| event["type"] == "run_finished")
+    {
+        assert_eq!(event["ok"], false, "{event}");
+    }
 }

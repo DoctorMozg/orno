@@ -60,7 +60,7 @@ Vocabulary you will see in the docs, in the codebase, and in event logs. Terms a
 
 **`output_schema`.** A JSON Schema on an agent for its final answer. The agent finishes through a synthetic `Respond` tool and the validated value comes back as `result.json`.
 
-**`AgentResult`.** What `await ctx.agent.<name>(...)` resolves with: `text`, `json`, `state`, `usage` and `finish_reason`.
+**`AgentResult`.** What `await ctx.agent.<name>(...)` resolves with: `text`, `json`, `state`, `usage`, `finish_reason` and `transcript`, the messages the call added. Pass `transcript` as `history` on the next call to continue the conversation.
 
 **`CmdResult`.** What `await ctx.cmd.<name>(...)` resolves with: `ok`, `exit_code`, `signal`, `timed_out`, `stdout` and `stderr`. A failing command still resolves, so read `ok` to see whether it succeeded.
 
@@ -76,7 +76,7 @@ Vocabulary you will see in the docs, in the codebase, and in event logs. Terms a
 
 **Subagent tool.** The synthetic tool exposed for delegating to a child agent. Reference form: `subagent.<agent-name>`. Argument shape: `{ prompt: string }`.
 
-**Effect class.** Declared category of side-effects a tool can produce. Builtins are classified statically (`Read` is local read-only, `Bash` is mutations plus network, etc.). MCP tools are classified opaquely as both mutating and networked because orno cannot introspect a remote server's per-tool semantics.
+**Effect class.** Declared category of side-effects a tool can produce. Builtins are classified statically (`Read` is local read-only, `Bash` is mutations plus network, etc.). MCP tools take the effect their server declares in `effect`, mutations plus network by default. orno relies on that declaration because it cannot introspect a remote server's per-tool semantics.
 
 **`SetState`.** Builtin tool that writes single-level keys on the call's own state. Gated by `policy.allow_context_writes`. The script reads them as `result.state`.
 

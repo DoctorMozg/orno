@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use orno_core::execution::RunnerConfig;
 
 pub use js::{run_script, run_sdk};
-use mcp::{ExcerptPolicy, RunClock, drain_mcp_servers, referenced_servers, spawn_mcp_servers};
+use mcp::{ExcerptPolicy, McpLaunch, drain_mcp_servers, referenced_servers, spawn_mcp_servers};
 
 impl From<crate::cli::EnvArgs> for RunFlags {
     /// Flags for `validate` / `plan`, which take only the env bindings.
@@ -56,6 +56,16 @@ pub struct RunFlags {
     pub resume: Option<PathBuf>,
     /// Render progress on stderr.
     pub progress: bool,
+}
+
+/// Checks a parallel-call limit against the range `--max-parallel` and the
+/// SDK `max_parallel` option share, so both refuse the same values.
+pub(crate) fn max_parallel_calls(value: u64) -> Result<usize, String> {
+    let max = u64::from(u32::MAX);
+    if !(1..=max).contains(&value) {
+        return Err(format!("must be from 1 to {max}, got {value}"));
+    }
+    usize::try_from(value).map_err(|_| format!("{value} does not fit this platform"))
 }
 
 fn runner_config(flags: &RunFlags) -> RunnerConfig {

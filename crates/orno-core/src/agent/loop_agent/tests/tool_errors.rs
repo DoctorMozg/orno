@@ -12,6 +12,7 @@ use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::error::{AgentError, RecoverableKind, ToolError};
 use crate::events::{InMemorySink, Redactor};
 use crate::llm::{OrnoChatMessage, ReasoningPart};
+use crate::pipeline::Root;
 use crate::tool::{ReadHandler, ToolEffect, ToolHandler, ToolInvocation};
 
 /// Handler whose every call fails with a freshly built error.
@@ -99,6 +100,7 @@ async fn recoverable_tool_error_is_fed_back_and_the_loop_continues(
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("recoverable error must not terminate");
 
     assert_eq!(out.content, "recovered");
@@ -127,6 +129,7 @@ async fn terminal_tool_error_ends_the_loop_with_tool_variant(
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("terminal tool error must end the loop");
 
     assert!(
@@ -145,12 +148,13 @@ async fn read_of_missing_file_returns_error_result_and_loop_reaches_final_answer
     let agent = agent_with(transport.clone(), vec![Arc::new(ReadHandler)]);
     let mut req = request();
     req.policy.max_iterations = 3;
-    req.policy.roots = vec![tmp.path().to_path_buf()];
+    req.policy.roots = vec![Root::rw(tmp.path())];
     req.allowed_tools = vec!["Read".into()];
 
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("a missing file is recoverable");
 
     assert_eq!(out.content, "no such file, moving on");
@@ -173,13 +177,14 @@ async fn read_over_the_output_cap_keeps_its_continuation_marker() {
     let agent = agent_with(transport.clone(), vec![Arc::new(ReadHandler)]);
     let mut req = request();
     req.policy.max_iterations = 3;
-    req.policy.roots = vec![tmp.path().to_path_buf()];
+    req.policy.roots = vec![Root::rw(tmp.path())];
     req.policy.max_tool_output_bytes = Some(1024);
     req.allowed_tools = vec!["Read".into()];
 
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("read succeeds");
 
     let fed_back = last_tool_result(&transport, 1);
@@ -199,12 +204,13 @@ async fn read_outside_the_jail_still_terminates() {
     let agent = agent_with(transport, vec![Arc::new(ReadHandler)]);
     let mut req = request();
     req.policy.max_iterations = 3;
-    req.policy.roots = vec![tmp.path().to_path_buf()];
+    req.policy.roots = vec![Root::rw(tmp.path())];
     req.allowed_tools = vec!["Read".into()];
 
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("jail violation must terminate");
 
     assert!(
@@ -243,6 +249,7 @@ async fn multi_call_turn_under_tight_history_cap_keeps_calls_paired_with_results
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("loop must finish under a tight cap");
 
     for (i, msgs) in transport.messages_seen().iter().enumerate().skip(1) {
@@ -289,6 +296,7 @@ async fn reasoning_returned_with_tool_calls_goes_back_with_them() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("loop finishes");
 
     let second = &transport.messages_seen()[1];

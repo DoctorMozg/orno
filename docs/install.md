@@ -15,10 +15,10 @@ Pipelines are JavaScript files, but you don't install Node to run them. The scri
 ## Install a release binary
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/DoctorMozg/orno/v2.3.0/install.sh | bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/DoctorMozg/orno/v3.0.0/install.sh | bash
 ```
 
-The script pulls `orno` from GitHub Releases into `${CARGO_HOME:-$HOME/.cargo}/bin`. Set `ORNO_INSTALL_DIR=/path/to/bin` to change the destination or `ORNO_VERSION=v2.3.0` to pin a version. Supported targets: `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (static, for any Linux distribution), `aarch64-apple-darwin`, and `x86_64-pc-windows-msvc` (via Git Bash). Releases before v2.3.0 ship only `x86_64-unknown-linux-gnu` for Linux, which the script picks for those versions.
+The script pulls `orno` from GitHub Releases into `${CARGO_HOME:-$HOME/.cargo}/bin`. Set `ORNO_INSTALL_DIR=/path/to/bin` to change the destination or `ORNO_VERSION=v3.0.0` to pin a version. Supported targets: `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (static, for any Linux distribution), `aarch64-apple-darwin`, and `x86_64-pc-windows-msvc` (via Git Bash). Releases before v2.3.0 ship only `x86_64-unknown-linux-gnu` for Linux, which the script picks for those versions.
 
 ## Install from crates.io
 
@@ -26,7 +26,7 @@ The script pulls `orno` from GitHub Releases into `${CARGO_HOME:-$HOME/.cargo}/b
 cargo install orno
 ```
 
-This builds the `orno` crate with Rust 1.95 or newer and puts the binary in `${CARGO_HOME:-$HOME/.cargo}/bin`. Use it on platforms without a release binary. Add `--version 2.3.0` to pin a version.
+This builds the `orno` crate with Rust 1.95 or newer and puts the binary in `${CARGO_HOME:-$HOME/.cargo}/bin`. Use it on platforms without a release binary. Add `--version 3.0.0` to pin a version.
 
 ## Install the Python or Node.js SDK
 

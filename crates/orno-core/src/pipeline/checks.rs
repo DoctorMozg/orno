@@ -1,9 +1,9 @@
 //! Semantic checks behind [`super::PipelineSpec::validate`]. Every function
 //! appends to a shared error list so one run reports every problem at once.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
-use std::path::Component;
+use std::path::{Component, Path, PathBuf};
 
 use crate::agent::loop_agent::wire_name;
 use crate::agent::output_schema::OutputSchema;
@@ -14,10 +14,11 @@ use crate::tool::net_guard::{is_blocked_ip, literal_ip};
 use crate::tool::{JAILED_BUILTINS, ToolEffect, builtin_effect};
 
 use super::schema::{
-    AgentConfig, AgentPolicy, MAX_RECOVERY_RETRIES, McpAuthConfig, McpServerConfig,
-    OnHistoryOverflow, OnIterationLimit,
+    AgentConfig, AgentPolicy, MAX_RECOVERY_RETRIES, McpAuthConfig, McpDefaults, McpServerConfig,
+    OnHistoryOverflow, OnIterationLimit, RetryPolicy, Root, RootMode,
 };
 use super::secret::SecretString;
+use super::spec::{CallbackToolSpec, CommandSpec, PipelineSpec};
 
 /// One error is reported as is, several as a numbered list.
 pub(crate) fn collect_errors(mut errors: Vec<String>) -> Result<(), PipelineError> {
@@ -235,12 +236,60 @@ pub(crate) fn validate_mcp_servers(
     }
 }
 
-pub(crate) fn validate_agents(
-    agents: &BTreeMap<String, AgentConfig>,
-    mcp_servers: &BTreeMap<String, McpServerConfig>,
+pub(crate) fn validate_mcp_defaults(defaults: &McpDefaults, errors: &mut Vec<String>) {
+    if defaults.call_timeout_secs == Some(0) {
+        errors.push("mcp_defaults: `call_timeout_secs` must be greater than zero".to_string());
+    }
+}
+
+/// `at` names the scope, `retry` for the plan or `agents.<name>.retry`.
+pub(crate) fn validate_retry(at: &str, retry: &RetryPolicy, errors: &mut Vec<String>) {
+    if !(1..=10).contains(&retry.max_attempts) {
+        errors.push(format!("{at}.max_attempts must be between 1 and 10"));
+    }
+    if retry.base_delay_ms == 0 {
+        errors.push(format!("{at}.base_delay_ms must be greater than zero"));
+    }
+    if retry.max_delay_ms < retry.base_delay_ms {
+        errors.push(format!(
+            "{at}.max_delay_ms must be at least base_delay_ms ({})",
+            retry.base_delay_ms
+        ));
+    }
+}
+
+/// `window` is the agent's effective context budget window, if any: a
+/// response that fills it leaves no room for the prompt.
+pub(crate) fn validate_output_cap(
+    name: &str,
+    policy: &AgentPolicy,
+    window: Option<u32>,
     errors: &mut Vec<String>,
 ) {
+    let Some(cap) = policy.max_output_tokens else {
+        return;
+    };
+    if cap == 0 {
+        errors.push(format!("agent `{name}`: max_output_tokens must be > 0"));
+    } else if let Some(window) = window
+        && cap >= window
+    {
+        errors.push(format!(
+            "agent `{name}`: max_output_tokens ({cap}) must be below the context budget's \
+             window_tokens ({window})"
+        ));
+    }
+}
+
+pub(crate) fn validate_agents(spec: &PipelineSpec, errors: &mut Vec<String>) {
+    let agents = &spec.agents;
     validate_cost_coverage(agents, errors);
+    let declared = Declared {
+        agents,
+        mcp_servers: &spec.mcp_servers,
+        commands: &spec.commands,
+        callback_tools: &spec.callback_tools,
+    };
     for (name, config) in agents {
         config.middleware.validate(
             &format!("agents.{name}.middleware"),
@@ -249,6 +298,7 @@ pub(crate) fn validate_agents(
         );
         validate_budgets(name, config, errors);
         validate_roots_have_no_parent_dir(name, config, errors);
+        validate_primary_root_is_rw(name, config, errors);
         validate_jailed_tools_have_roots(name, config, errors);
         validate_provider(name, config, errors);
         if config.effort.is_some() && has_legacy_effort_suffix(&config.provider, &config.model) {
@@ -257,14 +307,19 @@ pub(crate) fn validate_agents(
             ));
         }
         validate_bash_confinement(name, config, errors);
+        validate_bash_env(name, &config.policy, errors);
         validate_wire_name_collisions(name, config, errors);
         validate_output_schema(name, config, errors);
         validate_endpoint(name, config, errors);
         validate_cost(name, config, errors);
+        if let Some(retry) = &config.retry {
+            validate_retry(&format!("agents.{name}.retry"), retry, errors);
+        }
         for tool in &config.allowed_tools {
-            validate_tool(name, config, tool, (agents, mcp_servers), errors);
+            validate_tool(name, config, tool, &declared, errors);
         }
     }
+    validate_transitive_roots(agents, errors);
 }
 
 fn validate_budgets(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
@@ -336,6 +391,11 @@ fn validate_cost(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
             ("input_usd_per_mtok", Some(price.input_usd_per_mtok)),
             ("output_usd_per_mtok", Some(price.output_usd_per_mtok)),
             ("cache_read_usd_per_mtok", price.cache_read_usd_per_mtok),
+            ("cache_write_usd_per_mtok", price.cache_write_usd_per_mtok),
+            (
+                "cache_write_1h_usd_per_mtok",
+                price.cache_write_1h_usd_per_mtok,
+            ),
         ]
         .into_iter()
         .filter_map(|(field, value)| Some((field, value?)))
@@ -434,12 +494,24 @@ fn validate_jailed_tools_have_roots(name: &str, config: &AgentConfig, errors: &m
 
 fn validate_roots_have_no_parent_dir(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
     for root in &config.policy.roots {
-        if root.components().any(|c| c == Component::ParentDir) {
+        if root.path().components().any(|c| c == Component::ParentDir) {
             errors.push(format!(
                 "agent `{name}`: root `{}` contains `..`, which would escape the jail",
-                root.display()
+                root.path().display()
             ));
         }
+    }
+}
+
+// Relative paths and the Bash cwd resolve against `roots[0]`, so it must be writable.
+fn validate_primary_root_is_rw(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
+    if let Some(first) = config.policy.roots.first()
+        && first.mode() != RootMode::Rw
+    {
+        errors.push(format!(
+            "agent `{name}`: `roots[0]` (`{}`) must be an `rw` root; relative paths resolve against it",
+            first.path().display()
+        ));
     }
 }
 
@@ -454,6 +526,16 @@ fn validate_bash_confinement(name: &str, config: &AgentConfig, errors: &mut Vec<
             ));
         }
     }
+    let rw_roots: Vec<PathBuf> = policy
+        .roots
+        .iter()
+        .filter(|root| root.mode() == RootMode::Rw)
+        .map(|root| root.path().to_path_buf())
+        .collect();
+    let has_ro_root = rw_roots.len() < policy.roots.len();
+    if lists_bash && has_ro_root {
+        validate_ro_root_bash(name, policy, &rw_roots, errors);
+    }
     if policy.unconfined_shell || !lists_bash {
         return;
     }
@@ -464,7 +546,8 @@ fn validate_bash_confinement(name: &str, config: &AgentConfig, errors: &mut Vec<
     if !policy.allowed_domains.is_empty() && sandbox.is_none_or(|s| s.network) {
         uncovered.push("`allowed_domains`");
     }
-    if !policy.roots.is_empty() && sandbox.is_none_or(|s| !s.rw_within(&policy.roots)) {
+    // With an `ro` root the stricter check above already covers `roots`.
+    if !has_ro_root && !rw_roots.is_empty() && sandbox.is_none_or(|s| !s.rw_within(&rw_roots)) {
         uncovered.push("`roots`");
     }
     if uncovered.is_empty() {
@@ -487,6 +570,90 @@ fn validate_bash_confinement(name: &str, config: &AgentConfig, errors: &mut Vec<
     ));
 }
 
+// A shell writes wherever it can reach, so only a sandbox keeps an `ro` root
+// read-only; `unconfined_shell` cannot waive that.
+fn validate_ro_root_bash(
+    name: &str,
+    policy: &AgentPolicy,
+    rw_roots: &[PathBuf],
+    errors: &mut Vec<String>,
+) {
+    let Some(sandbox) = &policy.sandbox else {
+        errors.push(format!(
+            "agent `{name}` has an `ro` root and lists `Bash`, which needs a `sandbox` to keep \
+             that root read-only; `unconfined_shell` does not waive this"
+        ));
+        return;
+    };
+    for path in &sandbox.rw {
+        if !(path.is_absolute() && rw_roots.iter().any(|root| path.starts_with(root))) {
+            errors.push(format!(
+                "agent `{name}` sandbox: `rw` path `{}` must be absolute and inside an `rw` root, \
+                 because the agent has an `ro` root",
+                path.display()
+            ));
+        } else if let Some(ro) = overlapping_ro_root(path, &policy.roots) {
+            errors.push(format!(
+                "agent `{name}` sandbox: `rw` path `{}` overlaps `ro` root `{}`; \
+                 a writable mount there would reopen the root for writing",
+                path.display(),
+                ro.display()
+            ));
+        }
+    }
+}
+
+/// The first `ro` root that equals, contains, or lies under `path`.
+fn overlapping_ro_root<'a>(path: &Path, roots: &'a [Root]) -> Option<&'a Path> {
+    roots
+        .iter()
+        .filter(|root| root.mode() == RootMode::Ro)
+        .map(Root::path)
+        .find(|ro| path.starts_with(ro) || ro.starts_with(path))
+}
+
+/// `LD_*` / `DYLD_*` let a variable choose the code the dynamic loader injects.
+fn is_loader_variable(name: &str) -> bool {
+    name.starts_with("LD_") || name.starts_with("DYLD_")
+}
+
+// Messages name the variable but never its value, which may be a credential.
+fn validate_bash_env(name: &str, policy: &AgentPolicy, errors: &mut Vec<String>) {
+    let env = &policy.bash_env;
+    let names = env
+        .set
+        .keys()
+        .map(|key| ("set", key))
+        .chain(env.pass.iter().map(|key| ("pass", key)));
+    for (field, key) in names {
+        if key.is_empty() || key.contains(['=', '\0']) {
+            errors.push(format!(
+                "agent `{name}`: `bash_env.{field}` name `{}` is not a valid variable name",
+                key.escape_debug()
+            ));
+        } else if is_loader_variable(key) {
+            errors.push(format!(
+                "agent `{name}`: `bash_env.{field}` name `{key}` is a dynamic loader variable, \
+                 which could inject code into every program the shell starts"
+            ));
+        }
+    }
+    for (key, value) in &env.set {
+        if value.literal().is_some_and(|text| text.contains('\0')) {
+            errors.push(format!(
+                "agent `{name}`: `bash_env.set.{}` must not contain NUL bytes",
+                key.escape_debug()
+            ));
+        }
+    }
+    // Outside a sandbox, a replaced `PATH` decides which host binaries run.
+    if env.set.contains_key("PATH") && policy.sandbox.is_none() {
+        errors.push(format!(
+            "agent `{name}`: `bash_env.set` may set `PATH` only when the agent has a `sandbox`"
+        ));
+    }
+}
+
 // The model calls tools by wire name, so two names that share one
 // would make the dispatch target ambiguous at run time.
 fn validate_wire_name_collisions(name: &str, config: &AgentConfig, errors: &mut Vec<String>) {
@@ -505,16 +672,27 @@ fn validate_wire_name_collisions(name: &str, config: &AgentConfig, errors: &mut 
     }
 }
 
+/// What an `allowed_tools` entry may refer to.
+struct Declared<'a> {
+    agents: &'a BTreeMap<String, AgentConfig>,
+    mcp_servers: &'a BTreeMap<String, McpServerConfig>,
+    commands: &'a BTreeMap<String, CommandSpec>,
+    callback_tools: &'a BTreeMap<String, CallbackToolSpec>,
+}
+
 fn validate_tool(
     agent: &str,
     config: &AgentConfig,
     tool: &str,
-    (agents, mcp_servers): (
-        &BTreeMap<String, AgentConfig>,
-        &BTreeMap<String, McpServerConfig>,
-    ),
+    declared: &Declared<'_>,
     errors: &mut Vec<String>,
 ) {
+    let Declared {
+        agents,
+        mcp_servers,
+        commands,
+        callback_tools,
+    } = declared;
     if let Some(effect) = builtin_effect(tool) {
         check_effect(agent, tool, effect, &config.policy, errors);
     } else if let Some(child_name) = tool.strip_prefix("subagent.") {
@@ -526,32 +704,103 @@ fn validate_tool(
         }
     } else if tool.starts_with("mcp.") {
         match mcp_tool_parts(tool) {
-            Some((server, _)) => {
-                if mcp_servers.contains_key(server) {
-                    // The server runs out of process, so its effects are unknown
-                    // and gated like Bash.
-                    check_effect(
-                        agent,
-                        tool,
-                        ToolEffect::MutationsAndNetwork,
-                        &config.policy,
-                        errors,
-                    );
-                } else {
-                    errors.push(format!(
-                        "agent `{agent}` allowed_tools: `{tool}` references undeclared MCP server `{server}`"
-                    ));
-                }
+            Some((server, _)) => match mcp_servers.get(server) {
+                // The server runs out of process, so the author's declared
+                // effect is the only grant; it defaults to both gates, like Bash.
+                Some(cfg) => check_effect(
+                    agent,
+                    tool,
+                    ToolEffect::from(cfg.effect()),
+                    &config.policy,
+                    errors,
+                ),
+                None => errors.push(format!(
+                    "agent `{agent}` allowed_tools: `{tool}` references undeclared MCP server `{server}`"
+                )),
             },
             _ => errors.push(format!(
                 "agent `{agent}` allowed_tools: `{tool}` is not a valid mcp tool reference \
                  (expected `mcp.<server>.<tool>` or `mcp.<server>.*`)"
             )),
         }
+    } else if let Some(command) = tool.strip_prefix("cmd.") {
+        match commands.get(command).map(|cmd| cmd.tool.as_ref()) {
+            // Like an MCP server, the command runs out of process, so its
+            // declared effect is the grant.
+            Some(Some(cmd_tool)) => check_effect(
+                agent,
+                tool,
+                ToolEffect::from(cmd_tool.effect),
+                &config.policy,
+                errors,
+            ),
+            Some(None) => errors.push(format!(
+                "agent `{agent}` allowed_tools: `{tool}` needs a `tool` block on \
+                 `commands.{command}` to offer the command to agents"
+            )),
+            None => errors.push(format!(
+                "agent `{agent}` allowed_tools: `{tool}` references undeclared command `{command}`"
+            )),
+        }
+    } else if let Some(callback) = tool.strip_prefix("callback.") {
+        let spec = callback_tools.get(callback);
+        validate_callback_reference(agent, &config.policy, callback, spec, errors);
     } else {
         errors.push(format!(
-            "agent `{agent}` allowed_tools: `{tool}` is not a known builtin, subagent reference, or mcp tool"
+            "agent `{agent}` allowed_tools: `{tool}` is not a known builtin, subagent reference, \
+             mcp tool, command tool (`cmd.<name>`), or callback tool (`callback.<name>`)"
         ));
+    }
+}
+
+/// Callback tool names reach the SDK host and the provider's wire name `callback_<name>`,
+/// so they keep to the characters every provider accepts.
+pub(crate) fn validate_callback_tools(
+    tools: &BTreeMap<String, CallbackToolSpec>,
+    errors: &mut Vec<String>,
+) {
+    for (name, tool) in tools {
+        if name.is_empty() {
+            errors.push("callback_tools: a callback tool name must not be empty".to_string());
+        } else if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            errors.push(format!(
+                "callback_tools: `{name}` is not a valid callback tool name; \
+                 use only ASCII letters, digits, `_` and `-`"
+            ));
+        }
+        let at = format!("callback_tools.{name}");
+        if tool.description.trim().is_empty() {
+            errors.push(format!("{at}.description must not be empty"));
+        }
+        if !tool.input_schema.is_object() {
+            errors.push(format!("{at}.input_schema must be a JSON Schema object"));
+        } else if let Err(problem) = jsonschema::validator_for(&tool.input_schema) {
+            errors.push(format!("{at}.input_schema does not compile: {problem}"));
+        }
+        if tool.timeout_secs == Some(0) {
+            errors.push(format!("{at}.timeout_secs must be greater than zero"));
+        }
+    }
+}
+
+/// The host function runs outside orno, so its declared effect is the grant.
+fn validate_callback_reference(
+    agent: &str,
+    policy: &AgentPolicy,
+    callback: &str,
+    spec: Option<&CallbackToolSpec>,
+    errors: &mut Vec<String>,
+) {
+    let tool = format!("callback.{callback}");
+    match spec {
+        Some(spec) => check_effect(agent, &tool, ToolEffect::from(spec.effect), policy, errors),
+        None => errors.push(format!(
+            "agent `{agent}` allowed_tools: `{tool}` references undeclared callback tool \
+             `{callback}`; declare it under `callback_tools`"
+        )),
     }
 }
 
@@ -619,15 +868,8 @@ fn validate_compose_down(
     }
     // An unjailed parent does not constrain its children.
     if !pp.roots.is_empty() {
-        for child_root in &cp.roots {
-            if !pp.roots.iter().any(|root| child_root.starts_with(root)) {
-                errors.push(format!(
-                    "agent `{agent}` cannot delegate to `{child_name}`: subagent root `{}` \
-                     is not a subdirectory of any parent root",
-                    child_root.display(),
-                ));
-            }
-        }
+        let delegation = format!("agent `{agent}` cannot delegate to `{child_name}`");
+        validate_child_roots(&delegation, &pp.roots, child, errors);
     }
     // Entering the child spends one unit of the parent's recursion budget.
     if cp.max_subagent_depth.saturating_add(1) > pp.max_subagent_depth {
@@ -636,6 +878,119 @@ fn validate_compose_down(
              (max_subagent_depth={}); child must be at most parent - 1",
             pp.max_subagent_depth, cp.max_subagent_depth,
         ));
+    }
+}
+
+/// Holds `child` to one delegating agent's `roots`: it may write only where that agent
+/// may, read wherever it may, and run Bash beside an `ro` root only when sandboxed.
+fn validate_child_roots(
+    delegation: &str,
+    roots: &[Root],
+    child: &AgentConfig,
+    errors: &mut Vec<String>,
+) {
+    for child_root in &child.policy.roots {
+        let path = child_root.path();
+        match child_root.mode() {
+            RootMode::Rw => {
+                if !roots
+                    .iter()
+                    .any(|root| root.mode() == RootMode::Rw && path.starts_with(root.path()))
+                {
+                    errors.push(format!(
+                        "{delegation}: subagent `rw` root `{}` is not a subdirectory of any \
+                         parent `rw` root",
+                        path.display(),
+                    ));
+                } else if let Some(ro) = overlapping_ro_root(path, roots) {
+                    errors.push(format!(
+                        "{delegation}: subagent `rw` root `{}` overlaps parent `ro` root `{}`",
+                        path.display(),
+                        ro.display(),
+                    ));
+                }
+            },
+            RootMode::Ro => {
+                if !roots.iter().any(|root| path.starts_with(root.path())) {
+                    errors.push(format!(
+                        "{delegation}: subagent root `{}` is not a subdirectory of any parent root",
+                        path.display(),
+                    ));
+                }
+            },
+        }
+    }
+    validate_child_shell(delegation, roots, child, errors);
+}
+
+/// The child's own Bash rules only see its own roots, so its shell must be sandboxed
+/// within them or it could write into the delegating agent's `ro` root.
+fn validate_child_shell(
+    delegation: &str,
+    roots: &[Root],
+    child: &AgentConfig,
+    errors: &mut Vec<String>,
+) {
+    let cp = &child.policy;
+    if let Some(ro) = roots.iter().find(|root| root.mode() == RootMode::Ro)
+        && child.allowed_tools.iter().any(|tool| tool == "Bash")
+    {
+        let gap = if cp.roots.is_empty() {
+            Some("declares no `roots`")
+        } else if cp.sandbox.is_none() {
+            Some("has no `sandbox`")
+        } else if cp.unconfined_shell {
+            Some("sets `unconfined_shell`")
+        } else {
+            None
+        };
+        if let Some(gap) = gap {
+            errors.push(format!(
+                "{delegation}: the child lists `Bash` but {gap}, so its shell could write into \
+                 the delegating agent's `ro` root `{}`; give the child `roots` and a `sandbox` \
+                 without `unconfined_shell`",
+                ro.path().display(),
+            ));
+        }
+    }
+}
+
+/// Holds every descendant to each rooted ancestor's roots, not just its direct parent's,
+/// since a root-less or `rw`-only middle agent says nothing about the ancestor's `ro` roots.
+fn validate_transitive_roots(agents: &BTreeMap<String, AgentConfig>, errors: &mut Vec<String>) {
+    for (ancestor, config) in agents.iter().filter(|(_, c)| !c.policy.roots.is_empty()) {
+        // Breadth-first, so a direct child (already checked by compose-down) is seen first
+        // and each descendant is reported once, on its shortest chain; `seen` also ends cycles.
+        let mut seen = BTreeSet::from([ancestor.as_str()]);
+        let mut queue = VecDeque::from([(config, Vec::<&str>::new())]);
+        while let Some((delegator, through)) = queue.pop_front() {
+            let children = delegator
+                .allowed_tools
+                .iter()
+                .filter_map(|tool| tool.strip_prefix("subagent."));
+            for child_name in children {
+                let Some(child) = agents.get(child_name) else {
+                    continue;
+                };
+                if !seen.insert(child_name) {
+                    continue;
+                }
+                if !through.is_empty() {
+                    let via = through
+                        .iter()
+                        .map(|name| format!("`{name}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let delegation = format!(
+                        "agent `{ancestor}` cannot delegate (through {via}) to `{child_name}`"
+                    );
+                    validate_child_roots(&delegation, &config.policy.roots, child, errors);
+                }
+                let mut next = through.clone();
+                next.push(child_name);
+                queue.push_back((child, next));
+            }
+        }
     }
 }
 
@@ -667,8 +1022,226 @@ pub fn warnings(agents: &BTreeMap<String, AgentConfig>) -> Vec<String> {
         .map(|(name, _)| {
             format!(
                 "agent `{name}` lists MCP tools but declares `roots`/`allowed_domains`; \
-                 MCP servers run out of process and only URLs in their arguments are gated"
+                 MCP servers run out of process; only URLs in the arguments of tools whose server effect includes network are gated"
             )
         });
     unused_domains.chain(unscoped_mcp).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use crate::pipeline::PipelineSpec;
+
+    fn agent(tools: &[&str], policy_patch: &Value) -> Value {
+        let mut policy = json!({
+            "max_iterations": 3, "max_total_tokens": 1000, "max_tool_calls": 5,
+            "max_subagent_depth": 0, "allow_mutations": true, "allow_network": true,
+            "max_parse_retries": 0
+        });
+        for (key, value) in policy_patch.as_object().expect("patch is an object") {
+            policy[key] = value.clone();
+        }
+        json!({ "model": "m", "provider": "openai", "allowed_tools": tools, "policy": policy })
+    }
+
+    fn pipeline(child_tools: &[&str], child_patch: &Value) -> Value {
+        let parent = agent(
+            &["subagent.child"],
+            &json!({
+                "max_subagent_depth": 1,
+                "roots": ro_vendor_roots(),
+            }),
+        );
+        json!({
+            "budget": { "max_agent_calls": 2, "timeout_secs": 60 },
+            "agents": { "parent": parent, "child": agent(child_tools, child_patch) },
+        })
+    }
+
+    fn sandbox() -> Value {
+        json!({ "rw": ["/w/src"], "network": false })
+    }
+
+    #[rstest::rstest]
+    #[case::bash_with_no_roots(&["Bash"], json!({ "unconfined_shell": true }), Some("declares no `roots`"))]
+    #[case::bash_with_no_sandbox(
+        &["Bash"],
+        json!({ "roots": ["/w/src"], "unconfined_shell": true }),
+        Some("has no `sandbox`")
+    )]
+    #[case::bash_with_unconfined_shell(
+        &["Bash"],
+        json!({ "roots": ["/w/src"], "sandbox": sandbox(), "unconfined_shell": true }),
+        Some("sets `unconfined_shell`")
+    )]
+    #[case::bash_sandboxed_in_its_roots(
+        &["Bash"],
+        json!({ "roots": ["/w/src"], "sandbox": sandbox() }),
+        None
+    )]
+    #[case::read_only_with_no_roots(&[], json!({}), None)]
+    fn checks_bash_child_of_a_parent_with_an_ro_root(
+        #[case] child_tools: &[&str],
+        #[case] child_patch: Value,
+        #[case] rejected_for: Option<&str>,
+    ) {
+        let got = PipelineSpec::from_plan_value(pipeline(child_tools, &child_patch), &[]);
+
+        match (got, rejected_for) {
+            (Ok(_), None) => {},
+            (Err(err), Some(gap)) => {
+                let err = err.to_string();
+                assert!(
+                    err.contains("agent `parent` cannot delegate to `child`")
+                        && err.contains(gap)
+                        && err.contains("`/w/vendor`"),
+                    "{err}"
+                );
+            },
+            (got, want) => panic!("expected rejection for {want:?}, got {got:?}"),
+        }
+    }
+
+    fn ro_vendor_roots() -> Value {
+        json!(["/w", { "path": "/w/vendor", "mode": "ro" }])
+    }
+
+    // `parent` -> `mid` (with `mid_roots`) -> `leaf`.
+    fn chain(
+        parent_roots: &Value,
+        mid_roots: &Value,
+        leaf_tools: &[&str],
+        leaf_patch: &Value,
+    ) -> Value {
+        json!({
+            "budget": { "max_agent_calls": 3, "timeout_secs": 60 },
+            "agents": {
+                "parent": agent(
+                    &["subagent.mid"],
+                    &json!({ "max_subagent_depth": 2, "roots": parent_roots }),
+                ),
+                "mid": agent(
+                    &["subagent.leaf"],
+                    &json!({ "max_subagent_depth": 1, "roots": mid_roots }),
+                ),
+                "leaf": agent(leaf_tools, leaf_patch),
+            },
+        })
+    }
+
+    fn assert_rejected_naming(
+        got: Result<PipelineSpec, crate::error::PipelineError>,
+        needles: Option<&[&str]>,
+    ) {
+        match (got, needles) {
+            (Ok(_), None) => {},
+            (Err(err), Some(needles)) => {
+                let err = err.to_string();
+                assert!(
+                    needles.iter().all(|needle| err.contains(needle)),
+                    "{needles:?} in {err}"
+                );
+            },
+            (got, needles) => panic!("expected rejection naming {needles:?}, got {got:?}"),
+        }
+    }
+
+    const PARENT_LEAF_VENDOR: Option<&[&str]> = Some(&["`parent`", "`leaf`", "/w/vendor"]);
+
+    // `mid` declares no roots, so `leaf` answers to `parent`, its nearest jailing ancestor.
+    #[rstest::rstest]
+    #[case::rw_leaf_root_on_the_ro_root(
+        ro_vendor_roots(),
+        &["Write"],
+        json!({ "roots": ["/w/vendor"] }),
+        PARENT_LEAF_VENDOR
+    )]
+    #[case::unconfined_bash_leaf_without_roots(
+        ro_vendor_roots(),
+        &["Bash"],
+        json!({ "unconfined_shell": true }),
+        PARENT_LEAF_VENDOR
+    )]
+    #[case::web_only_leaf_without_roots(ro_vendor_roots(), &["WebFetch"], json!({}), None)]
+    #[case::rw_leaf_root_in_an_all_rw_chain(
+        json!(["/w"]),
+        &["Write"],
+        json!({ "roots": ["/w/src"] }),
+        None
+    )]
+    #[case::unconfined_bash_leaf_in_an_all_rw_chain(
+        json!(["/w"]),
+        &["Bash"],
+        json!({ "unconfined_shell": true }),
+        None
+    )]
+    fn checks_a_grandchild_against_its_nearest_jailing_ancestor(
+        #[case] parent_roots: Value,
+        #[case] leaf_tools: &[&str],
+        #[case] leaf_patch: Value,
+        #[case] rejected_naming: Option<&[&str]>,
+    ) {
+        let plan = chain(&parent_roots, &json!([]), leaf_tools, &leaf_patch);
+
+        assert_rejected_naming(PipelineSpec::from_plan_value(plan, &[]), rejected_naming);
+    }
+
+    // `mid` has its own rw-only root `/w/src`; `leaf` must satisfy both `mid` and `parent`.
+    #[rstest::rstest]
+    #[case::rw_leaf_root_inside_the_mid_root(&["Write"], json!({ "roots": ["/w/src/x"] }), None)]
+    #[case::rw_leaf_root_outside_the_mid_root(
+        &["Write"],
+        json!({ "roots": ["/w/other"] }),
+        Some(&["`mid`", "`leaf`", "/w/other"][..])
+    )]
+    #[case::unconfined_bash_leaf_without_roots(
+        &["Bash"],
+        json!({ "unconfined_shell": true }),
+        PARENT_LEAF_VENDOR
+    )]
+    fn checks_a_grandchild_against_every_jailing_ancestor(
+        #[case] leaf_tools: &[&str],
+        #[case] leaf_patch: Value,
+        #[case] rejected_naming: Option<&[&str]>,
+    ) {
+        let plan = chain(
+            &ro_vendor_roots(),
+            &json!(["/w/src"]),
+            leaf_tools,
+            &leaf_patch,
+        );
+
+        assert_rejected_naming(PipelineSpec::from_plan_value(plan, &[]), rejected_naming);
+    }
+
+    // Depth strictly decreases along every edge, so the depth rule rejects any
+    // cycle; validation must still return rather than walk the cycle forever.
+    #[test]
+    fn checks_cyclic_delegation_below_an_ro_root_is_rejected_by_the_depth_rule() {
+        let plan = json!({
+            "budget": { "max_agent_calls": 3, "timeout_secs": 60 },
+            "agents": {
+                "parent": agent(
+                    &["subagent.a"],
+                    &json!({ "max_subagent_depth": 2, "roots": ro_vendor_roots() }),
+                ),
+                "a": agent(&["subagent.b"], &json!({ "max_subagent_depth": 1 })),
+                "b": agent(&["subagent.a"], &json!({})),
+            },
+        });
+
+        let err = PipelineSpec::from_plan_value(plan, &[])
+            .expect_err("a cycle cannot pass the depth rule")
+            .to_string();
+
+        assert!(
+            err.contains(
+                "agent `b` (max_subagent_depth=0) cannot delegate to `a` (max_subagent_depth=1); \
+                 child must be at most parent - 1"
+            ),
+            "{err}"
+        );
+    }
 }

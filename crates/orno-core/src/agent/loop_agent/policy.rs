@@ -8,13 +8,15 @@ use serde_json::Value;
 use crate::error::{AgentError, RecoverableKind, ToolError};
 use crate::events::redactor::Keep;
 use crate::events::{Event, ToolDenialCode};
-use crate::llm::OrnoChatToolCall;
+use crate::llm::{ImagePart, OrnoChatToolCall};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::pipeline::{AgentPolicy, DenialRecovery};
 use crate::tool::mcp_handler::{check_json_cap, check_rendered_json};
 use crate::tool::net_guard::{DomainRules, DomainVerdict, is_blocked_ip, literal_ip};
-use crate::tool::{JAILED_BUILTINS, ToolEffect, ToolHandler, ToolInvocation, WebFetchHandler};
+use crate::tool::{
+    JAILED_BUILTINS, ToolEffect, ToolHandler, ToolInvocation, ToolOutput, WebFetchHandler,
+};
 
 use super::{LoopAgent, SUBAGENT_PREFIX};
 
@@ -23,6 +25,15 @@ use super::{LoopAgent, SUBAGENT_PREFIX};
 /// is denied rather than ignored.
 const URL_KEYS: [&str; 5] = ["url", "endpoint", "uri", "target", "link"];
 const TOOL_ERROR_PREFIX: &str = "error: ";
+
+// Per-call MiB bounds after Anthropic's 5 MB of base64 per image on Bedrock (10 MB on the Claude
+// API), stricter above 20 images per request; history re-sends images, so requests can exceed them.
+/// Largest base64 payload, in bytes, one tool-returned image may carry.
+pub(super) const MAX_TOOL_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Most images one tool call may return.
+pub(super) const MAX_TOOL_IMAGES: usize = 20;
+/// Largest sum of base64 bytes over all images one tool call may return.
+pub(super) const MAX_TOOL_IMAGES_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 
 /// Every http(s) URL in a tool call's arguments, at any nesting depth,
 /// so a tool that hides its destination under an unexpected key or
@@ -75,6 +86,22 @@ pub(super) struct Denial<'a> {
 pub(super) struct ToolFeedback {
     pub(super) call: OrnoChatToolCall,
     pub(super) content: String,
+    /// Only a handler's own output carries images; loop-written feedback has none.
+    pub(super) images: Vec<ImagePart>,
+    /// Set when the call was refused and `content` is the denial fed back.
+    pub(super) denial: Option<ToolDenialCode>,
+}
+
+impl ToolFeedback {
+    /// Feedback the loop writes itself, with no images and no policy denial.
+    pub(super) fn from_loop(call: OrnoChatToolCall, content: String) -> Self {
+        Self {
+            call,
+            content,
+            images: Vec::new(),
+            denial: None,
+        }
+    }
 }
 
 fn protected_arguments(handler: &dyn ToolHandler, args: &Value) -> Vec<String> {
@@ -88,6 +115,12 @@ fn protected_arguments(handler: &dyn ToolHandler, args: &Value) -> Vec<String> {
         _ => &[],
     };
     let mut pointers = fields.iter().map(ToString::to_string).collect::<Vec<_>>();
+    // Each `cmd.*` argv entry is executable input, like Bash's `command`: never substitute one.
+    if name.starts_with("cmd.")
+        && let Some(items) = args.get("args").and_then(Value::as_array)
+    {
+        pointers.extend((0..items.len()).map(|index| format!("/args/{index}")));
+    }
     let network = handler.effect().requires_network() && !name.starts_with(SUBAGENT_PREFIX);
     let remote_paths = name.starts_with("mcp.");
     if network || remote_paths {
@@ -174,7 +207,62 @@ fn effect_denial(effect: ToolEffect, policy: &AgentPolicy) -> Option<&'static st
     }
 }
 
+/// Why `tool`'s images cannot reach the model, or `None` when all of them may.
+/// The reason names counts and indexes only, never image data.
+fn image_refusal(tool: &str, images: &[ImagePart]) -> Option<String> {
+    let count = images.len();
+    if count > MAX_TOOL_IMAGES {
+        tracing::warn!(tool.name = %tool, image.count = count, image.max_count = MAX_TOOL_IMAGES, "tool returned too many images");
+        return Some(format!(
+            "tool `{tool}` returned {count} images; at most {MAX_TOOL_IMAGES} are allowed per call"
+        ));
+    }
+    let total: usize = images.iter().map(ImagePart::byte_len).sum();
+    if total > MAX_TOOL_IMAGES_TOTAL_BYTES {
+        tracing::warn!(tool.name = %tool, image.total_bytes = total, image.max_total_bytes = MAX_TOOL_IMAGES_TOTAL_BYTES, "tool returned too many image bytes");
+        return Some(format!(
+            "tool `{tool}` returned images of {total} bytes in total; \
+             at most {MAX_TOOL_IMAGES_TOTAL_BYTES} base64 bytes are allowed per call"
+        ));
+    }
+    images.iter().enumerate().find_map(|(index, image)| {
+        if let Err(reason) = image.validate() {
+            tracing::warn!(tool.name = %tool, image.index = index, "tool returned an invalid image");
+            return Some(format!(
+                "tool `{tool}` returned an invalid image at index {index}: {reason}"
+            ));
+        }
+        let len = image.byte_len();
+        (len > MAX_TOOL_IMAGE_BYTES).then(|| {
+            tracing::warn!(tool.name = %tool, image.index = index, image.bytes = len, image.max_bytes = MAX_TOOL_IMAGE_BYTES, "tool returned an oversized image");
+            format!(
+                "tool `{tool}` returned an image at index {index} of {len} bytes; \
+                 at most {MAX_TOOL_IMAGE_BYTES} base64 bytes are allowed"
+            )
+        })
+    })
+}
+
 impl LoopAgent {
+    /// One refused image, too many, or too many bytes fails the whole call as a recoverable error,
+    /// so a partial image set never reaches the model.
+    fn validate_images(
+        &self,
+        call: &ToolCall<'_>,
+        output: ToolOutput,
+    ) -> Result<ToolOutput, AgentError> {
+        let tool = call.handler.name();
+        let Some(message) = image_refusal(tool, &output.images) else {
+            return Ok(output);
+        };
+        let err = ToolError::Recoverable {
+            name: tool.to_owned(),
+            kind: RecoverableKind::InvalidData,
+            message,
+        };
+        self.recoverable_feedback(call, &err).map(ToolOutput::from)
+    }
+
     fn recoverable_feedback(
         &self,
         call: &ToolCall<'_>,
@@ -467,18 +555,19 @@ impl LoopAgent {
         Ok(())
     }
 
+    /// The tool's output, or the denial text with its code when the policy gate refused the call.
     async fn check_policy_and_invoke(
         &self,
         call: &ToolCall<'_>,
         inv: ToolInvocation<'_>,
         args: &mut Value,
-    ) -> Result<String, AgentError> {
+    ) -> Result<(ToolOutput, Option<ToolDenialCode>), AgentError> {
         let name = call.handler.name();
         if let Some(reason) = effect_denial(call.handler.effect(), call.policy) {
             self.protect_denied_arguments(call.middleware, args);
-            return Ok(self
-                .deny(&inv, name, ToolDenialCode::EffectDisallowed, reason)
-                .await);
+            let code = ToolDenialCode::EffectDisallowed;
+            let denied = self.deny(&inv, name, code, reason).await;
+            return Ok((denied.into(), Some(code)));
         }
         if name == "WebFetch"
             && let Some(url) = args.get("url").and_then(Value::as_str)
@@ -495,28 +584,32 @@ impl LoopAgent {
             } else {
                 &safe
             };
-            return Ok(self.deny(&inv, name, code, reason).await);
+            return Ok((self.deny(&inv, name, code, reason).await.into(), Some(code)));
         }
 
         let ids = (inv.run_id, inv.node_id);
-        match call
+        let output = match call
             .handler
-            .invoke_bounded(inv, args.clone(), call.model_cap)
+            .invoke_output(inv, args.clone(), call.model_cap)
             .await
         {
-            Ok(output) => Ok(output),
+            Ok(output) => self.validate_images(call, output),
             Err(ToolError::PrivacyBlocked { decision }) => {
                 Err(AgentError::PrivacyBlocked { decision })
             },
-            Err(err) if err.is_recoverable() => self.recoverable_feedback(call, &err),
+            Err(err) if err.is_recoverable() => {
+                self.recoverable_feedback(call, &err).map(ToolOutput::from)
+            },
             Err(ToolError::Denied { code, reason }) => {
-                self.handler_denial(call, ids, code, &reason).await
+                let denied = self.handler_denial(call, ids, code, &reason).await?;
+                return Ok((denied.into(), Some(code)));
             },
             Err(source) => Err(AgentError::Tool {
                 name: call.tool_call.fn_name.clone(),
                 source,
             }),
-        }
+        };
+        output.map(|output| (output, None))
     }
 
     /// A denial the handler raised. It ends the call unless `on_tool_denied`
@@ -560,8 +653,8 @@ impl LoopAgent {
     ) -> Result<ToolFeedback, AgentError> {
         let mut recorded = call.tool_call.clone();
         let args = &mut recorded.fn_arguments;
-        let content = match self.check_policy_and_invoke(call, inv, args).await {
-            Ok(content) => content,
+        let (output, denial) = match self.check_policy_and_invoke(call, inv, args).await {
+            Ok(checked) => checked,
             Err(AgentError::Tool {
                 name,
                 source: ToolError::InvalidArgs { message, .. },
@@ -577,14 +670,19 @@ impl LoopAgent {
                 }
                 *parse_retries_used += 1;
                 self.protect_denied_arguments(call.middleware, args);
-                format!("tool args invalid: {error}")
+                (
+                    ToolOutput::from(format!("tool args invalid: {error}")),
+                    None,
+                )
             },
             Err(e) => return Err(e),
         };
         self.config.redactor.redact_json(args);
         Ok(ToolFeedback {
             call: recorded,
-            content,
+            content: output.text,
+            images: output.images,
+            denial,
         })
     }
 }

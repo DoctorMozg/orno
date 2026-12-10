@@ -1,6 +1,7 @@
 //! `OAuth` client credentials for http MCP servers, end to end through
 //! `RmcpClient`: a fake identity provider and a fake streamable-HTTP MCP
 //! endpoint share one loopback wiremock server.
+#![cfg(feature = "mcp-auth")]
 
 use std::collections::BTreeMap;
 use std::error::Error as _;
@@ -10,7 +11,7 @@ use std::time::Duration;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use orno_core::events::Redactor;
 use orno_core::mcp::{McpClient, RmcpClient};
-use orno_core::pipeline::schema::{JwtAlgorithm, McpAuthConfig, McpHttpConfig};
+use orno_core::pipeline::schema::{DeclaredEffect, JwtAlgorithm, McpAuthConfig, McpHttpConfig};
 use orno_core::{McpAuthFailure, McpError};
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -235,8 +236,9 @@ fn client(url: String, auth: McpAuthConfig) -> RmcpClient {
         headers: BTreeMap::new(),
         call_timeout_secs: None,
         startup_timeout_secs: Some(10),
+        effect: DeclaredEffect::default(),
     };
-    RmcpClient::new_http("oauth-server".to_string(), &cfg).expect("client builds")
+    RmcpClient::new_http("oauth-server".to_string(), &cfg, None).expect("client builds")
 }
 
 fn secret_auth(secret: &str) -> McpAuthConfig {

@@ -51,7 +51,7 @@ async fn run_with(
     let transport = Arc::new(RecordingScriptedTransport::new(script));
     let sink = Arc::new(InMemorySink::new());
     let agent = agent_with_tools(transport.clone(), sink.clone(), Vec::new());
-    let result = agent.run("run_test", "n", req).await;
+    let result = agent.run("run_test", "n", req).await.result;
     (result, transport, sink)
 }
 
@@ -122,11 +122,11 @@ async fn plain_text_finish_gets_one_corrective_message_then_fixed() {
     let seen = transport.messages_seen();
     let second = &seen[1];
     assert!(
-        matches!(&second[0], OrnoChatMessage::Assistant { content } if content == "here is my answer"),
+        matches!(&second[0], OrnoChatMessage::Assistant { content, .. } if content == "here is my answer"),
         "{second:?}",
     );
     assert!(
-        matches!(&second[1], OrnoChatMessage::User { content } if content.contains("Respond")),
+        matches!(&second[1], OrnoChatMessage::User { content, .. } if content.contains("Respond")),
         "{second:?}",
     );
 }
@@ -181,17 +181,14 @@ async fn max_output_corrections_sets_the_cap(#[case] corrections: u8) {
 
 fn empty_reply() -> LlmResponse {
     LlmResponse {
-        content: String::new(),
         finish_reason: Some("length".to_string()),
-        reported_usage: None,
         usage: Some(Usage {
-            prompt_tokens: 40,
-            completion_tokens: 900,
+            input_tokens: 40,
+            output_tokens: 900,
             total_tokens: 940,
-            cache_read_tokens: None,
+            ..Default::default()
         }),
-        tool_calls: Vec::new(),
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     }
 }
 
@@ -205,7 +202,7 @@ async fn empty_reply_is_charged_and_corrected_like_plain_text() {
     assert_eq!(out.total_tokens, 940, "the empty reply was billed");
     let second = &transport.messages_seen()[1];
     assert!(
-        matches!(&second[..], [OrnoChatMessage::User { content }] if content.contains("Respond")),
+        matches!(&second[..], [OrnoChatMessage::User { content, .. }] if content.contains("Respond")),
         "only the reminder follows an empty reply: {second:?}",
     );
 }
@@ -333,6 +330,7 @@ fn child_config() -> AgentConfig {
         base_url: None,
         headers: std::collections::BTreeMap::new(),
         price: None,
+        retry: None,
         middleware: crate::middleware::MiddlewareConfig::default(),
         policy: {
             let mut p = request().policy;
@@ -378,6 +376,7 @@ async fn subagent_with_schema_hands_the_parent_the_json_string() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("the parent finishes after the child answers");
 
     assert_eq!(out.json, None, "the parent declared no schema");
@@ -414,7 +413,7 @@ async fn run_with_echo(
     let transport = Arc::new(RecordingScriptedTransport::new(script));
     let tool: Arc<dyn ToolHandler> = Arc::new(EchoTool::new(ToolEffect::ReadOnly, "echoed"));
     let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), vec![tool]);
-    (agent.run("run_test", "n", req).await, transport)
+    (agent.run("run_test", "n", req).await.result, transport)
 }
 
 #[tokio::test]
@@ -476,7 +475,7 @@ async fn without_a_schema_every_call_runs_until_the_budget_fails() {
     let transport = Arc::new(RecordingScriptedTransport::new(script));
     let tool: Arc<dyn ToolHandler> = Arc::new(EchoTool::new(ToolEffect::ReadOnly, "echoed"));
     let agent = agent_with_tools(transport, Arc::new(InMemorySink::new()), vec![tool]);
-    let result = agent.run("run_test", "n", req).await;
+    let result = agent.run("run_test", "n", req).await.result;
 
     assert!(
         matches!(
@@ -525,7 +524,7 @@ async fn run_tree(
     req.policy.max_tool_calls = parent_tool_calls;
     req.policy.max_subagent_depth = 1;
     req.allowed_tools = vec!["subagent.child".into()];
-    (agent.run("run_test", "n", req).await, transport)
+    (agent.run("run_test", "n", req).await.result, transport)
 }
 
 fn call_child() -> LlmResponse {

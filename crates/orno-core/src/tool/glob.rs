@@ -1,6 +1,7 @@
 //! `Glob` tool — list files matching a glob. Read-only effect.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -9,8 +10,10 @@ use serde_json::Value;
 use tracing::{debug, instrument};
 
 use super::fs_util::run_blocking;
-use super::path_guard::jail_path;
-use super::search_util::{PathMatcher, canonical_primary_root, display_path, walk_files};
+use super::path_guard::{Access, jail_path};
+use super::search_util::{
+    PathMatcher, canonical_primary_root, count_ignored, display_path, push_skipped_line, walk_files,
+};
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::ToolError;
 
@@ -61,17 +64,22 @@ impl ToolHandler for GlobHandler {
             })?;
 
         let matcher = PathMatcher::new("Glob", &pattern, false)?;
-        let search_root = jail_path(inv.roots, path.as_deref().unwrap_or(".")).await?;
+        let search_root =
+            jail_path(inv.roots, path.as_deref().unwrap_or("."), Access::Read).await?;
         let primary_root = canonical_primary_root("Glob", inv.roots)?;
+        let policy = inv.search;
         debug!(search.root = %search_root.display(), "glob started");
 
         run_blocking("Glob", move || {
-            let mut paths: Vec<String> = walk_files(&search_root)
-                .filter(|file| matcher.is_match(&search_root, file))
+            let listed = |file: &Path| matcher.is_match(&search_root, file);
+            let mut paths: Vec<String> = walk_files(&search_root, policy)
+                .filter(|file| listed(file))
                 .map(|file| display_path(&file, &primary_root))
                 .collect();
             paths.sort_unstable();
-            Ok(render(paths))
+            let mut out = render(paths);
+            push_skipped_line(&mut out, count_ignored(&search_root, policy, listed));
+            Ok(out)
         })
         .await
     }
@@ -95,28 +103,30 @@ fn render(mut paths: Vec<String>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use rstest::{fixture, rstest};
     use serde_json::json;
     use tempfile::TempDir;
 
     use super::*;
-    use crate::tool::search_util::fixtures::{roots_of, sample_tree};
+    use crate::pipeline::{Root, SearchPolicy};
+    use crate::tool::search_util::fixtures::{parent_ignore_tree, roots_of, sample_tree};
 
     #[fixture]
     fn tree() -> TempDir {
         sample_tree()
     }
 
-    async fn glob(roots: &[PathBuf], args: Value) -> Result<String, ToolError> {
+    async fn glob(roots: &[Root], args: Value) -> Result<String, ToolError> {
         GlobHandler
             .invoke(ToolInvocation::for_test_with_roots("call-1", roots), args)
             .await
     }
 
     #[rstest]
-    #[case::recursive_skips_ignored_and_hidden(json!({"pattern": "**/*.rs"}), "a.rs\nsub/b.rs")]
+    #[case::recursive_skips_ignored_and_hidden(
+        json!({"pattern": "**/*.rs"}),
+        "a.rs\nsub/b.rs\n(1 paths skipped by ignore rules)"
+    )]
     #[case::star_does_not_cross_separators(json!({"pattern": "*.rs"}), "a.rs")]
     #[case::pattern_is_relative_to_path(
         json!({"pattern": "*.rs", "path": "sub"}),
@@ -155,6 +165,10 @@ mod tests {
     #[rstest]
     #[case::bad_glob(json!({"pattern": "[z-a"}))]
     #[case::missing_pattern(json!({}))]
+    #[case::hidden_is_not_a_model_argument(json!({"pattern": "*", "hidden": true}))]
+    #[case::respect_ignore_is_not_a_model_argument(
+        json!({"pattern": "*", "respect_ignore": false})
+    )]
     #[tokio::test]
     async fn malformed_arguments_are_invalid_args(tree: TempDir, #[case] args: Value) {
         let err = glob(&roots_of(&[&tree]), args).await.unwrap_err();
@@ -226,6 +240,131 @@ mod tests {
 
         let shown = second.path().canonicalize().unwrap().join("extra.rs");
         assert_eq!(out, shown.display().to_string());
+    }
+
+    #[tokio::test]
+    async fn read_only_root_is_listable_by_absolute_path() {
+        let rw = sample_tree();
+        let ro = TempDir::new().unwrap();
+        std::fs::write(ro.path().join("lib.rs"), "").unwrap();
+        let roots = [Root::rw(rw.path()), Root::ro(ro.path())];
+
+        let out = glob(
+            &roots,
+            json!({"pattern": "*.rs", "path": ro.path().to_str().unwrap()}),
+        )
+        .await
+        .expect("an ro root is listable");
+
+        let shown = ro.path().canonicalize().unwrap().join("lib.rs");
+        assert_eq!(out, shown.display().to_string());
+    }
+
+    async fn glob_with_policy(
+        roots: &[Root],
+        search: SearchPolicy,
+        args: Value,
+    ) -> Result<String, ToolError> {
+        let mut inv = ToolInvocation::for_test_with_roots("call-1", roots);
+        inv.search = search;
+        GlobHandler.invoke(inv, args).await
+    }
+
+    fn policy(hidden: bool, respect_ignore: bool) -> SearchPolicy {
+        SearchPolicy {
+            hidden,
+            respect_ignore,
+        }
+    }
+
+    #[rstest]
+    #[case::default_finds_parent_ignored_skips_hidden_and_in_tree_ignored(
+        policy(false, true),
+        &["plain.rs", "(3 paths skipped by ignore rules)"]
+    )]
+    #[case::hidden_on_counts_the_hidden_ignored_file_too(
+        policy(true, true),
+        &[".hidden/h.rs", "plain.rs", "(4 paths skipped by ignore rules)"]
+    )]
+    #[case::ignore_off_no_skipped_line(
+        policy(false, false),
+        &["build/out1.rs", "build/out2.rs", "ignored.rs", "plain.rs"]
+    )]
+    #[case::hidden_on_ignore_off_finds_everything(
+        policy(true, false),
+        &[
+            ".hidden/h.rs",
+            ".secret/s.rs",
+            "build/out1.rs",
+            "build/out2.rs",
+            "ignored.rs",
+            "plain.rs",
+        ]
+    )]
+    #[tokio::test]
+    async fn search_policy_controls_hidden_and_ignored_files(
+        #[values(".gitignore", ".ignore")] parent_ignore_file: &str,
+        #[case] search: SearchPolicy,
+        #[case] expected: &[&str],
+    ) {
+        let tree = parent_ignore_tree(parent_ignore_file);
+
+        let out = glob_with_policy(&tree.roots(), search, json!({"pattern": "**/*.rs"}))
+            .await
+            .unwrap();
+
+        assert_eq!(out.lines().collect::<Vec<_>>(), expected, "{out}");
+    }
+
+    // Exact strings: the footer is the last line, with no trailing newline after it.
+    #[rstest]
+    #[case::footer_follows_the_last_match(
+        json!({"pattern": "**/*.rs"}),
+        "plain.rs\n(3 paths skipped by ignore rules)"
+    )]
+    #[case::count_only_paths_passing_the_pattern(
+        json!({"pattern": "build/*"}),
+        "No files matched.\n(2 paths skipped by ignore rules)"
+    )]
+    #[case::no_line_when_no_ignored_path_passes_the_pattern(
+        json!({"pattern": "**/*.txt"}),
+        "No files matched."
+    )]
+    #[case::no_line_when_matches_exist_but_nothing_matching_was_skipped(
+        json!({"pattern": "plain.rs"}),
+        "plain.rs"
+    )]
+    #[tokio::test]
+    async fn skipped_count_line_counts_ignored_files_the_pattern_would_list(
+        #[case] args: Value,
+        #[case] expected: &str,
+    ) {
+        let tree = parent_ignore_tree(".gitignore");
+
+        let out = glob_with_policy(&tree.roots(), SearchPolicy::default(), args)
+            .await
+            .unwrap();
+
+        assert_eq!(out, expected);
+    }
+
+    #[rstest]
+    #[case::ignore_off(policy(true, false))]
+    #[case::ignore_on(policy(true, true))]
+    #[tokio::test]
+    async fn git_directory_is_never_listed_even_with_hidden_on(#[case] search: SearchPolicy) {
+        let tmp = TempDir::new().unwrap();
+        for rel in [".git/config", ".git/HEAD", ".hidden/h.rs", "a.rs"] {
+            let path = tmp.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "needle\n").unwrap();
+        }
+
+        let out = glob_with_policy(&roots_of(&[&tmp]), search, json!({"pattern": "**/*"}))
+            .await
+            .unwrap();
+
+        assert_eq!(out, ".hidden/h.rs\na.rs");
     }
 
     #[test]

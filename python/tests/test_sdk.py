@@ -1,27 +1,42 @@
 import asyncio
+import importlib.metadata
 import json
+import logging
 import os
+import re
 import sys
 import threading
 import time
-from collections.abc import Iterator, Sequence
+import warnings
+from collections.abc import Callable, Iterator, Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import assert_type
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Unpack, assert_type, cast
 
 import pytest
 
 from orno import (
+    AgentOptions,
+    AgentResult,
     EventEnvelope,
+    JsonValue,
     OrnoError,
     PlanContext,
     PlanSpec,
     RunContext,
+    RunInfo,
     RunResult,
     is_reported_usage,
     run,
     secret,
 )
+from orno._context import create_run_context
+from orno._protocol import CallRequest
+from orno.testing import FakeLlm, FakeToolCall, FakeUsage
+
+if TYPE_CHECKING:
+    from orno import ChatMessage
 
 
 def command_plan(*args: str) -> PlanSpec:
@@ -71,12 +86,21 @@ def test_reads_a_large_command_response() -> None:
     assert asyncio.run(run(lambda _: plan, callback)).output == size
 
 
+@pytest.fixture
+def isolated_worker_env() -> dict[str, str]:
+    """An explicit worker environment holding only what the OS needs to start it."""
+    required_env: dict[str, str] = {}
+    if os.name == "nt":
+        required_env["SystemRoot"] = os.environ["SystemRoot"]
+    return required_env
+
+
 def test_worker_environment_is_explicit_and_separate_from_pipeline_env(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, isolated_worker_env: dict[str, str]
 ) -> None:
     name = "ORNO_TEST_WORKER_TOKEN"
     inherited = "inherited-token"
-    overridden = "explicit-worker-token"
+    supplied = "explicit-worker-token"
     monkeypatch.setenv(name, inherited)
     events: list[EventEnvelope] = []
 
@@ -90,44 +114,44 @@ def test_worker_environment_is_explicit_and_separate_from_pipeline_env(
         assert ctx.env == {"INPUT": "pipeline value"}
         result = await ctx.cmd["python"]()
         assert result.ok
-        return int(result.stdout), overridden
+        return int(result.stdout), supplied
 
-    required_env: dict[str, str] = {}
-    if os.name == "nt":
-        required_env["SystemRoot"] = os.environ["SystemRoot"]
-
+    # Secrets arrive by value: the worker never reads the inherited variable.
     assert asyncio.run(
-        run(plan, callback, env={"INPUT": "pipeline value"}, secrets=[name])
-    ).output[0] == len(inherited)
+        run(plan, callback, env={"INPUT": "pipeline value"}, secrets={name: supplied})
+    ).output == (len(supplied), supplied)
     assert asyncio.run(
         run(
             plan,
             callback,
             env={"INPUT": "pipeline value"},
-            secrets=[name],
-            worker_env={**required_env, name: overridden},
+            secrets={name: supplied},
+            worker_env=isolated_worker_env,
             on_event=events.append,
         )
-    ).output == (len(overridden), overridden)
-    assert events[-1]["event"]["output"] == [len(overridden), "***"]
-    assert overridden not in str(events)
+    ).output == (len(supplied), supplied)
+    assert events[-1]["event"]["output"] == [len(supplied), "***"]
+    assert supplied not in str(events)
     assert os.environ[name] == inherited
 
-    # An empty mapping is still an explicit environment. A host credential
-    # cannot leak in just because the allowlist contains other variables.
-    for worker_env in (required_env, {**required_env, "INPUT": "worker value"}):
-        with pytest.raises(OrnoError, match=f"secret `{name}` has no value") as failure:
+    # A referenced secret missing from the map is refused, even when the
+    # worker environment holds a variable of the same name.
+    for worker_env in (
+        isolated_worker_env,
+        {**isolated_worker_env, name: inherited, "INPUT": "worker value"},
+    ):
+        with pytest.raises(OrnoError, match=name) as failure:
             asyncio.run(
                 run(
                     plan,
                     callback,
                     env={"INPUT": "pipeline value"},
-                    secrets=[name],
                     worker_env=worker_env,
                 )
             )
         assert failure.value.kind is None
         assert failure.value.details is None
+        assert inherited not in str(failure.value)
 
 
 def test_invalid_command_options_do_not_dispatch_a_call() -> None:
@@ -145,19 +169,16 @@ def test_invalid_command_options_do_not_dispatch_a_call() -> None:
     assert asyncio.run(run(lambda _: plan, callback)).output == "hello"
 
 
-def test_outputs_keep_callback_shape_and_redact_events(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_outputs_keep_callback_shape_and_redact_events() -> None:
     credential = "sdk-secret-test-value-123456"
-    secret_names: Sequence[str] = ("SDK_SECRET",)
-    monkeypatch.setenv("SDK_SECRET", credential)
+    secrets: Mapping[str, str] = MappingProxyType({"SDK_SECRET": credential})
     events: list[EventEnvelope] = []
 
     result = asyncio.run(
         run(
             lambda _: {"budget": {"max_agent_calls": 1, "timeout_secs": 5}},
             lambda _: {credential: credential},
-            secrets=secret_names,
+            secrets=secrets,
             on_event=events.append,
         )
     )
@@ -332,6 +353,469 @@ def test_call_error_carries_node_id_and_reason_code(
     assert result.output == ["tool_denied", "review#1", "not_listed", "Nope"]
 
 
+class _RecordingServer(ThreadingHTTPServer):
+    """A loopback OpenAI-style provider that keeps every Authorization header."""
+
+    def __init__(self) -> None:
+        self.authorizations: list[str] = []
+        super().__init__(("127.0.0.1", 0), _TextProvider)
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server_address[1]}/v1"
+
+
+class _TextProvider(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers["Content-Length"]))
+        server = cast(_RecordingServer, self.server)
+        server.authorizations.append(self.headers.get("Authorization", ""))
+        message = {"role": "assistant", "content": "authenticated"}
+        body = json.dumps(
+            {
+                "id": "fixture",
+                "object": "chat.completion",
+                "model": "gpt-4o-mini",
+                "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": 4,
+                    "completion_tokens": 2,
+                    "total_tokens": 6,
+                },
+            }
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def recording_provider() -> Iterator[_RecordingServer]:
+    server = _RecordingServer()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+def review_plan(base_url: str) -> PlanSpec:
+    return {
+        "budget": {"max_agent_calls": 1, "timeout_secs": 10},
+        "agents": {
+            "review": {
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+                "base_url": base_url,
+                "policy": {
+                    "max_iterations": 1,
+                    "max_total_tokens": 1000,
+                    "max_tool_calls": 0,
+                    "max_subagent_depth": 0,
+                    "allow_network": False,
+                    "allow_mutations": False,
+                    "max_parse_retries": 0,
+                },
+            }
+        },
+    }
+
+
+def test_provider_key_comes_from_the_secrets_map(
+    tmp_path: Path,
+    recording_provider: _RecordingServer,
+    isolated_worker_env: dict[str, str],
+) -> None:
+    key = "sk-sdk-secrets-map-fixture-0042"
+    events: list[EventEnvelope] = []
+
+    async def callback(ctx: RunContext) -> str:
+        return (await ctx.agent["review"]("Say hello.")).text
+
+    result = asyncio.run(
+        run(
+            lambda _: review_plan(recording_provider.url),
+            callback,
+            cwd=tmp_path,
+            secrets={"OPENAI_API_KEY": key},
+            worker_env=isolated_worker_env,
+            on_event=events.append,
+        )
+    )
+
+    assert result.output == "authenticated"
+    assert recording_provider.authorizations == [f"Bearer {key}"]
+    assert key not in str(events)
+
+
+@pytest.fixture
+def no_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Point ORNO_BINARY at nothing, so reaching the worker fails with OrnoError."""
+    monkeypatch.setenv("ORNO_BINARY", str(tmp_path / "no-such-orno"))
+
+
+def budget_plan(_ctx: PlanContext) -> PlanSpec:
+    return {"budget": {"max_agent_calls": 1, "timeout_secs": 5}}
+
+
+@pytest.mark.usefixtures("no_worker")
+class TestRunEntryValidation:
+    @pytest.mark.parametrize(
+        ("secrets", "named"),
+        [
+            pytest.param({"": "canary-empty"}, "empty", id="empty-name"),
+            pytest.param({"API=TOKEN": "canary-equals"}, "API=TOKEN", id="equals"),
+            pytest.param({"API_TOKEN": 271828182845}, "API_TOKEN", id="number-value"),
+            pytest.param({"API_TOKEN": None}, "API_TOKEN", id="none-value"),
+            pytest.param(["API_TOKEN"], None, id="names-list"),
+            pytest.param("API_TOKEN", None, id="plain-string"),
+        ],
+    )
+    def test_malformed_secrets_are_rejected(
+        self, secrets: object, named: str | None
+    ) -> None:
+        with pytest.raises((TypeError, ValueError)) as failure:
+            asyncio.run(
+                run(budget_plan, never_called, secrets=secrets)  # type: ignore[arg-type]
+            )
+        message = str(failure.value)
+        if named is not None:
+            assert named in message
+        for value in ("canary-empty", "canary-equals", "271828182845"):
+            assert value not in message
+
+    def test_an_async_on_event_is_rejected(self) -> None:
+        async def on_event(_envelope: EventEnvelope) -> None:
+            pass
+
+        with pytest.raises(TypeError, match="on_event"):
+            asyncio.run(
+                run(budget_plan, never_called, on_event=on_event)  # type: ignore[arg-type]
+            )
+
+    def test_an_unknown_on_event_error_is_rejected(self) -> None:
+        with pytest.raises((TypeError, ValueError)) as failure:
+            asyncio.run(
+                run(budget_plan, never_called, on_event_error="ignore")  # type: ignore[arg-type]
+            )
+        message = str(failure.value)
+        assert "on_event_error" in message
+        assert "ignore" in message
+
+
+def test_an_out_of_range_run_option_is_refused() -> None:
+    with pytest.raises((OrnoError, ValueError), match="max_parallel"):
+        asyncio.run(run(budget_plan, never_called, max_parallel=0))
+
+
+def test_callback_exception_is_the_cause_and_reports_a_stack_tail() -> None:
+    def explode(_ctx: RunContext) -> None:
+        raise ValueError("bad input")
+
+    with pytest.raises(OrnoError, match="bad input") as failure:
+        asyncio.run(run(budget_plan, explode))
+
+    assert isinstance(failure.value.__cause__, ValueError)
+    assert failure.value.kind == "exception"
+    stack_tail = (failure.value.details or {}).get("stack_tail")
+    assert isinstance(stack_tail, str)
+    assert "explode" in stack_tail
+
+
+class _EventHandlerBroke(Exception):
+    pass
+
+
+def raising_on_event(envelope: EventEnvelope) -> None:
+    raise _EventHandlerBroke(f"cannot handle {envelope['event']['type']}")
+
+
+def test_a_raising_on_event_is_logged_and_the_run_finishes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+
+    result = asyncio.run(
+        run(budget_plan, lambda _: "finished", on_event=raising_on_event)
+    )
+
+    assert result.output == "finished"
+    logged = [
+        record
+        for record in caplog.records
+        if (record.exc_info and isinstance(record.exc_info[1], _EventHandlerBroke))
+        or "cannot handle" in record.getMessage()
+    ]
+    assert logged
+
+
+def test_on_event_error_raise_aborts_the_run() -> None:
+    with pytest.raises((_EventHandlerBroke, OrnoError)) as failure:
+        asyncio.run(
+            run(
+                budget_plan,
+                lambda _: "finished",
+                on_event=raising_on_event,
+                on_event_error="raise",
+            )
+        )
+    error = failure.value
+    assert isinstance(error, _EventHandlerBroke) or isinstance(
+        error.__cause__, _EventHandlerBroke
+    )
+
+
+STUB_WORKER = """\
+import json, os, sys
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\\n")
+    sys.stdout.flush()
+send({"type": "ready", "run_id": "run_stub", "version": "0.0.0", "protocol": 1})
+start = json.loads(sys.stdin.readline())
+with open(os.environ["ORNO_TEST_START_FILE"], "w") as record:
+    json.dump(start, record)
+send({"type": "started"})
+# ORNO_TEST_RUN_FINISHED is "omit" or "failed", ORNO_TEST_RUN_USAGE is JSON or "absent".
+mode = os.environ.get("ORNO_TEST_RUN_FINISHED", "ok")
+event = {"type": "run_finished", "run_id": "run_stub", "ok": True, "failed_nodes": []}
+usage = os.environ.get("ORNO_TEST_RUN_USAGE")
+if usage != "absent":
+    event["usage"] = json.loads(usage) if usage else {
+        "input_tokens": 0, "output_tokens": 0, "total_tokens": 0
+    }
+if mode == "failed":
+    event.update(ok=False, error={"kind": "budget_exceeded", "budget_kind": "tokens"})
+else:
+    event["output"] = None
+for line in sys.stdin:
+    if json.loads(line)["type"] in ("finish", "fail"):
+        if mode != "omit":
+            send({"type": "event", "event": {
+                "schema_version": 10, "seq": 1,
+                "timestamp": "2026-12-06T00:00:01Z", "event": event,
+            }})
+        if mode == "failed":
+            error = "the run budget was exceeded (tokens)"
+            send({"type": "finished", "ok": False, "error": error})
+            sys.exit(1)
+        send({"type": "finished", "ok": True})
+        break
+"""
+
+
+@pytest.fixture
+def start_frame(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Point ORNO_BINARY at a stub worker that saves the start frame to the returned path."""
+    script = tmp_path / "stub-worker"
+    script.write_text(f"#!{sys.executable}\n{STUB_WORKER}")
+    script.chmod(0o700)
+    frame = tmp_path / "start.json"
+    monkeypatch.setenv("ORNO_BINARY", str(script))
+    monkeypatch.setenv("ORNO_TEST_START_FILE", str(frame))
+    return frame
+
+
+def read_frame(path: Path) -> dict[str, JsonValue]:
+    frame: JsonValue = json.loads(path.read_text())
+    assert isinstance(frame, dict)
+    return frame
+
+
+@pytest.mark.skipif(os.name == "nt", reason="shebang stub worker")
+class TestStartFrame:
+    def test_run_options_are_forwarded(self, start_frame: Path) -> None:
+        asyncio.run(
+            run(
+                budget_plan,
+                lambda _: None,
+                max_parallel=2,
+                excerpt_bytes=8192,
+                max_node_output_bytes=1_000_000,
+            )
+        )
+        frame = read_frame(start_frame)
+        assert frame["max_parallel"] == 2
+        assert frame["excerpt_bytes"] == 8192
+        assert frame["max_node_output_bytes"] == 1_000_000
+
+    def test_secrets_are_sent_as_a_name_to_value_map(self, start_frame: Path) -> None:
+        asyncio.run(run(budget_plan, lambda _: None, secrets={"API_TOKEN": "value"}))
+        assert read_frame(start_frame)["secrets"] == {"API_TOKEN": "value"}
+
+    # The stub worker announces version 0.0.0.
+    @pytest.mark.parametrize(
+        ("sdk", "warned"),
+        [
+            pytest.param("3.0.0", True, id="other-major-minor"),
+            pytest.param("0.0.9", False, id="same-major-minor"),
+            pytest.param(None, False, id="not-installed"),
+        ],
+    )
+    @pytest.mark.usefixtures("start_frame")
+    def test_run_warns_once_when_the_worker_major_minor_differs(
+        self, monkeypatch: pytest.MonkeyPatch, sdk: str | None, warned: bool
+    ) -> None:
+        real = importlib.metadata.version
+
+        def version_of(name: str) -> str:
+            if name != "orno":
+                return real(name)
+            if sdk is None:
+                raise importlib.metadata.PackageNotFoundError(name)
+            return sdk
+
+        monkeypatch.setattr(importlib.metadata, "version", version_of)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            asyncio.run(run(budget_plan, lambda _: None))
+
+        about_version = [str(w.message) for w in caught if "version" in str(w.message)]
+        assert len(about_version) == (1 if warned else 0), about_version
+        if warned:
+            assert "0.0.0" in about_version[0]
+
+
+class RunFinishedStub:
+    """Runs against the stub worker with a chosen run_finished event."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._monkeypatch = monkeypatch
+        self.events: list[EventEnvelope] = []
+
+    def run(self, *, mode: str = "ok", usage: str | None = None) -> RunResult[str]:
+        self._monkeypatch.setenv("ORNO_TEST_RUN_FINISHED", mode)
+        if usage is not None:
+            self._monkeypatch.setenv("ORNO_TEST_RUN_USAGE", usage)
+        return asyncio.run(
+            run(budget_plan, lambda _: "done", on_event=self.events.append)
+        )
+
+    def saw_run_finished(self) -> bool:
+        return any(e["event"]["type"] == "run_finished" for e in self.events)
+
+
+@pytest.fixture
+def run_finished_stub(
+    start_frame: Path, monkeypatch: pytest.MonkeyPatch
+) -> RunFinishedStub:
+    return RunFinishedStub(monkeypatch)
+
+
+NO_USAGE = "absent"
+VALID_USAGE: dict[str, JsonValue] = {
+    "input_tokens": 16,
+    "output_tokens": 7,
+    "total_tokens": 23,
+}
+INVALID_USAGES = [
+    pytest.param(NO_USAGE, id="absent"),
+    pytest.param("null", id="null"),
+    pytest.param(json.dumps({**VALID_USAGE, "total_tokens": -1}), id="negative-total"),
+    pytest.param(json.dumps({**VALID_USAGE, "input_tokens": 1.5}), id="float-input"),
+    pytest.param(
+        json.dumps({**VALID_USAGE, "cache_read_tokens": -2}), id="negative-cache"
+    ),
+    pytest.param(
+        json.dumps({**VALID_USAGE, "cache_read_tokens": "2"}), id="string-cache"
+    ),
+    pytest.param(
+        json.dumps({**VALID_USAGE, "cache_write_tokens": True}), id="bool-cache"
+    ),
+    pytest.param(json.dumps({**VALID_USAGE, "cost_usd": "0.1"}), id="string-cost"),
+    pytest.param(json.dumps({**VALID_USAGE, "cost_usd": -0.5}), id="negative-cost"),
+]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="shebang stub worker")
+class TestRunFinishedProtocol:
+    def test_missing_run_finished_is_a_protocol_error(
+        self, run_finished_stub: RunFinishedStub
+    ) -> None:
+        with pytest.raises(OrnoError) as failure:
+            run_finished_stub.run(mode="omit")
+
+        assert failure.value.kind == "protocol"
+        assert "run_finished" in str(failure.value)
+
+    @pytest.mark.parametrize("usage", INVALID_USAGES)
+    def test_invalid_usage_on_a_good_run_is_a_protocol_error_after_delivery(
+        self, run_finished_stub: RunFinishedStub, usage: str
+    ) -> None:
+        with pytest.raises(OrnoError) as failure:
+            run_finished_stub.run(usage=usage)
+
+        assert failure.value.kind == "protocol"
+        assert "usage" in str(failure.value)
+        assert "spend" not in (failure.value.details or {})
+        assert run_finished_stub.saw_run_finished()
+
+    @pytest.mark.parametrize(
+        "usage",
+        [
+            pytest.param(NO_USAGE, id="absent"),
+            pytest.param(
+                json.dumps({**VALID_USAGE, "total_tokens": -1}), id="negative-total"
+            ),
+            pytest.param(
+                json.dumps({**VALID_USAGE, "cost_usd": "0.1"}), id="string-cost"
+            ),
+        ],
+    )
+    def test_invalid_usage_on_a_failed_run_keeps_the_failure_kind(
+        self, run_finished_stub: RunFinishedStub, usage: str
+    ) -> None:
+        with pytest.raises(OrnoError) as failure:
+            run_finished_stub.run(mode="failed", usage=usage)
+
+        assert failure.value.kind == "budget_exceeded"
+        assert failure.value.details == {
+            "kind": "budget_exceeded",
+            "budget_kind": "tokens",
+        }
+        assert "usage" in str(failure.value)
+        assert run_finished_stub.saw_run_finished()
+
+    @pytest.mark.parametrize(
+        "usage",
+        [
+            pytest.param(
+                {
+                    **VALID_USAGE,
+                    "cache_read_tokens": 2,
+                    "cache_write_tokens": 3,
+                    "cost_usd": 0.0125,
+                },
+                id="cache-and-cost",
+            ),
+            pytest.param(
+                {
+                    **VALID_USAGE,
+                    "cache_read_tokens": None,
+                    "cache_write_tokens": None,
+                    "cost_usd": None,
+                },
+                id="null-optionals",
+            ),
+            pytest.param(
+                {**VALID_USAGE, "cache_read_tokens": 0, "cost_usd": 0},
+                id="zero-optionals",
+            ),
+        ],
+    )
+    def test_valid_usage_reaches_the_run_result_unchanged(
+        self, run_finished_stub: RunFinishedStub, usage: dict[str, JsonValue]
+    ) -> None:
+        result = run_finished_stub.run(usage=json.dumps(usage))
+
+        assert result.output == "done"
+        assert dict(result.usage) == usage
+
+
 def test_reported_usage_distinguishes_zero_from_unknown() -> None:
     usage = {
         "input_tokens": 20,
@@ -382,8 +866,10 @@ import json, os, signal, sys, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 with open(os.environ["ORNO_TEST_PID_FILE"], "w") as pid_file:
     pid_file.write(str(os.getpid()))
+time.sleep(float(os.environ.get("ORNO_TEST_READY_DELAY", "0")))
 if os.environ.get("ORNO_TEST_SILENT") != "1":
-    sys.stdout.write(json.dumps({"type": "ready", "run_id": "run_hung"}) + "\\n")
+    ready = {"type": "ready", "run_id": "run_hung", "version": "0.0.0", "protocol": 1}
+    sys.stdout.write(json.dumps(ready) + "\\n")
     sys.stdout.flush()
 while True:
     time.sleep(1)
@@ -416,6 +902,12 @@ async def assert_process_gone(pid_file: Path) -> None:
     pytest.fail(f"Orno worker PID {pid} is still running")
 
 
+def names_total_deadline(message: str, *, low: float, high: float) -> bool:
+    """Whether the message states some number of seconds within [low, high]."""
+    numbers = re.findall(r"\d+(?:\.\d+)?", message)
+    return any(low <= float(number) <= high for number in numbers)
+
+
 def never_called(_ctx: RunContext) -> None:
     pytest.fail("the hung worker never starts the callback")
 
@@ -423,22 +915,33 @@ def never_called(_ctx: RunContext) -> None:
 @pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
 class TestHungWorker:
     def test_run_timeout_raises_worker_timeout_and_kills_worker(
-        self, hung_worker: Path
+        self, hung_worker: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # A slow handshake makes the total since spawn differ from the run timer.
+        monkeypatch.setenv("ORNO_TEST_READY_DELAY", "1")
+
         async def scenario() -> None:
             began = time.monotonic()
-            with pytest.raises(OrnoError, match=r"0\.5") as failure:
+            with pytest.raises(OrnoError) as failure:
                 await run(
                     lambda _: {"budget": {"max_agent_calls": 1, "timeout_secs": 5}},
                     never_called,
                     timeout_secs=0.5,
                 )
-            assert time.monotonic() - began < 4
+            assert time.monotonic() - began < 5
             assert failure.value.kind == "worker_timeout"
-            assert failure.value.details == {
+            details = dict(failure.value.details or {})
+            elapsed = details.pop("elapsed_secs", None)
+            assert details == {
                 "kind": "worker_timeout",
+                "phase": "run",
                 "timeout_secs": 0.5,
+                "budget_secs": 5,
+                "margin_secs": 60,
             }
+            assert isinstance(elapsed, int | float)
+            assert 1.4 <= elapsed < 4.5
+            assert names_total_deadline(str(failure.value), low=1.4, high=4.5)
             await assert_process_gone(hung_worker)
 
         asyncio.run(scenario())
@@ -456,6 +959,16 @@ class TestHungWorker:
                     never_called,
                 )
             assert failure.value.kind == "worker_timeout"
+            details = dict(failure.value.details or {})
+            elapsed = details.pop("elapsed_secs", None)
+            assert details == {
+                "kind": "worker_timeout",
+                "phase": "handshake",
+                "timeout_secs": 0.5,
+            }
+            assert isinstance(elapsed, int | float)
+            assert 0.4 <= elapsed < 3
+            assert names_total_deadline(str(failure.value), low=0.5, high=0.5)
             await assert_process_gone(hung_worker)
 
         asyncio.run(scenario())
@@ -538,6 +1051,7 @@ def test_wall_clock_error_preserves_the_structured_failure() -> None:
     assert failure.value.details == {
         "kind": "budget_exceeded",
         "budget_kind": "wall_clock",
+        "spend": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
     }
 
 
@@ -576,3 +1090,491 @@ def test_mcp_startup_error_preserves_failure_before_callback(tmp_path: Path) -> 
     assert failure.value.kind == "mcp_server_failed"
     assert failure.value.details is not None
     assert failure.value.details["server"] == "missing"
+
+
+def _notes_transcript() -> list[JsonValue]:
+    """A fresh four-role transcript, so no test sees another's mutation."""
+    return [
+        {"role": "user", "content": "Read notes.txt"},
+        {
+            "role": "tool_calls",
+            "calls": [
+                {
+                    "call_id": "c1",
+                    "fn_name": "Read",
+                    "fn_arguments": {"path": "notes.txt"},
+                }
+            ],
+            "reasoning": [{"type": "thinking", "text": "open the file"}],
+        },
+        {"role": "tool_result", "call_id": "c1", "content": "ship on Friday"},
+        {"role": "assistant", "content": "The notes say ship on Friday."},
+    ]
+
+
+class _FakeEngine:
+    """Answers each agent call with the queued result and keeps every request."""
+
+    def __init__(self) -> None:
+        self.requests: list[CallRequest] = []
+        self.results: list[JsonValue] = []
+
+    def reply(self, **extra: JsonValue) -> None:
+        result: dict[str, JsonValue] = {
+            "text": "done",
+            "json": None,
+            "state": {},
+            "usage": {"input_tokens": 3, "output_tokens": 1},
+            "finish_reason": "stop",
+        }
+        result.update(extra)
+        self.results.append(result)
+
+    async def __call__(self, request: CallRequest) -> JsonValue:
+        self.requests.append(request)
+        return self.results.pop(0)
+
+    def payload(self, index: int = 0) -> dict[str, JsonValue]:
+        # The worker sends payloads as JSON, so compare what would cross the wire.
+        decoded: JsonValue = json.loads(json.dumps(self.requests[index]["payload"]))
+        assert isinstance(decoded, dict)
+        return decoded
+
+
+def _ask_review(
+    ctx: RunContext, prompt: str, **options: Unpack[AgentOptions]
+) -> AgentResult:
+    return asyncio.run(ctx.agent["review"](prompt, **options))
+
+
+class TestAgentHistory:
+    @pytest.fixture
+    def engine(self) -> _FakeEngine:
+        return _FakeEngine()
+
+    @pytest.fixture
+    def ctx(self, engine: _FakeEngine) -> RunContext:
+        plan: PlanSpec = {
+            "budget": {"max_agent_calls": 2, "timeout_secs": 5},
+            "agents": {
+                "review": {
+                    "model": "m",
+                    "provider": "openai",
+                    "policy": {
+                        "max_iterations": 2,
+                        "max_total_tokens": 1000,
+                        "max_tool_calls": 1,
+                        "max_subagent_depth": 0,
+                        "allow_network": False,
+                        "allow_mutations": False,
+                        "max_parse_retries": 0,
+                    },
+                }
+            },
+        }
+        base = PlanContext(env={}, run=RunInfo(id="run_sdk_test"))
+        return create_run_context(base, plan, engine)
+
+    def test_history_is_sent_in_the_payload(
+        self, ctx: RunContext, engine: _FakeEngine
+    ) -> None:
+        engine.reply()
+        history: list[ChatMessage] = [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"},
+        ]
+        _ask_review(ctx, "and then?", history=history)
+        payload = engine.payload()
+        assert payload["history"] == history
+        assert payload["prompt"] == "and then?"
+
+    def test_an_empty_history_is_still_sent(
+        self, ctx: RunContext, engine: _FakeEngine
+    ) -> None:
+        engine.reply()
+        _ask_review(ctx, "hello", history=[])
+        assert engine.payload()["history"] == []
+
+    def test_a_call_without_history_sends_no_history_key(
+        self, ctx: RunContext, engine: _FakeEngine
+    ) -> None:
+        engine.reply()
+        _ask_review(ctx, "hello")
+        assert "history" not in engine.payload()
+
+    def test_result_exposes_the_transcript_in_order(
+        self, ctx: RunContext, engine: _FakeEngine
+    ) -> None:
+        engine.reply(transcript=_notes_transcript())
+        result = _ask_review(ctx, "Read notes.txt")
+        assert result.transcript == tuple(_notes_transcript())
+
+    def test_a_result_without_transcript_has_an_empty_one(
+        self, ctx: RunContext, engine: _FakeEngine
+    ) -> None:
+        engine.reply()
+        assert _ask_review(ctx, "hello").transcript == ()
+
+    def test_a_transcript_continues_as_the_next_history(
+        self, ctx: RunContext, engine: _FakeEngine
+    ) -> None:
+        engine.reply(transcript=_notes_transcript())
+        engine.reply(text="Friday it is.")
+        first = _ask_review(ctx, "Read notes.txt")
+        second = _ask_review(ctx, "", history=first.transcript)
+        payload = engine.payload(1)
+        assert payload["history"] == _notes_transcript()
+        assert payload["prompt"] == ""
+        assert second.text == "Friday it is."
+
+    @pytest.mark.parametrize(
+        "transcript",
+        [
+            pytest.param("not a list", id="string"),
+            pytest.param(
+                {"role": "user", "content": "an object, not a list"}, id="object"
+            ),
+            pytest.param(
+                [{"role": "system", "content": "unknown role"}], id="unknown-role"
+            ),
+            pytest.param(
+                [
+                    {
+                        "role": "tool_calls",
+                        "calls": [{"fn_name": "Read", "fn_arguments": {}}],
+                    }
+                ],
+                id="call-without-call-id",
+            ),
+            pytest.param(
+                [{"role": "user", "content": ["not", "a", "string"]}],
+                id="non-string-content",
+            ),
+        ],
+    )
+    def test_a_malformed_transcript_is_rejected(
+        self, ctx: RunContext, engine: _FakeEngine, transcript: JsonValue
+    ) -> None:
+        engine.reply(transcript=transcript)
+        with pytest.raises(OrnoError, match="transcript"):
+            _ask_review(ctx, "hello")
+
+
+class TestUnknownCallNames:
+    @pytest.fixture
+    def ctx(self) -> RunContext:
+        agent = review_plan("http://127.0.0.1:9/v1")["agents"]["review"]
+        plan: PlanSpec = {
+            "budget": {"max_agent_calls": 1, "timeout_secs": 5},
+            "agents": {"a": agent, "b": agent},
+            "commands": {
+                "build": {"argv": ["make"]},
+                "test": {"argv": ["make", "test"]},
+            },
+        }
+        base = PlanContext(env={}, run=RunInfo(id="run_names"))
+        return create_run_context(base, plan, _FakeEngine())
+
+    def test_an_unknown_agent_lists_the_declared_ones(self, ctx: RunContext) -> None:
+        with pytest.raises(KeyError) as failure:
+            ctx.agent["x"]
+        assert failure.value.args == ("unknown agent 'x'; declared: a, b",)
+
+    def test_an_unknown_command_lists_the_declared_ones(self, ctx: RunContext) -> None:
+        with pytest.raises(KeyError) as failure:
+            ctx.cmd["deploy"]
+        assert failure.value.args == (
+            "unknown command 'deploy'; declared: build, test",
+        )
+
+    def test_the_tables_stay_read_only_mappings(self, ctx: RunContext) -> None:
+        assert list(ctx.agent) == ["a", "b"]
+        assert "build" in ctx.cmd
+        assert "x" not in ctx.agent
+        assert ctx.agent.get("x") is None
+        assert callable(ctx.cmd["test"])
+        with pytest.raises(TypeError):
+            ctx.agent["x"] = ctx.agent["a"]  # type: ignore[index]
+
+
+def fake_llm_plan(
+    base_url: str,
+    *,
+    model: str = "claude-test",
+    max_total_tokens: int | None = None,
+) -> PlanSpec:
+    return {
+        "budget": {
+            "max_agent_calls": 1,
+            "timeout_secs": 30,
+            "max_total_tokens": max_total_tokens,
+        },
+        "agents": {
+            "helper": {
+                "provider": "anthropic",
+                "model": model,
+                "base_url": base_url,
+                "policy": {
+                    "max_iterations": 2,
+                    "max_total_tokens": 10_000,
+                    "max_tool_calls": 1,
+                    "max_subagent_depth": 0,
+                    "allow_network": False,
+                    "allow_mutations": False,
+                    "max_parse_retries": 0,
+                },
+            }
+        },
+    }
+
+
+class FakeLlmRun:
+    """Runs one `helper` call against a FakeLlm and keeps what the callback saw."""
+
+    def __init__(self, cwd: Path) -> None:
+        self.cwd = cwd
+        self.results: list[AgentResult] = []
+        self.call_errors: list[OrnoError] = []
+        self.events: list[EventEnvelope] = []
+
+    def ask(
+        self,
+        plan: Callable[[str], PlanSpec],
+        usage: FakeUsage,
+        tool_calls: list[FakeToolCall] | None = None,
+    ) -> RunResult[None]:
+        async def callback(ctx: RunContext) -> None:
+            try:
+                self.results.append(await ctx.agent["helper"]("Count."))
+            except OrnoError as error:
+                self.call_errors.append(error)
+
+        async def scenario() -> RunResult[None]:
+            async with FakeLlm() as fake:
+                if tool_calls is None:
+                    fake.reply(text="counted", usage=usage)
+                else:
+                    fake.reply(tool_calls=tool_calls, usage=usage)
+                spec = plan(fake.base_url)
+                return await run(
+                    lambda _: spec, callback, cwd=self.cwd, on_event=self.events.append
+                )
+
+        return asyncio.run(scenario())
+
+    def run_usage(self) -> JsonValue:
+        finished = self.events[-1]["event"]
+        assert finished["type"] == "run_finished"
+        return finished["usage"]
+
+
+@pytest.fixture
+def fake_llm_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeLlmRun:
+    # The fake needs no API key; keep one from the developer's shell away from the worker.
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    return FakeLlmRun(tmp_path)
+
+
+def spend_of(error: OrnoError) -> dict[str, JsonValue]:
+    spend = (error.details or {}).get("spend")
+    assert isinstance(spend, dict), f"no spend in {error.details!r}"
+    return spend
+
+
+class TestRunSpend:
+    def test_token_budget_breach_error_carries_the_run_spend(
+        self, fake_llm_run: FakeLlmRun
+    ) -> None:
+        with pytest.raises(OrnoError) as failure:
+            fake_llm_run.ask(
+                lambda url: fake_llm_plan(url, max_total_tokens=20),
+                {"input_tokens": 30, "output_tokens": 12},
+            )
+
+        assert failure.value.kind == "budget_exceeded"
+        details = failure.value.details or {}
+        assert details["kind"] == "budget_exceeded"
+        assert details["budget_kind"] == "tokens"
+        spend = spend_of(failure.value)
+        total = spend["total_tokens"]
+        assert isinstance(total, int)
+        assert total > 0
+        # The call that crossed the limit was paid for in full.
+        assert (spend["input_tokens"], spend["output_tokens"], total) == (30, 12, 42)
+        assert spend == fake_llm_run.run_usage()
+
+    def test_node_failure_error_carries_no_spend(
+        self, fake_llm_run: FakeLlmRun
+    ) -> None:
+        # Node-failure replies carry no usage, so there is no spend to report.
+        fake_llm_run.ask(
+            fake_llm_plan,
+            {"input_tokens": 5, "output_tokens": 2},
+            tool_calls=[{"name": "Unlisted", "input": {}}],
+        )
+
+        [error] = fake_llm_run.call_errors
+        assert error.kind == "tool_denied"
+        assert "spend" not in (error.details or {})
+
+    def test_successful_run_result_exposes_run_usage(
+        self, fake_llm_run: FakeLlmRun
+    ) -> None:
+        result = fake_llm_run.ask(
+            fake_llm_plan, {"input_tokens": 11, "output_tokens": 7}
+        )
+
+        assert result.usage["input_tokens"] == 11
+        assert result.usage["output_tokens"] == 7
+        assert result.usage["total_tokens"] == 18
+        assert result.usage == fake_llm_run.run_usage()
+
+    def test_successful_run_usage_keeps_cache_counts(
+        self, fake_llm_run: FakeLlmRun
+    ) -> None:
+        result = fake_llm_run.ask(
+            fake_llm_plan,
+            {
+                "input_tokens": 11,
+                "output_tokens": 7,
+                "cache_creation_input_tokens": 3,
+                "cache_read_input_tokens": 2,
+            },
+        )
+
+        # genai folds both cache counts into the prompt side: 11 + 3 + 2.
+        assert result.usage["input_tokens"] == 16
+        assert result.usage.get("cache_read_tokens") == 2
+        assert result.usage.get("cache_write_tokens") == 3
+        assert result.usage == fake_llm_run.run_usage()
+
+
+class TestAgentResultUsageAndEffort:
+    def test_agent_usage_reports_total_and_cache_counts(
+        self, fake_llm_run: FakeLlmRun
+    ) -> None:
+        fake_llm_run.ask(
+            fake_llm_plan,
+            {
+                "input_tokens": 11,
+                "output_tokens": 7,
+                "cache_creation_input_tokens": 3,
+                "cache_read_input_tokens": 2,
+            },
+        )
+
+        [result] = fake_llm_run.results
+        usage = result.usage
+        assert (usage.input_tokens, usage.output_tokens) == (16, 7)
+        assert usage.total_tokens == 23
+        assert (usage.cache_read_tokens, usage.cache_write_tokens) == (2, 3)
+
+    def test_agent_usage_without_cache_reports_no_cache_counts(
+        self, fake_llm_run: FakeLlmRun
+    ) -> None:
+        fake_llm_run.ask(fake_llm_plan, {"input_tokens": 11, "output_tokens": 7})
+
+        [result] = fake_llm_run.results
+        assert result.usage.total_tokens == 18
+        assert result.usage.cache_read_tokens is None
+        assert result.usage.cache_write_tokens is None
+
+    def test_agent_effort_is_none_without_an_effort(
+        self, fake_llm_run: FakeLlmRun
+    ) -> None:
+        fake_llm_run.ask(fake_llm_plan, {"input_tokens": 1, "output_tokens": 1})
+
+        [result] = fake_llm_run.results
+        assert result.effort is None
+
+    def test_agent_effort_reports_requested_and_resolved_levels(
+        self, fake_llm_run: FakeLlmRun
+    ) -> None:
+        def plan(base_url: str) -> PlanSpec:
+            # A model the transport knows, so the requested level resolves.
+            spec = fake_llm_plan(base_url, model="claude-opus-4-5")
+            spec["agents"]["helper"]["effort"] = "HIGH"
+            return spec
+
+        fake_llm_run.ask(plan, {"input_tokens": 1, "output_tokens": 1})
+
+        [result] = fake_llm_run.results
+        assert result.effort == {"requested": "HIGH", "resolved": "high"}
+
+
+class TestAgentResultUsageParsing:
+    @pytest.fixture
+    def engine(self) -> _FakeEngine:
+        return _FakeEngine()
+
+    @pytest.fixture
+    def ctx(self, engine: _FakeEngine) -> RunContext:
+        plan = review_plan("http://127.0.0.1:9/v1")
+        base = PlanContext(env={}, run=RunInfo(id="run_sdk_usage"))
+        return create_run_context(base, plan, engine)
+
+    @pytest.mark.parametrize(
+        "effort",
+        [
+            pytest.param({}, id="effort_absent"),
+            pytest.param({"effort": None}, id="effort_null"),
+        ],
+    )
+    def test_usage_from_a_2_3_tape_has_no_total_or_cache_counts(
+        self, ctx: RunContext, engine: _FakeEngine, effort: dict[str, JsonValue]
+    ) -> None:
+        engine.reply(usage={"input_tokens": 3, "output_tokens": 1}, **effort)
+        result = _ask_review(ctx, "hello")
+        assert result.effort is None
+        assert (result.usage.input_tokens, result.usage.output_tokens) == (3, 1)
+        assert result.usage.total_tokens is None
+        assert result.usage.cache_read_tokens is None
+        assert result.usage.cache_write_tokens is None
+
+    def test_usage_keeps_a_zero_cache_count_apart_from_none(
+        self, ctx: RunContext, engine: _FakeEngine
+    ) -> None:
+        engine.reply(
+            usage={
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "total_tokens": 13,
+                "cache_read_tokens": 4,
+                "cache_write_tokens": 0,
+            }
+        )
+        usage = _ask_review(ctx, "hello").usage
+        assert usage.total_tokens == 13
+        assert usage.cache_read_tokens == 4
+        assert usage.cache_write_tokens == 0
+
+    def test_effort_resolution_is_parsed(
+        self, ctx: RunContext, engine: _FakeEngine
+    ) -> None:
+        engine.reply(effort={"requested": "LOW", "resolved": None})
+        assert _ask_review(ctx, "hello").effort == {
+            "requested": "LOW",
+            "resolved": None,
+        }
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            pytest.param("total_tokens", "13", id="total_tokens_string"),
+            pytest.param("cache_read_tokens", True, id="cache_read_bool"),
+            pytest.param("cache_write_tokens", 1.5, id="cache_write_float"),
+        ],
+    )
+    def test_a_malformed_usage_count_is_rejected(
+        self, ctx: RunContext, engine: _FakeEngine, key: str, value: JsonValue
+    ) -> None:
+        engine.reply(usage={"input_tokens": 3, "output_tokens": 1, key: value})
+        with pytest.raises(OrnoError, match=key):
+            _ask_review(ctx, "hello")
+
+    def test_a_malformed_effort_is_rejected(
+        self, ctx: RunContext, engine: _FakeEngine
+    ) -> None:
+        engine.reply(effort="HIGH")
+        with pytest.raises(OrnoError, match="effort"):
+            _ask_review(ctx, "hello")

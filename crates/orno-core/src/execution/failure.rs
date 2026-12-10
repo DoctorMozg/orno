@@ -52,6 +52,9 @@ pub(crate) fn typed_agent_failure(
                 .map(|e| redactor.redact_bounded(e, max, Keep::Head))
                 .collect(),
         }),
+        AgentError::Cancelled => Some(NodeFailure::Cancelled {
+            reason: "cancelled by the embedder".to_string(),
+        }),
         _ => None,
     }
 }
@@ -117,6 +120,21 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn an_embedder_cancel_maps_to_cancelled() {
+        let err = NodeError::Execution {
+            id: "n".to_string(),
+            source: Box::new(AgentError::Cancelled),
+        };
+        let failure = typed_agent_failure(&err, &Redactor::new(&Default::default()), 100);
+        match failure {
+            Some(NodeFailure::Cancelled { reason }) => {
+                assert_eq!(reason, "cancelled by the embedder");
+            },
+            other => panic!("expected cancelled, got {other:?}"),
+        }
+    }
+
     #[rstest::rstest]
     #[case::unlisted(
         AgentError::UnknownToolCalled { name: "HackerTool".into() },
@@ -154,11 +172,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_unregistered_tool_stays_an_executor_error() {
+    #[rstest::rstest]
+    #[case::unregistered_tool(AgentError::UnregisteredTool { name: "X".into() })]
+    #[case::hook_aborted(AgentError::HookAborted {
+        hook: "before_dispatch".into(),
+        reason: "ledger refused the turn".into(),
+    })]
+    fn untyped_agent_errors_stay_executor_errors(#[case] error: AgentError) {
         let err = NodeError::Execution {
             id: "n".to_string(),
-            source: Box::new(AgentError::UnregisteredTool { name: "X".into() }),
+            source: Box::new(error),
         };
         assert!(typed_agent_failure(&err, &Redactor::new(&Default::default()), 100).is_none());
     }

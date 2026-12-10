@@ -20,6 +20,7 @@ use crate::llm::{OrnoChatMessage, OrnoChatToolCall};
 use crate::node::shell::ShellExecutor;
 use crate::node::worktree::WorktreeExecutor;
 use crate::node::{NodeExecutor, NodeRequest, NodeResponse};
+use crate::pipeline::Root;
 
 /// Three agent calls, each fed the previous answer.
 const LOOP: &str = "let t = \"draft\";\n\
@@ -265,7 +266,10 @@ impl NodeExecutor for OverlappingAgent {
         let NodeRequest::Agent(request) = req else {
             panic!("expected agent request");
         };
-        assert_eq!(request.policy.roots.first(), Some(&self.workspace));
+        assert_eq!(
+            request.policy.roots.first().map(Root::path),
+            Some(self.workspace.as_path())
+        );
         assert!(self.workspace.is_dir(), "live worktree must exist");
         let (input, output, cost) = if node_id == "lens#1" {
             self.iteration(run_id, node_id, 0).await;
@@ -495,7 +499,7 @@ async fn configured_replay_preserves_interleaved_events_settlements_and_spend() 
             .expect("recorded call");
         assert_eq!(
             call["usage"],
-            json!({ "tokens": tokens, "input_tokens": input, "output_tokens": 4, "cost_usd": cost })
+            json!({ "total_tokens": tokens, "input_tokens": input, "output_tokens": 4, "cost_usd": cost })
         );
     }
 
@@ -783,10 +787,11 @@ async fn drive_tape_race(
 
 fn race_spend(budget: &BudgetScope) -> CallUsage {
     CallUsage {
-        tokens: budget.tokens_used(),
+        total_tokens: budget.tokens_used(),
         input_tokens: budget.input_tokens_used(),
         output_tokens: budget.output_tokens_used(),
         cost_usd: Some(budget.cost_used_usd()),
+        ..CallUsage::default()
     }
 }
 
@@ -862,7 +867,7 @@ async fn assert_race_teardown(loser: RaceMode) {
     if !finishes {
         assert_eq!(finish["failure"]["kind"], "cancelled");
     }
-    assert_eq!(spend.tokens, 28);
+    assert_eq!(spend.total_tokens, 28);
     assert_eq!((spend.input_tokens, spend.output_tokens), (20, 8));
     assert!((spend.cost_usd.expect("recorded cost") - 0.028).abs() < 1e-12);
 
@@ -882,7 +887,7 @@ async fn assert_race_teardown(loser: RaceMode) {
     assert_eq!(
         loser["usage"],
         json!({
-            "tokens": 11, "input_tokens": 7, "output_tokens": 4, "cost_usd": 0.011,
+            "total_tokens": 11, "input_tokens": 7, "output_tokens": 4, "cost_usd": 0.011,
         })
     );
 
@@ -951,16 +956,20 @@ async fn configured_replay_keeps_a_race_loser_that_finishes_at_teardown_pending(
 }
 
 const RACE_WINNER_SPEND: CallUsage = CallUsage {
-    tokens: 17,
+    total_tokens: 17,
     input_tokens: 13,
     output_tokens: 4,
+    cache_read_tokens: 0,
+    cache_write_tokens: 0,
     cost_usd: Some(0.017),
 };
 
 const RACE_SPEND: CallUsage = CallUsage {
-    tokens: 28,
+    total_tokens: 28,
     input_tokens: 20,
     output_tokens: 8,
+    cache_read_tokens: 0,
+    cache_write_tokens: 0,
     cost_usd: Some(0.028),
 };
 
@@ -1121,7 +1130,7 @@ async fn replay_spends_what_the_recorded_calls_spent() {
         .expect("first call recorded");
     assert_eq!(
         first["usage"],
-        json!({ "tokens": 15, "input_tokens": 10, "output_tokens": 5 })
+        json!({ "total_tokens": 15, "input_tokens": 10, "output_tokens": 5 })
     );
     assert_eq!(first["result"]["resolved"]["text"], "[REDACTED:EMAIL]");
     // A result's display usage cannot change the spend charged from CallUsage.
@@ -1151,6 +1160,234 @@ async fn replay_spends_what_the_recorded_calls_spent() {
         })
     ));
     assert_eq!(original.events, again.events);
+}
+
+/// A pipeline and the recording orno 2.3.0 made of it, from `fixtures/<name>/`.
+fn recorded_fixture(name: &str) -> (Script, PathBuf) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/execution/script_run/fixtures")
+        .join(name);
+    let vm = ScriptVm::load(
+        &dir.join("pipeline.js"),
+        &crate::script::ScriptLimits::default(),
+    )
+    .expect("fixture script loads");
+    let plan = vm.plan(BTreeMap::new()).expect("plan() runs");
+    let spec = PipelineSpec::from_plan_value(plan, &[]).expect("valid spec");
+    let script = Script {
+        dir: tmp(),
+        vm,
+        spec,
+    };
+    (script, dir.join("tape.ndjson"))
+}
+
+#[tokio::test]
+async fn a_2_3_0_tape_misses_at_its_first_agent_call() {
+    // Recorded by orno 2.3.0. Its pipeline is migrated to `max_parse_retries`,
+    // but 3.0 agent request hashes differ, so only the command call replays.
+    let (s, tape) = recorded_fixture("tape_2_3_0");
+    let silent = FakeTransport::new(|_| panic!("replay reached the model"));
+
+    let done = replay(&s, silent.clone(), &tape, OnMiss::Fail).await;
+
+    assert!(!done.outcome.ok, "{:?}", done.outcome);
+    match &done.outcome.error {
+        Some(RunFailure::ReplayMiss { node_id, .. }) => assert_eq!(node_id, "lens#1"),
+        other => panic!("expected a replay miss, got {other:?}"),
+    }
+    assert!(silent.prompts().is_empty());
+}
+
+#[test]
+fn call_usage_writes_total_tokens_and_reads_the_2_3_0_tokens_name() {
+    let usage = CallUsage {
+        total_tokens: 16,
+        input_tokens: 12,
+        output_tokens: 4,
+        cost_usd: Some(0.02),
+        ..CallUsage::default()
+    };
+
+    let wire = serde_json::to_value(usage).expect("serializes");
+    assert_eq!(
+        wire,
+        json!({ "total_tokens": 16, "input_tokens": 12, "output_tokens": 4, "cost_usd": 0.02 })
+    );
+    let old: CallUsage = serde_json::from_value(
+        json!({ "tokens": 16, "input_tokens": 12, "output_tokens": 4, "cost_usd": 0.02 }),
+    )
+    .expect("a 2.3.0 call usage still reads");
+    assert_eq!(old, usage);
+}
+
+#[test]
+fn call_usage_carries_cache_counts_only_when_nonzero() {
+    let cached = CallUsage {
+        total_tokens: 15,
+        input_tokens: 10,
+        output_tokens: 5,
+        cache_read_tokens: 4,
+        cache_write_tokens: 2,
+        cost_usd: None,
+    };
+
+    let wire = serde_json::to_value(cached).expect("serializes");
+    assert_eq!(wire["cache_read_tokens"], 4);
+    assert_eq!(wire["cache_write_tokens"], 2);
+    let back: CallUsage = serde_json::from_value(wire).expect("round-trips");
+    assert_eq!(back, cached);
+    let plain = serde_json::to_value(CallUsage {
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        ..cached
+    })
+    .expect("serializes");
+    assert!(plain.get("cache_read_tokens").is_none(), "{plain}");
+    assert!(plain.get("cache_write_tokens").is_none(), "{plain}");
+}
+
+#[tokio::test]
+async fn replay_of_cached_calls_reproduces_run_finished_usage() {
+    let make = || {
+        script(
+            &spec_json(&budget(8, 30)),
+            "await ctx.agent.lens('one'); await ctx.agent.lens('two'); return 1;",
+        )
+    };
+    let cached_reply = |_: &crate::llm::LlmRequest| {
+        let mut reply = text_reply("cached");
+        if let Some(usage) = &mut reply.usage {
+            usage.cache_read_tokens = Some(4);
+            usage.cache_write_tokens = Some(2);
+        }
+        Ok(reply)
+    };
+    let dir = tmp();
+    let rec = dir.path().join("cached.ndjson");
+    let original = record(&make(), FakeTransport::new(cached_reply), &rec).await;
+    assert!(original.outcome.ok, "{:?}", original.outcome);
+    let recorded_usage = original.events.last().expect("events")["event"]["usage"].clone();
+    assert_eq!(recorded_usage["cache_read_tokens"], 8, "{recorded_usage}");
+    assert_eq!(recorded_usage["cache_write_tokens"], 4, "{recorded_usage}");
+
+    let silent = FakeTransport::new(|_| panic!("replay reached the model"));
+    let again = replay(&make(), silent, &rec, OnMiss::Fail).await;
+
+    assert_eq!(
+        again.events.last().expect("events")["event"]["usage"],
+        recorded_usage
+    );
+}
+
+/// Echo reply that reports 4 cache-read and 2 cache-write prompt tokens.
+fn cache_hit_reply(req: &crate::llm::LlmRequest) -> Result<crate::llm::LlmResponse, LlmError> {
+    let mut reply = text_reply(&format!("echo: {}", req.prompt));
+    let usage = reply.usage.as_mut().expect("text_reply reports usage");
+    usage.cache_read_tokens = Some(4);
+    usage.cache_write_tokens = Some(2);
+    Ok(reply)
+}
+
+fn cached_call_script(pii: bool) -> Script {
+    let mut spec = spec_json(&budget(4, 30));
+    if pii {
+        spec["middleware"]["pii"] = email_pii("redact");
+    }
+    script(&spec, "await ctx.agent.lens('one'); return 1;")
+}
+
+/// The recorded line of the single `lens#1` call.
+fn recorded_lens_call(path: &Path) -> (String, Value) {
+    let line = lines(path)
+        .into_iter()
+        .find(|line| line.contains("\"node_id\":\"lens#1\""))
+        .expect("lens#1 recorded");
+    let entry = serde_json::from_str(&line).expect("recorded JSON");
+    (line, entry)
+}
+
+#[tokio::test]
+async fn tape_pii_call_omits_cache_counts() {
+    let dir = tmp();
+    let rec = dir.path().join("pii.ndjson");
+
+    let done = record(
+        &cached_call_script(true),
+        FakeTransport::new(cache_hit_reply),
+        &rec,
+    )
+    .await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    let (line, entry) = recorded_lens_call(&rec);
+    assert_eq!(
+        entry["usage"],
+        json!({ "total_tokens": 15, "input_tokens": 10, "output_tokens": 5 })
+    );
+    // Cache counts reveal shared prompt prefixes; no part of the line may carry them.
+    assert!(!line.contains("cache_read_tokens"), "{line}");
+    assert!(!line.contains("cache_write_tokens"), "{line}");
+}
+
+#[tokio::test]
+async fn tape_without_pii_keeps_cache_counts() {
+    let dir = tmp();
+    let rec = dir.path().join("plain.ndjson");
+
+    let done = record(
+        &cached_call_script(false),
+        FakeTransport::new(cache_hit_reply),
+        &rec,
+    )
+    .await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    let (_, entry) = recorded_lens_call(&rec);
+    assert_eq!(
+        entry["usage"],
+        json!({
+            "total_tokens": 15,
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cache_read_tokens": 4,
+            "cache_write_tokens": 2,
+        })
+    );
+}
+
+#[tokio::test]
+async fn tape_pii_replay_reproduces_run_finished_usage() {
+    let dir = tmp();
+    let rec = dir.path().join("pii.ndjson");
+    let original = record(
+        &cached_call_script(true),
+        FakeTransport::new(cache_hit_reply),
+        &rec,
+    )
+    .await;
+    assert!(original.outcome.ok, "{:?}", original.outcome);
+    let recorded_usage = original.events.last().expect("events")["event"]["usage"].clone();
+
+    let silent = FakeTransport::new(|_| panic!("replay reached the model"));
+    let again = replay(
+        &cached_call_script(true),
+        silent.clone(),
+        &rec,
+        OnMiss::Fail,
+    )
+    .await;
+
+    assert!(again.outcome.ok, "{:?}", again.outcome);
+    assert!(again.outcome.error.is_none(), "{:?}", again.outcome.error);
+    assert!(silent.prompts().is_empty());
+    let finished = &again.events.last().expect("events")["event"];
+    assert_eq!(finished["type"], "run_finished");
+    assert_eq!(finished["usage"], recorded_usage);
+    assert_eq!(
+        finished["usage"],
+        json!({ "input_tokens": 10, "output_tokens": 5, "total_tokens": 15 })
+    );
 }
 
 #[tokio::test]
@@ -1212,6 +1449,99 @@ async fn a_changed_prompt_goes_live_from_that_call_on() {
     assert!(resumed.outcome.ok, "{:?}", resumed.outcome);
     assert_eq!(transport.prompts().len(), 2, "call 1 replays; 2 and 3 run");
     assert!(transport.prompts()[0].starts_with("edit: "));
+}
+
+/// `LOOP` with every call seeded with a history; call `changed_at` gets a
+/// different one.
+fn seeded_loop(changed_at: i32) -> Script {
+    script(
+        &spec_json(&budget(8, 30)),
+        &format!(
+            "const seed = (i) => [{{ role: \"user\", content: i === {changed_at} ? \"seed changed\" : \"seed\" }}, \
+               {{ role: \"assistant\", content: \"ok\" }}];\n\
+             let t = \"draft\";\n\
+             for (let i = 0; i < 3; i++) {{ t = (await ctx.agent.lens(`fix: ${{t}}`, {{ history: seed(i) }})).text; }}\n\
+             return t;"
+        ),
+    )
+}
+
+#[tokio::test]
+async fn the_same_history_replays_without_touching_the_model() {
+    let dir = tmp();
+    let rec = dir.path().join("h.ndjson");
+    let original = record(&seeded_loop(-1), FakeTransport::echo(), &rec).await;
+    assert!(original.outcome.ok, "{:?}", original.outcome);
+
+    let silent = FakeTransport::new(|_| panic!("replay reached the model"));
+    let again = replay(&seeded_loop(-1), silent.clone(), &rec, OnMiss::Fail).await;
+
+    assert!(again.outcome.ok, "{:?}", again.outcome);
+    same_stream(&original, &again);
+    assert!(silent.prompts().is_empty());
+}
+
+#[tokio::test]
+async fn a_changed_history_goes_live_from_that_call_on() {
+    let dir = tmp();
+    let rec = dir.path().join("h.ndjson");
+    let original = record(&seeded_loop(-1), FakeTransport::echo(), &rec).await;
+    assert!(original.outcome.ok, "{:?}", original.outcome);
+
+    let transport = FakeTransport::echo();
+    let resumed = replay(&seeded_loop(1), transport.clone(), &rec, OnMiss::GoLive).await;
+
+    assert!(resumed.outcome.ok, "{:?}", resumed.outcome);
+    let live = transport.messages();
+    assert_eq!(live.len(), 2, "call 1 replays; 2 and 3 run");
+    assert_eq!(live[0][0]["content"], "seed changed", "{}", live[0]);
+}
+
+#[tokio::test]
+async fn pre_transcript_tape_replays() {
+    let make = || {
+        script(
+            &spec_json(&budget(8, 30)),
+            "const r = await ctx.agent.lens(\"x\");\n\
+             return { text: r.text, transcript: r.transcript ?? null };",
+        )
+    };
+    let dir = tmp();
+    let rec = dir.path().join("new.ndjson");
+    let original = record(&make(), FakeTransport::echo(), &rec).await;
+    assert!(original.outcome.ok, "{:?}", original.outcome);
+    // Strip the transcript to get the agent result shape 2.3.0 recorded.
+    let mut tape = entries(&rec);
+    let call = tape
+        .iter_mut()
+        .find(|line| line["type"] == "call")
+        .expect("recorded agent call");
+    let removed = call["result"]["resolved"]
+        .as_object_mut()
+        .expect("resolved agent result")
+        .remove("transcript");
+    assert!(
+        removed.is_some(),
+        "a fresh recording carries the transcript"
+    );
+    let legacy = dir.path().join("legacy.ndjson");
+    let mut text = tape
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    text.push('\n');
+    std::fs::write(&legacy, text).expect("write legacy recording");
+
+    let silent = FakeTransport::new(|_| panic!("replay reached the model"));
+    let replayed = replay(&make(), silent.clone(), &legacy, OnMiss::Fail).await;
+
+    assert!(replayed.outcome.ok, "{:?}", replayed.outcome);
+    assert_eq!(
+        replayed.outcome.output,
+        Some(json!({ "text": "echo: x", "transcript": null }))
+    );
+    assert!(silent.prompts().is_empty());
 }
 
 #[tokio::test]
@@ -1950,7 +2280,7 @@ async fn child_handoff_and_originating_policy_replay_safe_events_in_order() {
 
         let entries = entries(&rec);
         assert_eq!(
-            entries[1]["usage"]["tokens"], 45,
+            entries[1]["usage"]["total_tokens"], 45,
             "both parent turns and child turn"
         );
         let expected = [

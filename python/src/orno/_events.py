@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 __all__ = [
     "AgentIterationStartedEvent",
     "BudgetKind",
+    "Effort",
+    "EffortResolution",
     "EventType",
     "HistoryCompactedEvent",
     "KnownEvent",
@@ -71,6 +73,7 @@ __all__ = [
     "RunFailureReplayMiss",
     "RunFinishedEvent",
     "RunStartedEvent",
+    "RunUsage",
     "SubagentCompletedEvent",
     "SubagentDepthExceededEvent",
     "SubagentFailedEvent",
@@ -95,6 +98,9 @@ BudgetKind: TypeAlias = Literal[
 ]
 
 
+Effort: TypeAlias = Literal["NONE", "LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"]
+
+
 MergeStatus: TypeAlias = Literal["merged", "conflict", "verify_failed"]
 
 
@@ -107,6 +113,7 @@ ToolDenialCode: TypeAlias = Literal[
     "blocked_address",
     "dns_failed",
     "outside_roots",
+    "read_only_root",
     "invalid_path",
     "symlink",
     "no_roots",
@@ -115,8 +122,15 @@ ToolDenialCode: TypeAlias = Literal[
 ]
 
 
+class EffortResolution(TypedDict):
+    """The effort a request asked for and the level the transport sends for it."""
+
+    requested: Effort
+    resolved: str | None
+
+
 class LlmFailureAuthFailed(TypedDict):
-    """HTTP 401/403 or pre-flight `RequiresApiKey` / `NoAuthData`.
+    """HTTP 401/403. A missing key is a pre-flight `ConfigError`, not this.
     Provider name is not duplicated here — the parent event
     already carries it.
     """
@@ -125,13 +139,15 @@ class LlmFailureAuthFailed(TypedDict):
 
 
 class LlmFailureRateLimited(TypedDict):
-    """HTTP 429. Callers may want to retry; v0.1 does not retry."""
+    """HTTP 429 that is not a spend limit (that is an `ApiError`). Reported only
+    after the call's `retry` attempts are spent.
+    """
 
     kind: Literal["rate_limited"]
 
 
 class LlmFailureModelNotFound(TypedDict):
-    """HTTP 404 on the chat endpoint. Usually a model-name typo."""
+    """HTTP 404 whose body mentions the model. Any other 404 is an `ApiError`."""
 
     kind: Literal["model_not_found"]
 
@@ -376,11 +392,25 @@ class RunFailureMcpServerFailed(TypedDict):
     server: str
 
 
+class RunUsage(TypedDict):
+    """Token and cost totals of a whole run, as `RunFinished` reports them."""
+
+    cache_read_tokens: NotRequired[int | None]
+    cache_write_tokens: NotRequired[int | None]
+    cost_usd: NotRequired[float | None]
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+
+
 class Usage(TypedDict):
     """Token counts for one LLM call."""
 
-    completion_tokens: int
-    prompt_tokens: int
+    cache_read_tokens: NotRequired[int | None]
+    cache_write_1h_tokens: NotRequired[int | None]
+    cache_write_tokens: NotRequired[int | None]
+    input_tokens: int
+    output_tokens: int
     total_tokens: int
 
 
@@ -423,7 +453,12 @@ RunFailure: TypeAlias = (
 
 
 class RunStartedEvent(TypedDict):
+    """Emitted once, before `run()` starts. `orno_version` is the version of
+    the orno-core library that ran the pipeline.
+    """
+
     type: Literal["run_started"]
+    orno_version: str
     run_id: str
 
 
@@ -479,6 +514,7 @@ class ToolCallRecordedEvent(TypedDict):
     input_excerpt: str
     node_id: str
     output_excerpt: str
+    reason_code: NotRequired[ToolDenialCode | None]
     run_id: str
     tool_name: str
 
@@ -497,6 +533,7 @@ class LlmRequestStartedEvent(TypedDict):
     """
 
     type: Literal["llm_request_started"]
+    effort: NotRequired[EffortResolution | None]
     model: str
     node_id: str
     prompt_excerpt: str
@@ -557,6 +594,7 @@ class RunFinishedEvent(TypedDict):
     ok: bool
     output: NotRequired["JsonValue"]
     run_id: str
+    usage: RunUsage
 
 
 class WorktreeCreatedEvent(TypedDict):
@@ -625,12 +663,8 @@ class SubagentCompletedEvent(TypedDict):
 
 
 class SubagentFailedEvent(TypedDict):
-    """Emitted when a subagent dispatch returned `AgentError`. The error
-    is rendered with the full `Display` chain (`{:#}`) so downstream
-    consumers see the cause without a follow-up query. The parent
-    loop still feeds the failure back to its LLM as a denial-style
-    `ToolResult` string under the effects strictness dimension; this event records the
-    structured observability trail for the failure itself.
+    """The child `child_agent` of node `parent_node_id` failed; `error` is its `{:#}` chain after the parent's privacy policy (empty if blocked).
+    The parent's model gets an `error: subagent` tool result and its loop continues, unless a hook aborted the run.
     """
 
     type: Literal["subagent_failed"]

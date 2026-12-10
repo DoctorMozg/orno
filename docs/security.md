@@ -76,6 +76,8 @@ What the child sees:
 - `/usr`, `/etc` and the `/bin`, `/sbin`, `/lib*` entries, read-only. Where the host has a symlink (merged `/usr`), the symlink is recreated.
 - A fresh `/proc`, a minimal `/dev`, and an empty tmpfs `/tmp`.
 - Each `ro` path read-only and each `rw` path writable, at the same location as on the host. `rw` defaults to none.
+- For `Bash`, every root the `sandbox` omits, bound with the root's mode (`ro` read-only, `rw` writable). An `ro` root stays read-only even when the `sandbox` lists it under `rw`. An `rw` root that holds a listed path is bound read-only, and one inside a listed path gets no bind, so derived binds never widen what the `sandbox` makes writable. An `rw` root that has been relinked into an `ro` root it is not declared under is bound read-only, and one relinked out of the root it is declared under gets no bind.
+- Mounts are applied shallowest first, so a deeper path lands on top: an `ro` path or root nested inside a writable one stays read-only. The directories above an `ro` path, up to the outermost writable mount holding it and across nested `rw` mounts, are mounted writable in place, so they stay writable but cannot be renamed to move the read-only mount away. A path listed in both `ro` and `rw` is mounted read-only. An `ro` root whose path runs through a symlink inside a writable mount is refused, because Bash could replace that link and write under the root's path; a symlink outside every writable mount, such as a host-level `/home`, is fine.
 - Its own PID, IPC, UTS, user and network namespaces. With `network: false` it has only a down loopback interface. `network: true` shares the host network.
 - A new session (no controlling terminal) and a life tied to the bubblewrap parent.
 
@@ -85,7 +87,14 @@ A run with any sandbox refuses to start, before any call, event or MCP server, w
 
 The environment (including secrets set on a command) reaches the child through the process environment, never the `bwrap` command line, and output is redacted as usual.
 
-A sandboxed `Bash` replaces `unconfined_shell` when its confinement is real: every `rw` path is absolute and inside `roots`, and `network: false` when `allowed_domains` is set. Anything less still needs `unconfined_shell: true`.
+A sandboxed `Bash` replaces `unconfined_shell` when its confinement is real: every `rw` path is absolute, inside `roots` and clear of every `ro` root, and `network: false` when `allowed_domains` is set. Anything less still needs `unconfined_shell: true`. `sandbox::prepare` runs the `roots` checks at run start; an embedder that builds a `SandboxSpec` by hand must pass it through `sandbox::prepare`, or those checks do not apply. Whatever `unconfined_shell` says, every `Bash` call refuses an `rw` path that resolves inside an `ro` root or reaches one through a symlink, and a symlinked `rw` path that resolves outside every writable root, so a link made since validation, by the agent or by a parent holding an `ro` root the agent cannot see, cannot reopen an `ro` root.
+
+Four more call-time checks keep an `ro` root read-only for specs built in code, which skip validation:
+
+- A root or `sandbox` path with a `..` component is refused before binds are ordered. Its lexical depth would not match where it lands, so a writable bind could otherwise cover an `ro` root.
+- `Bash` without a `sandbox` is denied with `read_only_root` when the agent has an `ro` root.
+- A subagent of a parent with an `ro` root that lists `Bash` is refused with `subagent_root_escape` unless it has its own `roots`, a `sandbox` and no `unconfined_shell`. Validation rejects the same pipeline.
+- Subagent root rules apply against every ancestor that declares `roots`, not only the direct parent, so a middle agent with no roots, or only `rw` ones, cannot hand a grandparent's `ro` root to a writing grandchild. A child's `sandbox` `rw` paths must also resolve inside its own `rw` roots and clear of every ancestor `ro` root.
 
 Residual risks:
 
@@ -121,7 +130,7 @@ orno does not validate that an agent's output is safe to use downstream. If `res
 
 MCP servers are external processes (stdio) or external HTTP endpoints (streamable-HTTP) that orno cannot inspect. What their tools actually do is opaque to orno, so the effects each tool advertises are not trusted.
 
-**Mitigation.** Every MCP tool is classified as `MutationsAndNetwork` regardless of what the server advertises. To call any MCP tool, the operator must enable both `allow_mutations: true` and `allow_network: true`, which is an explicit acknowledgment of the worst case. MCP servers run outside `roots` and `allowed_domains`: only URLs in a tool's arguments are checked, and `orno validate` warns about the combination. A stdio server gets `PATH` plus its own `env`, and an http server is limited to `https` or loopback `http`. MCP server lifecycles are bounded by the run: servers are spawned at run start and shut down at run end. No MCP state persists across runs.
+**Mitigation.** Every tool of a server has the effect class the server declares in `effect`, and MCP tool annotations are not read. The default is `mutations_and_network`, so calling a tool of an undeclared server needs both `allow_mutations: true` and `allow_network: true`, an explicit acknowledgment of the worst case. The declared `effect` is the pipeline author's trust decision: orno does not verify it, so a server declared `read_only` that in fact writes or reaches the network is still callable by an agent whose policy denies both. Declaring `read_only` or `mutations` also turns off the scheme, `allowed_domains`, `blocked_domains` and blocked-IP checks on that server's tool arguments, because those checks run only for tools whose effect includes network. MCP servers run outside `roots` and `allowed_domains`: only URLs in the arguments of a tool whose server's effect includes network are checked, and `orno validate` warns when MCP tools are combined with `roots` or `allowed_domains`. A stdio server gets `PATH` plus its own `env`, and an http server is limited to `https` or loopback `http`. MCP server lifecycles are bounded by the run: servers are spawned at run start and shut down at run end. No MCP state persists across runs.
 
 With an `oauth_*` `auth` kind, the client secret or signed assertion goes to the token endpoint the server's own metadata names, over `https` (loopback `http` only when the server is loopback too). A server that publishes no metadata gets nothing, since rmcp's guessed `<origin>/token` is refused. Each token the exchange issues is added to the run's redactor, and so are the tokens it replaced.
 
@@ -135,7 +144,7 @@ orno depends on Rust crates, notably `genai`, `rmcp`, `reqwest`, and `serde`. A 
 
 ### Network egress at the OS level
 
-`policy.allow_network: false` denies network-capable tools (`WebFetch`, every MCP tool). It does **not** prevent network egress at the OS level. `Bash` is classified as `MutationsAndNetwork`, so denying network also denies `Bash`. But if both are enabled, `Bash` can make network calls and nothing constrains it.
+`policy.allow_network: false` denies network-capable tools (`WebFetch`, and the tools of an MCP server whose `effect` includes network, the default). It does **not** prevent network egress at the OS level. `Bash` is classified as `MutationsAndNetwork`, so denying network also denies `Bash`. But if both are enabled, `Bash` can make network calls and nothing constrains it.
 
 **Mitigation.** A `sandbox` with `network: false` denies OS-level egress for `Bash` and commands. To deny it for the whole process regardless of tool authorization, run orno inside a network-namespaced container with no outbound rules.
 
@@ -162,7 +171,7 @@ A secret that is declared but never referenced is loaded into memory but never p
 
 ## Domain filtering
 
-Network-capable tools (`WebFetch`, MCP tools) consult `policy.allowed_domains` and `policy.blocked_domains` before issuing a request:
+Network-capable tools (`WebFetch`, and MCP tools whose server's `effect` includes network) consult `policy.allowed_domains` and `policy.blocked_domains` before issuing a request:
 
 - The URL scheme must be `http` or `https`. Schemes such as `file://`, `ftp://`, and `data:` are denied at the policy gate before the handler runs, so a `WebFetch` call can't be coerced into reading a local file with a `file://` URL.
 - For a URL host that parses as a literal IP address, the gate denies addresses in the loopback (`127.0.0.0/8`, `::1`), private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), and link-local (`169.254.0.0/16`, `fe80::/10`) ranges. This stops an agent from being used as an SSRF vector against the orno host's internal network. Hostname-based SSRF (a public name resolving to a private IP) is **not** blocked at this layer. See the DNS caveat below.

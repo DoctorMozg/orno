@@ -10,38 +10,62 @@
 //! [`AgentOutput`] back into `NodeResponse` JSON.
 
 pub mod budget;
+mod cancel;
 pub mod loop_agent;
 pub(crate) mod output_schema;
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AgentError;
-use crate::llm::{Effort, EndpointOverride, Usage};
+use crate::llm::{
+    Effort, EffortResolution, EndpointOverride, OrnoChatMessage, StreamObserver, Usage,
+};
 use crate::middleware::ResolvedMiddleware;
-use crate::pipeline::schema::{AgentPolicy, Price};
+use crate::pipeline::schema::{AgentPolicy, Price, RetryPolicy, Root};
 
 pub use budget::BudgetScope;
-pub use loop_agent::{LoopAgent, LoopAgentConfig};
+pub use cancel::{CancelHandle, CancelSignal, cancel_pair};
+pub use loop_agent::{
+    AssistantTurn, HookAbort, HookContext, LlmCallKind, LoopAgent, LoopAgentConfig, LoopHooks,
+    NoopHooks,
+};
 
-/// Input to an [`Agent`] call. Structurally mirrors
-/// `crate::node::AgentNodeRequest` but is independent of `NodeRequest`
-/// so the seam is not coupled to node dispatch — a future embedder can
-/// drive `Agent` directly without constructing a `NodeRequest`.
+/// Result of a tool call that was open when its run ended: seeded calls a
+/// previous run never answered, and calls a failed run never finished. Also stands
+/// in for a call that ran but whose result was withheld (privacy block, terminal
+/// tool error); callers must not assume it had no side effect.
+pub const INTERRUPTED_TOOL_RESULT: &str = "interrupted: the tool call did not complete";
+
+/// Result recorded in the transcript for the `Respond` call that ended a run.
+pub const RESPOND_ACCEPTED_RESULT: &str = "accepted";
+
+/// Input to an [`Agent`] call. Close to `crate::node::AgentNodeRequest`
+/// but independent of `NodeRequest` so the seam is not coupled to node
+/// dispatch — a future embedder can drive `Agent` directly without
+/// constructing a `NodeRequest`.
 ///
 /// Immutable string fields (`provider`, `model`, `system`,
 /// `initial_prompt`) are `Arc<str>` / `Option<Arc<str>>` so cloning the
 /// struct per-iteration inside `LoopAgent::run` is a pointer bump rather
 /// than a heap allocation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AgentRequest {
     /// Named reference from the pipeline's `agents:` map. Kept for
     /// diagnostics and subagent-event correlation.
     pub agent_name: String,
-    /// First user message, already rendered.
+    /// New user message, already rendered. May be empty only when
+    /// `history` is not, to continue a conversation without a new turn.
     pub initial_prompt: Arc<str>,
+    /// Prior conversation the call continues, oldest first. Each `ToolCalls` message is followed
+    /// directly by one result per call; only the last turn may stay open, and its missing results
+    /// are closed with [`INTERRUPTED_TOOL_RESULT`]. Any other shape fails with `InvalidPolicy`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<OrnoChatMessage>,
     /// System prompt, already rendered. `None` when the agent config
     /// omits `system:`.
     pub system: Option<Arc<str>>,
@@ -75,6 +99,11 @@ pub struct AgentRequest {
     /// A runtime handle, so it is never serialized.
     #[serde(skip)]
     pub parent_budget: Option<Arc<BudgetScope>>,
+    /// Roots of every ancestor that declared any, set by `SubagentHandler` for a
+    /// child. Each delegation is checked against every set, not only the
+    /// caller's. Empty on a root request; runtime state, so never serialized.
+    #[serde(skip)]
+    pub ancestor_roots: Vec<Arc<[Root]>>,
     /// Schema the final answer must satisfy. When set, the agent exposes
     /// the synthetic `Respond` tool and finishes through it.
     #[serde(default)]
@@ -83,9 +112,58 @@ pub struct AgentRequest {
     /// credentials, so it is never serialized.
     #[serde(skip)]
     pub endpoint: Option<Arc<EndpointOverride>>,
+    /// Effective retry policy of this agent's LLM calls, resolved by the caller.
+    /// Runtime configuration, so never serialized: request hashes stay stable.
+    #[serde(skip)]
+    pub retry: RetryPolicy,
+    /// When the call's or run's wall clock ends; copied onto every LLM request so a retry
+    /// wait reaching it is not taken. Runtime-only, so request hashes and tapes do not change.
+    #[serde(skip)]
+    pub deadline: Option<Instant>,
     /// Model price; `None` leaves this agent's calls without a cost.
     #[serde(default)]
     pub price: Option<Price>,
+    /// Embedder cancellation; a cancelled call closes its open calls as interrupted and fails
+    /// with [`AgentError::Cancelled`]. A runtime handle, so it is never serialized.
+    #[serde(skip)]
+    pub cancel: Option<CancelSignal>,
+    /// Receives the raw model text deltas of conversation turns, as trusted as
+    /// [`AgentOutput::content`] and not redacted. Summaries and calls under `pii` never stream.
+    #[serde(skip)]
+    pub stream: Option<Arc<dyn StreamObserver>>,
+    /// Worktree a workspace-bound call works in; `cmd.*` tools start there. `None` for an
+    /// unbound call. Runtime-only, so request hashes and tapes do not change.
+    #[serde(skip)]
+    pub workspace: Option<PathBuf>,
+}
+
+// Manual so the observer trait needs no `Debug`; it prints as present or absent.
+impl std::fmt::Debug for AgentRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentRequest")
+            .field("agent_name", &self.agent_name)
+            .field("initial_prompt", &self.initial_prompt)
+            .field("history", &self.history)
+            .field("system", &self.system)
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .field("policy", &self.policy)
+            .field("middleware", &self.middleware)
+            .field("allowed_tools", &self.allowed_tools)
+            .field("depth", &self.depth)
+            .field("parent_budget", &self.parent_budget)
+            .field("ancestor_roots", &self.ancestor_roots)
+            .field("output_schema", &self.output_schema)
+            .field("endpoint", &self.endpoint)
+            .field("retry", &self.retry)
+            .field("deadline", &self.deadline)
+            .field("price", &self.price)
+            .field("cancel", &self.cancel)
+            .field("stream", &self.stream.is_some())
+            .field("workspace", &self.workspace)
+            .finish()
+    }
 }
 
 /// Successful agent-loop output. Returns the LLM's terminal text
@@ -115,10 +193,22 @@ pub struct AgentOutput {
     /// Completion tokens across this run and its subagents; part of `total_tokens`.
     #[serde(default)]
     pub output_tokens: u64,
+    /// Prompt tokens served from a provider cache across this run and its subagents;
+    /// `pii` calls add none, and a `pii` agent reports zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_read_tokens: u64,
+    /// Prompt tokens written to a provider cache across this run and its subagents;
+    /// `pii` calls add none, and a `pii` agent reports zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_write_tokens: u64,
     /// Spend in USD across this run and its subagents. `None` when the
     /// agent has no `price`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_cost_usd: Option<f64>,
+    /// The effort the last conversation turn asked for and resolved to;
+    /// `None` when the agent requested no effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<EffortResolution>,
     /// State object produced by `SetState` calls during the loop. `None`
     /// when the agent made no `SetState` calls or the policy denied them;
     /// `AgentExecutor` then leaves `state` out of the result.
@@ -130,15 +220,93 @@ pub struct AgentOutput {
     pub json: Option<serde_json::Value>,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_zero(count: &u64) -> bool {
+    *count == 0
+}
+
+/// What an [`Agent`] call returns, on success and on failure. A call that
+/// fails before any model reply still records its prompt and resume results.
+#[derive(Debug)]
+#[must_use = "the transcript and result of an agent call"]
+pub struct AgentRun {
+    /// Messages the call added, so `history` followed by `transcript` is a valid next `history`.
+    /// Same copies the model saw, minus reasoning privacy would change (altered signed blocks fail
+    /// replay): text parts, text-bearing `Block`s, and all such blocks once a text part is dropped.
+    pub transcript: Vec<OrnoChatMessage>,
+    /// The final answer, or why the call failed.
+    pub result: Result<AgentOutput, AgentError>,
+}
+
 /// Agent-loop contract. Every agent call executes through an
 /// implementation of this trait. The `run_id` / `node_id` pair scopes
 /// events the impl emits into the shared `EventSink`.
 #[async_trait]
 pub trait Agent: Send + Sync {
-    async fn run(
-        &self,
-        run_id: &str,
-        node_id: &str,
-        req: AgentRequest,
-    ) -> Result<AgentOutput, AgentError>;
+    async fn run(&self, run_id: &str, node_id: &str, req: AgentRequest) -> AgentRun;
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::AgentOutput;
+
+    fn output(cache_read_tokens: u64, cache_write_tokens: u64) -> AgentOutput {
+        AgentOutput {
+            content: "done".into(),
+            finish_reason: None,
+            usage: None,
+            iterations: 0,
+            total_tokens: 15,
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_tokens,
+            cache_write_tokens,
+            total_cost_usd: None,
+            effort: None,
+            state: None,
+            json: None,
+        }
+    }
+
+    #[test]
+    fn agent_request_retry_policy_leaves_the_wire_unchanged() {
+        let mut req = crate::agent::loop_agent::tests::helpers::request();
+        let before = serde_json::to_value(&req).expect("serializes");
+
+        req.retry = crate::pipeline::RetryPolicy {
+            max_attempts: 7,
+            base_delay_ms: 11,
+            max_delay_ms: 1_300,
+        };
+        let after = serde_json::to_value(&req).expect("serializes");
+
+        assert_eq!(after, before);
+        assert!(after.get("retry").is_none(), "{after}");
+    }
+
+    #[test]
+    fn agent_output_omits_zero_cache_counts() {
+        let wire = serde_json::to_value(output(0, 0)).expect("serializes");
+
+        assert!(wire.get("cache_read_tokens").is_none(), "{wire}");
+        assert!(wire.get("cache_write_tokens").is_none(), "{wire}");
+    }
+
+    #[test]
+    fn agent_output_keeps_nonzero_cache_counts() {
+        let wire = serde_json::to_value(output(4, 2)).expect("serializes");
+
+        assert_eq!(
+            (&wire["cache_read_tokens"], &wire["cache_write_tokens"]),
+            (&json!(4), &json!(2)),
+            "{wire}"
+        );
+        let back: AgentOutput = serde_json::from_value(wire).expect("round-trips");
+        assert_eq!((back.cache_read_tokens, back.cache_write_tokens), (4, 2));
+    }
 }

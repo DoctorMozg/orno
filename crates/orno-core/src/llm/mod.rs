@@ -6,12 +6,14 @@
 
 pub mod dummy;
 pub mod genai;
+pub mod stream;
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -23,7 +25,8 @@ use crate::middleware::cache::{PromptCacheSettings, ReportedUsage};
 
 pub use dummy::DummyTransport;
 pub use dummy::ScriptedTransport;
-pub use genai::{GenAiTransport, provider_api_key_env};
+pub use genai::{GenAiTransport, GenAiTransportOptions, provider_api_key_env};
+pub use stream::{StreamDelta, StreamObserver};
 
 /// Every `provider` value an agent may name.
 pub const KNOWN_PROVIDERS: &[&str] = &["openai", "anthropic", "ollama", "openrouter"];
@@ -40,11 +43,17 @@ pub(crate) fn is_provider_auth_header(provider: &str, name: &str) -> bool {
 #[serde(rename_all = "UPPERCASE")]
 #[non_exhaustive]
 pub enum Effort {
+    /// Reasoning off, where the model can turn it off.
     None,
+    /// The lowest reasoning level.
     Low,
+    /// A moderate reasoning level.
     Medium,
+    /// A high reasoning level.
     High,
+    /// Above `HIGH`, for models that offer it.
     XHigh,
+    /// The highest reasoning level the model offers.
     Max,
 }
 
@@ -85,6 +94,16 @@ impl<'de> Deserialize<'de> for Effort {
     }
 }
 
+/// The effort a request asked for and the level the transport sends for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EffortResolution {
+    /// The agent's configured effort.
+    pub requested: Effort,
+    /// The level the transport selected for this model (`"none"`, `"minimal"`, `"low"`,
+    /// `"medium"`, `"high"`, `"xhigh"` or `"max"`); `None` leaves the endpoint default.
+    pub resolved: Option<String>,
+}
+
 /// Where and how to reach a provider when the agent does not use its
 /// default endpoint. Destinations and header values can hold credentials,
 /// so `Debug` hides them and the type is never serialized.
@@ -118,7 +137,8 @@ pub struct LlmRequest {
     /// Reasoning effort; an absent value leaves the endpoint default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
-    /// First user message.
+    /// First user message; empty when a seeded history carries the task as the
+    /// last `User` message in `messages`.
     pub prompt: Arc<str>,
     /// System prompt, when the agent has one.
     #[serde(default)]
@@ -143,6 +163,13 @@ pub struct LlmRequest {
     /// credentials never reach a tape and tape keys stay stable.
     #[serde(skip)]
     pub endpoint: Option<Arc<EndpointOverride>>,
+    /// Retries of a failed call. Skipped on the wire so tape keys stay stable.
+    #[serde(skip)]
+    pub retry: crate::pipeline::RetryPolicy,
+    /// When the call's or run's wall clock ends; a retry wait reaching it is not taken.
+    /// Runtime-only, so request hashes and tapes do not change.
+    #[serde(skip)]
+    pub deadline: Option<Instant>,
 }
 
 impl LlmRequest {
@@ -166,6 +193,8 @@ impl LlmRequest {
             tools: Arc::new(Vec::new()),
             prompt_cache: None,
             endpoint: None,
+            retry: crate::pipeline::RetryPolicy::default(),
+            deadline: None,
         }
     }
 
@@ -230,6 +259,88 @@ impl ReasoningPart {
     }
 }
 
+/// A provider content block orno does not model, kept verbatim so the
+/// provider that produced it gets it back on the next turn.
+///
+/// Echo order within an assistant turn is reasoning, raw blocks, text, then
+/// tool calls; the original interleaving is not preserved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawBlock {
+    /// `LlmRequest.provider` of the request that produced the block; only
+    /// requests to this provider carry it back.
+    pub provider: String,
+    /// `LlmRequest.model` of the request that produced the block.
+    pub model: String,
+    /// The block exactly as the provider sent it.
+    pub data: serde_json::Value,
+}
+
+impl RawBlock {
+    /// Bytes this block adds to a request, for context budgeting.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.data.to_string().len()
+    }
+}
+
+/// Image media types every supported provider accepts inline.
+const IMAGE_MEDIA_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// An inline image on a `User` or `ToolResult` message, as base64 data.
+///
+/// There is no URL form: genai's Anthropic adapter drops URL images.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImagePart {
+    /// One of `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+    pub media_type: String,
+    /// The image bytes, base64-encoded.
+    pub data: String,
+}
+
+impl ImagePart {
+    /// A base64 image of `media_type`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LlmError::ConfigError`] when `media_type` is not a supported
+    /// image type or `data` is empty.
+    pub fn base64(
+        media_type: impl Into<String>,
+        data: impl Into<String>,
+    ) -> Result<Self, LlmError> {
+        let image = Self {
+            media_type: media_type.into(),
+            data: data.into(),
+        };
+        image.validate().map_err(LlmError::ConfigError)?;
+        Ok(image)
+    }
+
+    /// The checks `base64` runs, for images that arrive deserialized, such as a seeded history.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if !IMAGE_MEDIA_TYPES.contains(&self.media_type.as_str()) {
+            return Err(format!(
+                "image media type `{}` is not supported; expected one of {}",
+                self.media_type,
+                IMAGE_MEDIA_TYPES.join(", "),
+            ));
+        }
+        if self.data.is_empty() {
+            return Err(format!(
+                "image of type `{}` has empty data",
+                self.media_type
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bytes this image adds to a request, for context budgeting: its base64 length.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.data.len()
+    }
+}
+
 /// A tool available for the model to call on this request.
 /// Orno-owned — `genai::Tool` stays behind `GenAiTransport`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,15 +361,21 @@ pub struct OrnoChatTool {
 #[serde(tag = "role", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum OrnoChatMessage {
-    /// A user turn carrying plain-text content.
+    /// A user turn carrying text and, optionally, images.
     User {
         /// The user's message text.
         content: String,
+        /// Images sent after the text.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImagePart>,
     },
     /// An assistant turn carrying plain-text content (no tool calls).
     Assistant {
         /// The assistant's message text.
         content: String,
+        /// Provider blocks orno does not model that came with this turn.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        raw: Vec<RawBlock>,
     },
     /// An assistant turn whose entire content is tool calls (no text).
     ToolCalls {
@@ -267,6 +384,9 @@ pub enum OrnoChatMessage {
         /// Reasoning the provider returned with these calls, sent back with them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reasoning: Vec<ReasoningPart>,
+        /// Provider blocks orno does not model that came with these calls.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        raw: Vec<RawBlock>,
     },
     /// A tool-execution result sent back to the model.
     ToolResult {
@@ -274,11 +394,54 @@ pub enum OrnoChatMessage {
         call_id: String,
         /// The tool's output, serialized as a string.
         content: String,
+        /// Images the tool returned, sent after the text.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImagePart>,
     },
 }
 
+impl OrnoChatMessage {
+    /// A user turn with plain-text `content`.
+    #[must_use]
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::User {
+            content: content.into(),
+            images: Vec::new(),
+        }
+    }
+
+    /// An assistant turn with plain-text `content` and no tool calls.
+    #[must_use]
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self::Assistant {
+            content: content.into(),
+            raw: Vec::new(),
+        }
+    }
+
+    /// The result of the tool call `call_id`, sent back to the model.
+    #[must_use]
+    pub fn tool_result(call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self::ToolResult {
+            call_id: call_id.into(),
+            content: content.into(),
+            images: Vec::new(),
+        }
+    }
+
+    /// An assistant turn made only of tool calls, with the reasoning that came with them.
+    #[must_use]
+    pub fn tool_calls(calls: Vec<OrnoChatToolCall>, reasoning: Vec<ReasoningPart>) -> Self {
+        Self::ToolCalls {
+            calls,
+            reasoning,
+            raw: Vec::new(),
+        }
+    }
+}
+
 /// A model reply.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LlmResponse {
     /// Text of the reply; empty when the turn is only tool calls.
     pub content: String,
@@ -297,22 +460,53 @@ pub struct LlmResponse {
     /// Reasoning that came with `tool_calls`, to send back with them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning: Vec<ReasoningPart>,
+    /// Provider blocks orno does not model, in reply order. Streamed turns
+    /// carry none, since the stream parser skips such blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_blocks: Vec<RawBlock>,
+}
+
+impl LlmResponse {
+    /// A plain-text reply; every other field is empty.
+    #[must_use]
+    pub fn text(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            ..Self::default()
+        }
+    }
+
+    /// A reply made only of `calls`, with no text, reasoning or usage.
+    #[must_use]
+    pub fn tool_calls(calls: Vec<OrnoChatToolCall>) -> Self {
+        Self {
+            tool_calls: calls,
+            ..Self::default()
+        }
+    }
 }
 
 /// Token counts for one LLM call.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct Usage {
-    /// Tokens in the request.
-    pub prompt_tokens: u32,
-    /// Tokens in the reply.
-    pub completion_tokens: u32,
+    /// Tokens in the request. Reads the pre-3.0 name `prompt_tokens` so old tapes replay.
+    #[serde(alias = "prompt_tokens")]
+    pub input_tokens: u32,
+    /// Tokens in the reply. Reads the pre-3.0 name `completion_tokens`.
+    #[serde(alias = "completion_tokens")]
+    pub output_tokens: u32,
     /// Sum charged against the token budget.
     pub total_tokens: u32,
-    /// Part of `prompt_tokens` served from the provider cache, when reported.
-    /// Priced, never emitted: cache observations reach events only through
-    /// opt-in `cache_telemetry`.
-    #[serde(default, skip_serializing)]
+    /// Part of `input_tokens` served from the provider cache, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_tokens: Option<u32>,
+    /// Part of `input_tokens` written to the provider cache, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u32>,
+    /// Part of `cache_write_tokens` written with the one-hour TTL, when the
+    /// provider reports the split.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_tokens: Option<u32>,
 }
 
 /// Every LLM call goes through this trait; implementations wrap a
@@ -326,6 +520,27 @@ pub trait LlmTransport: Send + Sync {
     /// Returns an [`LlmError`] when the provider call, configuration or
     /// response parsing fails.
     async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError>;
+
+    /// Send one request, hand reply text to `observer` as it arrives, and
+    /// return the reply [`complete`](Self::complete) would have returned.
+    ///
+    /// A transport that streams hands every delta to `observer` before this
+    /// returns, and its deltas concatenate to the reply's `content`. The
+    /// default calls `complete` and emits none, so the returned reply, not the
+    /// deltas, is authoritative. A streamed reply never carries provider
+    /// blocks the transport does not know, since the stream parser skips them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`LlmError`] when the provider call, configuration or
+    /// response parsing fails, including after some deltas were delivered.
+    async fn stream(
+        &self,
+        req: LlmRequest,
+        _observer: &dyn StreamObserver,
+    ) -> Result<LlmResponse, LlmError> {
+        self.complete(req).await
+    }
 
     /// Prepare any outbound destinations before the agent records a request start.
     /// The returned future sends the prepared request when polled.
@@ -341,6 +556,22 @@ pub trait LlmTransport: Send + Sync {
         _middleware: &ResolvedMiddleware,
     ) -> Result<PreparedCompletion<'_>, AgentError> {
         Ok(self.complete(req))
+    }
+
+    /// The effort `req` asks for and the level this transport sends for it;
+    /// `None` when the request has no effort. Called after
+    /// [`prepare_protected`](Self::prepare_protected) for a protected call, so
+    /// a network transport must not reach a destination it did not prepare. The
+    /// default, for in-process transports, reports the endpoint default.
+    async fn resolve_effort(
+        &self,
+        req: &LlmRequest,
+        _middleware: &ResolvedMiddleware,
+    ) -> Option<EffortResolution> {
+        req.effort.map(|requested| EffortResolution {
+            requested,
+            resolved: None,
+        })
     }
 }
 
@@ -449,5 +680,253 @@ mod tests {
             !wire.contains("sk-live-1") && !wire.contains("proxy.example"),
             "{wire}"
         );
+    }
+
+    // Tapes key LLM calls by the serialized request, so the retry policy must stay off the wire.
+    #[test]
+    fn llm_request_retry_policy_leaves_the_wire_unchanged() {
+        let mut req = LlmRequest::from_prompt("anthropic", "claude-sonnet-4-6", "hi");
+        req.max_tokens = Some(64);
+        let before = serde_json::to_string(&req).expect("serializes");
+
+        req.retry = crate::pipeline::RetryPolicy {
+            max_attempts: 7,
+            base_delay_ms: 11,
+            max_delay_ms: 1_300,
+        };
+        let after = serde_json::to_string(&req).expect("serializes");
+
+        assert_eq!(after, before);
+        assert!(!after.contains("max_attempts"), "{after}");
+        let back: LlmRequest = serde_json::from_str(&after).expect("deserializes");
+        assert_eq!(back.retry, crate::pipeline::RetryPolicy::default());
+    }
+
+    #[test]
+    fn text_response_leaves_every_other_field_empty() {
+        let resp = LlmResponse::text("x");
+
+        assert_eq!(resp.content, "x");
+        assert!(resp.tool_calls.is_empty(), "tool_calls");
+        assert!(resp.reasoning.is_empty(), "reasoning");
+        assert!(resp.usage.is_none(), "usage");
+        assert!(resp.finish_reason.is_none(), "finish_reason");
+        assert!(resp.reported_usage.is_none(), "reported_usage");
+    }
+
+    #[test]
+    fn message_constructors_keep_the_wire_shape() {
+        // Pin the exact keys so adding optional fields to these variants stays wire-compatible.
+        let tool_result =
+            serde_json::to_value(OrnoChatMessage::tool_result("c", "r")).expect("serializes");
+        assert_eq!(
+            tool_result,
+            serde_json::json!({"role": "tool_result", "call_id": "c", "content": "r"})
+        );
+        let user = serde_json::to_value(OrnoChatMessage::user("u")).expect("serializes");
+        assert_eq!(user, serde_json::json!({"role": "user", "content": "u"}));
+    }
+
+    fn server_tool_use() -> RawBlock {
+        RawBlock {
+            provider: "anthropic".into(),
+            model: "claude-sonnet-4-6".into(),
+            data: serde_json::json!({"type": "server_tool_use", "id": "srvtoolu_1",
+                "name": "web_search", "input": {"query": "q"}}),
+        }
+    }
+
+    fn read_call() -> OrnoChatToolCall {
+        OrnoChatToolCall {
+            call_id: "c1".into(),
+            fn_name: "Read".into(),
+            fn_arguments: serde_json::json!({"path": "a"}),
+        }
+    }
+
+    #[test]
+    fn constructors_without_raw_blocks_keep_the_wire_shape() {
+        let assistant = serde_json::to_value(OrnoChatMessage::assistant("x")).expect("serializes");
+        assert_eq!(
+            assistant,
+            serde_json::json!({"role": "assistant", "content": "x"})
+        );
+        let calls =
+            serde_json::to_value(OrnoChatMessage::tool_calls(vec![read_call()], Vec::new()))
+                .expect("serializes");
+        assert_eq!(
+            calls,
+            serde_json::json!({"role": "tool_calls", "calls": [
+                {"call_id": "c1", "fn_name": "Read", "fn_arguments": {"path": "a"}}
+            ]})
+        );
+    }
+
+    #[test]
+    fn constructors_leave_raw_blocks_empty() {
+        assert!(
+            matches!(OrnoChatMessage::assistant("x"), OrnoChatMessage::Assistant { raw, .. } if raw.is_empty()),
+            "assistant"
+        );
+        assert!(
+            matches!(
+                OrnoChatMessage::tool_calls(vec![read_call()], Vec::new()),
+                OrnoChatMessage::ToolCalls { raw, .. } if raw.is_empty()
+            ),
+            "tool_calls"
+        );
+        assert!(
+            LlmResponse::text("x").raw_blocks.is_empty(),
+            "LlmResponse::text"
+        );
+        assert!(
+            LlmResponse::tool_calls(vec![read_call()])
+                .raw_blocks
+                .is_empty(),
+            "LlmResponse::tool_calls"
+        );
+    }
+
+    #[test]
+    fn history_json_without_raw_parses_with_no_raw_blocks() {
+        let message: OrnoChatMessage =
+            serde_json::from_value(serde_json::json!({"role": "assistant", "content": "x"}))
+                .expect("deserializes");
+
+        assert!(
+            matches!(&message, OrnoChatMessage::Assistant { content, raw } if content == "x" && raw.is_empty()),
+            "{message:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::assistant(serde_json::json!({
+        "role": "assistant", "content": "Found it.",
+        "raw": [serde_json::to_value(server_tool_use()).unwrap()],
+    }))]
+    #[case::tool_calls(serde_json::json!({
+        "role": "tool_calls",
+        "calls": [{"call_id": "c1", "fn_name": "Read", "fn_arguments": {"path": "a"}}],
+        "raw": [serde_json::to_value(server_tool_use()).unwrap()],
+    }))]
+    fn raw_blocks_round_trip(#[case] wire: serde_json::Value) {
+        let message: OrnoChatMessage = serde_json::from_value(wire.clone()).expect("deserializes");
+
+        let raw = match &message {
+            OrnoChatMessage::Assistant { raw, .. } | OrnoChatMessage::ToolCalls { raw, .. } => raw,
+            other => panic!("unexpected variant {other:?}"),
+        };
+        assert_eq!(raw.as_slice(), [server_tool_use()]);
+        assert_eq!(serde_json::to_value(&message).expect("serializes"), wire);
+    }
+
+    #[test]
+    fn raw_block_serializes_its_tag_and_data_verbatim() {
+        assert_eq!(
+            serde_json::to_value(server_tool_use()).expect("serializes"),
+            serde_json::json!({
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-6",
+                "data": {"type": "server_tool_use", "id": "srvtoolu_1",
+                    "name": "web_search", "input": {"query": "q"}},
+            })
+        );
+    }
+
+    #[test]
+    fn response_serializes_raw_blocks_only_when_present() {
+        let plain = serde_json::to_value(LlmResponse::text("x")).expect("serializes");
+        assert!(plain.get("raw_blocks").is_none(), "{plain}");
+
+        let mut response = LlmResponse::text("x");
+        response.raw_blocks = vec![server_tool_use()];
+        let wire = serde_json::to_value(&response).expect("serializes");
+        assert_eq!(
+            wire["raw_blocks"],
+            serde_json::json!([serde_json::to_value(server_tool_use()).unwrap()])
+        );
+        let back: LlmResponse = serde_json::from_value(wire).expect("deserializes");
+        assert_eq!(back.raw_blocks, [server_tool_use()]);
+    }
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+    #[rstest::rstest]
+    #[case::png("image/png")]
+    #[case::jpeg("image/jpeg")]
+    #[case::gif("image/gif")]
+    #[case::webp("image/webp")]
+    fn image_part_accepts_supported_media_types(#[case] media_type: &str) {
+        let image = ImagePart::base64(media_type, PNG).expect("a supported media type");
+
+        assert_eq!(image.media_type, media_type);
+        assert_eq!(image.data, PNG);
+    }
+
+    #[rstest::rstest]
+    #[case::bmp("image/bmp")]
+    #[case::jpg_alias("image/jpg")]
+    #[case::svg("image/svg+xml")]
+    #[case::pdf("application/pdf")]
+    fn image_part_rejects_other_media_types(#[case] media_type: &str) {
+        match ImagePart::base64(media_type, PNG) {
+            Err(LlmError::ConfigError(message)) => {
+                assert!(message.contains(media_type), "{message}");
+            },
+            other => panic!("expected ConfigError for {media_type}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn image_part_rejects_empty_data() {
+        let result = ImagePart::base64("image/png", "");
+
+        assert!(
+            matches!(result, Err(LlmError::ConfigError(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn text_only_messages_carry_no_images() {
+        assert!(
+            matches!(OrnoChatMessage::user("x"), OrnoChatMessage::User { images, .. } if images.is_empty()),
+            "user"
+        );
+        assert!(
+            matches!(OrnoChatMessage::tool_result("c", "r"), OrnoChatMessage::ToolResult { images, .. } if images.is_empty()),
+            "tool_result"
+        );
+        let old: OrnoChatMessage =
+            serde_json::from_value(serde_json::json!({"role": "user", "content": "x"}))
+                .expect("deserializes");
+        assert!(
+            matches!(&old, OrnoChatMessage::User { content, images } if content == "x" && images.is_empty()),
+            "{old:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::user(serde_json::json!({
+        "role": "user", "content": "what is this?",
+        "images": [{"media_type": "image/png", "data": PNG}],
+    }))]
+    #[case::tool_result(serde_json::json!({
+        "role": "tool_result", "call_id": "c1", "content": "screenshot",
+        "images": [{"media_type": "image/png", "data": PNG}],
+    }))]
+    fn images_round_trip(#[case] wire: serde_json::Value) {
+        let message: OrnoChatMessage = serde_json::from_value(wire.clone()).expect("deserializes");
+
+        let images = match &message {
+            OrnoChatMessage::User { images, .. } | OrnoChatMessage::ToolResult { images, .. } => {
+                images
+            },
+            other => panic!("unexpected variant {other:?}"),
+        };
+        assert_eq!(images.len(), 1, "{images:?}");
+        assert_eq!(images[0].media_type, "image/png");
+        assert_eq!(images[0].data, PNG);
+        assert_eq!(serde_json::to_value(&message).expect("serializes"), wire);
     }
 }

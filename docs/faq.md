@@ -62,6 +62,10 @@ Yes. Calls start when the script makes them, so `Promise.all([ctx.agent.a(x), ct
 
 `SetState` writes single-level keys on the call's own `state`, which the script reads as `result.state`. A second call with the same key overwrites the prior value wholesale. The whole state is capped by `--stderr-tail-bytes` (default 2 KB). An oversize write fails the call and is rolled back, so the buffer never holds a half-written value. Secret values are redacted before storage. `SetState` needs `policy.allow_context_writes: true`. For typed answers, `output_schema` is often the better tool: see [Pass state between calls](how-to/pass-state-between-calls.md).
 
+## Is there a `context_trimmed` event?
+
+No. orno has no event or field by that name. The nearest one is [`history_compacted`](reference/events.md#history_compacted), emitted when an agent's conversation went over `max_message_history_bytes` and the loop removed its oldest turns. It reports the `strategy` (`truncate` or `summarize`), `evicted_messages`, the estimated `bytes_before` and `bytes_after`, and the `cap_bytes` that fired. Sizes are a byte estimate of message content, not provider tokens.
+
 ## How do I see what a pipeline will do without running it?
 
 Run `orno plan <pipeline.js>`. It prints the validated spec as JSON: defaults filled in, secrets as handles, no LLM calls, no network, no tool execution. Exit code is `0` iff the file loads and the spec validates. A reviewer audits the worst-case ceiling before authorizing spend. `orno validate` does the same check and prints a one-line summary instead.

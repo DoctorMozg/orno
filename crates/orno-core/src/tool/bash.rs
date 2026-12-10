@@ -15,13 +15,14 @@ use tokio::process::Command;
 use tracing::subscriber::{NoSubscriber, with_default};
 use tracing::{debug, instrument, warn};
 
-use super::path_guard::jail_path;
+use super::path_guard::{Access, jail_path};
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::{RecoverableKind, SandboxError, ToolError};
 use crate::events::{Redactor, ToolDenialCode, truncate_excerpt};
 use crate::middleware::command::{self, CapturedOutput, CommandIdentity, Termination};
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
-use crate::sandbox::Bwrap;
+use crate::pipeline::{BashEnv, Root, RootMode};
+use crate::sandbox::{Bwrap, SandboxSpec, missing_bwrap};
 use crate::util::child_guard::{CaptureOptions, ChildGuard, Collected, Finished, StreamCapture};
 
 /// Default `timeout_secs` when the caller omits the field.
@@ -47,9 +48,9 @@ const MAX_OUTPUT_BYTES_PER_STREAM: usize = 256 * 1024;
 const PROJECTION_TAIL_BYTES_PER_STREAM: usize = 32 * 1024;
 
 /// Allowlist of environment variables the spawned shell inherits.
-/// Everything outside this list is dropped via `Command::env_clear`
-/// so the agent cannot leak provider API keys or other host secrets
-/// into a child process. Each entry is a name the host process may
+/// Everything outside this list and the agent's `bash_env` is dropped via
+/// `Command::env_clear` so the agent cannot leak provider API keys or other
+/// host secrets into a child process. Each entry is a name the host process may
 /// or may not have set; missing entries are silently skipped.
 const SAFE_ENV_VARS: &[&str] = &["PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL", "TERM"];
 
@@ -89,39 +90,77 @@ impl BashHandler {
         script: &str,
         workdir: Option<&Path>,
     ) -> Result<Command, ToolError> {
-        let Some(spec) = inv.sandbox else {
-            let mut cmd = Command::new("/bin/sh");
-            cmd.arg("-c").arg(script);
-            if let Some(dir) = workdir {
-                cmd.current_dir(dir);
-            }
-            return Ok(cmd);
-        };
-        let denied = |e: SandboxError| ToolError::Denied {
-            code: ToolDenialCode::SandboxUnavailable,
-            reason: format!("sandboxed Bash cannot start: {e}"),
-        };
+        if let Some(spec) = inv.sandbox {
+            return self.sandboxed_command(spec, inv, script, workdir);
+        }
+        // Validation already demands a sandbox here; a code-built policy must not bypass it.
+        if let Some(ro) = inv.roots.iter().find(|root| root.mode() == RootMode::Ro) {
+            warn!(
+                root.path = %ro.path().display(),
+                "refusing unsandboxed Bash next to a read-only root"
+            );
+            return Err(ToolError::Denied {
+                code: ToolDenialCode::ReadOnlyRoot,
+                reason: format!(
+                    "Bash needs a `sandbox` to keep the read-only root `{}` read-only",
+                    ro.path().display(),
+                ),
+            });
+        }
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(script);
+        if let Some(dir) = workdir {
+            cmd.current_dir(dir);
+        }
+        Ok(cmd)
+    }
+
+    fn sandboxed_command(
+        &self,
+        spec: &SandboxSpec,
+        inv: &ToolInvocation<'_>,
+        script: &str,
+        workdir: Option<&Path>,
+    ) -> Result<Command, ToolError> {
         let bwrap = self
             .bwrap
             .as_ref()
-            .ok_or_else(|| denied(SandboxError::NotPrepared))?;
+            .ok_or_else(|| sandbox_denied(&missing_bwrap()))?;
         // A sandbox must start somewhere it mounts: the agent's first root
         // is the one place its policy already points at.
-        let start = match workdir.or_else(|| inv.roots.first().map(PathBuf::as_path)) {
+        let start = match workdir.or_else(|| inv.roots.first().map(Root::path)) {
             Some(dir) => dir.to_path_buf(),
             None => std::env::current_dir().map_err(|e| ToolError::from_io("Bash", "cwd", e))?,
         };
+        // Bash writes are confined by the mounts alone, so roots the sandbox
+        // omits are bound with their own mode instead of staying invisible.
+        let spec = spec
+            .with_root_binds(inv.roots)
+            .map_err(|e| sandbox_denied(&e))?;
+        debug!(
+            sandbox.ro = spec.ro.len(),
+            sandbox.rw = spec.rw.len(),
+            roots = inv.roots.len(),
+            "sandbox binds derived from roots"
+        );
         // The wrapper logs its resolved cwd. Keep that trace out of Bash
         // diagnostics, including legacy calls that can use a credential as cwd.
         with_default(NoSubscriber::default(), || {
             bwrap.wrap(
-                spec,
+                &spec,
                 &start,
                 "/bin/sh",
                 &["-c".to_string(), script.to_string()],
             )
         })
-        .map_err(denied)
+        .map_err(|e| sandbox_denied(&e))
+    }
+}
+
+fn sandbox_denied(e: &SandboxError) -> ToolError {
+    ToolError::Denied {
+        code: ToolDenialCode::SandboxUnavailable,
+        reason: format!("sandboxed Bash cannot start: {e}"),
     }
 }
 
@@ -212,18 +251,7 @@ impl BashHandler {
             check_bash_identity(&inv, &path.to_string_lossy())?;
         }
         let mut cmd = self.command(&inv, &command, workdir.as_deref())?;
-        // Drop every host environment variable, then re-export only the
-        // entries on the safe allowlist. Without this the spawned shell
-        // would inherit provider API keys (`OPENAI_API_KEY`, etc.) and
-        // any other secrets the orno process was launched with — a
-        // prompt-injected command could exfiltrate them with a single
-        // `env` or `curl`.
-        cmd.env_clear();
-        for name in SAFE_ENV_VARS {
-            if let Ok(val) = std::env::var(name) {
-                cmd.env(name, val);
-            }
-        }
+        apply_child_env(&mut cmd, inv.bash_env)?;
 
         debug!(
             timeout_secs,
@@ -240,6 +268,38 @@ impl BashHandler {
         captured.trace_completion();
         Ok(captured)
     }
+}
+
+/// The child sees the safe allowlist, then `bash_env.pass` copied from the host, then
+/// `bash_env.set`, so `set` wins. Nothing else of the host environment reaches it.
+fn apply_child_env(cmd: &mut Command, env: &BashEnv) -> Result<(), ToolError> {
+    // Provider keys live in orno's own environment; a prompt-injected `env` must not see them.
+    cmd.env_clear();
+    for name in SAFE_ENV_VARS
+        .iter()
+        .copied()
+        .chain(env.pass.iter().map(String::as_str))
+    {
+        if let Ok(val) = std::env::var(name) {
+            cmd.env(name, val);
+        }
+    }
+    for (name, value) in &env.set {
+        let value = value.expose().map_err(|e| ToolError::Invocation {
+            name: "Bash".to_string(),
+            source: Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("`bash_env.set.{name}`: {e}"),
+            )),
+        })?;
+        cmd.env(name, value);
+    }
+    debug!(
+        bash_env.pass = env.pass.len(),
+        bash_env.set = env.set.len(),
+        "bash child environment prepared"
+    );
+    Ok(())
 }
 
 fn check_bash_identity(inv: &ToolInvocation<'_>, value: &str) -> Result<(), ToolError> {
@@ -260,14 +320,14 @@ async fn bash_workdir(
         if inv.pii_policy().is_some() {
             // Check the same resolved directory the child will receive.
             let resolved = match root {
-                Some(root) => tokio::fs::canonicalize(root).await,
+                Some(root) => tokio::fs::canonicalize(root.path()).await,
                 None => std::env::current_dir(),
             };
             return resolved
                 .map(Some)
                 .map_err(|e| ToolError::from_io("Bash", "cwd", e));
         }
-        return Ok(root.cloned());
+        return Ok(root.map(|root| root.path().to_path_buf()));
     };
     let root = root.ok_or_else(|| ToolError::Denied {
         code: ToolDenialCode::NoRoots,
@@ -275,7 +335,9 @@ async fn bash_workdir(
                  no jail boundary is configured for this agent"
             .to_string(),
     })?;
-    jail_path(std::slice::from_ref(root), dir).await.map(Some)
+    jail_path(std::slice::from_ref(root), dir, Access::Read)
+        .await
+        .map(Some)
 }
 
 pub(crate) struct BashCapture {
@@ -749,7 +811,7 @@ mod tests {
         // is non-empty. An LLM trying to cd outside the root must get Denied.
         let root = TempDir::new().expect("create root");
         let outside = TempDir::new().expect("create outside");
-        let roots = vec![root.path().to_path_buf()];
+        let roots = vec![Root::rw(root.path())];
 
         let handler = BashHandler::default();
         let err = handler
@@ -773,7 +835,7 @@ mod tests {
     #[tokio::test]
     async fn cwd_escape_is_denied_not_invocation() {
         let root = TempDir::new().expect("create root");
-        let roots = vec![root.path().to_path_buf()];
+        let roots = vec![Root::rw(root.path())];
 
         let err = BashHandler::default()
             .invoke(
@@ -792,7 +854,7 @@ mod tests {
         // Companion: cwd inside the declared root must work normally.
         let root = TempDir::new().expect("create root");
         let canonical = root.path().canonicalize().expect("canonicalize");
-        let roots = vec![root.path().to_path_buf()];
+        let roots = vec![Root::rw(root.path())];
 
         let handler = BashHandler::default();
         let out = handler
@@ -811,6 +873,35 @@ mod tests {
             out.contains(expected),
             "output should contain root path {expected}: {out}",
         );
+    }
+
+    // A `cwd` is a read: an ro root jails it but does not refuse it. Bash next to an
+    // ro root needs a sandbox, so this runs under bubblewrap.
+    #[cfg(all(target_os = "linux", feature = "sandbox"))]
+    #[tokio::test]
+    async fn cwd_inside_a_read_only_root_is_allowed() {
+        let root = TempDir::new().expect("create root");
+        let canonical = root.path().canonicalize().expect("canonicalize");
+        let roots = vec![Root::ro(root.path())];
+        let sandbox = SandboxSpec {
+            ro: Vec::new(),
+            rw: Vec::new(),
+            network: false,
+        };
+        let bwrap = Bwrap::locate().expect("bubblewrap is required to run the sandbox tests");
+
+        let out = BashHandler::with_sandbox(Some(Arc::new(bwrap)))
+            .invoke(
+                ToolInvocation {
+                    sandbox: Some(&sandbox),
+                    ..ToolInvocation::for_test_with_roots("call-1", &roots)
+                },
+                json!({ "command": "pwd -P", "cwd": root.path().to_str().unwrap() }),
+            )
+            .await
+            .expect("cwd in an ro root must succeed");
+
+        assert!(out.contains(canonical.to_str().expect("utf8")), "{out}");
     }
 
     /// F16 regression: switching from `try_join!` to `join!` must still
@@ -987,7 +1078,7 @@ mod tests {
     #[tokio::test]
     async fn without_a_cwd_the_shell_starts_in_the_first_root() {
         let root = TempDir::new().expect("tempdir");
-        let roots = [root.path().to_path_buf()];
+        let roots = [Root::rw(root.path())];
 
         let out = BashHandler::default()
             .invoke(
@@ -1226,5 +1317,331 @@ mod tests {
                 .unwrap()
                 .starts_with("exit_code: signal (signal: 15)\n")
         );
+    }
+
+    // Without the feature, a sandboxed call is denied even when a `Bwrap` handle is present.
+    #[cfg(all(unix, not(feature = "sandbox")))]
+    #[rstest::rstest]
+    #[case::without_bwrap(false)]
+    #[case::with_bwrap(true)]
+    #[tokio::test]
+    async fn without_the_feature_a_sandboxed_call_is_denied(#[case] has_bwrap: bool) {
+        let dir = TempDir::new().expect("create tempdir");
+        let marker = dir.path().join("ran");
+        let spec = SandboxSpec {
+            ro: vec![],
+            rw: vec![dir.path().to_path_buf()],
+            network: false,
+        };
+        let handler = BashHandler::with_sandbox(
+            has_bwrap.then(|| Arc::new(Bwrap::for_test(Path::new("/nonexistent/bwrap")))),
+        );
+
+        let err = handler
+            .invoke(
+                ToolInvocation {
+                    sandbox: Some(&spec),
+                    ..ToolInvocation::for_test("call-1")
+                },
+                json!({ "command": format!("touch {}", marker.display()) }),
+            )
+            .await
+            .expect_err("a sandboxed call must be denied");
+
+        match err {
+            ToolError::Denied {
+                code: ToolDenialCode::SandboxUnavailable,
+                reason,
+            } => assert!(reason.contains("`sandbox` cargo feature"), "{reason}"),
+            other => panic!("expected a SandboxUnavailable denial, got {other:?}"),
+        }
+        assert!(!marker.exists(), "the call ran unconfined");
+    }
+
+    #[tokio::test]
+    async fn bash_without_a_sandbox_next_to_an_ro_root_is_denied() {
+        let dir = TempDir::new().expect("tempdir");
+        let vendor = dir.path().join("vendor");
+        std::fs::create_dir(&vendor).expect("mkdir");
+        let roots = vec![Root::rw(dir.path()), Root::ro(&vendor)];
+        let marker = vendor.join("ran");
+
+        let err = BashHandler::default()
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "command": format!("touch {}", marker.display()) }),
+            )
+            .await
+            .expect_err("an unsandboxed shell next to an ro root must be denied");
+
+        match err {
+            ToolError::Denied {
+                code: ToolDenialCode::ReadOnlyRoot,
+                reason,
+            } => assert!(reason.contains("needs a `sandbox`"), "{reason}"),
+            other => panic!("expected a ReadOnlyRoot denial, got {other:?}"),
+        }
+        assert!(!marker.exists(), "the call ran unconfined");
+    }
+
+    mod bash_env {
+        use std::collections::BTreeMap;
+
+        use super::*;
+        use crate::events::redactor::REDACTION_MARKER;
+        use crate::pipeline::{BashEnv, SecretString};
+
+        const CANARY: &str = "orno-bash-env-canary-7f3a9c2e";
+
+        fn env_of(set: &[(&str, SecretString)], pass: &[&str]) -> BashEnv {
+            BashEnv {
+                set: set
+                    .iter()
+                    .map(|(name, value)| ((*name).to_string(), value.clone()))
+                    .collect(),
+                pass: pass.iter().map(ToString::to_string).collect(),
+            }
+        }
+
+        async fn run_with_env(env: &BashEnv, command: &str) -> Result<String, ToolError> {
+            BashHandler::default()
+                .invoke(
+                    ToolInvocation {
+                        bash_env: env,
+                        ..ToolInvocation::for_test("call-1")
+                    },
+                    json!({ "command": command }),
+                )
+                .await
+        }
+
+        /// Cargo exports the package name to the test process; nothing else sets it.
+        fn host_pkg_name() -> String {
+            let value = std::env::var("CARGO_PKG_NAME")
+                .expect("cargo sets CARGO_PKG_NAME for the test process");
+            assert_eq!(value, env!("CARGO_PKG_NAME"));
+            value
+        }
+
+        #[tokio::test]
+        async fn set_value_from_a_secret_is_redacted_in_bash_output() {
+            let env = env_of(&[("TOKEN", SecretString::Literal(CANARY.into()))], &[]);
+            let redactor =
+                Redactor::new(&BTreeMap::from([("TOKEN".to_string(), CANARY.to_string())]));
+
+            let out = BashHandler::default()
+                .invoke(
+                    ToolInvocation {
+                        bash_env: &env,
+                        redactor: Some(&redactor),
+                        ..ToolInvocation::for_test("call-1")
+                    },
+                    json!({ "command": "echo \"len=${#TOKEN}\"; echo $TOKEN" }),
+                )
+                .await
+                .expect("echo must succeed");
+
+            assert!(
+                out.contains(&format!("len={}", CANARY.len())),
+                "TOKEN did not reach the shell: {out}"
+            );
+            assert!(out.contains(REDACTION_MARKER), "{out}");
+            assert!(!out.contains(CANARY), "secret leaked: {out}");
+        }
+
+        #[tokio::test]
+        async fn set_extends_the_safe_allowlist() {
+            let env = env_of(&[("ORNO_TEST_FOO", "from-set".into())], &[]);
+            let host_path = std::env::var("PATH").expect("PATH is set");
+
+            let out = run_with_env(&env, "echo \"foo=$ORNO_TEST_FOO\"; echo \"path=$PATH\"")
+                .await
+                .unwrap();
+
+            assert!(out.contains("foo=from-set\n"), "{out}");
+            assert!(out.contains(&format!("path={host_path}\n")), "{out}");
+        }
+
+        #[rstest::rstest]
+        #[case::over_the_allowlist(&[], "HOME")]
+        #[case::over_pass(&["CARGO_PKG_NAME"], "CARGO_PKG_NAME")]
+        #[tokio::test]
+        async fn set_wins(#[case] pass: &[&str], #[case] name: &str) {
+            let env = env_of(&[(name, "/orno-set-wins".into())], pass);
+
+            let out = run_with_env(&env, &format!("echo \"v=${name}\""))
+                .await
+                .unwrap();
+
+            assert!(out.contains("v=/orno-set-wins\n"), "{out}");
+        }
+
+        #[tokio::test]
+        async fn pass_copies_a_host_variable() {
+            let expected = host_pkg_name();
+            let env = env_of(&[], &["CARGO_PKG_NAME"]);
+
+            let out = run_with_env(&env, "echo \"pkg=[$CARGO_PKG_NAME]\"")
+                .await
+                .unwrap();
+
+            assert!(out.contains(&format!("pkg=[{expected}]")), "{out}");
+        }
+
+        #[tokio::test]
+        async fn host_variable_not_passed_stays_invisible() {
+            let host_value = host_pkg_name();
+            let env = env_of(&[("ORNO_TEST_FOO", "x".into())], &["ORNO_TEST_OTHER"]);
+
+            let out = run_with_env(&env, "echo \"pkg=[$CARGO_PKG_NAME]\"")
+                .await
+                .unwrap();
+
+            assert!(out.contains("pkg=[]"), "{out}");
+            assert!(!out.contains(&host_value), "{out}");
+        }
+
+        #[tokio::test]
+        async fn passing_a_name_the_host_lacks_leaves_it_unset() {
+            let env = env_of(&[], &["ORNO_TEST_SURELY_UNSET_ON_HOST"]);
+
+            let out = run_with_env(&env, "echo \"v=${ORNO_TEST_SURELY_UNSET_ON_HOST-unset}\"")
+                .await
+                .unwrap();
+
+            assert!(out.contains("v=unset"), "{out}");
+        }
+
+        #[tokio::test]
+        async fn unresolved_secret_in_set_is_an_error_and_the_command_does_not_run() {
+            let dir = TempDir::new().expect("tempdir");
+            let marker = dir.path().join("ran");
+            let env = env_of(&[("TOKEN", SecretString::secret("API_TOKEN"))], &[]);
+
+            let err = run_with_env(&env, &format!("touch {}", marker.display()))
+                .await
+                .expect_err("an unresolved secret handle must not run silently");
+
+            let ToolError::Invocation { name, source } = &err else {
+                panic!("expected ToolError::Invocation, got {err:?}");
+            };
+            assert_eq!(name, "Bash");
+            // The variable is `TOKEN`; `API_TOKEN` is only the secret it refers to.
+            let message = format!("{err}: {source}");
+            assert!(
+                message.replace("API_TOKEN", "").contains("TOKEN"),
+                "{message}"
+            );
+            assert!(!marker.exists(), "the command ran without TOKEN");
+        }
+
+        #[rstest::rstest]
+        #[case::literal(SecretString::Literal("v".into()))]
+        #[case::unresolved(SecretString::secret("API_TOKEN"))]
+        #[tokio::test]
+        async fn read_only_root_refusal_comes_before_env_setup(#[case] value: SecretString) {
+            let dir = TempDir::new().expect("tempdir");
+            let vendor = dir.path().join("vendor");
+            std::fs::create_dir(&vendor).expect("mkdir");
+            let roots = vec![Root::rw(dir.path()), Root::ro(&vendor)];
+            let env = env_of(&[("TOKEN", value)], &["CARGO_PKG_NAME"]);
+
+            let err = BashHandler::default()
+                .invoke(
+                    ToolInvocation {
+                        bash_env: &env,
+                        ..ToolInvocation::for_test_with_roots("call-1", &roots)
+                    },
+                    json!({ "command": "true" }),
+                )
+                .await
+                .expect_err("an unsandboxed shell next to an ro root must be denied");
+
+            assert!(
+                matches!(
+                    err,
+                    ToolError::Denied {
+                        code: ToolDenialCode::ReadOnlyRoot,
+                        ..
+                    }
+                ),
+                "got {err:?}"
+            );
+        }
+
+        // The refusal sits in bind derivation, before bwrap runs, so no sandbox is ever entered.
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        #[rstest::rstest]
+        #[case::literal(SecretString::Literal("v".into()))]
+        #[case::unresolved(SecretString::secret("API_TOKEN"))]
+        #[tokio::test]
+        async fn dotdot_root_refusal_comes_before_env_setup(#[case] value: SecretString) {
+            let dir = TempDir::new().expect("tempdir");
+            for sub in ["a", "b"] {
+                std::fs::create_dir(dir.path().join(sub)).expect("mkdir");
+            }
+            let roots = vec![Root::rw(dir.path()), Root::rw(dir.path().join("a/../b"))];
+            let sandbox = SandboxSpec {
+                ro: Vec::new(),
+                rw: Vec::new(),
+                network: false,
+            };
+            let bwrap = Bwrap::locate().expect("bubblewrap is required to run the sandbox tests");
+            let env = env_of(&[("TOKEN", value)], &["CARGO_PKG_NAME"]);
+            let marker = dir.path().join("b/ran");
+
+            let err = BashHandler::with_sandbox(Some(Arc::new(bwrap)))
+                .invoke(
+                    ToolInvocation {
+                        sandbox: Some(&sandbox),
+                        bash_env: &env,
+                        ..ToolInvocation::for_test_with_roots("call-1", &roots)
+                    },
+                    json!({ "command": format!("touch {}", marker.display()) }),
+                )
+                .await
+                .expect_err("a root with `..` must be refused");
+
+            match err {
+                ToolError::Denied {
+                    code: ToolDenialCode::SandboxUnavailable,
+                    reason,
+                } => assert!(reason.contains("`..`"), "{reason}"),
+                other => panic!("expected the `..` refusal, got {other:?}"),
+            }
+            assert!(!marker.exists(), "the command ran");
+        }
+
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        #[tokio::test]
+        async fn set_and_pass_apply_inside_the_sandbox() {
+            let root = TempDir::new().expect("create root");
+            let roots = vec![Root::rw(root.path())];
+            let sandbox = SandboxSpec {
+                ro: Vec::new(),
+                rw: Vec::new(),
+                network: false,
+            };
+            let bwrap = Bwrap::locate().expect("bubblewrap is required to run the sandbox tests");
+            let expected = host_pkg_name();
+            let env = env_of(&[("ORNO_TEST_FOO", "from-set".into())], &["CARGO_PKG_NAME"]);
+
+            let out = BashHandler::with_sandbox(Some(Arc::new(bwrap)))
+                .invoke(
+                    ToolInvocation {
+                        sandbox: Some(&sandbox),
+                        bash_env: &env,
+                        ..ToolInvocation::for_test_with_roots("call-1", &roots)
+                    },
+                    json!({ "command": "echo \"foo=$ORNO_TEST_FOO pkg=$CARGO_PKG_NAME\"" }),
+                )
+                .await
+                .expect("sandboxed echo must succeed");
+
+            assert!(
+                out.contains(&format!("foo=from-set pkg={expected}")),
+                "{out}"
+            );
+        }
     }
 }

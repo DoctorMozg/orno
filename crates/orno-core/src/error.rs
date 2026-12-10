@@ -118,7 +118,8 @@ pub enum ScriptError {
 }
 
 /// Why a sandbox cannot be set up or applied. The first three variants stop
-/// a run before it starts; the rest surface when a call is wrapped.
+/// a run before it starts; the rest surface when a call is wrapped, except
+/// `FeatureDisabled`, which can do either.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SandboxError {
@@ -158,6 +159,10 @@ pub enum SandboxError {
     /// A sandboxed call reached an executor that was built without `bwrap`.
     #[error("a sandbox is configured but this executor has no `bwrap`")]
     NotPrepared,
+
+    /// A sandbox is configured in a build compiled without bubblewrap support.
+    #[error("a sandbox is configured but this orno-core build lacks the `sandbox` cargo feature")]
+    FeatureDisabled,
 }
 
 /// Failures of a JS run recording.
@@ -284,6 +289,9 @@ pub enum MergeError {
 /// the variants enforced by the strictness contract: `InvalidPolicy`,
 /// `IterationLimitExceeded`, `UnknownToolCalled`, `UnregisteredTool`,
 /// `BudgetExceeded`, `OutputSchemaViolation`, and `ParseFailed`.
+/// `HookAborted` is raised when an embedder's [`crate::agent::LoopHooks`] stops the run,
+/// whether the hook fired in this agent or in a subagent at any depth.
+/// `Cancelled` is raised when the embedder cancels through `AgentRequest.cancel`.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum AgentError {
@@ -349,6 +357,15 @@ pub enum AgentError {
     /// underlying `LlmError` for classification.
     #[error(transparent)]
     Llm(#[from] LlmError),
+
+    /// An embedder hook refused to let the run go on. `hook` is
+    /// `before_llm_call`, `before_dispatch` or `after_result`.
+    #[error("hook `{hook}` aborted the agent run: {reason}")]
+    HookAborted { hook: String, reason: String },
+
+    /// The embedder cancelled the call through its [`crate::agent::CancelHandle`].
+    #[error("agent call cancelled by the embedder")]
+    Cancelled,
 }
 
 #[derive(Debug, Error)]
@@ -429,6 +446,15 @@ pub enum McpError {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    /// A `tools/call` ran past its limit (call timeout cut to the run's remaining wall clock).
+    /// `after_secs: 0` means the run deadline had passed and nothing was sent.
+    #[error("MCP server `{server}` tool `{tool}` {}", call_timed_out_reason(*.after_secs))]
+    CallTimedOut {
+        server: String,
+        tool: String,
+        after_secs: u64,
+    },
+
     /// MCP-protocol-level tool error (server returned `isError: true`).
     /// This is data, not a transport failure — the tool ran but reported
     /// an error payload. Distinct from `CallFailed` which is a wire/transport
@@ -439,6 +465,14 @@ pub enum McpError {
         tool: String,
         message: String,
     },
+}
+
+fn call_timed_out_reason(after_secs: u64) -> String {
+    if after_secs == 0 {
+        "was not called: the run's time budget ran out".to_string()
+    } else {
+        format!("timed out after {after_secs}s")
+    }
 }
 
 /// The `HandshakeFailed` source when an MCP server's startup (spawn or
@@ -553,6 +587,12 @@ pub enum ToolError {
         code: crate::events::ToolDenialCode,
         reason: String,
     },
+
+    /// Raised only by `SubagentHandler` when a subagent's hook stopped its run;
+    /// the parent loop re-raises it as [`AgentError::HookAborted`].
+    #[error("hook `{hook}` aborted the agent run: {reason}")]
+    #[non_exhaustive]
+    HookAborted { hook: String, reason: String },
 }
 
 impl ToolError {

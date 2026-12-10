@@ -65,7 +65,7 @@ fn assert_direct_contract(rows: &[Value]) {
         assert_eq!(row["tool_round_trip"], true);
         assert_eq!(
             row["usage"],
-            json!({"input_tokens": 40, "output_tokens": 11})
+            json!({"input_tokens": 40, "output_tokens": 11, "total_tokens": 51})
         );
         assert_eq!(row["retrieval"], "absent_on_wire");
         assert_eq!(row["pii"]["synthetic_email"], "visible");

@@ -262,11 +262,22 @@
     return { name: workspace.name, path: workspace.path };
   };
 
+  // Shallow on purpose: the host parses every message and names the bad one.
+  const chatRoles = ["user", "assistant", "tool_calls", "tool_result"];
+  const checkHistory = (where, history) => {
+    if (history === undefined) return undefined;
+    const ok = Array.isArray(history) &&
+      history.every((m) => m !== null && typeof m === "object" && chatRoles.includes(m.role));
+    if (!ok) throw new TypeError(`${where}: history must be an array of chat messages with role ${chatRoles.join(", ")}`);
+    return history;
+  };
+
   const agentCall = (name) => async (prompt, opts) => {
     const where = `ctx.agent.${name}`;
     if (typeof prompt !== "string") throw new TypeError(`${where}: prompt must be a string`);
-    const o = checkOpts(where, opts, ["input", "timeout_secs", "workspace"]);
+    const o = checkOpts(where, opts, ["input", "timeout_secs", "workspace", "history"]);
     const workspace = checkWorkspace(where, o.workspace);
+    const history = checkHistory(where, o.history);
     let inputJson;
     let text = prompt;
     if (o.input !== undefined) {
@@ -281,7 +292,7 @@
       inputJson = `{"json":${stringify(json)},"inspectable":${inspectable},"tag":${stringify(tag)},"prompt":${stringify(prompt)}}`;
     }
     // Input serialization can change an option before dispatch.
-    const payload = { prompt: text, timeout_secs: o.timeout_secs, workspace };
+    const payload = { prompt: text, timeout_secs: o.timeout_secs, workspace, history };
     return dispatch("agent", name, payload, o, inputJson);
   };
 

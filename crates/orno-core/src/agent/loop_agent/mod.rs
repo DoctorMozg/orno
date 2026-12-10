@@ -12,12 +12,17 @@
 //! `function.name`, and are mapped back when routing a tool call.
 //!
 //! `mod.rs` owns the struct and tests, `policy.rs` the effect gate and
-//! parse retry, `run.rs` the loop.
+//! parse retry, `run.rs` the loop, `turns.rs` the seeded history and transcript,
+//! `hooks.rs` the embedder hooks.
 
 mod compaction;
 mod history;
+mod hooks;
 pub(crate) mod policy;
 mod run;
+mod turns;
+
+pub use hooks::{AssistantTurn, HookAbort, HookContext, LlmCallKind, LoopHooks, NoopHooks};
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -28,9 +33,11 @@ use serde_json::{Value, json};
 use crate::error::{AgentError, LlmError};
 use crate::events::redactor::Keep;
 use crate::events::{EventSink, Redactor};
-use crate::llm::{LlmRequest, LlmTransport, OrnoChatMessage, is_provider_auth_header};
+use crate::llm::{
+    ImagePart, LlmRequest, LlmTransport, OrnoChatMessage, RawBlock, is_provider_auth_header,
+};
 use crate::middleware::ResolvedMiddleware;
-use crate::middleware::privacy::{self, Boundary, Decision, Disposition, Payload};
+use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::tool::ToolHandler;
 use crate::tool::net_guard::{HostResolver, SystemResolver};
 
@@ -74,6 +81,7 @@ pub struct LoopAgentConfig {
 pub struct LoopAgent {
     config: LoopAgentConfig,
     resolver: Arc<dyn HostResolver>,
+    hooks: Arc<dyn LoopHooks>,
 }
 
 impl LoopAgent {
@@ -82,7 +90,15 @@ impl LoopAgent {
         Self {
             config,
             resolver: Arc::new(SystemResolver),
+            hooks: Arc::new(NoopHooks),
         }
+    }
+
+    /// Attach embedder hooks; subagent loops driven by this agent share them.
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: Arc<dyn LoopHooks>) -> Self {
+        self.hooks = hooks;
+        self
     }
 
     /// Swap the DNS used by the network policy gate for a fake.
@@ -292,14 +308,25 @@ impl LoopAgent {
         message: &mut OrnoChatMessage,
     ) -> Result<(), AgentError> {
         match message {
-            OrnoChatMessage::User { content } | OrnoChatMessage::Assistant { content } => {
+            OrnoChatMessage::User { content, images } => {
+                Self::refuse_images(images)?;
                 self.protect_text(middleware, content)?;
             },
-            OrnoChatMessage::ToolResult { call_id, content } => {
+            OrnoChatMessage::Assistant { content, raw } => {
+                self.protect_text(middleware, content)?;
+                self.protect_raw_blocks(middleware, raw)?;
+            },
+            OrnoChatMessage::ToolResult {
+                call_id,
+                content,
+                images,
+            } => {
+                Self::refuse_images(images)?;
                 self.apply_privacy(middleware, Payload::Text(call_id), Boundary::Identity)?;
                 self.protect_text(middleware, content)?;
             },
-            OrnoChatMessage::ToolCalls { calls, .. } => {
+            OrnoChatMessage::ToolCalls { calls, raw, .. } => {
+                self.protect_raw_blocks(middleware, raw)?;
                 for call in calls {
                     for text in [&mut call.call_id, &mut call.fn_name] {
                         self.apply_privacy(middleware, Payload::Text(text), Boundary::Identity)?;
@@ -311,6 +338,42 @@ impl LoopAgent {
                     )?;
                 }
             },
+        }
+        Ok(())
+    }
+
+    /// Images cannot be scanned for PII, so a request carrying any is blocked
+    /// as a payload type the policy cannot inspect.
+    fn refuse_images(images: &[ImagePart]) -> Result<(), AgentError> {
+        if images.is_empty() {
+            return Ok(());
+        }
+        Self::check_privacy_decision(Decision {
+            disposition: Disposition::Blocked(BlockReason::RequiredType),
+            rules: Vec::new(),
+        })?;
+        Ok(())
+    }
+
+    /// Scans a raw block's readable strings under `raw_block`, opaque keys skipped at any depth,
+    /// and writes redactions back in place; non-object data is scanned whole.
+    fn protect_raw_blocks(
+        &self,
+        middleware: &ResolvedMiddleware,
+        raw: &mut [RawBlock],
+    ) -> Result<(), AgentError> {
+        for block in raw {
+            let Some(mut projection) = turns::raw_block_text(&block.data) else {
+                continue;
+            };
+            let decision = self.apply_privacy(
+                middleware,
+                Payload::Json(&mut projection),
+                Boundary::Content,
+            )?;
+            if decision.disposition == Disposition::Redacted {
+                turns::write_raw_block_text(&mut block.data, projection);
+            }
         }
         Ok(())
     }
@@ -404,14 +467,21 @@ pub fn wire_name(tool_name: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     mod arc_invariant;
+    mod cancel;
+    mod command_tools;
     mod cost_budget;
     mod events;
-    mod helpers;
+    pub(crate) mod helpers;
     mod history_compaction;
+    mod hooks;
+    mod images;
+    mod llm_request_fields;
     mod output_schema;
     mod parse_retry;
+    mod raw_blocks;
+    mod streaming;
     mod strictness_effects;
     mod strictness_iteration;
     mod strictness_resources;
@@ -419,6 +489,8 @@ mod tests {
     mod subagent;
     mod tool_denials;
     mod tool_errors;
+    mod tool_images;
+    mod transcript;
 
     use super::wire_name;
 

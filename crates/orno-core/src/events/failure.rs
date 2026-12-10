@@ -76,7 +76,10 @@ pub enum ToolDenialCode {
     DnsFailed,
     /// A path escapes the agent's `roots`, `..` included.
     OutsideRoots,
-    /// A path is malformed or names something other than a regular file.
+    /// A write lands in a path whose most specific root is `ro`, an `ro` root cannot be located,
+    /// or `Bash` has no `sandbox` while the agent has an `ro` root.
+    ReadOnlyRoot,
+    /// A path is malformed or names something other than a regular file, or a root contains `..`.
     InvalidPath,
     /// The handler refused to follow a symlink.
     Symlink,
@@ -84,7 +87,8 @@ pub enum ToolDenialCode {
     NoRoots,
     /// The `Bash` sandbox could not start.
     SandboxUnavailable,
-    /// A subagent's roots are not inside its parent's roots.
+    /// A subagent's roots or `sandbox` `rw` paths escape those of its parent or any rooted ancestor,
+    /// or it lists `Bash` without sandboxed roots while one of them has an `ro` root.
     SubagentRootEscape,
 }
 
@@ -104,7 +108,7 @@ pub(crate) const NOT_LISTED_REASON: &str = "tool is not listed in allowed_tools"
 
 impl ToolDenialCode {
     /// Every variant, so docs and tests can enumerate the wire names.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::NotListed,
         Self::EffectDisallowed,
         Self::DomainBlocked,
@@ -113,6 +117,7 @@ impl ToolDenialCode {
         Self::BlockedAddress,
         Self::DnsFailed,
         Self::OutsideRoots,
+        Self::ReadOnlyRoot,
         Self::InvalidPath,
         Self::Symlink,
         Self::NoRoots,
@@ -316,13 +321,14 @@ impl std::fmt::Display for RunFailure {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum LlmFailure {
-    /// HTTP 401/403 or pre-flight `RequiresApiKey` / `NoAuthData`.
+    /// HTTP 401/403. A missing key is a pre-flight `ConfigError`, not this.
     /// Provider name is not duplicated here — the parent event
     /// already carries it.
     AuthFailed,
-    /// HTTP 429. Callers may want to retry; v0.1 does not retry.
+    /// HTTP 429 that is not a spend limit (that is an `ApiError`). Reported only
+    /// after the call's `retry` attempts are spent.
     RateLimited,
-    /// HTTP 404 on the chat endpoint. Usually a model-name typo.
+    /// HTTP 404 whose body mentions the model. Any other 404 is an `ApiError`.
     ModelNotFound,
     /// Any other HTTP failure. `body_excerpt` is bounded by the
     /// engine's `max_output_bytes` (the same cap that bounds shell

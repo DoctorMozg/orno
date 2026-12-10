@@ -19,6 +19,7 @@ async fn zero_max_iterations_rejected_as_invalid_policy() {
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("zero max_iterations must be rejected");
     match err {
         AgentError::InvalidPolicy(msg) => assert!(msg.contains("max_iterations")),
@@ -39,6 +40,7 @@ async fn single_iteration_with_text_response_succeeds() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("single iteration with text response should succeed");
 }
 
@@ -70,6 +72,7 @@ async fn iteration_limit_exceeded_when_model_keeps_calling_tools() {
     let err = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect_err("must exceed iteration limit");
     match err {
         AgentError::IterationLimitExceeded { max } => assert_eq!(max, 2),
@@ -116,7 +119,7 @@ mod wrap_up {
         req.policy.max_tool_calls = 5;
         req.policy.on_iteration_limit = limit;
         req.allowed_tools = vec!["EchoTool".to_owned()];
-        (agent.run("run_test", "n", req).await, transport)
+        (agent.run("run_test", "n", req).await.result, transport)
     }
 
     /// Turn indexes whose request carries the wrap-up warning.

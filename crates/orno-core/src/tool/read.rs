@@ -11,7 +11,7 @@ use serde_json::Value;
 use tracing::{debug, instrument};
 
 use super::fs_util::{MAX_FILE_BYTES, open_nofollow, run_blocking};
-use super::path_guard::jail_file;
+use super::path_guard::{Access, jail_file};
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::ToolError;
 
@@ -89,7 +89,7 @@ impl ToolHandler for ReadHandler {
             max_bytes: byte_budget(inv.output_cap),
         };
 
-        let resolved: PathBuf = jail_file(inv.roots, &path).await?;
+        let resolved: PathBuf = jail_file(inv.roots, &path, Access::Read).await?;
 
         run_blocking("Read", move || read_window(&resolved, window)).await
     }
@@ -214,6 +214,7 @@ fn render(buf: &[u8], window: Window, taken: u64, end: &WindowEnd) -> String {
 mod tests {
     use super::*;
     use crate::error::RecoverableKind;
+    use crate::pipeline::Root;
     use serde_json::json;
 
     #[tokio::test]
@@ -223,7 +224,7 @@ mod tests {
         let contents = "line one\nline two\n";
         std::fs::write(&path, contents).unwrap();
 
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
         let handler = ReadHandler;
         let args = json!({ "path": path.to_str().unwrap() });
         let out = handler
@@ -285,7 +286,7 @@ mod tests {
     async fn nonexistent_file_returns_recoverable_not_found() {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("does-not-exist.txt");
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
         let handler = ReadHandler;
         let args = json!({ "path": path.to_str().unwrap() });
         let err = handler
@@ -320,7 +321,7 @@ mod tests {
         // The test cwd (the crate dir) also contains a Cargo.toml.
         let tmp = tempfile::TempDir::new().unwrap();
         std::fs::write(tmp.path().join("Cargo.toml"), "root copy").unwrap();
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
         let out = ReadHandler
             .invoke(
                 ToolInvocation::for_test_with_roots("call-1", &roots),
@@ -335,7 +336,7 @@ mod tests {
     async fn invalid_utf8_is_decoded_lossily() {
         let tmp = tempfile::TempDir::new().unwrap();
         std::fs::write(tmp.path().join("bin.txt"), b"ok\xff\xfeend").unwrap();
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
         let out = ReadHandler
             .invoke(
                 ToolInvocation::for_test_with_roots("call-1", &roots),
@@ -358,7 +359,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let roots = vec![tmp.path().to_path_buf()];
+        let roots = vec![Root::rw(tmp.path())];
         let call = ReadHandler.invoke(
             ToolInvocation::for_test_with_roots("call-1", &roots),
             json!({ "path": "pipe" }),
@@ -404,7 +405,7 @@ mod tests {
         let second = tempfile::TempDir::new().unwrap();
         let path = second.path().join("doc.txt");
         std::fs::write(&path, "from second root").unwrap();
-        let roots = vec![first.path().to_path_buf(), second.path().to_path_buf()];
+        let roots = vec![Root::rw(first.path()), Root::rw(second.path())];
 
         let out = ReadHandler
             .invoke(
@@ -415,6 +416,25 @@ mod tests {
             .unwrap();
 
         assert_eq!(out, "from second root");
+    }
+
+    #[tokio::test]
+    async fn reads_a_file_inside_a_read_only_root() {
+        let rw = tempfile::TempDir::new().unwrap();
+        let ro = tempfile::TempDir::new().unwrap();
+        let path = ro.path().join("doc.txt");
+        std::fs::write(&path, "from ro root").unwrap();
+        let roots = vec![Root::rw(rw.path()), Root::ro(ro.path())];
+
+        let out = ReadHandler
+            .invoke(
+                ToolInvocation::for_test_with_roots("call-1", &roots),
+                json!({ "path": path.to_str().unwrap() }),
+            )
+            .await
+            .expect("an ro root is readable");
+
+        assert_eq!(out, "from ro root");
     }
 
     mod paging {
@@ -431,13 +451,13 @@ mod tests {
 
         struct Fixture {
             _tmp: tempfile::TempDir,
-            roots: Vec<PathBuf>,
+            roots: Vec<Root>,
         }
 
         fn fixture(contents: &str) -> Fixture {
             let tmp = tempfile::TempDir::new().unwrap();
             std::fs::write(tmp.path().join("f.txt"), contents).unwrap();
-            let roots = vec![tmp.path().to_path_buf()];
+            let roots = vec![Root::rw(tmp.path())];
             Fixture { _tmp: tmp, roots }
         }
 

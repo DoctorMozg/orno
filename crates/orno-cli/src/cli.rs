@@ -84,12 +84,8 @@ pub enum Command {
 
         /// Most `ctx.agent` / `ctx.cmd` calls that run at once; the rest
         /// wait their turn. Default 4.
-        #[arg(
-            long = "max-parallel",
-            value_name = "N",
-            value_parser = clap::value_parser!(u32).range(1..)
-        )]
-        max_parallel: Option<u32>,
+        #[arg(long = "max-parallel", value_name = "N", value_parser = parse_max_parallel)]
+        max_parallel: Option<usize>,
 
         /// Record every agent and command call to this file for
         /// `orno replay` and `--resume`. Fails if the file exists.
@@ -176,4 +172,9 @@ pub enum Command {
         /// Shell to generate completions for.
         shell: Shell,
     },
+}
+
+fn parse_max_parallel(raw: &str) -> Result<usize, String> {
+    let value = raw.parse::<u64>().map_err(|err| err.to_string())?;
+    crate::commands::run::max_parallel_calls(value)
 }

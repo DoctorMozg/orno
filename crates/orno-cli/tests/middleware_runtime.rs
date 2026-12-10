@@ -658,7 +658,7 @@ fn structured_output_retains_respond_around_a_single_toolless_paid_summary() {
     );
     assert_eq!(
         result.output()["usage"],
-        json!({"input_tokens":19,"output_tokens":9,"cost_usd":37})
+        json!({"input_tokens":19,"output_tokens":9,"total_tokens":28,"cost_usd":37})
     );
     result.excludes(&["safe@example.test"]);
 }
@@ -693,7 +693,7 @@ fn assert_structured_summary_usage(result: &Run) {
     );
     assert_eq!(
         responses[2]["usage"],
-        json!({"prompt_tokens":7,"completion_tokens":3,"total_tokens":10})
+        json!({"input_tokens":7,"output_tokens":3,"total_tokens":10})
     );
     assert_eq!(responses[2]["cost_usd"], 13.0);
     assert_eq!(
@@ -961,7 +961,7 @@ fn assert_paid_summary(run: &Run, compress: bool, window: u64, caps: [u64; 4]) {
     assert!(summary_reply_on_wire(run).ends_with(&safe_reply));
     assert_eq!(
         run.output()["usage"],
-        json!({"input_tokens":20,"output_tokens":8,"cost_usd":36})
+        json!({"input_tokens":20,"output_tokens":8,"total_tokens":28,"cost_usd":36})
     );
     assert_summary_lifecycle(run, &safe_reply);
     assert_eq!(run.events("history_compacted").len(), 1);
@@ -1022,8 +1022,8 @@ fn assert_summary_lifecycle(run: &Run, safe_reply: &str) {
         }
         assert_eq!(start["provider"], "openai");
         assert_eq!(start["model"], MODEL);
-        assert_eq!(response["usage"]["prompt_tokens"], prompt);
-        assert_eq!(response["usage"]["completion_tokens"], completion);
+        assert_eq!(response["usage"]["input_tokens"], prompt);
+        assert_eq!(response["usage"]["output_tokens"], completion);
         assert_eq!(response["content_excerpt"], excerpt);
         let prompt_excerpt = start["prompt_excerpt"].as_str().unwrap();
         if index == 2 {
@@ -1094,7 +1094,15 @@ fn unlisted_bash_failure(cwd: &Path, plan: &mut Value) -> Value {
     for envelope in &denied.envelopes {
         let tool_denial = envelope["event"]["type"] == "tool_denied"
             || envelope["event"]["failure"]["kind"] == "tool_denied";
-        assert_eq!(envelope["schema_version"], if tool_denial { 9 } else { 7 });
+        let v10 = V10_EVENTS.contains(&envelope["event"]["type"].as_str().unwrap());
+        let expected = if tool_denial {
+            9
+        } else if v10 {
+            10
+        } else {
+            7
+        };
+        assert_eq!(envelope["schema_version"], expected, "{envelope}");
     }
     assert_eq!(
         denied.events("tool_denied"),
@@ -1659,6 +1667,7 @@ fn opt_in_cache_usage_is_separate_from_charge_and_disabled_wire_shape() {
         } else {
             usage.remove("prompt_tokens_details");
         }
+        let expected = expected_usage(read, write);
         let mut observed = Vec::new();
         for enabled in [None, Some(false), Some(true)] {
             let result = run_cache_telemetry(dir.path(), enabled, provider_reply.clone());
@@ -1668,12 +1677,12 @@ fn opt_in_cache_usage_is_separate_from_charge_and_disabled_wire_shape() {
             let events = result.events("llm_response_received");
             assert_eq!(events.len(), 1);
             let response = events[0];
-            assert_eq!(response["usage"]["total_tokens"], 6);
+            assert_eq!(response["usage"], expected);
             assert_eq!(response["cost_usd"], 8.0);
-            assert_eq!(
-                result.output()["usage"],
-                json!({"input_tokens":4,"output_tokens":2,"cost_usd":8})
-            );
+            // Without pii, the AgentResult carries the same nonzero cache counts as the event.
+            let mut agent_usage = expected.clone();
+            agent_usage["cost_usd"] = json!(8);
+            assert_eq!(result.output()["usage"], agent_usage);
             if enabled == Some(true) {
                 assert_eq!(
                     response["reported_usage"],
@@ -1683,7 +1692,7 @@ fn opt_in_cache_usage_is_separate_from_charge_and_disabled_wire_shape() {
                     })
                 );
             } else {
-                assert_legacy_llm_wire_shape(&result);
+                assert_legacy_llm_wire_shape(&result, &expected);
             }
             let wire_events: Vec<_> = result
                 .envelopes
@@ -1707,6 +1716,26 @@ fn opt_in_cache_usage_is_separate_from_charge_and_disabled_wire_shape() {
     }
 }
 
+/// Event types whose shape changed in events schema 10.
+const V10_EVENTS: [&str; 5] = [
+    "run_started",
+    "run_finished",
+    "llm_request_started",
+    "llm_response_received",
+    "tool_call_recorded",
+];
+
+/// Cache counts reach `usage` whatever `cache_telemetry` says; a None or zero count is omitted.
+fn expected_usage(read: Option<u32>, write: Option<u32>) -> Value {
+    let mut usage = json!({"input_tokens":4,"output_tokens":2,"total_tokens":6});
+    for (field, count) in [("cache_read_tokens", read), ("cache_write_tokens", write)] {
+        if let Some(count) = count.filter(|&count| count > 0) {
+            usage[field] = json!(count);
+        }
+    }
+    usage
+}
+
 fn run_cache_telemetry(cwd: &Path, enabled: Option<bool>, provider_reply: Value) -> Run {
     let upstream = Upstream::start();
     let mut plan = spec(&upstream.url, &[]);
@@ -1721,14 +1750,17 @@ fn run_cache_telemetry(cwd: &Path, enabled: Option<bool>, provider_reply: Value)
     run(upstream, &plan, vec![provider_reply], cwd)
 }
 
-fn assert_legacy_llm_wire_shape(run: &Run) {
+fn assert_legacy_llm_wire_shape(run: &Run, usage: &Value) {
     assert_eq!(provider_cap(&run.requests[0]), 8192);
     assert!(run.requests[0].get("max_tokens").is_none());
-    assert!(
-        run.envelopes
-            .iter()
-            .all(|event| event["schema_version"] == 7)
-    );
+    for envelope in &run.envelopes {
+        let v10 = V10_EVENTS.contains(&envelope["event"]["type"].as_str().unwrap());
+        assert_eq!(
+            envelope["schema_version"],
+            if v10 { 10 } else { 7 },
+            "{envelope}"
+        );
+    }
     let events = run.llm_lifecycle();
     let [start, response] = events.as_slice() else {
         panic!("a legacy one-request run emits a start and a response");
@@ -1748,7 +1780,7 @@ fn assert_legacy_llm_wire_shape(run: &Run) {
         **response,
         json!({
             "type":"llm_response_received","run_id":run_id,"node_id":"a#1",
-            "finish_reason":"stop","usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6},
+            "finish_reason":"stop","usage":usage,
             "cost_usd":8.0,"content_excerpt":"done complete@fixture.test"
         })
     );
@@ -2815,10 +2847,10 @@ fn paid_summary_keeps_compressible_read_result_verbatim() {
 
     // Prove these exact bytes can be compressed when Read's identity is missing.
     let mut anonymous = LlmRequest::from_prompt("openai", MODEL, "control");
-    anonymous.messages = Arc::new(vec![OrnoChatMessage::ToolResult {
-        call_id: "older-read".into(),
-        content: raw.clone(),
-    }]);
+    anonymous.messages = Arc::new(vec![OrnoChatMessage::tool_result(
+        "older-read",
+        raw.clone(),
+    )]);
     assert_eq!(apply(&mut anonymous, CompressionSettings {}, 0), 1);
 
     let upstream = Upstream::start();

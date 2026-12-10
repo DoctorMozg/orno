@@ -3,6 +3,9 @@ use crate::agent::Agent;
 use crate::agent::loop_agent::LoopAgent;
 use crate::events::{Event, InMemorySink};
 use crate::llm::dummy::ScriptedTransport;
+use crate::pipeline::Root;
+#[cfg(all(feature = "mcp", unix))]
+use crate::pipeline::schema::DeclaredEffect;
 use crate::tool::{ToolEffect, ToolHandler, WebFetchHandler};
 use rstest::rstest;
 use std::sync::Arc;
@@ -32,6 +35,7 @@ async fn context_writes_denied_feeds_back_as_tool_result_and_loop_continues() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("context-writes denial must feed back, not terminate");
 
     assert!(
@@ -98,13 +102,13 @@ async fn an_omitted_set_state_call_still_honors_the_effect_gate() {
                 ..ResolvedMiddleware::default()
             });
         }
-        let out = agent.run("test", "effect_gate", req).await.unwrap();
+        let out = agent.run("test", "effect_gate", req).await.result.unwrap();
         assert!(out.state.is_none());
         assert_eq!(out.content, "noted");
         assert_eq!(transport.tools_seen()[0].is_empty(), selected);
         let history = transport.messages_seen();
         assert!(history[1].iter().any(|message| matches!(
-            message, OrnoChatMessage::ToolResult { call_id, content }
+            message, OrnoChatMessage::ToolResult { call_id, content, .. }
             if call_id == "gated-state" && content.contains("allow_context_writes=false")
         )));
         let recorded = sink.snapshot();
@@ -169,7 +173,7 @@ async fn projected_bash_keeps_the_ordinary_effect_gate() {
         req.allowed_tools = vec!["Bash".into()];
         req.policy.max_iterations = 2;
         req.policy.max_tool_calls = 1;
-        req.policy.roots = vec![project.clone()];
+        req.policy.roots = vec![Root::rw(project.clone())];
         req.policy.allow_mutations = allow_mutations;
         req.policy.allow_network = allow_network;
         req.middleware = Arc::new(ResolvedMiddleware {
@@ -181,7 +185,7 @@ async fn projected_bash_keeps_the_ordinary_effect_gate() {
             }),
             ..ResolvedMiddleware::default()
         });
-        let out = agent.run("test", "bash_gate", req).await.unwrap();
+        let out = agent.run("test", "bash_gate", req).await.result.unwrap();
         assert_eq!(out.content, "noted");
         assert_eq!(transport.tools_seen()[0].is_empty(), omit_schema);
         assert_eq!(marker.is_file(), denial.is_none(), "synthetic Cargo effect");
@@ -228,7 +232,7 @@ async fn run_bash_effect_fixture(child_mode: &str) {
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(feature = "mcp", unix))]
 #[tokio::test]
 async fn active_privacy_keeps_the_mcp_network_effect_gate() {
     use super::helpers::RecordingScriptedTransport;
@@ -266,6 +270,7 @@ async fn active_privacy_keeps_the_mcp_network_effect_gate() {
                 schema: discovered.schema.clone(),
                 body_excerpt_max_bytes: 256,
                 redactor: Arc::new(Redactor::default()),
+                effect: ToolEffect::MutationsAndNetwork,
             },
             client.clone(),
             sink.clone(),
@@ -278,7 +283,7 @@ async fn active_privacy_keeps_the_mcp_network_effect_gate() {
         req.policy.allow_mutations = true;
         req.policy.allow_network = allow_network;
         req.middleware = Arc::new(privacy.resolve(None));
-        let output = agent.run("test", "mcp_gate", req).await.unwrap();
+        let output = agent.run("test", "mcp_gate", req).await.result.unwrap();
         assert_eq!(output.content, "noted");
         assert_mcp_effect_feedback(&transport, &sink, &invoked, allow_network, RAW);
     }
@@ -291,17 +296,21 @@ async fn active_privacy_keeps_the_mcp_network_effect_gate() {
     .unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(all(feature = "mcp", unix))]
 async fn start_mcp_gate_fixture(
     invoked: &std::path::Path,
 ) -> (crate::mcp::RmcpClient, crate::mcp::McpTool) {
-    use crate::mcp::{McpClient, McpTool, RmcpClient};
-    use crate::pipeline::schema::McpStdioConfig;
+    start_mcp_fixture(invoked, "echo", 3).await
+}
 
-    const SERVER: &str = r#"
-import json, sys
+/// Python stdio MCP server behind `start_mcp_fixture`: argv[1] records the
+/// call arguments, argv[2] is the mode.
+#[cfg(all(feature = "mcp", unix))]
+const MCP_FIXTURE_SERVER: &str = r#"
+import json, sys, time
 from pathlib import Path
 
+MODE = sys.argv[2]
 for line in sys.stdin:
     msg = json.loads(line)
     method = msg.get("method")
@@ -313,24 +322,41 @@ for line in sys.stdin:
         result = {"tools":[{"name":"echo","description":"Synthetic fixture","inputSchema":schema}]}
     elif method == "tools/call":
         Path(sys.argv[1]).write_text(json.dumps(msg["params"]["arguments"]))
+        if MODE == "exit":
+            sys.exit(0)
+        if MODE == "slow":
+            time.sleep(3)
         result = {"content":[{"type":"text","text":"fixture effect completed"}],"isError":False}
     else:
         continue
     print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":result}), flush=True)
 "#;
 
+/// Stdio fixture with one `echo` tool; `mode` picks how `tools/call` ends:
+/// `echo` answers, `slow` answers after 3s, `exit` drops the connection.
+#[cfg(all(feature = "mcp", unix))]
+async fn start_mcp_fixture(
+    invoked: &std::path::Path,
+    mode: &str,
+    call_timeout_secs: u64,
+) -> (crate::mcp::RmcpClient, crate::mcp::McpTool) {
+    use crate::mcp::{McpClient, McpTool, RmcpClient};
+    use crate::pipeline::schema::McpStdioConfig;
+
     let config = McpStdioConfig {
         command: vec![
             "/usr/bin/python3".into(),
             "-c".into(),
-            SERVER.into(),
+            MCP_FIXTURE_SERVER.into(),
             invoked.to_str().unwrap().into(),
+            mode.into(),
         ],
         env: Default::default(),
-        call_timeout_secs: Some(3),
+        call_timeout_secs: Some(call_timeout_secs),
         startup_timeout_secs: None,
+        effect: DeclaredEffect::default(),
     };
-    let mut client = RmcpClient::new_stdio("gate".into(), &config).unwrap();
+    let mut client = RmcpClient::new_stdio("gate".into(), &config, None).unwrap();
     let tools = tokio::time::timeout(std::time::Duration::from_secs(5), client.initialize())
         .await
         .unwrap()
@@ -341,7 +367,261 @@ for line in sys.stdin:
     (client, discovered)
 }
 
-#[cfg(unix)]
+/// `mcp.gate.echo` bound to the fixture client with the given runtime effect.
+#[cfg(all(feature = "mcp", unix))]
+fn mcp_fixture_handler(
+    client: Arc<crate::mcp::RmcpClient>,
+    discovered: &crate::mcp::McpTool,
+    sink: Arc<InMemorySink>,
+    effect: ToolEffect,
+) -> Arc<dyn ToolHandler> {
+    use crate::events::Redactor;
+    use crate::tool::{McpToolHandler, McpToolHandlerConfig};
+
+    Arc::new(McpToolHandler::new(
+        McpToolHandlerConfig {
+            tool_name: "mcp.gate.echo".into(),
+            server: "gate".into(),
+            tool: discovered.name.clone(),
+            description: discovered.description.clone(),
+            schema: discovered.schema.clone(),
+            body_excerpt_max_bytes: 256,
+            redactor: Arc::new(Redactor::default()),
+            effect,
+        },
+        client,
+        sink,
+    ))
+}
+
+/// Run one agent call that invokes `mcp.gate.echo` once, then answers `final_text`.
+#[cfg(all(feature = "mcp", unix))]
+async fn run_mcp_fixture_agent(
+    handler: Arc<dyn ToolHandler>,
+    sink: Arc<InMemorySink>,
+    allow_effects: bool,
+    final_text: &str,
+) -> (
+    Result<crate::agent::AgentOutput, crate::error::AgentError>,
+    Arc<super::helpers::RecordingScriptedTransport>,
+) {
+    let transport = Arc::new(super::helpers::RecordingScriptedTransport::new(vec![
+        ScriptedTransport::tool_call_response(
+            "fixture-mcp",
+            "mcp_gate_echo",
+            serde_json::json!({"message":"hi"}),
+        ),
+        ScriptedTransport::text_response(final_text),
+    ]));
+    let agent = agent_with_tools(transport.clone(), sink, vec![handler]);
+    let mut req = request();
+    req.allowed_tools = vec!["mcp.gate.echo".into()];
+    req.policy.max_iterations = 2;
+    req.policy.max_tool_calls = 1;
+    req.policy.allow_mutations = allow_effects;
+    req.policy.allow_network = allow_effects;
+    let result = agent.run("test", "mcp_fixture", req).await.result;
+    (result, transport)
+}
+
+/// The `ToolResult` the model saw for the fixture call on its second turn.
+#[cfg(all(feature = "mcp", unix))]
+fn mcp_fixture_feedback(transport: &super::helpers::RecordingScriptedTransport) -> String {
+    use crate::llm::OrnoChatMessage;
+
+    transport.messages_seen()[1]
+        .iter()
+        .find_map(|message| match message {
+            OrnoChatMessage::ToolResult {
+                call_id, content, ..
+            } if call_id == "fixture-mcp" => Some(content.clone()),
+            _ => None,
+        })
+        .expect("the second turn carries the fixture call's tool result")
+}
+
+#[cfg(all(feature = "mcp", unix))]
+async fn shutdown_mcp_fixture(mut client: Arc<crate::mcp::RmcpClient>) {
+    use crate::mcp::McpClient;
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        Arc::get_mut(&mut client)
+            .expect("agent and handlers dropped")
+            .shutdown(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+/// `(tool_name, reason_code)` of every `ToolDenied` event, in order.
+#[cfg(all(feature = "mcp", unix))]
+fn tool_denials(sink: &InMemorySink) -> Vec<(String, crate::events::ToolDenialCode)> {
+    sink.snapshot()
+        .iter()
+        .filter_map(|envelope| match &envelope.event {
+            Event::ToolDenied {
+                tool_name,
+                reason_code,
+                ..
+            } => Some((tool_name.clone(), *reason_code)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(all(feature = "mcp", unix))]
+#[tokio::test]
+async fn mcp_call_timeout_feeds_back_and_the_agent_finishes_ok() {
+    let dir = tempfile::tempdir().unwrap();
+    let invoked = dir.path().join("mcp-args.json");
+    let (client, discovered) = start_mcp_fixture(&invoked, "slow", 1).await;
+    let client = Arc::new(client);
+    let sink = Arc::new(InMemorySink::new());
+    let handler = mcp_fixture_handler(
+        client.clone(),
+        &discovered,
+        sink.clone(),
+        ToolEffect::MutationsAndNetwork,
+    );
+
+    let (result, transport) =
+        run_mcp_fixture_agent(handler, sink.clone(), true, "moved on without it").await;
+
+    let output = result.expect("an MCP call timeout must feed back, not terminate");
+    assert_eq!(output.content, "moved on without it");
+    let feedback = mcp_fixture_feedback(&transport);
+    assert!(
+        feedback.contains("timed out after 1s"),
+        "the model must see the timeout: {feedback:?}"
+    );
+    assert!(
+        invoked.exists(),
+        "the server received the call before it timed out"
+    );
+    assert!(sink.snapshot().iter().any(|envelope| matches!(
+        envelope.event,
+        Event::McpToolCallCompleted { ok: false, .. }
+    )));
+    shutdown_mcp_fixture(client).await;
+}
+
+#[cfg(all(feature = "mcp", unix))]
+#[tokio::test]
+async fn mcp_server_dropping_mid_call_terminates_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let invoked = dir.path().join("mcp-args.json");
+    let (client, discovered) = start_mcp_fixture(&invoked, "exit", 30).await;
+    let client = Arc::new(client);
+    let sink = Arc::new(InMemorySink::new());
+    let handler = mcp_fixture_handler(
+        client.clone(),
+        &discovered,
+        sink.clone(),
+        ToolEffect::MutationsAndNetwork,
+    );
+
+    let (result, transport) =
+        run_mcp_fixture_agent(handler, sink, true, "must not be reached").await;
+
+    let err = result.expect_err("a dropped MCP connection must terminate the agent");
+    assert!(
+        matches!(
+            &err,
+            crate::error::AgentError::Tool {
+                name,
+                source: crate::error::ToolError::Invocation { name: inner, .. },
+            } if name == "mcp_gate_echo" && inner == "mcp.gate.echo"
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        transport.messages_seen().len(),
+        1,
+        "no second LLM turn after a terminal MCP failure"
+    );
+    shutdown_mcp_fixture(client).await;
+}
+
+/// What one `mcp.gate.echo` call without effect grants left behind.
+#[cfg(all(feature = "mcp", unix))]
+struct GateOutcome {
+    feedback: String,
+    denials: Vec<(String, crate::events::ToolDenialCode)>,
+    server_called: bool,
+}
+
+/// Runs the gate fixture agent with no effect grants against a server declaring `declared`.
+#[cfg(all(feature = "mcp", unix))]
+async fn run_gate_without_effect_grants(declared: DeclaredEffect) -> GateOutcome {
+    let dir = tempfile::tempdir().unwrap();
+    let invoked = dir.path().join("mcp-args.json");
+    let (client, discovered) = start_mcp_fixture(&invoked, "echo", 3).await;
+    let client = Arc::new(client);
+    let sink = Arc::new(InMemorySink::new());
+    // The CLI builds each handler's effect from its server's declaration.
+    let handler = mcp_fixture_handler(
+        client.clone(),
+        &discovered,
+        sink.clone(),
+        ToolEffect::from(declared),
+    );
+
+    let (result, transport) = run_mcp_fixture_agent(handler, sink.clone(), false, "done").await;
+
+    let output = result.expect("an effect denial feeds back, a permitted call succeeds");
+    assert_eq!(output.content, "done");
+    let outcome = GateOutcome {
+        feedback: mcp_fixture_feedback(&transport),
+        denials: tool_denials(&sink),
+        server_called: invoked.exists(),
+    };
+    shutdown_mcp_fixture(client).await;
+    outcome
+}
+
+#[cfg(all(feature = "mcp", unix))]
+#[tokio::test]
+async fn mcp_read_only_server_runs_without_effect_grants() {
+    let outcome = run_gate_without_effect_grants(DeclaredEffect::ReadOnly).await;
+
+    assert!(outcome.denials.is_empty(), "{:?}", outcome.denials);
+    assert!(
+        outcome.feedback.contains("fixture effect completed"),
+        "{:?}",
+        outcome.feedback
+    );
+    assert!(
+        outcome.server_called,
+        "the read_only server must receive the call"
+    );
+}
+
+#[cfg(all(feature = "mcp", unix))]
+#[tokio::test]
+async fn mcp_default_effect_server_is_denied_without_effect_grants() {
+    let outcome = run_gate_without_effect_grants(DeclaredEffect::default()).await;
+
+    assert_eq!(
+        outcome.denials,
+        vec![(
+            "mcp.gate.echo".to_string(),
+            crate::events::ToolDenialCode::EffectDisallowed
+        )]
+    );
+    assert!(
+        outcome.feedback.starts_with("denied:"),
+        "{:?}",
+        outcome.feedback
+    );
+    assert!(
+        !outcome.server_called,
+        "a denied call must not reach the server"
+    );
+}
+
+#[cfg(all(feature = "mcp", unix))]
 fn assert_mcp_effect_feedback(
     transport: &super::helpers::RecordingScriptedTransport,
     sink: &InMemorySink,
@@ -356,9 +636,9 @@ fn assert_mcp_effect_feedback(
     let feedback = messages[1]
         .iter()
         .find_map(|message| match message {
-            OrnoChatMessage::ToolResult { call_id, content } if call_id == "gated-mcp" => {
-                Some(content.as_str())
-            },
+            OrnoChatMessage::ToolResult {
+                call_id, content, ..
+            } if call_id == "gated-mcp" => Some(content.as_str()),
             _ => None,
         })
         .unwrap();
@@ -405,9 +685,9 @@ fn assert_cargo_effect_feedback(
     let feedback = history[1]
         .iter()
         .find_map(|message| match message {
-            OrnoChatMessage::ToolResult { call_id, content } if call_id == "gated-cargo" => {
-                Some(content.as_str())
-            },
+            OrnoChatMessage::ToolResult {
+                call_id, content, ..
+            } if call_id == "gated-cargo" => Some(content.as_str()),
             _ => None,
         })
         .expect("both outcomes are paired with the original Bash call");
@@ -460,6 +740,7 @@ async fn mutations_denied_feeds_back_as_tool_result_and_loop_continues() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("policy denial must not terminate the loop — it feeds back to the model");
 
     assert!(
@@ -517,6 +798,7 @@ async fn tool_denied_emits_declared_name_for_dotted_subagent() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("mutations denial must feed back, not terminate");
 
     let events = sink.snapshot();
@@ -574,6 +856,7 @@ async fn network_denied_feeds_back_as_tool_result_and_loop_continues() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("network denial must feed back, not terminate");
 
     assert!(
@@ -634,6 +917,7 @@ async fn domain_blocked_feeds_back_and_emits_tool_denied_event() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("domain denial must feed back, not terminate");
     assert!(
         out.content.contains("acknowledging domain denial"),
@@ -698,6 +982,7 @@ async fn mutations_and_network_tool_denied_when_mutations_false() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("MutationsAndNetwork denial must feed back, not terminate");
 
     let events = sink.snapshot();
@@ -741,6 +1026,7 @@ async fn mutations_and_network_tool_denied_when_network_false() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("MutationsAndNetwork denial must feed back, not terminate");
 
     let events = sink.snapshot();
@@ -790,10 +1076,10 @@ async fn bash_with_allowed_domains_and_allow_network_is_permitted() {
     req.policy.allowed_domains = vec!["example.com".into()];
     req.allowed_tools = vec!["Bash".into()];
 
-    let out = agent
-        .run("run_test", "n", req)
-        .await
-        .expect("Bash must be permitted when allow_network=true even if allowed_domains is set");
+    let out =
+        agent.run("run_test", "n", req).await.result.expect(
+            "Bash must be permitted when allow_network=true even if allowed_domains is set",
+        );
 
     assert!(
         out.content.contains("done"),
@@ -849,6 +1135,7 @@ async fn mutations_and_network_tool_allowed_when_both_true() {
     let out = agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("both flags on must allow the tool to execute");
 
     assert!(
@@ -1016,6 +1303,7 @@ async fn url_destination_gate(
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("a gate decision must feed back, not terminate");
 
     let reasons = denial_reasons(&sink);
@@ -1051,6 +1339,7 @@ async fn url_nested_in_arguments_is_gated() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("denial is non-terminal");
 
     let reasons = denial_reasons(&sink);
@@ -1078,6 +1367,7 @@ async fn subagent_prompt_that_looks_like_a_url_is_not_gated() {
     agent
         .run("run_test", "n", req)
         .await
+        .result
         .expect("prompt is not a destination");
 
     assert!(
@@ -1127,7 +1417,11 @@ async fn agent_domain_lists_reach_the_handler() {
     req.policy.allowed_domains = vec!["good.test".into()];
     req.policy.blocked_domains = vec!["evil.test".into()];
     req.allowed_tools = vec!["Spy".into()];
-    agent.run("run_test", "n", req).await.expect("run succeeds");
+    agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect("run succeeds");
 
     let seen = spy.0.lock().expect("spy lock").clone();
     assert_eq!(

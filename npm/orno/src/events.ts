@@ -16,6 +16,18 @@ export type BudgetKind =
   | "wall_clock"
   | "worktrees";
 
+/**
+ * Requested reasoning effort, in increasing order. Each provider maps it
+ * onto the settings the configured model supports.
+ */
+export type Effort =
+  | "NONE"
+  | "LOW"
+  | "MEDIUM"
+  | "HIGH"
+  | "XHIGH"
+  | "MAX";
+
 /** How one queued branch fared in a `ctx.merge` call. */
 export type MergeStatus =
   | "merged"
@@ -38,14 +50,26 @@ export type ToolDenialCode =
   | "blocked_address"
   | "dns_failed"
   | "outside_roots"
+  | "read_only_root"
   | "invalid_path"
   | "symlink"
   | "no_roots"
   | "sandbox_unavailable"
   | "subagent_root_escape";
 
+/** The effort a request asked for and the level the transport sends for it. */
+export interface EffortResolution {
+  /** The agent's configured effort. */
+  readonly requested: Effort;
+  /**
+   * The level the transport selected for this model (`"none"`, `"minimal"`, `"low"`,
+   * `"medium"`, `"high"`, `"xhigh"` or `"max"`); `None` leaves the endpoint default.
+   */
+  readonly resolved: string | null;
+}
+
 /**
- * HTTP 401/403 or pre-flight `RequiresApiKey` / `NoAuthData`.
+ * HTTP 401/403. A missing key is a pre-flight `ConfigError`, not this.
  * Provider name is not duplicated here — the parent event
  * already carries it.
  */
@@ -53,12 +77,15 @@ export interface LlmFailureAuthFailed {
   readonly kind: "auth_failed";
 }
 
-/** HTTP 429. Callers may want to retry; v0.1 does not retry. */
+/**
+ * HTTP 429 that is not a spend limit (that is an `ApiError`). Reported only
+ * after the call's `retry` attempts are spent.
+ */
 export interface LlmFailureRateLimited {
   readonly kind: "rate_limited";
 }
 
-/** HTTP 404 on the chat endpoint. Usually a model-name typo. */
+/** HTTP 404 whose body mentions the model. Any other 404 is an `ApiError`. */
 export interface LlmFailureModelNotFound {
   readonly kind: "model_not_found";
 }
@@ -297,12 +324,40 @@ export interface RunFailureMcpServerFailed {
   readonly server: string;
 }
 
+/** Token and cost totals of a whole run, as `RunFinished` reports them. */
+export interface RunUsage {
+  /**
+   * Part of `input_tokens` served from a provider cache; absent when none
+   * was reported or `pii` is set anywhere in the run.
+   */
+  readonly cache_read_tokens?: number | null;
+  /** Part of `input_tokens` written to a provider cache; absent like `cache_read_tokens`. */
+  readonly cache_write_tokens?: number | null;
+  /** Spend in USD; absent when no priced agent spent anything. */
+  readonly cost_usd?: number | null;
+  /** Prompt tokens across every agent call, subagents included. */
+  readonly input_tokens: number;
+  /** Completion tokens across every agent call, subagents included. */
+  readonly output_tokens: number;
+  /** Tokens charged to the run's token budget. */
+  readonly total_tokens: number;
+}
+
 /** Token counts for one LLM call. */
 export interface Usage {
-  /** Tokens in the reply. */
-  readonly completion_tokens: number;
-  /** Tokens in the request. */
-  readonly prompt_tokens: number;
+  /** Part of `input_tokens` served from the provider cache, when reported. */
+  readonly cache_read_tokens?: number | null;
+  /**
+   * Part of `cache_write_tokens` written with the one-hour TTL, when the
+   * provider reports the split.
+   */
+  readonly cache_write_1h_tokens?: number | null;
+  /** Part of `input_tokens` written to the provider cache, when reported. */
+  readonly cache_write_tokens?: number | null;
+  /** Tokens in the request. Reads the pre-3.0 name `prompt_tokens` so old tapes replay. */
+  readonly input_tokens: number;
+  /** Tokens in the reply. Reads the pre-3.0 name `completion_tokens`. */
+  readonly output_tokens: number;
   /** Sum charged against the token budget. */
   readonly total_tokens: number;
 }
@@ -361,8 +416,13 @@ export type RunFailure =
   | RunFailureReplayMiss
   | RunFailureMcpServerFailed;
 
+/**
+ * Emitted once, before `run()` starts. `orno_version` is the version of
+ * the orno-core library that ran the pipeline.
+ */
 export interface RunStartedEvent {
   readonly type: "run_started";
+  readonly orno_version: string;
   readonly run_id: string;
 }
 
@@ -437,6 +497,8 @@ export interface ToolCallRecordedEvent {
   readonly input_excerpt: string;
   readonly node_id: string;
   readonly output_excerpt: string;
+  /** Why the policy gate refused the call; absent when the tool ran. */
+  readonly reason_code?: ToolDenialCode | null;
   readonly run_id: string;
   readonly tool_name: string;
 }
@@ -455,6 +517,11 @@ export interface ToolCallRecordedEvent {
  */
 export interface LlmRequestStartedEvent {
   readonly type: "llm_request_started";
+  /**
+   * The agent's effort and the level the transport sends for it; absent
+   * when the agent sets no effort.
+   */
+  readonly effort?: EffortResolution | null;
   readonly model: string;
   readonly node_id: string;
   readonly prompt_excerpt: string;
@@ -529,6 +596,8 @@ export interface RunFinishedEvent {
    */
   readonly output?: JsonValue;
   readonly run_id: string;
+  /** Token and cost totals of every agent call, on failed runs too. */
+  readonly usage: RunUsage;
 }
 
 /**
@@ -597,12 +666,8 @@ export interface SubagentCompletedEvent {
 }
 
 /**
- * Emitted when a subagent dispatch returned `AgentError`. The error
- * is rendered with the full `Display` chain (`{:#}`) so downstream
- * consumers see the cause without a follow-up query. The parent
- * loop still feeds the failure back to its LLM as a denial-style
- * `ToolResult` string under the effects strictness dimension; this event records the
- * structured observability trail for the failure itself.
+ * The child `child_agent` of node `parent_node_id` failed; `error` is its `{:#}` chain after the parent's privacy policy (empty if blocked).
+ * The parent's model gets an `error: subagent` tool result and its loop continues, unless a hook aborted the run.
  */
 export interface SubagentFailedEvent {
   readonly type: "subagent_failed";

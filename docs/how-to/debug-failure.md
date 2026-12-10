@@ -180,7 +180,7 @@ Common causes:
 - **`pipeline file does not export `plan``**, or a file that is not `.js` or `.mjs` (a YAML pipeline is refused).
 - **A rejected import**: only `"orno"` and relative `.js`/`.mjs` files inside the pipeline's directory load.
 - **A declared `env` name with no value**: pass `-e NAME=value` or an `--env-file`.
-- **A tool without its effect**: `Write` needs `allow_mutations`, `WebFetch` needs `allow_network`, `Bash` and MCP tools need both, `SetState` needs `allow_context_writes`.
+- **A tool without its effect**: `Write` and `Edit` need `allow_mutations`, `WebFetch` needs `allow_network`, `Bash` needs both, `SetState` needs `allow_context_writes`. An `mcp.*` tool needs the gates its server's `effect` names (both by default) and a `cmd.*` tool the gates its declared `effect` names.
 - **`Bash` next to `roots` or `allowed_domains`**: drop one, add a `sandbox`, or set `unconfined_shell: true`.
 - **A subagent more permissive than its parent**.
 
@@ -200,7 +200,7 @@ The `fromjson?` skips the plain-text `error: ...` line at the end. The trace sch
 
 ### It worked yesterday
 
-- **`rate_limited`**: wait, or use another key.
+- **`rate_limited`**: the call already retried and spent its attempts (see [LLM retries](../reference/errors.md#llm-retries)). Wait, or use another key. A 429 that reports a spend limit shows as `api_error` with status 429, not `rate_limited`.
 - **`auth_failed`** on a key that used to work: usually out of credits or revoked.
 - **`model_not_found`**: the provider retired the model.
 - **A command or `WebFetch` failing**: the outside world changed. Resume reruns it live.

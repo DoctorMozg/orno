@@ -92,7 +92,32 @@ interface AgentCallOptions extends CallMetadata {
   timeout_secs?: number;
   /** Run in this worktree: its path becomes the agent's working root (and `Bash` directory). Needs a `git` block. */
   workspace?: Worktree;
+  /** Earlier conversation this call continues, such as a previous result's `transcript`. With history, `prompt` may be `""`. */
+  history?: ChatMessage[];
 }
+
+interface ChatToolCall {
+  /** Pairs the call with its `tool_result`. */
+  call_id: string;
+  fn_name: string;
+  fn_arguments: unknown;
+}
+
+/** An inline image: `image/png`, `image/jpeg`, `image/gif` or `image/webp`, as base64 `data`. */
+interface ImagePart {
+  media_type: string;
+  data: string;
+}
+
+/** One message of an agent conversation. */
+type ChatMessage =
+  /** `images` are sent after the text. */
+  | { role: "user"; content: string; images?: ImagePart[] }
+  | { role: "assistant"; content: string }
+  /** Each call needs its `tool_result` right after; `reasoning` is the provider's, and the parts privacy rules and secret redaction keep go back as is. */
+  | { role: "tool_calls"; calls: ChatToolCall[]; reasoning?: unknown[] }
+  /** `images` are what the tool returned, sent after the text. */
+  | { role: "tool_result"; call_id: string; content: string; images?: ImagePart[] };
 
 interface CmdCallOptions extends CallMetadata {
   stdin?: string;
@@ -163,8 +188,21 @@ interface TokenUsage {
   input_tokens: number;
   /** Output tokens across the call and its subagents. */
   output_tokens: number;
+  /** Tokens charged to the budgets, after the cache-read discount; absent when replaying a 2.3 recording. */
+  total_tokens?: number;
+  /** Part of `input_tokens` read from a provider cache; absent under `middleware.pii` or when zero or unreported. */
+  cache_read_tokens?: number;
+  /** Part of `input_tokens` written to a provider cache; absent like `cache_read_tokens`. */
+  cache_write_tokens?: number;
   /** Spend in USD; present when the agent has a `price`. */
   cost_usd?: number;
+}
+
+/** The effort an agent asked for and the level the transport sent for it. */
+interface EffortResolution {
+  readonly requested: Effort;
+  /** The provider's level for this model, such as `"high"`; `null` leaves the endpoint default. */
+  readonly resolved: string | null;
 }
 
 /** What `ctx.agent.<name>(...)` resolves with. */
@@ -176,7 +214,14 @@ interface AgentResult {
   /** What the agent wrote with the `SetState` tool; `{}` when it wrote nothing. */
   state: Record<string, unknown>;
   usage: TokenUsage;
+  /** Absent when the agent sets no `effort`. */
+  effort?: EffortResolution | null;
   finish_reason: string | null;
+  /**
+   * The messages this call added, starting with its prompt; pass it as `history` to continue.
+   * Absent from custom executors and from recordings made before transcripts existed.
+   */
+  transcript?: ChatMessage[];
 }
 
 /**
@@ -214,6 +259,7 @@ type ToolDenialCode =
   | "blocked_address"
   | "dns_failed"
   | "outside_roots"
+  | "read_only_root"
   | "invalid_path"
   | "symlink"
   | "no_roots"
@@ -307,11 +353,50 @@ interface Price {
   output_usd_per_mtok: number;
   /** Price of prompt tokens read from the provider cache; omitted means the input price. */
   cache_read_usd_per_mtok?: number;
+  /** Price of prompt tokens written to the cache with the 5-minute TTL; omitted means the input price. */
+  cache_write_usd_per_mtok?: number;
+  /** Price of prompt tokens written to the cache with the 1-hour TTL; omitted means the input price. */
+  cache_write_1h_usd_per_mtok?: number;
+}
+
+/** Retries of a failed LLM call with exponential backoff. Default 3 / 500 / 8000. */
+interface RetryPolicy {
+  /** Attempts including the first, 1 to 10. */
+  max_attempts: number;
+  base_delay_ms: number;
+  /** At least `base_delay_ms`. */
+  max_delay_ms: number;
+}
+
+/** Side effects granted to tools orno cannot inspect; the default needs both gates. */
+type DeclaredEffect = "read_only" | "network" | "mutations" | "mutations_and_network";
+
+type RootMode = "ro" | "rw";
+
+/** A path is an `rw` root; the object form sets the mode. */
+type Root = string | { path: string; mode: RootMode };
+
+/** How `Grep` and `Glob` walk the roots. */
+interface SearchPolicy {
+  /** Visit hidden files and directories. Default false. */
+  hidden?: boolean;
+  /** Skip what `.gitignore` and `.ignore` exclude. Default true. */
+  respect_ignore?: boolean;
+}
+
+/** Environment for the `Bash` child beyond the safe allowlist. */
+interface BashEnv {
+  /** Values may be secret handles; every literal is redacted like a credential. */
+  set?: Record<string, SecretString>;
+  /** Variables copied from orno's environment when present. */
+  pass?: string[];
 }
 
 interface AgentPolicy {
   max_iterations: number;
   max_total_tokens: number;
+  /** Tokens the model may generate per response; below `window_tokens` under a context budget. */
+  max_output_tokens?: number;
   max_tool_calls: number;
   max_subagent_depth: number;
   allow_mutations: boolean;
@@ -332,8 +417,10 @@ interface AgentPolicy {
   allow_context_writes?: boolean;
   allowed_domains?: string[];
   blocked_domains?: string[];
-  /** Directories the file tools may reach; the first is the working root. */
-  roots?: string[];
+  /** Directories the file tools may reach; the first is the working root and must be `rw`. */
+  roots?: Root[];
+  search?: SearchPolicy;
+  bash_env?: BashEnv;
   /** Cap on the conversation history; `null` leaves it unbounded. */
   max_message_history_bytes?: number | null;
   on_history_overflow?: "truncate" | "summarize";
@@ -342,7 +429,8 @@ interface AgentPolicy {
   sandbox?: SandboxSpec | null;
 }
 
-type AgentEffort = "NONE" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH" | "MAX";
+/** Requested reasoning effort, in increasing order. */
+type Effort = "NONE" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH" | "MAX";
 
 type PrivacyAction = "redact" | "block";
 type PiiRecognizer =
@@ -372,12 +460,12 @@ interface AgentConfig {
   model: string;
   provider: string;
   /** Requested reasoning effort. Use an unsuffixed model ID when setting this field. */
-  effort?: AgentEffort | null;
+  effort?: Effort | null;
   policy: AgentPolicy;
   system?: string | null;
   /**
    * `Bash`, `Read`, `Edit`, `Write`, `Grep`, `Glob`, `WebFetch`, `SetState`,
-   * `mcp.<server>.<tool>`, `mcp.<server>.*` and `subagent.<agent>`.
+   * `mcp.<server>.<tool>`, `mcp.<server>.*`, `subagent.<agent>` and `cmd.<command>`.
    * Omitted equals `[]`: the model gets no tools, and any tool call ends the call.
    */
   allowed_tools?: string[];
@@ -387,6 +475,8 @@ interface AgentConfig {
   base_url?: string | null;
   headers?: Record<string, SecretString>;
   price?: Price | null;
+  /** Overrides the plan's `retry` for this agent. */
+  retry?: RetryPolicy;
   /** An object replaces that plugin's settings, false disables it, and omission inherits. */
   middleware?: MiddlewareConfig;
 }
@@ -397,6 +487,30 @@ interface CommandSpec {
   env?: Record<string, SecretString>;
   timeout_secs?: number | null;
   sandbox?: SandboxSpec | null;
+  /** Offers the command to agents as the tool `cmd.<name>`. */
+  tool?: CommandTool;
+}
+
+/** How a command is offered to agents as a tool. */
+interface CommandTool {
+  /** What the model reads; must not be blank. */
+  description: string;
+  /** Default `mutations_and_network`; `read_only` needs a closed sandbox with no `rw` paths. */
+  effect?: DeclaredEffect;
+  /** Whether the model may append arguments to `argv`. Default false. */
+  allow_args?: boolean;
+}
+
+/** A tool an SDK host serves with its own function; agents call it as `callback.<name>`. */
+interface CallbackTool {
+  /** What the model reads; must not be blank. */
+  description: string;
+  /** JSON Schema object of the arguments, shown to the model as is. */
+  input_schema: Record<string, unknown>;
+  /** Side effects of the host function, checked against the calling agent's gates. */
+  effect: DeclaredEffect;
+  /** Seconds the host may take to answer; the calling agent's deadline caps it. */
+  timeout_secs?: number | null;
 }
 
 type JwtAlgorithm = "RS256" | "RS384" | "RS512" | "ES256" | "ES384";
@@ -432,20 +546,24 @@ type McpServerConfig =
       transport: "stdio";
       command: string[];
       env?: Record<string, SecretString>;
-      /** Seconds one `tools/call` may take before the agent call fails. Default 30. */
+      /** Seconds one `tools/call` may take; a timeout returns to the model as a recoverable tool error. Default `mcp_defaults.call_timeout_secs`, else 30. */
       call_timeout_secs?: number | null;
       /** Seconds the whole startup (spawn, then `tools/list`) may take. Default 30. */
       startup_timeout_secs?: number | null;
+      /** Side effects of the server's tools; tool annotations are not read. */
+      effect?: DeclaredEffect;
     }
   | {
       transport: "http";
       url: string;
       headers?: Record<string, SecretString>;
       auth?: McpAuthConfig | null;
-      /** Seconds one `tools/call` may take before the agent call fails. Default 30. */
+      /** Seconds one `tools/call` may take; a timeout returns to the model as a recoverable tool error. Default `mcp_defaults.call_timeout_secs`, else 30. */
       call_timeout_secs?: number | null;
       /** Seconds the whole startup (connect, then `tools/list`) may take. Default 30. */
       startup_timeout_secs?: number | null;
+      /** Side effects of the server's tools; tool annotations are not read. */
+      effect?: DeclaredEffect;
     };
 
 interface SpecBudget {
@@ -457,6 +575,12 @@ interface SpecBudget {
   max_total_tokens?: number | null;
   /** Needs a `price` on every agent. */
   max_cost_usd?: number | null;
+}
+
+/** Plan-wide MCP server defaults. */
+interface McpDefaults {
+  /** `tools/call` timeout for servers that set none; a server's value wins, then this, then 30. */
+  call_timeout_secs?: number | null;
 }
 
 /** Opt-in git access; without it the script has no worktrees or merges. */
@@ -474,8 +598,13 @@ interface PlanSpec {
   budget: SpecBudget;
   agents?: Record<string, AgentConfig>;
   commands?: Record<string, CommandSpec>;
+  /** Served only by the SDKs (`tools` run option); keys use letters, digits, `_` and `-`. */
+  callback_tools?: Record<string, CallbackTool>;
   mcp_servers?: Record<string, McpServerConfig>;
   git?: GitSpec | null;
   /** Middleware defaults for agents and run-level processing. */
   middleware?: MiddlewareConfig;
+  /** Retry policy for every agent's LLM calls. */
+  retry?: RetryPolicy;
+  mcp_defaults?: McpDefaults;
 }

@@ -5,7 +5,7 @@ use crate::error::ToolError;
 use crate::events::{EventSink, Redactor};
 use crate::llm::LlmTransport;
 use crate::llm::{Effort, LlmRequest, LlmResponse, OrnoChatMessage};
-use crate::pipeline::{AgentPolicy, OnHistoryOverflow};
+use crate::pipeline::{AgentPolicy, OnHistoryOverflow, RetryPolicy};
 use crate::tool::ToolHandler;
 use crate::tool::net_guard::HostResolver;
 use crate::tool::{ToolEffect, ToolInvocation};
@@ -44,6 +44,7 @@ pub(super) fn policy() -> AgentPolicy {
     AgentPolicy {
         max_iterations: 1,
         max_total_tokens: 1000,
+        max_output_tokens: None,
         max_cost_usd: None,
         max_tool_calls: 0,
         max_subagent_depth: 0,
@@ -59,6 +60,8 @@ pub(super) fn policy() -> AgentPolicy {
         max_output_corrections: None,
         on_iteration_limit: Default::default(),
         roots: Vec::new(),
+        search: Default::default(),
+        bash_env: Default::default(),
         max_message_history_bytes: None,
         on_history_overflow: OnHistoryOverflow::Truncate,
         unconfined_shell: false,
@@ -81,10 +84,11 @@ pub(super) fn agent_with_tools(
     })
 }
 
-pub(super) fn request() -> AgentRequest {
+pub(crate) fn request() -> AgentRequest {
     AgentRequest {
         agent_name: "greeter".into(),
         initial_prompt: Arc::from("say hi"),
+        history: Vec::new(),
         system: None,
         provider: Arc::from("openai"),
         model: Arc::from("gpt-5"),
@@ -94,9 +98,15 @@ pub(super) fn request() -> AgentRequest {
         allowed_tools: Vec::new(),
         depth: 0,
         parent_budget: None,
+        ancestor_roots: Vec::new(),
         output_schema: None,
         endpoint: None,
+        retry: RetryPolicy::default(),
+        deadline: None,
         price: None,
+        cancel: None,
+        stream: None,
+        workspace: None,
     }
 }
 
@@ -241,6 +251,7 @@ pub(super) struct RecordingScriptedTransport {
     pub(super) prompts_seen: Mutex<Vec<String>>,
     pub(super) tools_seen: Mutex<Vec<Vec<String>>>,
     effort_seen: Mutex<Vec<Option<Effort>>>,
+    retry_seen: Mutex<Vec<RetryPolicy>>,
 }
 
 impl RecordingScriptedTransport {
@@ -253,6 +264,7 @@ impl RecordingScriptedTransport {
             prompts_seen: Mutex::new(Vec::new()),
             tools_seen: Mutex::new(Vec::new()),
             effort_seen: Mutex::new(Vec::new()),
+            retry_seen: Mutex::new(Vec::new()),
         }
     }
 
@@ -298,6 +310,13 @@ impl RecordingScriptedTransport {
             .expect("RecordingScriptedTransport mutex poisoned")
             .clone()
     }
+
+    pub(super) fn retry_seen(&self) -> Vec<RetryPolicy> {
+        self.retry_seen
+            .lock()
+            .expect("RecordingScriptedTransport mutex poisoned")
+            .clone()
+    }
 }
 
 #[async_trait]
@@ -311,6 +330,10 @@ impl LlmTransport for RecordingScriptedTransport {
             .lock()
             .expect("RecordingScriptedTransport mutex poisoned")
             .push(req.effort);
+        self.retry_seen
+            .lock()
+            .expect("RecordingScriptedTransport mutex poisoned")
+            .push(req.retry);
         self.systems_seen
             .lock()
             .expect("RecordingScriptedTransport mutex poisoned")
@@ -393,10 +416,7 @@ impl HostResolver for FixedResolver {
 /// `(call_id, tool name, args)`.
 pub(super) fn tool_calls_response(calls: &[(&str, &str, serde_json::Value)]) -> LlmResponse {
     LlmResponse {
-        content: String::new(),
         finish_reason: Some("tool_calls".to_string()),
-        reported_usage: None,
-        usage: None,
         tool_calls: calls
             .iter()
             .map(|(id, name, args)| crate::llm::OrnoChatToolCall {
@@ -405,7 +425,7 @@ pub(super) fn tool_calls_response(calls: &[(&str, &str, serde_json::Value)]) -> 
                 fn_arguments: args.clone(),
             })
             .collect(),
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     }
 }
 
@@ -413,9 +433,6 @@ pub(super) fn text_response(content: &str) -> LlmResponse {
     LlmResponse {
         content: content.into(),
         finish_reason: Some("stop".to_string()),
-        reported_usage: None,
-        usage: None,
-        tool_calls: Vec::new(),
-        reasoning: Vec::new(),
+        ..LlmResponse::default()
     }
 }

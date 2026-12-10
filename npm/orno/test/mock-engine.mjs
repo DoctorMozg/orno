@@ -1,20 +1,27 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 function send(message) {
   process.stdout.write(JSON.stringify(message) + "\n");
 }
 
+// The mock makes no agent calls, so every run spends nothing unless a test sets the usage.
+// ORNO_TEST_RUN_USAGE is JSON or "absent"; ORNO_TEST_RUN_FINISHED is "omit" or "failed".
+const usage = process.env.ORNO_TEST_RUN_USAGE === "absent" ? undefined
+  : process.env.ORNO_TEST_RUN_USAGE ? JSON.parse(process.env.ORNO_TEST_RUN_USAGE)
+  : { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+const runFinished = process.env.ORNO_TEST_RUN_FINISHED ?? "ok";
+
 function sendFailure(error) {
   send({
     type: "event",
     event: {
-      schema_version: 7,
+      schema_version: 10,
       seq: 2,
       timestamp: "2026-12-06T00:00:01Z",
-      event: { type: "run_finished", run_id: "run_sdk_test", ok: false, failed_nodes: [], error },
+      event: { type: "run_finished", run_id: "run_sdk_test", ok: false, failed_nodes: [], error, usage },
     },
   });
 }
@@ -42,15 +49,50 @@ if (process.argv[2] !== "sdk-run") {
   throw new Error("expected sdk-run");
 }
 
-const lines = createInterface({ input: process.stdin });
+function packageVersion() {
+  try {
+    return JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+  } catch {
+    // The empty-environment test runs a copy of this file from a temporary directory.
+    return "0.0.0";
+  }
+}
+
+function hang() {
+  // A stuck worker that ignores stdin EOF and SIGTERM.
+  process.on("SIGTERM", () => {});
+  setInterval(() => {}, 1000);
+  writeFileSync(process.env.ORNO_TEST_PID_FILE, String(process.pid));
+}
+
 let firstCall;
 let timeout;
-send({ type: "ready", run_id: "run_sdk_test" });
+let startFrame;
+await new Promise((resolve) => setTimeout(resolve, Number(process.env.ORNO_TEST_READY_DELAY_MS ?? 0)));
+// Created after the delay: readline can drop lines that arrive before iteration starts.
+const lines = createInterface({ input: process.stdin });
+if (process.env.ORNO_TEST_SILENT === "1") {
+  // Never open the session; exit once the SDK closes stdin.
+  writeFileSync(process.env.ORNO_TEST_PID_FILE, String(process.pid));
+} else {
+  send({
+    type: "ready",
+    run_id: "run_sdk_test",
+    version: process.env.ORNO_TEST_READY_VERSION ?? packageVersion(),
+    protocol: 1,
+  });
+}
 for await (const line of lines) {
   const message = JSON.parse(line);
   switch (message.type) {
     case "start":
+      startFrame = message;
       timeout = message.plan.budget.timeout_secs;
+      if (process.env.ORNO_TEST_HANG === "1") {
+        hang();
+        send({ type: "started" });
+        break;
+      }
       if (timeout === 0) {
         process.stderr.write("invalid timeout\n");
         process.exitCode = 1;
@@ -58,10 +100,7 @@ for await (const line of lines) {
         break;
       }
       if (timeout === 3) {
-        // Hang mode: a stuck worker that ignores stdin EOF and SIGTERM.
-        process.on("SIGTERM", () => {});
-        setInterval(() => {}, 1000);
-        writeFileSync(process.env.ORNO_TEST_PID_FILE, String(process.pid));
+        hang();
         send({ type: "started" });
         break;
       }
@@ -76,15 +115,25 @@ for await (const line of lines) {
       send({
         type: "event",
         event: {
-          schema_version: 7,
+          schema_version: 10,
           seq: 1,
           timestamp: "2026-12-06T00:00:00Z",
-          event: { type: "run_started", run_id: "run_sdk_test" },
+          event: { type: "run_started", orno_version: packageVersion(), run_id: "run_sdk_test" },
         },
       });
       break;
     case "call":
       if (message.name === "never") break;
+      if (message.name === "start_frame") {
+        send({
+          type: "reply", id: message.id, ok: true,
+          value: {
+            ok: true, exit_code: 0, signal: null, timed_out: false, stderr: "",
+            stdout: JSON.stringify(startFrame),
+          },
+        });
+        break;
+      }
       if (message.name === "worker_environment") {
         send({
           type: "reply", id: message.id, ok: true,
@@ -126,23 +175,26 @@ for await (const line of lines) {
       }
       break;
     case "finish": {
-      if (timeout === 1) {
-        sendFailure({ kind: "budget_exceeded", budget_kind: "wall_clock" });
-        send({ type: "finished", ok: false, error: "the run budget was exceeded (wall_clock)" });
+      if (timeout === 1 || runFinished === "failed") {
+        const budgetKind = timeout === 1 ? "wall_clock" : "tokens";
+        sendFailure({ kind: "budget_exceeded", budget_kind: budgetKind });
+        send({ type: "finished", ok: false, error: `the run budget was exceeded (${budgetKind})` });
         process.exitCode = 1;
         lines.close();
         break;
       }
       const output = typeof message.output === "string" ? "redacted" : message.output;
-      send({
-        type: "event",
-        event: {
-          schema_version: 7,
-          seq: 2,
-          timestamp: "2026-12-06T00:00:01Z",
-          event: { type: "run_finished", run_id: "run_sdk_test", ok: true, failed_nodes: [], output },
-        },
-      });
+      if (runFinished !== "omit") {
+        send({
+          type: "event",
+          event: {
+            schema_version: 10,
+            seq: 2,
+            timestamp: "2026-12-06T00:00:01Z",
+            event: { type: "run_finished", run_id: "run_sdk_test", ok: true, failed_nodes: [], output, usage },
+          },
+        });
+      }
       send({
         type: "finished",
         ok: true,
@@ -151,11 +203,16 @@ for await (const line of lines) {
       lines.close();
       break;
     }
-    case "fail":
+    case "fail": {
+      // Like the real worker: the stack tail is the last eight lines of the sent stack.
+      const stack = typeof message.error_type === "string" && typeof message.stack === "string"
+        ? message.stack.split("\n").slice(-8).join("\n") : "";
+      sendFailure({ kind: "exception", message: message.message, stack_tail: stack });
       process.exitCode = 1;
       send({ type: "finished", ok: false, error: message.message });
       lines.close();
       break;
+    }
     default:
       throw new Error(`unknown message: ${message.type}`);
   }

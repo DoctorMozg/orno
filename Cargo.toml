@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/orno-core", "crates/orno-cli"]
 
 [workspace.package]
-version = "2.3.0"
+version = "3.0.0"
 edition = "2024"
 rust-version = "1.95"
 license = "AGPL-3.0-only"
@@ -15,7 +15,7 @@ authors = ["Stanislav Gonorovskii"]
 
 [workspace.dependencies]
 # Intra-workspace
-orno-core = { path = "crates/orno-core", version = "2.3.0" }
+orno-core = { path = "crates/orno-core", version = "3.0.0" }
 
 # Errors
 thiserror = "2"
@@ -35,6 +35,8 @@ tokio = { version = "1", default-features = false, features = [
     "signal",
     "process",
 ] }
+# `Stream::poll_next` for genai's chat stream; already in the graph through genai.
+futures-core = { version = "0.3", default-features = false }
 
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
@@ -91,9 +93,8 @@ rmcp = { version = "3.10", default-features = false, features = [
     # and `reqwest?/rustls`, matching the workspace `reqwest` policy
     # (rustls, no native-tls); no separate `reqwest` feature is needed.
     "transport-streamable-http-client-reqwest",
-    # OAuth client-credentials for http servers: secret and private_key_jwt.
-    "auth",
-    "auth-client-credentials-jwt",
+    # OAuth (`auth`, `auth-client-credentials-jwt`) is added only by
+    # orno-core's `mcp-auth` feature: it pulls oauth2 -> chrono.
     "macros",
 ] }
 

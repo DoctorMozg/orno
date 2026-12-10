@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::agent::loop_agent::wire_name;
 use crate::agent::output_schema::RESPOND_TOOL;
-use crate::llm::{LlmRequest, OrnoChatMessage, OrnoChatTool, ReasoningPart};
+use crate::llm::{ImagePart, LlmRequest, OrnoChatMessage, OrnoChatTool, RawBlock, ReasoningPart};
 use crate::pipeline::checks::mcp_tool_parts;
 
 /// A per-request context window and the capacity reserved for completion.
@@ -183,6 +183,7 @@ pub fn fit(
         cut: 0,
         scale_milli: UNSCALED,
         batch: false,
+        pinned: None,
     };
     fit_with(request, settings, allowed, require_respond, plan).map(|(fitted, _)| fitted)
 }
@@ -216,17 +217,27 @@ impl Default for ContextFit {
 impl ContextFit {
     /// Fit one conversation turn. On overflow, old turns are evicted until the
     /// input is at three quarters of its budget, and later turns keep that cut.
+    /// The `pinned` message is protected like the task and sent first once older turns are cut.
+    /// `pinned` indexes a single `User` message in `request.messages`: the seeded run's task.
+    /// Eviction groups by position, so each `ToolCalls` message must be followed directly by its
+    /// results.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pinned is per turn; allowed/require_respond are shared with fit and fit_once"
+    )]
     pub fn fit_turn(
         &self,
         request: &LlmRequest,
         settings: &ContextBudgetSettings,
         allowed: &[String],
         require_respond: bool,
+        pinned: Option<usize>,
     ) -> Result<LlmRequest, ContextBudgetError> {
         let plan = FitPlan {
             cut: self.evicted.load(Ordering::Relaxed),
             scale_milli: self.scale_milli.load(Ordering::Relaxed),
             batch: true,
+            pinned,
         };
         let (fitted, evicted) = fit_with(request, settings, allowed, require_respond, plan)?;
         self.evicted.store(evicted, Ordering::Relaxed);
@@ -245,6 +256,7 @@ impl ContextFit {
             cut: 0,
             scale_milli: self.scale_milli.load(Ordering::Relaxed),
             batch: false,
+            pinned: None,
         };
         fit_with(request, settings, allowed, require_respond, plan).map(|(fitted, _)| fitted)
     }
@@ -293,6 +305,8 @@ struct FitPlan {
     scale_milli: u32,
     /// Evict down to the low watermark instead of just under the budget.
     batch: bool,
+    /// Message index that is never evicted and goes first when the cut passes it.
+    pinned: Option<usize>,
 }
 
 /// Returns the fitted copy and how many leading messages it leaves out.
@@ -314,19 +328,17 @@ fn fit_with(
     let available_input_tokens = window_tokens - completion_reserve;
     let tokens = |bytes| scaled_tokens(bytes, plan.scale_milli);
     let anthropic = &*fitted.provider == "anthropic";
-    // Each removed JSON array entry has a following comma, since eviction
-    // always leaves the newest unit in the array.
-    let unit_bytes = |unit: &[OrnoChatMessage]| {
-        unit.iter()
-            .map(|message| message_bytes(message, anthropic) + 1)
-            .sum::<usize>()
-    };
     let cut = if plan.cut < request.messages.len() {
         plan.cut
     } else {
         0
     };
-    let mut remaining_bytes = input_bytes(&fitted) - unit_bytes(&request.messages[..cut]);
+    let pinned = plan.pinned.filter(|&pin| pin < request.messages.len());
+    let pinned_bytes = pinned
+        .filter(|&pin| pin < cut)
+        .map_or(0, |pin| unit_bytes(&request.messages[pin..=pin], anthropic));
+    let mut remaining_bytes =
+        input_bytes(&fitted) - unit_bytes(&request.messages[..cut], anthropic) + pinned_bytes;
     let mut evicted = cut;
     if tokens(remaining_bytes) > available_input_tokens {
         let target = if plan.batch {
@@ -334,13 +346,9 @@ fn fit_with(
         } else {
             available_input_tokens
         };
-        let mut units = evictable_history_units(&request.messages[cut..]);
-        while tokens(remaining_bytes) > target
-            && let Some(unit) = units.next()
-        {
-            remaining_bytes -= unit_bytes(unit);
-            evicted += unit.len();
-        }
+        (evicted, remaining_bytes) = evict_until(request, cut, pinned, remaining_bytes, |bytes| {
+            tokens(bytes) <= target
+        });
     }
     let estimated_input_tokens = tokens(remaining_bytes);
     if estimated_input_tokens > available_input_tokens {
@@ -350,7 +358,7 @@ fn fit_with(
         });
     }
     if evicted > 0 {
-        fitted.messages = Arc::new(request.messages[evicted..].to_vec());
+        fitted.messages = Arc::new(kept_messages(&request.messages, pinned, evicted));
     }
     fitted.max_tokens = Some(
         completion_reserve
@@ -360,10 +368,59 @@ fn fit_with(
     tracing::debug!(
         estimated_input_tokens,
         evicted_messages = evicted,
+        pinned_message = ?pinned,
         omitted_tool_schemas = request.tools.len() - fitted.tools.len(),
         "fitted provider request to context budget"
     );
     Ok((fitted, evicted))
+}
+
+/// Bytes `unit` adds to the request body. Each removed JSON array entry has a
+/// following comma, since eviction always leaves the newest unit in the array.
+fn unit_bytes(unit: &[OrnoChatMessage], anthropic: bool) -> usize {
+    unit.iter()
+        .map(|message| message_bytes(message, anthropic) + 1)
+        .sum()
+}
+
+/// Evicts the oldest units after `cut`, never the `pinned` one, until `fits`
+/// accepts the bytes left. Returns the new cut and those bytes.
+fn evict_until(
+    request: &LlmRequest,
+    cut: usize,
+    pinned: Option<usize>,
+    mut remaining_bytes: usize,
+    fits: impl Fn(usize) -> bool,
+) -> (usize, usize) {
+    let anthropic = &*request.provider == "anthropic";
+    let mut evicted = cut;
+    let mut units = evictable_history_units(
+        &request.messages[cut..],
+        pinned.and_then(|pin| pin.checked_sub(cut)),
+    );
+    while !fits(remaining_bytes)
+        && let Some((start, unit)) = units.next()
+    {
+        remaining_bytes -= unit_bytes(unit, anthropic);
+        evicted = cut + start + unit.len();
+    }
+    (evicted, remaining_bytes)
+}
+
+/// The messages after the first `evicted`. The cut stays the prefix boundary, so a pin
+/// behind it is put back in front on every turn and the cached prefix stays stable.
+fn kept_messages(
+    messages: &[OrnoChatMessage],
+    pinned: Option<usize>,
+    evicted: usize,
+) -> Vec<OrnoChatMessage> {
+    pinned
+        .filter(|&pin| pin < evicted)
+        .map(|pin| &messages[pin])
+        .into_iter()
+        .chain(&messages[evicted..])
+        .cloned()
+        .collect()
 }
 
 fn check_capacity(
@@ -442,10 +499,20 @@ fn text_message_bytes(role: &str, content: &str) -> usize {
 
 fn message_bytes(message: &OrnoChatMessage, anthropic: bool) -> usize {
     match message {
-        OrnoChatMessage::User { content } => text_message_bytes("user", content),
-        OrnoChatMessage::Assistant { content } => text_message_bytes("assistant", content),
-        OrnoChatMessage::ToolCalls { calls, reasoning } => {
-            let reasoning: usize = reasoning.iter().map(ReasoningPart::byte_len).sum();
+        OrnoChatMessage::User { content, images } => {
+            text_message_bytes("user", content) + images_bytes(images)
+        },
+        OrnoChatMessage::Assistant { content, raw } => {
+            text_message_bytes("assistant", content)
+                + raw.iter().map(RawBlock::byte_len).sum::<usize>()
+        },
+        OrnoChatMessage::ToolCalls {
+            calls,
+            reasoning,
+            raw,
+        } => {
+            let opaque = reasoning.iter().map(ReasoningPart::byte_len).sum::<usize>()
+                + raw.iter().map(RawBlock::byte_len).sum::<usize>();
             let calls: Vec<_> = calls.iter().map(|call| {
                 if anthropic {
                     let input = if call.fn_arguments.is_null() { json!({}) } else { call.fn_arguments.clone() };
@@ -456,23 +523,33 @@ fn message_bytes(message: &OrnoChatMessage, anthropic: bool) -> usize {
                     }})
                 }
             }).collect();
-            reasoning
+            opaque
                 + if anthropic {
                     json_bytes(&json!({"role": "assistant", "content": calls}))
                 } else {
                     json_bytes(&json!({"role": "assistant", "content": "", "tool_calls": calls}))
                 }
         },
-        OrnoChatMessage::ToolResult { call_id, content } => {
-            if anthropic {
+        OrnoChatMessage::ToolResult {
+            call_id,
+            content,
+            images,
+        } => {
+            let text = if anthropic {
                 json_bytes(&json!({"role": "user", "content": [{
                     "type": "tool_result", "tool_use_id": call_id, "content": content
                 }]}))
             } else {
                 json_bytes(&json!({"role": "tool", "tool_call_id": call_id, "content": content}))
-            }
+            };
+            text + images_bytes(images)
         },
     }
+}
+
+/// Base64 length only: the wrapping JSON is small next to the data it carries.
+fn images_bytes(images: &[ImagePart]) -> usize {
+    images.iter().map(ImagePart::byte_len).sum()
 }
 
 fn tool_schema_bytes(tool: &OrnoChatTool, anthropic: bool) -> usize {
@@ -511,24 +588,34 @@ fn json_bytes(input: &(impl Serialize + ?Sized)) -> usize {
     counter.0
 }
 
-/// Oldest-first history units shared with legacy byte-based compaction.
-/// Adjacent results stay with their call batch, and the newest unit stays put.
+/// Oldest-first history units with their start index, shared with byte-based
+/// compaction. Results stay with their call batch; the unit holding `pinned`
+/// and the newest unit are never yielded.
 pub(crate) fn evictable_history_units(
-    mut messages: &[OrnoChatMessage],
-) -> impl Iterator<Item = &[OrnoChatMessage]> {
+    messages: &[OrnoChatMessage],
+    pinned: Option<usize>,
+) -> impl Iterator<Item = (usize, &[OrnoChatMessage])> {
+    let mut next = 0usize;
     std::iter::from_fn(move || {
-        let (first, tail) = messages.split_first()?;
-        let len = if matches!(first, OrnoChatMessage::ToolCalls { .. }) {
-            1 + tail
-                .iter()
-                .take_while(|m| matches!(m, OrnoChatMessage::ToolResult { .. }))
-                .count()
-        } else {
-            1
-        };
-        let (unit, rest) = messages.split_at(len);
-        messages = rest;
-        (!rest.is_empty()).then_some(unit)
+        loop {
+            let (first, tail) = messages[next..].split_first()?;
+            let len = if matches!(first, OrnoChatMessage::ToolCalls { .. }) {
+                1 + tail
+                    .iter()
+                    .take_while(|m| matches!(m, OrnoChatMessage::ToolResult { .. }))
+                    .count()
+            } else {
+                1
+            };
+            let start = next;
+            next += len;
+            if next == messages.len() {
+                return None;
+            }
+            if !pinned.is_some_and(|pin| (start..next).contains(&pin)) {
+                return Some((start, &messages[start..next]));
+            }
+        }
     })
 }
 
@@ -540,7 +627,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::llm::{LlmRequest, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall};
+    use crate::llm::{
+        ImagePart, LlmRequest, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall, RawBlock,
+    };
 
     fn settings(window_tokens: u32) -> ContextBudgetSettings {
         ContextBudgetSettings {
@@ -559,21 +648,21 @@ mod tests {
     }
 
     fn turn(ids: &[&str], content: &str) -> Vec<OrnoChatMessage> {
-        let mut messages = vec![OrnoChatMessage::ToolCalls {
-            calls: ids
-                .iter()
+        let mut messages = vec![OrnoChatMessage::tool_calls(
+            ids.iter()
                 .map(|id| OrnoChatToolCall {
                     call_id: (*id).into(),
                     fn_name: "Read".into(),
                     fn_arguments: json!({"path": "a\\b"}),
                 })
                 .collect(),
-            reasoning: Vec::new(),
-        }];
-        messages.extend(ids.iter().rev().map(|id| OrnoChatMessage::ToolResult {
-            call_id: (*id).into(),
-            content: content.into(),
-        }));
+            Vec::new(),
+        )];
+        messages.extend(
+            ids.iter()
+                .rev()
+                .map(|id| OrnoChatMessage::tool_result(*id, content)),
+        );
         messages
     }
 
@@ -715,9 +804,7 @@ mod tests {
         ]
         .concat();
         let oldest = [
-            vec![OrnoChatMessage::User {
-                content: "older summary".into(),
-            }],
+            vec![OrnoChatMessage::user("older summary")],
             turn(&["old1", "old2"], &"old".repeat(100)),
         ]
         .concat();
@@ -747,12 +834,8 @@ mod tests {
         request.messages = Arc::new(turn(&["new1", "new2"], &"large result".repeat(100)));
         let protected_tokens = estimate_input_tokens(&request);
         let budget = settings(protected_tokens + 15);
-        Arc::make_mut(&mut request.messages).insert(
-            0,
-            OrnoChatMessage::Assistant {
-                content: "evictable previous reply".into(),
-            },
-        );
+        Arc::make_mut(&mut request.messages)
+            .insert(0, OrnoChatMessage::assistant("evictable previous reply"));
 
         assert_eq!(
             fit(&request, &budget, &[], false).unwrap_err(),
@@ -870,7 +953,7 @@ mod tests {
         let budget = settings(estimate_input_tokens(&request) + 16);
         let fit = ContextFit::default();
         assert_eq!(
-            fit.fit_turn(&request, &budget, &[], false)
+            fit.fit_turn(&request, &budget, &[], false, None)
                 .unwrap()
                 .messages
                 .len(),
@@ -879,7 +962,7 @@ mod tests {
 
         let raw = estimate_input_tokens(&request);
         fit.observe(raw, raw * 3 / 2);
-        let fitted = fit.fit_turn(&request, &budget, &[], false).unwrap();
+        let fitted = fit.fit_turn(&request, &budget, &[], false, None).unwrap();
 
         assert!(fitted.messages.len() < 12);
         assert!(fit.estimate(&fitted) + 16 <= budget.window_tokens);
@@ -897,7 +980,7 @@ mod tests {
         // Two more turns push the request over its budget.
         let mut grown = request.clone();
         grown.messages = Arc::new(history_of(10, &unit));
-        let first = fit.fit_turn(&grown, &budget, &[], false).unwrap();
+        let first = fit.fit_turn(&grown, &budget, &[], false, None).unwrap();
         assert!(
             estimate_input_tokens(&first) <= available / 4 * 3,
             "a batch eviction lands at the low watermark"
@@ -906,25 +989,231 @@ mod tests {
 
         // The next turn fits under the cut, so the prefix stays the same.
         grown.messages = Arc::new(history_of(11, &unit));
-        let next = fit.fit_turn(&grown, &budget, &[], false).unwrap();
+        let next = fit.fit_turn(&grown, &budget, &[], false, None).unwrap();
         assert_eq!(first_call_id(&next), head);
         assert_eq!(next.messages.len(), first.messages.len() + 2);
 
         // Once it overflows again, the cut moves forward.
         grown.messages = Arc::new(history_of(16, &unit));
-        let later = fit.fit_turn(&grown, &budget, &[], false).unwrap();
+        let later = fit.fit_turn(&grown, &budget, &[], false, None).unwrap();
         assert_ne!(first_call_id(&later), head);
 
         fit.reset_cut();
         grown.messages = Arc::new(history_of(4, &unit));
         assert_eq!(
-            fit.fit_turn(&grown, &budget, &[], false)
+            fit.fit_turn(&grown, &budget, &[], false, None)
                 .unwrap()
                 .messages
                 .len(),
             8,
             "after a reset the cut no longer applies to a shorter history"
         );
+    }
+
+    /// A seeded request: evictable seed, then the pinned task at index 1, then `history`.
+    fn seeded_with_task(history: Vec<OrnoChatMessage>) -> LlmRequest {
+        let mut request = LlmRequest::from_prompt("openai", "fake-model", "");
+        request.messages = Arc::new(
+            [
+                vec![
+                    OrnoChatMessage::user("seed ".repeat(200)),
+                    OrnoChatMessage::user("task ".repeat(100)),
+                ],
+                history,
+            ]
+            .concat(),
+        );
+        request
+    }
+
+    fn starts_with_task(request: &LlmRequest) -> bool {
+        matches!(
+            request.messages.first(),
+            Some(OrnoChatMessage::User { content, .. }) if content.starts_with("task ")
+        )
+    }
+
+    /// `request` without its seed: the pinned task and everything after it.
+    fn without_seed(request: &LlmRequest) -> LlmRequest {
+        let mut kept = request.clone();
+        kept.messages = Arc::new(request.messages[1..].to_vec());
+        kept
+    }
+
+    #[test]
+    fn pinned_message_survives_turn_fitting() {
+        let request = seeded_with_task(turn(&["c1"], "result"));
+        let kept = without_seed(&request);
+        // Room for exactly the task and the newest turn, so only the seed can go.
+        let budget = settings(estimate_input_tokens(&kept) + 16);
+
+        let fitted = ContextFit::default()
+            .fit_turn(&request, &budget, &[], false, Some(1))
+            .unwrap();
+
+        assert_eq!(fitted.messages.len(), 3, "{:?}", fitted.messages);
+        assert!(starts_with_task(&fitted), "{:?}", fitted.messages);
+        assert_eq!(estimate_input_tokens(&fitted), estimate_input_tokens(&kept));
+
+        let unpinned = ContextFit::default()
+            .fit_turn(&request, &budget, &[], false, None)
+            .unwrap();
+        assert!(
+            matches!(
+                unpinned.messages.as_slice(),
+                [
+                    OrnoChatMessage::ToolCalls { .. },
+                    OrnoChatMessage::ToolResult { .. }
+                ]
+            ),
+            "without the pin the task is evicted: {:?}",
+            unpinned.messages,
+        );
+    }
+
+    #[test]
+    fn pinned_message_and_newest_turn_over_the_window_overflow() {
+        let request = seeded_with_task(turn(&["c1"], "result"));
+        let protected_tokens = estimate_input_tokens(&without_seed(&request));
+        // One token short of the task plus the newest turn.
+        let budget = settings(protected_tokens + 15);
+
+        assert_eq!(
+            ContextFit::default()
+                .fit_turn(&request, &budget, &[], false, Some(1))
+                .unwrap_err(),
+            ContextBudgetError::ProtectedInputOverflow {
+                estimated_input_tokens: protected_tokens,
+                available_input_tokens: protected_tokens - 1,
+            },
+        );
+        let unpinned = ContextFit::default()
+            .fit_turn(&request, &budget, &[], false, None)
+            .expect("without the pin the task can be evicted");
+        assert!(
+            matches!(
+                unpinned.messages.as_slice(),
+                [
+                    OrnoChatMessage::ToolCalls { .. },
+                    OrnoChatMessage::ToolResult { .. }
+                ]
+            ),
+            "{:?}",
+            unpinned.messages,
+        );
+    }
+
+    #[test]
+    fn pinned_message_stays_first_under_a_kept_cut() {
+        let unit = "result ".repeat(30);
+        let with_turns = |n| seeded_with_task(history_of(n, &unit));
+        let budget = settings(estimate_input_tokens(&with_turns(8)) + 16);
+        let available = budget.window_tokens - budget.completion_reserve;
+        let fit = ContextFit::default();
+        let call_id_after_task = |request: &LlmRequest| match &request.messages[1] {
+            OrnoChatMessage::ToolCalls { calls, .. } => calls[0].call_id.clone(),
+            other => panic!("the pinned task must be followed by a turn: {other:?}"),
+        };
+
+        let first = fit
+            .fit_turn(&with_turns(10), &budget, &[], false, Some(1))
+            .unwrap();
+        assert!(starts_with_task(&first), "{:?}", first.messages);
+        assert!(
+            estimate_input_tokens(&first) <= available / 4 * 3,
+            "a batch eviction lands at the low watermark"
+        );
+        let head = call_id_after_task(&first);
+
+        // The cut lies past the pin, so the pin is put back in front of the kept prefix.
+        let next = fit
+            .fit_turn(&with_turns(11), &budget, &[], false, Some(1))
+            .unwrap();
+        assert!(starts_with_task(&next), "{:?}", next.messages);
+        assert_eq!(call_id_after_task(&next), head);
+        assert_eq!(next.messages.len(), first.messages.len() + 2);
+    }
+
+    /// A seeded conversation (results out of call order), the task at index 7, then a new turn.
+    fn seeded_paired_messages(seed: &str, result: &str) -> Vec<OrnoChatMessage> {
+        [
+            vec![OrnoChatMessage::user(seed)],
+            turn(&["s1", "s2"], result),
+            vec![OrnoChatMessage::assistant("noted")],
+            turn(&["s3"], result),
+            vec![OrnoChatMessage::user("task")],
+            turn(&["c1"], result),
+        ]
+        .concat()
+    }
+
+    /// Whether every `ToolCalls` is followed directly by exactly its own results, and no
+    /// result stands anywhere else.
+    fn tool_pairs_intact(messages: &[OrnoChatMessage]) -> bool {
+        let mut open: Vec<&str> = Vec::new();
+        for message in messages {
+            match message {
+                OrnoChatMessage::ToolCalls { calls, .. } => {
+                    if !open.is_empty() {
+                        return false;
+                    }
+                    open = calls.iter().map(|call| call.call_id.as_str()).collect();
+                },
+                OrnoChatMessage::ToolResult { call_id, .. } => {
+                    let Some(at) = open.iter().position(|id| id == call_id) else {
+                        return false;
+                    };
+                    open.remove(at);
+                },
+                _ if !open.is_empty() => return false,
+                _ => {},
+            }
+        }
+        open.is_empty()
+    }
+
+    #[test]
+    fn units_keep_seeded_results_with_their_batch() {
+        let messages = seeded_paired_messages("seed", "x");
+
+        let units: Vec<(usize, usize)> = evictable_history_units(&messages, Some(7))
+            .map(|(start, unit)| (start, unit.len()))
+            .collect();
+
+        assert_eq!(units, [(0, 1), (1, 3), (4, 1), (5, 2)]);
+    }
+
+    #[test]
+    fn fit_turn_never_orphans_a_seeded_result() {
+        let mut request = LlmRequest::from_prompt("openai", "fake-model", "");
+        request.messages = Arc::new(seeded_paired_messages(
+            &"seed ".repeat(50),
+            &"r".repeat(200),
+        ));
+        assert!(tool_pairs_intact(&request.messages));
+        assert!(
+            !tool_pairs_intact(&request.messages[3..]),
+            "a cut inside the s1/s2 batch must count as broken"
+        );
+        let mut protected = request.clone();
+        protected.messages = Arc::new(request.messages[7..].to_vec());
+        let lowest = estimate_input_tokens(&protected) + 16;
+        let highest = estimate_input_tokens(&request) + 16;
+        let mut evicted_any = false;
+
+        for window in lowest..=highest {
+            let fitted = ContextFit::default()
+                .fit_turn(&request, &settings(window), &[], false, Some(7))
+                .unwrap_or_else(|err| panic!("window {window}: {err:?}"));
+
+            assert!(
+                tool_pairs_intact(&fitted.messages),
+                "window {window}: {:?}",
+                fitted.messages
+            );
+            evicted_any |= fitted.messages.len() < request.messages.len();
+        }
+        assert!(evicted_any, "some window must evict seeded units");
     }
 
     #[test]
@@ -947,6 +1236,72 @@ mod tests {
                 window_tokens: 4096,
                 completion_reserve: 0
             },
+        );
+    }
+
+    fn search_block() -> RawBlock {
+        RawBlock {
+            provider: "anthropic".into(),
+            model: "fake-model".into(),
+            data: json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1",
+                "content": [{"type": "web_search_result", "url": "https://example.com/q"}]}),
+        }
+    }
+
+    fn read_calls() -> OrnoChatMessage {
+        let call = OrnoChatToolCall {
+            call_id: "c1".into(),
+            fn_name: "Read".into(),
+            fn_arguments: json!({"path": "a"}),
+        };
+        OrnoChatMessage::tool_calls(vec![call], Vec::new())
+    }
+
+    #[rstest]
+    #[case::assistant(OrnoChatMessage::assistant("Found it."))]
+    #[case::tool_calls(read_calls())]
+    fn estimator_counts_raw_blocks(#[case] plain: OrnoChatMessage) {
+        let mut with_raw = plain.clone();
+        match &mut with_raw {
+            OrnoChatMessage::Assistant { raw, .. } | OrnoChatMessage::ToolCalls { raw, .. } => {
+                raw.push(search_block());
+            },
+            other => panic!("no raw blocks on {other:?}"),
+        }
+
+        assert_eq!(
+            message_bytes(&with_raw, true),
+            message_bytes(&plain, true) + search_block().data.to_string().len(),
+        );
+    }
+
+    fn png() -> ImagePart {
+        ImagePart {
+            media_type: "image/png".into(),
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ".into(),
+        }
+    }
+
+    #[rstest]
+    #[case::user_anthropic(OrnoChatMessage::user("what is this?"), true)]
+    #[case::user_openai(OrnoChatMessage::user("what is this?"), false)]
+    #[case::tool_result_anthropic(OrnoChatMessage::tool_result("c1", "screenshot"), true)]
+    #[case::tool_result_openai(OrnoChatMessage::tool_result("c1", "screenshot"), false)]
+    fn estimator_counts_image_base64_length(
+        #[case] plain: OrnoChatMessage,
+        #[case] anthropic: bool,
+    ) {
+        let mut with_image = plain.clone();
+        match &mut with_image {
+            OrnoChatMessage::User { images, .. } | OrnoChatMessage::ToolResult { images, .. } => {
+                images.push(png());
+            },
+            other => panic!("no images on {other:?}"),
+        }
+
+        assert_eq!(
+            message_bytes(&with_image, anthropic),
+            message_bytes(&plain, anthropic) + png().data.len(),
         );
     }
 }

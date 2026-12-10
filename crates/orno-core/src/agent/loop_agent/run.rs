@@ -2,23 +2,31 @@
 //! tool dispatch and final-answer assembly.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use tracing::{info, instrument, warn};
+use tracing::{debug, info, instrument, warn};
 
+use crate::agent::cancel::unless_cancelled;
 use crate::agent::output_schema::{
     OutputContract, OutputSchema, RESPOND_TOOL, Verdict, final_turn_notice, invalid_args_feedback,
     missing_respond_feedback, reserved_turn_feedback,
 };
-use crate::agent::{Agent, AgentOutput, AgentRequest, BudgetScope};
-use crate::error::{AgentError, LlmError};
+use crate::agent::{
+    Agent, AgentOutput, AgentRequest, AgentRun, BudgetScope, CancelSignal, RESPOND_ACCEPTED_RESULT,
+};
+use crate::error::{AgentError, LlmError, ToolError};
 use crate::events::failure::NOT_LISTED_REASON;
 use crate::events::redactor::Keep;
 use crate::events::{BudgetKind, Event, LlmFailure, ToolDenialCode};
-use crate::llm::{LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall};
+use crate::llm::{
+    EffortResolution, LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatTool, OrnoChatToolCall,
+    PreparedCompletion,
+};
 use crate::middleware::budget::{self, ContextBudgetError, ContextFit};
+use crate::middleware::cache::CacheTtl;
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::middleware::{ResolvedMiddleware, compress};
 use crate::pipeline::{DEFAULT_OUTPUT_CORRECTIONS, DenialRecovery, OnIterationLimit};
@@ -27,7 +35,9 @@ use crate::tool::net_guard::DomainRules;
 use crate::tool::{StateHandle, ToolInvocation};
 
 use super::history::History;
+use super::hooks::{AssistantTurn, HookAbort, HookContext, LlmCallKind};
 use super::policy::{Denial, ToolCall, ToolFeedback};
+use super::turns::{OpenBatch, check_seeded_history, opening_turns};
 use super::{LoopAgent, SUBAGENT_PREFIX, wire_name};
 
 /// Appended to the last tool result before the final turn under `wrap_up`.
@@ -89,6 +99,53 @@ impl RequestKind {
             }
         )
     }
+
+    fn call_kind(self) -> LlmCallKind {
+        match self {
+            Self::Turn { .. } => LlmCallKind::Turn,
+            Self::Summary => LlmCallKind::Summary,
+        }
+    }
+}
+
+/// Tells the model its next turn is the last, so it answers instead of calling tools.
+fn append_last_turn_notice(result: &mut OrnoChatMessage, notice: &str) {
+    if let OrnoChatMessage::ToolResult { content, .. } = result {
+        content.push_str("\n\n");
+        content.push_str(notice);
+    }
+}
+
+/// Turns a hook's refusal into the run's terminal error.
+fn hook_outcome(
+    st: &RunState<'_>,
+    hook: &'static str,
+    outcome: Result<(), HookAbort>,
+) -> Result<(), AgentError> {
+    outcome.map_err(|abort| {
+        warn!(
+            node.id = %st.node_id,
+            agent.depth = st.req.depth,
+            hook.name = hook,
+            hook.reason = %abort.reason,
+            "embedder hook aborted the agent run",
+        );
+        AgentError::HookAborted {
+            hook: hook.to_owned(),
+            reason: abort.reason,
+        }
+    })
+}
+
+/// A subagent's hook abort ends this loop too, keeping the child's hook and reason.
+fn surface_hook_abort(err: AgentError) -> AgentError {
+    match err {
+        AgentError::Tool {
+            source: ToolError::HookAborted { hook, reason },
+            ..
+        } => AgentError::HookAborted { hook, reason },
+        other => other,
+    }
 }
 
 /// Inputs fixed for the whole `run` plus the history that grows with it.
@@ -100,6 +157,8 @@ pub(super) struct RunState<'a> {
     declared_tools: Arc<Vec<OrnoChatTool>>,
     wire_to_declared: HashMap<String, String>,
     pub(super) history: History,
+    /// Messages this call added to the conversation; compaction never touches it.
+    pub(super) transcript: Vec<OrnoChatMessage>,
     /// Calibration and eviction cut for `context_budget`, kept across turns.
     pub(super) context: ContextFit,
     budget: Arc<BudgetScope>,
@@ -109,9 +168,43 @@ pub(super) struct RunState<'a> {
     output: Option<OutputContract>,
     /// Zero-based index of the iteration in progress.
     iteration: u32,
+    /// The effort the last conversation turn resolved to; `send_llm` only borrows the state.
+    last_effort: Mutex<Option<EffortResolution>>,
 }
 
 impl RunState<'_> {
+    fn hook_context(&self) -> HookContext<'_> {
+        HookContext {
+            run_id: self.run_id,
+            node_id: self.node_id,
+            agent_name: &self.req.agent_name,
+            depth: self.req.depth,
+            iteration: self.iteration,
+        }
+    }
+
+    /// Every checkpoint returns this error at once, so the cancel is logged once per call.
+    fn cancelled(&self) -> AgentError {
+        info!(
+            node.id = %self.node_id,
+            agent.iteration = self.iteration,
+            "agent call cancelled by the embedder",
+        );
+        AgentError::Cancelled
+    }
+
+    fn check_cancel(&self) -> Result<(), AgentError> {
+        if self
+            .req
+            .cancel
+            .as_ref()
+            .is_some_and(CancelSignal::is_cancelled)
+        {
+            return Err(self.cancelled());
+        }
+        Ok(())
+    }
+
     fn model_output_cap(&self) -> usize {
         self.req
             .policy
@@ -132,6 +225,17 @@ impl RunState<'_> {
     fn wraps_up_at(&self, iteration: u32) -> bool {
         self.req.policy.on_iteration_limit == OnIterationLimit::WrapUp
             && iteration.saturating_add(1) == self.req.policy.max_iterations
+    }
+
+    /// The notice for the turn before `next` when `next` is the last one.
+    fn last_turn_notice(&self, next: u32) -> Option<String> {
+        if self.respond_only_at(next) {
+            Some(final_turn_notice())
+        } else if self.wraps_up_at(next) {
+            Some(WRAP_UP_NOTICE.to_owned())
+        } else {
+            None
+        }
     }
 
     /// Whether a call that would itself hold back `held` calls must not run,
@@ -164,40 +268,64 @@ impl Agent for LoopAgent {
             agent.depth = req.depth,
         ),
     )]
-    async fn run(
-        &self,
-        run_id: &str,
-        node_id: &str,
-        req: AgentRequest,
-    ) -> Result<AgentOutput, AgentError> {
-        self.validate_request(&req)?;
-
+    async fn run(&self, run_id: &str, node_id: &str, req: AgentRequest) -> AgentRun {
         // One buffer per `run`: a subagent's `run` gets its own, so child
         // state never leaks into the parent.
         let state_buffer = Mutex::new(Value::Object(Map::new()));
-        let mut st = self.new_run_state(run_id, node_id, &req, &state_buffer)?;
-        if st.output.is_some() {
-            st.budget.reserve_tool_call();
+        let started = self
+            .validate_request(&req)
+            .and_then(|()| self.new_run_state(run_id, node_id, &req, &state_buffer));
+        let mut st = match started {
+            Ok(st) => st,
+            Err(err) => {
+                return AgentRun {
+                    transcript: opening_turns(&req),
+                    result: Err(err),
+                };
+            },
+        };
+        let result = self.drive(&mut st).await;
+        AgentRun {
+            transcript: st.transcript,
+            result,
         }
-
-        for iteration in 0..req.policy.max_iterations {
-            if let Some(output) = self.iterate(&mut st, iteration).await? {
-                return Ok(output);
-            }
-        }
-        Err(AgentError::IterationLimitExceeded {
-            max: req.policy.max_iterations,
-        })
     }
 }
 
 impl LoopAgent {
+    async fn drive(&self, st: &mut RunState<'_>) -> Result<AgentOutput, AgentError> {
+        // Before seeded-history compaction, which could otherwise reach the model.
+        st.check_cancel()?;
+        if st.output.is_some() {
+            st.budget.reserve_tool_call();
+        }
+        // A seeded history may already be over the cap before the first request.
+        if !st.req.history.is_empty() {
+            self.compact_history(st).await?;
+        }
+        let max_iterations = st.req.policy.max_iterations;
+        for iteration in 0..max_iterations {
+            if let Some(output) = self.iterate(st, iteration).await? {
+                return Ok(output);
+            }
+        }
+        Err(AgentError::IterationLimitExceeded {
+            max: max_iterations,
+        })
+    }
+
     fn validate_request(&self, req: &AgentRequest) -> Result<(), AgentError> {
         if req.policy.max_iterations == 0 {
             return Err(AgentError::InvalidPolicy(
                 "max_iterations must be >= 1".to_string(),
             ));
         }
+        if req.initial_prompt.is_empty() && req.history.is_empty() {
+            return Err(AgentError::InvalidPolicy(
+                "initial_prompt must be non-empty when history is empty".to_string(),
+            ));
+        }
+        check_seeded_history(&req.history).map_err(AgentError::InvalidPolicy)?;
 
         // Without a root the path-jail is a no-op, so any handler that
         // declares `requires_jail` forces `policy.roots` to be set.
@@ -290,7 +418,7 @@ impl LoopAgent {
             .map(|h| (wire_name(h.name()), h.name().to_string()))
             .collect();
 
-        Ok(RunState {
+        let mut st = RunState {
             run_id,
             node_id,
             req,
@@ -298,6 +426,7 @@ impl LoopAgent {
             declared_tools: Arc::new(declared_tools),
             wire_to_declared,
             history: History::new(),
+            transcript: Vec::new(),
             context: ContextFit::default(),
             // Linked to the parent scope so child spend counts against
             // every ancestor's limits.
@@ -310,7 +439,10 @@ impl LoopAgent {
             parse_retries_used: 0,
             output,
             iteration: 0,
-        })
+            last_effort: Mutex::new(None),
+        };
+        st.open_conversation();
+        Ok(st)
     }
 
     /// A reply without tool calls ends the run, unless `output_schema` still
@@ -318,10 +450,15 @@ impl LoopAgent {
     async fn finish_without_calls(
         &self,
         st: &mut RunState<'_>,
-        response: LlmResponse,
+        mut response: LlmResponse,
         iteration: u32,
     ) -> Result<Option<AgentOutput>, AgentError> {
+        let raw = std::mem::take(&mut response.raw_blocks);
         let Some(contract) = st.output.as_mut() else {
+            st.transcript.push(OrnoChatMessage::Assistant {
+                content: response.content.clone(),
+                raw,
+            });
             return Ok(Some(Self::finish(st, response, iteration, None)));
         };
         match contract.missing_respond() {
@@ -331,14 +468,16 @@ impl LoopAgent {
                     empty = response.content.is_empty(),
                     "agent finished without calling `Respond`, which output_schema requires",
                 );
-                if !response.content.is_empty() {
-                    st.history.push(OrnoChatMessage::Assistant {
+                // Raw blocks alone still make a turn: the provider expects them back.
+                if !response.content.is_empty() || !raw.is_empty() {
+                    st.push_turn(OrnoChatMessage::Assistant {
                         content: response.content,
+                        raw,
                     });
                 }
                 let mut content = missing_respond_feedback();
                 self.protect_text(&st.req.middleware, &mut content)?;
-                st.history.push(OrnoChatMessage::User { content });
+                st.push_turn(OrnoChatMessage::user(content));
                 self.compact_history(st).await?;
                 Ok(None)
             },
@@ -353,6 +492,7 @@ impl LoopAgent {
         iteration: u32,
     ) -> Result<Option<AgentOutput>, AgentError> {
         st.iteration = iteration;
+        st.check_cancel()?;
         self.config
             .sink
             .record(Event::AgentIterationStarted {
@@ -364,49 +504,122 @@ impl LoopAgent {
             })
             .await;
 
-        let response = self.request_llm(st).await?;
+        let mut response = self.request_llm(st).await?;
 
         if response.tool_calls.is_empty() {
             return self.finish_without_calls(st, response, iteration).await;
         }
 
-        let mut calls = Vec::with_capacity(response.tool_calls.len());
-        let mut results = Vec::with_capacity(response.tool_calls.len());
-        for tool_call in &response.tool_calls {
-            match self.dispatch_tool(st, tool_call).await? {
-                Dispatched::Responded(value) => {
-                    return Ok(Some(Self::finish(st, response, iteration, Some(value))));
-                },
-                Dispatched::Continue(feedback) => {
-                    results.push(self.record_tool_feedback(st, &feedback).await?);
-                    calls.push(feedback.call);
-                },
-            }
-        }
-        let next = iteration.saturating_add(1);
-        let notice = if st.respond_only_at(next) {
-            Some(final_turn_notice())
-        } else if st.wraps_up_at(next) {
-            Some(WRAP_UP_NOTICE.to_owned())
-        } else {
-            None
+        let reasoning = std::mem::take(&mut response.reasoning);
+        let raw = std::mem::take(&mut response.raw_blocks);
+        let transcript_reasoning =
+            self.transcript_reasoning(&st.req.middleware, st.node_id, &reasoning)?;
+        let turn = AssistantTurn {
+            content: &response.content,
+            calls: &response.tool_calls,
+            reasoning: &reasoning,
+            raw: &raw,
         };
-        if let Some(notice) = notice
-            && let Some(OrnoChatMessage::ToolResult { content, .. }) = results.last_mut()
-        {
-            content.push_str("\n\n");
-            content.push_str(&notice);
+        let hooked = self.hook_before_dispatch(st, &turn).await;
+        let mut batch = OpenBatch::new(
+            reasoning,
+            transcript_reasoning,
+            raw,
+            response.tool_calls.len(),
+        );
+        let outcome = match hooked {
+            Ok(()) => self.run_batch(st, &response.tool_calls, &mut batch).await,
+            Err(err) => Err(err),
+        };
+        match outcome {
+            Err(err) => {
+                self.close_interrupted(st, batch, &response.tool_calls);
+                return Err(err);
+            },
+            Ok(Some(answer)) => {
+                st.transcript.extend(batch.into_transcript());
+                return Ok(Some(Self::finish(st, response, iteration, Some(answer))));
+            },
+            Ok(None) => {},
         }
         // Add the full paired turn before history compaction can inspect it.
-        st.history.push(OrnoChatMessage::ToolCalls {
-            calls,
-            reasoning: response.reasoning,
-        });
-        for result in results {
-            st.history.push(result);
-        }
+        st.push_batch(batch);
         self.compact_history(st).await?;
         Ok(None)
+    }
+
+    /// Runs the turn's calls in order. `Some` is an accepted `Respond`
+    /// answer, which ends the turn: later calls in the batch never run.
+    async fn run_batch(
+        &self,
+        st: &mut RunState<'_>,
+        tool_calls: &[OrnoChatToolCall],
+        batch: &mut OpenBatch,
+    ) -> Result<Option<Value>, AgentError> {
+        let last = tool_calls.len().saturating_sub(1);
+        for (index, tool_call) in tool_calls.iter().enumerate() {
+            let (call, result, answer) = match self.dispatch_tool(st, tool_call).await? {
+                Dispatched::Responded(answer) => {
+                    let mut call = tool_call.clone();
+                    call.fn_arguments = answer.clone();
+                    let accepted =
+                        OrnoChatMessage::tool_result(call.call_id.clone(), RESPOND_ACCEPTED_RESULT);
+                    (call, accepted, Some(answer))
+                },
+                Dispatched::Continue(feedback) => {
+                    let (call, mut result) = self.record_tool_feedback(st, feedback).await?;
+                    // Applied here so `after_result` sees the message history receives.
+                    if index == last
+                        && let Some(notice) = st.last_turn_notice(st.iteration.saturating_add(1))
+                    {
+                        append_last_turn_notice(&mut result, &notice);
+                    }
+                    (call, result, None)
+                },
+            };
+            let hooked = self.hook_after_result(st, &call, &result).await;
+            // Kept on abort too: the call already ran, so its result is not interrupted.
+            batch.push(call, result);
+            hooked?;
+            if answer.is_some() {
+                return Ok(answer);
+            }
+        }
+        Ok(None)
+    }
+
+    async fn hook_before_llm_call(
+        &self,
+        st: &RunState<'_>,
+        kind: RequestKind,
+    ) -> Result<(), AgentError> {
+        let outcome = self
+            .hooks
+            .before_llm_call(&st.hook_context(), kind.call_kind())
+            .await;
+        hook_outcome(st, "before_llm_call", outcome)
+    }
+
+    async fn hook_before_dispatch(
+        &self,
+        st: &RunState<'_>,
+        turn: &AssistantTurn<'_>,
+    ) -> Result<(), AgentError> {
+        let outcome = self.hooks.before_dispatch(&st.hook_context(), turn).await;
+        hook_outcome(st, "before_dispatch", outcome)
+    }
+
+    async fn hook_after_result(
+        &self,
+        st: &RunState<'_>,
+        call: &OrnoChatToolCall,
+        result: &OrnoChatMessage,
+    ) -> Result<(), AgentError> {
+        let outcome = self
+            .hooks
+            .after_result(&st.hook_context(), call, result)
+            .await;
+        hook_outcome(st, "after_result", outcome)
     }
 
     /// Completion cap for the next call: what is left on the tightest limit
@@ -437,15 +650,25 @@ impl LoopAgent {
     }
 
     fn build_llm_request(st: &RunState<'_>) -> Result<LlmRequest, AgentError> {
-        // A large budget is left to the provider's default output cap; it is
-        // still enforced after the response by `charge_usage`.
-        let max_tokens =
-            Self::completion_cap(st, None)?.filter(|cap| *cap <= MAX_BUDGET_DERIVED_CAP);
+        let max_output_tokens = st.req.policy.max_output_tokens;
+        let cap = Self::completion_cap(st, max_output_tokens)?;
+        // Without an explicit cap a large budget is left to the provider's default
+        // output limit; `charge_usage` still enforces it after the response.
+        let max_tokens = if max_output_tokens.is_some() {
+            cap
+        } else {
+            cap.filter(|cap| *cap <= MAX_BUDGET_DERIVED_CAP)
+        };
         Ok(LlmRequest {
             provider: Arc::clone(&st.req.provider),
             model: Arc::clone(&st.req.model),
             effort: st.req.effort,
-            prompt: Arc::clone(&st.req.initial_prompt),
+            // A seeded run carries its prompt as the last history message.
+            prompt: if st.req.history.is_empty() {
+                Arc::clone(&st.req.initial_prompt)
+            } else {
+                Arc::from("")
+            },
             system: st.req.system.clone(),
             temperature: None,
             max_tokens,
@@ -453,6 +676,8 @@ impl LoopAgent {
             tools: Arc::clone(&st.declared_tools),
             prompt_cache: st.req.middleware.prompt_cache,
             endpoint: st.req.endpoint.clone(),
+            retry: st.req.retry,
+            deadline: st.req.deadline,
         })
     }
 
@@ -489,10 +714,13 @@ impl LoopAgent {
         };
         let allowed = &req.allowed_tools;
         llm_req = match kind {
-            RequestKind::Turn { .. } => {
-                st.context
-                    .fit_turn(&llm_req, settings, allowed, require_respond)
-            },
+            RequestKind::Turn { .. } => st.context.fit_turn(
+                &llm_req,
+                settings,
+                allowed,
+                require_respond,
+                st.history.pinned(),
+            ),
             RequestKind::Summary => {
                 st.context
                     .fit_once(&llm_req, settings, allowed, require_respond)
@@ -542,7 +770,8 @@ impl LoopAgent {
                 Boundary::Identity,
             )?;
         }
-        Ok(())
+        // Raw blocks reach history and the transcript verbatim, so they are protected here once.
+        self.protect_raw_blocks(middleware, &mut response.raw_blocks)
     }
 
     /// Prepares the provider copy, pairs started requests with a terminal event,
@@ -555,16 +784,12 @@ impl LoopAgent {
     ) -> Result<LlmResponse, AgentError> {
         let req = st.req;
         let (llm_req, estimated_input_tokens) = self.prepare_llm_request(st, llm_req, kind)?;
-        let prompt_excerpt = self.excerpt_for_wire(&llm_req.prompt);
+        self.hook_before_llm_call(st, kind).await?;
+        let prompt_excerpt = self.prompt_excerpt(req, &llm_req)?;
         let system_excerpt = llm_req.system.as_deref().map(|s| self.excerpt_for_wire(s));
-        let transport = &self.config.transport;
-        let completion = if req.middleware.pii.is_some() {
-            transport
-                .prepare_protected(llm_req, &req.middleware)
-                .await?
-        } else {
-            transport.complete(llm_req)
-        };
+        let effort_req = llm_req.effort.is_some().then(|| llm_req.clone());
+        let completion = self.prepare_completion(st, llm_req, kind).await?;
+        let effort = self.resolve_effort(st, effort_req.as_ref(), kind).await?;
         self.config
             .sink
             .record(Event::LlmRequestStarted {
@@ -574,16 +799,14 @@ impl LoopAgent {
                 model: req.model.to_string(),
                 prompt_excerpt,
                 system_excerpt,
+                effort,
             })
             .await;
 
-        let mut response = match completion.await {
-            Ok(resp) => resp,
-            Err(err) => return Err(self.report_llm_error(st, err).await),
-        };
+        let mut response = self.await_completion(st, completion).await?;
 
         if let (Some(estimated), Some(usage)) = (estimated_input_tokens, &response.usage) {
-            st.context.observe(estimated, usage.prompt_tokens);
+            st.context.observe(estimated, usage.input_tokens);
         }
         // A received reply can be billable even when privacy blocks its payload.
         let charged = Self::charge_usage(st, &response);
@@ -596,13 +819,22 @@ impl LoopAgent {
         } else {
             (None, String::new())
         };
+        let mut usage = response.usage.clone();
+        if req.middleware.pii.is_some()
+            && let Some(usage) = &mut usage
+        {
+            // Cache counts reveal whether a prompt shares a prefix with earlier ones.
+            usage.cache_read_tokens = None;
+            usage.cache_write_tokens = None;
+            usage.cache_write_1h_tokens = None;
+        }
         self.config
             .sink
             .record(Event::LlmResponseReceived {
                 run_id: st.run_id.to_string(),
                 node_id: st.node_id.to_string(),
                 finish_reason,
-                usage: response.usage.clone(),
+                usage,
                 reported_usage: req.middleware.cache_telemetry.and(response.reported_usage),
                 cost_usd: Self::response_cost(st, &response),
                 content_excerpt,
@@ -612,6 +844,107 @@ impl LoopAgent {
         charged?;
         reject_empty_reply(kind, &response)?;
         Ok(response)
+    }
+
+    /// Called after `prepare_completion`, so a protected call resolves through its
+    /// checked discovery. A turn's resolution becomes `AgentOutput.effort`.
+    async fn resolve_effort(
+        &self,
+        st: &RunState<'_>,
+        llm_req: Option<&LlmRequest>,
+        kind: RequestKind,
+    ) -> Result<Option<EffortResolution>, AgentError> {
+        let Some(llm_req) = llm_req else {
+            return Ok(None);
+        };
+        let discovery = self
+            .config
+            .transport
+            .resolve_effort(llm_req, &st.req.middleware);
+        // No request has started yet, so a cancel here has no `LlmRequestFailed` to pair.
+        let Some(effort) = unless_cancelled(st.req.cancel.as_ref(), discovery).await else {
+            return Err(st.cancelled());
+        };
+        if matches!(kind, RequestKind::Turn { .. })
+            && let Ok(mut last) = st.last_effort.lock()
+        {
+            last.clone_from(&effort);
+        }
+        Ok(effort)
+    }
+
+    /// Starts the model call; a turn streams to the request's observer unless `pii` is set.
+    async fn prepare_completion<'a>(
+        &'a self,
+        st: &'a RunState<'_>,
+        llm_req: LlmRequest,
+        kind: RequestKind,
+    ) -> Result<PreparedCompletion<'a>, AgentError> {
+        let req = st.req;
+        let transport = &self.config.transport;
+        if req.middleware.pii.is_some() {
+            if req.stream.is_some() && matches!(kind, RequestKind::Turn { .. }) {
+                // Redaction works on whole replies, so it cannot span stream chunks.
+                debug!(node.id = %st.node_id, "pii middleware set, not streaming the turn");
+            }
+            // Preparation can probe the endpoint; no request has started, so a
+            // cancel here has no `LlmRequestFailed` to pair.
+            let preparation = transport.prepare_protected(llm_req, &req.middleware);
+            return unless_cancelled(req.cancel.as_ref(), preparation)
+                .await
+                .unwrap_or_else(|| Err(st.cancelled()));
+        }
+        Ok(match (&req.stream, kind) {
+            (Some(observer), RequestKind::Turn { .. }) => {
+                transport.stream(llm_req, observer.as_ref())
+            },
+            _ => transport.complete(llm_req),
+        })
+    }
+
+    /// A seeded run sends its prompt inside `messages`; the excerpt still
+    /// names the new turn, protected like the provider copy.
+    fn prompt_excerpt(
+        &self,
+        req: &AgentRequest,
+        llm_req: &LlmRequest,
+    ) -> Result<String, AgentError> {
+        if !llm_req.prompt.is_empty() {
+            return Ok(self.excerpt_for_wire(&llm_req.prompt));
+        }
+        let mut prompt = req.initial_prompt.to_string();
+        self.protect_text(&req.middleware, &mut prompt)?;
+        Ok(self.excerpt_for_wire(&prompt))
+    }
+
+    /// Every exit but a reply pairs the started request with `LlmRequestFailed`.
+    async fn await_completion(
+        &self,
+        st: &RunState<'_>,
+        completion: impl Future<Output = Result<LlmResponse, LlmError>> + Send,
+    ) -> Result<LlmResponse, AgentError> {
+        match unless_cancelled(st.req.cancel.as_ref(), completion).await {
+            Some(Ok(response)) => Ok(response),
+            Some(Err(err)) => Err(self.report_llm_error(st, err).await),
+            None => Err(self.report_llm_cancel(st).await),
+        }
+    }
+
+    /// Pairs the started request with a failure, since its completion was dropped.
+    async fn report_llm_cancel(&self, st: &RunState<'_>) -> AgentError {
+        self.config
+            .sink
+            .record(Event::LlmRequestFailed {
+                run_id: st.run_id.to_string(),
+                node_id: st.node_id.to_string(),
+                provider: st.req.provider.to_string(),
+                model: st.req.model.to_string(),
+                failure: LlmFailure::Other {
+                    message: "cancelled".to_owned(),
+                },
+            })
+            .await;
+        st.cancelled()
     }
 
     async fn report_llm_error(&self, st: &RunState<'_>, error: LlmError) -> AgentError {
@@ -649,18 +982,33 @@ impl LoopAgent {
         AgentError::from(error)
     }
 
-    /// `None` without a price or without reported usage.
+    /// `None` without a price or without reported usage. Writes reported
+    /// without a TTL split are priced at the agent's `prompt_cache` TTL.
     fn response_cost(st: &RunState<'_>, response: &LlmResponse) -> Option<f64> {
         let (price, usage) = st.req.price.zip(response.usage.as_ref())?;
-        Some(price.cost_usd(usage))
+        let ttl = st
+            .req
+            .middleware
+            .prompt_cache
+            .and_then(|cache| cache.ttl)
+            .unwrap_or(CacheTtl::FiveMinutes);
+        Some(price.cost_usd_with_write_ttl(usage, ttl))
     }
 
     fn charge_usage(st: &RunState<'_>, response: &LlmResponse) -> Result<(), AgentError> {
         if let Some(usage) = &response.usage {
             st.budget.record_split(
-                u64::from(usage.prompt_tokens),
-                u64::from(usage.completion_tokens),
+                u64::from(usage.input_tokens),
+                u64::from(usage.output_tokens),
             );
+            // Cache counts reveal shared prompt prefixes; skipping them here keeps a
+            // pii call's counts out of every scope up the chain, not just its own.
+            if st.req.middleware.pii.is_none() {
+                st.budget.record_cache(
+                    u64::from(usage.cache_read_tokens.unwrap_or(0)),
+                    u64::from(usage.cache_write_tokens.unwrap_or(0)),
+                );
+            }
             let charged = st.req.price.map_or(u64::from(usage.total_tokens), |price| {
                 price.budget_tokens(usage)
             });
@@ -710,22 +1058,34 @@ impl LoopAgent {
 
     /// `json` is the validated `Respond` value; the call's text output is
     /// then its compact serialization, so callers that read `output`
-    /// still see the answer.
+    /// still see the answer. Under `pii` the output carries no cache counts,
+    /// including those a plain subagent added to this call's scope.
     fn finish(
         st: &RunState<'_>,
         response: LlmResponse,
         iteration: u32,
         json: Option<Value>,
     ) -> AgentOutput {
+        let pii = st.req.middleware.pii.is_some();
+        let mut usage = response.usage;
+        if pii && let Some(usage) = &mut usage {
+            usage.cache_read_tokens = None;
+            usage.cache_write_tokens = None;
+            usage.cache_write_1h_tokens = None;
+        }
+        let cache = |count: u64| if pii { 0 } else { count };
         AgentOutput {
             content: json.as_ref().map_or(response.content, Value::to_string),
             finish_reason: response.finish_reason,
-            usage: response.usage,
+            usage,
             iterations: iteration,
             total_tokens: st.budget.tokens_used(),
             input_tokens: st.budget.input_tokens_used(),
             output_tokens: st.budget.output_tokens_used(),
+            cache_read_tokens: cache(st.budget.cache_read_tokens_used()),
+            cache_write_tokens: cache(st.budget.cache_write_tokens_used()),
             total_cost_usd: st.req.price.map(|_| st.budget.cost_used_usd()),
+            effort: st.last_effort.lock().ok().and_then(|last| last.clone()),
             state: final_state(st.state_buffer),
             json,
         }
@@ -765,6 +1125,8 @@ impl LoopAgent {
         Ok(ToolFeedback {
             call,
             content: format!("denied: {NOT_LISTED_REASON}; call one of the tools you were given"),
+            images: Vec::new(),
+            denial: Some(ToolDenialCode::NotListed),
         })
     }
 
@@ -787,10 +1149,10 @@ impl LoopAgent {
             info!(tool.name = %tool_name, "tool call not run: the calls left are kept for answers");
             let mut call = tool_call.clone();
             self.protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
-            return Ok(Dispatched::Continue(ToolFeedback {
+            return Ok(Dispatched::Continue(ToolFeedback::from_loop(
                 call,
-                content: reserved_turn_feedback(st.output.is_some()),
-            }));
+                reserved_turn_feedback(st.output.is_some()),
+            )));
         }
         // A retried `Respond` may spend this loop's hold but never an ancestor's.
         if st.output.is_some()
@@ -824,15 +1186,21 @@ impl LoopAgent {
         let mut feedback = if let Some(content) = self.subagent_depth_denial(st, tool_name).await {
             let mut call = tool_call.clone();
             self.protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
-            ToolFeedback { call, content }
+            ToolFeedback::from_loop(call, content)
         } else {
             // Copied out because `invoke_tool` already borrows `st`.
             let mut parse_retries_used = st.parse_retries_used;
-            let content = self
-                .invoke_tool(st, tool_name, tool_call, &mut parse_retries_used)
-                .await;
+            // Dropping the handler future cancels the tool, a subagent's whole loop included.
+            let content = unless_cancelled(
+                st.req.cancel.as_ref(),
+                self.invoke_tool(st, tool_name, tool_call, &mut parse_retries_used),
+            )
+            .await;
             st.parse_retries_used = parse_retries_used;
-            content?
+            let Some(content) = content else {
+                return Err(st.cancelled());
+            };
+            content.map_err(surface_hook_abort)?
         };
 
         self.protect_text(&st.req.middleware, &mut feedback.content)?;
@@ -881,7 +1249,7 @@ impl LoopAgent {
         };
         match verdict {
             Verdict::Accepted => {
-                self.record_tool_call(st, &call, &call.fn_arguments.to_string())
+                self.record_tool_call(st, &call, &call.fn_arguments.to_string(), None)
                     .await;
                 Ok(Dispatched::Responded(call.fn_arguments))
             },
@@ -893,10 +1261,9 @@ impl LoopAgent {
                 let mut feedback = invalid_args_feedback(&errors);
                 self.protect_text(middleware, &mut feedback)?;
                 self.config.redactor.redact_json(&mut call.fn_arguments);
-                Ok(Dispatched::Continue(ToolFeedback {
-                    call,
-                    content: feedback,
-                }))
+                Ok(Dispatched::Continue(ToolFeedback::from_loop(
+                    call, feedback,
+                )))
             },
             Verdict::Exhausted(errors) => Err(self.schema_violation(middleware, errors)),
         }
@@ -905,8 +1272,8 @@ impl LoopAgent {
     async fn record_tool_feedback(
         &self,
         st: &RunState<'_>,
-        feedback: &ToolFeedback,
-    ) -> Result<OrnoChatMessage, AgentError> {
+        feedback: ToolFeedback,
+    ) -> Result<(OrnoChatToolCall, OrnoChatMessage), AgentError> {
         let cap = st.model_output_cap();
         let tool_name = st
             .wire_to_declared
@@ -920,12 +1287,18 @@ impl LoopAgent {
                 .redactor
                 .redact_bounded(&feedback.content, cap, Keep::Head)
         };
-        self.record_tool_call(st, &feedback.call, &feedback.content)
+        self.record_tool_call(st, &feedback.call, &feedback.content, feedback.denial)
             .await;
-        Ok(OrnoChatMessage::ToolResult {
+        if !feedback.images.is_empty() {
+            debug!(tool.name = %tool_name, tool.images = feedback.images.len(), "tool result carries images");
+        }
+        // The cap and redaction bound the text only: an image cut short is no image.
+        let result = OrnoChatMessage::ToolResult {
             call_id: feedback.call.call_id.clone(),
             content,
-        })
+            images: feedback.images,
+        };
+        Ok((feedback.call, result))
     }
 
     pub(super) fn bound_mcp_feedback(
@@ -964,6 +1337,7 @@ impl LoopAgent {
         st: &RunState<'_>,
         tool_call: &OrnoChatToolCall,
         result_content: &str,
+        reason_code: Option<ToolDenialCode>,
     ) {
         self.config
             .sink
@@ -976,6 +1350,7 @@ impl LoopAgent {
                     &serde_json::to_string(&tool_call.fn_arguments).unwrap_or_default(),
                 ),
                 output_excerpt: self.excerpt_for_wire(result_content),
+                reason_code,
             })
             .await;
     }
@@ -1027,6 +1402,9 @@ impl LoopAgent {
             state_handle: Some(StateHandle::new(st.state_buffer)),
             budget: Some(Arc::clone(&st.budget)),
             roots: &st.req.policy.roots,
+            ancestor_roots: &st.req.ancestor_roots,
+            search: st.req.policy.search,
+            bash_env: &st.req.policy.bash_env,
             domains: DomainRules {
                 allowed: &st.req.policy.allowed_domains,
                 blocked: &st.req.policy.blocked_domains,
@@ -1034,6 +1412,8 @@ impl LoopAgent {
             sandbox: st.req.policy.sandbox.as_ref(),
             middleware: Some(&st.req.middleware),
             redactor: Some(&self.config.redactor),
+            deadline: st.req.deadline,
+            workspace: st.req.workspace.as_deref(),
             output_cap: Some(st.model_output_cap()),
         };
         let call = ToolCall {

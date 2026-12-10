@@ -201,6 +201,17 @@ impl GuardedDns {
     }
 }
 
+/// Connect-time refusal of a host whose every resolved address is
+/// blocked; `WebFetch` finds it in the error chain to report a denial.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("host `{host}` resolved to blocked IP `{ip}`")]
+pub struct BlockedResolution {
+    /// The hostname that was looked up.
+    pub host: String,
+    /// The first blocked address the lookup returned.
+    pub ip: IpAddr,
+}
+
 impl Resolve for GuardedDns {
     fn resolve(&self, name: Name) -> Resolving {
         let inner = Arc::clone(&self.inner);
@@ -208,19 +219,25 @@ impl Resolve for GuardedDns {
         Box::pin(async move {
             let host = name.as_str();
             let addrs = inner.resolve(host).await?;
-            let permitted: Vec<SocketAddr> = addrs
-                .into_iter()
-                .filter(|ip| !is_blocked(*ip))
-                .map(|ip| SocketAddr::new(ip, 0))
-                .collect();
+            let (blocked, permitted): (Vec<IpAddr>, Vec<IpAddr>) =
+                addrs.into_iter().partition(|ip| is_blocked(*ip));
             if permitted.is_empty() {
+                let Some(&ip) = blocked.first() else {
+                    tracing::warn!(net.host = %host, "resolver returned no addresses");
+                    return Err(std::io::Error::other(format!(
+                        "host `{host}` resolved to no addresses"
+                    ))
+                    .into());
+                };
                 tracing::warn!(net.host = %host, "every resolved address is in a blocked range");
-                return Err(std::io::Error::other(format!(
-                    "host `{host}` resolves only to blocked addresses"
-                ))
+                return Err(BlockedResolution {
+                    host: host.to_string(),
+                    ip,
+                }
                 .into());
             }
-            Ok(Box::new(permitted.into_iter()) as Addrs)
+            let permitted = permitted.into_iter().map(|ip| SocketAddr::new(ip, 0));
+            Ok(Box::new(permitted) as Addrs)
         })
     }
 }
@@ -338,5 +355,68 @@ mod tests {
         };
         assert_eq!(rules.check("api.good.com"), DomainVerdict::Allowlisted);
         assert_eq!(rules.check("bad.com"), DomainVerdict::NotAllowed);
+    }
+
+    /// Answers every lookup with a fixed result.
+    #[derive(Debug)]
+    struct FixedResolver(Result<Vec<IpAddr>, std::io::ErrorKind>);
+
+    #[async_trait]
+    impl HostResolver for FixedResolver {
+        async fn resolve(&self, host: &str) -> std::io::Result<Vec<IpAddr>> {
+            self.0
+                .clone()
+                .map_err(|kind| std::io::Error::new(kind, host.to_string()))
+        }
+    }
+
+    async fn guarded_lookup_error(
+        resolver: FixedResolver,
+        host: &str,
+    ) -> Box<dyn std::error::Error + Send + Sync> {
+        let dns = GuardedDns::new(Arc::new(resolver));
+        let name: Name = host.parse().expect("test host must parse");
+        let Err(err) = dns.resolve(name).await else {
+            panic!("lookup of `{host}` must fail");
+        };
+        err
+    }
+
+    #[tokio::test]
+    async fn guarded_dns_reports_blocked_resolution_with_host_and_ip() {
+        let loopback = IpAddr::from([127, 0, 0, 1]);
+        let err = guarded_lookup_error(FixedResolver(Ok(vec![loopback])), "internal.test").await;
+        let blocked = err
+            .downcast_ref::<BlockedResolution>()
+            .unwrap_or_else(|| panic!("expected BlockedResolution, got {err:?}"));
+        assert_eq!(blocked.host, "internal.test");
+        assert_eq!(blocked.ip, loopback);
+    }
+
+    #[tokio::test]
+    async fn guarded_dns_passes_inner_resolver_errors_through() {
+        let err = guarded_lookup_error(
+            FixedResolver(Err(std::io::ErrorKind::NotFound)),
+            "missing.test",
+        )
+        .await;
+        assert!(err.downcast_ref::<BlockedResolution>().is_none());
+        let io = err
+            .downcast_ref::<std::io::Error>()
+            .unwrap_or_else(|| panic!("expected the resolver's io::Error, got {err:?}"));
+        assert_eq!(io.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn guarded_dns_reports_empty_answer_as_plain_lookup_failure() {
+        let err = guarded_lookup_error(FixedResolver(Ok(vec![])), "empty.test").await;
+        assert!(
+            err.downcast_ref::<BlockedResolution>().is_none(),
+            "an empty answer blocks nothing, got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "host `empty.test` resolved to no addresses"
+        );
     }
 }

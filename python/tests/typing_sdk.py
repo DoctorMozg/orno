@@ -3,15 +3,23 @@
 from collections.abc import Mapping
 from typing import Literal, assert_type
 
+import orno
 from orno import (
     AgentConfig,
-    AgentEffort,
+    AgentResult,
+    AssistantMessage,
     BudgetKind,
+    ChatMessage,
+    ChatToolCall,
     CommandResult,
+    Effort,
+    EffortResolution,
     EventEnvelope,
+    ImagePart,
     JsonValue,
     KnownEvent,
     LlmRequestFailedEvent,
+    McpDefaults,
     McpHttpConfig,
     McpStdioConfig,
     MiddlewareConfig,
@@ -21,10 +29,18 @@ from orno import (
     RunContext,
     RunFinishedEvent,
     RunResult,
+    RunUsage,
+    TokenUsage,
+    ToolCallsMessage,
     ToolDenialCode,
+    ToolResultMessage,
+    UserMessage,
+    WorkerInfo,
+    WorkerTimeoutDetails,
     is_event,
     is_reported_usage,
     run,
+    worker_info,
 )
 
 
@@ -99,7 +115,11 @@ def narrow_events(envelope: EventEnvelope) -> None:
         assert_type(event.get("reported_usage"), ReportedUsage | None)
         assert_type(event.get("cost_usd"), float | None)
     is_event(event, "no_such_event")  # type: ignore[call-overload]
-    known: KnownEvent = {"type": "run_started", "run_id": "run_1"}
+    known: KnownEvent = {
+        "type": "run_started",
+        "orno_version": "3.0.0",
+        "run_id": "run_1",
+    }
     unknown: EventEnvelope = {
         "schema_version": 99,
         "seq": 0,
@@ -122,6 +142,127 @@ async def check_output() -> None:
     assert_type(await run(plan, pipeline), RunResult[dict[str, str]])
 
 
-def check_effort(agent: AgentConfig, effort: AgentEffort) -> None:
+def check_effort(agent: AgentConfig, effort: Effort) -> None:
     assert_type(effort, Literal["NONE", "LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"])
-    assert_type(agent.get("effort"), AgentEffort | None)
+    assert_type(agent.get("effort"), Effort | None)
+    agent["effort"] = "SOMETIMES"  # type: ignore[typeddict-item]
+
+
+def check_usage(result: AgentResult, finished: RunResult[None]) -> None:
+    usage = result.usage
+    assert_type(usage, TokenUsage)
+    assert_type(usage.input_tokens, int)
+    # None for results replayed from a 2.3 tape or without provider cache counts.
+    assert_type(usage.total_tokens, int | None)
+    assert_type(usage.cache_read_tokens, int | None)
+    assert_type(usage.cache_write_tokens, int | None)
+    assert_type(result.effort, EffortResolution | None)
+    if result.effort is not None:
+        assert_type(result.effort["requested"], Effort)
+        assert_type(result.effort["resolved"], str | None)
+    assert_type(finished.usage, RunUsage)
+    assert_type(finished.usage["total_tokens"], int)
+    assert_type(finished.usage.get("cache_read_tokens"), int | None)
+    assert_type(finished.usage.get("cost_usd"), float | None)
+
+
+def check_mcp_defaults() -> McpDefaults:
+    _wrong: McpDefaults = {"call_timeout_secs": "30"}  # type: ignore[typeddict-item]
+    return {"call_timeout_secs": None}
+
+
+def check_images() -> list[ChatMessage]:
+    png: ImagePart = {"media_type": "image/png", "data": "iVBORw0KGgo="}
+    user: UserMessage = {"role": "user", "content": "Describe it.", "images": [png]}
+    result: ToolResultMessage = {
+        "role": "tool_result",
+        "call_id": "c1",
+        "content": "a chart",
+        "images": [png],
+    }
+    _no_data: ImagePart = {"media_type": "image/png"}  # type: ignore[typeddict-item]
+    _not_a_list: UserMessage = {"role": "user", "content": "x", "images": png}  # type: ignore[typeddict-item]
+    return [user, result]
+
+
+async def converse(ctx: RunContext) -> str:
+    first = await ctx.agent["review"]("Read notes.txt")
+    assert_type(first.transcript, tuple[ChatMessage, ...])
+    second = await ctx.agent["review"]("", history=first.transcript)
+    call: ChatToolCall = {"call_id": "c1", "fn_name": "Read", "fn_arguments": {"p": 1}}
+    tool_calls: ToolCallsMessage = {
+        "role": "tool_calls",
+        "calls": [call],
+        "reasoning": [{"type": "thinking"}],
+    }
+    result: ToolResultMessage = {"role": "tool_result", "call_id": "c1", "content": ""}
+    reply: AssistantMessage = {"role": "assistant", "content": second.text}
+    history: list[ChatMessage] = [
+        {"role": "user", "content": "Read notes.txt"},
+        tool_calls,
+        result,
+        reply,
+        *first.transcript,
+    ]
+    third = await ctx.agent["review"]("and then?", history=history)
+    await ctx.agent["review"](
+        "x",
+        history=[{"role": "system", "content": "x"}],  # type: ignore[misc, list-item]
+    )
+    _wrong: UserMessage = {"role": "system", "content": "x"}  # type: ignore[typeddict-item]
+    _partial: ChatToolCall = {"call_id": "c2", "fn_name": "Read"}  # type: ignore[typeddict-item]
+    return third.text
+
+
+async def run_options(secrets: Mapping[str, str]) -> None:
+    await run(
+        plan,
+        pipeline,
+        secrets=secrets,
+        max_parallel=2,
+        excerpt_bytes=8192,
+        max_node_output_bytes=1_000_000,
+        on_event_error="raise",
+    )
+    await run(plan, pipeline, secrets={"API_TOKEN": "value"}, on_event_error="log")
+    await run(plan, pipeline, secrets=["API_TOKEN"])  # type: ignore[arg-type]
+    await run(plan, pipeline, secrets={"API_TOKEN": 1})  # type: ignore[dict-item]
+    await run(plan, pipeline, on_event_error="ignore")  # type: ignore[arg-type]
+
+
+def check_worker_info() -> None:
+    info = worker_info()
+    assert_type(info, WorkerInfo)
+    assert_type(info.compatible, bool)
+    assert_type(info.version, str)
+    assert_type(info.sdk_version, str)
+    assert_type(info.source, Literal["env", "bundled", "path"])
+    assert_type(orno.__version__, str)
+
+
+def check_timeout_details(details: WorkerTimeoutDetails) -> None:
+    assert_type(details["kind"], Literal["worker_timeout"])
+    assert_type(details["phase"], Literal["handshake", "run"])
+    assert_type(details["elapsed_secs"], float)
+    assert_type(details["timeout_secs"], float)
+    assert_type(details.get("budget_secs"), float | None)
+    assert_type(details.get("margin_secs"), float | None)
+
+
+# A handshake timeout carries no budget or margin; a run timeout carries both.
+HANDSHAKE_TIMEOUT: WorkerTimeoutDetails = {
+    "kind": "worker_timeout",
+    "phase": "handshake",
+    "timeout_secs": 30.0,
+    "elapsed_secs": 30.01,
+}
+RUN_TIMEOUT: WorkerTimeoutDetails = {
+    "kind": "worker_timeout",
+    "phase": "run",
+    "timeout_secs": 0.5,
+    "elapsed_secs": 1.6,
+    "budget_secs": 30.0,
+    "margin_secs": 60.0,
+}
+
+HIGH_EFFORT: EffortResolution = {"requested": "HIGH", "resolved": "high"}

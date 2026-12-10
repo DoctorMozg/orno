@@ -57,8 +57,24 @@ through `ctx`. `RunResult.output` contains the original callback value.
 `run_finished` events carry Orno's redacted copy.
 
 Use the `cwd`, `env`, `secrets`, and `on_event` keyword arguments to set the
-worker directory, pass pipeline data to `ctx.env`, declare secret names, or
-receive structured events. To cancel a run, cancel the asyncio task awaiting it.
+worker directory, pass pipeline data to `ctx.env`, supply secrets, or receive
+structured events. To cancel a run, cancel the asyncio task awaiting it.
+
+`secrets` maps each secret name to its value, for example
+`secrets={"OPENAI_API_KEY": key}`. Its keys are the names the plan may
+reference with `orno.secret(name)`, and a provider key such as
+`OPENAI_API_KEY` in the map authenticates that provider. The SDK sends the
+values to the worker over its stdin pipe, so the worker does not read them from
+its environment. Orno redacts every secret value: it never appears in events,
+recordings, logs, error messages or `OrnoError.details`. Names must be
+non-empty and must not contain `=`, and values must be strings. A list of names
+is rejected with `TypeError`.
+
+`max_parallel`, `excerpt_bytes`, and `max_node_output_bytes` set the run limits
+of `orno run --max-parallel`, `--stderr-tail-bytes`, and
+`--max-node-output-bytes`. The worker checks them the same way, so an
+out-of-range value such as `max_parallel=0` fails the run with an `OrnoError`
+that names the option.
 
 When a run ends, by cancellation, failure, or the callback returning, any
 `ctx` call still pending in a callback raises `asyncio.CancelledError`. Let it
@@ -70,16 +86,19 @@ The `timeout_secs` keyword argument is a backstop against a hung
 worker. It defaults to the plan's `budget.timeout_secs` plus 60 seconds, since
 the worker enforces the budget itself after MCP setup. When it expires the SDK
 raises `OrnoError` with kind `worker_timeout`. The worker must also open the
-SDK session within 30 seconds. On shutdown the SDK closes the worker's stdin,
+SDK session within 30 seconds. The error's `details` follow
+`orno.WorkerTimeoutDetails`: `phase` is `handshake` or `run`, and
+`elapsed_secs` counts from the worker's spawn (see the
+[error reference](https://github.com/DoctorMozg/orno/blob/master/docs/reference/errors.md#sdk-worker_timeout)).
+On shutdown the SDK closes the worker's stdin,
 waits 10 seconds, sends `SIGTERM` (POSIX only), waits 3 more seconds, then
 kills it. The worker runs in its own session, so terminal signals reach it only
 through the SDK.
 
 Use `worker_env` to give the worker a specific process environment. When
 provided, it replaces the inherited environment, including when you pass
-`{}`. Include variables the worker needs, such as `PATH` for commands,
-`SystemRoot` on Windows, and credentials for the selected provider.
-Orno resolves `orno.secret(name)` against the worker environment. Your
+`{}`. Include variables the worker needs, such as `PATH` for commands and
+`SystemRoot` on Windows. Pass credentials through `secrets` instead. Your
 Python callbacks use the application's environment.
 
 When Orno reports a structured run failure, the SDK raises an `OrnoError`
@@ -87,7 +106,72 @@ with `kind` and `details`. A run that exceeds its wall-clock budget has kind
 `budget_exceeded` and a `budget_kind` of `wall_clock` in its details.
 A failed `ctx.agent` or `ctx.cmd` call raises one too: its details hold the
 call's `node_id` (`review#1`) and the node failure's fields, such as
-`tool_name` and `reason_code` for kind `tool_denied`.
+`tool_name` and `reason_code` for kind `tool_denied`. When the run callback
+raises, the `OrnoError` has kind `exception`, its `__cause__` is your
+exception, and `details["stack_tail"]` holds the last lines of its traceback,
+redacted like any other diagnostic.
+
+`orno.worker_info()` reports the worker `run()` would start without opening a
+session: its `path`, its `source` (`env` for `ORNO_BINARY`, `bundled`, or
+`path`), its `version`, the SDK's `sdk_version` (`orno.__version__`), and
+whether the two are `compatible`, which means the same major.minor. `run()`
+issues a `RuntimeWarning` when they differ. A source checkout without an
+installed distribution reports `0+unknown`, which is never compatible, and
+`run()` skips the warning.
+
+## Callback tools
+
+A plan's `callback_tools` are agent tools served by your own functions. Pass
+one function per declared name with `tools=`; the keys must match the plan's
+exactly, or `run()` raises `ValueError` before the worker starts the run. An
+agent calls the tool as `callback.<name>` once it lists that name in
+`allowed_tools`.
+
+```python
+async def lookup(args: dict[str, orno.JsonValue]) -> orno.JsonValue:
+    return {"name": args["q"], "role": "admin"}
+
+plan_spec["callback_tools"] = {"lookup": {
+    "description": "Look a user up by name.",
+    "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}},
+    "effect": "read_only",
+    "timeout_secs": 10,
+}}
+result = await orno.run(plan, pipeline, tools={"lookup": lookup})
+```
+
+A function may be synchronous or a coroutine function, typed as
+`orno.CallbackToolFn`. A string result goes to the model as is, and any other
+JSON value as compact JSON. When the function raises, the model receives
+`<ExceptionType>: <message>` as a tool error and the SDK logs the exception with
+its traceback on the `orno._run` logger. A call that outlives `timeout_secs`
+gives the model a timeout error. `orno run` cannot serve callback tools and
+refuses such a plan. See
+[Tools › `callback.<name>`](https://github.com/DoctorMozg/orno/blob/master/docs/reference/tools.md#callbackname).
+
+A synchronous function runs on the event loop, like `on_event`, so the whole
+session waits until it returns: no events, no other calls and no other tool
+results move in the meantime. Write slow or blocking handlers as `async def`, or
+offload the blocking part with `await asyncio.to_thread(...)`.
+
+## Python differences
+
+The SDK follows the JavaScript pipeline API with a few Python idioms:
+
+- `ctx.agent` and `ctx.cmd` are read-only mappings. An unknown name raises
+  `KeyError("unknown agent 'x'; declared: a, b")` (or `unknown command`), where
+  the JavaScript API throws a `TypeError`. `in`, `.get()`, and iteration work as
+  on any mapping.
+- The run callback may be a regular function or a coroutine function. A
+  coroutine is awaited, and `ctx` calls are coroutines, so fan out with
+  `asyncio.gather`. The plan callback must return its `PlanSpec` synchronously.
+- When a run ends with calls still pending, or the task awaiting `run()` is
+  cancelled, those calls raise `asyncio.CancelledError`. Let it propagate.
+- `on_event` runs synchronously in the SDK's read loop, so it must be a regular
+  function: a coroutine function raises `TypeError` before the worker starts.
+  If it raises, the SDK logs the exception on the `orno._run` logger and the run
+  continues. Pass `on_event_error="raise"` to abort the run with the exception
+  instead.
 
 ## Middleware
 
@@ -140,6 +224,63 @@ def on_event(envelope: orno.EventEnvelope) -> None:
     if orno.is_event(event, "run_finished") and not event["ok"]:
         print(event["failed_nodes"], event.get("error"))
 ```
+
+## Testing offline
+
+`orno.testing.FakeLlm` is a local stand-in for the Anthropic Messages API, so
+a test can run a pipeline's agents without a model or network access. Point an
+`anthropic` agent's `base_url` at `fake.base_url`, queue replies with
+`fake.reply()`, and check what the agent sent through `fake.requests`:
+
+```python
+import asyncio
+
+import orno
+from orno.testing import FakeLlm
+
+
+async def main() -> None:
+    async with FakeLlm() as fake:
+        fake.reply(text="hello from fake")
+        plan: orno.PlanSpec = {
+            "budget": {"max_agent_calls": 1, "timeout_secs": 30},
+            "agents": {
+                "helper": {
+                    "provider": "anthropic",
+                    "model": "claude-test",
+                    "base_url": fake.base_url,
+                    "policy": {
+                        "max_iterations": 2,
+                        "max_total_tokens": 10_000,
+                        "max_tool_calls": 0,
+                        "max_subagent_depth": 0,
+                        "allow_network": False,
+                        "allow_mutations": False,
+                        "max_parse_retries": 0,
+                    },
+                },
+            },
+        }
+
+        async def pipeline(ctx: orno.RunContext) -> str:
+            return (await ctx.agent["helper"]("Say hello.")).text
+
+        result = await orno.run(lambda _: plan, pipeline)
+        assert result.output == "hello from fake"
+        assert fake.requests[0]["model"] == "claude-test"
+        print(fake.requests[0]["messages"])
+
+
+asyncio.run(main())
+```
+
+No API key is needed while `base_url` is set. Replies are served in order. To
+script a tool call, queue `fake.reply(tool_calls=[{"name": "Read", "input":
+{"path": "notes.txt"}}])` and then the text reply that follows it; `usage`
+sets the token counts the agent reports. When the queue runs out, the fake
+answers with HTTP 500 and a message naming `FakeLlm`. Orno retries a 500 a few
+times, then the agent call raises `OrnoError`. Streaming calls are not
+supported.
 
 Orno supports Python 3.11 and later. Wheels contain an Orno executable for
 Linux x64 and ARM64 (static, for glibc and musl distributions), macOS ARM64, or

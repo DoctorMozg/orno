@@ -44,6 +44,26 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+  no-default-features:
+    name: no-default-features
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95
+        with:
+          toolchain: '1.95'
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: cargo check -p orno-core --no-default-features --locked
+      - run: cargo clippy -p orno-core --no-default-features --all-targets -- -D warnings
+      - run: cargo test -p orno-core --no-default-features --lib --locked
+      - run: cargo check -p orno-core --no-default-features --features script --locked
+      - run: cargo check -p orno-core --no-default-features --features mcp --locked
+      - run: cargo check -p orno-core --no-default-features --features mcp-auth --locked
+      - run: cargo check -p orno-core --no-default-features --features sandbox --locked
+
   docs:
     name: docs
     runs-on: ubuntu-latest

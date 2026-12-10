@@ -1,9 +1,9 @@
 """Typed call factories for an Orno run."""
 
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Protocol, Unpack, cast
+from typing import Protocol, TypeVar, Unpack, cast, get_args
 
 from ._protocol import (
     CallMetadata,
@@ -13,9 +13,10 @@ from ._protocol import (
     json_object,
     optional_field,
 )
-from ._events import MergeStatus
+from ._events import Effort, EffortResolution, MergeStatus
 from ._types import (
     AgentResult,
+    ChatMessage,
     CommandResult,
     JsonValue,
     MergeBranchResult,
@@ -41,6 +42,7 @@ class CommandOptions(ExecutionOptions, total=False):
 
 class AgentOptions(ExecutionOptions, total=False):
     input: OutputValue
+    history: Sequence[ChatMessage]
 
 
 class WorktreeOptions(CallMetadata, total=False):
@@ -126,6 +128,67 @@ def _merge_branch_result(value: JsonValue) -> MergeBranchResult:
     )
 
 
+def _transcript_text(message: Mapping[str, JsonValue], key: str, where: str) -> None:
+    if not isinstance(message.get(key), str):
+        raise OrnoError(f"Orno sent a {where} without a string {key!r}")
+
+
+def _transcript_calls(message: Mapping[str, JsonValue], where: str) -> None:
+    calls = message.get("calls")
+    if not isinstance(calls, list):
+        raise OrnoError(f"Orno sent a {where} without a 'calls' list")
+    for index, value in enumerate(calls):
+        call_where = f"{where}.calls[{index}]"
+        call = json_object(value, call_where)
+        _transcript_text(call, "call_id", call_where)
+        _transcript_text(call, "fn_name", call_where)
+        if "fn_arguments" not in call:
+            raise OrnoError(f"Orno sent a {call_where} without 'fn_arguments'")
+    if "reasoning" in message and not isinstance(message["reasoning"], list):
+        raise OrnoError(f"Orno sent a {where} whose 'reasoning' is not a list")
+
+
+def _chat_message(value: JsonValue, where: str) -> ChatMessage:
+    message = json_object(value, where)
+    match message.get("role"):
+        case "user" | "assistant":
+            _transcript_text(message, "content", where)
+        case "tool_calls":
+            _transcript_calls(message, where)
+        case "tool_result":
+            _transcript_text(message, "call_id", where)
+            _transcript_text(message, "content", where)
+        case _:
+            raise OrnoError(f"Orno sent a {where} with an unknown role")
+    return cast(ChatMessage, message)
+
+
+def _transcript(value: JsonValue) -> tuple[ChatMessage, ...]:
+    # Custom executors and older recordings return no transcript.
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise OrnoError("Orno sent a transcript that is not a list")
+    return tuple(
+        _chat_message(message, f"transcript[{index}]")
+        for index, message in enumerate(value)
+    )
+
+
+def _effort(value: JsonValue) -> EffortResolution | None:
+    # The engine omits effort when the agent sets none.
+    if value is None:
+        return None
+    effort = json_object(value, "effort")
+    requested = effort.get("requested")
+    resolved = effort.get("resolved")
+    if requested not in get_args(Effort) or not (
+        resolved is None or isinstance(resolved, str)
+    ):
+        raise OrnoError(f"Orno sent an invalid effort {value!r}")
+    return {"requested": cast(Effort, requested), "resolved": resolved}
+
+
 class _Calls:
     def __init__(self, dispatch: Callable[[CallRequest], Awaitable[JsonValue]]) -> None:
         self._dispatch = dispatch
@@ -164,6 +227,8 @@ class _Calls:
             payload["prompt"] = prompt
             if "input" in options:
                 payload["input"] = options["input"]
+            if "history" in options:
+                payload["history"] = list(options["history"])
             value = await self._dispatch(_request("agent", name, payload, options))
             result = json_object(value, "agent result")
             usage = json_object(result.get("usage"), "token usage")
@@ -180,8 +245,13 @@ class _Calls:
                     input_tokens=field(usage, "input_tokens", int),
                     output_tokens=field(usage, "output_tokens", int),
                     cost_usd=cost,
+                    total_tokens=optional_field(usage, "total_tokens", int),
+                    cache_read_tokens=optional_field(usage, "cache_read_tokens", int),
+                    cache_write_tokens=optional_field(usage, "cache_write_tokens", int),
                 ),
+                effort=_effort(result.get("effort")),
                 finish_reason=optional_field(result, "finish_reason", str),
+                transcript=_transcript(result.get("transcript")),
             )
 
         return invoke
@@ -224,6 +294,34 @@ class _Calls:
         )
 
 
+CallT = TypeVar("CallT")
+
+
+class _CallTable(Mapping[str, CallT]):
+    """Read-only calls by name; a miss names the declared ones in plan order."""
+
+    __slots__ = ("_calls", "_kind")
+
+    def __init__(self, kind: str, calls: dict[str, CallT]) -> None:
+        self._kind = kind
+        self._calls = calls
+
+    def __getitem__(self, name: str) -> CallT:
+        try:
+            return self._calls[name]
+        except KeyError:
+            declared = ", ".join(self._calls) or "none"
+            raise KeyError(
+                f"unknown {self._kind} {name!r}; declared: {declared}"
+            ) from None
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._calls)
+
+    def __len__(self) -> int:
+        return len(self._calls)
+
+
 def create_run_context(
     base: PlanContext,
     plan: PlanSpec,
@@ -234,11 +332,11 @@ def create_run_context(
     return RunContext(
         env=base.env,
         run=base.run,
-        cmd=MappingProxyType(
-            {name: calls.command(name) for name in plan.get("commands", {})}
+        cmd=_CallTable(
+            "command", {name: calls.command(name) for name in plan.get("commands", {})}
         ),
-        agent=MappingProxyType(
-            {name: calls.agent(name) for name in plan.get("agents", {})}
+        agent=_CallTable(
+            "agent", {name: calls.agent(name) for name in plan.get("agents", {})}
         ),
         worktree=WorktreeContext(calls.worktree) if git else None,
         merge=calls.merge if git else None,

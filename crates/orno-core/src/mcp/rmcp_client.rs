@@ -5,18 +5,21 @@
 //! at this boundary so callers never depend on rmcp's error hierarchy.
 //!
 //! # Lifecycle
-//! 1. Construct with [`new_stdio`][RmcpClient::new_stdio] or
-//!    [`new_http`][RmcpClient::new_http].
+//! 1. Construct with [`new_stdio`][RmcpClient::new_stdio],
+//!    [`new_http`][RmcpClient::new_http], or
+//!    [`from_pipes`][RmcpClient::from_pipes] for a server the host spawned.
 //! 2. Call [`initialize`][super::McpClient::initialize] to spawn/connect and
 //!    cache tools, all within the server's `startup_timeout_secs`; a repeat
 //!    call returns the cached list.
+//!    Optionally bound every call by the run's end with
+//!    [`with_run_deadline`][RmcpClient::with_run_deadline].
 //! 3. Call [`call_tool`][super::McpClient::call_tool] any number of times.
 //! 4. Call [`shutdown`][super::McpClient::shutdown] at run end.
 
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -28,20 +31,24 @@ use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::ServiceExt as _;
 use rmcp::model::{CallToolRequestParams, ContentBlock};
 use rmcp::service::{Peer, RoleClient, RunningService};
+#[cfg(feature = "mcp-auth")]
 use rmcp::transport::auth::ClientCredentialsConfig;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, Transport};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, BufReader};
 use tracing::instrument;
 
+#[cfg(feature = "mcp-auth")]
 use super::oauth::{self, Authorized, RenewalTask};
 use crate::error::{McpError, McpStartupTimeout};
 use crate::events::Redactor;
-use crate::pipeline::schema::{McpAuthConfig, McpHttpConfig, McpStdioConfig};
+use crate::pipeline::schema::{McpAuthConfig, McpDefaults, McpHttpConfig, McpStdioConfig};
 use crate::pipeline::secret::SecretString;
 
-use super::{McpClient, McpProtocolError, McpTool, McpToolCallResult, McpToolReply};
+use super::{
+    InvalidMcpTimeout, McpClient, McpProtocolError, McpTool, McpToolCallResult, McpToolReply,
+};
 
 pub(crate) fn protocol_error<'a>(
     source: &'a (dyn std::error::Error + 'static),
@@ -62,8 +69,8 @@ const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 30;
 /// How long the shutdown `cancel` may run, so a wedged rmcp task cannot
 /// hang the end of a run.
 const MCP_CANCEL_TIMEOUT_SECS: u64 = 30;
-/// Default `tools/call` timeout when the server config sets no
-/// `call_timeout_secs`.
+/// Default `tools/call` timeout when neither the server config nor the
+/// plan's `mcp_defaults` sets `call_timeout_secs`.
 const DEFAULT_CALL_TIMEOUT_SECS: u64 = 30;
 /// How long a stdio server may take to exit on its own once its stdin
 /// closes, and again after `SIGTERM`, before its group gets `SIGKILL`.
@@ -85,6 +92,7 @@ struct HttpConfig {
     url: String,
     bearer: Option<String>,
     /// Set for the `oauth_*` auth kinds; the token then comes from the exchange.
+    #[cfg(feature = "mcp-auth")]
     oauth: Option<ClientCredentialsConfig>,
     /// Learns each token the exchange issues.
     redactor: Option<Arc<Redactor>>,
@@ -121,6 +129,7 @@ enum State {
         /// The stdio server's process; `None` for HTTP.
         process: Option<ServerProcess>,
         /// Keeps an `OAuth` token fresh; `None` without `OAuth`.
+        #[cfg(feature = "mcp-auth")]
         #[expect(dead_code, reason = "held so dropping the state stops renewal")]
         renewal: Option<RenewalTask>,
     },
@@ -130,6 +139,14 @@ enum State {
 enum Config {
     Stdio(StdioConfig),
     Http(HttpConfig),
+    /// A host-owned server's stdout and stdin; the first `initialize` takes them.
+    /// The mutex is never locked: it only makes the `Send`-only pipes `Sync`.
+    Pipes(Mutex<Option<HostPipes>>),
+}
+
+struct HostPipes {
+    reader: Box<dyn AsyncRead + Send + Unpin>,
+    writer: Box<dyn AsyncWrite + Send + Unpin>,
 }
 
 /// MCP client backed by `rmcp`. The concrete transport (stdio or HTTP) is
@@ -138,9 +155,25 @@ enum Config {
 /// before the runner starts and then open connections as a batch.
 pub struct RmcpClient {
     server: String,
-    call_timeout: Duration,
-    startup_timeout: Duration,
+    /// `None` leaves a call bounded only by `run_deadline`, if set.
+    call_timeout: Option<Duration>,
+    /// When set, no call runs past this instant, whatever `call_timeout` says.
+    run_deadline: Option<Instant>,
+    /// `None` leaves the startup unbounded.
+    startup_timeout: Option<Duration>,
     state: State,
+}
+
+/// Debug-prints a limit as a bare duration (`2s`), or `off` when switched off.
+struct Limit(Option<Duration>);
+
+impl std::fmt::Debug for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(limit) => limit.fmt(f),
+            None => f.write_str("off"),
+        }
+    }
 }
 
 impl std::fmt::Debug for RmcpClient {
@@ -148,14 +181,16 @@ impl std::fmt::Debug for RmcpClient {
         let (transport_label, connected) = match &self.state {
             State::Pending(Config::Stdio(_)) => ("stdio", false),
             State::Pending(Config::Http(_)) => ("http", false),
+            State::Pending(Config::Pipes(_)) => ("pipes", false),
             State::Connected { .. } => ("connected", true),
             State::Disconnected => ("disconnected", false),
         };
         f.debug_struct("RmcpClient")
             .field("server", &self.server)
             .field("transport", &transport_label)
-            .field("call_timeout", &self.call_timeout)
-            .field("startup_timeout", &self.startup_timeout)
+            .field("call_timeout", &Limit(self.call_timeout))
+            .field("run_deadline", &self.run_deadline)
+            .field("startup_timeout", &Limit(self.startup_timeout))
             .field("connected", &connected)
             .finish()
     }
@@ -163,24 +198,73 @@ impl std::fmt::Debug for RmcpClient {
 
 impl RmcpClient {
     /// Construct for a stdio-transport server. Spawning is deferred to `initialize`.
+    /// The call timeout is the server's `call_timeout_secs`, else the plan's
+    /// `defaults`, else 30s.
     ///
     /// Errors: `McpError::HandshakeFailed` when an `env` value is a secret
     /// reference that was never resolved.
-    pub fn new_stdio(server: String, cfg: &McpStdioConfig) -> Result<Self, McpError> {
+    pub fn new_stdio(
+        server: String,
+        cfg: &McpStdioConfig,
+        defaults: Option<&McpDefaults>,
+    ) -> Result<Self, McpError> {
         let env = expose_all(&server, &cfg.env)?;
         Ok(Self {
             server,
-            call_timeout: call_timeout(cfg.call_timeout_secs),
-            startup_timeout: Duration::from_secs(
-                cfg.startup_timeout_secs
-                    .unwrap_or(DEFAULT_STARTUP_TIMEOUT_SECS),
-            ),
+            call_timeout: Some(call_timeout(cfg.call_timeout_secs, defaults)),
+            run_deadline: None,
+            startup_timeout: Some(startup_timeout(cfg.startup_timeout_secs)),
             state: State::Pending(Config::Stdio(StdioConfig {
                 command: cfg.command.clone(),
                 env,
                 stderr_policy: StderrPolicy::default(),
             })),
         })
+    }
+
+    /// Construct over the stdio pipes of a server the host spawned: `reader` is
+    /// its stdout, `writer` its stdin. Call and startup timeouts default to 30s.
+    ///
+    /// orno never spawns, signals, waits on or kills that process and does not
+    /// read its stderr; the host owns its lifecycle. `shutdown` only closes
+    /// orno's ends of the pipes, and the pipes serve one `initialize` attempt.
+    #[must_use]
+    pub fn from_pipes<R, W>(server: String, reader: R, writer: W) -> Self
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
+        Self {
+            server,
+            call_timeout: Some(Duration::from_secs(DEFAULT_CALL_TIMEOUT_SECS)),
+            run_deadline: None,
+            startup_timeout: Some(Duration::from_secs(DEFAULT_STARTUP_TIMEOUT_SECS)),
+            state: State::Pending(Config::Pipes(Mutex::new(Some(HostPipes {
+                reader: Box::new(reader),
+                writer: Box::new(writer),
+            })))),
+        }
+    }
+
+    /// Replace the resolved per-call timeout. `None` switches it off, leaving a
+    /// call bounded only by [`with_run_deadline`](Self::with_run_deadline), if set.
+    ///
+    /// Errors: [`InvalidMcpTimeout`] for `Some(Duration::ZERO)`.
+    pub fn with_call_timeout(mut self, limit: Option<Duration>) -> Result<Self, InvalidMcpTimeout> {
+        self.call_timeout = non_zero(limit, "call_timeout")?;
+        Ok(self)
+    }
+
+    /// Replace the resolved startup timeout. `None` switches it off, so spawn,
+    /// handshake and tool listing may take as long as the server needs.
+    ///
+    /// Errors: [`InvalidMcpTimeout`] for `Some(Duration::ZERO)`.
+    pub fn with_startup_timeout(
+        mut self,
+        limit: Option<Duration>,
+    ) -> Result<Self, InvalidMcpTimeout> {
+        self.startup_timeout = non_zero(limit, "startup_timeout")?;
+        Ok(self)
     }
 
     /// Configure diagnostics for a shared stdio server before starting it.
@@ -195,7 +279,16 @@ impl RmcpClient {
         self
     }
 
+    /// Cut every later call at `deadline` when that comes before the call
+    /// timeout runs out; the timeout then reports the shorter limit.
+    #[must_use]
+    pub fn with_run_deadline(mut self, deadline: Instant) -> Self {
+        self.run_deadline = Some(deadline);
+        self
+    }
+
     /// Have an http server's `OAuth` tokens registered with the run's redactor.
+    /// Without the `mcp-auth` feature there are no such tokens, so it does nothing.
     #[must_use]
     pub fn with_redactor(mut self, redactor: Arc<Redactor>) -> Self {
         if let State::Pending(Config::Http(config)) = &mut self.state {
@@ -207,11 +300,17 @@ impl RmcpClient {
     /// Construct for an HTTP-transport server. Connection is deferred to
     /// `initialize`. Uses rmcp's streamable-HTTP client (the current MCP
     /// transport — SSE-only is gone). Bearer auth, basic auth and custom
-    /// headers are applied via the rmcp transport config.
+    /// headers are applied via the rmcp transport config. The call timeout
+    /// resolves as in [`new_stdio`](Self::new_stdio).
     ///
     /// Errors: `McpError::HandshakeFailed` when a header or the auth token
-    /// is a secret reference that was never resolved.
-    pub fn new_http(server: String, cfg: &McpHttpConfig) -> Result<Self, McpError> {
+    /// is a secret reference that was never resolved, or for an `oauth_*`
+    /// auth kind in a build without the `mcp-auth` feature.
+    pub fn new_http(
+        server: String,
+        cfg: &McpHttpConfig,
+        defaults: Option<&McpDefaults>,
+    ) -> Result<Self, McpError> {
         let mut headers = expose_all(&server, &cfg.headers)?;
         let mut bearer = None;
         match &cfg.auth {
@@ -225,33 +324,52 @@ impl RmcpClient {
                     format!("Basic {}", BASE64_STANDARD.encode(credentials)),
                 );
             },
+            #[cfg(not(feature = "mcp-auth"))]
+            Some(McpAuthConfig::OauthClientSecret { .. }) => {
+                return Err(oauth_refused(server, "oauth_client_secret"));
+            },
+            #[cfg(not(feature = "mcp-auth"))]
+            Some(McpAuthConfig::OauthPrivateKeyJwt { .. }) => {
+                return Err(oauth_refused(server, "oauth_private_key_jwt"));
+            },
             // The `oauth_*` kinds get their token from the exchange in `connect_http_client`.
+            #[cfg(feature = "mcp-auth")]
             Some(
-                McpAuthConfig::None
-                | McpAuthConfig::OauthClientSecret { .. }
-                | McpAuthConfig::OauthPrivateKeyJwt { .. },
-            )
-            | None => {},
+                McpAuthConfig::OauthClientSecret { .. } | McpAuthConfig::OauthPrivateKeyJwt { .. },
+            ) => {},
+            Some(McpAuthConfig::None) | None => {},
         }
+        #[cfg(feature = "mcp-auth")]
         let oauth = match &cfg.auth {
             Some(auth) => oauth::credentials(&server, &cfg.url, auth)?,
             None => None,
         };
         Ok(Self {
             server,
-            call_timeout: call_timeout(cfg.call_timeout_secs),
-            startup_timeout: Duration::from_secs(
-                cfg.startup_timeout_secs
-                    .unwrap_or(DEFAULT_STARTUP_TIMEOUT_SECS),
-            ),
+            call_timeout: Some(call_timeout(cfg.call_timeout_secs, defaults)),
+            run_deadline: None,
+            startup_timeout: Some(startup_timeout(cfg.startup_timeout_secs)),
             state: State::Pending(Config::Http(HttpConfig {
                 url: cfg.url.clone(),
                 bearer,
+                #[cfg(feature = "mcp-auth")]
                 oauth,
                 redactor: None,
                 headers,
             })),
         })
+    }
+
+    /// The limit for a call starting now: the call timeout, cut to what is
+    /// left before the run deadline; `None` when neither bounds the call.
+    fn effective_call_timeout(&self) -> Option<Duration> {
+        let left = self
+            .run_deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        match (self.call_timeout, left) {
+            (Some(limit), Some(left)) => Some(limit.min(left)),
+            (limit, left) => limit.or(left),
+        }
     }
 }
 
@@ -261,9 +379,14 @@ impl McpClient for RmcpClient {
         &self.server
     }
 
+    async fn has_time_left(&self) -> bool {
+        self.effective_call_timeout()
+            .is_none_or(|limit| !limit.is_zero())
+    }
+
     #[instrument(skip(self), fields(mcp.server = %self.server))]
     async fn initialize(&mut self) -> Result<Vec<McpTool>, McpError> {
-        let config = match &self.state {
+        let config = match &mut self.state {
             State::Pending(cfg) => cfg,
             State::Connected { tools, .. } => {
                 tracing::warn!("initialize called on already-connected client");
@@ -281,17 +404,21 @@ impl McpClient for RmcpClient {
 
         // Dropping the startup on timeout drops the half-started process,
         // which kills its group.
+        let start = start_server(&self.server, config);
         let started =
-            tokio::time::timeout(self.startup_timeout, start_server(&self.server, config))
-                .await
-                .map_err(|_| McpError::HandshakeFailed {
-                    server: self.server.clone(),
-                    source: Box::new(McpStartupTimeout {
+            match self.startup_timeout {
+                Some(limit) => tokio::time::timeout(limit, start).await.map_err(|_| {
+                    McpError::HandshakeFailed {
                         server: self.server.clone(),
-                        limit_secs: self.startup_timeout.as_secs(),
-                        limit: "startup_timeout_secs",
-                    }),
-                })??;
+                        source: Box::new(McpStartupTimeout {
+                            server: self.server.clone(),
+                            limit_secs: whole_secs_rounded_up(limit),
+                            limit: "startup_timeout_secs",
+                        }),
+                    }
+                })?,
+                None => start.await,
+            }?;
         let peer = started.service.peer().clone();
 
         let mcp_tools: Vec<McpTool> = started
@@ -310,6 +437,7 @@ impl McpClient for RmcpClient {
             tools: mcp_tools.clone(),
             service: Some(started.service),
             process: started.process,
+            #[cfg(feature = "mcp-auth")]
             renewal: started.renewal,
         };
         Ok(mcp_tools)
@@ -358,27 +486,38 @@ impl McpClient for RmcpClient {
             },
         }
 
+        // A zero-length timeout still lets a fast round trip finish, so a call
+        // with no time left must not be sent at all.
+        let limit = self.effective_call_timeout();
+        if limit.is_some_and(|limit| limit.is_zero()) {
+            tracing::debug!("run deadline already passed; tool call not sent");
+            return Err(McpError::CallTimedOut {
+                server: self.server.clone(),
+                tool: tool.to_string(),
+                after_secs: 0,
+            });
+        }
+
         // Dropping the in-flight call on timeout makes rmcp send
         // `notifications/cancelled` to the server.
-        let result = tokio::time::timeout(self.call_timeout, peer.call_tool(param))
-            .await
-            .map_err(|_| McpError::CallFailed {
-                server: self.server.clone(),
-                tool: tool.to_string(),
-                source: Box::new(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!(
-                        "call_tool timed out after {}s; raise `call_timeout_secs` on this \
-                         server (default {DEFAULT_CALL_TIMEOUT_SECS})",
-                        self.call_timeout.as_secs()
-                    ),
-                )),
-            })?
-            .map_err(|e| McpError::CallFailed {
-                server: self.server.clone(),
-                tool: tool.to_string(),
-                source: Box::new(e),
-            })?;
+        let call = peer.call_tool(param);
+        let result = match limit {
+            Some(limit) => {
+                tokio::time::timeout(limit, call)
+                    .await
+                    .map_err(|_| McpError::CallTimedOut {
+                        server: self.server.clone(),
+                        tool: tool.to_string(),
+                        after_secs: whole_secs_rounded_up(limit),
+                    })?
+            },
+            None => call.await,
+        }
+        .map_err(|e| McpError::CallFailed {
+            server: self.server.clone(),
+            tool: tool.to_string(),
+            source: Box::new(e),
+        })?;
 
         Ok(McpToolReply {
             ok: !result.is_error.unwrap_or(false),
@@ -523,37 +662,66 @@ fn terminate(_child: &dyn ChildWrapper, _server: &str) {}
 struct Started {
     service: RunningService<RoleClient, ()>,
     process: Option<ServerProcess>,
+    #[cfg(feature = "mcp-auth")]
     renewal: Option<RenewalTask>,
     tools: Vec<rmcp::model::Tool>,
 }
 
+impl Started {
+    /// A handshake-complete server whose tools are not listed yet.
+    fn new(service: RunningService<RoleClient, ()>, process: Option<ServerProcess>) -> Self {
+        Self {
+            service,
+            process,
+            #[cfg(feature = "mcp-auth")]
+            renewal: None,
+            tools: Vec::new(),
+        }
+    }
+}
+
 /// Spawn or connect, complete the handshake and list the tools. Unbounded:
 /// the caller times the whole startup.
-async fn start_server(server_name: &str, config: &Config) -> Result<Started, McpError> {
-    let (service, process, renewal) = match config {
+async fn start_server(server_name: &str, config: &mut Config) -> Result<Started, McpError> {
+    let mut started = match config {
         Config::Stdio(stdio) => {
             let (service, process) = spawn_stdio_client(server_name, stdio).await?;
-            (service, Some(process), None)
+            Started::new(service, Some(process))
         },
-        Config::Http(http) => {
-            let (service, renewal) = connect_http_client(server_name, http).await?;
-            (service, None, renewal)
+        Config::Http(http) => connect_http_client(server_name, http).await?,
+        Config::Pipes(pipes) => {
+            let pipes = pipes
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .ok_or_else(|| McpError::SpawnFailed {
+                    server: server_name.to_string(),
+                    source: Box::new(std::io::Error::other(
+                        "the host pipes were already used by an earlier initialize",
+                    )),
+                })?;
+            tracing::debug!("connecting to a host-spawned mcp server over its pipes");
+            let service =
+                ().serve((pipes.reader, pipes.writer)).await.map_err(|e| {
+                    McpError::HandshakeFailed {
+                        server: server_name.to_string(),
+                        source: Box::new(e),
+                    }
+                })?;
+            Started::new(service, None)
         },
     };
-    let tools = service
-        .peer()
-        .list_all_tools()
-        .await
-        .map_err(|e| McpError::HandshakeFailed {
-            server: server_name.to_string(),
-            source: Box::new(e),
-        })?;
-    Ok(Started {
-        service,
-        process,
-        renewal,
-        tools,
-    })
+    started.tools =
+        started
+            .service
+            .peer()
+            .list_all_tools()
+            .await
+            .map_err(|e| McpError::HandshakeFailed {
+                server: server_name.to_string(),
+                source: Box::new(e),
+            })?;
+    Ok(started)
 }
 
 /// Spawn the server as a process-group leader and complete the handshake.
@@ -691,8 +859,52 @@ async fn forward_stderr_metadata(server: &str, stderr: tokio::process::ChildStde
     }
 }
 
-fn call_timeout(secs: Option<u64>) -> Duration {
-    Duration::from_secs(secs.unwrap_or(DEFAULT_CALL_TIMEOUT_SECS))
+fn call_timeout(server_secs: Option<u64>, defaults: Option<&McpDefaults>) -> Duration {
+    let secs = server_secs
+        .or_else(|| defaults.and_then(|defaults| defaults.call_timeout_secs))
+        .unwrap_or(DEFAULT_CALL_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+fn startup_timeout(server_secs: Option<u64>) -> Duration {
+    Duration::from_secs(server_secs.unwrap_or(DEFAULT_STARTUP_TIMEOUT_SECS))
+}
+
+/// A zero limit would cut every step at once, so only `None` means off.
+fn non_zero(
+    limit: Option<Duration>,
+    setting: &'static str,
+) -> Result<Option<Duration>, InvalidMcpTimeout> {
+    if limit.is_some_and(|limit| limit.is_zero()) {
+        return Err(InvalidMcpTimeout { setting });
+    }
+    Ok(limit)
+}
+
+/// Why an `oauth_*` server is refused; compiled under `mcp` so the default build tests it.
+#[cfg_attr(
+    all(feature = "mcp-auth", not(test)),
+    expect(dead_code, reason = "only the build without `mcp-auth` refuses OAuth")
+)]
+fn missing_mcp_auth_message(server: &str, auth_kind: &str) -> String {
+    format!(
+        "MCP server `{server}` uses `{auth_kind}` auth but this orno-core build lacks \
+         the `mcp-auth` cargo feature"
+    )
+}
+
+#[cfg(not(feature = "mcp-auth"))]
+fn oauth_refused(server: String, auth_kind: &str) -> McpError {
+    let message = missing_mcp_auth_message(&server, auth_kind);
+    McpError::HandshakeFailed {
+        server,
+        source: Box::new(std::io::Error::other(message)),
+    }
+}
+
+/// A deadline cut leaves a fractional limit; reporting it rounded down could say `0s`.
+fn whole_secs_rounded_up(limit: Duration) -> u64 {
+    limit.as_secs() + u64::from(limit.subsec_nanos() > 0)
 }
 
 fn json_kind(v: &Value) -> &'static str {
@@ -719,10 +931,7 @@ fn content_text(block: ContentBlock) -> String {
 /// MCP handshake. Bearer tokens are passed as the rmcp transport's
 /// `auth_header` (rmcp prepends `Bearer ` itself); `cfg.headers`, basic
 /// auth included, are forwarded as `custom_headers` on every request.
-async fn connect_http_client(
-    server_name: &str,
-    cfg: &HttpConfig,
-) -> Result<(RunningService<RoleClient, ()>, Option<RenewalTask>), McpError> {
+async fn connect_http_client(server_name: &str, cfg: &HttpConfig) -> Result<Started, McpError> {
     let mut transport_cfg = StreamableHttpClientTransportConfig::with_uri(cfg.url.as_str());
 
     if let Some(token) = &cfg.bearer {
@@ -734,23 +943,23 @@ async fn connect_http_client(
         transport_cfg = transport_cfg.custom_headers(custom);
     }
 
-    let Some(credentials) = &cfg.oauth else {
-        let service = serve_transport(server_name, build_http_transport(transport_cfg)).await?;
-        return Ok((service, None));
-    };
-    // A failed handshake drops `renewal` with this frame, which stops the task.
-    let Authorized { client, renewal } = oauth::authorize(
-        server_name,
-        &cfg.url,
-        credentials.clone(),
-        cfg.redactor.clone(),
-    )
-    .await?;
-    let transport = StreamableHttpClientTransport::with_client(client, transport_cfg);
-    Ok((
-        serve_transport(server_name, transport).await?,
-        Some(renewal),
-    ))
+    #[cfg(feature = "mcp-auth")]
+    if let Some(credentials) = &cfg.oauth {
+        // A failed handshake drops `renewal` with this frame, which stops the task.
+        let Authorized { client, renewal } = oauth::authorize(
+            server_name,
+            &cfg.url,
+            credentials.clone(),
+            cfg.redactor.clone(),
+        )
+        .await?;
+        let transport = StreamableHttpClientTransport::with_client(client, transport_cfg);
+        let mut started = Started::new(serve_transport(server_name, transport).await?, None);
+        started.renewal = Some(renewal);
+        return Ok(started);
+    }
+    let service = serve_transport(server_name, build_http_transport(transport_cfg)).await?;
+    Ok(Started::new(service, None))
 }
 
 async fn serve_transport(
@@ -801,4 +1010,25 @@ fn build_http_transport(
     config: StreamableHttpClientTransportConfig,
 ) -> impl Transport<RoleClient> + 'static {
     StreamableHttpClientTransport::<reqwest::Client>::from_config(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::missing_mcp_auth_message;
+
+    // Runs in the default build, where the refusal itself is compiled out.
+    #[rstest::rstest]
+    #[case::client_secret("oauth_client_secret")]
+    #[case::private_key_jwt("oauth_private_key_jwt")]
+    fn missing_mcp_auth_message_names_server_kind_and_feature(#[case] auth_kind: &str) {
+        let message = missing_mcp_auth_message("search-api", auth_kind);
+
+        assert!(message.contains("search-api"), "{message}");
+        assert!(message.contains(auth_kind), "{message}");
+        assert!(message.contains("mcp-auth"), "{message}");
+        assert!(
+            !message.to_lowercase().contains("rmcp"),
+            "the refusal must not leak the transport crate: {message}"
+        );
+    }
 }

@@ -4,6 +4,8 @@
 //! handlers assume they are already cleared to act.
 
 pub mod bash;
+pub mod callback;
+pub mod command;
 pub mod edit;
 mod fs_util;
 pub mod glob;
@@ -22,6 +24,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -30,12 +33,18 @@ use crate::agent::BudgetScope;
 use crate::error::ToolError;
 use crate::events::Redactor;
 use crate::execution::render_error_chain;
+use crate::llm::ImagePart;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
+use crate::pipeline::{BashEnv, Root, SearchPolicy};
 use crate::sandbox::{Bwrap, SandboxSpec};
 use net_guard::DomainRules;
 
 pub use bash::BashHandler;
+pub use callback::{
+    CallbackCall, CallbackHub, CallbackReply, CallbackToolHandler, callback_tool_handlers,
+};
+pub use command::{CommandToolHandler, command_tool_handlers};
 pub use edit::EditHandler;
 pub use glob::GlobHandler;
 pub use grep::GrepHandler;
@@ -115,8 +124,9 @@ pub fn builtin_effect(name: &str) -> Option<ToolEffect> {
 }
 
 /// One handler per [`BUILTIN_TOOLS`] entry. `bwrap` is what a sandboxed
-/// `Bash` call runs through. `SetState` shares the run-level
-/// redactor so secret leaves are scrubbed before state reaches the wire.
+/// `Bash` call runs through; without it, or without the `sandbox` feature,
+/// such a call is denied. `SetState` shares the run-level redactor so secret
+/// leaves are scrubbed before state reaches the wire.
 #[must_use]
 pub fn builtin_handlers(
     redactor: &Arc<Redactor>,
@@ -178,7 +188,17 @@ pub struct ToolInvocation<'a> {
     /// the handler is dispatched outside a `LoopAgent` (unit tests).
     /// An absolute path must sit inside some root; a relative one
     /// resolves against `roots[0]`. Non-file handlers ignore this field.
-    pub roots: &'a [PathBuf],
+    pub roots: &'a [Root],
+    /// Roots of every ancestor of the calling agent that declared any, from
+    /// `AgentRequest::ancestor_roots`. `SubagentHandler` holds a child to each set
+    /// as well as to `roots`. Empty outside a subagent (and in unit tests).
+    pub ancestor_roots: &'a [Arc<[Root]>],
+    /// The calling agent's `search` policy for `Grep` / `Glob`. The default
+    /// outside a `LoopAgent` (unit tests).
+    pub search: SearchPolicy,
+    /// The calling agent's `bash_env`, for the `Bash` child. Empty outside a
+    /// `LoopAgent` (unit tests).
+    pub bash_env: &'a BashEnv,
     /// The calling agent's `allowed_domains` / `blocked_domains`.
     /// `WebFetch` re-applies them to every redirect hop, since the
     /// policy gate only sees the first URL. Empty outside a `LoopAgent`.
@@ -190,6 +210,12 @@ pub struct ToolInvocation<'a> {
     pub middleware: Option<&'a ResolvedMiddleware>,
     /// Configured credential redaction, applied alongside local privacy.
     pub redactor: Option<&'a Redactor>,
+    /// Wall-clock end of the calling agent call, from `AgentRequest::deadline`.
+    /// `None` outside a `LoopAgent` and for calls without a deadline.
+    pub deadline: Option<Instant>,
+    /// Worktree the calling agent call is bound to, from `AgentRequest::workspace`;
+    /// `cmd.*` tools start there. `None` for unbound calls and outside a `LoopAgent`.
+    pub workspace: Option<&'a std::path::Path>,
     /// Byte cap the loop head-truncates this call's output to. `Read` sizes
     /// its chunk to fit, so its continuation marker survives. `None` outside a `LoopAgent`.
     pub output_cap: Option<usize>,
@@ -242,7 +268,7 @@ async fn jail_mutation_target(
     inv: &ToolInvocation<'_>,
     requested: &str,
 ) -> Result<PathBuf, ToolError> {
-    let resolution = path_guard::jail_file(inv.roots, requested).await;
+    let resolution = path_guard::jail_file(inv.roots, requested, path_guard::Access::Write).await;
     if !inv.has_identity_protection() {
         return resolution;
     }
@@ -310,6 +336,12 @@ impl<'a> StateHandle<'a> {
 }
 
 #[cfg(test)]
+static NO_BASH_ENV: BashEnv = BashEnv {
+    set: std::collections::BTreeMap::new(),
+    pass: Vec::new(),
+};
+
+#[cfg(test)]
 impl<'a> ToolInvocation<'a> {
     /// Shorthand used by handler unit tests that do not care about run
     /// / node identity. Keeps test bodies from repeating the same four
@@ -323,10 +355,15 @@ impl<'a> ToolInvocation<'a> {
             state_handle: None,
             budget: None,
             roots: &[],
+            ancestor_roots: &[],
+            search: SearchPolicy::default(),
+            bash_env: &NO_BASH_ENV,
             domains: DomainRules::default(),
             sandbox: None,
             middleware: None,
             redactor: None,
+            deadline: None,
+            workspace: None,
             output_cap: None,
         }
     }
@@ -334,7 +371,7 @@ impl<'a> ToolInvocation<'a> {
     /// Variant of `for_test` for handler tests that need to exercise
     /// the filesystem root-jail. Borrows a caller-owned `roots` slice
     /// so the test can build it from `tempfile::TempDir` paths.
-    pub(crate) fn for_test_with_roots(call_id: &'a str, roots: &'a [PathBuf]) -> Self {
+    pub(crate) fn for_test_with_roots(call_id: &'a str, roots: &'a [Root]) -> Self {
         Self {
             run_id: "run_test",
             node_id: "n",
@@ -343,11 +380,35 @@ impl<'a> ToolInvocation<'a> {
             state_handle: None,
             budget: None,
             roots,
+            ancestor_roots: &[],
+            search: SearchPolicy::default(),
+            bash_env: &NO_BASH_ENV,
             domains: DomainRules::default(),
             sandbox: None,
             middleware: None,
             redactor: None,
+            deadline: None,
+            workspace: None,
             output_cap: None,
+        }
+    }
+}
+
+/// What a handler hands back to the loop: the text result plus any images
+/// sent alongside it in the `ToolResult`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ToolOutput {
+    /// The text result, capped and redacted by the loop like a plain `invoke` result.
+    pub text: String,
+    /// Images sent after the text, passed to the model whole.
+    pub images: Vec<ImagePart>,
+}
+
+impl From<String> for ToolOutput {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            images: Vec::new(),
         }
     }
 }
@@ -414,6 +475,21 @@ pub trait ToolHandler: Send + Sync {
         _model_cap: usize,
     ) -> Result<String, ToolError> {
         self.invoke(inv, args).await
+    }
+
+    /// The entry point the agent loop calls; the default is [`Self::invoke`]'s text alone. Override it
+    /// to return images, bounding the text to `model_cap`; the loop validates every returned image.
+    /// Per call: at most 20 images, each at most 5 MiB of base64, at most 20 MiB in total; over any
+    /// bound, or on an invalid image, the loop turns the whole call into a tool error.
+    async fn invoke_output(
+        &self,
+        inv: ToolInvocation<'_>,
+        args: Value,
+        model_cap: usize,
+    ) -> Result<ToolOutput, ToolError> {
+        self.invoke_bounded(inv, args, model_cap)
+            .await
+            .map(ToolOutput::from)
     }
 }
 
@@ -548,7 +624,7 @@ mod mutation_privacy_tests {
         let mut buffer = [MaybeUninit::uninit(); 64];
         #[cfg(target_os = "linux")]
         let mut activity = watch_file_io(&target, &mut buffer);
-        let roots = [root.path().to_path_buf()];
+        let roots = [Root::rw(root.path())];
         let middleware = privacy_for_path(&format!("{PRIVATE_NAME}$"));
         let mut inv = ToolInvocation::for_test_with_roots("mutation-on", &roots);
         inv.middleware = Some(&middleware);
@@ -590,7 +666,7 @@ mod mutation_privacy_tests {
         fs::create_dir(&target_root).unwrap();
         let root_alias = fixture.path().join("root-alias");
         symlink(&target_root, &root_alias).unwrap();
-        let roots = [root_alias];
+        let roots = [Root::rw(root_alias)];
         let middleware = privacy_for_path(&format!("{PRIVATE_NAME}/"));
         let mut inv = ToolInvocation::for_test_with_roots("mutation-on", &roots);
         inv.middleware = Some(&middleware);
@@ -613,7 +689,7 @@ mod mutation_privacy_tests {
         fs::write(&target, [0xff]).unwrap();
         let mut buffer = [MaybeUninit::uninit(); 64];
         let mut activity = watch_file_io(&target, &mut buffer);
-        let roots = [root_alias];
+        let roots = [Root::rw(root_alias)];
         let middleware = privacy_for_path(&format!("{PRIVATE_NAME}/"));
         let mut inv = ToolInvocation::for_test_with_roots("mutation-on", &roots);
         inv.middleware = Some(&middleware);
@@ -645,7 +721,7 @@ mod mutation_privacy_tests {
         let directory = root.path().join(PRIVATE_NAME);
         fs::create_dir(&directory).unwrap();
         symlink(&directory, root.path().join("ordinary.txt")).unwrap();
-        let roots = [root.path().to_path_buf()];
+        let roots = [Root::rw(root.path())];
         let middleware = privacy_for_path(&format!("{PRIVATE_NAME}$"));
         let mut inv = ToolInvocation::for_test_with_roots("mutation-on", &roots);
         inv.middleware = Some(&middleware);
@@ -685,7 +761,7 @@ mod mutation_privacy_tests {
         let root = TempDir::new().unwrap();
         let target = root.path().join("ordinary.txt");
         fs::write(&target, "original").unwrap();
-        let roots = [root.path().to_path_buf()];
+        let roots = [Root::rw(root.path())];
         let middleware = privacy_for_path(&format!("{PRIVATE_NAME}$"));
         let mut inv = ToolInvocation::for_test_with_roots("mutation-on", &roots);
         inv.middleware = Some(&middleware);

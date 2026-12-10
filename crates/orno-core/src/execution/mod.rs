@@ -2,11 +2,19 @@
 //! call runs through a registered `NodeExecutor` and is recorded as events.
 
 mod config;
+#[cfg_attr(
+    all(not(feature = "script"), not(test)),
+    expect(dead_code, reason = "typed_agent_failure only serves script_run")
+)]
 mod failure;
+#[cfg(feature = "script")]
 pub mod script_run;
 
 pub use config::{DEFAULT_MAX_PARALLEL_CALLS, RunnerConfig};
-pub(crate) use failure::{render_error_chain, typed_agent_failure};
+pub(crate) use failure::render_error_chain;
+#[cfg(feature = "script")]
+pub(crate) use failure::typed_agent_failure;
+#[cfg(feature = "script")]
 pub use script_run::{
     OnMiss, ReplayTape, ScriptRef, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape,
     TAPE_FORMAT_VERSION, TapeHeader, TapePhase, TapeRecorder, digest_of, masked_secrets,

@@ -38,7 +38,7 @@ ANSWER = "fixture-accepted"
 ROUTES = {"openai": "/v1/chat/completions", "anthropic": "/v1/messages"}
 MODELS = {"openai": "gpt-4o-mini", "anthropic": "claude-sonnet-4-20250514"}
 USAGE = ((13, 4), (27, 7))
-EXPECTED_USAGE = {"input_tokens": 40, "output_tokens": 11}
+EXPECTED_USAGE = {"input_tokens": 40, "output_tokens": 11, "total_tokens": 51}
 PRESIDIO_MODEL_VERSION = "3.8.0"
 TLDEXTRACT_VERSION = "5.4.0"
 RETRIEVAL_MARKERS = re.compile(
@@ -461,7 +461,7 @@ def assert_wire(orno: Path, tool: str, dialect: str, binary: str | None, root: P
             require(not server.errors and len(server.requests) == 2, "unexpected_request_count")
             require(output["text"] == ANSWER, "unexpected_answer")
             require(turn_usage == [
-                dict(prompt_tokens=i, completion_tokens=o, total_tokens=i + o) for i, o in USAGE
+                dict(input_tokens=i, output_tokens=o, total_tokens=i + o) for i, o in USAGE
             ], "upstream_turn_usage_changed")
             require(output["usage"] == EXPECTED_USAGE, "upstream_usage_changed")
             evidence.update(
