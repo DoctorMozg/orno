@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use serde_json::json;
@@ -26,6 +27,7 @@ pub struct AgentExecutor {
     agent: Arc<dyn Agent>,
     middleware: BTreeMap<String, Arc<ResolvedMiddleware>>,
     retry: BTreeMap<String, RetryPolicy>,
+    run_deadline: Option<Instant>,
 }
 
 impl AgentExecutor {
@@ -38,6 +40,7 @@ impl AgentExecutor {
             agent,
             middleware: BTreeMap::new(),
             retry: BTreeMap::new(),
+            run_deadline: None,
         }
     }
 
@@ -56,6 +59,14 @@ impl AgentExecutor {
     #[must_use]
     pub fn with_retry(mut self, retry: BTreeMap<String, RetryPolicy>) -> Self {
         self.retry = retry;
+        self
+    }
+
+    /// Cap every root call's LLM retry waits at the run's wall-clock end, besides
+    /// the call's own timeout.
+    #[must_use]
+    pub fn with_run_deadline(mut self, deadline: Instant) -> Self {
+        self.run_deadline = Some(deadline);
         self
     }
 
@@ -117,6 +128,7 @@ impl NodeExecutor for AgentExecutor {
             endpoint,
             price,
             parent_budget,
+            deadline,
         } = *agent_node;
 
         let middleware = self.middleware.get(&agent).cloned().unwrap_or_default();
@@ -143,6 +155,7 @@ impl NodeExecutor for AgentExecutor {
             output_schema: output_schema.map(|schema| *schema),
             endpoint,
             retry,
+            deadline: earliest(deadline, self.run_deadline),
             price,
             // Script runs keep SIGINT and per-call timeouts; only embedders cancel this way.
             cancel: None,
@@ -159,6 +172,13 @@ impl NodeExecutor for AgentExecutor {
             node_id: node_id.to_string(),
             output: agent_output_to_json(&output, &run.transcript, middleware.pii.is_some()),
         })
+    }
+}
+
+fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -339,6 +359,7 @@ mod tests {
             endpoint: None,
             price: None,
             parent_budget: None,
+            deadline: None,
         }))
     }
 

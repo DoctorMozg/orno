@@ -707,12 +707,15 @@ impl CallEnv {
         call: &HostCall,
         node_id: &str,
         exec: &Arc<dyn NodeExecutor>,
-        request: NodeRequest,
+        mut request: NodeRequest,
     ) -> Result<Result<NodeResponse, NodeError>, Duration> {
         let Some(limit) = timeout_of(&call.payload) else {
             return Ok(exec.execute(&self.run_id, node_id, request).await);
         };
         let started = Instant::now();
+        if let NodeRequest::Agent(agent) = &mut request {
+            agent.deadline = started.checked_add(limit);
+        }
         if let Ok(inner) =
             tokio::time::timeout(limit, exec.execute(&self.run_id, node_id, request)).await
         {

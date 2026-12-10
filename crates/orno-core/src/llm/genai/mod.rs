@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use genai::chat::{
@@ -444,7 +444,8 @@ fn chat_model(req: &LlmRequest) -> (&str, Option<ReasoningEffort>) {
 /// Drive `exec_chat` under `req.retry`: transient failures (see
 /// [`is_transient_genai_error`]) are retried until `max_attempts` attempts
 /// have run, waiting [`retry_delay`] between them. Permanent errors (auth,
-/// model-not-found, payload problems) short-circuit on the first attempt.
+/// model-not-found, payload problems) short-circuit on the first attempt, as
+/// does a wait that would reach `req.deadline`.
 /// `exec_chat` consumes its `ChatRequest`, so a retry rebuilds it from `req`
 /// instead of every attempt paying for a clone up front. An attempt that
 /// exceeds [`LLM_REQUEST_TIMEOUT`] is not retried.
@@ -473,6 +474,9 @@ async fn exec_chat_with_retry(
         if attempt < req.retry.max_attempts && is_transient_genai_error(&err) {
             let status = err.status().map(|status| status.as_u16());
             let delay = retry_delay(&req.retry, attempt, retry_after(&err));
+            if retry_wait_reaches_deadline(req, delay, status) {
+                return Err(map_genai_error(provider, model, err));
+            }
             drop(err);
             tracing::warn!(
                 llm.provider = %provider,
@@ -493,8 +497,8 @@ async fn exec_chat_with_retry(
 
 /// Wait after failed attempt number `attempt` (1-based): the provider's
 /// `retry-after` when it sent one, else the base delay doubled per earlier
-/// retry and jittered. Either way at most `max_delay_ms`; the per-call and
-/// run timeouts cancel a wait that outlives them.
+/// retry and jittered. Either way at most `max_delay_ms`; a wait reaching
+/// `LlmRequest::deadline` is not taken (see [`retry_wait_reaches_deadline`]).
 fn retry_delay(policy: &RetryPolicy, attempt: u32, retry_after: Option<Duration>) -> Duration {
     let cap = Duration::from_millis(policy.max_delay_ms);
     if let Some(wait) = retry_after {
@@ -513,6 +517,27 @@ fn retry_delay(policy: &RetryPolicy, attempt: u32, retry_after: Option<Duration>
     )]
     let random = ulid::Ulid::generate().random() as u64;
     Duration::from_millis(jittered_delay_ms(nominal, random))
+}
+
+/// Whether waiting `delay` would reach `req.deadline`, leaving no time for the retry.
+/// The caller then returns the attempt's error instead of a timeout that hides it.
+fn retry_wait_reaches_deadline(req: &LlmRequest, delay: Duration, status: Option<u16>) -> bool {
+    let Some(deadline) = req.deadline else {
+        return false;
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining > delay {
+        return false;
+    }
+    tracing::warn!(
+        llm.provider = %req.provider,
+        llm.model = %req.model,
+        delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+        remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
+        http.status_code = status,
+        "LLM retry wait would reach the deadline; returning the provider error",
+    );
+    true
 }
 
 /// Spread a nominal backoff `base_ms` over `[base_ms/2, base_ms]` using
@@ -2438,34 +2463,25 @@ mod retry_tests {
         })
     }
 
-    // `None` leaves the error kind of a spend-limit 429 to the implementation.
     #[rstest]
     #[case::server_error_with_x_should_retry_false(
         ResponseTemplate::new(500)
             .insert_header("x-should-retry", "false")
             .set_body_json(anthropic_error("api_error")),
-        Some(500)
-    )]
-    #[case::spend_limit_429_nested_error_code(
-        ResponseTemplate::new(429).set_body_json(spend_limit_nested()),
-        None
-    )]
-    #[case::spend_limit_429_top_level_error_code(
-        ResponseTemplate::new(429).set_body_json(spend_limit_top_level()),
-        None
+        500
     )]
     #[case::bad_request_400(
         ResponseTemplate::new(400).set_body_json(anthropic_error("invalid_request_error")),
-        Some(400)
+        400
     )]
     #[case::unauthorized_401(
         ResponseTemplate::new(401).set_body_json(anthropic_error("authentication_error")),
-        Some(401)
+        401
     )]
     #[tokio::test]
     async fn retry_is_skipped_for_a_non_retryable_response(
         #[case] reply: ResponseTemplate,
-        #[case] expected_status: Option<u16>,
+        #[case] expected_status: u16,
     ) {
         let server = MockServer::start().await;
         mount_always(&server, reply).await;
@@ -2475,9 +2491,7 @@ mod retry_tests {
             .await
             .expect_err("the only attempt fails");
 
-        if expected_status.is_some() {
-            assert_eq!(status_of(&err), expected_status, "{err:?}");
-        }
+        assert_eq!(status_of(&err), Some(expected_status), "{err:?}");
         assert_eq!(requests(&server).await, 1);
     }
 
@@ -2580,6 +2594,111 @@ mod retry_tests {
             .expect("a 60 s retry-after must be cut to max_delay_ms")
             .expect("the retry reaches the answer");
         assert_eq!(response.content, "hello");
+    }
+
+    // A spend limit is a billing stop, not throttling: the script must see the body, not RateLimited.
+    #[rstest]
+    #[case::nested_error_code(spend_limit_nested())]
+    #[case::top_level_error_code(spend_limit_top_level())]
+    #[tokio::test]
+    async fn retry_is_skipped_and_a_spend_limit_429_is_an_api_error(#[case] body: Value) {
+        let server = MockServer::start().await;
+        mount_always(&server, ResponseTemplate::new(429).set_body_json(body)).await;
+
+        let err = transport("anthropic")
+            .complete(request(&server, FAST))
+            .await
+            .expect_err("a spend limit does not lift on retry");
+
+        assert!(
+            matches!(&err, LlmError::ApiError { status: 429, body: got, .. }
+                if got.contains("enforced_spend_limit_reached")),
+            "{err:?}"
+        );
+        assert_eq!(requests(&server).await, 1);
+    }
+
+    #[rstest]
+    #[case::plain_rate_limit(anthropic_error("rate_limit_error"))]
+    #[case::another_error_code(rate_limit_with_error_code("concurrency_limit"))]
+    #[tokio::test]
+    async fn retry_exhausted_on_an_ordinary_429_stays_rate_limited(#[case] body: Value) {
+        let server = MockServer::start().await;
+        mount_always(&server, ResponseTemplate::new(429).set_body_json(body)).await;
+
+        let err = transport("anthropic")
+            .complete(request(&server, FAST))
+            .await
+            .expect_err("every attempt is rate-limited");
+
+        assert!(
+            matches!(&err, LlmError::RateLimited { provider } if provider == "anthropic"),
+            "{err:?}"
+        );
+        assert_eq!(requests(&server).await, 3);
+    }
+
+    fn is_unavailable(err: &LlmError) -> bool {
+        matches!(err, LlmError::ApiError { status: 503, .. })
+    }
+
+    fn is_rate_limited(err: &LlmError) -> bool {
+        matches!(err, LlmError::RateLimited { .. })
+    }
+
+    // max_delay_ms admits the 60 s wait, so only the 1 s deadline can refuse it.
+    #[rstest]
+    #[case::unavailable_503(503, anthropic_error("api_error"), is_unavailable)]
+    #[case::rate_limited_429(429, anthropic_error("rate_limit_error"), is_rate_limited)]
+    #[tokio::test]
+    async fn retry_wait_past_the_deadline_returns_the_provider_error_at_once(
+        #[case] status: u16,
+        #[case] body: Value,
+        #[case] expected: fn(&LlmError) -> bool,
+    ) {
+        let server = MockServer::start().await;
+        let failure = ResponseTemplate::new(status)
+            .insert_header("retry-after", "60")
+            .set_body_json(body);
+        mount_then_answer(&server, failure, 1).await;
+        let policy = RetryPolicy {
+            max_delay_ms: 120_000,
+            ..FAST
+        };
+        let mut req = request(&server, policy);
+        req.deadline = Some(Instant::now() + Duration::from_secs(1));
+
+        let started = Instant::now();
+        let transport = transport("anthropic");
+        let outcome = tokio::time::timeout(Duration::from_secs(5), transport.complete(req)).await;
+
+        let err = outcome
+            .expect("a wait beyond the deadline must not be slept")
+            .expect_err("the retry that would answer lies past the deadline");
+        assert!(expected(&err), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(requests(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn retry_within_a_distant_deadline_still_reaches_the_answer() {
+        let server = MockServer::start().await;
+        let failure = ResponseTemplate::new(503).set_body_json(anthropic_error("api_error"));
+        mount_then_answer(&server, failure, 1).await;
+        let mut req = request(&server, FAST);
+        req.deadline = Some(Instant::now() + Duration::from_mins(1));
+
+        let response = transport("anthropic")
+            .complete(req)
+            .await
+            .expect("a 20 ms backoff fits a 60 s deadline");
+
+        assert_eq!(response.content, "hello");
+        assert_eq!(requests(&server).await, 2);
     }
 
     fn openai_answer() -> Value {

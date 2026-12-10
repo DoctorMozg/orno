@@ -648,6 +648,7 @@ impl LoopAgent {
             prompt_cache: st.req.middleware.prompt_cache,
             endpoint: st.req.endpoint.clone(),
             retry: st.req.retry,
+            deadline: st.req.deadline,
         })
     }
 

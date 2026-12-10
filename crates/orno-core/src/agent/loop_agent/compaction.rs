@@ -140,6 +140,7 @@ impl LoopAgent {
             prompt_cache: None,
             endpoint: st.req.endpoint.clone(),
             retry: st.req.retry,
+            deadline: st.req.deadline,
         };
         // Preserve tool identity for the Read exemption and field rules
         // before the history is flattened into the summary prompt.

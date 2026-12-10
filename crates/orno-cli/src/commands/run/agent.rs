@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 
@@ -75,6 +76,8 @@ pub(crate) struct BuildLoopAgentArgs<'a> {
     pub sink: Arc<dyn EventSink>,
     pub redactor: Arc<Redactor>,
     pub body_excerpt_max_bytes: usize,
+    /// The run's wall-clock end; LLM retry waits that would reach it are not taken.
+    pub run_deadline: Option<Instant>,
 }
 
 /// Build the `LoopAgent` inside `Arc::new_cyclic` so each
@@ -95,6 +98,7 @@ pub(crate) fn build_agent_executor(args: BuildLoopAgentArgs<'_>) -> AgentExecuto
         sink,
         redactor,
         body_excerpt_max_bytes,
+        run_deadline,
     } = args;
     let middleware: BTreeMap<_, _> = spec
         .agents
@@ -107,17 +111,19 @@ pub(crate) fn build_agent_executor(args: BuildLoopAgentArgs<'_>) -> AgentExecuto
     let loop_agent = Arc::new_cyclic(|weak: &Weak<LoopAgent>| {
         let mut tools = builtin_tools;
         for (name, cfg) in &spec.agents {
-            tools.push(Arc::new(
-                SubagentHandler::new(
-                    format!("subagent.{name}"),
-                    name.clone(),
-                    cfg.clone(),
-                    weak.clone(),
-                    sink.clone(),
-                )
-                .with_middleware(Arc::clone(&middleware[name]))
-                .with_retry(spec.resolved_retry(name)),
-            ));
+            let mut handler = SubagentHandler::new(
+                format!("subagent.{name}"),
+                name.clone(),
+                cfg.clone(),
+                weak.clone(),
+                sink.clone(),
+            )
+            .with_middleware(Arc::clone(&middleware[name]))
+            .with_retry(spec.resolved_retry(name));
+            if let Some(deadline) = run_deadline {
+                handler = handler.with_run_deadline(deadline);
+            }
+            tools.push(Arc::new(handler));
         }
         LoopAgent::new(LoopAgentConfig {
             transport,
@@ -132,9 +138,13 @@ pub(crate) fn build_agent_executor(args: BuildLoopAgentArgs<'_>) -> AgentExecuto
         .keys()
         .map(|name| (name.clone(), spec.resolved_retry(name)))
         .collect();
-    AgentExecutor::from_agent(loop_agent)
+    let executor = AgentExecutor::from_agent(loop_agent)
         .with_middleware(middleware)
-        .with_retry(retry)
+        .with_retry(retry);
+    match run_deadline {
+        Some(deadline) => executor.with_run_deadline(deadline),
+        None => executor,
+    }
 }
 
 #[cfg(test)]
@@ -249,6 +259,7 @@ mod tests {
             sink: Arc::new(InMemorySink::new()),
             redactor: Arc::new(Redactor::default()),
             body_excerpt_max_bytes: 256,
+            run_deadline: None,
         });
 
         for (name, node_id) in [("lead", "lead#1"), ("helper", "helper#1")] {

@@ -17,7 +17,8 @@ use super::convert::{
     is_spend_limit, is_transient_genai_error, is_transient_status, map_genai_error, retry_after,
 };
 use super::{
-    LLM_REQUEST_TIMEOUT, build_chat, chat_model, chat_response_to_llm_response, retry_delay, within,
+    LLM_REQUEST_TIMEOUT, build_chat, chat_model, chat_response_to_llm_response, retry_delay,
+    retry_wait_reaches_deadline, within,
 };
 use crate::error::LlmError;
 use crate::llm::{LlmRequest, LlmResponse, StreamDelta, StreamObserver};
@@ -67,6 +68,9 @@ pub(super) async fn exec_chat_stream_with_retry(
         } else if attempt < req.retry.max_attempts && is_transient(&err) {
             let status = err.status().map(|status| status.as_u16());
             let delay = retry_delay(&req.retry, attempt, retry_after(&err));
+            if retry_wait_reaches_deadline(req, delay, status) {
+                return Err(map_stream_error(provider, model, err));
+            }
             drop(err);
             tracing::warn!(
                 llm.provider = %provider,
@@ -1577,9 +1581,18 @@ mod tests {
             server: &MockServer,
             retry: RetryPolicy,
         ) -> (Result<LlmResponse, LlmError>, Vec<String>) {
+            stream_with_deadline(server, retry, None).await
+        }
+
+        async fn stream_with_deadline(
+            server: &MockServer,
+            retry: RetryPolicy,
+            deadline: Option<std::time::Instant>,
+        ) -> (Result<LlmResponse, LlmError>, Vec<String>) {
             let observer = RecordingObserver::default();
             let mut req = request(server);
             req.retry = retry;
+            req.deadline = deadline;
             let result = transport().stream(req, &observer).await;
             (result, observer.texts())
         }
@@ -1666,28 +1679,6 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn stream_retry_is_skipped_for_a_spend_limit_429() {
-            let server = MockServer::start().await;
-            let body = json!({"type": "error", "error": {
-                "type": "rate_limit_error",
-                "message": "You have reached your specified workspace API usage limits.",
-                "error_code": "enforced_spend_limit_reached",
-            }});
-            mount_reply(
-                &server,
-                ResponseTemplate::new(429).set_body_json(body),
-                None,
-            )
-            .await;
-
-            let (result, texts) = stream_with_policy(&server, FAST).await;
-
-            result.expect_err("a spend limit does not lift on retry");
-            assert!(texts.is_empty(), "{texts:?}");
-            assert_eq!(requests(&server).await, 1);
-        }
-
-        #[tokio::test]
         async fn stream_retry_max_attempts_one_sends_a_single_request() {
             let server = MockServer::start().await;
             mount_reply(&server, error_reply(529, "overloaded_error"), None).await;
@@ -1700,6 +1691,125 @@ mod tests {
 
             result.expect_err("the only attempt fails");
             assert_eq!(requests(&server).await, 1);
+        }
+
+        fn spend_limit_body() -> Value {
+            json!({"type": "error", "error": {
+                "type": "rate_limit_error",
+                "message": "You have reached your specified workspace API usage limits.",
+                "error_code": "enforced_spend_limit_reached",
+            }})
+        }
+
+        // An in-band event has no headers, so its body alone must name the spend limit.
+        #[rstest]
+        #[case::http_429(ResponseTemplate::new(429).set_body_json(spend_limit_body()))]
+        #[case::in_band_error_event(sse_reply(sse(&[
+            message_start(json!({"input_tokens": 4, "output_tokens": 1})),
+            ("error", spend_limit_body()),
+        ])))]
+        #[tokio::test]
+        async fn stream_retry_is_skipped_and_a_spend_limit_429_is_an_api_error(
+            #[case] reply: ResponseTemplate,
+        ) {
+            let server = MockServer::start().await;
+            mount_reply(&server, reply, None).await;
+
+            let (result, texts) = stream_with_policy(&server, FAST).await;
+
+            let err = result.expect_err("a spend limit does not lift on retry");
+            assert!(
+                matches!(&err, LlmError::ApiError { status: 429, body: got, .. }
+                    if got.contains("enforced_spend_limit_reached")),
+                "{err:?}"
+            );
+            assert!(texts.is_empty(), "{texts:?}");
+            assert_eq!(requests(&server).await, 1);
+        }
+
+        #[rstest]
+        #[case::http_429(error_reply(429, "rate_limit_error"))]
+        #[case::in_band_error_event(sse_reply(sse(&[
+            message_start(json!({"input_tokens": 4, "output_tokens": 1})),
+            error_frame("rate_limit_error", "slow down"),
+        ])))]
+        #[tokio::test]
+        async fn stream_retry_exhausted_on_an_ordinary_429_stays_rate_limited(
+            #[case] reply: ResponseTemplate,
+        ) {
+            let server = MockServer::start().await;
+            mount_reply(&server, reply, None).await;
+
+            let (result, texts) = stream_with_policy(&server, FAST).await;
+
+            let err = result.expect_err("every attempt is rate-limited");
+            assert!(
+                matches!(&err, LlmError::RateLimited { provider } if provider == "anthropic"),
+                "{err:?}"
+            );
+            assert!(texts.is_empty(), "{texts:?}");
+            assert_eq!(requests(&server).await, 3);
+        }
+
+        fn is_unavailable(err: &LlmError) -> bool {
+            matches!(err, LlmError::ApiError { status: 503, .. })
+        }
+
+        fn is_rate_limited(err: &LlmError) -> bool {
+            matches!(err, LlmError::RateLimited { .. })
+        }
+
+        // max_delay_ms admits the 60 s wait, so only the 1 s deadline can refuse it.
+        #[rstest]
+        #[case::unavailable_503(error_reply(503, "api_error"), is_unavailable)]
+        #[case::rate_limited_429(error_reply(429, "rate_limit_error"), is_rate_limited)]
+        #[tokio::test]
+        async fn stream_retry_wait_past_the_deadline_returns_the_provider_error_at_once(
+            #[case] reply: ResponseTemplate,
+            #[case] expected: fn(&LlmError) -> bool,
+        ) {
+            let server = MockServer::start().await;
+            mount_reply(&server, reply.insert_header("retry-after", "60"), Some(1)).await;
+            mount_reply(&server, sse_reply(hello_stream()), None).await;
+            let policy = RetryPolicy {
+                max_delay_ms: 120_000,
+                ..FAST
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+
+            let started = std::time::Instant::now();
+            let call = stream_with_deadline(&server, policy, Some(deadline));
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), call).await;
+
+            let (result, texts) = outcome.expect("a wait beyond the deadline must not be slept");
+            let err = result.expect_err("the retry that would stream lies past the deadline");
+            assert!(expected(&err), "{err:?}");
+            assert!(texts.is_empty(), "{texts:?}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(500),
+                "{:?}",
+                started.elapsed()
+            );
+            assert_eq!(requests(&server).await, 1);
+        }
+
+        #[tokio::test]
+        async fn stream_retry_within_a_distant_deadline_still_streams_the_answer() {
+            let server = MockServer::start().await;
+            mount_reply(&server, error_reply(503, "api_error"), Some(1)).await;
+            mount_reply(&server, sse_reply(hello_stream()), None).await;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_mins(1);
+
+            let (result, texts) = stream_with_deadline(&server, FAST, Some(deadline)).await;
+
+            assert_eq!(
+                result
+                    .expect("a 20 ms backoff fits a 60 s deadline")
+                    .content,
+                "Goodbye"
+            );
+            assert_eq!(texts, ["Good", "bye"]);
+            assert_eq!(requests(&server).await, 2);
         }
     }
 }
