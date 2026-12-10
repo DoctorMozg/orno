@@ -5,7 +5,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
-use crate::error::{LlmError, NodeError};
+use crate::error::{AgentError, LlmError, NodeError};
 use crate::events::InMemorySink;
 use crate::llm::{LlmRequest, LlmResponse, LlmTransport, Usage};
 use crate::node::agent::AgentExecutor;
@@ -1270,6 +1270,140 @@ async fn sdk_agent_call(
     let finished = run.finish(s, outcome);
     let reply = caller.await.expect("caller task");
     (reply, finished)
+}
+
+/// Waits on its request's cancel signal and ends `Cancelled`, like `LoopAgent` does.
+#[derive(Default)]
+struct CancellableAgent {
+    started: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl crate::agent::Agent for CancellableAgent {
+    async fn run(
+        &self,
+        _run_id: &str,
+        _node_id: &str,
+        req: crate::agent::AgentRequest,
+    ) -> crate::agent::AgentRun {
+        self.started.notify_one();
+        let result = match req.cancel {
+            // Bounded so a signal that never fires fails the test instead of hanging it.
+            Some(signal) => tokio::time::timeout(Duration::from_secs(10), signal.cancelled())
+                .await
+                .map_or_else(
+                    |_| Err(AgentError::InvalidPolicy("never cancelled".into())),
+                    |()| Err(AgentError::Cancelled),
+                ),
+            None => Err(AgentError::InvalidPolicy(
+                "no cancel signal reached the agent".into(),
+            )),
+        };
+        crate::agent::AgentRun {
+            transcript: Vec::new(),
+            result,
+        }
+    }
+}
+
+fn sdk_lens_call(
+    id: u32,
+    seq: u32,
+    replies: &tokio::sync::mpsc::UnboundedSender<ExternalReply>,
+) -> HostCall {
+    HostCall::external(
+        id,
+        CallRequest {
+            kind: HostKind::Agent,
+            name: "lens".to_string(),
+            seq,
+            payload: json!({ "prompt": "go" }),
+            metadata: CallMetadata::default(),
+        },
+        replies.clone(),
+    )
+    .expect("an SDK call")
+}
+
+/// An SDK agent call cancelled while it runs, then (optionally) a second plain call and
+/// the script's end; returns the first call's reply and the run.
+async fn cancelled_sdk_call(max_agent_calls: u32, second_call: bool) -> (ExternalReply, Finished) {
+    let s = script(&spec_json(&budget(max_agent_calls, 30)), "return 1;");
+    let agent = Arc::new(CancellableAgent::default());
+    let setup = TapeSetup {
+        agent_executor: Some(Arc::new(AgentExecutor::from_agent(agent.clone()))),
+        ..TapeSetup::default()
+    };
+    let (run, inputs) = TestRun::new(&s, FakeTransport::echo(), RunnerConfig::default(), setup);
+    let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (replies, mut reply) = tokio::sync::mpsc::unbounded_channel::<ExternalReply>();
+    let (handle, signal) = crate::agent::cancel_pair();
+    let call = sdk_lens_call(1, 1, &replies).with_controls(crate::node::CallControls {
+        cancel: Some(signal),
+    });
+    events.send(ScriptEvent::Call(call)).expect("send call");
+    let host = tokio::spawn(async move {
+        agent.started.notified().await;
+        handle.cancel();
+        let answer = reply.recv().await.expect("the call is answered");
+        if second_call {
+            events
+                .send(ScriptEvent::Call(sdk_lens_call(2, 2, &replies)))
+                .expect("send the second call");
+        }
+        // A run that already ended has dropped the receiver.
+        events.send(ScriptEvent::Finished(Ok(None))).ok();
+        answer
+    });
+
+    let outcome = run
+        .runner
+        .run_with(inputs, |_| Ok(ScriptRun::external(receiver)))
+        .await;
+    let finished = run.finish(&s, outcome);
+    (host.await.expect("host task"), finished)
+}
+
+#[tokio::test]
+async fn sdk_agent_call_cancelled_while_running_replies_cancelled() {
+    let (reply, done) = cancelled_sdk_call(4, false).await;
+
+    assert!(
+        done.outcome.ok,
+        "cancel ends the call, not the run: {:?}",
+        done.outcome
+    );
+    assert!(!reply.ok, "{:?}", reply.value);
+    assert_eq!(reply.value["kind"], "cancelled", "{:?}", reply.value);
+    assert_eq!(reply.value["node_id"], "lens#1", "{:?}", reply.value);
+    let finished = done
+        .events
+        .iter()
+        .map(|envelope| &envelope["event"])
+        .find(|event| event["type"] == "node_finished" && event["node_id"] == "lens#1")
+        .expect("lens#1 finished");
+    assert_eq!(
+        finished["failure"],
+        json!({ "kind": "cancelled", "reason": "cancelled by the embedder" }),
+        "{finished}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_sdk_agent_call_keeps_its_agent_call_charge() {
+    let (reply, done) = cancelled_sdk_call(1, true).await;
+
+    assert_eq!(reply.value["kind"], "cancelled", "{:?}", reply.value);
+    assert!(
+        matches!(
+            done.outcome.error,
+            Some(RunFailure::BudgetExceeded {
+                budget_kind: BudgetKind::AgentCalls
+            })
+        ),
+        "the second call must exceed max_agent_calls = 1: {:?}",
+        done.outcome
+    );
 }
 
 #[rstest::rstest]
