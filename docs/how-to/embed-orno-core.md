@@ -1,6 +1,6 @@
 # How to embed orno-core in a Rust application
 
-Drive orno's agent loop from your own Rust code, without a JS pipeline. This guide is for applications that already own their state, such as a video-generation app that keeps the conversation in its own database, runs its own MCP servers and asks a human before it spends GPU time. You build a `LoopAgent`, hand it an `AgentRequest` with the stored history, and get back the messages the call added. Every strictness bound (iterations, tool surface, effects, tokens) still holds.
+Drive orno's agent loop from your own Rust code, without a JS pipeline. This guide is for applications that already own their state, such as a video-generation app that keeps the conversation in its own database, runs its own MCP servers and asks a human before it spends GPU time. You build a `LoopAgent`, hand it an `AgentRequest` with the stored history, and get back the messages the call added. At run time the loop enforces the iteration, token and tool-call caps, the allowed tool list, and effect and domain denials on each call. The plan-time checks a pipeline runs are skipped, so apply the rules in [what a direct embed does not check](#what-a-direct-embed-does-not-check) yourself.
 
 ## Quick start
 
@@ -9,6 +9,7 @@ Drive orno's agent loop from your own Rust code, without a JS pipeline. This gui
 ```toml
 [dependencies]
 orno-core = { version = "3", default-features = false }
+async-trait = "0.1"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -111,7 +112,7 @@ All four features are on by default. Turn them off with `default-features = fals
 | `script`   | The JS VM (`rquickjs`), `orno_core::script`, `execution::script_run` | No pipelines. The agent loop, tools and transport are unaffected.                                |
 | `mcp`      | `RmcpClient` (rmcp, process-wrap)                                    | `McpClient`, `McpTool` and `McpToolHandler` stay, so a custom client still works.                |
 | `mcp-auth` | OAuth client credentials for http MCP servers, pulling in `oauth2` and `chrono`. Implies `mcp`. | `RmcpClient::new_http` refuses `oauth_client_secret` and `oauth_private_key_jwt` servers with a `McpError::HandshakeFailed` that names `mcp-auth`. Bearer, basic and header auth keep working. |
-| `sandbox`  | The bubblewrap runtime                                               | `SandboxSpec` still parses. A spec that declares a sandbox fails at run start, and a sandboxed `Bash` call in a direct embed is denied. |
+| `sandbox`  | The bubblewrap runtime. In a direct embed, pass a located `Bwrap` to `builtin_handlers` (see [tools](#register-tools-on-the-agent-allow-them-per-request)). | `SandboxSpec` still parses. A spec that declares a sandbox fails at run start, and a sandboxed `Bash` call in a direct embed is denied. With the feature on but `None` for `bwrap`, every sandboxed `Bash` call is denied too. |
 
 A loop with host-owned MCP servers over stdio pipes needs only `mcp`:
 
@@ -152,10 +153,13 @@ Error text from the transport is redacted for every secrets-map value and every 
 `LoopAgentConfig.tools` is every handler the agent can dispatch to. `AgentRequest.allowed_tools` is the subset this call exposes to the model.
 
 ```rust
+use orno_core::sandbox::Bwrap;
 use orno_core::tool::{ToolHandler, builtin_handlers};
 
 let redactor = Arc::new(Redactor::new(&secrets));
-let mut tools: Vec<Arc<dyn ToolHandler>> = builtin_handlers(&redactor, 2048, None);
+// Without a Bwrap, every sandboxed Bash call is denied.
+let bwrap = Bwrap::locate().ok().map(Arc::new);
+let mut tools: Vec<Arc<dyn ToolHandler>> = builtin_handlers(&redactor, 2048, bwrap);
 tools.push(Arc::new(ApproveRender { approvals: approvals_tx }));   // defined below
 
 let agent = LoopAgent::new(LoopAgentConfig {
@@ -168,6 +172,8 @@ let agent = LoopAgent::new(LoopAgentConfig {
 
 req.allowed_tools = vec!["Read".into(), "approve_render".into()];
 ```
+
+`Bwrap::locate()` looks for `bwrap` on `PATH` and returns a `SandboxError` without the `sandbox` feature, off Linux, or when `bwrap` is missing. With `None` in its place, every `Bash` call under a `policy.sandbox` is denied, even with the feature on.
 
 The call fails before any model request when the request is inconsistent:
 
@@ -204,11 +210,28 @@ req.retry = RetryPolicy { max_attempts: 5, base_delay_ms: 1_000, max_delay_ms: 2
 req.deadline = Some(Instant::now() + Duration::from_secs(300));
 ```
 
-- `retry` applies to this call's LLM requests. `max_attempts` counts the first attempt. Pipelines accept 1 to 10, but a direct embed skips that check, so keep it in that range yourself. Which failures are retried is fixed.
+- `retry` applies to this call's LLM requests. `max_attempts` counts the first attempt. Pipelines require `max_attempts` from 1 to 10, `base_delay_ms` above 0 and `max_delay_ms` at least `base_delay_ms`. A direct embed skips those checks, so keep to them yourself. Which failures are retried is fixed.
 - `deadline` is copied onto each LLM request so a retry wait past it is not taken, and handlers see it as `ToolInvocation.deadline`. It does not stop the loop. For a hard stop, cancel at the deadline (see [cancel and resume](#cancel-and-resume)).
 - `workspace` binds the call to a directory: the `cmd.<name>` command tools built by `command_tool_handlers(&commands, &shell, stderr_tail_bytes)` start there, and handlers see it as `ToolInvocation.workspace`.
 
 Set `output_schema` to a JSON Schema to get a validated answer in `AgentOutput.json`. The loop then exposes a `Respond` tool, which counts as a tool call.
+
+### What a direct embed does not check
+
+A pipeline runs the plan-time checks in `pipeline/checks.rs` before any call. A `LoopAgent` you build yourself never runs them, and the rules below have no run-time counterpart. Apply them yourself:
+
+- **Shell confinement.** `Bash` next to `allowed_domains` or `rw` roots, with no `sandbox` and no `unconfined_shell: true`, is not refused, so the shell reaches any host and any path. Give `Bash` a `sandbox` and a located `Bwrap`, or keep it away from `allowed_domains` and `roots` rules. A `sandbox` on an agent without `Bash`, and an invalid `sandbox` spec, pass unnoticed too.
+- **Sandbox paths beside an `ro` root.** Each sandbox `rw` path must be absolute, inside an `rw` root, and clear of every `ro` root. `Bash` with an `ro` root and no sandbox is still denied per call.
+- **`bash_env`.** Names must be non-empty, free of `=` and NUL, and not `LD_*` or `DYLD_*` loader variables. `set` values must be free of NUL, and `set.PATH` needs a `sandbox`.
+- **Roots.** No root may contain `..`, because the jail check is lexical and lets `/work/../etc` through. `roots[0]` must be `rw`, since relative paths and the Bash cwd resolve against it.
+- **Budgets.** `max_total_tokens` above 0, `max_tool_calls` above 0 whenever tools are allowed, `max_message_history_bytes` set when `on_history_overflow` is `summarize`, and `max_output_tokens` above 0 and below the context budget's `window_tokens`.
+- **Cost.** `max_cost_usd` must be finite and above 0, and every price field finite and at least 0. Without `AgentRequest.price`, the `max_cost_usd` cap is not enforced: the loop logs a `tracing` warning per response and carries on. Give a price to the agent and to every subagent it can reach.
+- **Model and endpoint.** `effort` must not be combined with a legacy effort suffix on the model name, and the provider must be a known one. To check an endpoint override, call `pipeline::checks::check_endpoint(agent, base_url, headers)`, which is `pub`.
+- **Middleware.** The `middleware` settings are not validated.
+- **Subagents.** A child must not set an `allow_*` flag its parent lacks, and its `max_subagent_depth` must be at most the parent's minus one. A child's roots and its shell beside an ancestor's `ro` root are still checked on each call.
+- **Warnings.** `pipeline::checks::warnings` (domain lists under `allow_network: false`, MCP tools next to roots or domains) never runs.
+
+An effect mismatch, such as a `Mutations` tool under `allow_mutations: false`, is no up-front error either. It surfaces as a denied call.
 
 ## Carry history across calls
 
@@ -304,7 +327,7 @@ let agent = LoopAgent::new(config).with_hooks(Arc::new(ledger));
 - A `HookAbort` ends the root call with `AgentError::HookAborted { hook, reason }`, where `hook` is the method name.
 - Subagents run the same hooks with `ctx.depth > 0` and their own `agent_name`. An abort at any depth ends the root call.
 - `after_result` never sees the `INTERRUPTED_TOOL_RESULT` closures. Reconcile those from the transcript.
-- Hooks are awaited without a timeout and are not raced against a cancel. Keep human waits out of hooks and put them in a tool.
+- Hooks are awaited without a timeout. The root agent's hooks are not raced against a cancel, but a subagent's hooks run inside its tool future, and a cancel drops that future mid-await. Make hook side effects idempotent or atomic. Keep human waits out of hooks and put them in a tool.
 
 ## Cancel and resume
 
@@ -418,17 +441,23 @@ req.stream = Some(Arc::new(ToUi(tx)));
 
 **Raw blocks.** Provider content orno does not model, such as Anthropic's `server_tool_use`, comes back as `RawBlock { provider, model, data }` on `OrnoChatMessage::Assistant { raw, .. }` and `ToolCalls { raw, .. }`. Store them with the history. They are sent back only on requests to the same `provider`, and only non-streamed replies carry them, so leave `stream` unset for agents that depend on them.
 
-**Images in a user turn.** `initial_prompt` is text only. To send an image with the task, put a `User` message with images last in the history and leave the prompt empty:
+**Images in a user turn.** `initial_prompt` is text only. To send an image with the task, put a `User` message with images last in the history and leave the prompt empty. That pushed message is not in `run.transcript`, so store it yourself, before the transcript:
 
 ```rust
 use orno_core::llm::ImagePart;
 
-history.push(OrnoChatMessage::User {
+let image_msg = OrnoChatMessage::User {
     content: "Does this keyframe match shot 2 of the storyboard?".into(),
     images: vec![ImagePart::base64("image/png", keyframe_b64)?],
-});
+};
+history.push(image_msg.clone());
 req.history = history;
 req.initial_prompt = "".into();
+
+let run = agent.run(&job_id, &step_id, req).await;
+// The transcript starts after the pushed turn, so store that turn first.
+store.append(&conversation_id, &[image_msg]).await?;
+store.append(&conversation_id, &run.transcript).await?;
 ```
 
 `ImagePart::base64` accepts `image/png`, `image/jpeg`, `image/gif` and `image/webp` with non-empty data, and returns `LlmError::ConfigError` otherwise.
@@ -541,6 +570,8 @@ This needs tokio's `process` feature. Add the handlers to `LoopAgentConfig.tools
 | ---------------------------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------- |
 | `with_call_timeout(Option<Duration>)`    | No per-call limit. A deadline set with `with_run_deadline(Instant)` still cuts calls. | `Err(InvalidMcpTimeout { setting: "call_timeout" })`    |
 | `with_startup_timeout(Option<Duration>)` | Handshake and `tools/list` may take as long as the server needs.                    | `Err(InvalidMcpTimeout { setting: "startup_timeout" })` |
+
+`McpToolHandler` does not read `ToolInvocation.deadline`, so with `with_call_timeout(None)` and no `with_run_deadline`, only a cancel stops a hung server.
 
 A call that runs out of time returns `McpError::CallTimedOut`, which the model sees as a tool error, and the loop continues. If startup runs out of time, `initialize` fails with `McpError::HandshakeFailed`, whose source is an `McpStartupTimeout`. When that limit is under a second, `McpStartupTimeout.limit_secs` reports it rounded up to whole seconds.
 
