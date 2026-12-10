@@ -13,7 +13,6 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - `LoopHooks` on `LoopAgent` (`before_llm_call`, `before_dispatch`, `after_result`), awaited for the root agent and every subagent. A `HookAbort` at any depth ends the run. See [Gate the loop with hooks](docs/how-to/embed-orno-core.md#gate-the-loop-with-hooks). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - Embedder cancellation through `cancel_pair`, `CancelHandle` and `AgentRequest.cancel`. A cancelled call closes its open tool calls with `INTERRUPTED_TOOL_RESULT`, so `history` plus `transcript` resumes it. See [Cancel and resume](docs/how-to/embed-orno-core.md#cancel-and-resume). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - `orno-core` cargo features `script`, `mcp`, `mcp-auth` and `sandbox`, all on by default. See [Pick cargo features](docs/how-to/embed-orno-core.md#pick-cargo-features). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
-- `no-default-features` CI job: checks, lints and tests `orno-core` with no default features, and checks each feature on its own. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - `LlmTransport::stream` and `StreamObserver`: model text deltas reach the observer set on `AgentRequest.stream`. The default `stream` calls `complete`. See [Stream text deltas](docs/how-to/embed-orno-core.md#stream-text-deltas). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - Provider blocks orno does not model, such as Anthropic's `server_tool_use`, are kept as `RawBlock` (`raw` on `OrnoChatMessage::Assistant` and `OrnoChatMessage::ToolCalls`, `LlmResponse.raw_blocks`) and sent back on requests to the same provider. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - Images in user messages and tool results: `ImagePart` on `OrnoChatMessage::User` and `OrnoChatMessage::ToolResult`, and `ToolOutput.images` from `ToolHandler::invoke_output`. See [Keep raw blocks and send images](docs/how-to/embed-orno-core.md#keep-raw-blocks-and-send-images). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
@@ -49,13 +48,12 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - A call to an unknown agent or command name lists the declared ones. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - LLM retries honor `retry-after`, in seconds or as an HTTP date, capped by `retry.max_delay_ms`. See [LLM retries](docs/reference/errors.md#llm-retries). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - Docs: the capability probe, JSON Schema handling and the `tool_choice` rationale. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `no-default-features` CI job: checks, lints and tests `orno-core` with no default features, and checks each feature on its own. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 
 ### Changes
 
-- A failing `on_event` callback is logged and no longer aborts the run, and `on_event_error` (`onEventError` in npm) set to `"raise"` aborts it. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - Completions and the models probe use the named Anthropic API-version constants `ANTHROPIC_API_VERSION` and `ANTHROPIC_MODELS_API_VERSION`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - The default LLM retry budget is 3 requests in total (`retry.max_attempts: 3` counts the first try), and 2.x made up to 4 (1 + 3 retries). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
-- Sandboxed `Bash` binds the agent's `rw` roots writable even when `sandbox.rw` omits them. See [Bubblewrap sandbox](docs/security.md#bubblewrap-sandbox). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - SDK callback results must be plain JSON in both SDKs, and other values (`Date` or `toJSON` objects in npm, `NaN`, cycles) are reported as `tool_reported`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 
 ### Fixes
@@ -80,6 +78,8 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - `schema_version` 10 on `run_started`, `run_finished`, `llm_request_started`, `llm_response_received` and `tool_call_recorded`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - MCP OAuth (`oauth_client_secret`, `oauth_private_key_jwt`) needs the `orno-core` feature `mcp-auth`, and `--no-default-features --features mcp` builds refuse such servers. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - 2.x readers cannot read 3.0 recordings and event streams: the usage fields are renamed, and `run_started.orno_version` and `run_finished.usage` are required. 3.0 still replays 2.x recordings. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- Sandboxed `Bash` binds the agent's `rw` roots writable even when `sandbox.rw` omits them (2.x bound none); to keep a root read-only, declare it `mode: "ro"` in `policy.roots` or list its path under `sandbox.ro`. See [Bubblewrap sandbox](docs/security.md#bubblewrap-sandbox). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- A failing `on_event` callback is logged and no longer aborts the run; set `on_event_error="raise"` (Python) or `onEventError: "raise"` (npm) to abort it as in 2.x. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 
 ## 2.3.0 - 2026-12-07
 
