@@ -2,7 +2,7 @@
 //! goes out as a [`CallbackCall`] through a [`CallbackHub`] and waits for the host's
 //! [`CallbackReply`]; the SDK session carries both over its stdio protocol.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -50,7 +50,15 @@ pub struct CallbackHub {
 struct HubState {
     /// `None` once the hub is closed.
     calls: Option<mpsc::UnboundedSender<CallbackCall>>,
-    pending: HashMap<u64, oneshot::Sender<CallbackReply>>,
+    pending: HashMap<u64, Pending>,
+    /// Agent node ids whose calls were cancelled; their callbacks are refused.
+    cancelled: HashSet<String>,
+}
+
+#[derive(Debug)]
+struct Pending {
+    reply: oneshot::Sender<CallbackReply>,
+    agent_node_id: String,
 }
 
 impl CallbackHub {
@@ -63,6 +71,7 @@ impl CallbackHub {
             state: Mutex::new(HubState {
                 calls: Some(calls),
                 pending: HashMap::new(),
+                cancelled: HashSet::new(),
             }),
         };
         (Arc::new(hub), receiver)
@@ -75,7 +84,7 @@ impl CallbackHub {
             debug!(callback.id = id, "ignoring a reply to no pending callback");
             return;
         };
-        if waiting.send(reply).is_err() {
+        if waiting.reply.send(reply).is_err() {
             debug!(callback.id = id, "the callback caller stopped waiting");
         }
     }
@@ -94,18 +103,52 @@ impl CallbackHub {
         }
     }
 
-    /// Registers `call` and sends it; `None` when the hub is closed.
+    /// The agent call `agent_node_id` was cancelled: its pending calls are dropped, so their
+    /// waiters see the host gone, and its later calls are refused.
+    pub fn cancel_node(&self, agent_node_id: &str) {
+        let mut state = self.lock();
+        state.cancelled.insert(agent_node_id.to_string());
+        let before = state.pending.len();
+        state
+            .pending
+            .retain(|_, pending| pending.agent_node_id != agent_node_id);
+        debug!(
+            node.id = %agent_node_id,
+            dropped = before - state.pending.len(),
+            "callback calls of a cancelled agent call dropped"
+        );
+    }
+
+    /// Whether the call `id` still waits for the host's reply.
+    #[must_use]
+    pub fn is_pending(&self, id: u64) -> bool {
+        self.lock().pending.contains_key(&id)
+    }
+
+    /// Registers `call` and sends it; `None` when the hub is closed or the call's agent
+    /// call was cancelled.
     fn send(&self, mut call: CallbackCall) -> Option<(u64, oneshot::Receiver<CallbackReply>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         call.id = id;
         let (reply, waiting) = oneshot::channel();
         let mut state = self.lock();
+        if state.cancelled.contains(&call.agent_node_id) {
+            debug!(node.id = %call.agent_node_id, "callback of a cancelled agent call refused");
+            return None;
+        }
+        let agent_node_id = call.agent_node_id.clone();
         let calls = state.calls.as_ref()?;
         if calls.send(call).is_err() {
             state.calls = None;
             return None;
         }
-        state.pending.insert(id, reply);
+        state.pending.insert(
+            id,
+            Pending {
+                reply,
+                agent_node_id,
+            },
+        );
         Some((id, waiting))
     }
 
@@ -567,6 +610,84 @@ mod tests {
             "{result:?}"
         );
         assert!(rx.try_recv().is_err(), "no call reaches the host");
+    }
+
+    fn call_from(node: &str) -> CallbackCall {
+        CallbackCall {
+            id: 0,
+            tool: "lookup".to_string(),
+            args: json!({ "q": "ada" }),
+            agent_node_id: node.to_string(),
+        }
+    }
+
+    #[test]
+    fn cancel_node_drops_a_queued_call_of_that_node() {
+        let (hub, mut rx) = CallbackHub::new();
+        let (id, mut waiting) = hub.send(call_from("helper#1")).expect("an open hub");
+
+        hub.cancel_node("helper#1");
+
+        assert!(!hub.is_pending(id), "the cancelled call is still pending");
+        assert!(
+            matches!(
+                waiting.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ),
+            "the waiter must see its reply sender dropped"
+        );
+        // Still queued for the bridge, which must now skip it.
+        assert_eq!(rx.try_recv().expect("the call was queued").id, id);
+    }
+
+    #[test]
+    fn cancel_node_refuses_later_calls_of_that_node() {
+        let (hub, mut rx) = CallbackHub::new();
+        hub.cancel_node("helper#1");
+
+        assert!(hub.send(call_from("helper#1")).is_none());
+        assert!(rx.try_recv().is_err(), "a refused call reached the host");
+    }
+
+    #[test]
+    fn cancel_node_leaves_other_nodes_calls_pending_and_callable() {
+        let (hub, _rx) = CallbackHub::new();
+        let (_, _cancelled) = hub.send(call_from("helper#1")).expect("an open hub");
+        let (other, _other_waiting) = hub.send(call_from("helper#2")).expect("an open hub");
+
+        hub.cancel_node("helper#1");
+
+        assert!(hub.is_pending(other), "another node's call was dropped");
+        assert!(
+            hub.send(call_from("helper#2")).is_some(),
+            "another node's later call was refused"
+        );
+    }
+
+    #[test]
+    fn a_reply_to_a_call_dropped_by_cancel_node_is_ignored() {
+        let (hub, _rx) = CallbackHub::new();
+        let (dropped, _waiting) = hub.send(call_from("helper#1")).expect("an open hub");
+        let (other, mut other_waiting) = hub.send(call_from("helper#2")).expect("an open hub");
+        hub.cancel_node("helper#1");
+
+        hub.resolve(
+            dropped,
+            CallbackReply {
+                ok: true,
+                content: json!("late"),
+            },
+        );
+
+        assert!(!hub.is_pending(dropped));
+        assert!(
+            hub.is_pending(other),
+            "the stray reply disturbed another call"
+        );
+        assert!(
+            other_waiting.try_recv().is_err(),
+            "the stray reply went elsewhere"
+        );
     }
 
     #[test]

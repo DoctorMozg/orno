@@ -583,6 +583,7 @@ impl CallEnv {
                     });
                 },
             };
+        request.controls = call.controls.clone();
         match self.workspace_of(call).await {
             Ok(Some(dir)) => request.bind_workspace(&dir),
             Ok(None) => {},

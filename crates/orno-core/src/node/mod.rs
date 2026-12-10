@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::agent::BudgetScope;
+use crate::agent::{BudgetScope, CancelSignal};
 use crate::error::{NodeError, PipelineError};
 use crate::llm::{Effort, EndpointOverride, OrnoChatMessage};
 use crate::pipeline::schema::{AgentConfig, AgentPolicy, Price, Root};
@@ -90,6 +90,18 @@ pub struct AgentNodeRequest {
     /// request hashes and tapes do not change.
     #[serde(skip)]
     pub workspace: Option<PathBuf>,
+    /// The caller's controls over this call. Runtime-only, so request hashes and tapes
+    /// do not change.
+    #[serde(skip)]
+    pub controls: CallControls,
+}
+
+/// What the caller of one agent call can do to it while it runs. Only SDK and embedder
+/// calls set these; a JS script call runs with the defaults.
+#[derive(Debug, Clone, Default)]
+pub struct CallControls {
+    /// Ends the call as `cancelled` when fired.
+    pub cancel: Option<CancelSignal>,
 }
 
 impl AgentNodeRequest {
@@ -120,6 +132,7 @@ impl AgentNodeRequest {
             parent_budget,
             deadline: None,
             workspace: None,
+            controls: CallControls::default(),
         })
     }
 

@@ -17,6 +17,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::error::ScriptError;
 use crate::events::CallMetadata;
+use crate::node::CallControls;
 
 use super::Request;
 
@@ -61,6 +62,7 @@ pub struct HostCall {
     /// Phase and label for events, separate from the request payload.
     pub metadata: CallMetadata,
     pub(crate) agent_input: Option<AgentInput>,
+    pub(crate) controls: CallControls,
     reply: Replier,
 }
 
@@ -126,8 +128,17 @@ impl HostCall {
             payload: request.payload,
             metadata: request.metadata,
             agent_input,
+            controls: CallControls::default(),
             reply,
         }
+    }
+
+    /// The same call with the caller's `controls`, such as a cancel signal; only an
+    /// agent call honors them.
+    #[must_use]
+    pub fn with_controls(mut self, controls: CallControls) -> Self {
+        self.controls = controls;
+        self
     }
 
     pub(crate) const IDENTITY_REFUSAL_PREFIX: &str = "privacy-refusal:";

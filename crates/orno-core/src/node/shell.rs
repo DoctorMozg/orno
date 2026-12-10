@@ -488,6 +488,7 @@ mod tests {
             parent_budget: None,
             deadline: None,
             workspace: None,
+            controls: crate::node::CallControls::default(),
         }));
 
         let err = exec
