@@ -373,9 +373,18 @@ class UserMessage(TypedDict):
     images: NotRequired[list[ImagePart]]
 
 
+class RawBlock(TypedDict):
+    """A provider block orno does not model, sent back only to the same provider."""
+
+    provider: str
+    model: str
+    data: JsonValue
+
+
 class AssistantMessage(TypedDict):
     role: Literal["assistant"]
     content: str
+    raw: NotRequired[list[RawBlock]]
 
 
 class ChatToolCall(TypedDict):
@@ -390,6 +399,7 @@ class ToolCallsMessage(TypedDict):
     role: Literal["tool_calls"]
     calls: list[ChatToolCall]
     reasoning: NotRequired[list[JsonValue]]
+    raw: NotRequired[list[RawBlock]]
 
 
 class ToolResultMessage(TypedDict):
