@@ -754,6 +754,34 @@ async fn rmcp_client_timeout_off_startup_setter_wins_over_the_config() {
 }
 
 #[tokio::test]
+async fn rmcp_client_timeout_sub_second_startup_reports_whole_second() {
+    if !tool_available("python3") {
+        eprintln!("skipping mcp_fake: python3 not available");
+        return;
+    }
+    let mut client = RmcpClient::new_stdio("fake".to_string(), &slow_start_config("1.5", 30), None)
+        .expect("client builds")
+        .with_startup_timeout(Some(Duration::from_millis(500)))
+        .expect("a sub-second startup timeout is accepted");
+
+    let err = client
+        .initialize()
+        .await
+        .expect_err("a 1.5s initialize reply overruns the 500ms limit");
+
+    assert!(
+        matches!(&err, McpError::HandshakeFailed { server, .. } if server == "fake"),
+        "{err:?}"
+    );
+    // Rounded up, so a sub-second limit never reads as `0s`.
+    assert_eq!(
+        startup_limit(&err),
+        Some((1, "startup_timeout_secs")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
 async fn rmcp_client_timeout_off_startup_none_lets_a_slow_server_start() {
     if !tool_available("python3") {
         eprintln!("skipping mcp_fake: python3 not available");

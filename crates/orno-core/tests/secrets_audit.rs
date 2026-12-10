@@ -1,4 +1,4 @@
-//! O9: no value of the transport's secrets map reaches `tracing` spans or
+//! No value of the transport's secrets map reaches `tracing` spans or
 //! events, or the text of an `LlmError` / `AgentError`, on the complete and
 //! stream paths. Public API only, as an embedder would drive it.
 
@@ -309,6 +309,35 @@ async fn transport_keeps_secrets_out_of_traces_and_errors(
     if let Err(err) = &outcome {
         assert_error_clean(err);
     }
+}
+
+// genai quotes a 2xx stream body that is not SSE in its error text.
+#[tokio::test]
+async fn stream_non_sse_reply_keeps_secrets_out_of_traces_and_errors() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        ResponseTemplate::new(200).set_body_json(echoed_error("invalid_request_error")),
+    )
+    .await;
+
+    let (outcome, capture) = captured(call(CallPath::Stream, request(&server))).await;
+
+    let err = outcome.expect_err("a JSON body is not an event stream");
+    assert!(matches!(err, LlmError::Transport(_)), "{err:?}");
+    let mut chain = err.to_string();
+    let mut source = std::error::Error::source(&err);
+    while let Some(cause) = source {
+        write!(chain, "\n{cause}").unwrap();
+        source = cause.source();
+    }
+    assert!(
+        chain.contains("server-sent events"),
+        "the error does not come from the non-SSE body: {chain}"
+    );
+    assert_secrets_were_sent(&server).await;
+    assert_trace_clean(&capture);
+    assert_error_clean(&err);
 }
 
 #[rstest]

@@ -412,7 +412,7 @@ impl McpClient for RmcpClient {
                         server: self.server.clone(),
                         source: Box::new(McpStartupTimeout {
                             server: self.server.clone(),
-                            limit_secs: limit.as_secs(),
+                            limit_secs: whole_secs_rounded_up(limit),
                             limit: "startup_timeout_secs",
                         }),
                     }
