@@ -263,14 +263,18 @@ fn assert_trace_clean(capture: &str) {
 }
 
 /// Display and Debug of the error and of every error in its `source()` chain.
-fn assert_error_clean(err: &(dyn std::error::Error + 'static)) {
+fn error_chain_text(err: &(dyn std::error::Error + 'static)) -> String {
     let mut text = format!("{err}\n{err:?}");
     let mut source = err.source();
     while let Some(cause) = source {
         write!(text, "\n{cause}\n{cause:?}").unwrap();
         source = cause.source();
     }
-    assert_no_secret(&text, "the error text");
+    text
+}
+
+fn assert_error_clean(err: &(dyn std::error::Error + 'static)) {
+    assert_no_secret(&error_chain_text(err), "the error text");
 }
 
 /// The secrets were really in play: the mock saw both on the wire.
@@ -325,19 +329,67 @@ async fn stream_non_sse_reply_keeps_secrets_out_of_traces_and_errors() {
 
     let err = outcome.expect_err("a JSON body is not an event stream");
     assert!(matches!(err, LlmError::Transport(_)), "{err:?}");
-    let mut chain = err.to_string();
-    let mut source = std::error::Error::source(&err);
-    while let Some(cause) = source {
-        write!(chain, "\n{cause}").unwrap();
-        source = cause.source();
-    }
+    assert_names_the_non_sse_reply(&error_chain_text(&err));
+    assert_secrets_were_sent(&server).await;
+    assert_trace_clean(&capture);
+    assert_error_clean(&err);
+}
+
+/// genai keeps this much of a non-SSE body before orno sees it.
+const NOT_SSE_BODY_CAP: usize = 4096;
+/// Bytes of the key sentinel that land before genai's cut: more than half of it.
+const SENTINEL_BYTES_BEFORE_THE_CUT: usize = 30;
+
+/// One line with no SSE field, so genai keeps it verbatim up to its cap,
+/// with the key sentinel crossing that cap.
+fn non_sse_body_straddling_genai_cap() -> String {
+    let head = r#"{"type":"error","message":""#;
+    let start = NOT_SSE_BODY_CAP - SENTINEL_BYTES_BEFORE_THE_CUT;
+    let mut body = String::from(head);
+    body.push_str(&"x".repeat(start - head.len()));
+    body.push_str(KEY_SENTINEL);
+    body.push_str(&"y".repeat(300));
+    body.push_str(r#""}"#);
+    assert_eq!(body.find(KEY_SENTINEL), Some(start));
+    assert!(SENTINEL_BYTES_BEFORE_THE_CUT > KEY_SENTINEL.len() / 2);
+    assert!(start + KEY_SENTINEL.len() > NOT_SSE_BODY_CAP);
+    assert!(!body.contains('\n'));
+    body
+}
+
+/// The error says the stream was not SSE and names the reply's status and content type.
+fn assert_names_the_non_sse_reply(chain: &str) {
     assert!(
         chain.contains("server-sent events"),
         "the error does not come from the non-SSE body: {chain}"
     );
+    assert!(chain.contains("200"), "the status is not named: {chain}");
+    assert!(
+        chain.contains("application/json"),
+        "the content type is not named: {chain}"
+    );
+}
+
+// genai cuts the body before orno can redact it, so a key across the cut
+// survives as a fragment no redactor can match.
+#[tokio::test]
+async fn stream_non_sse_reply_with_a_key_across_genai_cap_drops_the_body() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        ResponseTemplate::new(200)
+            .set_body_raw(non_sse_body_straddling_genai_cap(), "application/json"),
+    )
+    .await;
+
+    let (outcome, capture) = captured(call(CallPath::Stream, request(&server))).await;
+
+    let err = outcome.expect_err("a JSON body is not an event stream");
+    assert!(matches!(err, LlmError::Transport(_)), "{err:?}");
     assert_secrets_were_sent(&server).await;
     assert_trace_clean(&capture);
     assert_error_clean(&err);
+    assert_names_the_non_sse_reply(&error_chain_text(&err));
 }
 
 #[rstest]
