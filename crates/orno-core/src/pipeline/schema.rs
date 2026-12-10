@@ -278,7 +278,25 @@ pub struct AgentPolicy {
     pub allowed_domains: Vec<String>,
     #[serde(default)]
     pub blocked_domains: Vec<String>,
-    pub on_parse_error: OnParseError,
+    /// Malformed tool-argument payloads fed back to the model before the
+    /// next one fails the call with `ParseFailed`. Counted per agent loop.
+    #[serde(default)]
+    pub max_parse_retries: u8,
+    /// What a handler-raised denial (a path outside `roots`, a blocked
+    /// address) does. Config-level denials the model cannot fix always fail.
+    #[serde(default)]
+    pub on_tool_denied: DenialRecovery,
+    /// What a call to a tool missing from `allowed_tools` does.
+    #[serde(default)]
+    pub on_unknown_tool: DenialRecovery,
+    /// Corrective turns an `output_schema` agent gets for an invalid or
+    /// missing `Respond` before the call fails with `OutputSchemaViolation`.
+    /// `None` means [`DEFAULT_OUTPUT_CORRECTIONS`]; needs an `output_schema`.
+    #[serde(default)]
+    pub max_output_corrections: Option<u8>,
+    /// What happens when the last iteration is reached without an answer.
+    #[serde(default)]
+    pub on_iteration_limit: OnIterationLimit,
     /// Filesystem roots the `Read` / `Write` / `Edit` / `Grep` / `Glob`
     /// builtins are jailed to. When the agent's `allowed_tools` list
     /// contains any of those names, this list must be non-empty —
@@ -504,17 +522,36 @@ impl Default for RetryPolicy {
     }
 }
 
-/// What the loop does when the model returns malformed JSON for a
-/// tool-call argument payload.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+/// Corrective turns an `output_schema` agent gets when the policy sets none.
+pub const DEFAULT_OUTPUT_CORRECTIONS: u8 = 2;
+
+/// Upper bound on `max_parse_retries` and `max_output_corrections`.
+pub const MAX_RECOVERY_RETRIES: u8 = 10;
+
+/// Whether a refused tool call ends the agent call or goes back to the model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
-pub enum OnParseError {
-    /// Terminate the node with `AgentError::ParseFailed`.
+pub enum DenialRecovery {
+    /// End the call with a `tool_denied` failure.
+    #[default]
     Fail,
-    /// Feed the parse error back as a tool-result message and loop once
-    /// more. Further parse errors terminate.
-    RetryOnce,
+    /// Return the denial as the tool result and keep looping. The call is
+    /// still charged, so `max_tool_calls` bounds repeated denials.
+    Feedback,
+}
+
+/// What the loop does when it reaches `max_iterations`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum OnIterationLimit {
+    /// Fail with `IterationLimitExceeded` if the last turn still calls tools.
+    #[default]
+    Fail,
+    /// Warn the model in the tool result before its last turn to answer
+    /// with what it has. A tool call on the last turn still fails.
+    WrapUp,
 }
 
 /// What the loop does with the turns it removes to keep the history
@@ -810,7 +847,7 @@ mod credential_debug_tests {
             "policy": {
                 "max_iterations": 1, "max_total_tokens": 1, "max_tool_calls": 0,
                 "max_subagent_depth": 0, "allow_mutations": false, "allow_network": false,
-                "on_parse_error": "fail"
+                "max_parse_retries": 0
             }
         }))
         .expect("minimal agent parses");
@@ -868,7 +905,7 @@ mod unknown_field_tests {
             "policy": {
                 "max_iterations": 1, "max_total_tokens": 1, "max_tool_calls": 0,
                 "max_subagent_depth": 0, "allow_mutations": false, "allow_network": false,
-                "on_parse_error": "fail"
+                "max_parse_retries": 0
             }
         });
         agent[extra.0] = extra.1;

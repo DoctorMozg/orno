@@ -29,7 +29,7 @@ const policy = {
   allow_mutations: true,
   allow_network: false,
   roots: ["."], // a worktree replaces this root for each call
-  on_parse_error: "retry_once",
+  max_parse_retries: 1,
 };
 
 export function plan() {

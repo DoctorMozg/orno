@@ -43,7 +43,6 @@ export function plan() {
           // Neither server declares `effect`, so both keep the default, mutations_and_network.
           allow_mutations: true,
           allow_network: true,
-          on_parse_error: "fail",
         },
       },
     },

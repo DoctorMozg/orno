@@ -11,7 +11,7 @@ use crate::events::{Event, ToolDenialCode};
 use crate::llm::{ImagePart, OrnoChatToolCall};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
-use crate::pipeline::{AgentPolicy, OnParseError};
+use crate::pipeline::{AgentPolicy, DenialRecovery};
 use crate::tool::mcp_handler::{check_json_cap, check_rendered_json};
 use crate::tool::net_guard::{DomainRules, DomainVerdict, is_blocked_ip, literal_ip};
 use crate::tool::{
@@ -88,7 +88,7 @@ pub(super) struct ToolFeedback {
     pub(super) content: String,
     /// Only a handler's own output carries images; loop-written feedback has none.
     pub(super) images: Vec<ImagePart>,
-    /// Set when the policy gate refused the call and `content` is its denial.
+    /// Set when the call was refused and `content` is the denial fed back.
     pub(super) denial: Option<ToolDenialCode>,
 }
 
@@ -587,7 +587,7 @@ impl LoopAgent {
             return Ok((self.deny(&inv, name, code, reason).await.into(), Some(code)));
         }
 
-        let (run_id, node_id) = (inv.run_id, inv.node_id);
+        let ids = (inv.run_id, inv.node_id);
         let output = match call
             .handler
             .invoke_output(inv, args.clone(), call.model_cap)
@@ -601,20 +601,8 @@ impl LoopAgent {
                 self.recoverable_feedback(call, &err).map(ToolOutput::from)
             },
             Err(ToolError::Denied { code, reason }) => {
-                let reason = self.safe_diagnostic(call.middleware, &reason);
-                self.record_denial(Denial {
-                    run_id,
-                    node_id,
-                    declared: name,
-                    reason: &reason,
-                    code,
-                    terminal: true,
-                })
-                .await;
-                Err(AgentError::Tool {
-                    name: name.to_owned(),
-                    source: ToolError::Denied { code, reason },
-                })
+                let denied = self.handler_denial(call, ids, code, &reason).await?;
+                return Ok((denied.into(), Some(code)));
             },
             Err(source) => Err(AgentError::Tool {
                 name: call.tool_call.fn_name.clone(),
@@ -624,13 +612,44 @@ impl LoopAgent {
         output.map(|output| (output, None))
     }
 
-    /// The first invalid argument set can be fed back as a paired result.
-    /// A later invalid call terminates once the configured allowance is spent.
+    /// A denial the handler raised. It ends the call unless `on_tool_denied`
+    /// is `feedback` and the model can fix it by changing its request.
+    async fn handler_denial(
+        &self,
+        call: &ToolCall<'_>,
+        (run_id, node_id): (&str, &str),
+        code: ToolDenialCode,
+        reason: &str,
+    ) -> Result<String, AgentError> {
+        let name = call.handler.name();
+        let reason = self.safe_diagnostic(call.middleware, reason);
+        let fed_back =
+            call.policy.on_tool_denied == DenialRecovery::Feedback && code.model_can_fix();
+        self.record_denial(Denial {
+            run_id,
+            node_id,
+            declared: name,
+            reason: &reason,
+            code,
+            terminal: !fed_back,
+        })
+        .await;
+        if fed_back {
+            return Ok(format!("denied: tool `{name}` blocked by {reason}"));
+        }
+        Err(AgentError::Tool {
+            name: name.to_owned(),
+            source: ToolError::Denied { code, reason },
+        })
+    }
+
+    /// Invalid argument sets are fed back as paired results until
+    /// `max_parse_retries` is spent; the next one terminates.
     pub(super) async fn invoke_with_parse_retry(
         &self,
         call: &ToolCall<'_>,
         inv: ToolInvocation<'_>,
-        parse_retry_spent: &mut bool,
+        parse_retries_used: &mut u8,
     ) -> Result<ToolFeedback, AgentError> {
         let mut recorded = call.tool_call.clone();
         let args = &mut recorded.fn_arguments;
@@ -646,12 +665,10 @@ impl LoopAgent {
                 } else {
                     safe
                 };
-                if !matches!(call.policy.on_parse_error, OnParseError::RetryOnce)
-                    || *parse_retry_spent
-                {
+                if *parse_retries_used >= call.policy.max_parse_retries {
                     return Err(AgentError::ParseFailed { tool: name, error });
                 }
-                *parse_retry_spent = true;
+                *parse_retries_used += 1;
                 self.protect_denied_arguments(call.middleware, args);
                 (
                     ToolOutput::from(format!("tool args invalid: {error}")),

@@ -1,0 +1,67 @@
+/* Shared frame of the orno README animations: SGON paper plate, 960x540, drawn by render(t). */
+html, body { margin: 0; }
+*, *::before, *::after { box-sizing: border-box; }
+body {
+  position: relative;
+  inline-size: 960px;
+  block-size: 540px;
+  overflow: hidden;
+  padding: 28px 40px;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-body);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+.bar { display: flex; align-items: center; justify-content: space-between; block-size: 32px; }
+
+/* Product lockup: the hexagon O (three Morse dashes around a gold core), then the name in Archivo 700. */
+.lockup { display: inline-flex; align-items: center; gap: 10px; line-height: 1; color: var(--ink); }
+.lockup .mark svg { display: block; block-size: var(--mark, 28px); inline-size: auto; }
+.lockup b { font-family: var(--font-display); font-weight: 700; font-size: 24px; letter-spacing: -0.02em; line-height: 0.8; }
+.lockup .label { margin-inline-start: 4px; }
+
+.label {
+  font-family: var(--font-display); font-weight: 600; font-size: 12px; line-height: 16px;
+  letter-spacing: 0.08em; text-transform: uppercase; font-variation-settings: "wdth" 88; color: var(--ink-dim);
+}
+.pin { display: inline-flex; align-items: center; gap: 8px; }
+.pin::before { content: ""; inline-size: 7px; block-size: 7px; background: var(--pin, var(--ink)); flex: none; }
+.pin--signal { --pin: var(--signal); }
+.pin--read { --pin: var(--read); }
+.pin--ok { --pin: var(--ok); }
+.pin--danger { --pin: var(--danger); }
+.pin--idle { --pin: var(--idle); }
+
+.stage { position: absolute; inset-inline: 40px; inset-block-start: 84px; block-size: 372px; }
+.stage > .tick { position: absolute; inline-size: 14px; block-size: 14px; border: 0 solid var(--ink); }
+.tick.tl { inset-block-start: -8px; inset-inline-start: -16px; border-block-start-width: 1px; border-inline-start-width: 1px; }
+.tick.tr { inset-block-start: -8px; inset-inline-end: -16px; border-block-start-width: 1px; border-inline-end-width: 1px; }
+.tick.bl { inset-block-end: -8px; inset-inline-start: -16px; border-block-end-width: 1px; border-inline-start-width: 1px; }
+.tick.br { inset-block-end: -8px; inset-inline-end: -16px; border-block-end-width: 1px; border-inline-end-width: 1px; }
+
+.caption {
+  position: absolute; inset-inline: 40px; inset-block-end: 28px; margin: 0;
+  font-family: var(--font-body); font-weight: 500; font-size: 20px; line-height: 28px; color: var(--ink);
+}
+
+.abs { position: absolute; }
+.code { font-family: var(--font-code); font-size: 14px; line-height: 20px; }
+.dim { color: var(--ink-dim); }
+.soft { color: var(--ink-soft); }
+.ok-text { color: var(--ok); }
+.danger-text { color: var(--danger); }
+.read-text { color: var(--read-text); }
+
+/* Ledger: peers read down a column under a 2px ink head rule. */
+.ledger { border-block-start: 2px solid var(--ink); }
+.ledger .row { display: flex; align-items: center; gap: 12px; padding-inline: 12px; border-block-end: 1px solid var(--rule); background: var(--surface); }
+.ledger .row.is-turn { background: var(--signal-tint); }
+.ledger .row .end { margin-inline-start: auto; }
+
+.panel { background: var(--surface); border: 1px solid var(--rule); border-radius: var(--r-print); }
+.panel__head { display: flex; align-items: center; justify-content: space-between; block-size: 32px; padding-inline: 12px; border-block-end: 1px solid var(--rule); }
+
+svg.wires { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
+svg.wires path, svg.wires line { fill: none; stroke-width: 2; }

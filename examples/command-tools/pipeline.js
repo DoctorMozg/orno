@@ -34,7 +34,7 @@ export function plan() {
           max_subagent_depth: 0,
           allow_mutations: false,
           allow_network: false,
-          on_parse_error: "retry_once",
+          max_parse_retries: 1,
         },
       },
     },

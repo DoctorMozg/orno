@@ -381,7 +381,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::events::{InMemorySink, Redactor};
-    use crate::pipeline::{AgentPolicy, OnHistoryOverflow, OnParseError};
+    use crate::pipeline::{AgentPolicy, OnHistoryOverflow};
 
     fn test_policy() -> AgentPolicy {
         AgentPolicy {
@@ -397,7 +397,11 @@ mod tests {
             allow_context_writes: false,
             allowed_domains: Vec::new(),
             blocked_domains: Vec::new(),
-            on_parse_error: OnParseError::Fail,
+            max_parse_retries: 0,
+            on_tool_denied: Default::default(),
+            on_unknown_tool: Default::default(),
+            max_output_corrections: None,
+            on_iteration_limit: Default::default(),
             roots: Vec::new(),
             search: Default::default(),
             bash_env: Default::default(),

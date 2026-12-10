@@ -44,7 +44,6 @@ export function plan() {
           max_iterations: 4, max_total_tokens: 12000, max_tool_calls: 4,
           max_subagent_depth: 0, allow_mutations: false, allow_network: false,
           roots: ["."],
-          on_parse_error: "fail",
         },
       },
       literal: {
@@ -55,7 +54,6 @@ export function plan() {
         policy: {
           max_iterations: 4, max_total_tokens: 12000, max_tool_calls: 4,
           max_subagent_depth: 0, allow_mutations: true, allow_network: true,
-          on_parse_error: "fail",
         },
       },
     },

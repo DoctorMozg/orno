@@ -304,7 +304,7 @@ mod tests {
                 "max_subagent_depth": 0,
                 "allow_mutations": false,
                 "allow_network": false,
-                "on_parse_error": "fail",
+                "max_parse_retries": 0,
             },
         }))
         .expect("a minimal agent config deserializes");

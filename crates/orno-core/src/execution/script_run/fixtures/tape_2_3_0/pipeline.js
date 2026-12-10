@@ -1,5 +1,5 @@
-// Recorded with orno 2.3.0 (6a741cd) to pin that 3.0.0 still replays tapes
-// whose usage uses the old `prompt_tokens` / `completion_tokens` names.
+// Recorded with orno 2.3.0 (6a741cd), then migrated to `max_parse_retries`, to
+// pin that 3.0.0 does not replay recordings made before it.
 export function plan() {
   return {
     budget: { max_agent_calls: 2, max_cmd_calls: 1, timeout_secs: 30 },
@@ -17,7 +17,7 @@ export function plan() {
           max_subagent_depth: 0,
           allow_mutations: false,
           allow_network: false,
-          on_parse_error: "fail",
+          max_parse_retries: 0,
         },
       },
     },

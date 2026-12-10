@@ -96,7 +96,7 @@ const middlewarePlan = () => ({
       middleware: { command_filter: false },
       policy: {
         max_iterations: 2, max_total_tokens: 4096, max_tool_calls: 2,
-        max_subagent_depth: 0, allow_mutations: false, allow_network: false, on_parse_error: "fail",
+        max_subagent_depth: 0, allow_mutations: false, allow_network: false,
       },
     },
   },

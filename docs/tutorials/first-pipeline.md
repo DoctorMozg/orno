@@ -31,7 +31,6 @@ export function plan() {
           max_subagent_depth: 0,
           allow_mutations: false,
           allow_network: false,
-          on_parse_error: "fail",
         },
       },
     },
@@ -68,7 +67,6 @@ The `policy` block is required on every agent. It holds the strictness dimension
 | `max_tool_calls: 0`               | Zero tool calls. The agent can answer but cannot invoke anything.                            |
 | `max_subagent_depth: 0`           | No subagents. This agent cannot delegate.                                                    |
 | `allow_mutations`, `allow_network`| Both `false`. Even if a tool were listed, it couldn't change anything or reach the network.  |
-| `on_parse_error: "fail"`          | Malformed tool arguments end the call. The other choice is `"retry_once"`.                   |
 
 Every field is documented in [Pipeline JS](../reference/pipeline-js.md#plan).
 

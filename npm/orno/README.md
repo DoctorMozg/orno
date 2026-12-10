@@ -256,7 +256,7 @@ try {
             max_subagent_depth: 0,
             allow_network: false,
             allow_mutations: false,
-            on_parse_error: "fail",
+            max_parse_retries: 0,
           },
         },
       },

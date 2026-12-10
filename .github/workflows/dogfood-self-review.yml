@@ -1,8 +1,7 @@
 name: dogfood-self-review
 
 # Runs the orno `examples/branch-review` pipeline against every internal pull
-# request — orno reviewing its own diffs with six lenses, a blind wave on three
-# model families and a design-question round.
+# request with six lenses, a blind wave, and a design-question round.
 #
 # Trust model — read before changing anything in this file.
 # --------------------------------------------------------
@@ -20,12 +19,14 @@ name: dogfood-self-review
 #   4. Every agent is read-only: lenses and question agents can Read, Grep and
 #      Glob inside the PR-head checkout, blind reviewers get no tools at all.
 #      Mutations and network are denied at the policy level.
-#   5. `OPENROUTER_API_KEY` is delivered via `--secrets-file` so the value
-#      lives only inside orno's secret store, gets redacted from every
-#      event, and never reaches a tool's environment. `GH_TOKEN` never enters
-#      orno: a separate step posts the saved report with `gh`.
+#   5. Provider keys go into orno through `--secrets-file`. The runner temp
+#      directory is outside the reviewed checkout. A separate step uses
+#      `GH_TOKEN` to post the report.
 #   6. The PR description reaches the pipeline as a file written from an env
 #      var, never interpolated into a shell line.
+#   7. The diff, changed-file text, and PR description can reach
+#      openrouter.ai or api.anthropic.com, according to the selected mode.
+#      Blind reviewers receive only the diff.
 
 on:
   pull_request:
@@ -38,7 +39,7 @@ jobs:
   self-review:
     name: self-review
     # Skip fork PRs: secrets are not exposed to forked-pull-request runs,
-    # so the OpenRouter key would be empty and the run would fail anyway.
+    # so the provider keys would be empty and the run would fail anyway.
     # The explicit guard short-circuits to `Skipped` instead of `Failed`.
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
@@ -52,12 +53,14 @@ jobs:
         with:
           ref: master
           path: trusted-master
+          persist-credentials: false
 
       - name: Checkout PR head (under review)
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
           path: pr-head
+          persist-credentials: false
 
       - name: Detect bootstrap (pipeline not yet on master)
         # The trust model fetches the pipeline from trusted-master so a
@@ -94,17 +97,52 @@ jobs:
           fi
 
       - name: Write secrets and description files
+        id: setup
         if: steps.bootstrap.outputs.skip != 'true' && steps.empty.outputs.skip != 'true'
         env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
+          set +x
           set -euo pipefail
           # umask 077 ensures the files are created with mode 600 — the
           # secrets file is process-private to orno on this runner.
           umask 077
-          printf 'OPENROUTER_API_KEY=%s\n' "$OPENROUTER_API_KEY" \
-            > "${RUNNER_TEMP}/orno-secrets.env"
+          # The trusted checkout must advertise provider routing before it can
+          # receive an Anthropic key. Older master only accepts OpenRouter.
+          if [[ -n "$ANTHROPIC_API_KEY" ]] &&
+            grep -Fxq '// orno-self-review-capability: anthropic-routing-v1' trusted-master/examples/branch-review/pipeline.js; then
+            if [[ -n "$OPENROUTER_API_KEY" ]]; then
+              mode=mixed
+            else
+              mode=anthropic
+            fi
+          elif [[ -n "$OPENROUTER_API_KEY" ]]; then
+            mode=openrouter
+          else
+            echo "::error::Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY for self-review. The legacy pipeline on master requires OPENROUTER_API_KEY."
+            exit 1
+          fi
+          printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
+          echo "Self-review mode: $mode"
+          write_key() {
+            case "$2" in
+              *$'\r'*|*$'\n'*)
+                echo "::error::$1 must contain a single line." >&2
+                return 1
+                ;;
+            esac
+            printf '%s=%s\n' "$1" "$2"
+          }
+          {
+            if [[ "$mode" != openrouter ]]; then
+              write_key ANTHROPIC_API_KEY "$ANTHROPIC_API_KEY"
+            fi
+            if [[ "$mode" != anthropic ]]; then
+              write_key OPENROUTER_API_KEY "$OPENROUTER_API_KEY"
+            fi
+          } > "${RUNNER_TEMP}/orno-secrets.env"
           printf '%s\n' "$PR_BODY" > "${RUNNER_TEMP}/pr-body.md"
 
       - name: Run branch review
@@ -114,19 +152,26 @@ jobs:
         # PR commit would let a malicious PR patch the runtime to bypass
         # bounded-effects enforcement. The pinned tag isolates the supply
         # chain from PR content.
-        uses: DoctorMozg/orno@v2.2.0
+        uses: DoctorMozg/orno@v2.3.0
         env:
           PR_REPO: ${{ github.workspace }}/pr-head
           # Diff base from the event payload, so a re-run after merge still
           # reviews the PR's own change rather than the live master tip.
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_BODY_FILE: ${{ runner.temp }}/pr-body.md
+          REVIEW_MODE: ${{ steps.setup.outputs.mode }}
+          ANTHROPIC_REVIEW_MAX_COST_USD: ${{ vars.ANTHROPIC_REVIEW_MAX_COST_USD || '5' }}
         with:
-          version: v2.2.0
+          version: v2.3.0
           pipeline: trusted-master/examples/branch-review/pipeline.js
           secrets-file: ${{ runner.temp }}/orno-secrets.env
-          # Wave A, Wave B and the questioner start together: 16 calls.
+          # Up to 16 calls start together when OpenRouter covers the blind wave.
           args: --max-parallel 16
+
+      - name: Cleanup secrets file
+        # The remaining steps read the saved report in pr-head.
+        if: always() && steps.bootstrap.outputs.skip != 'true' && steps.empty.outputs.skip != 'true'
+        run: rm -f "${RUNNER_TEMP}/orno-secrets.env" "${RUNNER_TEMP}/pr-body.md"
 
       - name: Post review comment
         if: always() && steps.review.outcome != 'skipped' && hashFiles('pr-head/.orno-branch-review.md') != ''
@@ -166,7 +211,3 @@ jobs:
               exit 1
               ;;
           esac
-
-      - name: Cleanup secrets file
-        if: always() && steps.bootstrap.outputs.skip != 'true' && steps.empty.outputs.skip != 'true'
-        run: rm -f "${RUNNER_TEMP}/orno-secrets.env" "${RUNNER_TEMP}/pr-body.md"

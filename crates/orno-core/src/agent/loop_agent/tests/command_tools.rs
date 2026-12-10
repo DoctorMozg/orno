@@ -26,7 +26,7 @@ use crate::middleware::privacy::{
     BlockReason, Disposition, PiiSettings, PrivacyAction, Recognizer,
 };
 use crate::node::shell::ShellExecutor;
-use crate::pipeline::{AgentConfig, AgentPolicy, CommandSpec, OnParseError, Root};
+use crate::pipeline::{AgentConfig, AgentPolicy, CommandSpec, Root};
 use crate::sandbox::Bwrap;
 use crate::tool::command::command_tool_handlers;
 use crate::tool::subagent::SubagentHandler;
@@ -1051,7 +1051,7 @@ fn fixed_touch_agent(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn args_on_a_fixed_command_end_the_run_under_on_parse_error_fail() {
+async fn args_on_a_fixed_command_end_the_run_without_parse_retries() {
     let dir = tmp();
     let marker = dir.path().join("ran");
     let transport = Arc::new(RecordingScriptedTransport::new(vec![
@@ -1061,7 +1061,7 @@ async fn args_on_a_fixed_command_end_the_run_under_on_parse_error_fail() {
     let (agent, _) = fixed_touch_agent(&marker, transport);
     let mut req = loop_request("cmd.touch");
     req.policy.allow_mutations = true;
-    req.policy.on_parse_error = OnParseError::Fail;
+    req.policy.max_parse_retries = 0;
 
     let err = agent
         .run("run_test", "n", req)
@@ -1079,7 +1079,7 @@ async fn args_on_a_fixed_command_end_the_run_under_on_parse_error_fail() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn args_on_a_fixed_command_are_fed_back_under_retry_once() {
+async fn args_on_a_fixed_command_are_fed_back_within_parse_retries() {
     let dir = tmp();
     let marker = dir.path().join("ran");
     let transport = Arc::new(RecordingScriptedTransport::new(vec![
@@ -1089,7 +1089,7 @@ async fn args_on_a_fixed_command_are_fed_back_under_retry_once() {
     let (agent, _) = fixed_touch_agent(&marker, transport.clone());
     let mut req = loop_request("cmd.touch");
     req.policy.allow_mutations = true;
-    req.policy.on_parse_error = OnParseError::RetryOnce;
+    req.policy.max_parse_retries = 1;
 
     let out = agent
         .run("run_test", "n", req)

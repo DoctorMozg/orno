@@ -31,7 +31,7 @@ fn spec() -> Value {
                 "max_subagent_depth": 0,
                 "allow_mutations": true,
                 "allow_network": false,
-                "on_parse_error": "fail",
+                "max_parse_retries": 0,
                 "roots": ["."],
             },
         } },

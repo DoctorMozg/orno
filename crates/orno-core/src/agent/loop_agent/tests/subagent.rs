@@ -10,7 +10,7 @@ use crate::llm::{
     Effort, LlmRequest, LlmResponse, LlmTransport, OrnoChatToolCall, Usage,
     dummy::ScriptedTransport,
 };
-use crate::pipeline::{AgentConfig, AgentPolicy, OnHistoryOverflow, OnParseError, Root};
+use crate::pipeline::{AgentConfig, AgentPolicy, OnHistoryOverflow, Root};
 use crate::tool::ToolHandler;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -115,7 +115,11 @@ pub(super) fn child_agent_config() -> AgentConfig {
             roots: Vec::new(),
             search: Default::default(),
             bash_env: Default::default(),
-            on_parse_error: OnParseError::Fail,
+            max_parse_retries: 0,
+            on_tool_denied: Default::default(),
+            on_unknown_tool: Default::default(),
+            max_output_corrections: None,
+            on_iteration_limit: Default::default(),
             max_message_history_bytes: None,
             on_history_overflow: OnHistoryOverflow::Truncate,
             unconfined_shell: false,
@@ -765,7 +769,7 @@ async fn child_run_gets_its_own_parse_retry() {
     // run and must still get one of its own.
     let mut child = child_agent_config();
     child.allowed_tools = vec!["AlwaysInvalid".into()];
-    child.policy.on_parse_error = OnParseError::RetryOnce;
+    child.policy.max_parse_retries = 1;
     child.policy.max_iterations = 3;
     child.policy.max_subagent_depth = 0;
 
@@ -785,7 +789,7 @@ async fn child_run_gets_its_own_parse_retry() {
     );
 
     let mut req = request();
-    req.policy.on_parse_error = OnParseError::RetryOnce;
+    req.policy.max_parse_retries = 1;
     req.policy.max_iterations = 5;
     req.policy.max_subagent_depth = 1;
     req.allowed_tools = vec!["AlwaysInvalid".into(), "subagent.child".into()];

@@ -30,7 +30,7 @@ def fake_plan(base_url: str, *, max_agent_calls: int = 1) -> PlanSpec:
                     "max_subagent_depth": 0,
                     "allow_network": False,
                     "allow_mutations": False,
-                    "on_parse_error": "fail",
+                    "max_parse_retries": 0,
                 },
             }
         },

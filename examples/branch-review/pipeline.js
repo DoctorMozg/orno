@@ -1,7 +1,7 @@
 // Branch review: the review-branch skill's waves as an orno pipeline.
 //
 //   Wave A  six context-aware lenses (Read/Grep/Glob, jailed to the checkout)
-//   Wave B  three blind adversarial roles × three model families, diff only
+//   Wave B  three blind roles, diff only
 //   Design  questioner asks blind → answerer replies → questioner grades
 //
 // All three run concurrently. lib/consolidate.js then dedups the findings,
@@ -13,43 +13,47 @@
 //   PR_REPO       absolute path to the checkout under review (HEAD is reviewed)
 //   PR_BASE_SHA   the base; the diff is `PR_BASE_SHA...HEAD`
 //   PR_BODY_FILE  file holding the pull-request description (`/dev/null` for none)
-// Secret: OPENROUTER_API_KEY, found by the transport.
+//   REVIEW_MODE  openrouter, anthropic, or mixed
+//   ANTHROPIC_REVIEW_MAX_COST_USD  run cap for anthropic and mixed
 import { fence } from "orno";
 import { render, system } from "./lib/template.js";
 import * as schemas from "./lib/schemas.js";
 import { BLIND_CORROBORATES, LENSES, consolidate, parseAnchor } from "./lib/consolidate.js";
 import { renderReport } from "./lib/report.js";
 
-export const env = ["PR_REPO", "PR_BASE_SHA", "PR_BODY_FILE"];
-export const secrets = ["OPENROUTER_API_KEY"];
+export const env = ["PR_REPO", "PR_BASE_SHA", "PR_BODY_FILE", "REVIEW_MODE", "ANTHROPIC_REVIEW_MAX_COST_USD"];
+export const secrets = ["ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"];
 
-// Cheap models only. The explorers re-send their history every turn, so they
-// run on the model with the cheapest cached input; the questioner runs on the
-// strongest model under the price cap; the blind wave spans three families so
-// a single model's blind spots don't decide what counts as a blind spot.
-// Prices are OpenRouter list prices in USD per million tokens (input, output)
-// from its models API on 2026-12-07. orno 2.2.0 charges cache reads at the
-// input price, so reported cost errs high.
+// orno-self-review-capability: anthropic-routing-v1
+// Direct Anthropic and OpenRouter list prices on 2026-12-08
+// in USD per million tokens: input, output, and cache reads where set.
 const MODELS = {
-  deepseek: { model: "deepseek/deepseek-v4.1-flash", price: [0.05, 0.48] },
-  glm: { model: "z-ai/glm-5.4", price: [1.4, 4.4] },
-  gemini: { model: "google/gemini-3.8-flash", price: [0.825, 4.125] },
+  deepseek: { provider: "openrouter", model: "deepseek/deepseek-v4.1-flash", price: [0.05, 0.48] },
+  glm: { provider: "openrouter", model: "z-ai/glm-5.4", price: [1.4, 4.4] },
+  gemini: { provider: "openrouter", model: "google/gemini-3.8-flash", price: [0.825, 4.125] },
+  haiku: { provider: "anthropic", model: "claude-haiku-4-5-20251001", price: [1, 5, 0.10] },
+  sonnet: { provider: "anthropic", model: "claude-sonnet-4-6", price: [3, 15, 0.30] },
 };
-const TIERS = { lens: "deepseek", answerer: "deepseek", questioner: "glm" };
-const BLIND_MODELS = ["glm", "gemini", "deepseek"];
+const OPENROUTER_BLIND = ["glm", "gemini", "deepseek"];
+const CLAUDE_TIERS = { lens: "haiku", answerer: "haiku", questioner: "sonnet" };
+const ROUTES = {
+  openrouter: { tiers: { lens: "deepseek", answerer: "deepseek", questioner: "glm" }, blind: OPENROUTER_BLIND },
+  anthropic: { tiers: CLAUDE_TIERS, blind: ["sonnet"] },
+  mixed: { tiers: CLAUDE_TIERS, blind: OPENROUTER_BLIND },
+};
 // Gemini's MEDIUM wrote about 31k reasoning tokens per blind review.
 const BLIND_EFFORT = { gemini: "LOW" };
-// DeepSeek's thinking mode refuses a tool turn without its earlier reasoning.
-// orno sends it back from 2.3.0 on; the dogfood pin is still 2.2.0.
-const EXPLORER_EFFORT = { deepseek: "NONE" };
+// DeepSeek keeps the existing no-thinking setting for repository tool turns.
+// Haiku handles wide exploratory prompts without a thinking-token budget.
+const EXPLORER_EFFORT = "NONE";
 const MAX_QUESTIONS = 8;
 // Agents that explore the repository. The prompts state a smaller budget than
 // the hard cap: models miscount their calls and batch several per turn, and at
 // 30 stated five of six lenses ran into the cap before answering.
 const EXPLORE_TOOL_CALLS = 30;
 const STATED_TOOL_CALLS = 22;
-// Every turn re-sends the whole history and orno 2.2.0 counts cached tokens at
-// full weight, so ~25 turns of a ~130k-token prompt need room for ~3.5M.
+// OpenRouter tiers omit a cache-read price, so cached tokens count at full
+// weight. Claude tiers use the cache-read to input price ratio.
 const EXPLORE_TOKENS = 4000000;
 // Diffs above this are cut so ten agents don't each pay for a huge prompt;
 // the lenses can still Read what the cut leaves out.
@@ -103,21 +107,26 @@ for a; do
   echo
 done`;
 
-function agent(tier, { effort, systemPrompt, schema, tools, policy }) {
-  const { model, price } = MODELS[tier];
+function agent(tier, { effort, systemPrompt, schema, tools, policy, cache = false }) {
+  const { provider, model, price: [input, output, cacheRead] } = MODELS[tier];
   return {
-    provider: "openrouter",
+    provider,
     model,
     effort,
     system: systemPrompt,
     allowed_tools: tools,
     output_schema: schema,
-    price: { input_usd_per_mtok: price[0], output_usd_per_mtok: price[1] },
+    ...(cache && provider === "anthropic" && { middleware: { prompt_cache: {} } }),
+    price: {
+      input_usd_per_mtok: input,
+      output_usd_per_mtok: output,
+      ...(cacheRead !== undefined && { cache_read_usd_per_mtok: cacheRead }),
+    },
     policy: {
       max_subagent_depth: 0,
       allow_mutations: false,
       allow_network: false,
-      on_parse_error: "retry_once",
+      max_parse_retries: 1,
       // A single huge Read result costs again on every later turn.
       max_tool_output_bytes: 65536,
       ...policy,
@@ -129,8 +138,20 @@ const READ_TOOLS = ["Read", "Grep", "Glob"];
 const lensKey = (lens) => `lens_${lens.replace("-", "_")}`;
 const blindKey = (role, tier) => `blind_${role}_${tier}`;
 
+function reviewRoute(mode) {
+  if (!Object.hasOwn(ROUTES, mode)) {
+    throw new Error("Invalid branch review mode. Use openrouter, anthropic, or mixed.");
+  }
+  return ROUTES[mode];
+}
+
 export function plan(ctx) {
-  const { PR_REPO } = ctx.env;
+  const { PR_REPO, REVIEW_MODE, ANTHROPIC_REVIEW_MAX_COST_USD } = ctx.env;
+  const { tiers, blind } = reviewRoute(REVIEW_MODE);
+  const maxCost = REVIEW_MODE === "openrouter" ? 5 : Number(ANTHROPIC_REVIEW_MAX_COST_USD);
+  if (!Number.isFinite(maxCost) || maxCost <= 0) {
+    throw new Error("ANTHROPIC_REVIEW_MAX_COST_USD must be a positive finite number.");
+  }
   const agents = {};
   const explorer = {
     roots: [PR_REPO],
@@ -141,17 +162,18 @@ export function plan(ctx) {
   const exploreVars = { REPO: PR_REPO, MAX_TOOL_CALLS: STATED_TOOL_CALLS };
 
   for (const lens of LENSES) {
-    agents[lensKey(lens)] = agent(TIERS.lens, {
-      effort: EXPLORER_EFFORT[TIERS.lens] ?? "MEDIUM",
+    agents[lensKey(lens)] = agent(tiers.lens, {
+      effort: EXPLORER_EFFORT,
       systemPrompt: system(`prompts/lens/${lens}.md`, "prompts/lens/shared.md", exploreVars),
       schema: schemas.LENS,
       tools: READ_TOOLS,
       policy: explorer,
+      cache: true,
     });
   }
   // Blind reviewers get no tools, so the diff is all they can ever see.
   for (const role of Object.keys(BLIND_CORROBORATES))
-    for (const tier of BLIND_MODELS)
+    for (const tier of blind)
       agents[blindKey(role, tier)] = agent(tier, {
         effort: BLIND_EFFORT[tier] ?? "MEDIUM",
         systemPrompt: render("prompts/blind/shared.md"),
@@ -162,19 +184,21 @@ export function plan(ctx) {
   // Ask and grade share one role and prompt, as in the skill. The grader is a
   // fresh context that only knows its rubric through the grading request.
   const questioner = {
-    effort: EXPLORER_EFFORT[TIERS.questioner] ?? "HIGH",
+    effort: "HIGH",
     systemPrompt: render("prompts/questions/questioner.md", { ...exploreVars, MAX_QUESTIONS }),
     tools: READ_TOOLS,
     policy: explorer,
+    cache: true,
   };
-  agents.questioner = agent(TIERS.questioner, { ...questioner, schema: schemas.QUESTIONS });
-  agents.grader = agent(TIERS.questioner, { ...questioner, schema: schemas.GRADES });
-  agents.answerer = agent(TIERS.answerer, {
-    effort: EXPLORER_EFFORT[TIERS.answerer] ?? "MEDIUM",
+  agents.questioner = agent(tiers.questioner, { ...questioner, schema: schemas.QUESTIONS });
+  agents.grader = agent(tiers.questioner, { ...questioner, schema: schemas.GRADES });
+  agents.answerer = agent(tiers.answerer, {
+    effort: EXPLORER_EFFORT,
     systemPrompt: render("prompts/questions/answerer.md", exploreVars),
     schema: schemas.ANSWERS,
     tools: READ_TOOLS,
     policy: explorer,
+    cache: true,
   });
 
   return {
@@ -182,8 +206,7 @@ export function plan(ctx) {
       max_agent_calls: Object.keys(agents).length,
       max_cmd_calls: 9,
       timeout_secs: 2700,
-      // A review is expected to cost well under $1; the cap stops a runaway loop.
-      max_cost_usd: 5,
+      max_cost_usd: maxCost,
     },
     // Every token-saving control orno ships. Read output is not a recognized
     // command transcript, so command_filter only matters if a lens ever gets
@@ -198,7 +221,7 @@ export function plan(ctx) {
       // think used it all up and came back empty.
       context_budget: { window_tokens: 160000, completion_reserve: 32000 },
       cache_telemetry: {},
-      // Diffs often carry author emails; three providers don't need them.
+      // Reviewers don't need author email addresses from diffs.
       pii: { recognizers: [{ id: "email", kind: "email", action: "redact" }] },
     },
     agents,
@@ -234,10 +257,10 @@ async function attempt(name, tier, call) {
   }
 }
 
-async function questionReview(ctx, { DIFF, TASK, BASE, REPO }) {
+async function questionReview(ctx, { DIFF, TASK, BASE, REPO }, tiers) {
   const asked = await attempt(
     "questioner (ask)",
-    TIERS.questioner,
+    tiers.questioner,
     () => ctx.agent.questioner(render("prompts/questions/ask.md", { DIFF, TASK, BASE, MAX_QUESTIONS }), {
       phase: "Design questions",
       label: "ask",
@@ -262,7 +285,7 @@ async function questionReview(ctx, { DIFF, TASK, BASE, REPO }) {
   const asking = questions.map(({ rubric, ...q }) => q);
   const answered = await attempt(
     "answerer",
-    TIERS.answerer,
+    tiers.answerer,
     () => ctx.agent.answerer(
       render("prompts/questions/answer.md", {
         QUESTIONS: fence(JSON.stringify(asking, null, 2)),
@@ -281,7 +304,7 @@ async function questionReview(ctx, { DIFF, TASK, BASE, REPO }) {
   const grading = questions.map((q) => ({ ...q, answer: answers.find((a) => a.id === q.id) ?? null }));
   const graded = await attempt(
     "questioner (grade)",
-    TIERS.questioner,
+    tiers.questioner,
     () => ctx.agent.grader(
       render("prompts/questions/grade.md", { GRADING: fence(JSON.stringify(grading, null, 2)) }),
       { phase: "Design questions", label: "grade" },
@@ -337,7 +360,8 @@ function capReport(report, verdict) {
 }
 
 export async function run(ctx) {
-  const { PR_REPO: REPO, PR_BASE_SHA: BASE, PR_BODY_FILE } = ctx.env;
+  const { PR_REPO: REPO, PR_BASE_SHA: BASE, PR_BODY_FILE, REVIEW_MODE } = ctx.env;
+  const { tiers, blind } = reviewRoute(REVIEW_MODE);
   const collect = { phase: "Collect" };
   const [diffStep, filesStep, metaStep, taskStep] = await Promise.all([
     ctx.cmd.collect_diff([REPO, BASE, MAX_DIFF_BYTES], { ...collect, label: "diff" }),
@@ -370,11 +394,11 @@ export async function run(ctx) {
 
   const lensTask = render("prompts/lens/task.md", vars);
   const lensCalls = LENSES.map((lens) =>
-    attempt(lensKey(lens), TIERS.lens, () => ctx.agent[lensKey(lens)](lensTask, { phase: "Wave A", label: lens })),
+    attempt(lensKey(lens), tiers.lens, () => ctx.agent[lensKey(lens)](lensTask, { phase: "Wave A", label: lens })),
   );
   const blindCalls = Object.keys(BLIND_CORROBORATES).flatMap((role) => {
     const prompt = render(`prompts/blind/${role}.md`, vars);
-    return BLIND_MODELS.map((tier) =>
+    return blind.map((tier) =>
       attempt(blindKey(role, tier), tier, () => ctx.agent[blindKey(role, tier)](prompt, {
         phase: "Wave B",
         label: `${role}@${tier}`,
@@ -384,7 +408,7 @@ export async function run(ctx) {
   const [lensDone, blindDone, qr] = await Promise.all([
     Promise.all(lensCalls),
     Promise.all(blindCalls),
-    questionReview(ctx, vars),
+    questionReview(ctx, vars, tiers),
   ]);
 
   const lensResults = lensDone.map((r, i) => ({
@@ -423,7 +447,7 @@ export async function run(ctx) {
   const summary = architecture.ok ? architecture.result.json.summary : lensDone.find((r) => r.ok)?.result.json.summary;
 
   const report = capReport(
-    renderReport({ meta, result, sources, summary, statuses, questionReview: qr, usage }),
+    renderReport({ meta, result, sources, summary, statuses, questionReview: qr, usage, reviewMode: REVIEW_MODE, blindModels: blind }),
     result.verdict,
   );
   const reportPath = `${REPO}/${REPORT_FILE}`;

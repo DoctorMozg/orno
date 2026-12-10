@@ -1004,7 +1004,7 @@ mod tests {
                 "policy": {
                     "max_iterations": 3, "max_total_tokens": 1000, "max_tool_calls": 5,
                     "max_subagent_depth": 0, "allow_mutations": true, "allow_network": true,
-                    "on_parse_error": "fail",
+                    "max_parse_retries": 0,
                     "bash_env": { "set": {
                         "MODE": LITERAL,
                         "API_KEY": { "$secret": "TOKEN", "prefix": format!("Bearer {SECRET} ") },
@@ -1065,7 +1065,7 @@ mod tests {
                 "policy": {
                     "max_iterations": 3, "max_total_tokens": 1000, "max_tool_calls": 5,
                     "max_subagent_depth": 0, "allow_mutations": true, "allow_network": true,
-                    "on_parse_error": "fail",
+                    "max_parse_retries": 0,
                     "bash_env": { "set": { "MODE": literal } },
                 },
             } },

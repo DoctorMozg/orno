@@ -40,6 +40,10 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - `RmcpClient::from_pipes` for MCP servers the host spawns. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - `RmcpClient::with_call_timeout` and `RmcpClient::with_startup_timeout`, where `None` switches the timeout off. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - `GenAiTransportOptions` (`env_key_fallback`, `top_level_cache_marker`) and `GenAiTransport::from_providers_with_options`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `on_tool_denied: "feedback"` returns fixable tool denials to the model instead of failing the call. ([#64](https://github.com/DoctorMozg/orno/pull/64))
+- `on_unknown_tool: "feedback"` answers calls to tools missing from `allowed_tools` instead of failing the call. ([#64](https://github.com/DoctorMozg/orno/pull/64))
+- `max_output_corrections` sets how many corrections an `output_schema` agent gets (default 2). ([#64](https://github.com/DoctorMozg/orno/pull/64))
+- `on_iteration_limit: "wrap_up"` tells the model before its last turn to answer with what it has. ([#64](https://github.com/DoctorMozg/orno/pull/64))
 
 ### Improvements
 
@@ -55,6 +59,7 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - Completions and the models probe use the named Anthropic API-version constants `ANTHROPIC_API_VERSION` and `ANTHROPIC_MODELS_API_VERSION`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - The default LLM retry budget is 3 requests in total (`retry.max_attempts: 3` counts the first try), and 2.x made up to 4 (1 + 3 retries). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - SDK callback results must be plain JSON in both SDKs, and other values (`Date` or `toJSON` objects in npm, `NaN`, cycles) are reported as `tool_reported`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- README banner and animated GIFs restyled to the SGON brand, with a new orno mark and a light and dark banner. ([#66](https://github.com/DoctorMozg/orno/pull/66))
 
 ### Fixes
 
@@ -70,16 +75,17 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - `LlmResponse` gained `raw_blocks`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - `builtin_handlers` depends on the cargo features: without `sandbox`, a sandboxed `Bash` call is denied even when a `Bwrap` is passed. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - New `AgentError` variants `HookAborted` and `Cancelled`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
-- Event `usage` fields renamed: `prompt_tokens` to `input_tokens`, `completion_tokens` to `output_tokens`. 2.x recordings still replay. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- Event `usage` fields renamed: `prompt_tokens` to `input_tokens`, `completion_tokens` to `output_tokens`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - An MCP `tools/call` timeout returns to the model as a recoverable tool error. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - `Grep` and `Glob` no longer apply ignore files above the walk root. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - Cache token counts (`cache_read_tokens`, `cache_write_tokens`, `cache_write_1h_tokens`) appear in event `usage` by default, and are omitted under `pii`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - An agent with an `ro` root that lists `Bash` without a `sandbox` fails validation, and such a call is denied with `read_only_root`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - `schema_version` 10 on `run_started`, `run_finished`, `llm_request_started`, `llm_response_received` and `tool_call_recorded`. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - MCP OAuth (`oauth_client_secret`, `oauth_private_key_jwt`) needs the `orno-core` feature `mcp-auth`, and `--no-default-features --features mcp` builds refuse such servers. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
-- 2.x readers cannot read 3.0 recordings and event streams: the usage fields are renamed, and `run_started.orno_version` and `run_finished.usage` are required. 3.0 still replays 2.x recordings. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- 2.x readers cannot read 3.0 recordings and event streams: the usage fields are renamed, and `run_started.orno_version` and `run_finished.usage` are required. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - Sandboxed `Bash` binds the agent's `rw` roots writable even when `sandbox.rw` omits them (2.x bound none); to keep a root read-only, declare it `mode: "ro"` in `policy.roots` or list its path under `sandbox.ro`. See [Bubblewrap sandbox](docs/security.md#bubblewrap-sandbox). ([#TBD](https://github.com/DoctorMozg/orno/pulls))
 - A failing `on_event` callback is logged and no longer aborts the run; set `on_event_error="raise"` (Python) or `onEventError: "raise"` (npm) to abort it as in 2.x. ([#TBD](https://github.com/DoctorMozg/orno/pulls))
+- `on_parse_error` is replaced by `max_parse_retries` (default 0): `"fail"` is `0`, `"retry_once"` is `1`. Agent request hashes change, so recordings made before 3.0.0 do not replay and need re-recording. ([#64](https://github.com/DoctorMozg/orno/pull/64))
 
 ## 2.3.0 - 2026-12-07
 

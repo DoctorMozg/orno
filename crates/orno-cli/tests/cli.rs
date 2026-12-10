@@ -65,7 +65,7 @@ fn mcp_user(server: &str) -> Value {
         "policy": {
             "max_iterations": 1, "max_total_tokens": 10000, "max_tool_calls": 1,
             "max_subagent_depth": 0, "allow_mutations": true, "allow_network": true,
-            "on_parse_error": "fail",
+            "max_parse_retries": 0,
         },
     })
 }
@@ -76,7 +76,7 @@ fn strict_policy() -> Value {
         "policy": {
             "max_iterations": 1, "max_total_tokens": 10000, "max_tool_calls": 0,
             "max_subagent_depth": 0, "allow_mutations": false, "allow_network": false,
-            "on_parse_error": "fail",
+            "max_parse_retries": 0,
         },
     })
 }
@@ -137,6 +137,8 @@ fn every_example_validates() {
                 ("PR_REPO", "/tmp/pr-head"),
                 ("PR_BASE_SHA", "abc123"),
                 ("PR_BODY_FILE", "/dev/null"),
+                ("REVIEW_MODE", "openrouter"),
+                ("ANTHROPIC_REVIEW_MAX_COST_USD", "5"),
                 ("GH_REPO", "acme/widgets"),
                 ("GOAL", "summarize open issues"),
                 ("REFERENCE", "docs/reference/pipeline-js.md"),
@@ -374,7 +376,7 @@ fn legacy_plan_keeps_configuration_visible_and_masks_credentials() {
     let worker = &plan["agents"]["worker"];
     assert!(worker.get("middleware").is_none());
     assert_eq!(worker["price"], spec["agents"]["worker"]["price"]);
-    assert_eq!(worker["policy"]["on_parse_error"], "fail");
+    assert_eq!(worker["policy"]["max_parse_retries"], 0);
     assert_eq!(worker["headers"]["Authorization"], "***");
     assert_eq!(worker["system"], "keep ordinary text, mask *** and ***");
     assert_eq!(worker["model"], "model-***");

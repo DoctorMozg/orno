@@ -59,7 +59,6 @@ retrying -- do not exhaust the tool-call budget.`,
           // Gates URLs passed in MCP tool arguments; the server itself runs
           // outside orno's domain checks (`orno validate` warns about this).
           allowed_domains: ["gitmcp.io"],
-          on_parse_error: "fail",
         },
       },
     },

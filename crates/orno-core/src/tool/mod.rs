@@ -216,6 +216,9 @@ pub struct ToolInvocation<'a> {
     /// Worktree the calling agent call is bound to, from `AgentRequest::workspace`;
     /// `cmd.*` tools start there. `None` for unbound calls and outside a `LoopAgent`.
     pub workspace: Option<&'a std::path::Path>,
+    /// Byte cap the loop head-truncates this call's output to. `Read` sizes
+    /// its chunk to fit, so its continuation marker survives. `None` outside a `LoopAgent`.
+    pub output_cap: Option<usize>,
 }
 
 impl fmt::Debug for ToolInvocation<'_> {
@@ -361,6 +364,7 @@ impl<'a> ToolInvocation<'a> {
             redactor: None,
             deadline: None,
             workspace: None,
+            output_cap: None,
         }
     }
 
@@ -385,6 +389,7 @@ impl<'a> ToolInvocation<'a> {
             redactor: None,
             deadline: None,
             workspace: None,
+            output_cap: None,
         }
     }
 }

@@ -41,7 +41,7 @@ export function plan() {
           allow_mutations: false,
           allow_network: false,
           roots: ["."],
-          on_parse_error: "retry_once",
+          max_parse_retries: 1,
         },
       },
     },
@@ -116,7 +116,7 @@ policy: { max_iterations: 10, max_total_tokens: 160000, max_tool_calls: 130, max
 
 Size a parent to hold every child's caps plus its own turns, because the children's tokens and tool calls are charged to it. These numbers fit three read-only children at 40k tokens and 40 calls each.
 
-Each snippet is the budget part of a `policy`. The required `allow_*` and `on_parse_error` fields still apply.
+Each snippet is the budget part of a `policy`. The required `allow_*` fields still apply.
 
 Rules that decide the numbers:
 

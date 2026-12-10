@@ -29,6 +29,7 @@ use crate::middleware::budget::{self, ContextBudgetError, ContextFit};
 use crate::middleware::cache::CacheTtl;
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::middleware::{ResolvedMiddleware, compress};
+use crate::pipeline::{DEFAULT_OUTPUT_CORRECTIONS, DenialRecovery, OnIterationLimit};
 use crate::tool::mcp_handler::{check_json_cap, check_rendered_json};
 use crate::tool::net_guard::DomainRules;
 use crate::tool::{StateHandle, ToolInvocation};
@@ -38,6 +39,10 @@ use super::hooks::{AssistantTurn, HookAbort, HookContext, LlmCallKind};
 use super::policy::{Denial, ToolCall, ToolFeedback};
 use super::turns::{OpenBatch, check_seeded_history, opening_turns};
 use super::{LoopAgent, SUBAGENT_PREFIX, wire_name};
+
+/// Appended to the last tool result before the final turn under `wrap_up`.
+const WRAP_UP_NOTICE: &str = "This is your last turn: calling a tool on it fails the task. \
+     Answer now in plain text with what you have and say what is left unfinished.";
 
 /// Per-call cap on tool output appended to the history when the policy
 /// sets none.
@@ -103,11 +108,11 @@ impl RequestKind {
     }
 }
 
-/// Tells the model its next turn is the last, so it answers through `Respond`.
-fn append_final_turn_notice(result: &mut OrnoChatMessage) {
+/// Tells the model its next turn is the last, so it answers instead of calling tools.
+fn append_last_turn_notice(result: &mut OrnoChatMessage, notice: &str) {
     if let OrnoChatMessage::ToolResult { content, .. } = result {
         content.push_str("\n\n");
-        content.push_str(&final_turn_notice());
+        content.push_str(notice);
     }
 }
 
@@ -157,8 +162,8 @@ pub(super) struct RunState<'a> {
     /// Calibration and eviction cut for `context_budget`, kept across turns.
     pub(super) context: ContextFit,
     budget: Arc<BudgetScope>,
-    /// The `on_parse_error: retry_once` allowance is one per run, not per turn.
-    parse_retry_spent: bool,
+    /// Spent `max_parse_retries` allowance: counted per run, not per turn.
+    parse_retries_used: u8,
     /// `Some` when the request carries an `output_schema`.
     output: Option<OutputContract>,
     /// Zero-based index of the iteration in progress.
@@ -213,6 +218,24 @@ impl RunState<'_> {
         self.output.is_some()
             && (iteration.saturating_add(1) >= self.req.policy.max_iterations
                 || self.budget.tool_calls_free(false) == Some(0))
+    }
+
+    /// Whether `iteration` is the last one and `on_iteration_limit` asks the
+    /// model to answer on it instead of calling more tools.
+    fn wraps_up_at(&self, iteration: u32) -> bool {
+        self.req.policy.on_iteration_limit == OnIterationLimit::WrapUp
+            && iteration.saturating_add(1) == self.req.policy.max_iterations
+    }
+
+    /// The notice for the turn before `next` when `next` is the last one.
+    fn last_turn_notice(&self, next: u32) -> Option<String> {
+        if self.respond_only_at(next) {
+            Some(final_turn_notice())
+        } else if self.wraps_up_at(next) {
+            Some(WRAP_UP_NOTICE.to_owned())
+        } else {
+            None
+        }
     }
 
     /// Whether a call that would itself hold back `held` calls must not run,
@@ -370,8 +393,12 @@ impl LoopAgent {
             .output_schema
             .as_ref()
             .map(|schema| {
+                let corrections = req
+                    .policy
+                    .max_output_corrections
+                    .unwrap_or(DEFAULT_OUTPUT_CORRECTIONS);
                 OutputSchema::compile(schema)
-                    .map(OutputContract::new)
+                    .map(|schema| OutputContract::new(schema, corrections))
                     .map_err(|e| {
                         AgentError::InvalidPolicy(format!("agent `{}`: {e}", req.agent_name))
                     })
@@ -409,7 +436,7 @@ impl LoopAgent {
                 req.policy.max_tool_calls,
                 req.parent_budget.clone(),
             ),
-            parse_retry_spent: false,
+            parse_retries_used: 0,
             output,
             iteration: 0,
             last_effort: Mutex::new(None),
@@ -542,8 +569,10 @@ impl LoopAgent {
                 Dispatched::Continue(feedback) => {
                     let (call, mut result) = self.record_tool_feedback(st, feedback).await?;
                     // Applied here so `after_result` sees the message history receives.
-                    if index == last && st.respond_only_at(st.iteration.saturating_add(1)) {
-                        append_final_turn_notice(&mut result);
+                    if index == last
+                        && let Some(notice) = st.last_turn_notice(st.iteration.saturating_add(1))
+                    {
+                        append_last_turn_notice(&mut result, &notice);
                     }
                     (call, result, None)
                 },
@@ -1062,28 +1091,43 @@ impl LoopAgent {
         }
     }
 
-    /// Records the terminal `not_listed` denial for a tool outside `allowed_tools`.
-    async fn refuse_unlisted(&self, st: &RunState<'_>, tool_name: &str) -> AgentError {
+    /// Records the `not_listed` denial for a tool outside `allowed_tools`. It
+    /// ends the call unless `on_unknown_tool` is `feedback`.
+    async fn refuse_unlisted(
+        &self,
+        st: &RunState<'_>,
+        tool_call: &OrnoChatToolCall,
+        tool_name: &str,
+    ) -> Result<ToolFeedback, AgentError> {
         // The model chose this name, so it can carry private data.
-        if let Err(blocked) = self.apply_privacy(
+        self.apply_privacy(
             &st.req.middleware,
             Payload::Text(&mut tool_name.to_owned()),
             Boundary::Identity,
-        ) {
-            return blocked;
-        }
+        )?;
+        let terminal = st.req.policy.on_unknown_tool == DenialRecovery::Fail;
         self.record_denial(Denial {
             run_id: st.run_id,
             node_id: st.node_id,
             declared: &self.config.redactor.redact(tool_name),
             reason: NOT_LISTED_REASON,
             code: ToolDenialCode::NotListed,
-            terminal: true,
+            terminal,
         })
         .await;
-        AgentError::UnknownToolCalled {
-            name: tool_name.to_owned(),
+        if terminal {
+            return Err(AgentError::UnknownToolCalled {
+                name: tool_name.to_owned(),
+            });
         }
+        let mut call = tool_call.clone();
+        self.protect_denied_arguments(&st.req.middleware, &mut call.fn_arguments);
+        Ok(ToolFeedback {
+            call,
+            content: format!("denied: {NOT_LISTED_REASON}; call one of the tools you were given"),
+            images: Vec::new(),
+            denial: Some(ToolDenialCode::NotListed),
+        })
     }
 
     /// Runs one authorized call and prepares its paired history messages.
@@ -1134,7 +1178,9 @@ impl LoopAgent {
         // `find_handler` searches every registered handler, so the
         // allowlist is enforced here.
         if !allowed {
-            return Err(self.refuse_unlisted(st, tool_name).await);
+            let mut feedback = self.refuse_unlisted(st, tool_call, tool_name).await?;
+            self.protect_text(&st.req.middleware, &mut feedback.content)?;
+            return Ok(Dispatched::Continue(feedback));
         }
 
         let mut feedback = if let Some(content) = self.subagent_depth_denial(st, tool_name).await {
@@ -1143,14 +1189,14 @@ impl LoopAgent {
             ToolFeedback::from_loop(call, content)
         } else {
             // Copied out because `invoke_tool` already borrows `st`.
-            let mut parse_retry_spent = st.parse_retry_spent;
+            let mut parse_retries_used = st.parse_retries_used;
             // Dropping the handler future cancels the tool, a subagent's whole loop included.
             let content = unless_cancelled(
                 st.req.cancel.as_ref(),
-                self.invoke_tool(st, tool_name, tool_call, &mut parse_retry_spent),
+                self.invoke_tool(st, tool_name, tool_call, &mut parse_retries_used),
             )
             .await;
-            st.parse_retry_spent = parse_retry_spent;
+            st.parse_retries_used = parse_retries_used;
             let Some(content) = content else {
                 return Err(st.cancelled());
             };
@@ -1341,7 +1387,7 @@ impl LoopAgent {
         st: &RunState<'_>,
         tool_name: &str,
         tool_call: &OrnoChatToolCall,
-        parse_retry_spent: &mut bool,
+        parse_retries_used: &mut u8,
     ) -> Result<ToolFeedback, AgentError> {
         let handler = self
             .find_handler(tool_name)
@@ -1368,6 +1414,7 @@ impl LoopAgent {
             redactor: Some(&self.config.redactor),
             deadline: st.req.deadline,
             workspace: st.req.workspace.as_deref(),
+            output_cap: Some(st.model_output_cap()),
         };
         let call = ToolCall {
             handler: handler.as_ref(),
@@ -1376,7 +1423,7 @@ impl LoopAgent {
             middleware: &st.req.middleware,
             model_cap: st.model_output_cap(),
         };
-        self.invoke_with_parse_retry(&call, inv, parse_retry_spent)
+        self.invoke_with_parse_retry(&call, inv, parse_retries_used)
             .await
     }
 }

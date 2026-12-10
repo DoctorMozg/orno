@@ -627,7 +627,7 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 mod tests {
     use super::*;
     use crate::events::ToolDenialCode;
-    use crate::pipeline::{OnHistoryOverflow, OnParseError, Root, RootMode};
+    use crate::pipeline::{OnHistoryOverflow, Root, RootMode};
     use std::path::Path;
 
     fn policy(allow_mutations: bool, allow_network: bool) -> AgentPolicy {
@@ -644,7 +644,11 @@ mod tests {
             allow_context_writes: false,
             allowed_domains: Vec::new(),
             blocked_domains: Vec::new(),
-            on_parse_error: OnParseError::Fail,
+            max_parse_retries: 0,
+            on_tool_denied: Default::default(),
+            on_unknown_tool: Default::default(),
+            max_output_corrections: None,
+            on_iteration_limit: Default::default(),
             roots: Vec::new(),
             search: Default::default(),
             bash_env: Default::default(),

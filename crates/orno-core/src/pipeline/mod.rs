@@ -9,9 +9,10 @@ pub mod wildcards;
 
 pub use git::GitSpec;
 pub use schema::{
-    AgentConfig, AgentPolicy, BashEnv, DeclaredEffect, JwtAlgorithm, McpAuthConfig, McpDefaults,
-    McpHttpConfig, McpServerConfig, McpStdioConfig, OnHistoryOverflow, OnParseError, Price,
-    RetryPolicy, Root, RootMode, SearchPolicy,
+    AgentConfig, AgentPolicy, BashEnv, DEFAULT_OUTPUT_CORRECTIONS, DeclaredEffect, DenialRecovery,
+    JwtAlgorithm, MAX_RECOVERY_RETRIES, McpAuthConfig, McpDefaults, McpHttpConfig, McpServerConfig,
+    McpStdioConfig, OnHistoryOverflow, OnIterationLimit, Price, RetryPolicy, Root, RootMode,
+    SearchPolicy,
 };
 pub use secret::{SecretRef, SecretString, credential_env_key};
 pub use spec::{CallbackToolSpec, CommandSpec, CommandTool, PipelineSpec, SpecBudget};

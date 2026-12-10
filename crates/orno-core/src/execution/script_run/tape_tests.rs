@@ -1183,56 +1183,20 @@ fn recorded_fixture(name: &str) -> (Script, PathBuf) {
 }
 
 #[tokio::test]
-async fn replay_accepts_a_2_3_0_tape_with_old_usage_names() {
-    // Recorded by orno 2.3.0: `usage.tokens` on calls, `prompt_tokens` /
-    // `completion_tokens` on `llm_response_received`.
+async fn a_2_3_0_tape_misses_at_its_first_agent_call() {
+    // Recorded by orno 2.3.0. Its pipeline is migrated to `max_parse_retries`,
+    // but 3.0 agent request hashes differ, so only the command call replays.
     let (s, tape) = recorded_fixture("tape_2_3_0");
     let silent = FakeTransport::new(|_| panic!("replay reached the model"));
 
     let done = replay(&s, silent.clone(), &tape, OnMiss::Fail).await;
 
-    assert!(done.outcome.ok, "{:?}", done.outcome);
-    assert!(done.outcome.error.is_none(), "{:?}", done.outcome.error);
+    assert!(!done.outcome.ok, "{:?}", done.outcome);
+    match &done.outcome.error {
+        Some(RunFailure::ReplayMiss { node_id, .. }) => assert_eq!(node_id, "lens#1"),
+        other => panic!("expected a replay miss, got {other:?}"),
+    }
     assert!(silent.prompts().is_empty());
-    assert_eq!(
-        done.outcome.output,
-        Some(json!({
-            "text": "second answer",
-            "usage": { "input_tokens": 20, "output_tokens": 6, "cost_usd": 0.032 },
-        }))
-    );
-    let responses: Vec<&Value> = done
-        .events
-        .iter()
-        .map(|envelope| &envelope["event"])
-        .filter(|event| event["type"] == "llm_response_received")
-        .collect();
-    assert_eq!(
-        responses
-            .iter()
-            .map(|event| event["usage"].clone())
-            .collect::<Vec<_>>(),
-        [
-            json!({ "input_tokens": 12, "output_tokens": 4, "total_tokens": 16 }),
-            json!({ "input_tokens": 20, "output_tokens": 6, "total_tokens": 26 }),
-        ]
-    );
-    let finished = &done.events.last().expect("events")["event"];
-    assert_eq!(finished["type"], "run_finished");
-    let usage = &finished["usage"];
-    assert_eq!(
-        (
-            &usage["input_tokens"],
-            &usage["output_tokens"],
-            &usage["total_tokens"]
-        ),
-        (&json!(32), &json!(10), &json!(42)),
-        "{finished}"
-    );
-    let cost = usage["cost_usd"]
-        .as_f64()
-        .expect("priced calls report cost");
-    assert!((cost - 0.052).abs() < 1e-9, "{cost}");
 }
 
 #[test]

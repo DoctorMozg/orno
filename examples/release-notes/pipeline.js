@@ -37,7 +37,7 @@ export function plan(ctx) {
           allow_mutations: false,
           allow_network: true,
           allowed_domains: ["api.github.com"],
-          on_parse_error: "retry_once",
+          max_parse_retries: 1,
         },
       },
       notes_synthesizer: {
@@ -56,7 +56,6 @@ export function plan(ctx) {
           allow_mutations: true,
           allow_network: false,
           roots: ["."],
-          on_parse_error: "fail",
         },
       },
     },

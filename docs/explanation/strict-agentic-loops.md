@@ -136,7 +136,7 @@ Strict-mode breaches fall into two camps:
 | `ToolDenied` (effect or domain)        | Continue the loop, feed denial to model.    | Capability mismatch is recoverable content, not an integrity failure.                                      |
 | `SubagentDepthExceeded`                | Continue the loop, feed denial to parent.   | Same: capability mismatch.                                                                                 |
 | MCP call timeout                       | Continue the loop, feed the timeout to model. | Like a `Bash` timeout: the model can retry, narrow the request or move on. The message warns the call may have partly run. |
-| `ParseFailed` (with `retry_once`)      | Retry once, then terminate on the second.   | One retry is the operator-approved escape hatch. Two parse failures in a run are integrity, not capability. |
+| `ParseFailed` (with `max_parse_retries`) | Retry up to the set count, then terminate.  | The count is the operator-approved escape hatch. Parse failures beyond it are integrity, not capability. |
 
 The split comes down to one question: *did the model attempt something it was authorized to attempt?* If yes (denied tool, blocked domain), the loop continues. If no (unknown tool, parse failure with `fail`), it terminates.
 

@@ -750,7 +750,7 @@ test("a provider key from the secrets map authenticates without the worker envir
         base_url: `http://127.0.0.1:${server.address().port}/v1`,
         policy: {
           max_iterations: 1, max_total_tokens: 1000, max_tool_calls: 0,
-          max_subagent_depth: 0, allow_mutations: false, allow_network: false, on_parse_error: "fail",
+          max_subagent_depth: 0, allow_mutations: false, allow_network: false, max_parse_retries: 0,
         },
       },
     },
@@ -782,7 +782,7 @@ describe("spend and usage against the real worker with FakeLlm", {
           base_url: baseUrl,
           policy: {
             max_iterations: 2, max_total_tokens: 10_000, max_tool_calls: 1,
-            max_subagent_depth: 0, allow_network: false, allow_mutations: false, on_parse_error: "fail",
+            max_subagent_depth: 0, allow_network: false, allow_mutations: false, max_parse_retries: 0,
           },
         },
       },

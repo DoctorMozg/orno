@@ -58,7 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "max_subagent_depth": 0,
         "allow_mutations": false,
         "allow_network": false,
-        "on_parse_error": "fail",
+        "max_parse_retries": 0,
     }))?;
 
     // Load this from your conversation store.
@@ -184,7 +184,7 @@ The call fails before any model request when the request is inconsistent:
 
 ### Write the policy as JSON
 
-`AgentPolicy` has no `Default`, and a struct literal needs all 20 fields. Deserialize it instead. Seven keys are required and the rest take their documented defaults. Unknown keys are rejected.
+`AgentPolicy` has no `Default`, and a struct literal needs all 24 fields. Deserialize it instead. Six keys are required and the rest take their documented defaults. Unknown keys are rejected.
 
 ```rust
 let policy: AgentPolicy = serde_json::from_value(json!({
@@ -194,7 +194,7 @@ let policy: AgentPolicy = serde_json::from_value(json!({
     "max_subagent_depth": 0,
     "allow_mutations": true,
     "allow_network": false,
-    "on_parse_error": "retry_once",
+    "max_parse_retries": 1,
     "roots": ["/srv/renders/job-42"],
 }))?;
 ```
@@ -251,7 +251,7 @@ let mut policy: AgentPolicy = serde_json::from_value(json!({
     "max_subagent_depth": 0,
     "allow_mutations": true,
     "allow_network": true,
-    "on_parse_error": "retry_once",
+    "max_parse_retries": 1,
     "allowed_domains": ["api.example.com"],
     "roots": ["/srv/renders/job-42"],
     // No network for the shell, and writes only inside the rw root.

@@ -225,7 +225,7 @@ fn closing_the_client_during_mcp_startup_stops_the_run() {
                     "policy": {"max_iterations": 1, "max_total_tokens": 1000,
                         "max_tool_calls": 1, "max_subagent_depth": 0,
                         "allow_mutations": true, "allow_network": true,
-                        "on_parse_error": "fail"}
+                        "max_parse_retries": 0}
                 }},
                 "mcp_servers": {"slow": {
                     "transport": "stdio",
@@ -475,7 +475,7 @@ fn read_excerpt(excerpt_bytes: Option<u64>) -> String {
             "policy": {"max_iterations": 2, "max_total_tokens": 100_000,
                 "max_tool_calls": 1, "max_subagent_depth": 0,
                 "allow_mutations": false, "allow_network": false,
-                "on_parse_error": "fail", "roots": [dir.path()]}
+                "max_parse_retries": 0, "roots": [dir.path()]}
         }}
     });
     let mut start = start_frame(&plan, &json!({}));
@@ -553,7 +553,7 @@ fn callback_plan(timeout_secs: Option<u64>) -> Value {
             "policy": {"max_iterations": 2, "max_total_tokens": 100_000,
                 "max_tool_calls": 1, "max_subagent_depth": 0,
                 "allow_mutations": false, "allow_network": false,
-                "on_parse_error": "fail"}
+                "max_parse_retries": 0}
         }},
         "callback_tools": {"lookup": lookup}
     })

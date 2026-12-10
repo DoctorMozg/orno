@@ -401,7 +401,16 @@ interface AgentPolicy {
   max_subagent_depth: number;
   allow_mutations: boolean;
   allow_network: boolean;
-  on_parse_error: "fail" | "retry_once";
+  /** Malformed tool arguments fed back before the next one fails the call (0-10). */
+  max_parse_retries?: number;
+  /** `feedback` returns a fixable tool denial to the model instead of failing. */
+  on_tool_denied?: "fail" | "feedback";
+  /** `feedback` answers a call to an unlisted tool instead of failing. */
+  on_unknown_tool?: "fail" | "feedback";
+  /** Corrections an `output_schema` agent gets (0-10, default 2). */
+  max_output_corrections?: number | null;
+  /** `wrap_up` tells the model before its last turn to answer with what it has. */
+  on_iteration_limit?: "fail" | "wrap_up";
   max_cost_usd?: number | null;
   max_tool_output_bytes?: number | null;
   /** Gates the `SetState` tool. */

@@ -20,6 +20,21 @@ const releaseTargets = [
   { target: "x86_64-pc-windows-msvc", os: "win32", cpu: "x64" },
 ];
 
+// Platform packages are installed through the SDK's optionalDependencies, so
+// their npm page should point readers at the SDK.
+function platformReadme(packageName, os, cpu) {
+  return `# ${packageName}
+
+The Orno executable for ${os} ${cpu}. [\`@doctormozg/orno\`](https://www.npmjs.com/package/@doctormozg/orno) installs it for you, so install that package instead.
+
+\`\`\`sh
+npm install @doctormozg/orno
+\`\`\`
+
+Orno runs strict agentic loops in CI. Documentation and releases are in the [repository](https://github.com/DoctorMozg/orno).
+`;
+}
+
 const [tag, releaseDir, outputDir] = process.argv.slice(2);
 if (!/^v\d+\.\d+\.\d+(?:-[\da-zA-Z.-]+)?$/.test(tag ?? "") || !releaseDir || !outputDir) {
   throw new Error("Usage: node npm/package-binaries.mjs <release tag> <release archives> <output>");
@@ -48,6 +63,7 @@ try {
     }
     chmodSync(executable, 0o755);
     copyFileSync(new URL("../LICENSE", import.meta.url), join(stage, "LICENSE"));
+    writeFileSync(join(stage, "README.md"), platformReadme(`@doctormozg/${name}`, os, cpu));
     const manifest = {
       name: `@doctormozg/${name}`,
       version,

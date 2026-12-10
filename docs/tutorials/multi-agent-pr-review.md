@@ -59,7 +59,7 @@ const lens = (name, limits) => ({
     allow_mutations: false,
     allow_network: false,
     roots: [REPO_ROOT],
-    on_parse_error: "retry_once",
+    max_parse_retries: 1,
   },
 });
 ```
@@ -86,7 +86,7 @@ pr_reviewer: {
     max_subagent_depth: 1,
     allow_mutations: false,
     allow_network: false,
-    on_parse_error: "retry_once",
+    max_parse_retries: 1,
   },
 },
 ```

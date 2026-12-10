@@ -68,7 +68,11 @@ class AgentPolicy(TypedDict):
     max_subagent_depth: int
     allow_mutations: bool
     allow_network: bool
-    on_parse_error: Literal["fail", "retry_once"]
+    max_parse_retries: NotRequired[int]
+    on_tool_denied: NotRequired[Literal["fail", "feedback"]]
+    on_unknown_tool: NotRequired[Literal["fail", "feedback"]]
+    max_output_corrections: NotRequired[int | None]
+    on_iteration_limit: NotRequired[Literal["fail", "wrap_up"]]
     max_cost_usd: NotRequired[float | None]
     max_tool_output_bytes: NotRequired[int | None]
     allow_context_writes: NotRequired[bool]

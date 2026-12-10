@@ -121,7 +121,7 @@ function assessment({ verdict, findings }) {
     : "LOOKS GOOD";
 }
 
-export function renderReport({ meta, result, sources, summary, statuses, questionReview, usage }) {
+export function renderReport({ meta, result, sources, summary, statuses, questionReview, usage, reviewMode, blindModels }) {
   const t = result.telemetry;
   const counts = Object.fromEntries(
     SECTION_ORDER.map((s) => [s, result.findings.filter((f) => f.severity === s).length]),
@@ -132,6 +132,8 @@ export function renderReport({ meta, result, sources, summary, statuses, questio
     `**Branch**: ${meta.head_sha.slice(0, 12)} → ${meta.base_sha.slice(0, 12)}`,
     `**Commits**: ${meta.commits}`,
     `**Files Changed**: ${meta.files}`,
+    `**Review mode**: ${reviewMode}`,
+    `**Configured blind-review coverage**: ${blindModels.join(", ")} (${blindModels.length} model ${blindModels.length === 1 ? "family" : "families"} per role)`,
     "",
     "## What Is Being Implemented",
     "",

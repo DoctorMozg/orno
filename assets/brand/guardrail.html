@@ -1,0 +1,137 @@
+<!doctype html>
+<!-- Guardrail, 13 s: Read passes the policy gate, Bash is denied by allow_mutations: false,
+     the third iteration hits max_iterations and the call ends with iteration_limit_exceeded. -->
+<html lang="en" data-theme="paper">
+<head>
+<meta charset="utf-8">
+<title>orno guardrail</title>
+<link rel="stylesheet" href="kit/fonts.css">
+<link rel="stylesheet" href="kit/tokens.css">
+<link rel="stylesheet" href="scene.css">
+<style>
+  .agent { inset-block-start: 8px; inset-inline-start: 0; inline-size: 220px; padding: 12px 16px; border-inline-start: 3px solid transparent; background: var(--surface); }
+  .agent.is-failed { border-inline-start-color: var(--danger); }
+  .figure { font-family: var(--font-display); font-weight: 800; font-size: 32px; line-height: 40px; }
+  .figure small { font-size: 16px; font-weight: 600; color: var(--ink-dim); }
+  .steps { display: flex; gap: 4px; margin-block: 8px 12px; }
+  .steps i { inline-size: 48px; block-size: 4px; background: var(--rule-strong); }
+  .steps i.is-done { background: var(--ink); }
+  .gate { inset-block-start: 0; inset-inline-start: 372px; inline-size: 2px; block-size: 152px; background: var(--ink); }
+  .gate-label { inset-block-start: 160px; inset-inline-start: 273px; inline-size: 200px; text-align: center; white-space: nowrap; }
+  .tools { inset-block-start: 8px; inset-inline-start: 560px; inline-size: 320px; }
+  .tools .row { block-size: 56px; }
+  .tools .row b { font-family: var(--font-code); font-weight: 500; font-size: 16px; }
+  .log { inset-block-start: 216px; inset-inline: 0; }
+  .log .row { block-size: 32px; opacity: 0; }
+  .log .row .code:first-child { inline-size: 200px; }
+</style>
+</head>
+<body>
+<header class="bar">
+  <span class="lockup"><span class="mark"></span><b>orno</b><span class="label">by SGON.AI</span></span>
+  <span class="label pin">Bounded iteration and effects</span>
+</header>
+
+<main class="stage">
+  <span class="tick tl"></span><span class="tick tr"></span><span class="tick bl"></span><span class="tick br"></span>
+
+  <div class="abs agent" id="agent">
+    <div class="label pin">Agent · reviewer</div>
+    <div class="figure">iteration <span id="iter">0</span><small> / 3</small></div>
+    <div class="steps" id="steps"><i></i><i></i><i></i></div>
+    <div class="label pin pin--idle" id="state">Waiting</div>
+  </div>
+
+  <svg class="wires" id="wires"><path id="call" d=""/></svg>
+  <div class="abs gate"></div>
+  <div class="abs gate-label">
+    <div class="label">Policy gate</div>
+    <div class="code dim">allow_mutations: false</div>
+  </div>
+
+  <div class="abs tools ledger">
+    <div class="row" id="row-read"><b>Read</b><span class="label">reads files</span><span class="end label" id="v-read"></span></div>
+    <div class="row" id="row-bash"><b>Bash</b><span class="label">mutates</span><span class="end label" id="v-bash"></span></div>
+  </div>
+  <div class="abs label" style="inset-block-start: -16px; inset-inline-start: 568px;">allowed_tools</div>
+
+  <div class="abs log ledger">
+    <div class="row"><span class="code">tool_call_recorded</span><span class="code soft">Read</span></div>
+    <div class="row"><span class="code danger-text">tool_denied</span><span class="code soft">Bash · allow_mutations is false</span><span class="end label pin pin--idle">Loop goes on</span></div>
+    <div class="row"><span class="code">tool_call_recorded</span><span class="code soft">Read</span></div>
+    <div class="row"><span class="code danger-text">node_finished</span><span class="code soft">ok: false · iteration_limit_exceeded</span><span class="end label pin pin--danger">Stopped</span></div>
+  </div>
+</main>
+
+<p class="caption" id="caption">Every tool call meets the policy gate. Breach a bound and the call stops.</p>
+
+<script src="scene.js"></script>
+<script>
+  const { prog, arrive, scene, DASH, PHRASE } = window.ORNO;
+  const $ = (id) => document.getElementById(id);
+  const rows = [...document.querySelectorAll(".log .row")];
+  const steps = [...$("steps").children];
+  const call = $("call");
+
+  // Trace geometry: from the agent's edge to a tool row, or to the gate for a denied call.
+  const FROM = { x: 228, y: 68 };
+  const ROUTES = {
+    read: [[FROM.x, FROM.y], [460, FROM.y], [460, 36], [560, 36]],
+    bash: [[FROM.x, FROM.y], [370, FROM.y]],
+  };
+  const CALLS = [
+    { start: 0.8, tool: "read", ok: true },
+    { start: 3.6, tool: "bash", ok: false },
+    { start: 6.4, tool: "read", ok: true },
+  ];
+
+  function pathOf(points, k) {
+    // Draw the first k of the polyline's length.
+    const seg = points.slice(1).map((p, i) => Math.hypot(p[0] - points[i][0], p[1] - points[i][1]));
+    let left = k * seg.reduce((a, b) => a + b, 0);
+    const out = [points[0]];
+    for (let i = 0; i < seg.length && left > 0; i++) {
+      const f = Math.min(1, left / seg[i]);
+      const [a, b] = [points[i], points[i + 1]];
+      out.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]);
+      left -= seg[i];
+    }
+    return out.map(([x, y], i) => `${i ? "L" : "M"}${x} ${y}`).join(" ");
+  }
+
+  function render(t) {
+    const iteration = CALLS.filter((c) => t >= c.start).length;
+    $("iter").textContent = iteration;
+    steps.forEach((s, i) => s.classList.toggle("is-done", i < iteration));
+
+    const active = [...CALLS].reverse().find((c) => t >= c.start);
+    if (active) {
+      const k = prog(t, active.start, active.ok ? PHRASE : PHRASE * 0.6, "track");
+      const done = t > active.start + PHRASE + 0.4;
+      call.setAttribute("d", pathOf(ROUTES[active.tool], k));
+      call.style.stroke = done ? "var(--rule-strong)" : active.ok || k < 1 ? "var(--signal)" : "var(--danger)";
+    } else {
+      call.setAttribute("d", "");
+    }
+
+    const readOk = t >= CALLS[0].start + PHRASE;
+    const bashDenied = t >= CALLS[1].start + PHRASE * 0.6;
+    $("v-read").textContent = readOk ? "Passed" : "";
+    $("v-read").className = "end label" + (readOk ? " pin pin--ok ok-text" : "");
+    $("v-bash").textContent = bashDenied ? "Denied" : "";
+    $("v-bash").className = "end label" + (bashDenied ? " pin pin--danger danger-text" : "");
+
+    const failed = t >= 9.2;
+    $("agent").classList.toggle("is-failed", failed);
+    $("state").textContent = failed ? "Terminated" : iteration ? "Running" : "Waiting";
+    $("state").className = "label pin " + (failed ? "pin--danger danger-text" : iteration ? "pin--ok" : "pin--idle");
+
+    [CALLS[0].start + PHRASE + 0.1, CALLS[1].start + PHRASE * 0.6 + 0.1, CALLS[2].start + PHRASE + 0.1, 9.2]
+      .forEach((at, i) => arrive(rows[i], t, at));
+    $("caption").style.opacity = prog(t, 9.8, DASH * 2);
+  }
+
+  scene(13, render);
+</script>
+</body>
+</html>

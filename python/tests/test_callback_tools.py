@@ -55,7 +55,7 @@ def callback_plan(base_url: str, *, timeout_secs: int | None = None) -> PlanSpec
                         "max_subagent_depth": 0,
                         "allow_network": False,
                         "allow_mutations": False,
-                        "on_parse_error": "fail",
+                        "max_parse_retries": 0,
                     },
                 }
             },

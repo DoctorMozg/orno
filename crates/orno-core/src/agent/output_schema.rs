@@ -8,10 +8,6 @@ use crate::llm::OrnoChatTool;
 /// Wire and declared name of the synthetic tool the agent finishes through.
 pub(crate) const RESPOND_TOOL: &str = "Respond";
 
-/// Corrective feedbacks (invalid `Respond` arguments plus plain-text
-/// finishes) a run may receive before it fails; the next one is terminal.
-const MAX_CORRECTIONS: u8 = 2;
-
 /// Schema violations reported per feedback, so a huge instance cannot
 /// flood the history or the failure event.
 const MAX_REPORTED_ERRORS: usize = 10;
@@ -81,16 +77,20 @@ pub(crate) enum Verdict {
 }
 
 /// Per-run output contract: the schema and how many corrections are spent.
+/// Invalid `Respond` calls and plain-text finishes share `max_corrections`;
+/// the rejection after it is spent is terminal.
 pub(crate) struct OutputContract {
     schema: OutputSchema,
     corrections: u8,
+    max_corrections: u8,
 }
 
 impl OutputContract {
-    pub(crate) fn new(schema: OutputSchema) -> Self {
+    pub(crate) fn new(schema: OutputSchema, max_corrections: u8) -> Self {
         Self {
             schema,
             corrections: 0,
+            max_corrections,
         }
     }
 
@@ -134,7 +134,7 @@ impl OutputContract {
 
     fn reject(&mut self, errors: Vec<String>) -> Verdict {
         self.corrections += 1;
-        if self.corrections > MAX_CORRECTIONS {
+        if self.corrections > self.max_corrections {
             Verdict::Exhausted(errors)
         } else {
             Verdict::Retry(errors)
@@ -185,13 +185,17 @@ mod tests {
 
     use super::{OutputContract, OutputSchema, Verdict};
 
-    fn contract() -> OutputContract {
+    fn contract_with(max_corrections: u8) -> OutputContract {
         let schema = json!({
             "type": "object",
             "properties": { "n": { "type": "integer" } },
             "required": ["n"],
         });
-        OutputContract::new(OutputSchema::compile(&schema).unwrap())
+        OutputContract::new(OutputSchema::compile(&schema).unwrap(), max_corrections)
+    }
+
+    fn contract() -> OutputContract {
+        contract_with(2)
     }
 
     #[rstest]
@@ -225,6 +229,18 @@ mod tests {
             panic!("third rejection must exhaust the budget");
         };
         assert!(errors.iter().any(|e| e.contains("required")), "{errors:?}");
+    }
+
+    #[rstest]
+    #[case::none_allowed(0)]
+    #[case::one_allowed(1)]
+    #[case::many_allowed(5)]
+    fn rejection_after_the_configured_corrections_is_terminal(#[case] max: u8) {
+        let mut c = contract_with(max);
+        for _ in 0..max {
+            assert!(matches!(c.missing_respond(), Verdict::Retry(_)));
+        }
+        assert!(matches!(c.missing_respond(), Verdict::Exhausted(_)));
     }
 
     #[test]
