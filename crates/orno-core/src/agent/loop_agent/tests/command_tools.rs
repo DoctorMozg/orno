@@ -11,17 +11,25 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::helpers::{
-    RecordingScriptedTransport, agent_with_tools, request, text_response, tool_calls_response,
+    RecordingScriptedTransport, agent_with_tools, policy, request, text_response,
+    tool_calls_response,
 };
-use crate::agent::loop_agent::LoopAgent;
+use super::subagent::child_agent_config;
+use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::agent::{Agent, AgentRequest};
 use crate::error::{AgentError, RecoverableKind, ToolError};
 use crate::events::{Event, InMemorySink, Redactor, ToolDenialCode};
+use crate::execution::RunnerConfig;
 use crate::llm::OrnoChatMessage;
+use crate::middleware::ResolvedMiddleware;
+use crate::middleware::privacy::{
+    BlockReason, Disposition, PiiSettings, PrivacyAction, Recognizer,
+};
 use crate::node::shell::ShellExecutor;
-use crate::pipeline::{CommandSpec, OnParseError, Root};
+use crate::pipeline::{AgentConfig, AgentPolicy, CommandSpec, OnParseError, Root};
 use crate::sandbox::Bwrap;
 use crate::tool::command::command_tool_handlers;
+use crate::tool::subagent::SubagentHandler;
 use crate::tool::{CommandToolHandler, ToolEffect, ToolHandler, ToolInvocation};
 
 fn spec(value: Value) -> CommandSpec {
@@ -40,6 +48,18 @@ fn handler(name: &str, value: Value) -> CommandToolHandler {
 
 fn tool_block(effect: &str, allow_args: bool) -> Value {
     json!({ "description": "test command", "effect": effect, "allow_args": allow_args })
+}
+
+/// ctx.cmd's stderr tail, which `cmd.*` tools share by default.
+fn default_tail() -> usize {
+    RunnerConfig::default().max_output_bytes
+}
+
+fn commands_of(entries: &[(&str, Value)]) -> BTreeMap<String, CommandSpec> {
+    entries
+        .iter()
+        .map(|(name, value)| ((*name).to_string(), spec(value.clone())))
+        .collect()
 }
 
 /// The process cwd, which a sandboxed child starts in and so must be mounted.
@@ -141,10 +161,48 @@ fn agent_with_command(
     shell: &ShellExecutor,
     transport: Arc<RecordingScriptedTransport>,
 ) -> (LoopAgent, Arc<InMemorySink>) {
-    let commands: BTreeMap<String, CommandSpec> = [(name.to_string(), spec(command))].into();
-    let tools = command_tool_handlers(&commands, shell).expect("literal commands build");
+    let tools = command_tool_handlers(&commands_of(&[(name, command)]), shell, default_tail())
+        .expect("literal commands build");
     let sink = Arc::new(InMemorySink::new());
     (agent_with_tools(transport, sink.clone(), tools), sink)
+}
+
+/// A canonical temp dir standing in for a worktree the call is bound to.
+fn worktree() -> (TempDir, PathBuf) {
+    let dir = tmp();
+    let path = dir.path().canonicalize().expect("canonical worktree");
+    (dir, path)
+}
+
+fn bound_to(dir: &Path) -> ToolInvocation<'_> {
+    ToolInvocation {
+        workspace: Some(dir),
+        ..ToolInvocation::for_test("c1")
+    }
+}
+
+/// The directory a command printed as the first line of its stdout, canonicalized.
+fn printed_dir(result: &str) -> PathBuf {
+    let (_, stdout) = result
+        .split_once("stdout:\n")
+        .unwrap_or_else(|| panic!("no stdout section in {result:?}"));
+    let line = stdout
+        .lines()
+        .next()
+        .expect("the command printed a directory");
+    Path::new(line)
+        .canonicalize()
+        .unwrap_or_else(|err| panic!("printed dir {line:?} does not resolve: {err}"))
+}
+
+/// Removes a file a wrong implementation may leave in orno's own cwd (the crate dir).
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        // Best effort: the file is absent whenever the code under test is right.
+        std::fs::remove_file(&self.0).ok();
+    }
 }
 
 /// Room for one tool call and the final answer, with only `tool` allowed.
@@ -263,7 +321,7 @@ fn command_tool_handlers_skip_commands_without_a_tool_block() {
     .map(|(name, value)| (name.to_string(), spec(value)))
     .collect();
 
-    let handlers = command_tool_handlers(&commands, &ShellExecutor::default())
+    let handlers = command_tool_handlers(&commands, &ShellExecutor::default(), default_tail())
         .expect("literal commands build");
 
     let names: Vec<&str> = handlers.iter().map(|h| h.name()).collect();
@@ -414,10 +472,18 @@ async fn non_zero_exit_includes_the_stdout_tail() {
     assert!(message.contains("partial-out"), "{message}");
 }
 
+/// The stderr section of a failure message whose command wrote no stdout.
+fn stderr_tail(message: &str) -> &str {
+    message
+        .split_once("stderr (tail):\n")
+        .unwrap_or_else(|| panic!("no stderr tail in {message:?}"))
+        .1
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn non_zero_exit_keeps_only_the_stderr_tail() {
-    // 21 000 bytes of 3-byte `€` between the markers, so a raw 4 KiB byte cut lands mid-char.
+    // 21 000 bytes of 3-byte `€` between the markers, so a raw 2 KiB byte cut lands mid-char.
     let h = handler(
         "noisy",
         json!({
@@ -440,11 +506,67 @@ async fn non_zero_exit_keeps_only_the_stderr_tail() {
         "the cut split a character: a lossy decode left U+FFFD"
     );
     assert!(!message.contains("HEAD-START"), "the head must be cut");
+    let tail = stderr_tail(&message);
     assert!(
-        message.len() < 8 * 1024,
-        "message is {} bytes",
-        message.len()
+        tail.len() <= default_tail(),
+        "tail is {} bytes, over ctx.cmd's {}",
+        tail.len(),
+        default_tail()
     );
+    assert!(tail.starts_with('…'), "a cut tail is marked: {tail:?}");
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::cut_to_the_configured_size(64, true)]
+#[case::kept_whole_under_the_cap(4096, false)]
+#[tokio::test]
+async fn configured_stderr_tail_bytes_cap_the_command_tools_failure_tail(
+    #[case] cap: usize,
+    #[case] cut: bool,
+) {
+    let h = handler(
+        "noisy",
+        json!({
+            "argv": ["sh", "-c", "echo HEAD-START >&2; printf '%0300d' 0 >&2; echo TAIL-END >&2; exit 1"],
+            "tool": tool_block("mutations", false),
+        }),
+    )
+    .with_stderr_tail_bytes(cap);
+
+    let (_, message) =
+        expect_recoverable(h.invoke(ToolInvocation::for_test("c1"), json!({})).await);
+
+    let tail = stderr_tail(&message);
+    assert!(tail.trim_end().ends_with("TAIL-END"), "{tail:?}");
+    assert!(tail.len() <= cap, "tail is {} bytes, cap {cap}", tail.len());
+    assert_eq!(tail.starts_with('…'), cut, "{tail:?}");
+    assert_eq!(!tail.contains("HEAD-START"), cut, "{tail:?}");
+}
+
+// The CLI hands `--stderr-tail-bytes` to every `cmd.*` handler through this constructor.
+#[cfg(unix)]
+#[tokio::test]
+async fn command_tool_handlers_apply_the_given_stderr_tail_bytes() {
+    let commands = commands_of(&[(
+        "noisy",
+        json!({
+            "argv": ["sh", "-c", "printf '%0300d' 0 >&2; echo TAIL-END >&2; exit 1"],
+            "tool": tool_block("mutations", false),
+        }),
+    )]);
+    let handlers = command_tool_handlers(&commands, &ShellExecutor::default(), 64)
+        .expect("literal commands build");
+
+    let (_, message) = expect_recoverable(
+        handlers[0]
+            .invoke(ToolInvocation::for_test("c1"), json!({}))
+            .await,
+    );
+
+    let tail = stderr_tail(&message);
+    assert!(tail.len() <= 64, "tail is {} bytes", tail.len());
+    assert!(tail.trim_end().ends_with("TAIL-END"), "{tail:?}");
 }
 
 #[cfg(unix)]
@@ -761,7 +883,7 @@ async fn sandboxed_command_clear_of_ro_roots_runs(#[case] rw: Option<&str>) {
 // A handler that dropped the sandbox would run `touch` unconfined here.
 #[cfg(unix)]
 #[tokio::test]
-async fn sandboxed_command_without_bwrap_is_an_invocation_error() {
+async fn sandboxed_command_without_bwrap_is_denied_as_sandbox_unavailable() {
     let dir = tmp();
     let marker = dir.path().join("ran");
     let h = handler(
@@ -775,7 +897,16 @@ async fn sandboxed_command_without_bwrap_is_an_invocation_error() {
 
     let got = h.invoke(ToolInvocation::for_test("c1"), json!({})).await;
 
-    expect_invocation_error(got, "cmd.touch");
+    assert!(
+        matches!(
+            got,
+            Err(ToolError::Denied {
+                code: ToolDenialCode::SandboxUnavailable,
+                ..
+            })
+        ),
+        "expected a sandbox_unavailable denial like Bash's, got {got:?}",
+    );
     assert!(!marker.exists(), "the command ran unconfined");
 }
 
@@ -1053,4 +1184,312 @@ async fn agent_call_deadline_stops_a_running_command_tool() {
         !fed_back.contains("exit code"),
         "a timeout is not an exit: {fed_back}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_bound_command_tool_runs_in_the_worktree() {
+    let (_wt, dir) = worktree();
+    let h = handler(
+        "where",
+        json!({ "argv": ["pwd"], "tool": tool_block("read_only", false) }),
+    );
+
+    let out = h
+        .invoke(bound_to(&dir), json!({}))
+        .await
+        .expect("pwd succeeds");
+
+    assert_eq!(printed_dir(&out), dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_bound_command_tool_writes_relative_paths_into_the_worktree() {
+    const FILE: &str = "command-tools-unsandboxed-relative-write.txt";
+    let (_wt, dir) = worktree();
+    let stray = RemoveOnDrop(here().join(FILE));
+    let h = handler(
+        "write",
+        json!({
+            "argv": ["sh", "-c", format!("echo x > {FILE}")],
+            "tool": tool_block("mutations", false),
+        }),
+    );
+
+    h.invoke(bound_to(&dir), json!({}))
+        .await
+        .expect("the write succeeds");
+
+    assert!(dir.join(FILE).exists(), "the file is not in the worktree");
+    assert!(!stray.0.exists(), "the file landed in orno's own cwd");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unbound_command_tool_still_runs_in_the_process_cwd() {
+    let h = handler(
+        "where",
+        json!({ "argv": ["pwd"], "tool": tool_block("read_only", false) }),
+    );
+
+    let out = h
+        .invoke(
+            ToolInvocation {
+                workspace: None,
+                ..ToolInvocation::for_test("c1")
+            },
+            json!({}),
+        )
+        .await
+        .expect("pwd succeeds");
+
+    assert_eq!(printed_dir(&out), here());
+}
+
+#[tokio::test]
+async fn workspace_bound_sandboxed_read_only_command_tool_cannot_write_the_worktree() {
+    let Some(bwrap) =
+        bwrap_or_skip("workspace_bound_sandboxed_read_only_command_tool_cannot_write_the_worktree")
+    else {
+        return;
+    };
+    let (_wt, dir) = worktree();
+    let h = handler_with(
+        "probe",
+        json!({
+            "argv": ["sh", "-c", "pwd; touch probe.txt 2>/dev/null || echo write-refused"],
+            "sandbox": { "ro": [here()], "rw": [], "network": false },
+            "tool": tool_block("read_only", false),
+        }),
+        ShellExecutor::default().with_sandbox(Some(bwrap)),
+    );
+
+    let out = h
+        .invoke(bound_to(&dir), json!({}))
+        .await
+        .expect("the probe itself exits 0");
+
+    assert_eq!(printed_dir(&out), dir);
+    assert!(out.contains("write-refused"), "{out}");
+    assert!(
+        !dir.join("probe.txt").exists(),
+        "a read_only command wrote its worktree"
+    );
+}
+
+// `rw` names orno's own cwd, the "main checkout" a bound call must move off, as ctx.cmd's
+// rebase does; bwrap needs absolute mounts, so `"."` is spelled as that absolute path.
+#[tokio::test]
+async fn workspace_bound_sandboxed_mutations_command_tool_writes_the_worktree_not_the_main_dir() {
+    const FILE: &str = "command-tools-sandboxed-relative-write.txt";
+    let Some(bwrap) = bwrap_or_skip(
+        "workspace_bound_sandboxed_mutations_command_tool_writes_the_worktree_not_the_main_dir",
+    ) else {
+        return;
+    };
+    let (_wt, dir) = worktree();
+    let stray = RemoveOnDrop(here().join(FILE));
+    let h = handler_with(
+        "write",
+        json!({
+            "argv": ["sh", "-c", format!("echo x > {FILE}")],
+            "sandbox": { "ro": [], "rw": [here()], "network": false },
+            "tool": tool_block("mutations", false),
+        }),
+        ShellExecutor::default().with_sandbox(Some(bwrap)),
+    );
+
+    h.invoke(bound_to(&dir), json!({}))
+        .await
+        .expect("the worktree is writable");
+
+    assert!(dir.join(FILE).exists(), "the file is not in the worktree");
+    assert!(!stray.0.exists(), "the main dir was written");
+}
+
+// The unmoved `rw` (orno's cwd) is clear of `dir/vendor`; only the sandbox rebased onto the
+// worktree overlaps it. The denial precedes bwrap, so none is needed.
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_bound_sandbox_rw_moved_over_an_ro_root_is_denied_without_running() {
+    let (_wt, dir) = worktree();
+    std::fs::create_dir(dir.join("vendor")).expect("mkdir vendor");
+    let roots = vec![Root::rw(&dir), Root::ro(dir.join("vendor"))];
+    let marker = dir.join("ran");
+    let h = handler(
+        "touch",
+        json!({
+            "argv": ["touch", marker],
+            "sandbox": { "ro": [], "rw": [here()], "network": false },
+            "tool": tool_block("mutations", false),
+        }),
+    );
+
+    let got = h
+        .invoke(
+            ToolInvocation {
+                workspace: Some(&dir),
+                ..ToolInvocation::for_test_with_roots("c1", &roots)
+            },
+            json!({}),
+        )
+        .await;
+
+    assert_read_only_root_denial(&got);
+    assert!(!marker.exists(), "the command ran over an ro root");
+}
+
+// A read_only command keeps the worktree out of `rw`, so an `ro` root inside it is no conflict.
+#[tokio::test]
+async fn workspace_bound_sandboxed_read_only_command_tool_runs_beside_an_ro_root() {
+    let Some(bwrap) =
+        bwrap_or_skip("workspace_bound_sandboxed_read_only_command_tool_runs_beside_an_ro_root")
+    else {
+        return;
+    };
+    let (_wt, dir) = worktree();
+    std::fs::create_dir(dir.join("vendor")).expect("mkdir vendor");
+    let roots = vec![Root::rw(&dir), Root::ro(dir.join("vendor"))];
+    let h = handler_with(
+        "where",
+        json!({
+            "argv": ["pwd"],
+            "sandbox": { "ro": [here()], "rw": [], "network": false },
+            "tool": tool_block("read_only", false),
+        }),
+        ShellExecutor::default().with_sandbox(Some(bwrap)),
+    );
+
+    let out = h
+        .invoke(
+            ToolInvocation {
+                workspace: Some(&dir),
+                ..ToolInvocation::for_test_with_roots("c1", &roots)
+            },
+            json!({}),
+        )
+        .await
+        .expect("a read_only command never writes the ro root");
+
+    assert_eq!(printed_dir(&out), dir);
+}
+
+/// A child agent allowed `tool`, with room for one call and its answer.
+fn child_calling(tool: &str) -> AgentConfig {
+    AgentConfig {
+        allowed_tools: vec![tool.into()],
+        policy: AgentPolicy {
+            max_iterations: 3,
+            max_tool_calls: 2,
+            ..policy()
+        },
+        ..child_agent_config()
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subagent_child_runs_command_tools_in_the_parents_worktree() {
+    let (_wt, dir) = worktree();
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_calls_response(&[("c1", "cmd_where", json!({}))]),
+        text_response("child done"),
+    ]));
+    let (agent, sink) = agent_with_command(
+        "where",
+        json!({ "argv": ["pwd"], "tool": tool_block("read_only", false) }),
+        &ShellExecutor::default(),
+        transport.clone(),
+    );
+    let agent = Arc::new(agent);
+    let subagent = SubagentHandler::new(
+        "subagent.child".into(),
+        "child".into(),
+        child_calling("cmd.where"),
+        Arc::downgrade(&agent),
+        sink,
+    );
+
+    let out = subagent
+        .invoke(bound_to(&dir), json!({ "prompt": "where are you?" }))
+        .await
+        .expect("the child answers");
+
+    assert_eq!(out, "child done");
+    assert_eq!(printed_dir(&last_tool_result(&transport, 1)), dir);
+}
+
+fn email_redaction() -> Arc<ResolvedMiddleware> {
+    Arc::new(ResolvedMiddleware {
+        pii: Some(PiiSettings {
+            recognizers: vec![Recognizer::Email {
+                id: "email".into(),
+                action: PrivacyAction::Redact,
+            }],
+            ..PiiSettings::default()
+        }),
+        ..ResolvedMiddleware::default()
+    })
+}
+
+// A substituted argv entry would run a different command than the model asked for, so the
+// call is refused like Bash's `command`; the marker proves no process started.
+#[cfg(unix)]
+#[rstest]
+#[case::run_credential_in_the_redactor("s3cr3t-token-value-9f2e", false)]
+#[case::email_under_pii_middleware("cmd-args-owner@example.test", true)]
+#[tokio::test]
+async fn secret_in_command_tools_args_is_privacy_blocked_before_running(
+    #[case] secret: &str,
+    #[case] pii: bool,
+) {
+    let dir = tmp();
+    let marker = dir.path().join("ran");
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        // Behind a harmless flag, so protection must cover every `args` index, not just the first.
+        tool_calls_response(&[("c1", "cmd_note", json!({ "args": ["--flag", secret] }))]),
+        text_response("never"),
+    ]));
+    let commands = commands_of(&[(
+        "note",
+        json!({
+            "argv": ["sh", "-c", "touch \"$0\"", marker],
+            "tool": tool_block("mutations", true),
+        }),
+    )]);
+    let tools = command_tool_handlers(&commands, &ShellExecutor::default(), default_tail())
+        .expect("literal commands build");
+    let secrets: BTreeMap<String, String> = if pii {
+        BTreeMap::new()
+    } else {
+        [("NOTE_TOKEN".to_string(), secret.to_string())].into()
+    };
+    let agent = LoopAgent::new(LoopAgentConfig {
+        transport,
+        sink: Arc::new(InMemorySink::new()),
+        redactor: Arc::new(Redactor::new(&secrets)),
+        body_excerpt_max_bytes: 256,
+        tools,
+    });
+    let mut req = loop_request("cmd.note");
+    req.policy.allow_mutations = true;
+    if pii {
+        req.middleware = email_redaction();
+    }
+
+    let err = agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect_err("a rewritten argv entry must not run");
+
+    match err {
+        AgentError::PrivacyBlocked { decision } => assert_eq!(
+            decision.disposition,
+            Disposition::Blocked(BlockReason::Identity)
+        ),
+        other => panic!("expected an identity privacy block, got {other:?}"),
+    }
+    assert!(!marker.exists(), "the command ran with substituted args");
 }

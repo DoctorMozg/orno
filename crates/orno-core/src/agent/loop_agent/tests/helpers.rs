@@ -102,6 +102,7 @@ pub(crate) fn request() -> AgentRequest {
         price: None,
         cancel: None,
         stream: None,
+        workspace: None,
     }
 }
 

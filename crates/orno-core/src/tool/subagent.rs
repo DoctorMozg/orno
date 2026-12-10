@@ -525,6 +525,8 @@ impl ToolHandler for SubagentHandler {
             cancel: None,
             // The parent receives the child's answer as a tool result, never its deltas.
             stream: None,
+            // A child of a workspace-bound call runs its commands in the same worktree.
+            workspace: inv.workspace.map(Path::to_path_buf),
         };
 
         debug!(

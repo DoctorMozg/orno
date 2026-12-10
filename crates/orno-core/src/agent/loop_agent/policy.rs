@@ -115,6 +115,12 @@ fn protected_arguments(handler: &dyn ToolHandler, args: &Value) -> Vec<String> {
         _ => &[],
     };
     let mut pointers = fields.iter().map(ToString::to_string).collect::<Vec<_>>();
+    // Each `cmd.*` argv entry is executable input, like Bash's `command`: never substitute one.
+    if name.starts_with("cmd.")
+        && let Some(items) = args.get("args").and_then(Value::as_array)
+    {
+        pointers.extend((0..items.len()).map(|index| format!("/args/{index}")));
+    }
     let network = handler.effect().requires_network() && !name.starts_with(SUBAGENT_PREFIX);
     let remote_paths = name.starts_with("mcp.");
     if network || remote_paths {

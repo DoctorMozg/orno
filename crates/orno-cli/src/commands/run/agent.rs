@@ -21,6 +21,7 @@ use orno_core::tool::{SubagentHandler, ToolHandler, builtin_handlers, command_to
 /// Inputs for [`assemble_builtin_tools`], grouped under the four-parameter threshold.
 pub(super) struct ToolAssembly<'a> {
     pub redactor: &'a Arc<Redactor>,
+    /// The run's `--stderr-tail-bytes`: caps `SetState` excerpts and `cmd.*` failure tails.
     pub body_excerpt_max_bytes: usize,
     pub mcp_tools: Vec<Arc<dyn ToolHandler>>,
     pub bwrap: Option<Arc<Bwrap>>,
@@ -48,8 +49,10 @@ pub(super) fn assemble_builtin_tools(args: ToolAssembly<'_>) -> Result<Vec<Arc<d
     } = args;
     let mut tools = builtin_handlers(redactor, body_excerpt_max_bytes, bwrap);
     tools.extend(mcp_tools);
-    tools
-        .extend(command_tool_handlers(commands, shell).context("building the `cmd.<name>` tools")?);
+    tools.extend(
+        command_tool_handlers(commands, shell, body_excerpt_max_bytes)
+            .context("building the `cmd.<name>` tools")?,
+    );
     Ok(tools)
 }
 
