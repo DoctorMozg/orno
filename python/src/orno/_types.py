@@ -191,6 +191,15 @@ class CommandSpec(TypedDict):
     tool: NotRequired[CommandTool]
 
 
+class CallbackToolSpec(TypedDict):
+    """A tool served by a function passed to `orno.run(..., tools=...)`; agents call `callback.<name>`."""
+
+    description: str
+    input_schema: dict[str, JsonValue]
+    effect: DeclaredEffect
+    timeout_secs: NotRequired[int | None]
+
+
 class McpBearerAuth(TypedDict):
     kind: Literal["bearer"]
     token: SecretValue
@@ -251,6 +260,7 @@ class PlanSpec(TypedDict):
     budget: SpecBudget
     agents: NotRequired[dict[str, AgentConfig]]
     commands: NotRequired[dict[str, CommandSpec]]
+    callback_tools: NotRequired[dict[str, CallbackToolSpec]]
     mcp_servers: NotRequired[dict[str, McpStdioConfig | McpHttpConfig]]
     git: NotRequired[GitSpec | None]
     middleware: NotRequired[MiddlewareConfig]

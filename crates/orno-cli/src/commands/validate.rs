@@ -9,6 +9,7 @@ use super::script;
 /// so every command that loads a pipeline rejects the same inputs.
 pub fn run(path: &Path, flags: &RunFlags) -> Result<()> {
     let spec = script::load_spec(path, flags)?;
+    super::run::js::refuse_callback_tools(&spec)?;
     for w in spec.warnings() {
         eprintln!("warning: {w}");
     }

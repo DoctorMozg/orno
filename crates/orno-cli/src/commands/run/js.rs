@@ -21,6 +21,7 @@ use orno_core::node::worktree::WorktreeExecutor;
 use orno_core::pipeline::checks::check_endpoint;
 use orno_core::pipeline::{GitSpec, PipelineSpec, expand_agent_wildcards};
 use orno_core::script::ScriptVm;
+use orno_core::tool::CallbackHub;
 use tokio::task::JoinSet;
 use tracing::instrument::WithSubscriber;
 
@@ -47,10 +48,21 @@ fn clock_now_ms() -> f64 {
     ms
 }
 
+/// Callback tools are host functions, so only an SDK session can serve them.
+pub(crate) fn refuse_callback_tools(spec: &PipelineSpec) -> Result<()> {
+    ensure!(
+        spec.callback_tools.is_empty(),
+        "`callback_tools` are served by the orno SDK (Python `orno.run(..., tools=...)` / \
+         npm `run(..., {{ tools }})`); `orno run` cannot call them"
+    );
+    Ok(())
+}
+
 pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
     let signals = ShutdownSignals::install();
     // Loading and plan() block on the VM thread; signals queue meanwhile.
     let loaded = tokio::task::block_in_place(|| load_script_deferred(path, &flags))?;
+    refuse_callback_tools(&loaded.spec)?;
     let spec = loaded
         .spec
         .resolve_secrets(&loaded.secrets)
@@ -68,6 +80,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         env: loaded.env,
         secrets: loaded.secrets,
         redactor,
+        callbacks: None,
     };
     run_prepared(
         signals,
@@ -83,10 +96,11 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
 
 pub async fn run_sdk() -> Result<()> {
     let mut signals = ShutdownSignals::install();
+    let (callbacks, callback_calls) = CallbackHub::new();
     let (session, request) = tokio::select! {
         biased;
         sig = signals.recv() => return Err(crate::commands::Interrupted(sig).into()),
-        result = sdk::Session::open() => result?,
+        result = sdk::Session::open(Arc::clone(&callbacks), callback_calls) => result?,
     };
     ensure!(
         request
@@ -111,6 +125,7 @@ pub async fn run_sdk() -> Result<()> {
         env: request.env,
         secrets,
         redactor,
+        callbacks: Some(callbacks),
     };
     run_prepared(signals, Runtime::Sdk(session), prepared, flags).await
 }
@@ -121,6 +136,8 @@ struct Prepared {
     env: BTreeMap<String, String>,
     secrets: BTreeMap<String, String>,
     redactor: Arc<Redactor>,
+    /// The SDK session's callback hub; `None` for `orno run`, which refuses callback tools.
+    callbacks: Option<Arc<CallbackHub>>,
 }
 
 enum Runtime<'a> {
@@ -144,6 +161,7 @@ async fn run_prepared(
         env,
         secrets,
         redactor,
+        callbacks,
     } = prepared;
     let (path, vm) = match &runtime {
         Runtime::File { path, vm } => (Some(*path), Some(*vm)),
@@ -300,6 +318,8 @@ async fn run_prepared(
         bwrap,
         commands: &spec.commands,
         shell: &shell,
+        callback_tools: &spec.callback_tools,
+        callbacks: callbacks.as_ref(),
     })?;
     let runner = assemble_runner(
         BuildLoopAgentArgs {

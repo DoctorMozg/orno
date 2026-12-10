@@ -147,11 +147,27 @@ fn mask_plan_values(redactor: &Redactor, declared: &[String], plan: &mut Value, 
             });
         }
     }
+    mask_callback_tools(redactor, plan);
     if let Some(git) = plan.get_mut("git") {
         mask_fields(redactor, git, &["repo", "merge_into"]);
     }
     if let Some(tools) = plan.pointer_mut("/middleware/defaults/context_budget/tools") {
         mask_names(redactor, &tool_aliases, tools);
+    }
+}
+
+fn mask_callback_tools(redactor: &Redactor, plan: &mut Value) {
+    let Some(tools) = plan
+        .get_mut("callback_tools")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    for tool in tools.values_mut() {
+        mask_fields(redactor, tool, &["description"]);
+        if let Some(schema) = tool.get_mut("input_schema") {
+            mask_output_schema(redactor, schema);
+        }
     }
 }
 
@@ -1036,6 +1052,81 @@ mod tests {
         assert!(
             description.starts_with("Lints with ") && description.contains(" and "),
             "the command tool description keeps its non-secret text"
+        );
+    }
+    /// Agent `a` may call `callback.lookup`; `literal` is a `bash_env.set` value, and both
+    /// canaries sit in the tool's description and `secret` inside its `input_schema`.
+    fn callback_plan(literal: &str, secret: &str) -> Value {
+        json!({
+            "budget": { "max_agent_calls": 1, "timeout_secs": 60 },
+            "agents": { "a": {
+                "model": "m", "provider": "openai", "allowed_tools": ["Bash", "callback.lookup"],
+                "policy": {
+                    "max_iterations": 3, "max_total_tokens": 1000, "max_tool_calls": 5,
+                    "max_subagent_depth": 0, "allow_mutations": true, "allow_network": true,
+                    "on_parse_error": "fail",
+                    "bash_env": { "set": { "MODE": literal } },
+                },
+            } },
+            "callback_tools": { "lookup": {
+                "description": format!("Looks users up with {literal} and {secret}"),
+                "input_schema": {
+                    "type": "object",
+                    "properties": { "q": {
+                        "type": "string",
+                        "description": format!("Name to send to {secret}"),
+                    } },
+                    "required": ["q"],
+                },
+                "effect": "read_only",
+            } },
+        })
+    }
+
+    #[test]
+    fn plan_masks_callback_tools_text() {
+        const LITERAL: &str = "callback-literal-canary-7q3k";
+        const SECRET: &str = "callback-secret-canary-9z1m";
+        let scrub = |err: String| {
+            err.replace(LITERAL, "<literal>")
+                .replace(SECRET, "<secret>")
+        };
+        let plan = callback_plan(LITERAL, SECRET);
+        let declared = vec!["TOKEN".to_string()];
+        let secrets = BTreeMap::from([("TOKEN".to_string(), SECRET.to_string())]);
+        let spec = PipelineSpec::from_plan_value(plan, &declared)
+            .unwrap_or_else(|err| panic!("valid spec: {}", scrub(err.to_string())));
+
+        let mut value = spec.to_plan_display_value().expect("serializes");
+        let configured = value.get("middleware").is_some();
+        let redactor = inspection_redactor(&spec, &secrets, &declared, configured);
+        mask_plan_values(&redactor, &declared, &mut value, configured);
+        let output = serde_json::to_string_pretty(&value).expect("serializes");
+
+        // Fixed assertion messages, so a failure never prints a canary.
+        assert!(
+            !output.contains(LITERAL) && !output.contains(SECRET),
+            "orno plan output leaks a callback tool description or input_schema credential"
+        );
+        let tool = &value["callback_tools"]["lookup"];
+        let description = tool["description"].as_str().unwrap_or_default();
+        assert!(
+            description.starts_with("Looks users up with ") && description.contains(" and "),
+            "the callback tool description keeps its non-secret text"
+        );
+        let schema = &tool["input_schema"];
+        assert!(
+            schema["type"] == json!("object")
+                && schema["properties"]["q"]["type"] == json!("string")
+                && schema["required"] == json!(["q"]),
+            "the input_schema keeps its structure and property names"
+        );
+        let property = schema["properties"]["q"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            property.starts_with("Name to send to "),
+            "a schema string keeps its non-secret text"
         );
     }
 }

@@ -15,6 +15,13 @@
     "budget": {
       "$ref": "#/$defs/SpecBudget"
     },
+    "callback_tools": {
+      "description": "Tools an SDK host serves with its own functions; agents call them as `callback.<name>`.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/CallbackToolSpec"
+      }
+    },
     "commands": {
       "description": "Named external commands, called from `run()` as `ctx.cmd.<name>`.",
       "type": "object",
@@ -350,6 +357,38 @@
       "enum": [
         "5m",
         "1h"
+      ]
+    },
+    "CallbackToolSpec": {
+      "description": "A tool backed by a function of the SDK host that runs the pipeline.",
+      "type": "object",
+      "properties": {
+        "description": {
+          "description": "What the model reads about the tool; must not be blank.",
+          "type": "string"
+        },
+        "effect": {
+          "description": "Side effects the host function has, checked against the calling agent's gates.",
+          "$ref": "#/$defs/DeclaredEffect"
+        },
+        "input_schema": {
+          "description": "JSON Schema object of the arguments, shown to the model as is."
+        },
+        "timeout_secs": {
+          "description": "Seconds the host may take to answer; the calling agent's deadline caps it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "description",
+        "input_schema",
+        "effect"
       ]
     },
     "CommandFilterSettings": {

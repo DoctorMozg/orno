@@ -119,6 +119,36 @@ issues a `RuntimeWarning` when they differ. A source checkout without an
 installed distribution reports `0+unknown`, which is never compatible, and
 `run()` skips the warning.
 
+## Callback tools
+
+A plan's `callback_tools` are agent tools served by your own functions. Pass
+one function per declared name with `tools=`; the keys must match the plan's
+exactly, or `run()` raises `ValueError` before the worker starts the run. An
+agent calls the tool as `callback.<name>` once it lists that name in
+`allowed_tools`.
+
+```python
+async def lookup(args: dict[str, orno.JsonValue]) -> orno.JsonValue:
+    return {"name": args["q"], "role": "admin"}
+
+plan_spec["callback_tools"] = {"lookup": {
+    "description": "Look a user up by name.",
+    "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}},
+    "effect": "read_only",
+    "timeout_secs": 10,
+}}
+result = await orno.run(plan, pipeline, tools={"lookup": lookup})
+```
+
+A function may be synchronous or a coroutine function, typed as
+`orno.CallbackToolFn`. A string result goes to the model as is, and any other
+JSON value as compact JSON. When the function raises, the model receives
+`<ExceptionType>: <message>` as a tool error and the SDK logs the exception with
+its traceback on the `orno._run` logger. A call that outlives `timeout_secs`
+gives the model a timeout error. `orno run` cannot serve callback tools and
+refuses such a plan. See
+[Tools › `callback.<name>`](https://github.com/DoctorMozg/orno/blob/master/docs/reference/tools.md#callbackname).
+
 ## Python differences
 
 The SDK follows the JavaScript pipeline API with a few Python idioms:

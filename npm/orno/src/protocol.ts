@@ -62,11 +62,27 @@ export interface FailFrame {
   stack: string;
 }
 
+export interface ToolResultFrame {
+  type: "tool_result";
+  id: number;
+  ok: boolean;
+  content: JsonValue;
+}
+
 export type ClientFrame =
   | StartFrame
   | CallFrame
   | { type: "finish"; output?: JsonValue }
-  | FailFrame;
+  | FailFrame
+  | ToolResultFrame;
+
+export interface ToolCallFrame {
+  type: "tool_call";
+  id: number;
+  tool: string;
+  args: Record<string, JsonValue>;
+  agentNodeId: string;
+}
 
 export type EngineFrame =
   | { type: "ready"; runId: string; version: string }
@@ -74,7 +90,8 @@ export type EngineFrame =
   | { type: "event"; event: EventEnvelope }
   | { type: "reply"; id: number; ok: boolean; value: unknown }
   | { type: "finished"; ok: true }
-  | { type: "finished"; ok: false; error: string };
+  | { type: "finished"; ok: false; error: string }
+  | ToolCallFrame;
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -109,6 +126,15 @@ export function readFrame(line: string): EngineFrame {
       if (typeof data.id === "number" && Number.isSafeInteger(data.id) && data.id > 0
           && typeof data.ok === "boolean" && Object.hasOwn(data, "value")) {
         return { type: "reply", id: data.id, ok: data.ok, value: data.value };
+      }
+      break;
+    case "tool_call":
+      if (typeof data.id === "number" && Number.isSafeInteger(data.id) && data.id > 0
+          && typeof data.tool === "string" && isRecord(data.args) && typeof data.agent_node_id === "string") {
+        return {
+          type: "tool_call", id: data.id, tool: data.tool,
+          args: data.args as Record<string, JsonValue>, agentNodeId: data.agent_node_id,
+        };
       }
       break;
     case "finished":

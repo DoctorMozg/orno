@@ -18,7 +18,7 @@ use super::schema::{
     RetryPolicy, Root, RootMode,
 };
 use super::secret::SecretString;
-use super::spec::CommandSpec;
+use super::spec::{CallbackToolSpec, CommandSpec, PipelineSpec};
 
 /// One error is reported as is, several as a numbered list.
 pub(crate) fn collect_errors(mut errors: Vec<String>) -> Result<(), PipelineError> {
@@ -281,17 +281,14 @@ pub(crate) fn validate_output_cap(
     }
 }
 
-pub(crate) fn validate_agents(
-    agents: &BTreeMap<String, AgentConfig>,
-    mcp_servers: &BTreeMap<String, McpServerConfig>,
-    commands: &BTreeMap<String, CommandSpec>,
-    errors: &mut Vec<String>,
-) {
+pub(crate) fn validate_agents(spec: &PipelineSpec, errors: &mut Vec<String>) {
+    let agents = &spec.agents;
     validate_cost_coverage(agents, errors);
     let declared = Declared {
         agents,
-        mcp_servers,
-        commands,
+        mcp_servers: &spec.mcp_servers,
+        commands: &spec.commands,
+        callback_tools: &spec.callback_tools,
     };
     for (name, config) in agents {
         config.middleware.validate(
@@ -651,6 +648,7 @@ struct Declared<'a> {
     agents: &'a BTreeMap<String, AgentConfig>,
     mcp_servers: &'a BTreeMap<String, McpServerConfig>,
     commands: &'a BTreeMap<String, CommandSpec>,
+    callback_tools: &'a BTreeMap<String, CallbackToolSpec>,
 }
 
 fn validate_tool(
@@ -664,6 +662,7 @@ fn validate_tool(
         agents,
         mcp_servers,
         commands,
+        callback_tools,
     } = declared;
     if let Some(effect) = builtin_effect(tool) {
         check_effect(agent, tool, effect, &config.policy, errors);
@@ -714,11 +713,65 @@ fn validate_tool(
                 "agent `{agent}` allowed_tools: `{tool}` references undeclared command `{command}`"
             )),
         }
+    } else if let Some(callback) = tool.strip_prefix("callback.") {
+        let spec = callback_tools.get(callback);
+        validate_callback_reference(agent, &config.policy, callback, spec, errors);
     } else {
         errors.push(format!(
             "agent `{agent}` allowed_tools: `{tool}` is not a known builtin, subagent reference, \
-             mcp tool, or command tool (`cmd.<name>`)"
+             mcp tool, command tool (`cmd.<name>`), or callback tool (`callback.<name>`)"
         ));
+    }
+}
+
+/// Callback tool names reach the SDK host and the provider's wire name `callback_<name>`,
+/// so they keep to the characters every provider accepts.
+pub(crate) fn validate_callback_tools(
+    tools: &BTreeMap<String, CallbackToolSpec>,
+    errors: &mut Vec<String>,
+) {
+    for (name, tool) in tools {
+        if name.is_empty() {
+            errors.push("callback_tools: a callback tool name must not be empty".to_string());
+        } else if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            errors.push(format!(
+                "callback_tools: `{name}` is not a valid callback tool name; \
+                 use only ASCII letters, digits, `_` and `-`"
+            ));
+        }
+        let at = format!("callback_tools.{name}");
+        if tool.description.trim().is_empty() {
+            errors.push(format!("{at}.description must not be empty"));
+        }
+        if !tool.input_schema.is_object() {
+            errors.push(format!("{at}.input_schema must be a JSON Schema object"));
+        } else if let Err(problem) = jsonschema::validator_for(&tool.input_schema) {
+            errors.push(format!("{at}.input_schema does not compile: {problem}"));
+        }
+        if tool.timeout_secs == Some(0) {
+            errors.push(format!("{at}.timeout_secs must be greater than zero"));
+        }
+    }
+}
+
+/// The host function runs outside orno, so its declared effect is the grant.
+fn validate_callback_reference(
+    agent: &str,
+    policy: &AgentPolicy,
+    callback: &str,
+    spec: Option<&CallbackToolSpec>,
+    errors: &mut Vec<String>,
+) {
+    let tool = format!("callback.{callback}");
+    match spec {
+        Some(spec) => check_effect(agent, &tool, ToolEffect::from(spec.effect), policy, errors),
+        None => errors.push(format!(
+            "agent `{agent}` allowed_tools: `{tool}` references undeclared callback tool \
+             `{callback}`; declare it under `callback_tools`"
+        )),
     }
 }
 

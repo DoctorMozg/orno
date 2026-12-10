@@ -39,6 +39,9 @@ pub struct PipelineSpec {
     /// Named external commands, called from `run()` as `ctx.cmd.<name>`.
     #[serde(default)]
     pub commands: BTreeMap<String, CommandSpec>,
+    /// Tools an SDK host serves with its own functions; agents call them as `callback.<name>`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub callback_tools: BTreeMap<String, CallbackToolSpec>,
     /// Opt-in git access: worktrees and merges. Absent means neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitSpec>,
@@ -113,6 +116,21 @@ pub struct CommandTool {
     pub allow_args: bool,
 }
 
+/// A tool backed by a function of the SDK host that runs the pipeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CallbackToolSpec {
+    /// What the model reads about the tool; must not be blank.
+    pub description: String,
+    /// JSON Schema object of the arguments, shown to the model as is.
+    pub input_schema: Value,
+    /// Side effects the host function has, checked against the calling agent's gates.
+    pub effect: DeclaredEffect,
+    /// Seconds the host may take to answer; the calling agent's deadline caps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
 impl PipelineSpec {
     /// Build a spec from `plan()`'s JSON result.
     ///
@@ -160,6 +178,7 @@ impl PipelineSpec {
         let mut errors = Vec::new();
         validate_budget(&self.budget, &self.agents, &mut errors);
         validate_commands(&self.commands, &mut errors);
+        checks::validate_callback_tools(&self.callback_tools, &mut errors);
         if let Some(git) = &self.git {
             git.validate(&mut errors);
             // Their calls are the node ids `worktree#<n>` and `merge#<n>`; a
@@ -180,7 +199,7 @@ impl PipelineSpec {
             checks::validate_mcp_defaults(defaults, &mut errors);
         }
         checks::validate_mcp_servers(&self.mcp_servers, &mut errors);
-        checks::validate_agents(&self.agents, &self.mcp_servers, &self.commands, &mut errors);
+        checks::validate_agents(self, &mut errors);
         for (name, agent) in &self.agents {
             let window = self
                 .middleware

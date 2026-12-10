@@ -135,6 +135,36 @@ opening a session: its `path`, its `source` (`env` for `ORNO_BINARY`, or
 whether the two are `compatible`, which means the same major.minor. `run()`
 emits a process warning when they differ.
 
+## Callback tools
+
+A plan's `callback_tools` are agent tools served by your own functions. Pass
+one function per declared name in the `tools` option; the keys must match the
+plan's exactly, or `run()` throws an `Error` before the worker starts the run.
+An agent calls the tool as `callback.<name>` once it lists that name in
+`allowed_tools`.
+
+```ts
+const lookup: CallbackToolFn = async (args) => ({ name: args.q ?? null, role: "admin" });
+
+plan.callback_tools = {
+  lookup: {
+    description: "Look a user up by name.",
+    input_schema: { type: "object", properties: { q: { type: "string" } } },
+    effect: "read_only",
+    timeout_secs: 10,
+  },
+};
+await run(() => plan, pipeline, { tools: { lookup } });
+```
+
+A function may be synchronous or `async`. A string result goes to the model as
+is, and any other JSON value as compact JSON. When the function throws, the
+model receives `<name>: <message>` as a tool error and the SDK reports the error
+with its stack through `console.error`. A call that outlives `timeout_secs`
+gives the model a timeout error. `orno run` cannot serve callback tools and
+refuses such a plan. See
+[Tools › `callback.<name>`](https://github.com/DoctorMozg/orno/blob/master/docs/reference/tools.md#callbackname).
+
 ## Middleware
 
 Set `middleware` in `PlanSpec` to configure defaults. An agent inherits any

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, Write};
+use std::sync::Arc;
 use std::thread;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -9,6 +10,7 @@ use orno_core::error::ScriptError;
 use orno_core::events::{CallMetadata, StreamingSink};
 use orno_core::execution::{RunnerConfig, ScriptRunOutcome, new_run_id};
 use orno_core::script::{CallRequest, ExternalReply, HostCall, HostKind, ScriptEvent, ScriptRun};
+use orno_core::tool::{CallbackCall, CallbackHub, CallbackReply};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Number, Value, json};
@@ -24,6 +26,8 @@ pub(super) struct Session {
     pub(super) run_id: String,
     pub(super) disconnected: oneshot::Receiver<()>,
     incoming: mpsc::Receiver<Result<Incoming>>,
+    callbacks: Arc<CallbackHub>,
+    callback_calls: mpsc::UnboundedReceiver<CallbackCall>,
 }
 
 #[derive(Deserialize)]
@@ -128,6 +132,12 @@ enum Incoming {
         #[serde(default)]
         stack: String,
     },
+    ToolResult {
+        id: u64,
+        ok: bool,
+        #[serde(default)]
+        content: Value,
+    },
 }
 
 #[derive(Deserialize)]
@@ -161,14 +171,22 @@ impl From<CallKind> for HostKind {
 }
 
 impl Session {
-    pub(super) async fn open() -> Result<(Self, StartRequest)> {
+    /// Opens the session; callback tool calls sent through `callbacks` reach the host
+    /// once the run starts, and the hub closes when the host goes away.
+    pub(super) async fn open(
+        callbacks: Arc<CallbackHub>,
+        callback_calls: mpsc::UnboundedReceiver<CallbackCall>,
+    ) -> Result<(Self, StartRequest)> {
         let (incoming, receiver) = mpsc::channel(32);
         let (connection, disconnected) = oneshot::channel();
+        let reader_callbacks = Arc::clone(&callbacks);
         // A blocked stdin read cannot delay Tokio shutdown on a budget breach.
         thread::Builder::new()
             .name("orno-sdk-stdin".to_string())
             .spawn(move || {
                 read_requests(&incoming);
+                // Nothing can answer a pending callback once stdin is gone.
+                reader_callbacks.close();
                 drop(connection);
             })
             .context("starting the SDK protocol reader")?;
@@ -176,6 +194,8 @@ impl Session {
             run_id: new_run_id(),
             disconnected,
             incoming: receiver,
+            callbacks,
+            callback_calls,
         };
         send(&json!({
             "type": "ready",
@@ -193,7 +213,8 @@ impl Session {
         send(&json!({"type": "started"}))?;
         let (events, receiver) = mpsc::unbounded_channel();
         tasks.spawn(async move {
-            let result = bridge(&mut self.incoming, &events).await;
+            let result = bridge(&mut self, &events).await;
+            self.callbacks.close();
             if events.send(ScriptEvent::Finished(result)).is_err() {
                 tracing::debug!("the SDK run ended before its callback settled");
             }
@@ -215,14 +236,14 @@ fn read_requests(incoming: &mpsc::Sender<Result<Incoming>>) {
 }
 
 async fn bridge(
-    incoming: &mut mpsc::Receiver<Result<Incoming>>,
+    session: &mut Session,
     events: &mpsc::UnboundedSender<ScriptEvent>,
 ) -> Result<Option<Value>, ScriptError> {
     let (reply_tx, mut replies) = mpsc::unbounded_channel::<ExternalReply>();
     let mut seq = HashMap::new();
     loop {
         tokio::select! {
-            request = incoming.recv() => match request {
+            request = session.incoming.recv() => match request {
                 Some(Ok(Incoming::Call(call))) => {
                     let call = call.prepare(&mut seq, reply_tx.clone())
                         .map_err(|err| protocol_error(&err))?;
@@ -237,6 +258,9 @@ async fn bridge(
                     };
                     return Err(ScriptError::Exception { message, stack });
                 },
+                Some(Ok(Incoming::ToolResult { id, ok, content })) => {
+                    session.callbacks.resolve(id, CallbackReply { ok, content });
+                },
                 Some(Ok(Incoming::Start(_))) => {
                     return Err(ScriptError::Engine("SDK run was already started".to_string()));
                 },
@@ -246,6 +270,16 @@ async fn bridge(
             Some(reply) = replies.recv() => {
                 send(&json!({"type": "reply", "id": reply.id, "ok": reply.ok, "value": reply.value}))
                     .map_err(|err| protocol_error(&err))?;
+            },
+            Some(call) = session.callback_calls.recv() => {
+                send(&json!({
+                    "type": "tool_call",
+                    "id": call.id,
+                    "tool": call.tool,
+                    "args": call.args,
+                    "agent_node_id": call.agent_node_id,
+                }))
+                .map_err(|err| protocol_error(&err))?;
             },
         }
     }

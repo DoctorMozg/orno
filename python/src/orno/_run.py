@@ -22,6 +22,7 @@ from ._protocol import (
     EngineFrame,
     Finished,
     Reply,
+    ToolCall,
     call_error,
     decode_frame,
     encode_frame,
@@ -41,6 +42,10 @@ from ._types import (
 Plan: TypeAlias = Callable[[PlanContext], PlanSpec]
 RunCallback: TypeAlias = Callable[[RunContext], OutputT | Awaitable[OutputT]]
 EventCallback: TypeAlias = Callable[[EventEnvelope], None]
+# JsonValue is a recursive string alias, so the union stays a forward reference.
+CallbackToolFn: TypeAlias = Callable[
+    [dict[str, JsonValue]], "JsonValue | Awaitable[JsonValue]"
+]
 EventErrorPolicy: TypeAlias = Literal["log", "raise"]
 PathInput: TypeAlias = str | PathLike[str]
 
@@ -178,6 +183,7 @@ class _Options:
     on_event: EventCallback | None
     on_event_error: EventErrorPolicy
     timeout_secs: float | None
+    tools: Mapping[str, CallbackToolFn]
 
 
 def _handshake_timeout(elapsed: float) -> OrnoError:
@@ -286,6 +292,22 @@ def _deliver_event(options: _Options, envelope: EventEnvelope) -> None:
         )
 
 
+def _check_tools(spec: PlanSpec, tools: Mapping[str, CallbackToolFn]) -> None:
+    """Every declared callback tool needs a handler, and every handler a declaration."""
+    declared_tools = spec.get("callback_tools")
+    declared = set(declared_tools) if isinstance(declared_tools, dict) else set()
+    missing = sorted(declared - set(tools))
+    extra = sorted(set(tools) - declared)
+    if not missing and not extra:
+        return
+    problems = []
+    if missing:
+        problems.append(f"no handler in tools= for callback_tools {missing}")
+    if extra:
+        problems.append(f"tools= handlers {extra} have no callback_tools declaration")
+    raise ValueError("The tools do not match the plan: " + "; ".join(problems))
+
+
 class _Session:
     def __init__(self, worker: _Worker) -> None:
         self._worker = worker
@@ -293,6 +315,45 @@ class _Session:
         self._next_id = 0
         self._stopped = False
         self._callback_error: Exception | None = None
+        self._tools: Mapping[str, CallbackToolFn] = MappingProxyType({})
+        self._tool_tasks: set[asyncio.Task[None]] = set()
+
+    async def _call_tool(self, call: ToolCall) -> None:
+        name = call["tool"]
+        try:
+            candidate = self._tools[name](call["args"])
+            content = await candidate if isinstance(candidate, Awaitable) else candidate
+            reply = encode_frame(
+                {
+                    "type": "tool_result",
+                    "id": call["id"],
+                    "ok": True,
+                    "content": content,
+                }
+            )
+        except Exception as exc:
+            _LOG.warning(
+                "Callback tool %r raised; the model receives the error",
+                name,
+                exc_info=True,
+            )
+            reply = encode_frame(
+                {
+                    "type": "tool_result",
+                    "id": call["id"],
+                    "ok": False,
+                    "content": f"{type(exc).__name__}: {exc}",
+                }
+            )
+        try:
+            await self._worker.write(reply)
+        except OrnoError:
+            _LOG.debug("Orno ended before callback tool %r answered", name)
+
+    def _start_tool(self, call: ToolCall) -> None:
+        task = asyncio.create_task(self._call_tool(call))
+        self._tool_tasks.add(task)
+        task.add_done_callback(self._tool_tasks.discard)
 
     async def _dispatch(self, request: CallRequest) -> JsonValue:
         if self._stopped:
@@ -384,6 +445,8 @@ class _Session:
         if not isinstance(candidate, dict):
             raise TypeError("plan() must return a plan object synchronously")
         spec = cast(PlanSpec, candidate)
+        _check_tools(spec, options.tools)
+        self._tools = options.tools
         await self._worker.send(
             {
                 "type": "start",
@@ -432,6 +495,8 @@ class _Session:
                                 )
                             case "reply" if invocation is not None:
                                 self._reply(frame)
+                            case "tool_call" if invocation is not None:
+                                self._start_tool(frame)
                             case "finished" if invocation is not None:
                                 terminal = frame
                                 break
@@ -485,9 +550,13 @@ class _Session:
             # Cancel the task first so callbacks see a real task cancellation.
             if invocation is not None:
                 invocation.cancel()
+            tool_tasks = list(self._tool_tasks)
+            for task in tool_tasks:
+                task.cancel()
             self._stop()
             if invocation is not None:
                 await asyncio.gather(invocation, return_exceptions=True)
+            await asyncio.gather(*tool_tasks, return_exceptions=True)
 
 
 def _secret_map(secrets: object) -> dict[str, str]:
@@ -510,6 +579,21 @@ def _secret_map(secrets: object) -> dict[str, str]:
             )
         checked[name] = value
     return checked
+
+
+def _tool_map(tools: object) -> Mapping[str, CallbackToolFn]:
+    if not isinstance(tools, Mapping):
+        raise TypeError(
+            f"tools must map callback tool names to functions, got {type(tools).__name__}"
+        )
+    checked: dict[str, CallbackToolFn] = {}
+    for name, handler in cast(Mapping[object, object], tools).items():
+        if not isinstance(name, str):
+            raise TypeError(f"tool names must be strings, got {type(name).__name__}")
+        if not callable(handler):
+            raise TypeError(f"tool {name!r} must be callable")
+        checked[name] = cast(CallbackToolFn, handler)
+    return MappingProxyType(checked)
 
 
 def _check_on_event(on_event: EventCallback | None, policy: object) -> None:
@@ -540,13 +624,15 @@ async def run(
     max_parallel: int | None = None,
     excerpt_bytes: int | None = None,
     max_node_output_bytes: int | None = None,
+    tools: Mapping[str, CallbackToolFn] | None = None,
 ) -> RunResult[OutputT]:
     """Validate a plan and execute a Python callback with the native Orno engine.
 
     A supplied worker_env replaces the worker's inherited process environment.
     The env mapping remains the pipeline data exposed in ctx.env. secrets maps
     each declared secret name to its value. timeout_secs bounds a hung worker
-    and defaults to the budget's timeout_secs + 60.
+    and defaults to the budget's timeout_secs + 60. tools maps each of the
+    plan's callback_tools to the function that serves it.
     """
     if not callable(plan) or not callable(callback):
         raise TypeError("orno.run() requires plan and run callbacks")
@@ -571,6 +657,7 @@ async def run(
         )
         if value is not None
     }
+    tool_handlers = _tool_map(MappingProxyType({}) if tools is None else tools)
     options = _Options(
         env=MappingProxyType(dict(env or {})),
         secrets=MappingProxyType(secret_values),
@@ -578,6 +665,7 @@ async def run(
         on_event=on_event,
         on_event_error=on_event_error,
         timeout_secs=timeout_secs,
+        tools=tool_handlers,
     )
     worker = await _Worker.start(cwd, worker_env)
     try:

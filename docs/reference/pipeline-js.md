@@ -121,6 +121,7 @@ The generated TypeScript declarations name this type `PlanContext`.
 | `agents`      | no       | map of name to agent            | [agents](#agents)          |
 | `mcp_servers` | no       | map of name to server           | [mcp_servers](#mcp_servers) |
 | `commands`    | no       | map of name to command          | [commands](#commands)      |
+| `callback_tools` | no    | map of name to callback tool    | [callback.\<name\>](tools.md#callbackname) (SDK only) |
 | `git`         | no       | object                          | [git](#git)                |
 | `middleware`  | no       | object                          | [Middleware defaults](middleware.md) |
 | `retry`       | no       | object                          | [retry](#retry)            |
