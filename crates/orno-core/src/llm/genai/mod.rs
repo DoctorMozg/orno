@@ -56,9 +56,9 @@ pub(crate) fn has_legacy_effort_suffix(provider: &str, model: &str) -> bool {
             || (provider == "anthropic" && model.ends_with("-None")))
 }
 
-/// Ceiling on one `exec_chat` attempt. Reasoning models can think for
-/// minutes before the first byte, so this is generous; it exists to cut
-/// a connection that hangs forever, not to bound normal latency.
+/// Ceiling on one non-streamed attempt and on a stream's connect plus first event.
+/// Reasoning models can think for minutes before the first byte, so this is
+/// generous; it exists to cut a connection that hangs forever, not to bound normal latency.
 const LLM_REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
 
 /// `(provider, base_url)` of an overridden endpoint.
