@@ -42,7 +42,7 @@ fn start(vm: &ScriptVm) -> ScriptRun {
 
 async fn next_call(run: &mut ScriptRun) -> HostCall {
     match run.next().await.expect("the VM answers") {
-        ScriptEvent::Call(call) => call,
+        ScriptEvent::Call(call) => *call,
         ScriptEvent::Finished(result) => panic!("expected a call, run finished: {result:?}"),
     }
 }

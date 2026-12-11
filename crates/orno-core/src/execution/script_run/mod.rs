@@ -581,7 +581,7 @@ impl<'a> Driver<'a> {
                     };
                     match event.event {
                         ScriptEvent::Call(call) => {
-                            if let Some(kind) = self.admit(call) {
+                            if let Some(kind) = self.admit(*call) {
                                 script.abort();
                                 return End::Breach(kind);
                             }

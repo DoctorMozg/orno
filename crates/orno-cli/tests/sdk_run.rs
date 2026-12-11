@@ -267,7 +267,11 @@ fn ready_announces_the_worker_version_and_protocol() {
     assert_eq!(ready["type"], "ready");
     assert_eq!(ready["version"], env!("CARGO_PKG_VERSION"), "{ready}");
     assert_eq!(ready["protocol"], 1, "{ready}");
-    assert_eq!(ready["capabilities"], json!(["cancel"]), "{ready}");
+    assert_eq!(
+        ready["capabilities"],
+        json!(["cancel", "deltas"]),
+        "{ready}"
+    );
     drop(stdin);
     child.wait().expect("wait for Orno");
 }
@@ -445,6 +449,172 @@ fn require_test_transport() {
 
 #[cfg(feature = "test-transport")]
 fn require_test_transport() {}
+
+fn stream_plan() -> Value {
+    json!({
+        "budget": {"max_agent_calls": 1, "timeout_secs": 10},
+        "agents": {"helper": {
+            "model": "m", "provider": "openai", "allowed_tools": [],
+            "policy": {"max_iterations": 1, "max_total_tokens": 100_000,
+                "max_tool_calls": 1, "max_subagent_depth": 0,
+                "allow_mutations": false, "allow_network": false,
+                "max_parse_retries": 0}
+        }}
+    })
+}
+
+fn sdk_stream_call(plan: &Value, response: &Value, secrets: &Value, stream: bool) -> Vec<Value> {
+    require_test_transport();
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let tape = dir.path().join("responses.json");
+    std::fs::write(&tape, json!([response]).to_string()).expect("write scripted reply");
+    let mut child = sdk_command()
+        .current_dir(dir.path())
+        .env_remove("OPENAI_API_KEY")
+        .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+        .env("ORNO_TEST_SCRIPTED_TAPE", &tape)
+        .spawn()
+        .expect("launch Orno");
+    let mut stdin = child.stdin.take().expect("SDK stdin");
+    let frames = Frames::read(BufReader::new(child.stdout.take().expect("SDK stdout")));
+    let next = || frames.0.recv_timeout(FRAME_WAIT).expect("SDK frame");
+    assert_eq!(next()["type"], "ready");
+    send(&mut stdin, &start_frame(plan, secrets));
+    assert_eq!(next()["type"], "started");
+    let mut call = json!({"type": "call", "id": 41, "kind": "agent", "name": "helper",
+        "payload": {"prompt": "Tell me the answer."}});
+    if stream {
+        call["stream"] = json!(true);
+    }
+    send(&mut stdin, &call);
+
+    let mut timeline = Vec::new();
+    loop {
+        let frame = next();
+        let is_reply = frame["type"] == "reply";
+        assert_ne!(frame["type"], "finished", "{frame}");
+        timeline.push(frame);
+        if is_reply {
+            break;
+        }
+    }
+    send(&mut stdin, &json!({"type": "finish"}));
+    timeline.extend(frames.rest());
+    drop(stdin);
+    assert!(
+        child.wait().expect("wait for Orno").success(),
+        "{timeline:?}"
+    );
+    timeline
+}
+
+fn sdk_stream_text(timeline: &[Value]) -> (String, &str) {
+    let reply_idx = timeline
+        .iter()
+        .position(|frame| frame["type"] == "reply")
+        .unwrap();
+    let reply = &timeline[reply_idx];
+    assert_eq!(reply["id"], 41, "{reply}");
+    assert_eq!(reply["ok"], true, "{reply}");
+    let mut joined = String::new();
+    for (idx, frame) in timeline
+        .iter()
+        .enumerate()
+        .filter(|(_, frame)| frame["type"] == "delta")
+    {
+        assert!(idx < reply_idx, "delta came after reply: {frame}");
+        assert_eq!(frame["id"], 41, "{frame}");
+        assert_eq!(frame["node_id"], "helper#1", "{frame}");
+        assert_eq!(frame["kind"], "text", "{frame}");
+        let text = frame["text"].as_str().expect("delta text");
+        assert!(!text.is_empty(), "{frame}");
+        joined.push_str(text);
+    }
+    (joined, reply["value"]["text"].as_str().expect("reply text"))
+}
+
+#[test]
+fn sdk_stream_plain_text_is_opt_in() {
+    let response = json!({"content": "A plain reply", "finish_reason": "stop"});
+    for (stream, expected) in [(true, "A plain reply"), (false, "")] {
+        let timeline = sdk_stream_call(&stream_plan(), &response, &json!({}), stream);
+        let (deltas, reply) = sdk_stream_text(&timeline);
+        assert_eq!(deltas, expected);
+        assert_eq!(reply, "A plain reply");
+    }
+}
+
+#[test]
+fn sdk_stream_structured_output_only_streams_the_model_text() {
+    let mut plan = stream_plan();
+    plan["agents"]["helper"]["output_schema"] = json!({"type": "object",
+        "properties": {"answer": {"type": "string"}}, "required": ["answer"]});
+    let response = json!({"content": "Here it is", "finish_reason": "tool_calls", "tool_calls": [
+        {"call_id": "respond", "fn_name": "Respond", "fn_arguments": {"answer": "done"}}
+    ]});
+    let timeline = sdk_stream_call(&plan, &response, &json!({}), true);
+    let (deltas, reply) = sdk_stream_text(&timeline);
+    assert_eq!(deltas, "Here it is");
+    assert_eq!(reply, r#"{"answer":"done"}"#);
+}
+
+#[test]
+fn sdk_stream_redacts_overlapping_secrets_across_frames() {
+    let response = json!({"content": "before abc-XYZ-def after", "finish_reason": "stop"});
+    let secrets = json!({"FIRST": "abc-XYZ", "SECOND": "XYZ-def"});
+    let timeline = sdk_stream_call(&stream_plan(), &response, &secrets, true);
+    let (deltas, reply) = sdk_stream_text(&timeline);
+    assert_eq!(deltas, "before *** after");
+    assert_eq!(deltas, reply);
+    for frame in &timeline {
+        let text = frame.to_string();
+        for fragment in ["abc-", "XYZ", "-def"] {
+            assert!(!text.contains(fragment), "{frame}");
+        }
+    }
+}
+
+#[test]
+fn sdk_stream_is_disabled_under_pii_middleware() {
+    let mut plan = stream_plan();
+    plan["middleware"] = json!({"pii": {"recognizers": [
+        {"id": "email", "kind": "email", "action": "redact"}
+    ]}});
+    let response = json!({"content": "A plain reply", "finish_reason": "stop"});
+    let timeline = sdk_stream_call(&plan, &response, &json!({}), true);
+    let (deltas, reply) = sdk_stream_text(&timeline);
+    assert!(deltas.is_empty());
+    assert_eq!(reply, "A plain reply");
+}
+
+#[test]
+fn sdk_stream_rejects_command_calls() {
+    let mut child = sdk();
+    let mut stdin = child.stdin.take().expect("SDK stdin");
+    let frames = Frames::read(BufReader::new(child.stdout.take().expect("SDK stdout")));
+    let mut events = Vec::new();
+    assert_eq!(frames.next_past_events(&mut events)["type"], "ready");
+    let mut plan = small_budget();
+    plan["commands"] = json!({"measure": {"argv": ["echo"]}});
+    send(&mut stdin, &start_frame(&plan, &json!({})));
+    assert_eq!(frames.next_past_events(&mut events)["type"], "started");
+    send(
+        &mut stdin,
+        &json!({"type": "call", "id": 1, "kind": "cmd", "name": "measure",
+        "stream": true, "payload": {"args": []}}),
+    );
+    let frame = frames.next_past_events(&mut events);
+    assert_eq!(frame["type"], "finished", "{frame}");
+    assert_eq!(frame["ok"], false, "{frame}");
+    assert!(
+        frame["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("only agent calls stream")),
+        "{frame}"
+    );
+    drop(stdin);
+    assert!(!child.wait().expect("wait for Orno").success());
+}
 
 /// The `output_excerpt` of the one `Read` call an agent makes on a 6.8 KB file.
 fn read_excerpt(excerpt_bytes: Option<u64>) -> String {

@@ -66,6 +66,7 @@ struct Patterns {
     values: Vec<String>,
     /// `None` when no secrets were registered so the no-op path costs nothing.
     ac: Option<AhoCorasick>,
+    max_secret_len: usize,
 }
 
 impl Patterns {
@@ -83,7 +84,52 @@ impl Patterns {
                     .expect("Redactor: Aho-Corasick build failed on valid UTF-8 secret values"),
             )
         };
-        Self { values, ac }
+        let max_secret_len = values.iter().map(String::len).max().unwrap_or(0);
+        Self {
+            values,
+            ac,
+            max_secret_len,
+        }
+    }
+
+    fn redact<'a>(&self, s: &'a str) -> Cow<'a, str> {
+        let spans = self.secret_spans(s, 0);
+        if spans.is_empty() {
+            return Cow::Borrowed(s);
+        }
+        let mut out = String::with_capacity(s.len());
+        let mut last = 0;
+        for (start, end) in spans {
+            out.push_str(&s[last..start]);
+            out.push_str(REDACTION_MARKER);
+            last = end;
+        }
+        out.push_str(&s[last..]);
+        Cow::Owned(out)
+    }
+
+    /// Overlaps merge, including matches that touch retained bytes of an open span.
+    /// Adjacent matches each keep their own marker.
+    fn secret_spans(&self, s: &str, open_end: usize) -> Vec<(usize, usize)> {
+        let Some(ac) = self.ac.as_ref() else {
+            return Vec::new();
+        };
+        let mut matches: Vec<(usize, usize)> = ac
+            .find_overlapping_iter(s)
+            .map(|m| (m.start(), m.end()))
+            .collect();
+        matches.sort_unstable();
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(matches.len());
+        if open_end > 0 {
+            spans.push((0, open_end));
+        }
+        for (start, end) in matches {
+            match spans.last_mut() {
+                Some(last) if start < last.1 => last.1 = last.1.max(end),
+                _ => spans.push((start, end)),
+            }
+        }
+        spans
     }
 }
 
@@ -229,41 +275,7 @@ impl Redactor {
     /// single scan. Returns `Borrowed` when nothing matched.
     #[must_use]
     pub fn redact<'a>(&self, s: &'a str) -> Cow<'a, str> {
-        let spans = self.secret_spans(s);
-        if spans.is_empty() {
-            return Cow::Borrowed(s);
-        }
-        let mut out = String::with_capacity(s.len());
-        let mut last = 0;
-        for (start, end) in spans {
-            out.push_str(&s[last..start]);
-            out.push_str(REDACTION_MARKER);
-            last = end;
-        }
-        out.push_str(&s[last..]);
-        Cow::Owned(out)
-    }
-
-    /// Byte ranges to redact, ascending. Overlapping matches merge into one
-    /// range; adjacent ones stay separate so each secret keeps its marker.
-    fn secret_spans(&self, s: &str) -> Vec<(usize, usize)> {
-        let patterns = self.current();
-        let Some(ac) = patterns.ac.as_ref() else {
-            return Vec::new();
-        };
-        let mut matches: Vec<(usize, usize)> = ac
-            .find_overlapping_iter(s)
-            .map(|m| (m.start(), m.end()))
-            .collect();
-        matches.sort_unstable();
-        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(matches.len());
-        for (start, end) in matches {
-            match spans.last_mut() {
-                Some(last) if start < last.1 => last.1 = last.1.max(end),
-                _ => spans.push((start, end)),
-            }
-        }
-        spans
+        self.current().redact(s)
     }
 
     /// Redact first, then bound the length. Bounding first could cut a
@@ -281,12 +293,7 @@ impl Redactor {
     /// included; `0` for a no-op redactor.
     #[must_use]
     pub(crate) fn max_secret_len(&self) -> usize {
-        self.current()
-            .values
-            .iter()
-            .map(String::len)
-            .max()
-            .unwrap_or(0)
+        self.current().max_secret_len
     }
 
     /// Redact `s` and bound the result to `cap` bytes, no marker. `s` may
@@ -294,9 +301,10 @@ impl Redactor {
     /// straddling the cap is matched whole.
     #[must_use]
     pub(crate) fn redact_capped(&self, s: &str, cap: usize) -> String {
+        let patterns = self.current();
         if s.len() <= cap {
             // A 1-2 byte secret redacts to the longer `***`, so bound this path too.
-            let mut out = self.redact(s).into_owned();
+            let mut out = patterns.redact(s).into_owned();
             out.truncate(out.floor_char_boundary(cap));
             return out;
         }
@@ -304,14 +312,14 @@ impl Redactor {
         // Only a span starting before the cap may extend the cut; anything
         // else past the cap is dropped before redaction so marker shrinkage
         // cannot pull it into the bounded output.
-        for (_, end) in self
-            .secret_spans(s)
+        for (_, end) in patterns
+            .secret_spans(s, 0)
             .into_iter()
             .take_while(|(start, _)| *start < cap)
         {
             cut = cut.max(end);
         }
-        let mut redacted = self.redact(&s[..cut]).into_owned();
+        let mut redacted = patterns.redact(&s[..cut]).into_owned();
         redacted.truncate(redacted.floor_char_boundary(cap));
         redacted
     }
@@ -402,6 +410,83 @@ fn percent_encode(s: &str, lowercase_hex: bool) -> String {
 // `AhoCorasick` is not `Debug`, so we omit it from the printed form and
 // surface only the secret count. Secret values themselves must never be
 // emitted through `Debug` — that would defeat the redactor's purpose.
+/// Redacts one stream of text, holding enough original bytes to match secrets across chunks.
+pub struct DeltaRedactor {
+    redactor: Arc<Redactor>,
+    held: String,
+    /// Bytes at the start of `held` already represented by an emitted marker.
+    open_end: usize,
+}
+
+impl DeltaRedactor {
+    /// Start a stream that uses the run's current patterns on every chunk.
+    #[must_use]
+    pub fn new(redactor: Arc<Redactor>) -> Self {
+        Self {
+            redactor,
+            held: String::new(),
+            open_end: 0,
+        }
+    }
+
+    /// Return the redacted prefix that future chunks can no longer change.
+    #[must_use]
+    pub fn push(&mut self, chunk: &str) -> String {
+        let patterns = self.redactor.current();
+        if patterns.max_secret_len == 0 {
+            return chunk.to_owned();
+        }
+        self.held.push_str(chunk);
+        self.release(&patterns, patterns.max_secret_len - 1)
+    }
+
+    /// Release the redacted tail and reset for a new stream.
+    #[must_use]
+    pub fn finish(&mut self) -> String {
+        let patterns = self.redactor.current();
+        self.release(&patterns, 0)
+    }
+
+    fn release(&mut self, patterns: &Patterns, lookbehind: usize) -> String {
+        // A later match can only start within `lookbehind` bytes of the end.
+        let cut = self
+            .held
+            .floor_char_boundary(self.held.len().saturating_sub(lookbehind));
+        let mut out = String::new();
+        let mut last = 0;
+        for (start, end) in patterns.secret_spans(&self.held, self.open_end) {
+            let already_marked = start == 0 && self.open_end > 0;
+            if start >= cut && !already_marked {
+                break;
+            }
+            out.push_str(&self.held[last..start]);
+            if !already_marked {
+                out.push_str(REDACTION_MARKER);
+            }
+            if end > cut {
+                // An overlap can extend this span only through its retained tail.
+                let keep = self
+                    .held
+                    .floor_char_boundary(end.saturating_sub(lookbehind))
+                    .max(start);
+                self.held.drain(..keep);
+                self.open_end = end - keep;
+                return out;
+            }
+            last = end;
+        }
+        out.push_str(&self.held[last..cut]);
+        self.held.drain(..cut);
+        self.open_end = 0;
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_len(&self) -> usize {
+        self.held.len()
+    }
+}
+
 impl fmt::Debug for Redactor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Redactor")
@@ -422,6 +507,122 @@ mod tests {
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
         Redactor::new(&map)
+    }
+
+    fn assert_delta_redaction(redactor: &Arc<Redactor>, chunks: &[&str], expected: &str) {
+        let mut stream = DeltaRedactor::new(Arc::clone(redactor));
+        let mut joined = String::new();
+        for chunk in chunks {
+            joined.push_str(&stream.push(chunk));
+            assert!(
+                expected.starts_with(&joined),
+                "unexpected prefix {joined:?}"
+            );
+        }
+        joined.push_str(&stream.finish());
+        assert_eq!(joined, expected);
+        assert_eq!(joined, redactor.redact(&chunks.concat()));
+        assert!(stream.finish().is_empty());
+    }
+
+    #[rstest]
+    #[case("sk-SECRET-1234", "before sk-SECRET-1234 after", "before *** after")]
+    #[case("secret", "before c2VjcmV0 after", "before *** after")]
+    #[case("secret", "🍎 é secret 東京", "🍎 é *** 東京")]
+    fn delta_redaction_matches_whole_text_at_every_boundary(
+        #[case] secret: &str,
+        #[case] input: &str,
+        #[case] expected: &str,
+    ) {
+        let redactor = Arc::new(redactor_with(&[("key", secret)]));
+        for cut in (0..=input.len()).filter(|&cut| input.is_char_boundary(cut)) {
+            let (left, right) = input.split_at(cut);
+            assert_delta_redaction(&redactor, &[left, right], expected);
+        }
+    }
+
+    #[test]
+    fn delta_redaction_across_one_to_three_byte_chunks() {
+        let secret = "sk-SECRET-1234";
+        let redactor = Arc::new(redactor_with(&[("key", secret)]));
+        for width in 1..=3 {
+            let chunks: Vec<_> = b"before sk-SECRET-1234 after"
+                .chunks(width)
+                .map(|bytes| std::str::from_utf8(bytes).unwrap())
+                .collect();
+            assert_delta_redaction(&redactor, &chunks, "before *** after");
+        }
+    }
+
+    #[test]
+    fn delta_redaction_merges_overlaps_at_every_pair_of_cuts() {
+        let redactor = Arc::new(redactor_with(&[("a", "abc"), ("b", "cde")]));
+        assert_delta_redaction(&redactor, &["abc", "de"], "***");
+        let input = "xxabcdeyy";
+        for first in 0..=input.len() {
+            for second in first..=input.len() {
+                assert_delta_redaction(
+                    &redactor,
+                    &[&input[..first], &input[first..second], &input[second..]],
+                    "xx***yy",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn delta_redaction_without_secrets_releases_each_chunk() {
+        let mut stream = DeltaRedactor::new(Arc::new(Redactor::default()));
+        for chunk in ["one", "", "é two"] {
+            assert_eq!(stream.push(chunk), chunk);
+        }
+        assert!(stream.finish().is_empty());
+    }
+
+    #[test]
+    fn delta_redaction_keeps_long_overlap_chains_bounded() {
+        let redactor = Arc::new(redactor_with(&[("key", "aa")]));
+        let bound = 2 * redactor.max_secret_len() + 3;
+        let mut stream = DeltaRedactor::new(Arc::clone(&redactor));
+        let mut joined = String::new();
+        let input = "a".repeat(1024 * 1024);
+        for chunk in input.as_bytes().chunks(3) {
+            joined.push_str(&stream.push(std::str::from_utf8(chunk).unwrap()));
+            assert!("***".starts_with(&joined));
+            assert!(stream.held_len() <= bound);
+        }
+        joined.push_str(&stream.finish());
+        assert_eq!(joined, "***");
+        assert_eq!(joined, redactor.redact(&input));
+    }
+
+    #[test]
+    fn delta_redaction_keeps_adjacent_matches_separate() {
+        let redactor = Arc::new(redactor_with(&[("a", "aa"), ("b", "xyz")]));
+        assert_delta_redaction(&redactor, &["aaaa", "aa", "xy", "z tail"], "****** tail");
+    }
+
+    #[test]
+    fn delta_redaction_uses_secrets_registered_between_pushes() {
+        let redactor = Arc::new(redactor_with(&[("key", "aa")]));
+        let mut stream = DeltaRedactor::new(Arc::clone(&redactor));
+        let before = stream.push("hello world ");
+        assert_eq!(before, "hello wor");
+        redactor.register("brand-new-secret");
+        let after = stream.push("brand-new-") + &stream.push("secret tail") + &stream.finish();
+        assert_eq!(after, "ld *** tail");
+    }
+
+    #[test]
+    fn delta_redaction_keeps_an_open_span_across_registration() {
+        let redactor = Arc::new(redactor_with(&[("key", "aa")]));
+        let mut stream = DeltaRedactor::new(Arc::clone(&redactor));
+        assert_eq!(stream.push("aaaaaaaa"), "***");
+        redactor.register("abc-longer-secret");
+        assert!(stream.push("bc-longer-").is_empty());
+        let rest = stream.push("secret tail") + &stream.finish();
+        assert_eq!(rest, " tail");
+        assert_eq!(redactor.redact("aaaaaaaabc-longer-secret tail"), "*** tail");
     }
 
     #[test]
