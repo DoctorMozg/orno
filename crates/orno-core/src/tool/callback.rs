@@ -57,8 +57,18 @@ struct HubState {
 
 #[derive(Debug)]
 struct Pending {
-    reply: oneshot::Sender<CallbackReply>,
+    reply: oneshot::Sender<CallbackAnswer>,
     agent_node_id: String,
+}
+
+type CallbackAnswer = Result<CallbackReply, CallbackFailure>;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CallbackFailure {
+    #[error("callback retired because its agent call was cancelled")]
+    Retired,
+    #[error("the SDK host that serves callback tools disconnected")]
+    HostGone,
 }
 
 impl CallbackHub {
@@ -84,7 +94,7 @@ impl CallbackHub {
             debug!(callback.id = id, "ignoring a reply to no pending callback");
             return;
         };
-        if waiting.reply.send(reply).is_err() {
+        if waiting.reply.send(Ok(reply)).is_err() {
             debug!(callback.id = id, "the callback caller stopped waiting");
         }
     }
@@ -103,20 +113,25 @@ impl CallbackHub {
         }
     }
 
-    /// The agent call `agent_node_id` was cancelled: its pending calls are dropped, so their
-    /// waiters see the host gone, and its later calls are refused.
+    /// Retires pending callbacks for the cancelled agent call and refuses its later callbacks.
     pub fn cancel_node(&self, agent_node_id: &str) {
-        let mut state = self.lock();
-        state.cancelled.insert(agent_node_id.to_string());
-        let before = state.pending.len();
-        state
-            .pending
-            .retain(|_, pending| pending.agent_node_id != agent_node_id);
+        let retired: Vec<_> = {
+            let mut state = self.lock();
+            state.cancelled.insert(agent_node_id.to_string());
+            state
+                .pending
+                .extract_if(|_, pending| pending.agent_node_id == agent_node_id)
+                .map(|(_, pending)| pending.reply)
+                .collect()
+        };
         debug!(
             node.id = %agent_node_id,
-            dropped = before - state.pending.len(),
+            retired = retired.len(),
             "callback calls of a cancelled agent call dropped"
         );
+        for reply in retired {
+            drop(reply.send(Err(CallbackFailure::Retired)));
+        }
     }
 
     /// Whether the call `id` still waits for the host's reply.
@@ -125,22 +140,24 @@ impl CallbackHub {
         self.lock().pending.contains_key(&id)
     }
 
-    /// Registers `call` and sends it; `None` when the hub is closed or the call's agent
-    /// call was cancelled.
-    fn send(&self, mut call: CallbackCall) -> Option<(u64, oneshot::Receiver<CallbackReply>)> {
+    /// Registers `call` and sends it while its agent call and the hub are open.
+    fn send(
+        &self,
+        mut call: CallbackCall,
+    ) -> Result<(u64, oneshot::Receiver<CallbackAnswer>), CallbackFailure> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         call.id = id;
         let (reply, waiting) = oneshot::channel();
         let mut state = self.lock();
         if state.cancelled.contains(&call.agent_node_id) {
             debug!(node.id = %call.agent_node_id, "callback of a cancelled agent call refused");
-            return None;
+            return Err(CallbackFailure::Retired);
         }
         let agent_node_id = call.agent_node_id.clone();
-        let calls = state.calls.as_ref()?;
+        let calls = state.calls.as_ref().ok_or(CallbackFailure::HostGone)?;
         if calls.send(call).is_err() {
             state.calls = None;
-            return None;
+            return Err(CallbackFailure::HostGone);
         }
         state.pending.insert(
             id,
@@ -149,7 +166,7 @@ impl CallbackHub {
                 agent_node_id,
             },
         );
-        Some((id, waiting))
+        Ok((id, waiting))
     }
 
     fn forget(&self, id: u64) {
@@ -224,14 +241,20 @@ impl CallbackToolHandler {
         }
     }
 
-    fn host_gone(&self) -> ToolError {
-        warn!(tool.name = %self.tool_name, "callback host is gone");
+    fn hub_failure(&self, failure: CallbackFailure) -> ToolError {
+        let source: Box<dyn std::error::Error + Send + Sync> = match failure {
+            CallbackFailure::Retired => Box::new(failure),
+            CallbackFailure::HostGone => {
+                warn!(tool.name = %self.tool_name, "callback host is gone");
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    failure.to_string(),
+                ))
+            },
+        };
         ToolError::Invocation {
             name: self.tool_name.clone(),
-            source: Box::new(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "the SDK host that serves callback tools disconnected",
-            )),
+            source,
         }
     }
 }
@@ -281,9 +304,10 @@ impl ToolHandler for CallbackToolHandler {
             args,
             agent_node_id: inv.node_id.to_string(),
         };
-        let Some((id, waiting)) = self.hub.send(call) else {
-            return Err(self.host_gone());
-        };
+        let (id, waiting) = self
+            .hub
+            .send(call)
+            .map_err(|error| self.hub_failure(error))?;
         let _pending = PendingGuard { hub: &self.hub, id };
         debug!(
             callback.id = id,
@@ -303,9 +327,9 @@ impl ToolHandler for CallbackToolHandler {
             },
             None => waiting.await,
         };
-        let Ok(reply) = answer else {
-            return Err(self.host_gone());
-        };
+        let reply = answer
+            .unwrap_or(Err(CallbackFailure::HostGone))
+            .map_err(|error| self.hub_failure(error))?;
         if reply.ok {
             return Ok(content_text(reply.content));
         }
@@ -338,7 +362,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        CallbackCall, CallbackHub, CallbackReply, CallbackToolHandler, callback_tool_handlers,
+        CallbackCall, CallbackFailure, CallbackHub, CallbackReply, CallbackToolHandler,
+        callback_tool_handlers,
     };
     use crate::error::{RecoverableKind, ToolError};
     use crate::pipeline::CallbackToolSpec;
@@ -630,11 +655,8 @@ mod tests {
 
         assert!(!hub.is_pending(id), "the cancelled call is still pending");
         assert!(
-            matches!(
-                waiting.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-            ),
-            "the waiter must see its reply sender dropped"
+            matches!(waiting.try_recv(), Ok(Err(CallbackFailure::Retired))),
+            "the waiter must see cancellation retirement"
         );
         // Still queued for the bridge, which must now skip it.
         assert_eq!(rx.try_recv().expect("the call was queued").id, id);
@@ -645,7 +667,10 @@ mod tests {
         let (hub, mut rx) = CallbackHub::new();
         hub.cancel_node("helper#1");
 
-        assert!(hub.send(call_from("helper#1")).is_none());
+        assert!(matches!(
+            hub.send(call_from("helper#1")),
+            Err(CallbackFailure::Retired)
+        ));
         assert!(rx.try_recv().is_err(), "a refused call reached the host");
     }
 
@@ -659,7 +684,7 @@ mod tests {
 
         assert!(hub.is_pending(other), "another node's call was dropped");
         assert!(
-            hub.send(call_from("helper#2")).is_some(),
+            hub.send(call_from("helper#2")).is_ok(),
             "another node's later call was refused"
         );
     }

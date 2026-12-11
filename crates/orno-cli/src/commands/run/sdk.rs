@@ -314,7 +314,7 @@ impl InFlight {
             );
             return;
         };
-        // The agent loop rechecks this signal if retiring callbacks breaks their pipe.
+        // The agent loop rechecks this signal if the hub reports callback retirement.
         handle.cancel();
         hub.cancel_node(node_id);
         self.cancelled.insert(id);

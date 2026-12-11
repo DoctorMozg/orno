@@ -32,7 +32,7 @@ use crate::middleware::{ResolvedMiddleware, compress};
 use crate::pipeline::{DEFAULT_OUTPUT_CORRECTIONS, DenialRecovery, OnIterationLimit};
 use crate::tool::mcp_handler::{check_json_cap, check_rendered_json};
 use crate::tool::net_guard::DomainRules;
-use crate::tool::{StateHandle, ToolInvocation};
+use crate::tool::{StateHandle, ToolInvocation, callback::CallbackFailure};
 
 use super::history::History;
 use super::hooks::{AssistantTurn, HookAbort, HookContext, LlmCallKind};
@@ -194,21 +194,20 @@ impl RunState<'_> {
         Ok(())
     }
 
-    fn tool_failure(&self, tool_name: &str, error: AgentError) -> AgentError {
+    fn tool_failure(&self, error: AgentError) -> AgentError {
         match error {
             AgentError::Tool {
                 source: ToolError::HookAborted { hook, reason },
                 ..
             } => AgentError::HookAborted { hook, reason },
-            // The SDK fires cancel before retiring callback waiters, which can break
-            // the pipe between the select's signal poll and its tool poll.
+            // The hub can retire a callback after the select polled the signal.
             AgentError::Tool {
                 source: ToolError::Invocation { ref source, .. },
                 ..
-            } if tool_name.starts_with("callback.")
-                && source
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|err| err.kind() == std::io::ErrorKind::BrokenPipe) =>
+            } if matches!(
+                source.downcast_ref::<CallbackFailure>(),
+                Some(CallbackFailure::Retired)
+            ) =>
             {
                 self.check_cancel().err().unwrap_or(error)
             },
@@ -1211,7 +1210,7 @@ impl LoopAgent {
             let Some(content) = content else {
                 return Err(st.cancelled());
             };
-            content.map_err(|error| st.tool_failure(tool_name, error))?
+            content.map_err(|error| st.tool_failure(error))?
         };
 
         self.protect_text(&st.req.middleware, &mut feedback.content)?;
