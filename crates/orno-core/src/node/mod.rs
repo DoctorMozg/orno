@@ -14,6 +14,7 @@ pub mod worktree;
 pub use registry::NodeRegistry;
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::{BudgetScope, CancelSignal};
 use crate::error::{NodeError, PipelineError};
-use crate::llm::{Effort, EndpointOverride, OrnoChatMessage};
+use crate::llm::{Effort, EndpointOverride, OrnoChatMessage, StreamObserver};
 use crate::pipeline::schema::{AgentConfig, AgentPolicy, Price, Root};
 use crate::sandbox::SandboxSpec;
 
@@ -98,10 +99,21 @@ pub struct AgentNodeRequest {
 
 /// What the caller of one agent call can do to it while it runs. Only SDK and embedder
 /// calls set these; a JS script call runs with the defaults.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct CallControls {
     /// Ends the call as `cancelled` when fired.
     pub cancel: Option<CancelSignal>,
+    /// Receives live model text when the call can stream.
+    pub stream: Option<Arc<dyn StreamObserver>>,
+}
+
+impl fmt::Debug for CallControls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallControls")
+            .field("cancel", &self.cancel)
+            .field("stream", &self.stream.is_some())
+            .finish()
+    }
 }
 
 impl AgentNodeRequest {

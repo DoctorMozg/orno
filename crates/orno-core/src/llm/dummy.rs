@@ -9,7 +9,10 @@ use serde_json::Value;
 
 use crate::error::LlmError;
 
-use super::{LlmRequest, LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall, Usage};
+use super::{
+    LlmRequest, LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall, StreamDelta,
+    StreamObserver, Usage,
+};
 
 /// Returns the same canned reply for every request, echoing the model and
 /// the start of the prompt, or of the last user message when it is empty.
@@ -50,7 +53,7 @@ impl LlmTransport for DummyTransport {
 }
 
 /// A test transport that returns a scripted sequence of `LlmResponse` values.
-/// Each `complete` call pops the next entry from the queue. Returns
+/// Each call pops the next entry from the queue. Returns
 /// `LlmError::Rejected("no more scripted responses")` when the queue is
 /// exhausted — this makes "model never stops calling tools" tests fail loudly
 /// rather than hang.
@@ -59,7 +62,7 @@ pub struct ScriptedTransport {
 }
 
 impl ScriptedTransport {
-    /// Serve `responses` in order, one per `complete` call.
+    /// Serve `responses` in order, one per call.
     #[must_use]
     pub fn new(responses: Vec<LlmResponse>) -> Self {
         Self {
@@ -117,16 +120,71 @@ impl LlmTransport for ScriptedTransport {
             .pop_front()
             .ok_or_else(|| LlmError::Rejected("no more scripted responses".to_string()))
     }
+
+    /// Gives integration tests deltas like a streaming provider sends them.
+    async fn stream(
+        &self,
+        req: LlmRequest,
+        observer: &dyn StreamObserver,
+    ) -> Result<LlmResponse, LlmError> {
+        let mut response = self.complete(req).await?;
+        let mut start = 0;
+        for (end, _) in response.content.char_indices().skip(3).step_by(3) {
+            observer.on_delta(&StreamDelta::Text {
+                text: response.content[start..end].to_owned(),
+            });
+            start = end;
+        }
+        if start < response.content.len() {
+            observer.on_delta(&StreamDelta::Text {
+                text: response.content[start..].to_owned(),
+            });
+        }
+        response.raw_blocks.clear();
+        Ok(response)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::OrnoChatMessage;
+    use crate::llm::stream::tests::RecordingObserver;
+    use crate::llm::{OrnoChatMessage, RawBlock, ReasoningPart};
+    use rstest::rstest;
     use serde_json::json;
 
     fn sample_request() -> LlmRequest {
         LlmRequest::from_prompt("openai", "gpt-5", "hello")
+    }
+
+    #[rstest]
+    #[case("1234567", &["123", "456", "7"])]
+    #[case("aé世🍎x", &["aé世", "🍎x"])]
+    #[case("", &[])]
+    #[tokio::test]
+    async fn scripted_stream_emits_character_chunks_and_drops_raw_blocks(
+        #[case] content: &str,
+        #[case] chunks: &[&str],
+    ) {
+        let reasoning = vec![ReasoningPart::Signature {
+            signature: "sig".into(),
+        }];
+        let mut response = ScriptedTransport::text_response(content);
+        response.raw_blocks.push(RawBlock {
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            data: json!({"type": "other_block"}),
+        });
+        response.reasoning.clone_from(&reasoning);
+        let transport = ScriptedTransport::new(vec![response]);
+        let observer = RecordingObserver::default();
+
+        let reply = transport.stream(sample_request(), &observer).await.unwrap();
+
+        assert_eq!(observer.texts(), chunks);
+        assert_eq!(observer.texts().concat(), reply.content);
+        assert_eq!(reply.reasoning, reasoning);
+        assert!(reply.raw_blocks.is_empty());
     }
 
     #[tokio::test]

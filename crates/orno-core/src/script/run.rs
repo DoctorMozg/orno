@@ -236,7 +236,7 @@ pub(crate) struct Reply {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ScriptEvent {
-    Call(HostCall),
+    Call(Box<HostCall>),
     /// `run()` settled: the JSON it returned (`None` for `undefined`), or why it failed.
     Finished(Result<Option<Value>, ScriptError>),
 }
@@ -302,7 +302,7 @@ impl RunLink {
             },
         );
         let event = RunEvent {
-            event: ScriptEvent::Call(call),
+            event: ScriptEvent::Call(Box::new(call)),
             thrown: None,
         };
         if self.events.send(event).is_err() {

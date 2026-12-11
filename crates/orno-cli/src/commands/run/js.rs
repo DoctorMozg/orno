@@ -342,7 +342,7 @@ async fn run_prepared(
             builtin_tools,
             spec: &spec,
             sink: sink.clone(),
-            redactor,
+            redactor: Arc::clone(&redactor),
             body_excerpt_max_bytes,
             run_deadline: Some(
                 (started_at + Duration::from_secs(spec.budget.timeout_secs)).into_std(),
@@ -376,7 +376,7 @@ async fn run_prepared(
             },
             Runtime::Sdk(session) => {
                 let mut bridge = JoinSet::new();
-                let script = session.start(&mut bridge)?;
+                let script = session.start(&mut bridge, redactor)?;
                 runner_started.set(true);
                 let outcome = runner.run_with(inputs, |_| Ok(script)).await;
                 bridge.shutdown().await;

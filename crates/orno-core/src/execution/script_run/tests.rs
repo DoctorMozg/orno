@@ -1236,7 +1236,9 @@ fn queue_sdk_call(
         replies,
     )
     .expect("an SDK call");
-    events.send(ScriptEvent::Call(call)).expect("send call");
+    events
+        .send(ScriptEvent::Call(Box::new(call)))
+        .expect("send call");
     let caller = tokio::spawn(async move {
         let answer = reply.recv().await.expect("the call is answered");
         events
@@ -1340,15 +1342,18 @@ async fn cancelled_sdk_call(max_agent_calls: u32, second_call: bool) -> (Externa
     let (handle, signal) = crate::agent::cancel_pair();
     let call = sdk_lens_call(1, 1, &replies).with_controls(crate::node::CallControls {
         cancel: Some(signal),
+        ..crate::node::CallControls::default()
     });
-    events.send(ScriptEvent::Call(call)).expect("send call");
+    events
+        .send(ScriptEvent::Call(Box::new(call)))
+        .expect("send call");
     let host = tokio::spawn(async move {
         agent.started.notified().await;
         handle.cancel();
         let answer = reply.recv().await.expect("the call is answered");
         if second_call {
             events
-                .send(ScriptEvent::Call(sdk_lens_call(2, 2, &replies)))
+                .send(ScriptEvent::Call(Box::new(sdk_lens_call(2, 2, &replies))))
                 .expect("send the second call");
         }
         // A run that already ended has dropped the receiver.
@@ -1457,9 +1462,12 @@ async fn sdk_cancel_settles_behind_a_live_queued_call(#[case] over_budget: bool)
         sdk_lens_call(2, 2, &replies),
         sdk_lens_call(3, 3, &replies).with_controls(crate::node::CallControls {
             cancel: Some(signal),
+            ..crate::node::CallControls::default()
         }),
     ] {
-        events.send(ScriptEvent::Call(call)).expect("send call");
+        events
+            .send(ScriptEvent::Call(Box::new(call)))
+            .expect("send call");
     }
 
     let memory = Arc::clone(&run.memory);
@@ -1490,7 +1498,7 @@ async fn sdk_cancel_settles_behind_a_live_queued_call(#[case] over_budget: bool)
 
         if over_budget {
             events
-                .send(ScriptEvent::Call(sdk_lens_call(4, 4, &replies)))
+                .send(ScriptEvent::Call(Box::new(sdk_lens_call(4, 4, &replies))))
                 .expect("send the over-budget call");
         } else {
             agent.release.notify_one();

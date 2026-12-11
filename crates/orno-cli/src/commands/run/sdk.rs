@@ -2,15 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, BufRead, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use orno_core::agent::{CancelHandle, cancel_pair};
 use orno_core::error::ScriptError;
-use orno_core::events::{CallMetadata, StreamingSink};
+use orno_core::events::{CallMetadata, DeltaRedactor, Redactor, StreamingSink};
 use orno_core::execution::{RunnerConfig, ScriptRunOutcome, new_run_id};
+use orno_core::llm::{StreamDelta, StreamObserver};
 use orno_core::node::CallControls;
 use orno_core::script::{CallRequest, ExternalReply, HostCall, HostKind, ScriptEvent, ScriptRun};
 use orno_core::tool::{CallbackCall, CallbackHub, CallbackReply};
@@ -27,7 +28,7 @@ use super::{RunFlags, max_parallel_calls};
 const PROTOCOL: u32 = 1;
 
 /// Optional features of this protocol version, announced in the `ready` frame.
-const CAPABILITIES: [&str; 1] = ["cancel"];
+const CAPABILITIES: [&str; 2] = ["cancel", "deltas"];
 
 /// How long `finish` or `fail` waits for cancelled calls to reply, so they end with
 /// their own `cancelled` reason rather than the run's teardown.
@@ -164,6 +165,8 @@ struct Call {
     kind: CallKind,
     name: String,
     payload: Value,
+    #[serde(default)]
+    stream: bool,
     #[serde(flatten)]
     metadata: CallMetadata,
 }
@@ -238,11 +241,15 @@ impl Session {
         }
     }
 
-    pub(super) fn start(mut self, tasks: &mut JoinSet<()>) -> Result<ScriptRun> {
+    pub(super) fn start(
+        mut self,
+        tasks: &mut JoinSet<()>,
+        redactor: Arc<Redactor>,
+    ) -> Result<ScriptRun> {
         send(&self.out, &json!({"type": "started"}))?;
         let (events, receiver) = mpsc::unbounded_channel();
         tasks.spawn(async move {
-            let result = bridge(&mut self, &events).await;
+            let result = bridge(&mut self, &events, &redactor).await;
             self.callbacks.close();
             if events.send(ScriptEvent::Finished(result)).is_err() {
                 tracing::debug!("the SDK run ended before its callback settled");
@@ -267,6 +274,7 @@ fn read_requests(incoming: &mpsc::Sender<Result<Incoming>>) {
 async fn bridge(
     session: &mut Session,
     events: &mpsc::UnboundedSender<ScriptEvent>,
+    redactor: &Arc<Redactor>,
 ) -> Result<Option<Value>, ScriptError> {
     let (reply_tx, mut replies) = mpsc::unbounded_channel::<ExternalReply>();
     let mut seq = HashMap::new();
@@ -276,12 +284,12 @@ async fn bridge(
             request = session.incoming.recv() => match request {
                 Some(Ok(Incoming::Call(call))) => {
                     let id = call.id;
-                    let (call, cancel) = call.prepare(&mut seq, reply_tx.clone())
+                    let (call, agent) = call.prepare(&mut seq, reply_tx.clone(), &session.out, redactor)
                         .map_err(|err| protocol_error(&err))?;
-                    if let Some(handle) = cancel {
-                        in_flight.handles.insert(id, (handle, call.node_id()));
+                    if let Some(agent) = agent {
+                        in_flight.agents.insert(id, agent);
                     }
-                    events.send(ScriptEvent::Call(call)).map_err(|_| ScriptError::Cancelled)?;
+                    events.send(ScriptEvent::Call(Box::new(call))).map_err(|_| ScriptError::Cancelled)?;
                 },
                 Some(Ok(Incoming::Finish { output })) => {
                     in_flight.settle(session, &mut replies).await?;
@@ -313,17 +321,26 @@ async fn bridge(
     }
 }
 
-/// Agent calls the host can still cancel, keyed by call id with their node ids.
+/// Agent calls whose replies have yet to be written, keyed by call id.
 #[derive(Default)]
 struct InFlight {
-    handles: HashMap<u32, (CancelHandle, String)>,
+    agents: HashMap<u32, AgentCall>,
     /// Calls the host cancelled whose `reply` is not written yet.
     cancelled: BTreeSet<u32>,
 }
 
+struct AgentCall {
+    cancel: CancelHandle,
+    node_id: String,
+    deltas: Option<Arc<SdkDeltas>>,
+}
+
 impl InFlight {
     fn cancel(&mut self, id: u32, hub: &CallbackHub) {
-        let Some((handle, node_id)) = self.handles.get(&id) else {
+        let Some(AgentCall {
+            cancel, node_id, ..
+        }) = self.agents.get(&id)
+        else {
             tracing::debug!(
                 sdk.call_id = id,
                 "ignoring a cancel for no in-flight agent call"
@@ -331,14 +348,20 @@ impl InFlight {
             return;
         };
         // The agent loop rechecks this signal if retiring callbacks breaks their pipe.
-        handle.cancel();
+        cancel.cancel();
         hub.cancel_node(node_id);
         self.cancelled.insert(id);
         tracing::debug!(sdk.call_id = id, node.id = %node_id, "SDK agent call cancelled");
     }
 
     fn write_reply(&mut self, out: &SdkOut, reply: &ExternalReply) -> Result<(), ScriptError> {
-        self.handles.remove(&reply.id);
+        if let Some(AgentCall {
+            deltas: Some(deltas),
+            ..
+        }) = self.agents.remove(&reply.id)
+        {
+            deltas.finish().map_err(|err| protocol_error(&err))?;
+        }
         self.cancelled.remove(&reply.id);
         let frame = json!({"type": "reply", "id": reply.id, "ok": reply.ok, "value": reply.value});
         send(out, &frame).map_err(|err| protocol_error(&err))
@@ -377,6 +400,44 @@ impl InFlight {
     }
 }
 
+struct SdkDeltas {
+    id: u32,
+    node_id: String,
+    out: SdkOut,
+    redactor: Mutex<DeltaRedactor>,
+}
+
+impl SdkDeltas {
+    fn send_text(&self, text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        send(
+            &self.out,
+            &json!({
+                "type": "delta", "id": self.id, "node_id": self.node_id, "kind": "text", "text": text,
+            }),
+        )
+    }
+
+    fn finish(&self) -> Result<()> {
+        let mut redactor = self.redactor.lock().expect("SDK delta redactor poisoned");
+        self.send_text(&redactor.finish())
+    }
+}
+
+impl StreamObserver for SdkDeltas {
+    fn on_delta(&self, delta: &StreamDelta) {
+        let StreamDelta::Text { text } = delta else {
+            return;
+        };
+        let mut redactor = self.redactor.lock().expect("SDK delta redactor poisoned");
+        if let Err(err) = self.send_text(&redactor.push(text)) {
+            tracing::debug!(sdk.call_id = self.id, error = %err, "SDK delta encoding failed");
+        }
+    }
+}
+
 fn write_callback(session: &Session, call: CallbackCall) -> Result<(), ScriptError> {
     match callback_frame(&session.callbacks, call) {
         Some(frame) => send(&session.out, &frame).map_err(|err| protocol_error(&err)),
@@ -405,13 +466,19 @@ fn callback_frame(hub: &CallbackHub, call: CallbackCall) -> Option<Value> {
 }
 
 impl Call {
-    /// The host call, plus the handle that cancels it for an agent call.
+    /// Prepare the host call and any agent controls the bridge needs through its reply.
     fn prepare(
         self,
         seq: &mut HashMap<String, u32>,
         replies: mpsc::UnboundedSender<ExternalReply>,
-    ) -> Result<(HostCall, Option<CancelHandle>)> {
+        out: &SdkOut,
+        redactor: &Arc<Redactor>,
+    ) -> Result<(HostCall, Option<AgentCall>)> {
         let kind = HostKind::from(self.kind);
+        ensure!(
+            kind == HostKind::Agent || !self.stream,
+            "only agent calls stream"
+        );
         ensure!(
             self.payload.is_object(),
             "SDK call payload must be an object"
@@ -437,10 +504,29 @@ impl Call {
             return Ok((call, None));
         }
         let (handle, signal) = cancel_pair();
+        let node_id = call.node_id();
+        let deltas = self.stream.then(|| {
+            Arc::new(SdkDeltas {
+                id: self.id,
+                node_id: node_id.clone(),
+                out: out.clone(),
+                redactor: Mutex::new(DeltaRedactor::new(Arc::clone(redactor))),
+            })
+        });
         let controls = CallControls {
             cancel: Some(signal),
+            stream: deltas
+                .clone()
+                .map(|deltas| -> Arc<dyn StreamObserver> { deltas }),
         };
-        Ok((call.with_controls(controls), Some(handle)))
+        Ok((
+            call.with_controls(controls),
+            Some(AgentCall {
+                cancel: handle,
+                node_id,
+                deltas,
+            }),
+        ))
     }
 }
 
@@ -623,6 +709,82 @@ mod tests {
         (session, requests)
     }
 
+    #[derive(Clone, Default)]
+    struct CapturedFrames(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for CapturedFrames {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn streamed_call_flushes_its_redacted_tail_before_the_reply() {
+        use orno_core::llm::{StreamDelta, StreamObserver};
+
+        let captured = CapturedFrames::default();
+        let out = SdkOut::new(captured.clone(), 4096).expect("start writer");
+        let redactor = Arc::new(Redactor::new(&BTreeMap::from([(
+            "KEY".into(),
+            "abc".into(),
+        )])));
+        let call: super::Call = serde_json::from_value(json!({
+            "id": 41, "kind": "agent", "name": "helper", "stream": true,
+            "payload": {"prompt": "hello"},
+        }))
+        .expect("agent call");
+        let (replies, _receiver) = mpsc::unbounded_channel();
+        let (_, agent) = call
+            .prepare(
+                &mut std::collections::HashMap::new(),
+                replies,
+                &out,
+                &redactor,
+            )
+            .expect("prepare agent call");
+        let agent = agent.expect("agent controls");
+        let deltas = agent.deltas.as_ref().expect("stream observer");
+        for text in ["ab", "c tail", ""] {
+            deltas.on_delta(&StreamDelta::Text { text: text.into() });
+        }
+
+        let mut in_flight = InFlight::default();
+        in_flight.agents.insert(41, agent);
+        in_flight
+            .write_reply(
+                &out,
+                &super::ExternalReply {
+                    id: 41,
+                    ok: true,
+                    value: json!({"text": "*** tail"}),
+                },
+            )
+            .expect("reply");
+        assert_eq!(
+            out.shutdown(std::time::Duration::from_secs(5)),
+            super::super::sdk_out::Drain::Clean
+        );
+
+        let bytes = captured.0.lock().unwrap();
+        let frames: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("SDK frame"))
+            .collect();
+        assert_eq!(
+            frames,
+            [
+                json!({"type": "delta", "id": 41, "node_id": "helper#1", "kind": "text", "text": "***"}),
+                json!({"type": "delta", "id": 41, "node_id": "helper#1", "kind": "text", "text": " tail"}),
+                json!({"type": "reply", "id": 41, "ok": true, "value": {"text": "*** tail"}}),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn settling_a_terminal_request_checks_the_latch_even_without_cancelled_calls() {
         let (mut session, _requests) = session_with_queue_cap(1);
@@ -661,7 +823,9 @@ mod tests {
             RunnerConfig::default(),
         );
         let mut tasks = JoinSet::new();
-        let script = session.start(&mut tasks).expect("start session");
+        let script = session
+            .start(&mut tasks, Arc::new(Redactor::default()))
+            .expect("start session");
 
         let outcome = runner.run_with(inputs, |_| Ok(script)).await;
 
@@ -700,7 +864,8 @@ mod tests {
                 .try_send(Ok(terminal))
                 .expect("queue terminal request");
 
-            let run = bridge(&mut session, &events);
+            let redactor = Arc::new(Redactor::default());
+            let run = bridge(&mut session, &events, &redactor);
             tokio::pin!(run);
             // Enter settle before replying, so only the reply can trip the latch.
             let first_poll = std::future::poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx))).await;
