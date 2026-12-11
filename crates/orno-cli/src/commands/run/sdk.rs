@@ -5,15 +5,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use async_trait::async_trait;
 use orno_core::agent::{CancelHandle, cancel_pair};
 use orno_core::error::ScriptError;
 use orno_core::events::redactor::{RedactionSnapshot, valid_output_schema};
-use orno_core::events::{CallMetadata, DeltaRedactor, NodeFailure, Redactor, StreamingSink};
+use orno_core::events::{
+    CallMetadata, DeltaRedactor, Event, EventEnvelope, EventSink, NodeFailure, Redactor,
+};
 use orno_core::execution::{RunnerConfig, ScriptRunOutcome, new_run_id};
 use orno_core::llm::{OrnoChatMessage, StreamDelta, StreamObserver};
 use orno_core::middleware::privacy::{self, Boundary, Disposition, Payload};
@@ -26,9 +29,18 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Number, Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
+use tokio::time::{Instant, timeout, timeout_at};
 
-use super::sdk_out::SdkOut;
+use super::sdk_out::{STDOUT_DRAIN_GRACE, SdkOut};
+
 use super::{RunFlags, max_parallel_calls};
+
+#[path = "sdk_stdout.rs"]
+mod stdout;
+
+pub(super) fn open_stdout() -> io::Result<impl Write> {
+    stdout::open()
+}
 
 /// Version of the frames below; the `ready` frame announces it.
 const PROTOCOL: u32 = 1;
@@ -39,9 +51,10 @@ const CAPABILITIES: [&str; 2] = ["cancel", "deltas"];
 /// How long `finish` or `fail` waits for cancelled calls to reply, so they end with
 /// their own `cancelled` reason rather than the run's teardown.
 const CANCEL_SETTLE_GRACE: Duration = Duration::from_secs(2);
-
-/// Why the run ends when the host's stdout breaks; the drain then reports the lost output.
+const INPUT_QUEUE_CAPACITY: usize = 32;
+const REPLY_BATCH: usize = 16;
 const STDOUT_STOPPED: &str = "SDK host stopped reading stdout";
+const STDOUT_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
 pub(super) struct Session {
     pub(super) run_id: String,
@@ -98,6 +111,8 @@ impl StartRequest {
             .collect()
     }
 
+    /// The run limits this session asked for, checked like the matching
+    /// `orno run` flags; unset ones take the runner defaults.
     /// The run limits this session asked for, checked like the matching
     /// `orno run` flags; unset ones take the runner defaults.
     pub(super) fn run_flags(&self) -> Result<RunFlags> {
@@ -244,16 +259,21 @@ impl Session {
         callbacks: Arc<CallbackHub>,
         callback_calls: mpsc::UnboundedReceiver<CallbackCall>,
     ) -> Result<(Self, StartRequest)> {
-        let (incoming, receiver) = mpsc::channel(32);
+        let (incoming, receiver) = mpsc::channel(INPUT_QUEUE_CAPACITY);
         let (connection, disconnected) = oneshot::channel();
         let reader_callbacks = Arc::clone(&callbacks);
         // A blocked stdin read cannot delay Tokio shutdown on a budget breach.
         thread::Builder::new()
             .name("orno-sdk-stdin".to_string())
             .spawn(move || {
-                read_requests(&incoming);
-                // Nothing can answer a pending callback once stdin is gone.
-                reader_callbacks.close();
+                // After a terminal frame, the bridge owns shutdown. The host can close stdin
+                // and still be reading replies from stdout.
+                // Startup watches `disconnected` while MCP servers spawn; the running bridge
+                // sees the closed `incoming` channel instead.
+                if !read_requests(&incoming) {
+                    // Nothing can answer a pending callback once stdin is gone.
+                    reader_callbacks.close();
+                }
                 drop(connection);
             })
             .context("starting the SDK protocol reader")?;
@@ -266,24 +286,24 @@ impl Session {
             callback_calls,
             structured_replies: Ok(HashMap::new()),
         };
-        send(
-            &session.out,
-            &json!({
-                "type": "ready",
-                "run_id": session.run_id,
-                "version": env!("CARGO_PKG_VERSION"),
-                "protocol": PROTOCOL,
-                "capabilities": CAPABILITIES,
-            }),
-        )?;
-        // A host that closed stdout but keeps stdin open would otherwise never send `start`.
+        let ready = json!({
+            "type": "ready",
+            "run_id": session.run_id,
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol": PROTOCOL,
+            "capabilities": CAPABILITIES,
+        });
+        timeout(STDOUT_DRAIN_GRACE, send(&session.out, &ready))
+            .await
+            .context("SDK stdout did not write ready before the startup deadline")??;
         let request = tokio::select! {
-            request = session.incoming.recv() => request,
+            biased;
             () = session.out.broken() => bail!(STDOUT_STOPPED),
+            request = session.incoming.recv() => request,
         };
         match request.transpose()? {
             Some(Incoming::Start(request)) => {
-                // Leave plan errors to the canonical validator, which masks rule values.
+                // The canonical plan validator decides how to report invalid middleware.
                 session.structured_replies = request.structured_replies();
                 Ok((session, request))
             },
@@ -296,10 +316,26 @@ impl Session {
         tasks: &mut JoinSet<()>,
         redactor: Arc<Redactor>,
     ) -> Result<ScriptRun> {
-        send(&self.out, &json!({"type": "started"}))?;
+        let started = StdoutFrame::json(&json!({"type": "started"}), FrameGate::None)?;
+        if let Err(error) = self.out.enqueue_line(started)
+            && !self.out.is_broken()
+        {
+            return Err(error).context("queuing the SDK started frame");
+        }
         let (events, receiver) = mpsc::unbounded_channel();
+        // If this task is aborted, `close` never runs here and runner teardown drops the
+        // pending callback invocations instead.
         tasks.spawn(async move {
             let result = bridge(&mut self, &events, &redactor).await;
+            if self.out.is_broken()
+                && self
+                    .out
+                    .deadline()
+                    .is_some_and(|limit| Instant::now() >= limit)
+            {
+                // Keep the sender live until the runner's wall-clock timer reports the failure.
+                std::future::pending::<()>().await;
+            }
             self.callbacks.close();
             if events.send(ScriptEvent::Finished(result)).is_err() {
                 tracing::debug!("the SDK run ended before its callback settled");
@@ -309,16 +345,21 @@ impl Session {
     }
 }
 
-fn read_requests(incoming: &mpsc::Sender<Result<Incoming>>) {
+/// Forwards host frames until stdin ends; true when a `finish` or `fail` was queued.
+fn read_requests(incoming: &mpsc::Sender<Result<Incoming>>) -> bool {
+    let mut terminal = false;
     for line in io::stdin().lock().lines() {
         let message = line
             .context("reading an SDK run request")
             .and_then(|line| serde_json::from_str(&line).context("invalid SDK run request"));
         let invalid = message.is_err();
+        let ends_run = matches!(message, Ok(Incoming::Finish { .. } | Incoming::Fail { .. }));
         if incoming.blocking_send(message).is_err() || invalid {
             break;
         }
+        terminal |= ends_run;
     }
+    terminal
 }
 
 async fn bridge(
@@ -329,45 +370,135 @@ async fn bridge(
     let (reply_tx, mut replies) = mpsc::unbounded_channel::<ExternalReply>();
     let mut seq = HashMap::new();
     let mut in_flight = InFlight::default();
+    let mut reply_count = 0;
     loop {
-        tokio::select! {
-            request = session.incoming.recv() => match request {
-                Some(Ok(Incoming::Call(call))) => {
-                    // SDK clients must use distinct live call IDs because deltas, cancels, and replies share them.
-                    let id = call.id;
-                    let (call, pending) = call.prepare(&mut seq, reply_tx.clone(), session, redactor)
-                        .map_err(|err| protocol_error(&err))?;
-                    in_flight.calls.insert(id, pending);
-                    events.send(ScriptEvent::Call(call)).map_err(|_| ScriptError::Cancelled)?;
-                },
-                Some(Ok(Incoming::Finish { output })) => {
-                    in_flight.settle(session, &mut replies, redactor).await?;
-                    return Ok(output);
-                },
-                Some(Ok(Incoming::Fail { message, error_type, stack })) => {
-                    in_flight.settle(session, &mut replies, redactor).await?;
-                    let message = if error_type.is_empty() {
-                        message
-                    } else {
-                        format!("{error_type}: {message}")
-                    };
-                    return Err(ScriptError::Exception { message, stack });
-                },
-                Some(Ok(Incoming::ToolResult { id, ok, content })) => {
-                    session.callbacks.resolve(id, CallbackReply { ok, content });
-                },
-                Some(Ok(Incoming::Cancel { id })) => in_flight.cancel(id, &session.callbacks),
-                Some(Ok(Incoming::Start(_))) => {
-                    return Err(ScriptError::Engine("SDK run was already started".to_string()));
-                },
-                Some(Err(err)) => return Err(protocol_error(&err)),
-                None => return Err(ScriptError::Cancelled),
+        match next_request(
+            session,
+            &mut in_flight,
+            &mut replies,
+            &mut reply_count,
+            redactor,
+        )
+        .await?
+        {
+            Incoming::Call(call) => {
+                let id = call.id;
+                let replies = reply_tx.clone();
+                #[cfg(any(debug_assertions, feature = "test-transport"))]
+                let replies = test_reply_gate(id, replies);
+                let (call, pending) = call
+                    .prepare(&mut seq, replies, session, redactor)
+                    .map_err(|err| protocol_error(&err))?;
+                in_flight.calls.insert(id, pending);
+                events
+                    .send(ScriptEvent::Call(call))
+                    .map_err(|_| ScriptError::Cancelled)?;
             },
-            Some(reply) = replies.recv() => in_flight.write_reply(&session.out, redactor, reply)?,
-            Some(call) = session.callback_calls.recv() => write_callback(session, call)?,
-            () = session.out.broken() => return Err(ScriptError::Engine(STDOUT_STOPPED.to_string())),
+            Incoming::Finish { output } => {
+                in_flight.settle(session, &mut replies, redactor).await?;
+                return Ok(output);
+            },
+            Incoming::Fail {
+                message,
+                error_type,
+                stack,
+            } => {
+                in_flight.settle(session, &mut replies, redactor).await?;
+                let message = if error_type.is_empty() {
+                    message
+                } else {
+                    format!("{error_type}: {message}")
+                };
+                return Err(ScriptError::Exception { message, stack });
+            },
+            Incoming::ToolResult { id, ok, content } => {
+                session.callbacks.resolve(id, CallbackReply { ok, content });
+            },
+            Incoming::Cancel { id } => in_flight.cancel(id, &session.callbacks),
+            Incoming::Start(_) => {
+                return Err(ScriptError::Engine(
+                    "SDK run was already started".to_string(),
+                ));
+            },
         }
     }
+}
+
+async fn next_request(
+    session: &mut Session,
+    in_flight: &mut InFlight,
+    replies: &mut mpsc::UnboundedReceiver<ExternalReply>,
+    reply_count: &mut usize,
+    redactor: &Redactor,
+) -> Result<Incoming, ScriptError> {
+    let request = loop {
+        // Raw hosts can flood commands. Give inbound traffic a turn between reply batches,
+        // and keep reading input while the single bridge frame in stdout is blocked.
+        if *reply_count == REPLY_BATCH {
+            *reply_count = 0;
+            match session.incoming.try_recv() {
+                Ok(request) => break request,
+                Err(mpsc::error::TryRecvError::Disconnected) => return Err(ScriptError::Cancelled),
+                Err(mpsc::error::TryRecvError::Empty) => {},
+            }
+        }
+        let writing = in_flight.writing.is_some();
+        tokio::select! {
+            biased;
+            () = session.out.broken() => return Err(stdout_stopped()),
+            result = in_flight.wait_written(), if writing => { result?; }
+            Some(reply) = replies.recv(), if !writing => {
+                in_flight.queue_reply(&session.out, redactor, reply)?;
+                *reply_count += 1;
+            },
+            request = session.incoming.recv() => break request.ok_or(ScriptError::Cancelled)?,
+            Some(call) = session.callback_calls.recv(), if !writing => {
+                in_flight.queue_callback(&session.out, &session.callbacks, call)?;
+                *reply_count = 0;
+            },
+        }
+    };
+    request.map_err(|err| protocol_error(&err))
+}
+
+// Native regression hosts hold only the second call's real reply.
+#[cfg(any(debug_assertions, feature = "test-transport"))]
+fn test_reply_gate(
+    id: u32,
+    replies: mpsc::UnboundedSender<ExternalReply>,
+) -> mpsc::UnboundedSender<ExternalReply> {
+    use std::io::Read;
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+
+    if id != 2 {
+        return replies;
+    }
+    let Some(port) = std::env::var("ORNO_TEST_SDK_REPLY_GATE")
+        .ok()
+        .and_then(|port| port.parse::<u16>().ok())
+    else {
+        return replies;
+    };
+    let (held, mut incoming) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let Some(reply) = incoming.recv().await else {
+            return;
+        };
+        let released = tokio::task::spawn_blocking(move || -> io::Result<()> {
+            let bound = Duration::from_secs(4);
+            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let mut stream = TcpStream::connect_timeout(&address, bound)?;
+            stream.set_read_timeout(Some(bound))?;
+            tracing::debug!(target: "orno_sdk_test", "SDK fixture holds reply");
+            stream.read_exact(&mut [0])
+        })
+        .await;
+        match released {
+            Ok(Ok(())) => drop(replies.send(reply)),
+            error => tracing::warn!(?error, "SDK fixture failed to release its gated reply"),
+        }
+    });
+    held
 }
 
 /// Calls whose replies have yet to be written, keyed by call id.
@@ -376,6 +507,8 @@ struct InFlight {
     calls: HashMap<u32, PendingCall>,
     /// Calls the host cancelled whose `reply` is not written yet.
     cancelled: BTreeSet<u32>,
+    writing: Option<BridgeWrite>,
+    reply_window: Arc<ReplyWindow>,
 }
 
 struct PendingCall {
@@ -388,6 +521,61 @@ struct PendingCall {
 struct AgentCall {
     cancel: CancelHandle,
     deltas: Option<Arc<SdkDeltas>>,
+}
+
+struct BridgeWrite {
+    reply_id: Option<u32>,
+    flushed: oneshot::Receiver<io::Result<bool>>,
+}
+
+#[derive(Default)]
+pub(super) struct ReplyWindow(Mutex<ReplyPhase>);
+
+#[derive(Default)]
+enum ReplyPhase {
+    #[default]
+    Live,
+    Grace(Instant),
+    Retired,
+}
+
+impl ReplyWindow {
+    fn lock(&self) -> MutexGuard<'_, ReplyPhase> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn retire_grace(&self) {
+        let mut phase = self.lock();
+        if matches!(*phase, ReplyPhase::Grace(_)) {
+            *phase = ReplyPhase::Retired;
+        }
+    }
+
+    fn try_start(&self, write: impl FnOnce() -> io::Result<usize>) -> io::Result<Option<usize>> {
+        let phase = self.lock();
+        match *phase {
+            ReplyPhase::Retired => Ok(None),
+            ReplyPhase::Grace(deadline) if Instant::now() >= deadline => Ok(None),
+            // A positive write owns the rest of this frame. Hold the lock only
+            // for the first nonblocking attempt, including when it accepts zero bytes.
+            _ => write().map(Some),
+        }
+    }
+
+    fn retry_at(&self, now: Instant, retry_at: Instant) -> Instant {
+        match *self.lock() {
+            ReplyPhase::Live => retry_at,
+            ReplyPhase::Grace(deadline) => retry_at.min(deadline),
+            ReplyPhase::Retired => now,
+        }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        // Signal-driven teardown can abort the bridge without polling settlement again.
+        self.reply_window.retire_grace();
+    }
 }
 
 impl InFlight {
@@ -408,18 +596,19 @@ impl InFlight {
         cancel.cancel();
         hub.cancel_node(node_id);
         self.cancelled.insert(id);
-        tracing::debug!(sdk.call_id = id, node.id = %node_id, "SDK agent call cancelled");
+        tracing::debug!(sdk.call_id = id, "SDK agent call cancelled");
     }
 
-    fn write_reply(
+    fn queue_reply(
         &mut self,
         out: &SdkOut,
         redactor: &Redactor,
         mut reply: ExternalReply,
     ) -> Result<(), ScriptError> {
+        let id = reply.id;
         let call = self
             .calls
-            .remove(&reply.id)
+            .get(&id)
             .ok_or_else(|| ScriptError::Engine("SDK reply has no in-flight call".to_string()))?;
         let deltas_safe = call
             .agent
@@ -427,62 +616,159 @@ impl InFlight {
             .and_then(|agent| agent.deltas.as_deref())
             .map_or(Ok(true), SdkDeltas::finish)
             .map_err(|err| protocol_error(&err))?;
-        self.cancelled.remove(&reply.id);
-        redactor
+        let flushed = redactor
             .with_snapshot(|snapshot| {
-                if (!reply.ok || deltas_safe)
-                    && call.protect_reply(&mut reply, snapshot)
-                    && admit_reply(out, snapshot, &reply)?
+                let line = if (!reply.ok || deltas_safe) && call.protect_reply(&mut reply, snapshot)
                 {
-                    return Ok(());
-                }
-
-                call.admit_privacy_failure(out, snapshot, reply)
+                    encode_reply(snapshot, &reply)?
+                } else {
+                    None
+                };
+                let line = match line {
+                    Some(line) => line,
+                    None => call.encode_privacy_failure(snapshot, reply)?,
+                };
+                let frame =
+                    StdoutFrame::new(line, FrameGate::Reply(Arc::clone(&self.reply_window)));
+                out.enqueue_frame(frame).map_err(Into::into)
             })
-            .map_err(|err| protocol_error(&err))
+            .map_err(|error| {
+                if out.is_broken() {
+                    stdout_stopped()
+                } else {
+                    protocol_error(&error)
+                }
+            })?;
+        self.writing = Some(BridgeWrite {
+            reply_id: Some(id),
+            flushed,
+        });
+        Ok(())
     }
 
-    /// Forwards replies and callbacks until every cancelled call replied or the grace
-    /// passed; calls never cancelled are left to the run's teardown.
+    fn queue_callback(
+        &mut self,
+        out: &SdkOut,
+        hub: &Arc<CallbackHub>,
+        call: CallbackCall,
+    ) -> Result<(), ScriptError> {
+        let id = call.id;
+        if let Some(message) = callback_frame(hub, call) {
+            let frame = StdoutFrame::json(
+                &message,
+                FrameGate::Callback {
+                    id,
+                    hub: Arc::clone(hub),
+                },
+            )
+            .map_err(|error| protocol_error(&error.into()))?;
+            let flushed = out
+                .enqueue_frame(frame)
+                .map_err(|error| protocol_error(&error.into()))?;
+            self.writing = Some(BridgeWrite {
+                reply_id: None,
+                flushed,
+            });
+        }
+        Ok(())
+    }
+
+    async fn wait_written(&mut self) -> Result<bool, ScriptError> {
+        let write = self.writing.as_mut().expect("a bridge frame is pending");
+        let written = wait_for_flush(&mut write.flushed)
+            .await
+            .map_err(|err| protocol_error(&err))?;
+        if written && let Some(id) = write.reply_id {
+            self.calls.remove(&id);
+            self.cancelled.remove(&id);
+        }
+        self.writing = None;
+        Ok(written)
+    }
+
+    /// Stops callback dispatch and gives cancelled calls time to reply before failing
+    /// callbacks whose frames have already been written.
     async fn settle(
         &mut self,
         session: &mut Session,
         replies: &mut mpsc::UnboundedReceiver<ExternalReply>,
         redactor: &Redactor,
     ) -> Result<(), ScriptError> {
-        let grace = tokio::time::sleep(CANCEL_SETTLE_GRACE);
-        tokio::pin!(grace);
-        while !self.cancelled.is_empty() {
-            tokio::select! {
-                Some(reply) = replies.recv() => self.write_reply(&session.out, redactor, reply)?,
-                Some(call) = session.callback_calls.recv() => write_callback(session, call)?,
-                () = session.out.broken() => {
-                    return Err(ScriptError::Engine(STDOUT_STOPPED.to_string()));
-                },
-                () = &mut grace => {
-                    tracing::warn!(
-                        sdk.call_ids = ?self.cancelled,
-                        "cancelled SDK calls did not reply before the run ended"
-                    );
-                    break;
-                },
+        let publication_deadline = session.out.deadline();
+        let deadline = Instant::now() + CANCEL_SETTLE_GRACE;
+        let deadline = publication_deadline.map_or(deadline, |limit| deadline.min(limit));
+        // The bridge stops reading host frames after `finish` or `fail`, while the host still
+        // reads ours, so a `tool_call` written now would run a host function for nothing.
+        let cutoff = session.callbacks.close_dispatch();
+        // The same grace applies to the live reply already in the writer's FIFO.
+        *self.reply_window.lock() = ReplyPhase::Grace(deadline);
+        let drained = tokio::select! {
+            biased;
+            result = timeout_at(deadline, self.drain_replies(&session.out, replies, redactor)) => {
+                result.unwrap_or(Ok(()))
+            },
+            () = session.out.broken() => Err(stdout_stopped()),
+        };
+        self.reply_window.retire_grace();
+        let drained = drained.and_then(|()| {
+            if session.out.is_broken() {
+                Err(stdout_stopped())
+            } else {
+                Ok(())
+            }
+        });
+        if drained.is_err() {
+            // Preserve accepted failures without enrolling work on a failed writer.
+            cutoff.seal_admission();
+        }
+        if !self.cancelled.is_empty() {
+            tracing::warn!(
+                sdk.call_ids = ?self.cancelled,
+                "cancelled SDK calls did not reply before the run ended"
+            );
+        }
+        // Closing sent callbacks earlier could free their agents' slots ahead of earlier cancels.
+        session.callbacks.finish_dispatch();
+        // Issued refusals keep publication open, up to the run's absolute deadline.
+        let _ = timeout_at(publication_deadline.unwrap_or(deadline), cutoff.release()).await;
+        drained
+    }
+
+    async fn drain_replies(
+        &mut self,
+        out: &SdkOut,
+        replies: &mut mpsc::UnboundedReceiver<ExternalReply>,
+        redactor: &Redactor,
+    ) -> Result<(), ScriptError> {
+        let queued = replies.len();
+        if self.writing.is_some() {
+            self.wait_written().await?;
+        }
+        for _ in 0..queued {
+            let Ok(reply) = replies.try_recv() else { break };
+            self.queue_reply(out, redactor, reply)?;
+            if !self.wait_written().await? {
+                return Ok(());
             }
         }
-        // The terminal request may win the select, or its last reply may trip the cap.
-        if session.out.is_broken() {
-            return Err(ScriptError::Engine(STDOUT_STOPPED.to_string()));
+        while !self.cancelled.is_empty()
+            && let Some(reply) = replies.recv().await
+        {
+            self.queue_reply(out, redactor, reply)?;
+            if !self.wait_written().await? {
+                break;
+            }
         }
         Ok(())
     }
 }
 
 impl PendingCall {
-    fn admit_privacy_failure(
+    fn encode_privacy_failure(
         &self,
-        out: &SdkOut,
         snapshot: &RedactionSnapshot<'_>,
         mut reply: ExternalReply,
-    ) -> Result<()> {
+    ) -> Result<Vec<u8>> {
         let original_node_id = if reply.ok {
             None
         } else {
@@ -495,8 +781,10 @@ impl PendingCall {
         detail["node_id"] = Value::String(node_id.to_owned());
         reply.ok = false;
         reply.value = detail;
-        if self.protect_reply(&mut reply, snapshot) && admit_reply(out, snapshot, &reply)? {
-            return Ok(());
+        if self.protect_reply(&mut reply, snapshot)
+            && let Some(line) = encode_reply(snapshot, &reply)?
+        {
+            return Ok(line);
         }
         // The call's identity may have become unsafe after dispatch.
         reply
@@ -504,11 +792,12 @@ impl PendingCall {
             .as_object_mut()
             .expect("SDK privacy failure object")
             .remove("node_id");
-        ensure!(
-            self.protect_reply(&mut reply, snapshot) && admit_reply(out, snapshot, &reply)?,
-            "SDK reply blocked by privacy rules"
-        );
-        Ok(())
+        if self.protect_reply(&mut reply, snapshot)
+            && let Some(line) = encode_reply(snapshot, &reply)?
+        {
+            return Ok(line);
+        }
+        bail!("SDK reply blocked by privacy rules")
     }
 
     fn protect_reply(&self, reply: &mut ExternalReply, snapshot: &RedactionSnapshot<'_>) -> bool {
@@ -709,8 +998,7 @@ impl SdkDeltas {
         if !snapshot.protect_json(&mut node_id, Boundary::Identity) {
             return Ok(false);
         }
-        admit_frame(
-            &self.out,
+        let line = encode_frame(
             snapshot,
             &DeltaFrame {
                 id: self.id,
@@ -720,7 +1008,14 @@ impl SdkDeltas {
                 frame_type: "delta",
             },
             &["id", "kind", "text", "node_id", "type", "delta"],
-        )
+        )?;
+        let Some(line) = line else {
+            return Ok(false);
+        };
+        self.out
+            .enqueue_line(StdoutFrame::new(line, FrameGate::None))
+            .context(STDOUT_STOPPED)?;
+        Ok(true)
     }
 
     fn finish(&self) -> Result<bool> {
@@ -752,20 +1047,12 @@ impl StreamObserver for SdkDeltas {
     }
 }
 
-fn write_callback(session: &Session, call: CallbackCall) -> Result<(), ScriptError> {
-    match callback_frame(&session.callbacks, call) {
-        Some(frame) => send(&session.out, &frame).map_err(|err| protocol_error(&err)),
-        None => Ok(()),
-    }
-}
-
 /// The `tool_call` frame for `call`; `None` when nothing waits for it any more, as after
 /// its agent call was cancelled.
 fn callback_frame(hub: &CallbackHub, call: CallbackCall) -> Option<Value> {
     if !hub.is_pending(call.id) {
         tracing::debug!(
             callback.id = call.id,
-            node.id = %call.agent_node_id,
             "skipping a callback nothing waits for"
         );
         return None;
@@ -858,7 +1145,11 @@ fn protocol_error(err: &anyhow::Error) -> ScriptError {
     ScriptError::Engine(err.to_string())
 }
 
-pub(super) fn send_finished(out: &SdkOut, outcome: &ScriptRunOutcome) -> Result<()> {
+fn stdout_stopped() -> ScriptError {
+    ScriptError::Engine(STDOUT_STOPPED.to_string())
+}
+
+pub(super) async fn send_finished(out: &SdkOut, outcome: &ScriptRunOutcome) -> Result<()> {
     let error = outcome.error.as_ref().map(ToString::to_string);
     let mut finished = json!({"type": "finished", "ok": outcome.ok});
     if let Some(output) = &outcome.output {
@@ -867,13 +1158,74 @@ pub(super) fn send_finished(out: &SdkOut, outcome: &ScriptRunOutcome) -> Result<
     if let Some(error) = error {
         finished["error"] = Value::String(error);
     }
-    send(out, &finished)
+    send(out, &finished).await.map(drop)
 }
 
-fn send(out: &SdkOut, message: &Value) -> Result<()> {
-    let line = serde_json::to_vec(message).context("encoding an SDK run response")?;
-    out.enqueue(line);
-    Ok(())
+async fn send(out: &SdkOut, message: &Value) -> Result<bool> {
+    let frame = StdoutFrame::json(message, FrameGate::None)?;
+    wait_for_flush(out.enqueue_frame(frame)?).await
+}
+
+async fn wait_for_flush(
+    flushed: impl Future<Output = Result<io::Result<bool>, oneshot::error::RecvError>>,
+) -> Result<bool> {
+    flushed
+        .await
+        .context("SDK stdout writer stopped")?
+        .context("writing an SDK run response")
+}
+
+pub(super) fn event_sink(out: SdkOut) -> impl EventSink {
+    SdkEventSink {
+        out,
+        seq: tokio::sync::Mutex::new(0),
+    }
+}
+
+struct SdkEventSink {
+    out: SdkOut,
+    seq: tokio::sync::Mutex<u64>,
+}
+
+#[async_trait]
+impl EventSink for SdkEventSink {
+    async fn record(&self, event: Event) {
+        // Keep sequence assignment and enqueue ordered across concurrent producers.
+        let mut seq = self.seq.lock().await;
+        let envelope = EventEnvelope::new(*seq + 1, event);
+        let result = match StdoutFrame::json(
+            &EventFrame {
+                frame_type: "event",
+                event: &envelope,
+            },
+            FrameGate::None,
+        ) {
+            Ok(frame) => self.out.enqueue_event(frame).await,
+            Err(error) => Err(error.into()),
+        };
+        match result {
+            Ok(()) => *seq += 1,
+            Err(error) => tracing::debug!(%error, "SDK event publication stopped"),
+        }
+    }
+}
+
+pub(super) struct StdoutFrame {
+    line: Vec<u8>,
+    gate: FrameGate,
+}
+
+pub(super) enum FrameGate {
+    None,
+    Reply(Arc<ReplyWindow>),
+    Callback { id: u64, hub: Arc<CallbackHub> },
+}
+
+#[derive(Serialize)]
+struct EventFrame<'a> {
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+    event: &'a EventEnvelope,
 }
 
 #[derive(Serialize)]
@@ -895,13 +1247,11 @@ struct DeltaFrame<'a> {
     frame_type: &'static str,
 }
 
-fn admit_reply(
-    out: &SdkOut,
+fn encode_reply(
     snapshot: &RedactionSnapshot<'_>,
     reply: &ExternalReply,
-) -> Result<bool> {
-    admit_frame(
-        out,
+) -> Result<Option<Vec<u8>>> {
+    encode_frame(
         snapshot,
         &ReplyFrame {
             id: reply.id,
@@ -914,12 +1264,11 @@ fn admit_reply(
 }
 
 /// Screen the actual NDJSON line while registration is ordered behind its admission.
-fn admit_frame(
-    out: &SdkOut,
+fn encode_frame(
     snapshot: &RedactionSnapshot<'_>,
     frame: &impl Serialize,
     fixed_metadata: &[&str],
-) -> Result<bool> {
+) -> Result<Option<Vec<u8>>> {
     let mut line = serde_json::to_vec(frame).context("encoding SDK frame")?;
     line.push(b'\n');
     if snapshot.has_wire_match(&line, 0..line.len()) {
@@ -927,18 +1276,15 @@ fn admit_frame(
         if fixed_metadata.iter().any(|value| {
             !snapshot.protect_json(&mut Value::String((*value).to_string()), Boundary::Identity)
         }) {
-            return Ok(false);
+            return Ok(None);
         }
         let canonical = std::str::from_utf8(&line).expect("JSON is UTF-8");
         let Some(candidate) = repair_wire_line(snapshot, canonical) else {
-            return Ok(false);
+            return Ok(None);
         };
         line = candidate;
     }
-    line.pop(); // SdkOut supplies the newline included in the safety check.
-    out.enqueue(line);
-    ensure!(!out.is_broken(), "{STDOUT_STOPPED}");
-    Ok(true)
+    Ok(Some(line))
 }
 
 fn repair_wire_line(snapshot: &RedactionSnapshot<'_>, canonical: &str) -> Option<Vec<u8>> {
@@ -1257,60 +1603,133 @@ fn json_edit_sites(
     })
 }
 
-pub(super) fn event_sink(out: SdkOut) -> StreamingSink {
-    StreamingSink::new(Box::new(EventWriter {
-        frame: Vec::new(),
-        out,
-    }))
+pub(super) fn stdout_timeout() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "SDK stdout remained backpressured at the run's wall_clock deadline",
+    )
 }
 
-// StreamingSink assigns and serializes the envelope. Queue the whole
-// frame as one line so a concurrent reply cannot split it.
-struct EventWriter {
-    frame: Vec<u8>,
-    out: SdkOut,
-}
-
-impl Write for EventWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.frame.extend_from_slice(bytes);
-        Ok(bytes.len())
+impl StdoutFrame {
+    pub(super) fn new(line: Vec<u8>, gate: FrameGate) -> Self {
+        Self { line, gate }
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        let envelope = self.frame.trim_ascii_end();
-        let line = [br#"{"type":"event","event":"#.as_slice(), envelope, b"}"].concat();
-        self.frame.clear();
-        self.out.enqueue(line);
-        Ok(())
+    fn json(message: &impl Serialize, gate: FrameGate) -> serde_json::Result<Self> {
+        let mut line = serde_json::to_vec(message)?;
+        line.push(b'\n');
+        Ok(Self::new(line, gate))
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.line.len()
+    }
+
+    fn write_step(
+        &self,
+        offset: usize,
+        write: impl FnOnce() -> io::Result<usize>,
+    ) -> io::Result<Option<usize>> {
+        let result = if offset > 0 {
+            write().map(Some)
+        } else {
+            match &self.gate {
+                FrameGate::Callback { id, hub } => hub.try_start_frame(*id, write),
+                FrameGate::Reply(window) => window.try_start(write),
+                FrameGate::None => write().map(Some),
+            }
+        };
+        match result {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(Some(0))
+            },
+            other => other,
+        }
+    }
+
+    pub(super) fn write_to(
+        &self,
+        stdout: &mut impl Write,
+        run_deadline: &OnceLock<Instant>,
+        mut wait: impl FnMut(Duration),
+    ) -> io::Result<bool> {
+        let bytes = &self.line;
+        let mut offset = 0;
+        let mut waited = false;
+        while offset < bytes.len() {
+            let write = || {
+                // Give closing frames one immediate attempt even on normal wall-clock expiry.
+                if (waited || offset > 0)
+                    && run_deadline
+                        .get()
+                        .is_some_and(|deadline| Instant::now() >= *deadline)
+                {
+                    return Err(stdout_timeout());
+                }
+                stdout.write(&bytes[offset..])
+            };
+            match self.write_step(offset, write)? {
+                None => return Ok(false),
+                // A Windows byte pipe can report a successful write of zero bytes when full.
+                Some(0) => {
+                    let now = Instant::now();
+                    let mut retry_at = now + STDOUT_RETRY_INTERVAL;
+                    if let Some(deadline) = run_deadline.get() {
+                        retry_at = retry_at.min(*deadline);
+                    }
+                    if offset == 0
+                        && let FrameGate::Reply(window) = &self.gate
+                    {
+                        retry_at = window.retry_at(now, retry_at);
+                    }
+                    waited = true;
+                    if retry_at > now {
+                        wait(retry_at - now);
+                    }
+                },
+                Some(written) => offset += written,
+            }
+        }
+        Ok(true)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::future::Future;
-    use std::io;
+    use std::io::{self, BufRead, BufReader, Write};
     use std::pin::Pin;
-    use std::sync::Arc;
-    use std::task::Poll;
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, OnceLock};
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::time::{Duration, Instant};
 
+    use orno_core::agent::cancel_pair;
     use orno_core::error::{ScriptError, ToolError};
     use orno_core::events::{InMemorySink, Redactor, RunFailure};
     use orno_core::execution::{RunnerConfig, ScriptRunInputs, ScriptRunner, ScriptTape};
     use orno_core::node::NodeRegistry;
     use orno_core::pipeline::{BashEnv, CallbackToolSpec, SearchPolicy};
+    use orno_core::script::{ExternalReply, ScriptEvent};
     use orno_core::tool::net_guard::DomainRules;
     use orno_core::tool::{
         CallbackCall, CallbackHub, CallbackToolHandler, ToolHandler, ToolInvocation,
     };
-    use serde_json::json;
-    use tokio::sync::mpsc::UnboundedReceiver;
-    use tokio::sync::{mpsc, oneshot};
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc::{self, UnboundedReceiver};
+    use tokio::sync::oneshot;
     use tokio::task::JoinSet;
 
     use super::{
-        InFlight, Incoming, STDOUT_STOPPED, ScriptEvent, SdkOut, Session, bridge, callback_frame,
+        AgentCall, CANCEL_SETTLE_GRACE, FrameGate, HostKind, InFlight, Incoming, PendingCall,
+        ReplyPhase, ReplyWindow, STDOUT_STOPPED, SdkOut, Session, StdoutFrame, bridge,
+        callback_frame, wait_for_flush,
     };
 
     type Invoke<'a> = Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>;
@@ -1395,6 +1814,1126 @@ mod tests {
         assert_eq!(callback_frame(&hub, call), None);
     }
 
+    #[derive(Default)]
+    struct ControlledStdout {
+        available: usize,
+        bytes: Vec<u8>,
+        attempts: usize,
+    }
+
+    impl Write for ControlledStdout {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.attempts += 1;
+            if self.available == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let count = self.available.min(bytes.len());
+            self.bytes.extend_from_slice(&bytes[..count]);
+            self.available -= count;
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("SDK writes must reach stdout without a buffered flush")
+        }
+    }
+
+    #[tokio::test]
+    async fn callback_cutoff_arbitrates_the_first_byte() {
+        for available in [0, 1] {
+            for cancel in [false, true] {
+                let (hub, mut calls) = CallbackHub::new();
+                let handler = lookup(&hub);
+                let bash_env = BashEnv::default();
+                let (call, _invoke) = queued_call(&handler, &bash_env, &mut calls).await;
+                let id = call.id;
+                let frame = StdoutFrame::json(
+                    &callback_frame(&hub, call).expect("pending callback"),
+                    FrameGate::Callback {
+                        id,
+                        hub: Arc::clone(&hub),
+                    },
+                )
+                .expect("callback frame");
+                let bytes = frame.line.clone();
+                let mut stdout = ControlledStdout {
+                    available,
+                    ..ControlledStdout::default()
+                };
+                let accepted = frame
+                    .write_step(0, || stdout.write(&bytes))
+                    .expect("one write attempt")
+                    .expect("dispatch is still open");
+                assert_eq!(accepted, available);
+
+                if cancel {
+                    hub.cancel_node("helper#1");
+                } else {
+                    let _cutoff = hub.close_dispatch();
+                    assert_eq!(hub.is_pending(id), accepted > 0);
+                }
+                stdout.available = bytes.len();
+                let rest = frame
+                    .write_step(accepted, || stdout.write(&bytes[accepted..]))
+                    .expect("retry");
+                if available == 0 {
+                    assert_eq!(rest, None);
+                    assert!(stdout.bytes.is_empty());
+                    assert_eq!(stdout.attempts, 1);
+                } else {
+                    assert_eq!(rest, Some(bytes.len() - accepted));
+                    assert_eq!(stdout.bytes, bytes);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn queued_reply_stays_revocable_after_a_full_pipe_write() {
+        let window = Arc::new(ReplyWindow::default());
+        let frame = reply_frame(&window);
+        let bytes = frame.line.clone();
+        let mut stdout = ControlledStdout::default();
+        assert_eq!(
+            frame
+                .write_step(0, || stdout.write(&bytes))
+                .expect("full pipe"),
+            Some(0)
+        );
+        *window.lock() = ReplyPhase::Grace(tokio::time::Instant::now());
+        stdout.available = bytes.len();
+
+        assert_eq!(
+            frame
+                .write_step(0, || stdout.write(&bytes))
+                .expect("expired reply"),
+            None
+        );
+        assert!(
+            !frame
+                .write_to(&mut stdout, &OnceLock::new(), |_| panic!(
+                    "retired reply waited"
+                ))
+                .expect("revoked reply")
+        );
+        assert!(stdout.bytes.is_empty());
+        assert_eq!(stdout.attempts, 1);
+    }
+
+    fn reply_frame(window: &Arc<ReplyWindow>) -> StdoutFrame {
+        StdoutFrame::json(
+            &json!({"type":"reply", "id":1, "ok":true, "value":"done"}),
+            FrameGate::Reply(Arc::clone(window)),
+        )
+        .expect("reply frame")
+    }
+
+    #[test]
+    fn reply_first_write_and_retirement_share_the_transition() {
+        for available in [0, 1] {
+            let window = Arc::new(ReplyWindow::default());
+            *window.lock() = ReplyPhase::Grace(tokio::time::Instant::now() + STEP_BOUND);
+            let frame = reply_frame(&window);
+            let bytes = frame.line.clone();
+            let mut stdout = ControlledStdout {
+                available,
+                ..ControlledStdout::default()
+            };
+            let (entered, attempting_write) = std::sync::mpsc::channel();
+            let (proceed, may_write) = std::sync::mpsc::channel();
+            let accepted = std::thread::scope(|scope| {
+                let (frame, bytes, stdout) = (&frame, &bytes, &mut stdout);
+                let writer = scope.spawn(move || {
+                    frame.write_step(0, || {
+                        entered.send(()).expect("signal first write attempt");
+                        may_write
+                            .recv_timeout(STEP_BOUND)
+                            .expect("permit first write");
+                        stdout.write(bytes)
+                    })
+                });
+                attempting_write
+                    .recv_timeout(STEP_BOUND)
+                    .expect("enter writer");
+                assert!(matches!(
+                    window.0.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                proceed.send(()).expect("release the writer");
+                window.retire_grace();
+                writer
+                    .join()
+                    .expect("writer")
+                    .expect("first write")
+                    .expect("live reply")
+            });
+
+            assert_eq!(accepted, available);
+            stdout.available = bytes.len();
+            let rest = frame
+                .write_step(accepted, || stdout.write(&bytes[accepted..]))
+                .expect("write after retirement");
+            if accepted == 0 {
+                assert_eq!(rest, None);
+                assert!(stdout.bytes.is_empty());
+                assert_eq!(stdout.attempts, 1);
+            } else {
+                assert_eq!(rest, Some(bytes.len() - accepted));
+                assert_eq!(stdout.bytes, bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn bridge_teardown_retires_a_reply_in_grace() {
+        let bridge = InFlight::default();
+        let frame = reply_frame(&bridge.reply_window);
+        *bridge.reply_window.lock() = ReplyPhase::Grace(tokio::time::Instant::now() + STEP_BOUND);
+        drop(bridge);
+
+        let retired = frame
+            .write_step(0, || panic!("retired reply must not write"))
+            .expect("reply retirement");
+        assert_eq!(retired, None);
+    }
+
+    #[test]
+    fn expired_run_drains_only_immediately_writable_output() {
+        let frame = StdoutFrame::json(&json!({"type": "finished", "ok": false}), FrameGate::None)
+            .expect("finished frame");
+        let deadline = OnceLock::from(tokio::time::Instant::now());
+        let bytes = frame.line.clone();
+        let mut writable = ControlledStdout {
+            available: bytes.len(),
+            ..ControlledStdout::default()
+        };
+        assert!(
+            frame
+                .write_to(&mut writable, &deadline, |_| panic!(
+                    "writable frame waited"
+                ))
+                .expect("writable stdout")
+        );
+        assert_eq!(writable.bytes, bytes);
+
+        let mut blocked = ControlledStdout::default();
+        let error = frame
+            .write_to(&mut blocked, &deadline, |_| panic!("wait past deadline"))
+            .expect_err("blocked stdout");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(blocked.attempts, 1);
+        assert!(blocked.bytes.is_empty());
+    }
+
+    #[test]
+    fn partial_frame_cannot_continue_past_the_run_deadline() {
+        struct DeadlineWriter<'a> {
+            deadline: &'a OnceLock<tokio::time::Instant>,
+            bytes: Vec<u8>,
+        }
+
+        impl Write for DeadlineWriter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.bytes.is_empty() {
+                    self.bytes.push(bytes[0]);
+                    self.deadline
+                        .set(tokio::time::Instant::now())
+                        .expect("run reached its deadline after one byte");
+                    return Ok(1);
+                }
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("SDK writes must reach stdout without a buffered flush")
+            }
+        }
+
+        let deadline = OnceLock::new();
+        let mut stdout = DeadlineWriter {
+            deadline: &deadline,
+            bytes: Vec::new(),
+        };
+        let frame = StdoutFrame::json(&json!({"type": "finished", "ok": false}), FrameGate::None)
+            .expect("finished frame");
+        let error = frame
+            .write_to(&mut stdout, &deadline, |_| panic!("capacity was available"))
+            .expect_err("deadline passed with an incomplete frame");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(stdout.bytes, b"{");
+    }
+
+    #[test]
+    fn capacity_wait_cannot_resume_at_the_run_deadline() {
+        struct CapacityWriter<'a> {
+            writable: &'a std::cell::Cell<bool>,
+            stdout: ControlledStdout,
+        }
+
+        impl Write for CapacityWriter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.writable.get() {
+                    self.stdout.available = bytes.len();
+                }
+                self.stdout.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.stdout.flush()
+            }
+        }
+
+        for available in [0, 1] {
+            let deadline = OnceLock::new();
+            let writable = std::cell::Cell::new(false);
+            let mut writer = CapacityWriter {
+                writable: &writable,
+                stdout: ControlledStdout {
+                    available,
+                    ..ControlledStdout::default()
+                },
+            };
+            let frame =
+                StdoutFrame::json(&json!({"type": "finished", "ok": false}), FrameGate::None)
+                    .expect("finished frame");
+            let error = frame
+                .write_to(&mut writer, &deadline, |_| {
+                    deadline
+                        .set(tokio::time::Instant::now())
+                        .expect("one capacity wait");
+                    writable.set(true);
+                })
+                .expect_err("capacity arrived too late");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(writer.stdout.bytes.len(), available);
+            assert_eq!(writer.stdout.attempts, available + 1);
+        }
+    }
+
+    /// Failure bound for one step; working settlement never comes near it.
+    const STEP_BOUND: Duration = Duration::from_secs(5);
+
+    /// A session over `hub`, fed through the returned frame sender instead of stdin.
+    fn session(
+        hub: &Arc<CallbackHub>,
+        calls: UnboundedReceiver<CallbackCall>,
+    ) -> (Session, mpsc::Sender<anyhow::Result<Incoming>>) {
+        let (frames, incoming) = mpsc::channel(8);
+        let (_connection, disconnected) = oneshot::channel();
+        let session = Session {
+            run_id: "run_test".to_string(),
+            disconnected,
+            out: SdkOut::new(io::sink(), super::super::sdk_out::SDK_OUT_MAX_QUEUED_BYTES).unwrap(),
+            incoming,
+            callbacks: Arc::clone(hub),
+            callback_calls: calls,
+            structured_replies: Ok(HashMap::new()),
+        };
+        (session, frames)
+    }
+
+    fn register_agent(in_flight: &mut InFlight, node_id: &str) {
+        let (cancel, _signal) = cancel_pair();
+        in_flight.calls.insert(
+            1,
+            PendingCall {
+                kind: HostKind::Agent,
+                node_id: Arc::from(node_id),
+                structured_reply: None,
+                agent: Some(AgentCall {
+                    cancel,
+                    deltas: None,
+                }),
+            },
+        );
+    }
+
+    async fn write_callback(out: &SdkOut, hub: &Arc<CallbackHub>, call: CallbackCall) {
+        let mut in_flight = InFlight::default();
+        in_flight
+            .queue_callback(out, hub, call)
+            .expect("queue callback");
+        assert!(in_flight.wait_written().await.expect("write callback"));
+    }
+
+    fn frame(value: Value) -> anyhow::Result<Incoming> {
+        Ok(serde_json::from_value(value).expect("valid SDK frame"))
+    }
+
+    /// Polls `invoke` once, so its call waits in the hub's queue for the session to write it.
+    async fn queue(invoke: &mut Invoke<'_>) {
+        tokio::select! {
+            biased;
+            result = invoke => panic!("the callback ended before the host saw it: {result:?}"),
+            () = std::future::ready(()) => {},
+        }
+    }
+
+    /// Runs `work` while `holder` keeps waiting; `holder` ending first fails the test.
+    async fn beside<H, W>(holder: Pin<&mut H>, what: &str, work: W) -> W::Output
+    where
+        H: Future<Output: std::fmt::Debug>,
+        W: Future,
+    {
+        let raced = async {
+            tokio::select! {
+                biased;
+                out = work => out,
+                ended = holder => panic!("{what} ended early: {ended:?}"),
+            }
+        };
+        tokio::time::timeout(STEP_BOUND, raced)
+            .await
+            .unwrap_or_else(|_| panic!("a sibling callback still waits {STEP_BOUND:?} into {what}"))
+    }
+
+    /// The closed hub's terminal error, not a cancellation retirement or a tool result.
+    fn assert_run_ended(result: &Result<String, ToolError>) {
+        let Err(ToolError::Invocation { name, source }) = result else {
+            panic!("expected the hub's terminal invocation error, got {result:?}");
+        };
+        assert_eq!(name, "callback.lookup");
+        let io = source
+            .downcast_ref::<io::Error>()
+            .unwrap_or_else(|| panic!("expected the closed-hub failure, got `{source}`"));
+        assert_eq!(io.kind(), io::ErrorKind::BrokenPipe, "{source}");
+    }
+
+    #[tokio::test]
+    async fn failed_reply_drain_waits_only_for_accepted_publication() {
+        let (hub, mut calls) = CallbackHub::new();
+        let handler = lookup(&hub);
+        let bash_env = BashEnv::default();
+        let (sent, waiting) = queued_call(&handler, &bash_env, &mut calls).await;
+        hub.mark_sent(sent.id);
+        let (mut session, _frames) = session(&hub, calls);
+        let (_replies, mut replies) = mpsc::unbounded_channel();
+        let (flush, flushed) = oneshot::channel();
+        let mut in_flight = InFlight::default();
+        drop(in_flight.writing.replace(super::BridgeWrite {
+            reply_id: None,
+            flushed,
+        }));
+        let redactor = Redactor::default();
+        let mut settle = std::pin::pin!(in_flight.settle(&mut session, &mut replies, &redactor));
+        assert!(
+            settle
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+
+        let accepted = handler
+            .invoke(invocation(&bash_env), json!({"q": "accepted"}))
+            .await;
+        assert_run_ended(&accepted);
+        flush
+            .send(Err(io::Error::other("stdout failed")))
+            .expect("reply flush waiter");
+        assert!(
+            settle
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+
+        let sent = tokio::time::timeout(STEP_BOUND, waiting)
+            .await
+            .expect("sent callback is refused during settlement");
+        let late = handler
+            .invoke(invocation(&bash_env), json!({"q": "late"}))
+            .await;
+        assert_run_ended(&sent);
+        assert_run_ended(&late);
+        drop(accepted);
+        let result = settle
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        assert!(
+            matches!(&result, Poll::Ready(Err(ScriptError::Engine(message)))
+                if message == "writing an SDK run response"),
+            "{result:?}"
+        );
+    }
+
+    /// Ends the bridge with `terminal` while call 1 is cancelled and its reply is held, and
+    /// checks sibling callbacks are refused before that reply ends settlement.
+    async fn end_with_a_held_cancelled_reply(
+        terminal: Value,
+    ) -> Result<Option<Value>, ScriptError> {
+        let (hub, calls) = CallbackHub::new();
+        let handler = lookup(&hub);
+        let bash_env = BashEnv::default();
+        let (mut session, frames) = session(&hub, calls);
+        let (events, mut script) = mpsc::unbounded_channel();
+        let redactor = Arc::new(Redactor::default());
+        let bridge = bridge(&mut session, &events, &redactor);
+        tokio::pin!(bridge);
+        frames
+            .send(frame(json!({"type": "call", "id": 1, "kind": "agent",
+                "name": "drafter", "payload": {"prompt": "draft"}})))
+            .await
+            .expect("the bridge reads frames");
+        let Some(ScriptEvent::Call(cancelled)) =
+            beside(bridge.as_mut(), "the bridge", script.recv()).await
+        else {
+            panic!("call 1 never reached the runner");
+        };
+        frames
+            .send(frame(json!({"type": "cancel", "id": 1})))
+            .await
+            .expect("the bridge reads frames");
+        let mut sibling = handler.invoke(invocation(&bash_env), json!({"q": "ada"}));
+        queue(&mut sibling).await;
+
+        frames
+            .send(frame(terminal))
+            .await
+            .expect("the bridge reads frames");
+        let terminal_sent = Instant::now();
+
+        assert_run_ended(&beside(bridge.as_mut(), "the bridge", &mut sibling).await);
+        let late = handler.invoke(invocation(&bash_env), json!({"q": "grace"}));
+        assert_run_ended(&beside(bridge.as_mut(), "the bridge", late).await);
+        cancelled.reject(&json!({"kind": "cancelled", "reason": "cancelled by the embedder"}));
+        let ended = tokio::time::timeout(STEP_BOUND, bridge)
+            .await
+            .expect("the bridge ends once the cancelled call replied");
+        assert!(
+            terminal_sent.elapsed() < CANCEL_SETTLE_GRACE,
+            "the {CANCEL_SETTLE_GRACE:?} grace, not the cancelled reply, ended settlement"
+        );
+        ended
+    }
+
+    #[tokio::test]
+    async fn finish_refuses_sibling_callbacks_while_a_cancelled_call_settles() {
+        let ended =
+            end_with_a_held_cancelled_reply(json!({"type": "finish", "output": "done"})).await;
+
+        assert_eq!(ended.expect("finish ends the run"), Some(json!("done")));
+    }
+
+    #[tokio::test]
+    async fn fail_refuses_sibling_callbacks_while_a_cancelled_call_settles() {
+        let ended = end_with_a_held_cancelled_reply(
+            json!({"type": "fail", "message": "boom", "error_type": "RuntimeError"}),
+        )
+        .await;
+
+        let Err(ScriptError::Exception { message, .. }) = ended else {
+            panic!("fail ends the run with the script's exception, got {ended:?}");
+        };
+        assert_eq!(message, "RuntimeError: boom");
+    }
+
+    const CANCEL_PROGRESS_CHILD: &str = "ORNO_TEST_SDK_CANCEL_PROGRESS_CHILD";
+    const CANCEL_PROGRESS_MARKER: &str = "pending callback retired";
+
+    #[derive(Default)]
+    struct MarkRetirement(tokio::sync::Notify);
+
+    impl Wake for MarkRetirement {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            writeln!(io::stdout().lock(), "{CANCEL_PROGRESS_MARKER}")
+                .expect("mark cancellation amid the wire replies");
+            self.0.notify_one();
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_cancel_progresses_during_repeated_reply_bursts() {
+        if std::env::var_os(CANCEL_PROGRESS_CHILD).is_some() {
+            cancel_with_a_reply_backlog().await;
+            return;
+        }
+
+        let (_, test_module) = module_path!().split_once("::").expect("test module name");
+        let output = capture_cancel_progress(
+            Command::new(std::env::current_exe().expect("current test binary"))
+                .args([
+                    "--exact",
+                    &format!(
+                        "{test_module}::inbound_cancel_progresses_during_repeated_reply_bursts"
+                    ),
+                    "--nocapture",
+                ])
+                .env(CANCEL_PROGRESS_CHILD, "1"),
+        );
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8 bridge output");
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (before, after) = stdout
+            .split_once(CANCEL_PROGRESS_MARKER)
+            .expect("cancellation retired the pending callback");
+        assert!(!after.contains(CANCEL_PROGRESS_MARKER));
+        let command_replies = |part: &str| {
+            part.lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter_map(|frame| {
+                    (frame["type"] == "reply")
+                        .then(|| frame["id"].as_u64())
+                        .flatten()
+                })
+                .filter(|id| (10..74).contains(id))
+                .count()
+        };
+        let before_count = command_replies(before);
+        let after_count = command_replies(after);
+        assert_eq!(before_count + after_count, 64, "{stdout}");
+        assert!(
+            before_count > 0 && after_count > 0,
+            "a ready backlog of 64 command replies should straddle the cancellation, got {before_count} before and {after_count} after"
+        );
+    }
+
+    fn capture_cancel_progress(command: &mut Command) -> std::process::Output {
+        use std::io::Read;
+
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start bridge subprocess");
+        let mut stdout = child.stdout.take().expect("subprocess stdout");
+        let mut stderr = child.stderr.take().expect("subprocess stderr");
+        std::thread::scope(|scope| {
+            let replies = scope.spawn(|| {
+                let mut bytes = Vec::new();
+                stdout.read_to_end(&mut bytes).expect("read bridge replies");
+                bytes
+            });
+            let diagnostics = scope.spawn(|| {
+                let mut bytes = Vec::new();
+                stderr
+                    .read_to_end(&mut bytes)
+                    .expect("read bridge diagnostics");
+                bytes
+            });
+            let deadline = Instant::now() + STEP_BOUND;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    },
+                    result => {
+                        drop(child.kill());
+                        child.wait().expect("reap bridge subprocess");
+                        panic!(
+                            "bridge subprocess did not finish within {STEP_BOUND:?}: {result:?}"
+                        );
+                    },
+                }
+            };
+            std::process::Output {
+                status,
+                stdout: replies.join().expect("reply reader"),
+                stderr: diagnostics.join().expect("diagnostics reader"),
+            }
+        })
+    }
+
+    async fn cancel_with_a_reply_backlog() {
+        let (hub, mut calls) = CallbackHub::new();
+        let handler = lookup(&hub);
+        let bash_env = BashEnv::default();
+        let (pending, mut invocation) = queued_call(&handler, &bash_env, &mut calls).await;
+        let (mut session, frames) = session(&hub, calls);
+        let (events, mut script) = mpsc::unbounded_channel();
+        session.out = SdkOut::stdout().expect("SDK stdout");
+        let out = session.out.clone();
+        let redactor = Arc::new(Redactor::default());
+        // Isolate bridge priority from Tokio's cooperative polling budget.
+        let bridge = tokio::task::unconstrained(bridge(&mut session, &events, &redactor));
+        tokio::pin!(bridge);
+        frames
+            .try_send(frame(json!({"type": "call", "id": 1, "kind": "agent",
+                "name": "helper", "payload": {"prompt": "draft"}})))
+            .expect("submit the cancellable agent");
+        let Some(ScriptEvent::Call(agent)) =
+            beside(bridge.as_mut(), "the bridge", script.recv()).await
+        else {
+            panic!("agent call never reached the runner");
+        };
+
+        enqueue_reply_backlog(bridge.as_mut(), &frames, &mut script, &out).await;
+        frames
+            .try_send(frame(json!({"type": "cancel", "id": 1})))
+            .expect("submit the cancel during reply traffic");
+        // Record the hub wake inside the bridge poll, before polling the waiter again.
+        let retired = Arc::new(MarkRetirement::default());
+        let waker = Waker::from(Arc::clone(&retired));
+        assert!(
+            invocation
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        beside(bridge.as_mut(), "the bridge", retired.0.notified()).await;
+        let result = tokio::time::timeout(STEP_BOUND, invocation)
+            .await
+            .expect("retirement wakes the callback waiter");
+        let Err(ToolError::Invocation { source, .. }) = result else {
+            panic!("expected retirement for the pending callback, got {result:?}");
+        };
+        assert_eq!(
+            source.to_string(),
+            "callback retired because its agent call was cancelled"
+        );
+        assert!(!hub.is_pending(pending.id));
+        agent.reject(&json!({"kind": "cancelled", "reason": "cancelled by the embedder"}));
+        frames
+            .try_send(frame(json!({"type": "finish", "output": "done"})))
+            .expect("submit finish");
+        let result = tokio::time::timeout(STEP_BOUND, bridge)
+            .await
+            .expect("finish progresses after reply traffic")
+            .expect("successful finish");
+        assert_eq!(result, Some(json!("done")));
+    }
+
+    async fn enqueue_reply_backlog<H>(
+        mut bridge: Pin<&mut H>,
+        frames: &mpsc::Sender<anyhow::Result<Incoming>>,
+        script: &mut UnboundedReceiver<ScriptEvent>,
+        out: &SdkOut,
+    ) where
+        H: Future<Output: std::fmt::Debug>,
+    {
+        let mut commands = Vec::new();
+        for burst in 0..8 {
+            for index in 0..8 {
+                let id = 10 + burst * 8 + index;
+                frames
+                    .try_send(frame(json!({"type": "call", "id": id, "kind": "cmd",
+                        "name": "command", "payload": {}})))
+                    .expect("fill the inbound queue");
+            }
+            for _ in 0..8 {
+                let Some(ScriptEvent::Call(command)) =
+                    beside(bridge.as_mut(), "the bridge", script.recv()).await
+                else {
+                    panic!("command call never reached the runner");
+                };
+                commands.push(command);
+            }
+        }
+        // Establish reply traffic before racing the remaining backlog with the inbound cancel.
+        let mut commands = commands.into_iter();
+        commands
+            .next()
+            .expect("first command")
+            .resolve(&json!({"ok":true,"stdout":"done","stderr":""}));
+        assert!(poll_once(&mut bridge).await.is_pending());
+        tokio::time::timeout(
+            STEP_BOUND,
+            wait_for_flush(
+                out.enqueue_frame(StdoutFrame::new(Vec::new(), FrameGate::None))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("the first reply flushes before the cancel")
+        .expect("the first reply reaches stdout");
+        for command in commands {
+            command.resolve(&json!({"ok":true,"stdout":"done","stderr":""}));
+        }
+    }
+
+    #[tokio::test]
+    async fn settle_drains_replies_only_and_leaves_queued_callbacks_unsent() {
+        let (hub, calls) = CallbackHub::new();
+        let handler = lookup(&hub);
+        let bash_env = BashEnv::default();
+        let (mut session, _frames) = session(&hub, calls);
+        let mut in_flight = InFlight::default();
+        register_agent(&mut in_flight, "drafter#1");
+        in_flight.cancel(1, &hub);
+        let mut sibling = handler.invoke(invocation(&bash_env), json!({"q": "ada"}));
+        queue(&mut sibling).await;
+        let (reply_tx, mut replies) = mpsc::unbounded_channel();
+
+        {
+            let redactor = Redactor::default();
+            let settle = in_flight.settle(&mut session, &mut replies, &redactor);
+            tokio::pin!(settle);
+            assert_run_ended(&beside(settle.as_mut(), "settlement", &mut sibling).await);
+            let late = handler.invoke(invocation(&bash_env), json!({"q": "grace"}));
+            assert_run_ended(&beside(settle.as_mut(), "settlement", late).await);
+            reply_tx
+                .send(ExternalReply {
+                    id: 1,
+                    ok: false,
+                    value: json!({"kind": "cancelled", "reason": "cancelled by the embedder"}),
+                })
+                .expect("settlement reads replies");
+            tokio::time::timeout(STEP_BOUND, settle)
+                .await
+                .expect("settlement ends once the cancelled call replied")
+                .expect("the cancelled reply is written");
+        }
+
+        assert!(
+            in_flight.cancelled.is_empty(),
+            "the cancelled reply was written"
+        );
+        let queued = session
+            .callback_calls
+            .try_recv()
+            .expect("settlement took the queued sibling callback for dispatch");
+        assert_eq!(queued.agent_node_id, "helper#1");
+        assert!(!hub.is_pending(queued.id));
+        assert!(
+            session.callback_calls.try_recv().is_err(),
+            "the refused late callback was queued for the host"
+        );
+    }
+
+    /// Polls `future` exactly once with the test task's waker.
+    async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+        std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *future).poll(cx))).await
+    }
+
+    #[tokio::test]
+    async fn settle_keeps_a_sent_callback_pending_until_the_cancelled_reply_is_written() {
+        let (hub, calls) = CallbackHub::new();
+        let handler = lookup(&hub);
+        let bash_env = BashEnv::default();
+        let (mut session, _frames) = session(&hub, calls);
+        let (holder_call, mut holder) =
+            queued_call(&handler, &bash_env, &mut session.callback_calls).await;
+        let holder_id = holder_call.id;
+        write_callback(&session.out, &hub, holder_call).await;
+        assert!(hub.is_pending(holder_id), "sent callback is pending");
+        let mut in_flight = InFlight::default();
+        register_agent(&mut in_flight, "drafter#1");
+        in_flight.cancel(1, &hub);
+        let (reply_tx, mut replies) = mpsc::unbounded_channel();
+
+        let redactor = Redactor::default();
+        let mut settle = Box::pin(in_flight.settle(&mut session, &mut replies, &redactor));
+        for round in 0..3 {
+            assert!(
+                poll_once(&mut settle).await.is_pending(),
+                "settlement ended in round {round} while the cancel was unanswered"
+            );
+            if let Poll::Ready(ended) = poll_once(&mut holder).await {
+                panic!(
+                    "the host-sent callback ended before the cancelled reply was written: {ended:?}"
+                );
+            }
+            tokio::task::yield_now().await;
+        }
+        reply_tx
+            .send(ExternalReply {
+                id: 1,
+                ok: false,
+                value: json!({"kind": "cancelled", "reason": "cancelled by the embedder"}),
+            })
+            .expect("settlement reads replies");
+        assert!(
+            poll_once(&mut holder).await.is_pending(),
+            "the holder ended before settlement wrote the cancelled reply"
+        );
+        tokio::time::timeout(CANCEL_SETTLE_GRACE / 2, async {
+            let (settled, ()) =
+                tokio::join!(&mut settle, async { assert_run_ended(&holder.await) });
+            settled
+        })
+        .await
+        .expect("settlement ends when the cancelled reply is written")
+        .expect("the cancelled reply is written");
+        drop(settle);
+
+        assert!(
+            in_flight.cancelled.is_empty(),
+            "the cancelled reply was written"
+        );
+        assert!(
+            session.callback_calls.try_recv().is_err(),
+            "settlement queued a callback for dispatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_releases_a_sent_callback_with_the_terminal_error_when_the_grace_expires() {
+        let (hub, calls) = CallbackHub::new();
+        let handler = lookup(&hub);
+        let bash_env = BashEnv::default();
+        let (mut session, _frames) = session(&hub, calls);
+        let (holder_call, holder) =
+            queued_call(&handler, &bash_env, &mut session.callback_calls).await;
+        write_callback(&session.out, &hub, holder_call).await;
+        let mut in_flight = InFlight::default();
+        register_agent(&mut in_flight, "drafter#1");
+        in_flight.cancel(1, &hub);
+        // The sender stays alive, so only the grace can end the wait for call 1's reply.
+        let (_reply_tx, mut replies) = mpsc::unbounded_channel::<ExternalReply>();
+        let started = Instant::now();
+
+        tokio::pin!(holder);
+        {
+            let redactor = Redactor::default();
+            let settle = in_flight.settle(&mut session, &mut replies, &redactor);
+            tokio::pin!(settle);
+            let settled = beside(settle.as_mut(), "settlement", async {
+                tokio::time::sleep(CANCEL_SETTLE_GRACE / 2).await;
+            });
+            beside(holder.as_mut(), "the sent callback", settled).await;
+            let (settled, ()) = tokio::time::timeout(STEP_BOUND, async {
+                tokio::join!(settle, async { assert_run_ended(&holder.await) })
+            })
+            .await
+            .expect("the grace ends settlement and the sent callback");
+            settled.expect("settlement ends without a protocol error");
+        }
+
+        assert!(
+            started.elapsed() >= CANCEL_SETTLE_GRACE,
+            "settlement ended after {:?}, before the {CANCEL_SETTLE_GRACE:?} grace",
+            started.elapsed()
+        );
+        assert!(
+            in_flight.cancelled.contains(&1),
+            "call 1 never replied, yet settlement recorded its reply"
+        );
+        assert!(
+            session.callback_calls.try_recv().is_err(),
+            "settlement queued a callback for dispatch"
+        );
+    }
+
+    const SLOW_HOST_REPLY_BYTES: usize = 8 * 1024 * 1024;
+
+    async fn settle_with_a_large_queued_reply(preexisting: bool) {
+        let (hub, calls) = CallbackHub::new();
+        let (mut session, _frames) = session(&hub, calls);
+        let mut in_flight = InFlight::default();
+        register_agent(&mut in_flight, "cancelled#1");
+        in_flight.cancel(1, &hub);
+        let (reply_tx, mut replies) = mpsc::unbounded_channel();
+        session.out = SdkOut::stdout().expect("SDK stdout");
+        let out = session.out.clone();
+        let redactor = Redactor::default();
+        let payload =
+            json!({"ok": true, "stdout": "x".repeat(SLOW_HOST_REPLY_BYTES), "stderr": ""});
+        in_flight.calls.insert(
+            2,
+            PendingCall {
+                kind: HostKind::Cmd,
+                node_id: Arc::from("command#1"),
+                structured_reply: None,
+                agent: None,
+            },
+        );
+        if preexisting {
+            queue_prior_large_reply(&mut in_flight, &out, &redactor, &payload);
+        } else {
+            reply_tx
+                .send(ExternalReply {
+                    id: 2,
+                    ok: true,
+                    value: payload,
+                })
+                .expect("buffer the large reply before settlement");
+        }
+        let started = Instant::now();
+        in_flight
+            .settle(&mut session, &mut replies, &redactor)
+            .await
+            .expect("settlement succeeded");
+        let elapsed = started.elapsed();
+        assert!(
+            in_flight.cancelled.contains(&1),
+            "the cancelled call never replied"
+        );
+        writeln!(io::stderr().lock(), "settled {}", elapsed.as_micros())
+            .expect("notify the host that settlement ended");
+        tokio::time::timeout(
+            STEP_BOUND,
+            wait_for_flush(
+                out.enqueue_frame(StdoutFrame::new(Vec::new(), FrameGate::None))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("the writer processes its entire queue")
+        .expect("stdout drains");
+    }
+
+    fn queue_prior_large_reply(
+        in_flight: &mut InFlight,
+        out: &SdkOut,
+        redactor: &Redactor,
+        payload: &Value,
+    ) {
+        // This earlier frame keeps the outstanding reply at zero bytes until grace expires.
+        let frame = StdoutFrame::json(
+            &json!({"type": "reply", "id": 2, "ok": true, "value": payload}),
+            FrameGate::None,
+        )
+        .expect("prior reply");
+        let _prior = out
+            .enqueue_frame(frame)
+            .expect("queue the frame in front of the cancelled reply");
+        in_flight
+            .queue_reply(
+                out,
+                redactor,
+                ExternalReply {
+                    id: 1,
+                    ok: false,
+                    value: json!({"kind": "cancelled", "reason": "cancelled by the embedder"}),
+                },
+            )
+            .expect("queue the live reply before settlement");
+    }
+
+    fn start_slow_stdout_child(marker: &str) -> std::process::Child {
+        let test = std::thread::current();
+        Command::new(std::env::current_exe().expect("current test binary"))
+            .args(["--exact", test.name().expect("test name"), "--nocapture"])
+            .env(marker, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start settlement subprocess")
+    }
+
+    fn read_settlement_time(
+        stderr: BufReader<std::process::ChildStderr>,
+        settled_tx: &std::sync::mpsc::Sender<Duration>,
+    ) {
+        for line in stderr.lines() {
+            if let Some(elapsed) = line
+                .expect("read subprocess stderr")
+                .strip_prefix("settled ")
+            {
+                settled_tx
+                    .send(Duration::from_micros(
+                        elapsed.parse().expect("elapsed microseconds"),
+                    ))
+                    .expect("test awaits the settlement marker");
+            }
+        }
+    }
+
+    fn read_backpressured_reply(
+        mut stdout: BufReader<std::process::ChildStdout>,
+        started_tx: &std::sync::mpsc::Sender<()>,
+        drain_rx: &std::sync::mpsc::Receiver<()>,
+        drained_tx: &std::sync::mpsc::Sender<()>,
+    ) {
+        let mut prefix = Vec::new();
+        stdout
+            .read_until(b'{', &mut prefix)
+            .expect("find reply start");
+        assert_eq!(prefix.last(), Some(&b'{'), "the subprocess wrote no reply");
+        started_tx
+            .send(())
+            .expect("test is waiting for the first bytes");
+        drain_rx
+            .recv_timeout(STEP_BOUND)
+            .expect("host eventually starts reading");
+
+        let mut line = String::from("{");
+        stdout
+            .read_line(&mut line)
+            .expect("read the large queued reply");
+        let reply: Value = serde_json::from_str(&line).expect("the queued frame is intact");
+        assert_eq!(reply["type"], "reply");
+        assert_eq!(reply["id"], 2);
+        assert_eq!(reply["ok"], true);
+        let payload = reply["value"]["stdout"].as_str().expect("stdout");
+        assert!(
+            payload.len() == SLOW_HOST_REPLY_BYTES && payload.bytes().all(|byte| byte == b'x'),
+            "the queued reply changed its payload"
+        );
+        for tail in stdout.lines() {
+            let tail = tail.expect("read through subprocess EOF");
+            if let Ok(frame) = serde_json::from_str::<Value>(&tail) {
+                assert_ne!(
+                    frame["type"], "reply",
+                    "unexpected extra reply {}",
+                    frame["id"]
+                );
+            }
+        }
+        drained_tx.send(()).expect("test awaits full output");
+    }
+
+    #[test]
+    fn settle_counts_backpressured_queued_replies_in_the_cancel_grace() {
+        assert_settlement_with_stdout_paused(false);
+    }
+
+    #[test]
+    fn settle_expires_reply_queued_before_terminal() {
+        assert_settlement_with_stdout_paused(true);
+    }
+
+    fn assert_settlement_with_stdout_paused(preexisting: bool) {
+        const CHILD: &str = "ORNO_TEST_SDK_SLOW_STDOUT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("settlement runtime")
+                .block_on(settle_with_a_large_queued_reply(preexisting));
+            return;
+        }
+
+        let mut child = start_slow_stdout_child(CHILD);
+        let stdout = BufReader::new(child.stdout.take().expect("subprocess stdout"));
+        let stderr = BufReader::new(child.stderr.take().expect("subprocess stderr"));
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (drain, drain_rx) = std::sync::mpsc::channel();
+        let (drained_tx, drained) = std::sync::mpsc::channel();
+        let (settled_tx, settled) = std::sync::mpsc::channel();
+        let diagnostics = std::thread::spawn(move || read_settlement_time(stderr, &settled_tx));
+        let reader = std::thread::spawn(move || {
+            read_backpressured_reply(stdout, &started_tx, &drain_rx, &drained_tx);
+        });
+
+        started.recv_timeout(STEP_BOUND).unwrap_or_else(|error| {
+            drop(child.kill());
+            drop(child.wait());
+            panic!("the queued reply never began: {error}");
+        });
+        let limit = CANCEL_SETTLE_GRACE + Duration::from_millis(750);
+        // The host lets the frame finish only after the cancellation grace ended.
+        let elapsed = settled.recv_timeout(limit).unwrap_or_else(|error| {
+            drop(child.kill());
+            drop(child.wait());
+            panic!("settlement did not end within {limit:?} while the queued reply was backpressured: {error}");
+        });
+        if !(CANCEL_SETTLE_GRACE..=limit).contains(&elapsed) {
+            drop(child.kill());
+            drop(child.wait());
+            panic!("settlement took {elapsed:?}, expected {CANCEL_SETTLE_GRACE:?} to {limit:?}");
+        }
+        drain
+            .send(())
+            .expect("host resumes reading the backpressured frame");
+        drained.recv_timeout(STEP_BOUND).unwrap_or_else(|error| {
+            drop(child.kill());
+            drop(child.wait());
+            panic!("the subprocess did not finish writing after the host resumed: {error}");
+        });
+        assert!(child.wait().expect("reap settlement subprocess").success());
+        reader.join().expect("slow-reading host thread");
+        diagnostics.join().expect("stderr reader thread");
+    }
     fn session_with_queue_cap(cap: usize) -> (Session, mpsc::Sender<anyhow::Result<Incoming>>) {
         session_with_output(SdkOut::new(io::sink(), cap).expect("start writer"))
     }
@@ -1409,7 +2948,7 @@ mod tests {
             incoming,
             callbacks,
             callback_calls,
-            structured_replies: Ok(std::collections::HashMap::new()),
+            structured_replies: Ok(HashMap::new()),
         };
         (session, requests)
     }
@@ -1417,11 +2956,10 @@ mod tests {
     #[tokio::test]
     async fn idle_bridge_returns_engine_error_after_one_stdout_write_failure() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Duration;
 
         struct FailingWriter(Arc<AtomicUsize>);
 
-        impl io::Write for FailingWriter {
+        impl Write for FailingWriter {
             fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
                 self.0.fetch_add(1, Ordering::Relaxed);
                 Err(io::Error::from(io::ErrorKind::BrokenPipe))
@@ -1454,7 +2992,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct CapturedFrames(Arc<std::sync::Mutex<Vec<u8>>>);
 
-    impl io::Write for CapturedFrames {
+    impl Write for CapturedFrames {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             self.0.lock().unwrap().write(bytes)
         }
@@ -1568,7 +3106,7 @@ mod tests {
             let text = reply["value"]["text"].as_str().expect("structured text");
             assert!(!text.contains(late_token));
             assert_eq!(
-                serde_json::from_str::<serde_json::Value>(text).expect("valid structured text"),
+                serde_json::from_str::<Value>(text).expect("valid structured text"),
                 admitted
             );
         }
@@ -1609,18 +3147,18 @@ mod tests {
         let mut in_flight = InFlight::default();
         in_flight.calls.insert(
             41,
-            super::PendingCall {
-                kind: super::HostKind::Cmd,
+            PendingCall {
+                kind: HostKind::Cmd,
                 node_id: Arc::from("fixture#1"),
                 structured_reply: None,
                 agent: None,
             },
         );
         in_flight
-            .write_reply(
+            .queue_reply(
                 &out,
                 &redactor,
-                super::ExternalReply {
+                ExternalReply {
                     id: 41,
                     ok: true,
                     value: value.clone(),
@@ -1628,13 +3166,13 @@ mod tests {
             )
             .expect("command reply");
         assert_eq!(
-            out.shutdown(std::time::Duration::from_secs(5)),
+            out.shutdown(Duration::from_secs(5)),
             super::super::sdk_out::Drain::Clean
         );
         let bytes = captured.0.lock().unwrap();
         let wire = std::str::from_utf8(&bytes).unwrap();
         assert!(!late_tokens.iter().any(|token| wire.contains(token)));
-        let reply: serde_json::Value = serde_json::from_str(wire).expect("single reply");
+        let reply: Value = serde_json::from_str(wire).expect("single reply");
         assert_eq!(
             reply,
             json!({"type": "reply", "id": 41, "ok": true, "value": value})
@@ -1645,8 +3183,7 @@ mod tests {
     async fn sdk_reply_can_redact_late_text_with_a_null_output_schema() {
         let late_token = "tok-ABC123";
         let settled = json!({"text": late_token, "state": {}});
-        let reply =
-            reply_after_registration(settled, Some(serde_json::Value::Null), &[late_token]).await;
+        let reply = reply_after_registration(settled, Some(Value::Null), &[late_token]).await;
         assert_eq!(reply["ok"], true);
         assert_eq!(reply["value"], json!({"text": "***", "state": {}}));
     }
@@ -1665,10 +3202,10 @@ mod tests {
     }
 
     async fn reply_after_registration(
-        mut settled: serde_json::Value,
-        schema: Option<serde_json::Value>,
+        mut settled: Value,
+        schema: Option<Value>,
         late_tokens: &[&str],
-    ) -> serde_json::Value {
+    ) -> Value {
         use orno_core::middleware::{ResolvedMiddleware, privacy::Boundary};
 
         let captured = CapturedFrames::default();
@@ -1718,7 +3255,7 @@ mod tests {
             .expect("queue finish");
         assert!(run.await.expect("bridge finished").is_none());
         assert_eq!(
-            out.shutdown(std::time::Duration::from_secs(5)),
+            out.shutdown(Duration::from_secs(5)),
             super::super::sdk_out::Drain::Clean
         );
 
@@ -1728,7 +3265,7 @@ mod tests {
             !late_tokens.iter().any(|token| wire.contains(token)),
             "stale protected field reached stdout"
         );
-        let reply: serde_json::Value = serde_json::from_str(wire).expect("single reply");
+        let reply: Value = serde_json::from_str(wire).expect("single reply");
         assert_eq!(reply["type"], "reply");
         reply
     }
@@ -1758,10 +3295,10 @@ mod tests {
         let mut in_flight = InFlight::default();
         in_flight.calls.insert(41, call);
         in_flight
-            .write_reply(
+            .queue_reply(
                 &out,
                 &redactor,
-                super::ExternalReply {
+                ExternalReply {
                     id: 41,
                     ok: true,
                     value: json!({"text": "*** tail"}),
@@ -1769,12 +3306,12 @@ mod tests {
             )
             .expect("reply");
         assert_eq!(
-            out.shutdown(std::time::Duration::from_secs(5)),
+            out.shutdown(Duration::from_secs(5)),
             super::super::sdk_out::Drain::Clean
         );
 
         let bytes = captured.0.lock().unwrap();
-        let frames: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
+        let frames: Vec<Value> = std::str::from_utf8(&bytes)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).expect("SDK frame"))
@@ -1816,10 +3353,10 @@ mod tests {
             let mut in_flight = InFlight::default();
             in_flight.calls.insert(41, call);
             in_flight
-                .write_reply(
+                .queue_reply(
                     &out,
                     &redactor,
-                    super::ExternalReply {
+                    ExternalReply {
                         id: 41,
                         ok: true,
                         value: json!({"text": "safe reply", "state": {}}),
@@ -1865,10 +3402,10 @@ mod tests {
             .insert(41, prepare_test_agent(&out, &redactor, false));
         redactor.register("cancelled");
         in_flight
-            .write_reply(
+            .queue_reply(
                 &out,
                 &redactor,
-                super::ExternalReply {
+                ExternalReply {
                     id: 41,
                     ok: false,
                     value: json!({
@@ -1884,9 +3421,9 @@ mod tests {
         assert_eq!(frames[0]["value"]["node_id"], "privacy-refusal:41");
     }
 
-    fn drain_captured_frames(out: &SdkOut, captured: &CapturedFrames) -> Vec<serde_json::Value> {
+    fn drain_captured_frames(out: &SdkOut, captured: &CapturedFrames) -> Vec<Value> {
         assert_eq!(
-            out.shutdown(std::time::Duration::from_secs(5)),
+            out.shutdown(Duration::from_secs(5)),
             super::super::sdk_out::Drain::Clean
         );
         let bytes = captured.0.lock().unwrap();
@@ -1897,11 +3434,7 @@ mod tests {
             .collect()
     }
 
-    fn prepare_test_agent(
-        out: &SdkOut,
-        redactor: &Arc<Redactor>,
-        stream: bool,
-    ) -> super::PendingCall {
+    fn prepare_test_agent(out: &SdkOut, redactor: &Arc<Redactor>, stream: bool) -> PendingCall {
         let call: super::Call = serde_json::from_value(json!({
             "id": 41, "kind": "agent", "name": "helper", "stream": stream,
             "payload": {"prompt": "hello"},
@@ -1910,12 +3443,7 @@ mod tests {
         let (session, _requests) = session_with_output(out.clone());
         let (replies, _receiver) = mpsc::unbounded_channel();
         let (_, pending) = call
-            .prepare(
-                &mut std::collections::HashMap::new(),
-                replies,
-                &session,
-                redactor,
-            )
+            .prepare(&mut HashMap::new(), replies, &session, redactor)
             .expect("prepare agent call");
         pending
     }

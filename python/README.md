@@ -159,6 +159,19 @@ it stops writing callbacks for that agent call. A callback frame already written
 to the worker's stdout pipe can still reach the SDK and run its handler after
 that point. The worker discards the late result.
 
+The same cutoff applies to the whole run once the worker handles `finish` or
+`fail`. The SDK sends one of them when the run callback returns or raises. From
+then on the worker writes no new `tool_call` for any agent call. A callback
+whose frame it has not written yet fails with the terminal invocation error
+`the SDK host that serves callback tools disconnected`. So does a callback an
+agent starts during the cancellation wait. The worker gives earlier cancels up
+to 2 seconds from handling the terminal frame, including time spent writing
+queued replies. It then fails any still-pending callbacks it already sent with
+the same error. A reply frame already being written may take longer to reach a
+slow reader. Run teardown can end an agent call before the callback error
+reaches it. A callback frame written before the cutoff can still run its
+handler, and the worker ignores its late result.
+
 ## Python differences
 
 The SDK follows the JavaScript pipeline API with a few Python idioms:
@@ -181,6 +194,13 @@ The SDK follows the JavaScript pipeline API with a few Python idioms:
   kind `cancelled` and reason `cancelled by the embedder`. A queued call can
   settle as cancelled while all parallel slots are occupied. A worker reply
   can win the race with the cancel frame.
+- Privacy policy also applies to the cancellation settlement. Suppose the
+  agent's `middleware.pii.fields` include a rule that blocks `/reason`, such as
+  `{"id": "private-reason", "pointer": "/reason", "action": "block"}`. An
+  effective cancel then reports failure kind `privacy_blocked` in
+  `node_finished` and the worker's reply, for a queued or a running call. The
+  await still raises `asyncio.CancelledError`, and `on_event` receives the
+  worker's failure kind.
 - Only agent calls are cancelled in the worker. A cancelled `ctx.cmd`,
   `ctx.worktree` or `ctx.merge` call raises `CancelledError` in your code while
   the worker keeps running it.

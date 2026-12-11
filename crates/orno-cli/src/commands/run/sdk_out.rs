@@ -2,20 +2,25 @@
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
-use tokio::sync::watch;
+use anyhow::{Context, Result, bail};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, oneshot, watch};
+use tokio::time::{Instant, timeout_at};
 
 use super::js::STREAM_WRITE_FAILED;
+use super::sdk::{StdoutFrame, open_stdout};
 use crate::commands::Interrupted;
 
 /// Queued-but-unwritten byte cap for SDK stdout (64 MiB).
 pub(super) const SDK_OUT_MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 /// How long shutdown waits for the writer to drain (5 s).
 pub(super) const STDOUT_DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+// Reserve event capacity separately so live bridge frames can join a busy FIFO.
+const EVENT_CAPACITY: usize = 256;
 
 /// How a shutdown ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +41,7 @@ struct Queue {
     state: Arc<WriterState>,
     max_queued_bytes: usize,
     /// Taken by `shutdown`, which closes the queue for every clone at once.
-    lines: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    lines: Mutex<Option<mpsc::Sender<QueuedFrame>>>,
     shutdown: Mutex<Shutdown>,
 }
 
@@ -44,6 +49,14 @@ struct Queue {
 struct WriterState {
     queued_bytes: AtomicUsize,
     broken: watch::Sender<bool>,
+    deadline: OnceLock<Instant>,
+    event_capacity: Arc<Semaphore>,
+}
+
+struct QueuedFrame {
+    frame: StdoutFrame,
+    _event: Option<OwnedSemaphorePermit>,
+    written: Option<oneshot::Sender<io::Result<bool>>>,
 }
 
 struct Shutdown {
@@ -69,8 +82,11 @@ impl WriterState {
 
     /// Sets the broken latch; true only for the call that set it.
     fn latch(&self) -> bool {
-        self.broken
-            .send_if_modified(|broken| !std::mem::replace(broken, true))
+        let first = self
+            .broken
+            .send_if_modified(|broken| !std::mem::replace(broken, true));
+        self.event_capacity.close();
+        first
     }
 
     fn release(&self, bytes: usize) {
@@ -89,6 +105,8 @@ impl SdkOut {
         let state = Arc::new(WriterState {
             queued_bytes: AtomicUsize::new(0),
             broken: watch::Sender::new(false),
+            deadline: OnceLock::new(),
+            event_capacity: Arc::new(Semaphore::new(EVENT_CAPACITY)),
         });
         let writer_state = Arc::clone(&state);
         thread::Builder::new()
@@ -113,23 +131,84 @@ impl SdkOut {
 
     /// Production: process stdout and [`SDK_OUT_MAX_QUEUED_BYTES`].
     pub(super) fn stdout() -> io::Result<Self> {
-        Self::new(io::stdout(), SDK_OUT_MAX_QUEUED_BYTES)
+        Self::new(open_stdout()?, SDK_OUT_MAX_QUEUED_BYTES)
     }
 
-    /// Queues one complete line (no trailing newline; the writer adds it). Never blocks.
-    /// Dropped once broken or shut down.
-    pub(super) fn enqueue(&self, line: Vec<u8>) {
+    #[cfg(test)]
+    pub(super) fn enqueue(&self, mut line: Vec<u8>) {
+        line.push(b'\n');
+        drop(self.enqueue_line(StdoutFrame::new(line, super::sdk::FrameGate::None)));
+    }
+
+    pub(super) fn enqueue_line(&self, frame: StdoutFrame) -> io::Result<()> {
+        self.admit(frame, None, None)
+    }
+
+    pub(super) fn enqueue_frame(
+        &self,
+        frame: StdoutFrame,
+    ) -> io::Result<oneshot::Receiver<io::Result<bool>>> {
+        let (receipt, written) = oneshot::channel();
+        self.admit(frame, None, Some(receipt))?;
+        Ok(written)
+    }
+
+    pub(super) async fn enqueue_event(&self, frame: StdoutFrame) -> io::Result<()> {
+        let state = &self.0.state;
+        let permit = match Arc::clone(&state.event_capacity).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(TryAcquireError::Closed) => return Err(io::ErrorKind::BrokenPipe.into()),
+            Err(TryAcquireError::NoPermits) => {
+                // A runner awaiting an event may not be polling its own deadline.
+                tracing::debug!("SDK event publication is waiting for stdout");
+                let deadline = self.deadline().expect("SDK run deadline");
+                match timeout_at(deadline, Arc::clone(&state.event_capacity).acquire_owned()).await
+                {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => return Err(io::ErrorKind::BrokenPipe.into()),
+                    Err(_) => {
+                        let error = super::sdk::stdout_timeout();
+                        let admission = self.0.lines.lock().unwrap_or_else(PoisonError::into_inner);
+                        let failed = admission.is_some() && state.latch();
+                        drop(admission);
+                        if failed {
+                            tracing::warn!(%error, "SDK stdout drain timed out");
+                        }
+                        return Err(error);
+                    },
+                }
+            },
+        };
+        self.admit(frame, Some(permit), None)
+    }
+
+    pub(super) fn set_deadline(&self, deadline: Instant) {
+        assert!(
+            self.0.state.deadline.set(deadline).is_ok(),
+            "one deadline per SDK run"
+        );
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.0.state.deadline.get().copied()
+    }
+
+    fn admit(
+        &self,
+        frame: StdoutFrame,
+        event: Option<OwnedSemaphorePermit>,
+        written: Option<oneshot::Sender<io::Result<bool>>>,
+    ) -> io::Result<()> {
         let queue = &*self.0;
         let state = &queue.state;
-        // Closing the sender also ends byte admission, including overflow detection.
         let admission = queue.lines.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(sender) = admission.as_ref() else {
-            return;
+            return Err(io::ErrorKind::BrokenPipe.into());
         };
         if state.is_broken() {
-            return;
+            return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let bytes = line.len() + 1;
+        let bytes = frame.len();
         let fits = |queued: usize| {
             queued
                 .checked_add(bytes)
@@ -139,7 +218,7 @@ impl SdkOut {
             .queued_bytes
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, fits);
         if let Err(queued) = admitted {
-            // A gap would break the SDK's frame contract, so the stream ends instead.
+            // A gap in the stream is fatal, so every later frame is refused too.
             let newly_broken = state.latch();
             drop(admission);
             if newly_broken {
@@ -150,11 +229,21 @@ impl SdkOut {
                     "SDK host stopped reading stdout; dropping the rest of the stream"
                 );
             }
-            return;
+            return Err(io::ErrorKind::BrokenPipe.into());
         }
-        if sender.send(line).is_err() {
+        if sender
+            .send(QueuedFrame {
+                frame,
+                _event: event,
+                written,
+            })
+            .is_err()
+        {
             state.release(bytes);
+            state.latch();
+            return Err(io::ErrorKind::BrokenPipe.into());
         }
+        Ok(())
     }
 
     pub(super) fn is_broken(&self) -> bool {
@@ -181,13 +270,11 @@ impl SdkOut {
         if let Some(drain) = shutdown.result {
             return drain;
         }
-        drop(
-            self.0
-                .lines
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(),
-        );
+        {
+            let mut admission = self.0.lines.lock().unwrap_or_else(PoisonError::into_inner);
+            drop(admission.take());
+            self.0.state.event_capacity.close();
+        }
         let completion = match shutdown.writer_done.recv_timeout(grace) {
             Ok(()) => Drain::Clean,
             Err(mpsc::RecvTimeoutError::Disconnected) => Drain::Broken,
@@ -210,22 +297,41 @@ impl SdkOut {
     }
 }
 
-fn write_lines<W: Write>(mut writer: W, lines: &mpsc::Receiver<Vec<u8>>, state: &WriterState) {
-    for line in lines {
-        if !state.is_broken()
-            && let Err(err) = write_line(&mut writer, &line)
+fn write_lines<W: Write>(mut writer: W, lines: &mpsc::Receiver<QueuedFrame>, state: &WriterState) {
+    for QueuedFrame {
+        frame,
+        _event,
+        written,
+    } in lines
+    {
+        let result = if state.is_broken() {
+            Err(io::ErrorKind::BrokenPipe.into())
+        } else {
+            frame
+                .write_to(&mut writer, &state.deadline, thread::sleep)
+                .and_then(|written| {
+                    if written {
+                        // The platform stdout handles are unbuffered.
+                        writer.flush()?;
+                    }
+                    Ok(written)
+                })
+        };
+        if let Err(error) = &result
             && state.latch()
         {
-            tracing::warn!(error = %err, "writing SDK stdout failed; dropping the rest of the stream");
+            let diagnostic = if error.kind() == io::ErrorKind::TimedOut {
+                "SDK stdout drain timed out"
+            } else {
+                "writing SDK stdout failed; dropping the rest of the stream"
+            };
+            tracing::warn!(%error, message = diagnostic);
         }
-        state.release(line.len() + 1);
+        state.release(frame.len());
+        if let Some(receipt) = written {
+            drop(receipt.send(result));
+        }
     }
-}
-
-fn write_line(writer: &mut impl Write, line: &[u8]) -> io::Result<()> {
-    writer.write_all(line)?;
-    writer.write_all(b"\n")?;
-    writer.flush()
 }
 
 /// Owns the SDK stdout shutdown of `orno sdk-run`; `Drop` is the backstop when `finish` never ran.
@@ -238,8 +344,11 @@ impl DrainGuard {
 
     /// Drains stdout for at most [`STDOUT_DRAIN_GRACE`]; only a clean drain keeps `result`,
     /// except that an interrupt always keeps its exit code.
-    pub(super) fn finish(self, result: Result<()>) -> Result<()> {
-        let drain = tokio::task::block_in_place(|| self.0.shutdown(STDOUT_DRAIN_GRACE));
+    pub(super) async fn finish(self, result: Result<()>) -> Result<()> {
+        let out = self.0.clone();
+        let drain = tokio::task::spawn_blocking(move || out.shutdown(STDOUT_DRAIN_GRACE))
+            .await
+            .context("draining SDK stdout")?;
         match result {
             Err(err) if err.downcast_ref::<Interrupted>().is_some() => {
                 tracing::info!(sdk.drain = ?drain, "SDK run interrupted");

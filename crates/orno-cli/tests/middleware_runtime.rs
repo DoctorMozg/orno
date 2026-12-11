@@ -1008,7 +1008,9 @@ fn assert_summary_lifecycle(run: &Run, safe_reply: &str) {
     assert_eq!(lifecycle.len(), 8);
     let node = run.events("node_started")[0];
     for (index, (pair, (prompt, completion, excerpt))) in lifecycle
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .zip([(4, 2, ""), (4, 2, ""), (7, 3, safe_reply), (5, 1, "final")])
         .enumerate()
     {
@@ -2734,7 +2736,7 @@ fn context_fit_retains_or_evicts_complete_multi_call_turns() {
     let full = &wide.requests[2];
     let history = &full["messages"].as_array().unwrap()[prefix_len..];
     assert_eq!(history.len(), 6);
-    for (index, group) in history.chunks_exact(3).enumerate() {
+    for (index, group) in history.as_chunks::<3>().0.iter().enumerate() {
         assert_eq!(
             group[0],
             json!({"role":"assistant","content":"","tool_calls":calls[index]})

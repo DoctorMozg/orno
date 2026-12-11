@@ -1,6 +1,6 @@
 # Mirror rust-toolchain.toml channel so MSRV-aware lints don't suggest APIs
 # unavailable on the pinned version.
-msrv = "1.95"
+msrv = "1.98.1"
 
 # Pre-publish: we haven't committed to an external API surface yet.
 # Revisit after the first crates.io release.

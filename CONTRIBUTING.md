@@ -33,7 +33,7 @@ The supplemental tools install via:
 cargo install cargo-deny cargo-machete typos-cli
 ```
 
-The MSRV is 1.95, pinned by `rust-toolchain.toml`. `rustup` will pick it up automatically when you `cd` into the repo.
+The MSRV is 1.98.1, pinned by `rust-toolchain.toml`. `rustup` will pick it up automatically when you `cd` into the repo.
 
 ## The verify gate
 

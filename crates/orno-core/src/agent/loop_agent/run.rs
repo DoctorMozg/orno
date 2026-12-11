@@ -30,9 +30,10 @@ use crate::middleware::cache::CacheTtl;
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::middleware::{ResolvedMiddleware, compress};
 use crate::pipeline::{DEFAULT_OUTPUT_CORRECTIONS, DenialRecovery, OnIterationLimit};
+use crate::tool::callback::CallbackFailure;
 use crate::tool::mcp_handler::{check_json_cap, check_rendered_json};
 use crate::tool::net_guard::DomainRules;
-use crate::tool::{StateHandle, ToolInvocation, callback::CallbackFailure};
+use crate::tool::{StateHandle, ToolInvocation};
 
 use super::history::History;
 use super::hooks::{AssistantTurn, HookAbort, HookContext, LlmCallKind};
@@ -200,7 +201,8 @@ impl RunState<'_> {
                 source: ToolError::HookAborted { hook, reason },
                 ..
             } => AgentError::HookAborted { hook, reason },
-            // The hub can retire a callback after the select polled the signal.
+            // The hub can retire a callback, directly or below a subagent, after the select
+            // polled the signal.
             AgentError::Tool {
                 source: ToolError::Invocation { ref source, .. },
                 ..
