@@ -7,8 +7,8 @@ use serde_json::json;
 use super::helpers::{
     LongOutputTool, RecordingScriptedTransport, request, text_response, tool_calls_response,
 };
-use crate::agent::Agent;
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
+use crate::agent::{Agent, CancelHandle, cancel_pair};
 use crate::error::{AgentError, RecoverableKind, ToolError};
 use crate::events::{InMemorySink, Redactor};
 use crate::llm::{OrnoChatMessage, ReasoningPart};
@@ -54,6 +54,79 @@ fn agent_with(
         body_excerpt_max_bytes: 256,
         tools,
     })
+}
+
+struct RetiredCallback {
+    cancel_on_invoke: Option<CancelHandle>,
+}
+
+#[async_trait]
+impl ToolHandler for RetiredCallback {
+    fn name(&self) -> &str {
+        "callback.lookup"
+    }
+    fn description(&self) -> &str {
+        "Looks up a user."
+    }
+    fn schema(&self) -> serde_json::Value {
+        json!({})
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+    async fn invoke(
+        &self,
+        _inv: ToolInvocation<'_>,
+        _args: serde_json::Value,
+    ) -> Result<String, ToolError> {
+        if let Some(handle) = &self.cancel_on_invoke {
+            handle.cancel();
+        }
+        Err(ToolError::Invocation {
+            name: self.name().into(),
+            source: Box::new(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the SDK host that serves callback tools disconnected",
+            )),
+        })
+    }
+}
+
+#[rstest]
+#[case::cancel_during_callback_poll(true)]
+#[case::host_disconnect_without_cancel(false)]
+#[tokio::test]
+async fn retired_callback_prefers_a_fired_call_signal(#[case] cancel_on_invoke: bool) {
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![tool_calls_response(
+        &[("c1", "callback_lookup", json!({}))],
+    )]));
+    let (handle, signal) = cancel_pair();
+    let agent = agent_with(
+        transport,
+        vec![Arc::new(RetiredCallback {
+            cancel_on_invoke: cancel_on_invoke.then_some(handle),
+        })],
+    );
+    let mut req = request();
+    req.allowed_tools = vec!["callback.lookup".into()];
+    req.cancel = Some(signal);
+
+    let err = agent
+        .run("run_test", "n", req)
+        .await
+        .result
+        .expect_err("the callback could not complete");
+    if cancel_on_invoke {
+        assert!(matches!(err, AgentError::Cancelled), "{err:?}");
+    } else {
+        assert!(
+            matches!(&err, AgentError::Tool { source: ToolError::Invocation { name, source }, .. }
+                if name == "callback.lookup"
+                    && source.downcast_ref::<std::io::Error>().is_some_and(|err|
+                        err.kind() == std::io::ErrorKind::BrokenPipe)),
+            "{err:?}"
+        );
+    }
 }
 
 fn recoverable(kind: RecoverableKind) -> ToolError {

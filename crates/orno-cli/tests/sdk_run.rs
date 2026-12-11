@@ -548,7 +548,7 @@ fn callback_plan(timeout_secs: Option<u64>) -> Value {
         lookup["timeout_secs"] = json!(secs);
     }
     json!({
-        "budget": {"max_agent_calls": 1, "timeout_secs": 30},
+        "budget": {"max_agent_calls": 2, "timeout_secs": 30},
         "agents": {"helper": {
             "model": "m", "provider": "openai", "allowed_tools": ["callback.lookup"],
             "policy": {"max_iterations": 2, "max_total_tokens": 100_000,
@@ -591,7 +591,9 @@ fn pending_callback(dir: &std::path::Path, timeout_secs: Option<u64>) -> Pending
     let mut stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
     assert_eq!(read_message(&mut stdout)["type"], "ready");
     let plan = callback_plan(timeout_secs);
-    send(&mut stdin, &start_frame(&plan, &json!({})));
+    let mut start = start_frame(&plan, &json!({}));
+    start["max_parallel"] = json!(1);
+    send(&mut stdin, &start);
     let started = read_message(&mut stdout);
     assert_eq!(started["type"], "started", "{started}");
     send(
@@ -968,6 +970,61 @@ fn cancel_ends_a_held_agent_call_as_cancelled_and_the_run_goes_on() {
         "{node_finished}"
     );
     let ended = held.end_with(&[finish_frame()]);
+    assert_eq!(ended.finished()["ok"], true, "{}", ended.finished());
+    assert!(ended.status.success(), "{:?}", ended.status);
+}
+
+#[test]
+fn cancel_settles_a_queued_agent_while_the_worker_slot_is_held() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let mut held = HeldCall::new(dir.path());
+    send(
+        &mut held.stdin,
+        &json!({"type": "call", "id": 2, "kind": "agent", "name": "helper",
+            "payload": {"prompt": "queued"}}),
+    );
+    send(&mut held.stdin, &cancel_frame(2));
+
+    let reply = held.frames.next_past_events(&mut held.events);
+    assert_eq!(reply["type"], "reply", "{reply}");
+    assert_eq!(reply["id"], 2, "{reply}");
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["value"]["kind"], "cancelled", "{reply}");
+    assert_eq!(reply["value"]["node_id"], "helper#2", "{reply}");
+    let queued: Vec<_> = held
+        .events
+        .iter()
+        .filter(|event| event["node_id"] == "helper#2")
+        .collect();
+    let [started, finished] = queued.as_slice() else {
+        panic!("expected one start and finish before releasing the holder: {queued:?}");
+    };
+    assert_eq!(started["type"], "node_started", "{started}");
+    assert_eq!(finished["type"], "node_finished", "{finished}");
+    assert_eq!(finished["ok"], false, "{finished}");
+    assert_eq!(
+        finished["failure"],
+        json!({"kind": "cancelled", "reason": "cancelled by the embedder"})
+    );
+
+    send(
+        &mut held.stdin,
+        &json!({"type": "tool_result", "id": held.tool_call["id"], "ok": true, "content": "ada"}),
+    );
+    let holder_reply = held.frames.next_past_events(&mut held.events);
+    assert_eq!(holder_reply["id"], 1, "{holder_reply}");
+    assert_eq!(holder_reply["ok"], true, "{holder_reply}");
+    let ended = held.end_with(&[finish_frame()]);
+    assert_eq!(
+        ended
+            .timeline
+            .iter()
+            .filter(|event| event["node_id"] == "helper#2")
+            .count(),
+        2,
+        "{:?}",
+        ended.timeline
+    );
     assert_eq!(ended.finished()["ok"], true, "{}", ended.finished());
     assert!(ended.status.success(), "{:?}", ended.status);
 }

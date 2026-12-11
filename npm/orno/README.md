@@ -102,8 +102,10 @@ error. Don't swallow it. See the `cancelled` row of
 [`NodeFailure`](https://github.com/DoctorMozg/orno/blob/master/docs/reference/events.md#nodefailure) for the worker's side.
 
 To request cancellation of one agent call, pass a `signal` in its options
-(`SdkAgentCallOptions`). This example uses an OpenRouter API key and gives the
-call a 60-second deadline within a 90-second run budget.
+(`SdkAgentCallOptions`). This example uses an OpenRouter API key and asks the
+worker to cancel the call after 60 seconds within a 90-second run budget.
+The signal sends a cancellation request. Use the call's `timeout_secs` option
+for a per-call execution limit enforced by the worker.
 
 ```ts
 import { OrnoError, run } from "@doctormozg/orno";
@@ -150,7 +152,8 @@ cancellation takes effect, the worker emits `node_finished` with failure kind
 `cancelled` and reason `cancelled by the embedder`. The call then rejects with
 an `OrnoError` of kind `cancelled` and `details.node_id` such as `reviewer#1`.
 A worker reply already on its way can still resolve the call or reject it
-with another failure. The run and its other calls can continue. `AbortError`
+with another failure. A queued call can settle as cancelled while all parallel
+slots are occupied. The run and its other calls can continue. `AbortError`
 signals run-level teardown. Only agent calls take a per-call `signal`.
 
 - With an already-aborted signal, the call rejects at once with kind
@@ -159,8 +162,9 @@ signals run-level teardown. Only agent calls take a per-call `signal`.
 - A live signal on a worker without the `cancel` capability rejects with kind
   `protocol`, and `details.worker_version` names the worker (see the
   [error reference](https://github.com/DoctorMozg/orno/blob/master/docs/reference/errors.md#sdk-protocol)).
-- A cancelled call that the worker admitted still counts toward
-  `max_agent_calls` and keeps the tokens it spent.
+- Admission spends one call against `max_agent_calls`. The worker charges
+  tokens when a provider response arrives with usage. An interrupted provider
+  request that returns no usage adds no tokens.
 - You can return as soon as you catch the worker's cancellation error. The
   event for that call has already been emitted. When `finish` or `fail`
   reaches the worker, it waits up to 2 seconds for replies to any other
@@ -234,10 +238,10 @@ outlives `timeout_secs` gives the model a timeout error. `orno run` cannot
 serve callback tools and refuses such a plan. See
 [Tools › `callback.<name>`](https://github.com/DoctorMozg/orno/blob/master/docs/reference/tools.md#callbackname).
 
-When you cancel an agent call with its `signal`, the worker sends no new
-callback for that call once it has read the cancel. A callback it had already
-queued for sending before then may still arrive and run, and its result is
-ignored.
+Once the worker processes the cancel request, it stops writing callbacks for
+that agent call. A callback frame already written to the worker's stdout pipe
+can still reach the SDK and run its handler after that point. The worker
+discards the late result.
 
 ## Middleware
 

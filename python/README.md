@@ -154,10 +154,10 @@ session waits until it returns: no events, no other calls and no other tool
 results move in the meantime. Write slow or blocking handlers as `async def`, or
 offload the blocking part with `await asyncio.to_thread(...)`.
 
-When you cancel an agent call (see [Python differences](#python-differences)),
-the worker sends no new callback for that call once it has read the cancel. A
-callback it had already queued for sending before then may still arrive and
-run, and its result is ignored.
+Once the worker processes the cancel request (see [Python differences](#python-differences)),
+it stops writing callbacks for that agent call. A callback frame already written
+to the worker's stdout pipe can still reach the SDK and run its handler after
+that point. The worker discards the late result.
 
 ## Python differences
 
@@ -178,13 +178,15 @@ The SDK follows the JavaScript pipeline API with a few Python idioms:
   Cancelling an `asyncio.gather` cancels every affected agent await.
 - For each cancelled agent call still awaiting a reply, the SDK sends the
   worker a `cancel`. If cancellation takes effect, `node_finished` reports
-  kind `cancelled` and reason `cancelled by the embedder`. A worker reply can
-  win the race with the cancel frame.
+  kind `cancelled` and reason `cancelled by the embedder`. A queued call can
+  settle as cancelled while all parallel slots are occupied. A worker reply
+  can win the race with the cancel frame.
 - Only agent calls are cancelled in the worker. A cancelled `ctx.cmd`,
   `ctx.worktree` or `ctx.merge` call raises `CancelledError` in your code while
   the worker keeps running it.
-- A cancelled call that the worker admitted still counts toward
-  `max_agent_calls` and keeps the tokens it spent.
+- Admission spends one call against `max_agent_calls`. The worker charges
+  tokens when a provider response arrives with usage. An interrupted provider
+  request that returns no usage adds no tokens.
 - You can return from the run callback right after catching the cancellation.
   On `finish` or `fail`, the worker waits up to 2 seconds for pending replies
   to calls whose cancellation it has received. Run teardown ends calls still
