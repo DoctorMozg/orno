@@ -97,6 +97,22 @@ impl std::fmt::Debug for SubagentHandler {
 }
 
 impl SubagentHandler {
+    async fn record_failure(&self, error: &mut AgentError, failure: Event) {
+        #[cfg(feature = "script")]
+        if let AgentError::Tool {
+            source: ToolError::Invocation { source, .. },
+            ..
+        } = error
+            && let Some(cutoff) = CutOffCause::of_mut(source.as_mut())
+        {
+            cutoff.push_subagent_failure(Arc::clone(&self.sink), failure);
+            return;
+        }
+        #[cfg(not(feature = "script"))]
+        let _ = error;
+        self.sink.record(failure).await;
+    }
+
     /// Build a handler that dispatches to the named child agent
     /// through the supplied `LoopAgent`. `tool_name` must match the
     /// `allowed_tools` entry exactly — the CLI builds it as
@@ -551,7 +567,7 @@ impl ToolHandler for SubagentHandler {
                     .await;
                 self.parent_feedback(&inv, output, model_cap)
             },
-            Err(err) => {
+            Err(mut err) => {
                 let has_field_rules = inv
                     .middleware
                     .and_then(|policy| policy.pii.as_ref())
@@ -581,15 +597,17 @@ impl ToolHandler for SubagentHandler {
                         rendered.clear();
                     }
                 }
-                self.sink
-                    .record(Event::SubagentFailed {
+                self.record_failure(
+                    &mut err,
+                    Event::SubagentFailed {
                         run_id: inv.run_id.to_string(),
                         parent_node_id: inv.node_id.to_string(),
                         child_agent: self.child_agent_name.clone(),
                         depth: child_depth,
                         error: rendered.clone(),
-                    })
-                    .await;
+                    },
+                )
+                .await;
                 // The root owns cancellation and publication of cutoff failures.
                 // Ordinary errors stay model feedback.
                 match err {

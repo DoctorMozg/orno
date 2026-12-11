@@ -626,7 +626,7 @@ impl CallEnv {
                 tracing::debug!(node.id = %call.node_id(), "agent executor returned a malformed transcript");
                 failure
             },
-            Err(err) => return Self::reject_agent_error(&err).await,
+            Err(err) => return Self::reject_agent_error(err).await,
         };
         CallOutput::rejected(failure)
     }
@@ -959,10 +959,10 @@ impl CallEnv {
         })
     }
 
-    async fn reject_agent_error(err: &NodeError) -> CallOutput {
-        let mut output = CallOutput::rejected(Self::executor_failure(err));
+    async fn reject_agent_error(mut err: NodeError) -> CallOutput {
+        let mut output = CallOutput::rejected(Self::executor_failure(&err));
         // The executor's deadline must be resolved before settlement delays publication.
-        if let Some(cutoff) = callback_cutoff(err) {
+        if let Some(cutoff) = callback_cutoff(&mut err) {
             output.cutoff_publication = cutoff.defer_publication().await;
         }
         output
@@ -982,18 +982,18 @@ impl CallEnv {
     }
 }
 
-fn callback_cutoff(err: &NodeError) -> Option<&CutOffCause> {
+fn callback_cutoff(err: &mut NodeError) -> Option<&mut CutOffCause> {
     let NodeError::Execution { source, .. } = err else {
         return None;
     };
     let AgentError::Tool {
         source: ToolError::Invocation { source, .. },
         ..
-    } = source.downcast_ref::<AgentError>()?
+    } = source.downcast_mut::<AgentError>()?
     else {
         return None;
     };
-    CutOffCause::of(source.as_ref())
+    CutOffCause::of_mut(source.as_mut())
 }
 
 /// The call's spend for its recording. A call under `pii` records no cache
