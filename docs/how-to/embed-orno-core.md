@@ -680,14 +680,14 @@ The [Python](../../python/README.md) and [npm](../../npm/orno/README.md) SDKs ru
 | In this guide                                                   | In the Python and npm SDKs                                                                 |
 | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
 | `AgentRequest.history` and `AgentRun.transcript`                | The `history` agent call option and `transcript` on the result (`ChatMessage`)             |
-| Images (`ImagePart`)                                            | `images` on a `ChatMessage` (`ImagePart`)                                                  |
+| Images (`ImagePart`)                                            | `images` on user and tool-result messages (`ChatMessage`) in `history` and `transcript`     |
 | `prompt_cache` in `ResolvedMiddleware`                          | `prompt_cache` in the plan's or an agent's `middleware`                                    |
 | `AgentRequest.effort`                                           | `effort` on an agent                                                                       |
 | Recovery policies (`max_parse_retries`, `on_tool_denied`, `on_unknown_tool`, `max_output_corrections`, `on_iteration_limit`, `on_history_overflow`) | The same keys in an agent's `policy`                 |
-| Your own `ToolHandler`                                          | Callback tools: `callback_tools` in the plan, served by your functions                     |
+| Your own `ToolHandler`                                          | Declare `callback_tools` in the plan and serve them with your functions. Callback results are text or JSON. Attaching images to live tool results requires a Rust `ToolHandler`. |
 | An `EventSink`                                                  | `on_event` (Python) or `onEvent` (npm)                                                     |
 | Raw blocks (`RawBlock`)                                         | `raw` on assistant and tool_calls messages, typed `RawBlock`                               |
-| [Cancel and resume](#cancel-and-resume) with `cancel_pair`      | Per-call cancel: cancel the asyncio task awaiting the call (Python), or pass `signal` to the agent call (npm) |
+| [Cancel and resume](#cancel-and-resume) with `cancel_pair`      | Cancel the asyncio task awaiting the call (Python), or pass `signal` to the agent call (npm). The SDK call returns no interrupted transcript. Start a new call with previously saved `history`. |
 
 A custom `LlmTransport` and your own `McpClient` are Rust only. The SDK worker uses its built-in transport, so pick providers and endpoints with each agent's `provider`, `model` and `base_url`. For your own tools, use callback tools, and declare MCP servers under the plan's `mcp_servers` for the worker to start.
 

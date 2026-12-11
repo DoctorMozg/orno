@@ -19,8 +19,8 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - `prompt_cache` with the `anthropic` provider marks explicit cache breakpoints after the tool definitions and after the system prompt. See [Prompt caching](docs/reference/middleware.md#prompt-caching). ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - SDK types for `history` and `transcript` (Python `ChatMessage`), and the `examples/multi-turn` pipeline. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - SDK transcript types declare `raw` (`RawBlock`) on assistant and tool_calls messages (Python `RawBlock`, npm `RawBlock`). ([#68](https://github.com/DoctorMozg/orno/pull/68))
-- SDK per-call cancel: Python task cancellation and npm `signal` on agent calls send a `cancel` frame; the call fails `cancelled`.
-- SDK worker `ready` frame lists `capabilities`; the SDKs raise `OrnoError` kind `protocol` when an explicitly requested feature is missing.
+- Per-call cancellation controls for SDK agents through Python task cancellation and the npm `signal` option.
+- SDK worker `ready` frame lists `capabilities`. npm rejects a live per-call `signal` with `OrnoError` kind `protocol` if the worker lacks `cancel`.
 - `price.cache_write_usd_per_mtok` and `price.cache_write_1h_usd_per_mtok` price cache writes. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - `run_finished.usage` carries the run's token and cost totals. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - SDK `RunResult.usage`, and `spend` in the error details of a failed run. ([#67](https://github.com/DoctorMozg/orno/pull/67))

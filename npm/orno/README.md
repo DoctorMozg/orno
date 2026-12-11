@@ -101,37 +101,71 @@ still pending in a callback rejects with an error named `AbortError`; its
 error. Don't swallow it. See the `cancelled` row of
 [`NodeFailure`](https://github.com/DoctorMozg/orno/blob/master/docs/reference/events.md#nodefailure) for the worker's side.
 
-To cancel one agent call and keep the run going, pass a `signal` in the call's
-options (`SdkAgentCallOptions`):
+To request cancellation of one agent call, pass a `signal` in its options
+(`SdkAgentCallOptions`). This example uses an OpenRouter API key and gives the
+call a 60-second deadline within a 90-second run budget.
 
 ```ts
-import { OrnoError } from "@doctormozg/orno";
+import { OrnoError, run } from "@doctormozg/orno";
 
-const review = await ctx.agent
-  .reviewer("Review the diff.", { signal: AbortSignal.timeout(60_000) })
-  .catch((error: unknown) => {
-    if (error instanceof OrnoError && error.kind === "cancelled") return null;
-    throw error;
-  });
+const apiKey = process.env.OPENROUTER_API_KEY;
+if (!apiKey) throw new Error("Set OPENROUTER_API_KEY.");
+
+const { output: review } = await run(
+  () => ({
+    budget: { max_agent_calls: 1, timeout_secs: 90 },
+    agents: {
+      reviewer: {
+        provider: "openrouter",
+        model: "openai/gpt-5",
+        policy: {
+          max_iterations: 2,
+          max_total_tokens: 10_000,
+          max_tool_calls: 0,
+          max_subagent_depth: 0,
+          allow_network: false,
+          allow_mutations: false,
+          max_parse_retries: 0,
+        },
+      },
+    },
+  }),
+  async (ctx) => {
+    try {
+      const result = await ctx.agent.reviewer("Review the diff.", {
+        signal: AbortSignal.timeout(60_000),
+      });
+      return result.text;
+    } catch (error: unknown) {
+      if (error instanceof OrnoError && error.kind === "cancelled") return null;
+      throw error;
+    }
+  },
+  { secrets: { OPENROUTER_API_KEY: apiKey } },
+);
 ```
 
-Aborting the signal sends the worker a `cancel` for that call. The call
-rejects with an `OrnoError` of kind `cancelled` whose `details.node_id` names
-the call (`reviewer#1`), and its `node_finished` event fails with reason
-`cancelled by the embedder`. This is not the run-level `AbortError`: the run
-and its other calls go on. Only agent calls take a `signal`.
+Aborting the signal sends a `cancel` request for the dispatched call. If
+cancellation takes effect, the worker emits `node_finished` with failure kind
+`cancelled` and reason `cancelled by the embedder`. The call then rejects with
+an `OrnoError` of kind `cancelled` and `details.node_id` such as `reviewer#1`.
+A worker reply already on its way can still resolve the call or reject it
+with another failure. The run and its other calls can continue. `AbortError`
+signals run-level teardown. Only agent calls take a per-call `signal`.
 
-- An already-aborted signal rejects at once with kind `cancelled` and no
-  `node_id`. The call is never sent, even to an older worker.
+- With an already-aborted signal, the call rejects at once with kind
+  `cancelled` and no `node_id`. The SDK skips sending it even with an older
+  worker, so it never counts toward `max_agent_calls`.
 - A live signal on a worker without the `cancel` capability rejects with kind
   `protocol`, and `details.worker_version` names the worker (see the
   [error reference](https://github.com/DoctorMozg/orno/blob/master/docs/reference/errors.md#sdk-protocol)).
-- A cancelled call still counts toward `max_agent_calls` and keeps the tokens
-  it spent.
-- You can return from the run callback right after catching the rejection.
-  Cancelled calls get up to 2 seconds to settle, so the event shows
-  `cancelled by the embedder`. A call still running after that is ended
-  by run teardown, with the teardown reason.
+- A cancelled call that the worker admitted still counts toward
+  `max_agent_calls` and keeps the tokens it spent.
+- You can return as soon as you catch the worker's cancellation error. The
+  event for that call has already been emitted. When `finish` or `fail`
+  reaches the worker, it waits up to 2 seconds for replies to any other
+  calls whose cancellation it has received. Run teardown ends calls still
+  running after that.
 
 `timeoutSecs` is a backstop against a hung worker. It defaults to the plan's
 `budget.timeout_secs` plus 60 seconds, since the worker enforces the budget

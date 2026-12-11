@@ -219,7 +219,7 @@ The same kind reports a worker too old for a feature you asked for:
 Orno worker 2.3.0 does not support per-call cancel; upgrade orno to match the SDK
 ```
 
-The worker's `ready` frame lists its `capabilities`, and a worker that sends no list has none. An SDK checks the list only when you opt into a feature explicitly. Today that is the npm per-call `signal` on an agent call, which needs `cancel`. Streamed text deltas and loop hooks will check `deltas` and `hooks` the same way once the SDKs offer them. The error's `details`:
+The worker's `ready` frame lists its `capabilities`, and the SDK treats a missing list as empty. A live npm per-call `signal` requires `cancel`. Streamed text deltas and loop hooks will require `deltas` and `hooks` once the SDKs offer them. Read the missing capability and the worker version in the error's `details`.
 
 | Field            | Meaning                                                    |
 | ---------------- | ---------------------------------------------------------- |
@@ -227,7 +227,9 @@ The worker's `ready` frame lists its `capabilities`, and a worker that sends no 
 | `capability`     | The capability the worker lacks, such as `cancel`.         |
 | `worker_version` | The worker's version from its `ready` frame.               |
 
-An npm signal that is already aborted when the call starts is never checked: the call rejects with kind `cancelled` and is never sent, even to an old worker. Python per-call cancel is implicit (cancelling the asyncio task), so it never raises this error. Against a worker without `cancel`, the caller still gets `asyncio.CancelledError`, the worker runs the call to completion and its reply is dropped, and the SDK logs one warning per run on the `orno._run` logger naming the worker version.
+For an already-aborted signal, the npm SDK rejects the call locally with kind `cancelled` before the capability check.
+
+With a worker that lacks `cancel`, the Python SDK still propagates `asyncio.CancelledError` from the agent await. It logs one warning per run on `orno._run` with the worker version and raises no capability error. The worker call keeps running until it finishes or the run ends, whichever comes first. Python drops any late reply.
 
 ## See also
 
