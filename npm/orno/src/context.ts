@@ -26,7 +26,7 @@ export interface StreamDelta {
 export interface SdkAgentCallOptions extends AgentCallOptions {
   /** Aborting it cancels this call in the worker; the call rejects with an `OrnoError` of kind `cancelled`. */
   signal?: RunSignal;
-  /** Called synchronously for each text delta of this call; an `async` function is rejected. */
+  /** Receives the call's text deltas synchronously. Async and generator callbacks are rejected. */
   onDelta?: (delta: StreamDelta) => void;
 }
 
@@ -48,12 +48,17 @@ export interface CallControls {
   onDelta?: (delta: StreamDelta) => void;
 }
 
+const UNSUPPORTED_DELTA_HANDLERS: ReadonlyMap<string, string> = new Map([
+  ["[object AsyncFunction]", "an async function"],
+  ["[object GeneratorFunction]", "a generator function"],
+  ["[object AsyncGeneratorFunction]", "an async generator function"],
+]);
+
 function checkDeltaHandler(onDelta: unknown): asserts onDelta is (delta: StreamDelta) => void {
   if (typeof onDelta !== "function") throw new TypeError(`onDelta must be a function, got ${typeof onDelta}`);
-  // Deltas are delivered inline from the read loop, which cannot await them.
-  if (Object.prototype.toString.call(onDelta) === "[object AsyncFunction]") {
-    throw new TypeError("onDelta must be a synchronous function, not an async function");
-  }
+  // Deltas are delivered inline from the read loop, which cannot await them or drive a generator.
+  const refused = UNSUPPORTED_DELTA_HANDLERS.get(Object.prototype.toString.call(onDelta));
+  if (refused !== undefined) throw new TypeError(`onDelta must be a synchronous function, not ${refused}`);
 }
 
 function agentControls(options: SdkAgentCallOptions): CallControls | undefined {

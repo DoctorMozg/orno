@@ -58,7 +58,9 @@ function sendStreamerReply(call) {
 // Prompts steer boundary stimuli, only on a streamed call so a host without deltas sees a plain reply:
 // "hold" waits for the next streamer call and interleaves both calls' deltas; "stray" adds deltas
 // for an unknown id and for the call after its reply; "malformed" sends a delta frame without its
-// text; "cancel" sends one delta and waits for a cancel frame.
+// text; "cancel" sends one delta and waits for a cancel frame; "cancel-buffered" sends two deltas in
+// one write, waits for a cancel frame and, like the worker flushing held-back text, sends a third
+// delta before the cancelled reply.
 function answerStreamer(call) {
   const prompt = call.payload.prompt;
   const streamed = call.stream === true;
@@ -73,6 +75,14 @@ function answerStreamer(call) {
   if (streamed && prompt === "cancel") {
     send(streamerDeltas(call)[0]);
     awaitingCancel.set(call.id, call.nodeId);
+    return;
+  }
+  if (streamed && prompt === "cancel-buffered") {
+    const [first, second, third] = streamerDeltas(call);
+    // One write, so the second delta is already buffered when the handler aborts on the first.
+    process.stdout.write(`${JSON.stringify(first)}\n${JSON.stringify(second)}\n`);
+    awaitingCancel.set(call.id, call.nodeId);
+    flushOnCancel.set(call.id, third);
     return;
   }
   if (streamed && prompt === "stray") {
@@ -153,6 +163,8 @@ let startFrame;
 // Calls still waiting for their cancel frame, by id, with their node id. Tests make at most one
 // `cancellable` call per run, so it is node cancellable#1.
 const awaitingCancel = new Map();
+// Deltas a `cancel-buffered` streamer sends between the cancel frame and its cancelled reply.
+const flushOnCancel = new Map();
 let streamerCount = 0;
 let heldStreamer;
 await new Promise((resolve) => setTimeout(resolve, Number(process.env.ORNO_TEST_READY_DELAY_MS ?? 0)));
@@ -287,6 +299,10 @@ for await (const line of lines) {
       if (awaitingCancel.has(message.id)) {
         const nodeId = awaitingCancel.get(message.id);
         awaitingCancel.delete(message.id);
+        if (flushOnCancel.has(message.id)) {
+          send(flushOnCancel.get(message.id));
+          flushOnCancel.delete(message.id);
+        }
         sendCancelled(message.id, nodeId);
         // A stale delta after the cancelled reply, which the SDK must ignore.
         if (nodeId.startsWith("streamer#")) {
