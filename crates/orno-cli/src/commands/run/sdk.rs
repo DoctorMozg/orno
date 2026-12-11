@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, BufRead, Write};
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -9,14 +10,16 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use orno_core::agent::{CancelHandle, cancel_pair};
 use orno_core::error::ScriptError;
-use orno_core::events::{CallMetadata, DeltaRedactor, Redactor, StreamingSink};
+use orno_core::events::redactor::{RedactionSnapshot, valid_output_schema};
+use orno_core::events::{CallMetadata, DeltaRedactor, NodeFailure, Redactor, StreamingSink};
 use orno_core::execution::{RunnerConfig, ScriptRunOutcome, new_run_id};
 use orno_core::llm::{StreamDelta, StreamObserver};
+use orno_core::middleware::privacy::Boundary;
 use orno_core::node::CallControls;
 use orno_core::script::{CallRequest, ExternalReply, HostCall, HostKind, ScriptEvent, ScriptRun};
 use orno_core::tool::{CallbackCall, CallbackHub, CallbackReply};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Number, Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -44,6 +47,7 @@ pub(super) struct Session {
     incoming: mpsc::Receiver<Result<Incoming>>,
     callbacks: Arc<CallbackHub>,
     callback_calls: mpsc::UnboundedReceiver<CallbackCall>,
+    agent_schemas: HashMap<String, Arc<Value>>,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +65,20 @@ pub(super) struct StartRequest {
 }
 
 impl StartRequest {
+    fn agent_schemas(&self) -> HashMap<String, Arc<Value>> {
+        self.plan["agents"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, agent)| {
+                let schema = agent
+                    .get("output_schema")
+                    .filter(|schema| !schema.is_null())?;
+                Some((name.clone(), Arc::new(schema.clone())))
+            })
+            .collect()
+    }
+
     /// The run limits this session asked for, checked like the matching
     /// `orno run` flags; unset ones take the runner defaults.
     pub(super) fn run_flags(&self) -> Result<RunFlags> {
@@ -219,6 +237,7 @@ impl Session {
             incoming: receiver,
             callbacks,
             callback_calls,
+            agent_schemas: HashMap::new(),
         };
         send(
             &session.out,
@@ -236,7 +255,10 @@ impl Session {
             () = session.out.broken() => bail!(STDOUT_STOPPED),
         };
         match request.transpose()? {
-            Some(Incoming::Start(plan)) => Ok((session, plan)),
+            Some(Incoming::Start(request)) => {
+                session.agent_schemas = request.agent_schemas();
+                Ok((session, request))
+            },
             _ => bail!("expected an SDK run plan"),
         }
     }
@@ -285,19 +307,17 @@ async fn bridge(
                 Some(Ok(Incoming::Call(call))) => {
                     // SDK clients must use distinct live call IDs because deltas, cancels, and replies share them.
                     let id = call.id;
-                    let (call, agent) = call.prepare(&mut seq, reply_tx.clone(), &session.out, redactor)
+                    let (call, pending) = call.prepare(&mut seq, reply_tx.clone(), session, redactor)
                         .map_err(|err| protocol_error(&err))?;
-                    if let Some(agent) = agent {
-                        in_flight.agents.insert(id, agent);
-                    }
+                    in_flight.calls.insert(id, pending);
                     events.send(ScriptEvent::Call(call)).map_err(|_| ScriptError::Cancelled)?;
                 },
                 Some(Ok(Incoming::Finish { output })) => {
-                    in_flight.settle(session, &mut replies).await?;
+                    in_flight.settle(session, &mut replies, redactor).await?;
                     return Ok(output);
                 },
                 Some(Ok(Incoming::Fail { message, error_type, stack })) => {
-                    in_flight.settle(session, &mut replies).await?;
+                    in_flight.settle(session, &mut replies, redactor).await?;
                     let message = if error_type.is_empty() {
                         message
                     } else {
@@ -315,32 +335,40 @@ async fn bridge(
                 Some(Err(err)) => return Err(protocol_error(&err)),
                 None => return Err(ScriptError::Cancelled),
             },
-            Some(reply) = replies.recv() => in_flight.write_reply(&session.out, &reply)?,
+            Some(reply) = replies.recv() => in_flight.write_reply(&session.out, redactor, reply)?,
             Some(call) = session.callback_calls.recv() => write_callback(session, call)?,
             () = session.out.broken() => return Err(ScriptError::Engine(STDOUT_STOPPED.to_string())),
         }
     }
 }
 
-/// Agent calls whose replies have yet to be written, keyed by call id.
+/// Calls whose replies have yet to be written, keyed by call id.
 #[derive(Default)]
 struct InFlight {
-    agents: HashMap<u32, AgentCall>,
+    calls: HashMap<u32, PendingCall>,
     /// Calls the host cancelled whose `reply` is not written yet.
     cancelled: BTreeSet<u32>,
 }
 
+struct PendingCall {
+    kind: HostKind,
+    node_id: Arc<str>,
+    output_schema: Option<Arc<Value>>,
+    agent: Option<AgentCall>,
+}
+
 struct AgentCall {
     cancel: CancelHandle,
-    node_id: String,
     deltas: Option<Arc<SdkDeltas>>,
 }
 
 impl InFlight {
     fn cancel(&mut self, id: u32, hub: &CallbackHub) {
-        let Some(AgentCall {
-            cancel, node_id, ..
-        }) = self.agents.get(&id)
+        let Some(PendingCall {
+            agent: Some(AgentCall { cancel, .. }),
+            node_id,
+            ..
+        }) = self.calls.get(&id)
         else {
             tracing::debug!(
                 sdk.call_id = id,
@@ -355,17 +383,35 @@ impl InFlight {
         tracing::debug!(sdk.call_id = id, node.id = %node_id, "SDK agent call cancelled");
     }
 
-    fn write_reply(&mut self, out: &SdkOut, reply: &ExternalReply) -> Result<(), ScriptError> {
-        if let Some(AgentCall {
-            deltas: Some(deltas),
-            ..
-        }) = self.agents.remove(&reply.id)
-        {
-            deltas.finish().map_err(|err| protocol_error(&err))?;
-        }
+    fn write_reply(
+        &mut self,
+        out: &SdkOut,
+        redactor: &Redactor,
+        mut reply: ExternalReply,
+    ) -> Result<(), ScriptError> {
+        let call = self
+            .calls
+            .remove(&reply.id)
+            .ok_or_else(|| ScriptError::Engine("SDK reply has no in-flight call".to_string()))?;
+        let deltas_safe = call
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.deltas.as_deref())
+            .map_or(Ok(true), SdkDeltas::finish)
+            .map_err(|err| protocol_error(&err))?;
         self.cancelled.remove(&reply.id);
-        let frame = json!({"type": "reply", "id": reply.id, "ok": reply.ok, "value": reply.value});
-        send(out, &frame).map_err(|err| protocol_error(&err))
+        redactor
+            .with_snapshot(|snapshot| {
+                if (!reply.ok || deltas_safe)
+                    && call.protect_reply(&mut reply, snapshot)
+                    && admit_reply(out, snapshot, &reply)?
+                {
+                    return Ok(());
+                }
+
+                call.admit_privacy_failure(out, snapshot, reply)
+            })
+            .map_err(|err| protocol_error(&err))
     }
 
     /// Forwards replies and callbacks until every cancelled call replied or the grace
@@ -374,12 +420,13 @@ impl InFlight {
         &mut self,
         session: &mut Session,
         replies: &mut mpsc::UnboundedReceiver<ExternalReply>,
+        redactor: &Redactor,
     ) -> Result<(), ScriptError> {
         let grace = tokio::time::sleep(CANCEL_SETTLE_GRACE);
         tokio::pin!(grace);
         while !self.cancelled.is_empty() {
             tokio::select! {
-                Some(reply) = replies.recv() => self.write_reply(&session.out, &reply)?,
+                Some(reply) = replies.recv() => self.write_reply(&session.out, redactor, reply)?,
                 Some(call) = session.callback_calls.recv() => write_callback(session, call)?,
                 () = session.out.broken() => {
                     return Err(ScriptError::Engine(STDOUT_STOPPED.to_string()));
@@ -401,29 +448,115 @@ impl InFlight {
     }
 }
 
+impl PendingCall {
+    fn admit_privacy_failure(
+        &self,
+        out: &SdkOut,
+        snapshot: &RedactionSnapshot<'_>,
+        mut reply: ExternalReply,
+    ) -> Result<()> {
+        let original_node_id = if reply.ok {
+            None
+        } else {
+            reply.value["node_id"].as_str()
+        };
+        let node_id = original_node_id.unwrap_or(&self.node_id);
+        let failure = NodeFailure::PrivacyBlocked;
+        let mut detail = serde_json::to_value(&failure).context("encoding SDK privacy failure")?;
+        detail["message"] = Value::String(failure.message());
+        detail["node_id"] = Value::String(node_id.to_owned());
+        reply.ok = false;
+        reply.value = detail;
+        if self.protect_reply(&mut reply, snapshot) && admit_reply(out, snapshot, &reply)? {
+            return Ok(());
+        }
+        // The call's identity may have become unsafe after dispatch.
+        reply
+            .value
+            .as_object_mut()
+            .expect("SDK privacy failure object")
+            .remove("node_id");
+        ensure!(
+            self.protect_reply(&mut reply, snapshot) && admit_reply(out, snapshot, &reply)?,
+            "SDK reply blocked by privacy rules"
+        );
+        Ok(())
+    }
+
+    fn protect_reply(&self, reply: &mut ExternalReply, snapshot: &RedactionSnapshot<'_>) -> bool {
+        let valid_agent = |value: &Value| {
+            value.get("text").is_some()
+                && value.get("state").is_some()
+                && self.output_schema.as_ref().is_none_or(|schema| {
+                    value
+                        .get("json")
+                        .is_some_and(|output| valid_output_schema(schema, output))
+                })
+        };
+        let boundary = if reply.ok {
+            match self.kind {
+                HostKind::Agent => Boundary::Structured {
+                    // Core validates each transcript message with its own policy.
+                    protected: &["/usage", "/finish_reason", "/transcript"],
+                    is_valid: &valid_agent,
+                },
+                HostKind::Cmd => Boundary::Structured {
+                    protected: &["/ok", "/exit_code", "/signal", "/timed_out"],
+                    is_valid: &|value| value["stdout"].is_string() && value["stderr"].is_string(),
+                },
+                HostKind::Merge => Boundary::Content,
+                _ => Boundary::Identity,
+            }
+        } else {
+            Boundary::Structured {
+                protected: &["/kind", "/node_id"],
+                is_valid: &|value| {
+                    value["message"].is_string() && NodeFailure::deserialize(value).is_ok()
+                },
+            }
+        };
+        snapshot.protect_json(&mut reply.value, boundary)
+    }
+}
+
 struct SdkDeltas {
     id: u32,
-    node_id: String,
+    node_id: Arc<str>,
     out: SdkOut,
-    redactor: Mutex<DeltaRedactor>,
+    redactor: Mutex<Option<DeltaRedactor>>,
 }
 
 impl SdkDeltas {
-    fn send_text(&self, text: &str) -> Result<()> {
+    fn send_text(&self, snapshot: &RedactionSnapshot<'_>, text: &str) -> Result<bool> {
         if text.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
-        send(
+        let mut node_id = Value::String(self.node_id.to_string());
+        if !snapshot.protect_json(&mut node_id, Boundary::Identity) {
+            return Ok(false);
+        }
+        let mut prefix = format!(r#"{{"id":{},"kind":"text","node_id":"#, self.id).into_bytes();
+        let start = prefix.len();
+        serde_json::to_writer(&mut prefix, &node_id).context("encoding SDK node ID")?;
+        let node_id_bytes = start..prefix.len();
+        prefix.extend_from_slice(br#","text":"#);
+        admit_payload(
             &self.out,
-            &json!({
-                "type": "delta", "id": self.id, "node_id": self.node_id, "kind": "text", "text": text,
-            }),
+            snapshot,
+            FrameParts {
+                prefix,
+                suffix: b",\"type\":\"delta\"}\n",
+                identity: Some(node_id_bytes),
+            },
+            text,
         )
     }
 
-    fn finish(&self) -> Result<()> {
+    fn finish(&self) -> Result<bool> {
         let mut redactor = self.redactor.lock().expect("SDK delta redactor poisoned");
-        redactor.finish_with(|text| self.send_text(&text))
+        redactor.take().map_or(Ok(false), |mut stream| {
+            stream.finish_with_snapshot(|text, snapshot| self.send_text(snapshot, &text))
+        })
     }
 }
 
@@ -433,7 +566,16 @@ impl StreamObserver for SdkDeltas {
             return;
         };
         let mut redactor = self.redactor.lock().expect("SDK delta redactor poisoned");
-        if let Err(err) = redactor.push_with(text, |text| self.send_text(&text)) {
+        let Some(stream) = redactor.as_mut() else {
+            return;
+        };
+        let admitted =
+            stream.push_with_snapshot(text, |text, snapshot| self.send_text(snapshot, &text));
+        if !matches!(admitted, Ok(true)) {
+            // The redactor already counted these bytes; a later delta could join a different suffix.
+            *redactor = None;
+        }
+        if let Err(err) = admitted {
             tracing::debug!(sdk.call_id = self.id, error = %err, "SDK delta encoding failed");
         }
     }
@@ -472,9 +614,9 @@ impl Call {
         self,
         seq: &mut HashMap<String, u32>,
         replies: mpsc::UnboundedSender<ExternalReply>,
-        out: &SdkOut,
+        session: &Session,
         redactor: &Arc<Redactor>,
-    ) -> Result<(HostCall, Option<AgentCall>)> {
+    ) -> Result<(HostCall, PendingCall)> {
         let kind = HostKind::from(self.kind);
         ensure!(
             kind == HostKind::Agent || !self.stream,
@@ -501,17 +643,22 @@ impl Call {
             replies,
         )
         .context("preparing SDK host call")?;
+        let mut pending = PendingCall {
+            kind,
+            node_id: Arc::from(call.node_id()),
+            output_schema: session.agent_schemas.get(&call.name).cloned(),
+            agent: None,
+        };
         if kind != HostKind::Agent {
-            return Ok((call, None));
+            return Ok((call, pending));
         }
         let (handle, signal) = cancel_pair();
-        let node_id = call.node_id();
         let deltas = self.stream.then(|| {
             Arc::new(SdkDeltas {
                 id: self.id,
-                node_id: node_id.clone(),
-                out: out.clone(),
-                redactor: Mutex::new(DeltaRedactor::new(Arc::clone(redactor))),
+                node_id: Arc::clone(&pending.node_id),
+                out: session.out.clone(),
+                redactor: Mutex::new(Some(DeltaRedactor::new(Arc::clone(redactor)))),
             })
         });
         let controls = CallControls {
@@ -520,14 +667,11 @@ impl Call {
                 .clone()
                 .map(|deltas| -> Arc<dyn StreamObserver> { deltas }),
         };
-        Ok((
-            call.with_controls(controls),
-            Some(AgentCall {
-                cancel: handle,
-                node_id,
-                deltas,
-            }),
-        ))
+        pending.agent = Some(AgentCall {
+            cancel: handle,
+            deltas,
+        });
+        Ok((call.with_controls(controls), pending))
     }
 }
 
@@ -556,6 +700,74 @@ fn send(out: &SdkOut, message: &Value) -> Result<()> {
     let line = serde_json::to_vec(message).context("encoding an SDK run response")?;
     out.enqueue(line);
     Ok(())
+}
+
+fn admit_reply(
+    out: &SdkOut,
+    snapshot: &RedactionSnapshot<'_>,
+    reply: &ExternalReply,
+) -> Result<bool> {
+    let prefix = format!(
+        r#"{{"id":{},"ok":{},"type":"reply","value":"#,
+        reply.id, reply.ok
+    );
+    admit_payload(
+        out,
+        snapshot,
+        FrameParts {
+            prefix: prefix.into_bytes(),
+            suffix: b"}\n",
+            identity: None,
+        },
+        &reply.value,
+    )
+}
+
+struct FrameParts {
+    prefix: Vec<u8>,
+    suffix: &'static [u8],
+    identity: Option<Range<usize>>,
+}
+
+/// Screen the actual NDJSON line while registration is ordered behind its admission.
+fn admit_payload(
+    out: &SdkOut,
+    snapshot: &RedactionSnapshot<'_>,
+    FrameParts {
+        prefix: mut line,
+        suffix,
+        identity,
+    }: FrameParts,
+    payload: &(impl Serialize + ?Sized),
+) -> Result<bool> {
+    let start = line.len();
+    serde_json::to_writer(&mut line, payload).context("encoding SDK payload")?;
+    let collides = |line: &[u8], end| {
+        snapshot.has_wire_match(line, start..end)
+            || identity
+                .as_ref()
+                .is_some_and(|bytes| snapshot.has_wire_match(line, bytes.clone()))
+    };
+    let end = line.len();
+    line.extend_from_slice(suffix);
+    if collides(&line, end) {
+        let encoded = std::str::from_utf8(&line[start..end]).expect("JSON is UTF-8");
+        if !encoded.contains("***") {
+            return Ok(false);
+        }
+        // Asterisks occur only inside JSON strings. Escaping the marker leaves its value intact.
+        let escaped = encoded.replace("***", r"\u002a\u002a\u002a");
+        line.truncate(start);
+        line.extend_from_slice(escaped.as_bytes());
+        let end = line.len();
+        line.extend_from_slice(suffix);
+        if collides(&line, end) {
+            return Ok(false);
+        }
+    }
+    line.pop(); // SdkOut supplies the newline checked above.
+    out.enqueue(line);
+    Ok(true)
 }
 
 pub(super) fn event_sink(out: SdkOut) -> StreamingSink {
@@ -710,6 +922,7 @@ mod tests {
             incoming,
             callbacks,
             callback_calls,
+            agent_schemas: std::collections::HashMap::new(),
         };
         (session, requests)
     }
@@ -764,6 +977,110 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn sdk_reply_rechecks_protected_fields_after_settlement() {
+        let late_token = "tok-ABC123";
+        let settled = json!({"text": "safe", "state": {}, "finish_reason": late_token});
+        let reply = reply_after_registration(settled, None, late_token).await;
+        assert_eq!(reply["id"], 41);
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["value"]["kind"], "privacy_blocked");
+        assert!(reply["value"]["message"].is_string());
+        assert_eq!(reply["value"]["node_id"], "helper#1");
+    }
+
+    #[tokio::test]
+    async fn sdk_reply_rechecks_the_output_schema_after_settlement() {
+        let late_token = "tok-ABC123";
+        let schema = json!({
+            "type": "object",
+            "required": ["answer"],
+            "properties": {"answer": {"const": late_token}},
+        });
+        let settled = json!({"text": "safe", "state": {}, "json": {"answer": late_token}});
+        assert!(super::valid_output_schema(&schema, &settled["json"]));
+        let reply = reply_after_registration(settled, Some(schema), late_token).await;
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["value"]["kind"], "privacy_blocked");
+    }
+
+    #[tokio::test]
+    async fn sdk_reply_can_redact_late_text_with_a_null_output_schema() {
+        let late_token = "tok-ABC123";
+        let settled = json!({"text": late_token, "state": {}});
+        let reply =
+            reply_after_registration(settled, Some(serde_json::Value::Null), late_token).await;
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["value"], json!({"text": "***", "state": {}}));
+    }
+
+    async fn reply_after_registration(
+        mut settled: serde_json::Value,
+        schema: Option<serde_json::Value>,
+        late_token: &str,
+    ) -> serde_json::Value {
+        use orno_core::middleware::{ResolvedMiddleware, privacy::Boundary};
+
+        let captured = CapturedFrames::default();
+        let out = SdkOut::new(captured.clone(), 4096).expect("start writer");
+        let (mut session, requests) = session_with_output(out.clone());
+        let mut agent = json!({});
+        if let Some(schema) = schema {
+            agent["output_schema"] = schema;
+        }
+        let start: super::StartRequest = serde_json::from_value(json!({
+            "plan": {"agents": {"helper": agent}},
+            "env": {},
+            "secrets": {},
+        }))
+        .expect("SDK start request");
+        session.agent_schemas = start.agent_schemas();
+        let (events, mut runner_events) = mpsc::unbounded_channel();
+        let redactor = Arc::new(Redactor::default());
+        let request = serde_json::from_value(json!({
+            "type": "call", "id": 41, "kind": "agent", "name": "helper",
+            "payload": {"prompt": "hello"},
+        }))
+        .expect("agent call");
+        requests.try_send(Ok(request)).expect("queue call");
+
+        let mut run = std::pin::pin!(bridge(&mut session, &events, &redactor));
+        let poll = std::future::poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx))).await;
+        assert!(poll.is_pending(), "{poll:?}");
+        let ScriptEvent::Call(call) = runner_events.try_recv().expect("runner received call")
+        else {
+            panic!("expected an agent call");
+        };
+        let boundary = Boundary::Structured {
+            protected: &["/usage", "/finish_reason"],
+            is_valid: &|value| value.get("text").is_some() && value.get("state").is_some(),
+        };
+        assert!(redactor.protect_json(&mut settled, &ResolvedMiddleware::default(), boundary));
+        call.resolve(&settled);
+        redactor.register(late_token);
+
+        let poll = std::future::poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx))).await;
+        assert!(poll.is_pending(), "{poll:?}");
+        requests
+            .try_send(Ok(Incoming::Finish { output: None }))
+            .expect("queue finish");
+        assert!(run.await.expect("bridge finished").is_none());
+        assert_eq!(
+            out.shutdown(std::time::Duration::from_secs(5)),
+            super::super::sdk_out::Drain::Clean
+        );
+
+        let bytes = captured.0.lock().unwrap();
+        let wire = std::str::from_utf8(&bytes).unwrap();
+        assert!(
+            !wire.contains(late_token),
+            "stale protected field reached stdout"
+        );
+        let reply: serde_json::Value = serde_json::from_str(wire).expect("single reply");
+        assert_eq!(reply["type"], "reply");
+        reply
+    }
+
     #[test]
     fn streamed_call_flushes_its_redacted_tail_before_the_reply() {
         use orno_core::llm::{StreamDelta, StreamObserver};
@@ -774,32 +1091,25 @@ mod tests {
             "KEY".into(),
             "abc".into(),
         )])));
-        let call: super::Call = serde_json::from_value(json!({
-            "id": 41, "kind": "agent", "name": "helper", "stream": true,
-            "payload": {"prompt": "hello"},
-        }))
-        .expect("agent call");
-        let (replies, _receiver) = mpsc::unbounded_channel();
-        let (_, agent) = call
-            .prepare(
-                &mut std::collections::HashMap::new(),
-                replies,
-                &out,
-                &redactor,
-            )
-            .expect("prepare agent call");
-        let agent = agent.expect("agent controls");
-        let deltas = agent.deltas.as_ref().expect("stream observer");
+        let call = prepare_test_agent(&out, &redactor, true);
+        let deltas = call
+            .agent
+            .as_ref()
+            .unwrap()
+            .deltas
+            .as_ref()
+            .expect("stream observer");
         for text in ["ab", "c tail", ""] {
             deltas.on_delta(&StreamDelta::Text { text: text.into() });
         }
 
         let mut in_flight = InFlight::default();
-        in_flight.agents.insert(41, agent);
+        in_flight.calls.insert(41, call);
         in_flight
             .write_reply(
                 &out,
-                &super::ExternalReply {
+                &redactor,
+                super::ExternalReply {
                     id: 41,
                     ok: true,
                     value: json!({"text": "*** tail"}),
@@ -827,6 +1137,121 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sdk_delta_admission_rechecks_the_node_id_after_registration() {
+        use orno_core::llm::{StreamDelta, StreamObserver};
+
+        for late_token in ["helper#1", "helper#1\""] {
+            let captured = CapturedFrames::default();
+            let out = SdkOut::new(captured.clone(), 4096).expect("start writer");
+            let redactor = Arc::new(Redactor::default());
+            let call = prepare_test_agent(&out, &redactor, true);
+            let deltas = call
+                .agent
+                .as_ref()
+                .unwrap()
+                .deltas
+                .as_ref()
+                .expect("stream observer");
+            deltas.on_delta(&StreamDelta::Text {
+                text: "first safe chunk".into(),
+            });
+            redactor.register(late_token);
+            deltas.on_delta(&StreamDelta::Text {
+                text: "another safe chunk ".repeat(4),
+            });
+
+            let mut in_flight = InFlight::default();
+            in_flight.calls.insert(41, call);
+            in_flight
+                .write_reply(
+                    &out,
+                    &redactor,
+                    super::ExternalReply {
+                        id: 41,
+                        ok: true,
+                        value: json!({"text": "safe reply", "state": {}}),
+                    },
+                )
+                .expect("reply");
+            let frames = drain_captured_frames(&out, &captured);
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[0]["type"], "delta");
+            assert_eq!(frames[0]["text"], "first safe chunk");
+            assert_eq!(frames[0]["node_id"], "helper#1");
+            assert_eq!(frames[1]["type"], "reply");
+            assert_eq!(frames[1]["ok"], false);
+            assert_eq!(frames[1]["value"]["kind"], "privacy_blocked");
+            assert!(frames[1]["value"].get("node_id").is_none());
+        }
+    }
+
+    #[test]
+    fn sdk_privacy_fallback_keeps_a_safe_core_failure_identity() {
+        let captured = CapturedFrames::default();
+        let out = SdkOut::new(captured.clone(), 4096).expect("start writer");
+        let redactor = Arc::new(Redactor::default());
+        let mut in_flight = InFlight::default();
+        in_flight
+            .calls
+            .insert(41, prepare_test_agent(&out, &redactor, false));
+        redactor.register("cancelled");
+        in_flight
+            .write_reply(
+                &out,
+                &redactor,
+                super::ExternalReply {
+                    id: 41,
+                    ok: false,
+                    value: json!({
+                        "kind": "cancelled", "reason": "host decision", "message": "host decision",
+                        "node_id": "privacy-refusal:41",
+                    }),
+                },
+            )
+            .expect("reply");
+        let frames = drain_captured_frames(&out, &captured);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["value"]["kind"], "privacy_blocked");
+        assert_eq!(frames[0]["value"]["node_id"], "privacy-refusal:41");
+    }
+
+    fn drain_captured_frames(out: &SdkOut, captured: &CapturedFrames) -> Vec<serde_json::Value> {
+        assert_eq!(
+            out.shutdown(std::time::Duration::from_secs(5)),
+            super::super::sdk_out::Drain::Clean
+        );
+        let bytes = captured.0.lock().unwrap();
+        std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("SDK frame"))
+            .collect()
+    }
+
+    fn prepare_test_agent(
+        out: &SdkOut,
+        redactor: &Arc<Redactor>,
+        stream: bool,
+    ) -> super::PendingCall {
+        let call: super::Call = serde_json::from_value(json!({
+            "id": 41, "kind": "agent", "name": "helper", "stream": stream,
+            "payload": {"prompt": "hello"},
+        }))
+        .expect("agent call");
+        let (session, _requests) = session_with_output(out.clone());
+        let (replies, _receiver) = mpsc::unbounded_channel();
+        let (_, pending) = call
+            .prepare(
+                &mut std::collections::HashMap::new(),
+                replies,
+                &session,
+                redactor,
+            )
+            .expect("prepare agent call");
+        pending
+    }
+
     #[tokio::test]
     async fn settling_a_terminal_request_checks_the_latch_even_without_cancelled_calls() {
         let (mut session, _requests) = session_with_queue_cap(1);
@@ -834,7 +1259,9 @@ mod tests {
         assert!(session.out.is_broken());
         let (_replies, mut replies) = mpsc::unbounded_channel();
 
-        let result = InFlight::default().settle(&mut session, &mut replies).await;
+        let result = InFlight::default()
+            .settle(&mut session, &mut replies, &Redactor::default())
+            .await;
 
         assert!(matches!(result, Err(ScriptError::Engine(message)) if message == STDOUT_STOPPED));
     }
