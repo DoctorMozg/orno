@@ -279,13 +279,19 @@ function warnDeltaError(nodeId: string, diagnostic: string): void {
 function deliverDelta(onDelta: (delta: StreamDelta) => void, frame: DeltaFrame): void {
   try {
     const result: unknown = onDelta(Object.freeze({ kind: frame.kind, text: frame.text, nodeId: frame.nodeId }));
-    if (isRecord(result) && typeof result.then === "function") {
-      // Nobody awaits the returned promise, so its rejection is reported here rather than left unhandled.
-      void Promise.resolve(result).catch((error: unknown) => {
-        warnDeltaError(frame.nodeId, errorCategory(error));
-      });
-      warnDeltaError(frame.nodeId, "Error: onDelta returned a promise");
-    }
+    if (result === null || (typeof result !== "object" && typeof result !== "function")) return;
+    const then: unknown = Reflect.get(result, "then");
+    if (typeof then !== "function") return;
+
+    // Keep native thenable scheduling and settlement without running the user's getter again.
+    void Promise.resolve({
+      then(resolve: (value: unknown) => void, reject: (reason: unknown) => void): void {
+        Reflect.apply(then, result, [resolve, reject]);
+      },
+    }).catch((error: unknown) => {
+      warnDeltaError(frame.nodeId, errorCategory(error));
+    });
+    warnDeltaError(frame.nodeId, "Error: onDelta returned a promise");
   } catch (error) {
     warnDeltaError(frame.nodeId, errorCategory(error));
   }
