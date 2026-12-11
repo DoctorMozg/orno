@@ -1,5 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -31,7 +32,7 @@ fn sdk_command() -> Command {
     cmd
 }
 
-fn sdk() -> std::process::Child {
+fn sdk() -> Child {
     sdk_command().spawn().expect("launch Orno")
 }
 
@@ -465,7 +466,7 @@ fn stream_plan() -> Value {
 
 /// A worker on the scripted transport whose model gives `response` to agent `helper`.
 struct StreamWorker {
-    child: std::process::Child,
+    child: Child,
     stdin: ChildStdin,
     frames: Frames,
 }
@@ -533,10 +534,15 @@ impl StreamWorker {
     /// Finishes the run and returns `timeline` with every later frame.
     fn finish(mut self, mut timeline: Vec<Value>) -> Vec<Value> {
         send(&mut self.stdin, &json!({"type": "finish"}));
-        timeline.extend(self.frames.rest());
+        let deadline = Instant::now() + FRAME_WAIT;
+        let rest = self
+            .frames
+            .rest(deadline)
+            .unwrap_or_else(|err| stop_worker(&mut self.child, err));
+        timeline.extend(rest);
         drop(self.stdin);
         assert!(
-            self.child.wait().expect("wait for Orno").success(),
+            wait_for_worker(&mut self.child, deadline).success(),
             "{timeline:?}"
         );
         timeline
@@ -637,17 +643,24 @@ fn sdk_stream_rejects_command_calls() {
     let mut stdin = child.stdin.take().expect("SDK stdin");
     let frames = Frames::read(BufReader::new(child.stdout.take().expect("SDK stdout")));
     let mut events = Vec::new();
-    assert_eq!(frames.next_past_events(&mut events)["type"], "ready");
+    let mut next = || {
+        frames
+            .next_past_events_until(&mut events, Instant::now() + FRAME_WAIT)
+            .unwrap_or_else(|err| {
+                stop_worker(&mut child, format_args!("waiting for SDK frame: {err}"))
+            })
+    };
+    assert_eq!(next()["type"], "ready");
     let mut plan = small_budget();
     plan["commands"] = json!({"measure": {"argv": ["echo"]}});
     send(&mut stdin, &start_frame(&plan, &json!({})));
-    assert_eq!(frames.next_past_events(&mut events)["type"], "started");
+    assert_eq!(next()["type"], "started");
     send(
         &mut stdin,
         &json!({"type": "call", "id": 1, "kind": "cmd", "name": "measure",
         "stream": true, "payload": {"args": []}}),
     );
-    let frame = frames.next_past_events(&mut events);
+    let frame = next();
     assert_eq!(frame["type"], "finished", "{frame}");
     assert_eq!(frame["ok"], false, "{frame}");
     assert!(
@@ -803,10 +816,14 @@ fn sdk_stream_cancel_keeps_deltas_before_each_reply_and_none_for_a_queued_call()
     send(&mut stdin, &cancel_frame(1));
     assert_cancelled_reply(&record_through_reply(&frames, &mut timeline));
     send(&mut stdin, &finish_frame());
-    timeline.extend(frames.rest());
+    let deadline = Instant::now() + FRAME_WAIT;
+    let rest = frames
+        .rest(deadline)
+        .unwrap_or_else(|err| stop_worker(&mut child, err));
+    timeline.extend(rest);
     drop(stdin);
     assert!(
-        child.wait().expect("wait for Orno").success(),
+        wait_for_worker(&mut child, deadline).success(),
         "{timeline:?}"
     );
     assert_deltas_precede_replies(&timeline, 1, &[1, 2]);
@@ -928,7 +945,7 @@ fn callback_plan(timeout_secs: Option<u64>) -> Value {
 
 /// A worker in `dir` whose agent `helper` already sent its `tool_call`; `events` holds what came before.
 struct PendingCallback {
-    child: std::process::Child,
+    child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     tool_call: Value,
@@ -954,29 +971,44 @@ fn scripted_lookup_command(dir: &std::path::Path, first_text: &str) -> Command {
     cmd
 }
 
-/// Starts a session on `callback_plan(timeout_secs)` and calls `helper`, which is scripted
-/// to call `callback.lookup` once and then answer `done`.
-fn pending_callback(dir: &std::path::Path, timeout_secs: Option<u64>) -> PendingCallback {
-    let mut child = scripted_lookup_command(dir, "")
+fn callback_worker(dir: &std::path::Path) -> Child {
+    scripted_lookup_command(dir, "")
         .spawn()
-        .expect("launch Orno");
-    let mut stdin = child.stdin.take().expect("SDK stdin");
-    let mut stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
-    assert_eq!(read_message(&mut stdout)["type"], "ready");
-    let plan = callback_plan(timeout_secs);
-    let mut start = start_frame(&plan, &json!({}));
+        .expect("launch Orno")
+}
+
+fn start_pending_callback(
+    stdin: &mut ChildStdin,
+    plan: &Value,
+    mut next: impl FnMut(&mut Vec<Value>) -> Value,
+) -> (Value, Vec<Value>) {
+    let mut events = Vec::new();
+    let ready = next(&mut events);
+    assert_eq!(ready["type"], "ready", "{ready}");
+    let mut start = start_frame(plan, &json!({}));
     start["max_parallel"] = json!(1);
-    send(&mut stdin, &start);
-    let started = read_message(&mut stdout);
+    send(stdin, &start);
+    let started = next(&mut events);
     assert_eq!(started["type"], "started", "{started}");
     send(
-        &mut stdin,
+        stdin,
         &json!({"type": "call", "id": 1, "kind": "agent", "name": "helper",
             "payload": {"prompt": "who is ada?"}}),
     );
-    let mut events = Vec::new();
-    let tool_call = read_past_events(&mut stdout, &mut events);
+    let tool_call = next(&mut events);
     assert_eq!(tool_call["type"], "tool_call", "{tool_call}");
+    (tool_call, events)
+}
+
+/// Starts a session on the given plan and calls `helper`, which is scripted
+/// to call `callback.lookup` once and then answer `done`.
+fn pending_callback(dir: &std::path::Path, plan: &Value) -> PendingCallback {
+    let mut child = callback_worker(dir);
+    let mut stdin = child.stdin.take().expect("SDK stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
+    let (tool_call, events) = start_pending_callback(&mut stdin, plan, |events| {
+        read_past_events(&mut stdout, events)
+    });
     PendingCallback {
         child,
         stdin,
@@ -996,7 +1028,7 @@ fn run_callback_tool(timeout_secs: Option<u64>, answer: HostAnswer) -> CallbackR
         mut stdout,
         tool_call,
         mut events,
-    } = pending_callback(dir.path(), timeout_secs);
+    } = pending_callback(dir.path(), &callback_plan(timeout_secs));
     if let HostAnswer::Result { ok, content } = answer {
         send(
             &mut stdin,
@@ -1070,7 +1102,7 @@ fn callback_tool_failure_reaches_the_model_and_the_agent_finishes() {
 
 #[test]
 fn callback_tool_timeout_is_recoverable_and_the_agent_finishes() {
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let run = run_callback_tool(Some(1), HostAnswer::Never);
 
     assert_eq!(run.reply["ok"], true, "{}", run.reply);
@@ -1082,7 +1114,7 @@ fn callback_tool_timeout_is_recoverable_and_the_agent_finishes() {
         run.recorded_output
     );
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(20),
+        started.elapsed() < Duration::from_secs(20),
         "the 1 s callback timeout, not the 30 s run budget, ended the wait"
     );
     assert_eq!(run.finished["ok"], true, "{}", run.finished);
@@ -1099,7 +1131,7 @@ fn callback_tool_pending_when_the_host_disconnects_ends_the_run() {
         stdout,
         mut events,
         ..
-    } = pending_callback(dir.path(), None);
+    } = pending_callback(dir.path(), &callback_plan(None));
     drop(stdin);
     // Reads to EOF on its own thread, so a hung worker cannot block the test.
     let rest = std::thread::spawn(move || {
@@ -1144,7 +1176,7 @@ fn callback_tool_pending_when_the_host_disconnects_ends_the_run() {
 }
 
 /// How long a cancel test waits for the worker's next frame before failing.
-const FRAME_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const FRAME_WAIT: Duration = Duration::from_secs(10);
 
 /// A worker's stdout frames, read on a thread so a hung worker fails the test instead of blocking it.
 struct Frames(std::sync::mpsc::Receiver<Value>);
@@ -1164,37 +1196,67 @@ impl Frames {
     }
 
     /// The next frame that is not an event; the events before it go to `events`.
-    fn next_past_events(&self, events: &mut Vec<Value>) -> Value {
+    fn next_past_events_until(
+        &self,
+        events: &mut Vec<Value>,
+        deadline: Instant,
+    ) -> Result<Value, std::sync::mpsc::RecvTimeoutError> {
         loop {
-            let frame = self
-                .0
-                .recv_timeout(FRAME_WAIT)
-                .expect("the worker went silent or closed stdout");
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+            }
+            let frame = self.0.recv_timeout(left)?;
             if frame["type"] != "event" {
-                return frame;
+                return Ok(frame);
             }
             events.push(frame["event"]["event"].clone());
         }
     }
 
-    /// Every frame until the worker closes stdout.
-    fn rest(&self) -> Vec<Value> {
+    /// Every frame until the worker closes stdout or reaches the deadline.
+    fn rest(&self, deadline: Instant) -> Result<Vec<Value>, String> {
         let mut frames = Vec::new();
         loop {
-            match self.0.recv_timeout(FRAME_WAIT) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match self.0.recv_timeout(left) {
                 Ok(frame) => frames.push(frame),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return frames,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    panic!("the worker kept running after {frames:?}")
-                },
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(frames),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
             }
         }
+        Err(format!(
+            "the worker did not finish after {} frames",
+            frames.len()
+        ))
+    }
+}
+
+fn stop_worker(child: &mut Child, problem: impl std::fmt::Display) -> ! {
+    drop(child.kill());
+    child.wait().expect("reap Orno");
+    panic!("{problem}");
+}
+
+fn wait_for_worker(child: &mut Child, deadline: Instant) -> std::process::ExitStatus {
+    loop {
+        if let Some(status) = child.try_wait().expect("wait for Orno") {
+            return status;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            stop_worker(child, "the worker did not exit after closing stdout");
+        }
+        std::thread::sleep(left.min(Duration::from_millis(10)));
     }
 }
 
 /// A worker whose agent call 1, `helper#1`, is held inside a pending `callback.lookup`.
 struct HeldCall {
-    child: std::process::Child,
+    child: Child,
     stdin: ChildStdin,
     frames: Frames,
     tool_call: Value,
@@ -1208,25 +1270,41 @@ struct Ended {
     timeline: Vec<Value>,
     status: std::process::ExitStatus,
     /// From the last write until the worker closed stdout.
-    elapsed: std::time::Duration,
+    elapsed: Duration,
 }
 
 impl HeldCall {
     fn new(dir: &std::path::Path) -> Self {
-        let PendingCallback {
-            child,
-            stdin,
-            stdout,
-            tool_call,
-            events,
-        } = pending_callback(dir, None);
+        Self::with_plan(dir, &callback_plan(None))
+    }
+
+    fn with_plan(dir: &std::path::Path, plan: &Value) -> Self {
+        let mut child = callback_worker(dir);
+        let mut stdin = child.stdin.take().expect("SDK stdin");
+        let frames = Frames::read(BufReader::new(child.stdout.take().expect("SDK stdout")));
+        let deadline = Instant::now() + FRAME_WAIT;
+        let (tool_call, events) = start_pending_callback(&mut stdin, plan, |events| {
+            frames
+                .next_past_events_until(events, deadline)
+                .unwrap_or_else(|err| {
+                    stop_worker(&mut child, format_args!("callback handshake failed: {err}"))
+                })
+        });
         Self {
             child,
             stdin,
-            frames: Frames::read(stdout),
+            frames,
             tool_call,
             events,
         }
+    }
+
+    fn next_reply(&mut self) -> Value {
+        self.frames
+            .next_past_events_until(&mut self.events, Instant::now() + FRAME_WAIT)
+            .unwrap_or_else(|err| {
+                stop_worker(&mut self.child, format_args!("waiting for a reply: {err}"))
+            })
     }
 
     /// Writes `lines` in one write and reads the worker to its exit.
@@ -1243,15 +1321,32 @@ impl HeldCall {
             bytes.push_str(&line.to_string());
             bytes.push('\n');
         }
-        let started = std::time::Instant::now();
-        stdin
-            .write_all(bytes.as_bytes())
-            .expect("write to SDK stdin");
-        stdin.flush().expect("flush SDK stdin");
-        let rest = frames.rest();
+        let started = Instant::now();
+        let deadline = started + FRAME_WAIT;
+        let rest = std::thread::scope(|scope| {
+            let (written, written_result) = std::sync::mpsc::sync_channel(1);
+            let input = &mut stdin;
+            scope.spawn(move || {
+                let result = input
+                    .write_all(bytes.as_bytes())
+                    .and_then(|()| input.flush());
+                drop(written.send(result));
+            });
+            let rest = frames
+                .rest(deadline)
+                .unwrap_or_else(|err| stop_worker(&mut child, err));
+            match written_result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Ok(())) => {},
+                Ok(Err(err)) => stop_worker(&mut child, format_args!("write to SDK stdin: {err}")),
+                Err(err) => {
+                    stop_worker(&mut child, format_args!("SDK writer did not finish: {err}"))
+                },
+            }
+            rest
+        });
         let elapsed = started.elapsed();
         drop(stdin);
-        let status = child.wait().expect("wait for Orno");
+        let status = wait_for_worker(&mut child, deadline);
         let timeline = events
             .into_iter()
             .chain(rest.into_iter().map(|frame| {
@@ -1299,6 +1394,11 @@ fn cancel_frame(id: u64) -> Value {
     json!({"type": "cancel", "id": id})
 }
 
+fn queued_agent_frame(id: u64) -> Value {
+    json!({"type": "call", "id": id, "kind": "agent", "name": "helper",
+        "payload": {"prompt": "queued"}})
+}
+
 fn finish_frame() -> Value {
     json!({"type": "finish"})
 }
@@ -1330,7 +1430,7 @@ fn cancel_ends_a_held_agent_call_as_cancelled_and_the_run_goes_on() {
     let mut held = HeldCall::new(dir.path());
 
     send(&mut held.stdin, &cancel_frame(1));
-    let reply = held.frames.next_past_events(&mut held.events);
+    let reply = held.next_reply();
 
     assert_cancelled_reply(&reply);
     let node_finished = held
@@ -1347,30 +1447,17 @@ fn cancel_ends_a_held_agent_call_as_cancelled_and_the_run_goes_on() {
     assert!(ended.status.success(), "{:?}", ended.status);
 }
 
-#[test]
-fn cancel_settles_a_queued_agent_while_the_worker_slot_is_held() {
-    let dir = tempfile::tempdir().expect("fixture directory");
-    let mut held = HeldCall::new(dir.path());
-    send(
-        &mut held.stdin,
-        &json!({"type": "call", "id": 2, "kind": "agent", "name": "helper",
-            "payload": {"prompt": "queued"}}),
-    );
-    send(&mut held.stdin, &cancel_frame(2));
-
-    let reply = held.frames.next_past_events(&mut held.events);
-    assert_eq!(reply["type"], "reply", "{reply}");
-    assert_eq!(reply["id"], 2, "{reply}");
-    assert_eq!(reply["ok"], false, "{reply}");
-    assert_eq!(reply["value"]["kind"], "cancelled", "{reply}");
-    assert_eq!(reply["value"]["node_id"], "helper#2", "{reply}");
-    let queued: Vec<_> = held
-        .events
+fn assert_queued_cancel_lifecycle(events: &[Value], node_id: &str) -> usize {
+    let queued: Vec<_> = events
         .iter()
-        .filter(|event| event["node_id"] == "helper#2")
+        .enumerate()
+        .filter(|(_, event)| event["node_id"] == node_id)
         .collect();
-    let [started, finished] = queued.as_slice() else {
-        panic!("expected one start and finish before releasing the holder: {queued:?}");
+    let [(_, started), (finished_at, finished)] = queued.as_slice() else {
+        panic!(
+            "expected one start and one finish for {node_id}, got {} events",
+            queued.len()
+        );
     };
     assert_eq!(started["type"], "node_started", "{started}");
     assert_eq!(finished["type"], "node_finished", "{finished}");
@@ -1379,12 +1466,29 @@ fn cancel_settles_a_queued_agent_while_the_worker_slot_is_held() {
         finished["failure"],
         json!({"kind": "cancelled", "reason": "cancelled by the embedder"})
     );
+    *finished_at
+}
+
+#[test]
+fn cancel_settles_a_queued_agent_while_the_worker_slot_is_held() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let mut held = HeldCall::new(dir.path());
+    send(&mut held.stdin, &queued_agent_frame(2));
+    send(&mut held.stdin, &cancel_frame(2));
+
+    let reply = held.next_reply();
+    assert_eq!(reply["type"], "reply", "{reply}");
+    assert_eq!(reply["id"], 2, "{reply}");
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["value"]["kind"], "cancelled", "{reply}");
+    assert_eq!(reply["value"]["node_id"], "helper#2", "{reply}");
+    assert_queued_cancel_lifecycle(&held.events, "helper#2");
 
     send(
         &mut held.stdin,
         &json!({"type": "tool_result", "id": held.tool_call["id"], "ok": true, "content": "ada"}),
     );
-    let holder_reply = held.frames.next_past_events(&mut held.events);
+    let holder_reply = held.next_reply();
     assert_eq!(holder_reply["id"], 1, "{holder_reply}");
     assert_eq!(holder_reply["ok"], true, "{holder_reply}");
     let ended = held.end_with(&[finish_frame()]);
@@ -1403,6 +1507,121 @@ fn cancel_settles_a_queued_agent_while_the_worker_slot_is_held() {
 }
 
 #[test]
+fn cancel_reply_survives_immediate_finish_with_a_large_queue() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let mut plan = callback_plan(None);
+    let last_id = 16_001;
+    plan["budget"]["max_agent_calls"] = json!(last_id);
+    let held = HeldCall::with_plan(dir.path(), &plan);
+    let node_id = format!("helper#{last_id}");
+    let frames: Vec<_> = (2..=last_id)
+        .map(queued_agent_frame)
+        .chain([cancel_frame(last_id), finish_frame()])
+        .collect();
+
+    let ended = held.end_with(&frames);
+
+    assert!(ended.status.success(), "{:?}", ended.status);
+    let final_frame = ended
+        .timeline
+        .last()
+        .expect("the worker sent no final frame");
+    assert_eq!(final_frame["type"], "finished");
+    assert_eq!(final_frame["ok"], true, "{final_frame}");
+    let finished_at = assert_queued_cancel_lifecycle(&ended.timeline, &node_id);
+    let replies: Vec<_> = ended
+        .timeline
+        .iter()
+        .enumerate()
+        .filter(|(_, frame)| frame["type"] == "reply" && frame["id"] == last_id)
+        .collect();
+    let [(reply_at, reply)] = replies.as_slice() else {
+        panic!(
+            "{node_id} finished at frame {finished_at}; expected one reply to call {last_id}, got {} in {} frames",
+            replies.len(),
+            ended.timeline.len(),
+        );
+    };
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["value"]["kind"], "cancelled", "{reply}");
+    assert_eq!(reply["value"]["node_id"], node_id, "{reply}");
+    assert_eq!(
+        reply["value"]["reason"], "cancelled by the embedder",
+        "{reply}"
+    );
+    let holder_at = ended
+        .timeline
+        .iter()
+        .position(|event| event["type"] == "node_finished" && event["node_id"] == "helper#1")
+        .expect("the holder did not finish");
+    assert!(
+        finished_at < *reply_at && *reply_at < holder_at,
+        "expected {node_id} finish, reply, then holder finish; got frames {finished_at}, {reply_at}, {holder_at}"
+    );
+    assert!(
+        ended
+            .timeline
+            .iter()
+            .all(|event| event["type"] != "llm_request_started" || event["node_id"] != node_id),
+        "{node_id} made an LLM request"
+    );
+}
+
+#[test]
+fn cancel_applies_the_same_privacy_rule_to_queued_and_running_calls() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let mut plan = callback_plan(None);
+    plan["agents"]["helper"]["middleware"]["pii"]["fields"] = json!([
+        {"id": "private-reason", "pointer": "/reason", "action": "block"}
+    ]);
+    let mut held = HeldCall::with_plan(dir.path(), &plan);
+    send(&mut held.stdin, &queued_agent_frame(2));
+    send(&mut held.stdin, &cancel_frame(2));
+    let queued_reply = held.next_reply();
+    send(&mut held.stdin, &cancel_frame(1));
+    let running_reply = held.next_reply();
+    let ended = held.end_with(&[finish_frame()]);
+
+    assert_eq!(ended.finished()["ok"], true, "{}", ended.finished());
+    assert!(ended.status.success(), "{:?}", ended.status);
+    for (reply, id, node_id) in [
+        (running_reply, 1, "helper#1"),
+        (queued_reply, 2, "helper#2"),
+    ] {
+        assert_eq!(reply["type"], "reply", "{reply}");
+        assert_eq!(reply["id"], id, "{reply}");
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(
+            reply["value"],
+            json!({
+                "kind": "privacy_blocked",
+                "message": "agent blocked by privacy policy",
+                "node_id": node_id,
+            }),
+        );
+        let lifecycle: Vec<_> = ended
+            .timeline
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| event["type"] == "node_finished" && event["node_id"] == node_id)
+            .collect();
+        let [(at, finished)] = lifecycle.as_slice() else {
+            panic!("expected one node_finished for {node_id}: {lifecycle:?}");
+        };
+        assert!(*at < ended.run_finished_at(), "{:?}", ended.timeline);
+        assert_eq!(finished["ok"], false, "{finished}");
+        assert_eq!(finished["failure"], json!({"kind": "privacy_blocked"}));
+        assert!(
+            ended
+                .timeline
+                .iter()
+                .all(|frame| frame["type"] != "reply" || frame["id"] != id),
+            "worker replied again to call {id}"
+        );
+    }
+}
+
+#[test]
 fn cancel_for_an_unknown_id_leaves_the_held_call_running() {
     let dir = tempfile::tempdir().expect("fixture directory");
     let mut held = HeldCall::new(dir.path());
@@ -1412,7 +1631,7 @@ fn cancel_for_an_unknown_id_leaves_the_held_call_running() {
         &mut held.stdin,
         &json!({"type": "tool_result", "id": held.tool_call["id"], "ok": true, "content": "ada"}),
     );
-    let reply = held.frames.next_past_events(&mut held.events);
+    let reply = held.next_reply();
 
     assert_eq!(reply["type"], "reply", "{reply}");
     assert_eq!(reply["ok"], true, "{reply}");
@@ -1430,7 +1649,7 @@ fn cancel_for_an_answered_call_changes_nothing() {
         &mut held.stdin,
         &json!({"type": "tool_result", "id": held.tool_call["id"], "ok": true, "content": "ada"}),
     );
-    let reply = held.frames.next_past_events(&mut held.events);
+    let reply = held.next_reply();
     assert_eq!(reply["ok"], true, "{reply}");
 
     let ended = held.end_with(&[cancel_frame(1), finish_frame()]);
@@ -1468,7 +1687,7 @@ fn finish_after_the_cancelled_reply_keeps_the_cancel_reason() {
     let dir = tempfile::tempdir().expect("fixture directory");
     let mut held = HeldCall::new(dir.path());
     send(&mut held.stdin, &cancel_frame(1));
-    let reply = held.frames.next_past_events(&mut held.events);
+    let reply = held.next_reply();
     assert_cancelled_reply(&reply);
 
     let ended = held.end_with(&[finish_frame()]);
@@ -1495,37 +1714,34 @@ fn finish_with_a_held_call_never_cancelled_tears_it_down_without_the_grace_wait(
     assert!(torn_down, "{node_finished}");
     assert!(at < ended.run_finished_at(), "{:?}", ended.timeline);
     assert!(
-        ended.elapsed < std::time::Duration::from_millis(1500),
+        ended.elapsed < Duration::from_millis(1500),
         "only cancelled calls get the 2 s settle grace: {:?}",
         ended.elapsed
     );
 }
 
 /// The worker's exit status, or `None` after killing it once `limit` passed.
-fn exit_within(
-    child: &mut std::process::Child,
-    limit: std::time::Duration,
-) -> Option<std::process::ExitStatus> {
+fn exit_within(child: &mut Child, limit: Duration) -> Option<std::process::ExitStatus> {
     exit_within_while(child, limit, || {})
 }
 
 fn exit_within_while(
-    child: &mut std::process::Child,
-    limit: std::time::Duration,
+    child: &mut Child,
+    limit: Duration,
     mut while_running: impl FnMut(),
 ) -> Option<std::process::ExitStatus> {
-    let deadline = std::time::Instant::now() + limit;
+    let deadline = Instant::now() + limit;
     loop {
         if let Some(status) = child.try_wait().expect("try waiting for Orno") {
             return Some(status);
         }
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             child.kill().expect("stop the hung worker");
             child.wait().expect("reap Orno");
             return None;
         }
         while_running();
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -1537,7 +1753,7 @@ struct StderrReader(std::sync::mpsc::Receiver<String>);
 
 #[cfg(unix)]
 impl StderrReader {
-    fn start(child: &mut std::process::Child) -> Self {
+    fn start(child: &mut Child) -> Self {
         let mut stderr = child.stderr.take().expect("SDK stderr");
         let (done, text) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -1554,7 +1770,7 @@ impl StderrReader {
     /// Everything written to stderr; bounded, since a grandchild of a killed worker may still hold the pipe.
     fn text(self) -> String {
         self.0
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(5))
             .unwrap_or_else(|_| "<stderr still open 5 s after the worker exited>".to_string())
     }
 }
@@ -1579,7 +1795,7 @@ fn read_message_within(stdout: BufReader<ChildStdout>) -> (Value, BufReader<Chil
 /// A worker past `started`, its stderr collected on a thread.
 #[cfg(unix)]
 struct StartedWorker {
-    child: std::process::Child,
+    child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     stderr: StderrReader,
@@ -1628,7 +1844,7 @@ fn a_host_that_stops_reading_stdout_cannot_keep_the_worker_past_its_deadline() {
             &json!({"type": "call", "id": id, "kind": "cmd", "name": "spew", "payload": {"args": []}}),
         );
     }
-    let status = exit_within(&mut child, std::time::Duration::from_secs(30));
+    let status = exit_within(&mut child, Duration::from_secs(30));
     drop(stdout);
     drop(stdin);
     let stderr = stderr_reader.text();
@@ -1665,8 +1881,10 @@ fn sigterm_with_a_held_call_drains_run_finished_and_exits_143() {
         .status()
         .expect("invoke kill");
     assert!(kill.success(), "kill -TERM must succeed");
-    let status = exit_within(&mut child, std::time::Duration::from_secs(15));
-    let rest = frames.rest();
+    let status = exit_within(&mut child, Duration::from_secs(15));
+    let rest = frames
+        .rest(Instant::now() + FRAME_WAIT)
+        .expect("drain SDK stdout");
     drop(stdin);
 
     let status = status.expect("the worker ignored SIGTERM");
@@ -1750,9 +1968,9 @@ fn an_ok_run_whose_final_frames_cannot_be_written_exits_non_zero() {
     );
     drop(stdout);
     // Give other children time to close any read ends inherited while spawning.
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    std::thread::sleep(Duration::from_millis(500));
     send(&mut stdin, &finish_frame());
-    let status = exit_within(&mut child, std::time::Duration::from_secs(15));
+    let status = exit_within(&mut child, Duration::from_secs(15));
     drop(stdin);
     let stderr = stderr_reader.text();
 
@@ -1775,7 +1993,7 @@ fn a_stdout_closed_before_ready_ends_the_worker_without_start() {
     let stderr_reader = StderrReader::start(&mut child);
     let stdin = child.stdin.take().expect("SDK stdin");
 
-    let status = exit_within(&mut child, std::time::Duration::from_secs(15));
+    let status = exit_within(&mut child, Duration::from_secs(15));
     drop(stdin);
     let stderr = stderr_reader.text();
 
@@ -1796,8 +2014,10 @@ fn a_host_that_reads_everything_gets_finished_last_and_exit_zero() {
     let frames = Frames::read(stdout);
 
     send(&mut stdin, &finish_frame());
-    let rest = frames.rest();
-    let status = exit_within(&mut child, std::time::Duration::from_secs(15));
+    let rest = frames
+        .rest(Instant::now() + FRAME_WAIT)
+        .unwrap_or_else(|err| stop_worker(&mut child, err));
+    let status = exit_within(&mut child, Duration::from_secs(15));
     drop(stdin);
 
     let last = rest

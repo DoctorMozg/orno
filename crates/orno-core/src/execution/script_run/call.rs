@@ -334,7 +334,7 @@ impl CallEnv {
         output
     }
 
-    fn protect_settlement(
+    pub(super) fn protect_settlement(
         &self,
         call: &HostCall,
         mut output: CallOutput,
