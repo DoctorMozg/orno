@@ -2,14 +2,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use async_trait::async_trait;
 use orno_core::agent::{CancelHandle, cancel_pair};
 use orno_core::error::ScriptError;
-use orno_core::events::{CallMetadata, StreamingSink};
+use orno_core::events::{CallMetadata, Event, EventEnvelope, EventSink};
 use orno_core::execution::{RunnerConfig, ScriptRunOutcome, new_run_id};
 use orno_core::node::CallControls;
 use orno_core::script::{CallRequest, ExternalReply, HostCall, HostKind, ScriptEvent, ScriptRun};
@@ -17,9 +18,9 @@ use orno_core::tool::{CallbackCall, CallbackHub, CallbackReply};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Number, Value, json};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, SemaphorePermit, TryAcquireError, mpsc, oneshot};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use super::{RunFlags, max_parallel_calls};
 
@@ -34,6 +35,7 @@ const CAPABILITIES: [&str; 1] = ["cancel"];
 const CANCEL_SETTLE_GRACE: Duration = Duration::from_secs(2);
 const INPUT_QUEUE_CAPACITY: usize = 32;
 const REPLY_BATCH: usize = 16;
+const STDOUT_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
 pub(super) struct Session {
     pub(super) run_id: String,
@@ -239,7 +241,7 @@ impl Session {
         STDOUT.enqueue(StdoutFrame {
             body: FrameBody::Json(json!({"type": "started"})),
             deadline: None,
-            receipt: FlushReceipt::Started,
+            receipt: FlushReceipt::None,
         })?;
         let (events, receiver) = mpsc::unbounded_channel();
         // If this task is aborted, `close` never runs here and runner teardown drops the
@@ -334,8 +336,8 @@ async fn next_request(
     reply_count: &mut usize,
 ) -> Result<Incoming, ScriptError> {
     let request = loop {
-        // Agent calls are budgeted and stdin holds 32 frames, but raw hosts can flood commands.
-        // Give inbound traffic a turn between reply batches and keep buffered terminal frames ahead of callbacks.
+        // Raw hosts can flood commands. Give inbound traffic a turn between reply batches,
+        // and keep reading input while the single bridge frame in stdout is blocked.
         if *reply_count == REPLY_BATCH {
             *reply_count = 0;
             match session.incoming.try_recv() {
@@ -344,16 +346,18 @@ async fn next_request(
                 Err(mpsc::error::TryRecvError::Empty) => {},
             }
         }
+        let writing = in_flight.writing.is_some();
         tokio::select! {
             biased;
             error = STDOUT.failed() => return Err(protocol_error(&error.into())),
-            Some(reply) = replies.recv() => {
-                in_flight.write_reply(reply, None).await?;
+            result = in_flight.wait_written(), if writing => { result?; }
+            Some(reply) = replies.recv(), if !writing => {
+                in_flight.queue_reply(reply, None)?;
                 *reply_count += 1;
             },
             request = session.incoming.recv() => break request.ok_or(ScriptError::Cancelled)?,
-            Some(call) = session.callback_calls.recv() => {
-                dispatch_callback(&session.callbacks, call).await?;
+            Some(call) = session.callback_calls.recv(), if !writing => {
+                in_flight.queue_callback(&session.callbacks, call)?;
                 *reply_count = 0;
             },
         }
@@ -407,6 +411,12 @@ struct InFlight {
     handles: HashMap<u32, (CancelHandle, String)>,
     /// Calls the host cancelled whose `reply` is not written yet.
     cancelled: BTreeSet<u32>,
+    writing: Option<BridgeWrite>,
+}
+
+struct BridgeWrite {
+    reply_id: Option<u32>,
+    flushed: oneshot::Receiver<io::Result<bool>>,
 }
 
 impl InFlight {
@@ -426,19 +436,55 @@ impl InFlight {
         tracing::debug!(sdk.call_id = id, "SDK agent call cancelled");
     }
 
-    async fn write_reply(
+    fn queue_reply(
         &mut self,
         reply: ExternalReply,
         deadline: Option<Instant>,
-    ) -> Result<bool, ScriptError> {
+    ) -> Result<(), ScriptError> {
         let id = reply.id;
-        let written = send(FrameBody::Reply(reply), deadline)
+        let flushed = enqueue_async(FrameBody::Reply(reply), deadline)
+            .map_err(|err| protocol_error(&err.into()))?;
+        self.writing = Some(BridgeWrite {
+            reply_id: Some(id),
+            flushed,
+        });
+        Ok(())
+    }
+
+    fn queue_callback(
+        &mut self,
+        hub: &Arc<CallbackHub>,
+        call: CallbackCall,
+    ) -> Result<(), ScriptError> {
+        let id = call.id;
+        if let Some(message) = callback_frame(hub, call) {
+            let flushed = enqueue_async(
+                FrameBody::Callback {
+                    id,
+                    hub: Arc::clone(hub),
+                    message,
+                },
+                None,
+            )
+            .map_err(|err| protocol_error(&err.into()))?;
+            self.writing = Some(BridgeWrite {
+                reply_id: None,
+                flushed,
+            });
+        }
+        Ok(())
+    }
+
+    async fn wait_written(&mut self) -> Result<bool, ScriptError> {
+        let write = self.writing.as_mut().expect("a bridge frame is pending");
+        let written = wait_for_flush(&mut write.flushed)
             .await
             .map_err(|err| protocol_error(&err))?;
-        if written {
+        if written && let Some(id) = write.reply_id {
             self.handles.remove(&id);
             self.cancelled.remove(&id);
         }
+        self.writing = None;
         Ok(written)
     }
 
@@ -477,33 +523,27 @@ impl InFlight {
         replies: &mut mpsc::UnboundedReceiver<ExternalReply>,
         deadline: Option<Instant>,
     ) -> Result<(), ScriptError> {
-        for _ in 0..replies.len() {
+        let queued = replies.len();
+        if self.writing.is_some() {
+            self.wait_written().await?;
+        }
+        for _ in 0..queued {
             let Ok(reply) = replies.try_recv() else { break };
-            if !self.write_reply(reply, deadline).await? {
+            self.queue_reply(reply, deadline)?;
+            if !self.wait_written().await? {
                 return Ok(());
             }
         }
         while !self.cancelled.is_empty()
             && let Some(reply) = replies.recv().await
         {
-            if !self.write_reply(reply, deadline).await? {
+            self.queue_reply(reply, deadline)?;
+            if !self.wait_written().await? {
                 break;
             }
         }
         Ok(())
     }
-}
-
-async fn dispatch_callback(hub: &CallbackHub, call: CallbackCall) -> Result<(), ScriptError> {
-    let id = call.id;
-    let Some(frame) = callback_frame(hub, call) else {
-        return Ok(());
-    };
-    send(FrameBody::Json(frame), None)
-        .await
-        .map_err(|err| protocol_error(&err))?;
-    hub.mark_sent(id);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -585,7 +625,7 @@ fn protocol_error(err: &anyhow::Error) -> ScriptError {
     ScriptError::Engine(err.to_string())
 }
 
-pub(super) fn send_finished(outcome: &ScriptRunOutcome) -> Result<()> {
+pub(super) async fn send_finished(outcome: &ScriptRunOutcome) -> Result<()> {
     let error = outcome.error.as_ref().map(ToString::to_string);
     let mut finished = json!({"type": "finished", "ok": outcome.ok});
     if let Some(output) = &outcome.output {
@@ -594,29 +634,61 @@ pub(super) fn send_finished(outcome: &ScriptRunOutcome) -> Result<()> {
     if let Some(error) = error {
         finished["error"] = Value::String(error);
     }
-    let failure = STDOUT.lock().failure.as_ref().map(StdoutFailure::as_io);
-    if let Some(error) = &failure {
-        finished["ok"] = json!(false);
-        finished["error"] = json!(error.to_string());
+    let deadline = *STDOUT.deadline.get().expect("SDK run deadline");
+    // A host that resumes within the run budget can still receive the whole stream.
+    let drain_deadline = deadline.max(Instant::now() + STDOUT_DRAIN_GRACE);
+    if let Ok(result) = timeout_at(drain_deadline, send(FrameBody::Json(finished), None)).await {
+        return result.map(drop);
     }
-    // The runner and bridge are done. Wait for the final frame and everything ahead of it.
-    flush_through_stdout(finished)?;
-    failure.map_or(Ok(()), |error| Err(error.into()))
+    let error = io::Error::new(
+        io::ErrorKind::TimedOut,
+        "SDK stdout did not drain before the shutdown deadline",
+    );
+    STDOUT.fail(&error);
+    Err(error.into())
+}
+
+pub(super) async fn drain_stdout() -> Result<()> {
+    timeout(STDOUT_DRAIN_GRACE, STDOUT.drained())
+        .await
+        .context("SDK stdout did not drain before the shutdown deadline")?
+        .context("writing the SDK output stream")
+}
+
+pub(super) fn set_output_deadline(deadline: Instant) {
+    assert!(
+        STDOUT.deadline.set(deadline).is_ok(),
+        "one SDK run per process"
+    );
 }
 
 async fn send(body: FrameBody, deadline: Option<Instant>) -> Result<bool> {
+    wait_for_flush(enqueue_async(body, deadline)?).await
+}
+
+fn enqueue_async(
+    body: FrameBody,
+    deadline: Option<Instant>,
+) -> io::Result<oneshot::Receiver<io::Result<bool>>> {
     let (reply, flushed) = oneshot::channel();
     STDOUT.enqueue(StdoutFrame {
         body,
         deadline,
         receipt: FlushReceipt::Async(reply),
     })?;
+    Ok(flushed)
+}
+
+async fn wait_for_flush(
+    flushed: impl Future<Output = Result<io::Result<bool>, oneshot::error::RecvError>>,
+) -> Result<bool> {
     flushed
         .await
         .context("SDK stdout writer stopped")?
         .context("writing an SDK run response")
 }
 
+#[cfg(test)]
 fn flush_through_stdout(message: Value) -> Result<()> {
     let (reply, flushed) = std::sync::mpsc::sync_channel(1);
     STDOUT.enqueue(StdoutFrame {
@@ -630,69 +702,58 @@ fn flush_through_stdout(message: Value) -> Result<()> {
         .context("writing an SDK run response")
 }
 
-pub(super) fn event_sink() -> StreamingSink {
-    StreamingSink::new(Box::new(EventWriter(EVENT_PREFIX.to_vec())))
+pub(super) fn event_sink() -> impl EventSink {
+    SdkEventSink(tokio::sync::Mutex::new(0))
 }
 
-const EVENT_PREFIX: &[u8] = br#"{"type":"event","event":"#;
+struct SdkEventSink(tokio::sync::Mutex<u64>);
 
-// StreamingSink sequences events under its own lock. Enqueue there to preserve that order.
-struct EventWriter(Vec<u8>);
-
-impl Write for EventWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.truncate(self.0.trim_ascii_end().len());
-        self.0.push(b'}');
-        STDOUT.enqueue(StdoutFrame {
-            body: FrameBody::Bytes(std::mem::replace(&mut self.0, EVENT_PREFIX.to_vec())),
-            deadline: None,
-            receipt: FlushReceipt::Event,
-        })
+#[async_trait]
+impl EventSink for SdkEventSink {
+    async fn record(&self, event: Event) {
+        // Keep sequence assignment and enqueue ordered across concurrent producers.
+        let mut seq = self.0.lock().await;
+        match STDOUT
+            .enqueue_event(EventEnvelope::new(*seq + 1, event))
+            .await
+        {
+            Ok(()) => *seq += 1,
+            Err(error) => tracing::debug!(%error, "SDK event publication stopped"),
+        }
     }
 }
 
-// Events must enqueue synchronously under StreamingSink's lock. Bridge traffic waits for
-// each flush, so it has at most one queued frame apart from the one-shot control frames.
+// The bridge has one outstanding frame. Reserve event capacity separately so control
+// frames can join the same FIFO without contending with event producers.
 const STDOUT_QUEUE_CAPACITY: usize = 256;
 static STDOUT: SdkStdout = SdkStdout {
     queue: Mutex::new(StdoutQueue {
         pending: VecDeque::new(),
-        draining: false,
+        started: false,
+        writing: false,
         failure: None,
     }),
+    ready: Condvar::new(),
+    space: Semaphore::const_new(STDOUT_QUEUE_CAPACITY),
+    deadline: OnceLock::new(),
     failed: Notify::const_new(),
+    drained: Notify::const_new(),
 };
 
 struct SdkStdout {
     queue: Mutex<StdoutQueue>,
+    ready: Condvar,
+    space: Semaphore,
+    deadline: OnceLock<Instant>,
     failed: Notify,
+    drained: Notify,
 }
 
 struct StdoutQueue {
     pending: VecDeque<StdoutFrame>,
-    draining: bool,
-    failure: Option<StdoutFailure>,
-}
-
-enum StdoutFailure {
-    QueueFull,
-    Write(io::Error),
-}
-
-impl StdoutFailure {
-    fn as_io(&self) -> io::Error {
-        match self {
-            Self::QueueFull => {
-                io::Error::new(io::ErrorKind::WouldBlock, "SDK stdout queue is full")
-            },
-            Self::Write(error) => io::Error::new(error.kind(), error.to_string()),
-        }
-    }
+    started: bool,
+    writing: bool,
+    failure: Option<io::Error>,
 }
 
 struct StdoutFrame {
@@ -702,9 +763,21 @@ struct StdoutFrame {
 }
 
 enum FrameBody {
-    Bytes(Vec<u8>),
+    Event(Box<EventEnvelope>),
     Json(Value),
     Reply(ExternalReply),
+    Callback {
+        id: u64,
+        hub: Arc<CallbackHub>,
+        message: Value,
+    },
+}
+
+#[derive(Serialize)]
+struct EventFrame<'a> {
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+    event: &'a EventEnvelope,
 }
 
 #[derive(Serialize)]
@@ -717,9 +790,10 @@ struct ReplyFrame<'a> {
 }
 
 enum FlushReceipt {
-    Event,
-    Started,
+    Event(SemaphorePermit<'static>),
+    None,
     Async(oneshot::Sender<io::Result<bool>>),
+    #[cfg(test)]
     Sync(std::sync::mpsc::SyncSender<io::Result<()>>),
 }
 
@@ -730,70 +804,125 @@ impl SdkStdout {
 
     fn enqueue(&'static self, frame: StdoutFrame) -> io::Result<()> {
         let mut queue = self.lock();
-        match (&queue.failure, &frame.receipt) {
-            // A final failure frame may still follow the intact prefix after overflow.
-            (Some(StdoutFailure::QueueFull), FlushReceipt::Sync(_)) | (None, _) => {},
-            (Some(failure), _) => return Err(failure.as_io()),
+        if let Some(error) = queue.failure.as_ref() {
+            return Err(copy_io_error(error));
         }
-        if matches!(frame.receipt, FlushReceipt::Event)
-            && queue.pending.len() >= STDOUT_QUEUE_CAPACITY
-        {
-            queue.failure = Some(StdoutFailure::QueueFull);
-            self.failed.notify_waiters();
-            return Err(StdoutFailure::QueueFull.as_io());
+        if !queue.started {
+            // A blocked pipe must not keep Tokio alive after the SDK drain deadline.
+            thread::Builder::new()
+                .name("orno-sdk-stdout".to_string())
+                .spawn(|| self.write_frames())?;
+            queue.started = true;
         }
         queue.pending.push_back(frame);
-        if !queue.draining {
-            queue.draining = true;
-            tokio::task::spawn_blocking(|| self.drain());
-        }
+        self.ready.notify_one();
         Ok(())
+    }
+
+    async fn enqueue_event(&'static self, event: EventEnvelope) -> io::Result<()> {
+        let permit = match self.space.try_acquire() {
+            Ok(permit) => permit,
+            Err(TryAcquireError::Closed) => return Err(self.failed().await),
+            Err(TryAcquireError::NoPermits) => {
+                // A runner awaiting an event may not be polling its own deadline.
+                tracing::debug!("SDK event publication is waiting for stdout");
+                let deadline = *self.deadline.get().expect("SDK run deadline");
+                match timeout_at(deadline, self.space.acquire()).await {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => return Err(self.failed().await),
+                    Err(_) => {
+                        let error = io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "SDK stdout remained backpressured at the run's wall_clock deadline",
+                        );
+                        self.fail(&error);
+                        return Err(error);
+                    },
+                }
+            },
+        };
+        self.enqueue(StdoutFrame {
+            body: FrameBody::Event(Box::new(event)),
+            deadline: None,
+            receipt: FlushReceipt::Event(permit),
+        })
+    }
+
+    fn fail(&self, error: &io::Error) {
+        let mut queue = self.lock();
+        if queue.failure.is_none() {
+            queue.failure = Some(copy_io_error(error));
+            self.space.close();
+            self.failed.notify_waiters();
+            self.drained.notify_waiters();
+        }
     }
 
     async fn failed(&self) -> io::Error {
         loop {
             let notified = self.failed.notified();
-            if let Some(failure) = &self.lock().failure {
-                return failure.as_io();
+            if let Some(error) = self.lock().failure.as_ref() {
+                return copy_io_error(error);
             }
             notified.await;
         }
     }
 
-    fn drain(&self) {
+    async fn drained(&self) -> io::Result<()> {
+        loop {
+            let notified = self.drained.notified();
+            {
+                let queue = self.lock();
+                if let Some(error) = queue.failure.as_ref() {
+                    return Err(copy_io_error(error));
+                }
+                if !queue.writing && queue.pending.is_empty() {
+                    return Ok(());
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn write_frames(&self) {
         loop {
             let (frame, error) = {
                 let mut queue = self.lock();
-                let Some(frame) = queue.pending.pop_front() else {
-                    queue.draining = false;
-                    return;
+                let frame = loop {
+                    if let Some(frame) = queue.pending.pop_front() {
+                        break frame;
+                    }
+                    queue = self
+                        .ready
+                        .wait(queue)
+                        .unwrap_or_else(PoisonError::into_inner);
                 };
-                let error = match &queue.failure {
-                    Some(failure @ StdoutFailure::Write(_)) => Some(failure.as_io()),
-                    _ => None,
-                };
+                queue.writing = true;
+                let error = queue.failure.as_ref().map(copy_io_error);
                 (frame, error)
             };
-            let result = if let Some(error) = error {
-                Err(error)
-            } else {
-                let result = frame.write();
-                if let Err(error) = &result {
-                    self.lock().failure = Some(StdoutFailure::Write(io::Error::new(
-                        error.kind(),
-                        error.to_string(),
-                    )));
-                    self.failed.notify_waiters();
-                }
-                result
-            };
+            let result = error.map_or_else(|| frame.write(), Err);
+            if let Err(error) = &result {
+                self.fail(error);
+            }
             match frame.receipt {
                 FlushReceipt::Async(reply) => drop(reply.send(result)),
+                #[cfg(test)]
                 FlushReceipt::Sync(reply) => drop(reply.send(result.map(drop))),
-                FlushReceipt::Event | FlushReceipt::Started => {},
+                FlushReceipt::Event(permit) => drop(permit),
+                FlushReceipt::None => {},
+            }
+            let mut queue = self.lock();
+            queue.writing = false;
+            if queue.pending.is_empty() {
+                self.drained.notify_waiters();
             }
         }
     }
+}
+
+fn copy_io_error(error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), error.to_string())
 }
 
 impl StdoutFrame {
@@ -807,29 +936,34 @@ impl StdoutFrame {
         if expired() {
             return Ok(false);
         }
-        let encoded;
         let bytes = match &self.body {
-            FrameBody::Bytes(bytes) => bytes,
-            FrameBody::Json(message) => {
-                encoded = serde_json::to_vec(message)?;
-                &encoded
+            FrameBody::Event(event) => serde_json::to_vec(&EventFrame {
+                frame_type: "event",
+                event,
+            }),
+            FrameBody::Json(message) | FrameBody::Callback { message, .. } => {
+                serde_json::to_vec(message)
             },
-            FrameBody::Reply(reply) => {
-                encoded = serde_json::to_vec(&ReplyFrame {
-                    frame_type: "reply",
-                    id: reply.id,
-                    ok: reply.ok,
-                    value: &reply.value,
-                })?;
-                &encoded
-            },
-        };
+            FrameBody::Reply(reply) => serde_json::to_vec(&ReplyFrame {
+                frame_type: "reply",
+                id: reply.id,
+                ok: reply.ok,
+                value: &reply.value,
+            }),
+        }?;
         let mut stdout = io::stdout().lock();
         if expired() {
             return Ok(false);
         }
+        if let FrameBody::Callback { id, hub, .. } = &self.body {
+            // Claim dispatch at the write boundary so cutoff can still remove queued callbacks.
+            hub.mark_sent(*id);
+            if !hub.is_pending(*id) {
+                return Ok(false);
+            }
+        }
         // The deadline only skips unstarted frames. Write any started frame to completion.
-        stdout.write_all(bytes)?;
+        stdout.write_all(&bytes)?;
         stdout.write_all(b"\n")?;
         stdout.flush()?;
         Ok(true)
@@ -859,7 +993,8 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::{
-        CANCEL_SETTLE_GRACE, InFlight, Incoming, Session, bridge, callback_frame, write_callback,
+        CANCEL_SETTLE_GRACE, InFlight, Incoming, STDOUT, Session, bridge, callback_frame,
+        write_callback,
     };
 
     type Invoke<'a> = Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>;
@@ -1272,7 +1407,17 @@ mod tests {
                 commands.push(command);
             }
         }
-        // Enqueue all replies before polling the bridge with the inbound cancel ready.
+        // Establish reply traffic before racing the remaining backlog with the inbound cancel.
+        let mut commands = commands.into_iter();
+        commands
+            .next()
+            .expect("first command")
+            .resolve(&json!("done"));
+        assert!(poll_once(&mut bridge).await.is_pending());
+        tokio::time::timeout(STEP_BOUND, STDOUT.drained())
+            .await
+            .expect("the first reply flushes before the cancel")
+            .expect("the first reply reaches stdout");
         for command in commands {
             command.resolve(&json!("done"));
         }

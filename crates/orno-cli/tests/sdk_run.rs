@@ -1522,6 +1522,10 @@ struct HeldProvider {
 impl HeldProvider {
     /// If present, writes a first response immediately, then gates the next response.
     fn start(first: Option<Value>, held: Value) -> Self {
+        Self::sequence(first, held, Vec::new())
+    }
+
+    fn sequence(first: Option<Value>, held: Value, rest: Vec<Value>) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind held provider");
         listener
             .set_nonblocking(true)
@@ -1540,7 +1544,7 @@ impl HeldProvider {
                 socket
                     .set_nonblocking(false)
                     .expect("read the first request");
-                answer(socket, &first);
+                answer(socket, &first).expect("answer the first request");
             }
             let Some(socket) = Self::accept(&listener, &released) else {
                 return false;
@@ -1553,7 +1557,27 @@ impl HeldProvider {
             {
                 return false;
             }
-            answer(socket, &held);
+            answer(socket, &held).expect("answer the held request");
+            for response in rest {
+                let Some(socket) = Self::accept(&listener, &released) else {
+                    return false;
+                };
+                socket
+                    .set_nonblocking(false)
+                    .expect("read the next request");
+                if let Err(error) = answer(socket, &response) {
+                    assert!(
+                        matches!(
+                            error.kind(),
+                            std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::UnexpectedEof
+                        ),
+                        "answer the next request: {error}"
+                    );
+                    return false;
+                }
+            }
             true
         });
         Self {
@@ -1628,15 +1652,13 @@ impl Drop for HeldProvider {
 }
 
 /// Reads one HTTP request from `socket` and answers it with `body`.
-fn answer(mut socket: std::net::TcpStream, body: &Value) {
-    socket
-        .set_read_timeout(Some(FRAME_WAIT))
-        .expect("provider read bound");
+fn answer(mut socket: std::net::TcpStream, body: &Value) -> std::io::Result<()> {
+    socket.set_read_timeout(Some(FRAME_WAIT))?;
     let mut reader = BufReader::new(&mut socket);
     let mut length = 0;
     loop {
         let mut header = String::new();
-        if reader.read_line(&mut header).expect("provider request") == 0 || header == "\r\n" {
+        if reader.read_line(&mut header)? == 0 || header == "\r\n" {
             break;
         }
         if let Some((name, value)) = header.split_once(':')
@@ -1646,16 +1668,13 @@ fn answer(mut socket: std::net::TcpStream, body: &Value) {
         }
     }
     let mut request = vec![0; length];
-    reader
-        .read_exact(&mut request)
-        .expect("provider request body");
+    reader.read_exact(&mut request)?;
     let body = body.to_string();
     write!(
         socket,
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
-    .expect("provider response");
 }
 
 /// `helper` calls `callback.lookup` through `url` in its only turn.
@@ -1709,11 +1728,14 @@ impl Cutoff {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CutoffLog {
+    CancelAccepted,
+    CancelWithoutAgent,
     DispatchClosed,
     ReplyHeld,
     CallbackRefused,
     GraceExpired(OffsetDateTime),
     HubClosed,
+    StdoutSaturated,
 }
 
 /// Reads the real worker's cutoff and callback refusal diagnostics over stderr.
@@ -1729,7 +1751,7 @@ fn dispatch_watching_worker(
     if let Some(worker_threads) = worker_threads {
         command.env("TOKIO_WORKER_THREADS", worker_threads.to_string());
     }
-    let mut child = command
+    let child = command
         .env_remove("OPENAI_API_KEY")
         .env(
             "RUST_LOG",
@@ -1739,12 +1761,30 @@ fn dispatch_watching_worker(
         .stderr(Stdio::piped())
         .spawn()
         .expect("launch Orno");
+    watch_cutoff_logs(child)
+}
+
+fn watch_cutoff_logs(
+    mut child: Child,
+) -> (
+    Child,
+    std::sync::mpsc::Receiver<CutoffLog>,
+    std::thread::JoinHandle<String>,
+) {
     let stderr = BufReader::new(child.stderr.take().expect("SDK stderr"));
     let (observed, logs) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         let mut text = String::new();
         for line in stderr.lines().map_while(Result::ok) {
-            let log = if line.contains(r#""message":"callback dispatch closed""#) {
+            let log = if line.contains(r#""message":"SDK agent call cancelled""#)
+                && line.contains(r#""sdk.call_id":2"#)
+            {
+                Some(CutoffLog::CancelAccepted)
+            } else if line.contains(r#""message":"ignoring a cancel for no in-flight agent call""#)
+                && line.contains(r#""sdk.call_id":99"#)
+            {
+                Some(CutoffLog::CancelWithoutAgent)
+            } else if line.contains(r#""message":"callback dispatch closed""#) {
                 Some(CutoffLog::DispatchClosed)
             } else if line.contains(r#""message":"SDK fixture holds reply""#) {
                 Some(CutoffLog::ReplyHeld)
@@ -1761,6 +1801,10 @@ fn dispatch_watching_worker(
                 && line.contains(r#""tool.name":"callback.lookup""#)
             {
                 Some(CutoffLog::CallbackRefused)
+            } else if line.contains("SDK stdout queue is full")
+                || line.contains("SDK event publication is waiting for stdout")
+            {
+                Some(CutoffLog::StdoutSaturated)
             } else {
                 None
             };
@@ -1779,7 +1823,7 @@ fn wait_for_closed_dispatch_and_held_reply(
     logs: &std::sync::mpsc::Receiver<CutoffLog>,
     child: &mut Child,
 ) {
-    let expected = match logs.recv_timeout(FRAME_WAIT) {
+    let expected = match next_dispatch_log(logs) {
         Ok(CutoffLog::DispatchClosed) => CutoffLog::ReplyHeld,
         Ok(CutoffLog::ReplyHeld) => CutoffLog::DispatchClosed,
         observed => stop_worker(
@@ -1792,12 +1836,24 @@ fn wait_for_closed_dispatch_and_held_reply(
     expect_cutoff_log(logs, expected, child);
 }
 
+fn next_dispatch_log(
+    logs: &std::sync::mpsc::Receiver<CutoffLog>,
+) -> Result<CutoffLog, std::sync::mpsc::RecvTimeoutError> {
+    let deadline = Instant::now() + FRAME_WAIT;
+    loop {
+        let log = logs.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        if log != CutoffLog::CancelAccepted {
+            return Ok(log);
+        }
+    }
+}
+
 fn expect_cutoff_log(
     logs: &std::sync::mpsc::Receiver<CutoffLog>,
     expected: CutoffLog,
     child: &mut Child,
 ) {
-    match logs.recv_timeout(FRAME_WAIT) {
+    match next_dispatch_log(logs) {
         Ok(observed) if observed == expected => {},
         observed if expected == CutoffLog::ReplyHeld => stop_worker(
             child,
@@ -1880,13 +1936,17 @@ fn start_cutoff_agent(stdin: &mut ChildStdin, timeout_secs: Option<u64>) {
 
 fn send_cutoff_terminal(mut stdin: ChildStdin, terminal: &Value) {
     // Call 1 holds the only slot, so call 2 is still queued when its cancel arrives.
-    let slow = json!({"type": "call", "id": 2, "kind": "agent", "name": "slow",
-        "payload": {"prompt": "queued"}});
-    let batch = format!("{slow}\n{}\n{terminal}\n", cancel_frame(2));
+    let batch = format!("{}{terminal}\n", cutoff_cancel_batch());
     stdin
         .write_all(batch.as_bytes())
         .and_then(|()| stdin.flush())
         .expect("send call, cancel and terminal frame in one write");
+}
+
+fn cutoff_cancel_batch() -> String {
+    let slow = json!({"type": "call", "id": 2, "kind": "agent", "name": "slow",
+        "payload": {"prompt": "queued"}});
+    format!("{slow}\n{}\n", cancel_frame(2))
 }
 
 /// Holds `helper#1` in its provider request, then writes queued call 2 to `slow`, its
@@ -2107,42 +2167,236 @@ const PAYLOAD_BYTES: usize = 1024 * 1024;
 const PAYLOAD_GATE: &str = "ORNO_TEST_SDK_STDOUT_PAYLOAD_GATE";
 const GRACE_EARLIEST_EXPIRY: Duration = Duration::from_millis(1850);
 const GRACE_LATEST_EXPIRY: Duration = Duration::from_millis(2750);
+const BURST_TOOL_TURNS: u64 = 70;
+
+#[test]
+fn cancel_worker_delivers_every_event_after_stdout_pressure() {
+    if let Ok(address) = std::env::var(PAYLOAD_GATE) {
+        write_gated_command_payload(address);
+        return;
+    }
+    let (paused, provider) = start_stdout_burst(30);
+    let BurstSdk {
+        mut child,
+        mut stdin,
+        frames,
+        logs: _,
+        stderr,
+        resume_reading,
+    } = paused;
+    resume_reading.send(()).expect("resume stdout");
+    let until = Instant::now() + FRAME_WAIT;
+    let mut raw = Vec::new();
+    loop {
+        let frame = frames
+            .0
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|error| {
+                stop_worker(&mut child, format_args!("agent did not reply: {error}"))
+            });
+        if frame["type"] == "finished" {
+            stop_worker(
+                &mut child,
+                format_args!("run finished before the agent reply: {frame}"),
+            );
+        }
+        let agent_replied = frame["type"] == "reply" && frame["id"] == 1;
+        raw.push(frame);
+        if agent_replied {
+            assert_eq!(raw.last().expect("agent reply")["ok"], true);
+            break;
+        }
+    }
+    send(&mut stdin, &finish_frame());
+    raw.extend(
+        frames
+            .rest(Instant::now() + FRAME_WAIT)
+            .unwrap_or_else(|error| stop_worker(&mut child, error)),
+    );
+    let status = wait_for_worker(&mut child, Instant::now() + FRAME_WAIT);
+    let stderr = stderr.join().expect("stderr reader");
+    assert!(status.success(), "{stderr}");
+    assert!(provider.finish());
+    assert_burst_events(&raw, BURST_TOOL_TURNS);
+}
+
+#[test]
+fn cancel_worker_deadline_ends_a_saturated_stdout_with_no_reader() {
+    if let Ok(address) = std::env::var(PAYLOAD_GATE) {
+        write_gated_command_payload(address);
+        return;
+    }
+    let (mut paused, _provider) = start_stdout_burst(3);
+    send(&mut paused.stdin, &cancel_frame(99));
+    expect_cutoff_log(
+        &paused.logs,
+        CutoffLog::CancelWithoutAgent,
+        &mut paused.child,
+    );
+    let status = wait_for_worker(&mut paused.child, Instant::now() + FRAME_WAIT);
+    let stderr = paused.stderr.join().expect("stderr reader");
+    assert!(!status.success(), "{stderr}");
+    assert!(
+        stderr.contains("SDK stdout remained backpressured at the run's wall_clock deadline"),
+        "{stderr}"
+    );
+}
+
+struct BurstSdk {
+    child: Child,
+    stdin: ChildStdin,
+    frames: Frames,
+    logs: std::sync::mpsc::Receiver<CutoffLog>,
+    stderr: std::thread::JoinHandle<String>,
+    resume_reading: std::sync::mpsc::Sender<()>,
+}
+
+fn start_stdout_burst(timeout_secs: u64) -> (BurstSdk, HeldProvider) {
+    let state_response = |turn: u64| {
+        let mut response = provider_tool("SetState", &json!({"key": "turn", "value": turn}));
+        response["choices"][0]["message"]["tool_calls"][0]["id"] = json!(format!("state{turn}"));
+        response
+    };
+    let mut responses: Vec<_> = (1..BURST_TOOL_TURNS).map(state_response).collect();
+    responses.push(json!({
+        "id": "last", "object": "chat.completion", "model": "m",
+        "choices": [{"index": 0, "finish_reason": "stop", "message": {
+            "role": "assistant", "content": "done"
+        }}],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
+    }));
+    let provider = HeldProvider::sequence(None, state_response(0), responses);
+    let command_gate = std::net::TcpListener::bind("127.0.0.1:0").expect("bind command gate");
+    command_gate
+        .set_nonblocking(true)
+        .expect("bound command gate");
+    let mut plan = cutoff_plan(&provider.url, false);
+    plan["budget"]["timeout_secs"] = json!(timeout_secs);
+    let helper = &mut plan["agents"]["helper"];
+    helper["allowed_tools"] = json!(["SetState"]);
+    helper["policy"]["max_iterations"] = json!(BURST_TOOL_TURNS + 1);
+    helper["policy"]["max_tool_calls"] = json!(BURST_TOOL_TURNS);
+    helper["policy"]["allow_context_writes"] = json!(true);
+    add_payload_command(&mut plan, &command_gate);
+    let child = sdk_command()
+        .env("TOKIO_WORKER_THREADS", "1")
+        .env("RUST_LOG", "warn,orno::commands::run::sdk=debug")
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("launch Orno");
+    let (mut child, logs, stderr) = watch_cutoff_logs(child);
+    let mut stdin = child.stdin.take().expect("SDK stdin");
+    let (frames, payload_started, resume_reading) = pause_at_payload_reply(&mut child);
+    let before = start_cutoff_worker(&mut child, &mut stdin, &frames, || {
+        start_frame(&plan, &json!({}))
+    });
+    assert!(before.is_empty(), "{before:?}");
+    start_cutoff_agent(&mut stdin, None);
+    send(
+        &mut stdin,
+        &json!({"type": "call", "id": 3, "kind": "cmd", "name": "payload", "payload": {}}),
+    );
+    let command = wait_for_payload_command(&provider, &command_gate, &mut child);
+    start_payload_reply(&command, &payload_started, &mut child);
+    provider.release();
+    expect_cutoff_log(&logs, CutoffLog::StdoutSaturated, &mut child);
+    (
+        BurstSdk {
+            child,
+            stdin,
+            frames,
+            logs,
+            stderr,
+            resume_reading,
+        },
+        provider,
+    )
+}
+
+fn assert_burst_events(raw: &[Value], turns: u64) {
+    let events: Vec<_> = raw
+        .iter()
+        .filter(|frame| frame["type"] == "event")
+        .collect();
+    assert_eq!(events.len() as u64, 4 * turns + 9);
+    assert_eq!(events[0]["event"]["event"]["type"], "run_started");
+    for (index, frame) in events.iter().enumerate() {
+        assert_eq!(frame["event"]["seq"], (index + 1) as u64);
+    }
+    let agent: Vec<_> = events
+        .iter()
+        .map(|frame| &frame["event"]["event"])
+        .filter(|event| event["node_id"] == "helper#1")
+        .map(|event| event["type"].as_str().expect("event type"))
+        .collect();
+    let mut expected = vec!["node_started"];
+    for _ in 0..turns {
+        expected.extend([
+            "agent_iteration_started",
+            "llm_request_started",
+            "llm_response_received",
+            "tool_call_recorded",
+        ]);
+    }
+    expected.extend([
+        "agent_iteration_started",
+        "llm_request_started",
+        "llm_response_received",
+        "node_finished",
+    ]);
+    assert_eq!(agent, expected);
+    let (final_frame, preceding) = raw.split_last().expect("final frame");
+    assert_eq!(final_frame["type"], "finished");
+    assert_eq!(final_frame["ok"], true);
+    let run_finished: Vec<_> = preceding
+        .iter()
+        .filter(|frame| frame["event"]["event"]["type"] == "run_finished")
+        .collect();
+    assert_eq!(run_finished, vec![preceding.last().expect("last event")]);
+    assert_eq!(run_finished[0]["event"]["event"]["ok"], true);
+}
 
 #[test]
 fn cancel_grace_expires_with_stdout_paused_on_finish() {
-    assert_cancel_grace_with_paused_stdout(&finish_frame(), true);
+    assert_cancel_grace_with_paused_stdout(&finish_frame(), true, false);
 }
 
 #[test]
 fn cancel_grace_expires_with_stdout_paused_on_fail() {
-    assert_cancel_grace_with_paused_stdout(&fail_frame(), false);
+    assert_cancel_grace_with_paused_stdout(&fail_frame(), false, false);
 }
 
-fn assert_cancel_grace_with_paused_stdout(terminal: &Value, ok: bool) {
+#[test]
+fn cancel_grace_starts_with_stdout_already_blocked_on_finish() {
+    assert_cancel_grace_with_paused_stdout(&finish_frame(), true, true);
+}
+
+#[test]
+fn cancel_grace_starts_with_stdout_already_blocked_on_fail() {
+    assert_cancel_grace_with_paused_stdout(&fail_frame(), false, true);
+}
+
+fn assert_cancel_grace_with_paused_stdout(terminal: &Value, ok: bool, block_before_terminal: bool) {
     if let Ok(address) = std::env::var(PAYLOAD_GATE) {
         write_gated_command_payload(address);
         return;
     }
 
+    let (mut paused, stdin) = start_paused_sdk();
+    let terminal_sent = paused.send_terminal(stdin, terminal, block_before_terminal);
     let PausedSdk {
         mut child,
         logs,
         stderr,
-        stdin,
         frames,
         provider,
         gate,
-        command,
-        payload_started,
         resume_reading,
-    } = start_paused_sdk();
-    let terminal_sent = Instant::now();
-    send_cutoff_terminal(stdin, terminal);
-    wait_for_closed_dispatch_and_held_reply(&logs, &mut child);
+        ..
+    } = paused;
     let (mut held, _) = gate.accept().unwrap_or_else(|error| {
         stop_worker(&mut child, format_args!("accept reply relay: {error}"))
     });
-    start_payload_reply(&command, &payload_started, &mut child);
     provider.release();
 
     // Keep stdout paused while the released sibling starts emitting events.
@@ -2174,7 +2428,6 @@ struct PausedSdk {
     child: Child,
     logs: std::sync::mpsc::Receiver<CutoffLog>,
     stderr: std::thread::JoinHandle<String>,
-    stdin: ChildStdin,
     frames: Frames,
     provider: HeldProvider,
     gate: std::net::TcpListener,
@@ -2183,7 +2436,51 @@ struct PausedSdk {
     resume_reading: std::sync::mpsc::Sender<()>,
 }
 
-fn start_paused_sdk() -> PausedSdk {
+impl PausedSdk {
+    fn send_terminal(
+        &mut self,
+        mut stdin: ChildStdin,
+        terminal: &Value,
+        block_before_terminal: bool,
+    ) -> Instant {
+        if !block_before_terminal {
+            let sent = Instant::now();
+            send_cutoff_terminal(stdin, terminal);
+            wait_for_closed_dispatch_and_held_reply(&self.logs, &mut self.child);
+            start_payload_reply(&self.command, &self.payload_started, &mut self.child);
+            return sent;
+        }
+
+        stdin
+            .write_all(cutoff_cancel_batch().as_bytes())
+            .and_then(|()| stdin.flush())
+            .expect("send call and cancel");
+        match self.logs.recv_timeout(FRAME_WAIT) {
+            Ok(CutoffLog::CancelAccepted) => {},
+            observed => stop_worker(
+                &mut self.child,
+                format_args!("cancel was not accepted: {observed:?}"),
+            ),
+        }
+        expect_cutoff_log(&self.logs, CutoffLog::ReplyHeld, &mut self.child);
+        start_payload_reply(&self.command, &self.payload_started, &mut self.child);
+        let sent = Instant::now();
+        send(&mut stdin, terminal);
+        drop(stdin);
+        match self.logs.recv_timeout(GRACE_EARLIEST_EXPIRY) {
+            Ok(CutoffLog::DispatchClosed) => {},
+            observed => stop_worker(
+                &mut self.child,
+                format_args!(
+                    "callback dispatch did not close while stdout was blocked: {observed:?}"
+                ),
+            ),
+        }
+        sent
+    }
+}
+
+fn start_paused_sdk() -> (PausedSdk, ChildStdin) {
     let lookup = provider_tool("callback_lookup", &json!({"q": "ada"}));
     let provider = HeldProvider::start(None, lookup.clone());
     let unanswered = HeldProvider::start(None, lookup);
@@ -2198,12 +2495,7 @@ fn start_paused_sdk() -> PausedSdk {
     let plan = paused_stdout_plan(&provider, &unanswered, &command_gate);
     let (mut child, logs, stderr) = dispatch_watching_worker(port, Some(1));
     let mut stdin = child.stdin.take().expect("SDK stdin");
-    let (started, payload_started) = std::sync::mpsc::channel();
-    let (resume_reading, resume) = std::sync::mpsc::channel();
-    let frames = Frames::read_with_pause(
-        BufReader::new(child.stdout.take().expect("SDK stdout")),
-        Some(ReplyPause { started, resume }),
-    );
+    let (frames, payload_started, resume_reading) = pause_at_payload_reply(&mut child);
     let mut timeline = Vec::new();
     let ready = frames
         .next_past_events_until(&mut timeline, Instant::now() + FRAME_WAIT)
@@ -2223,18 +2515,36 @@ fn start_paused_sdk() -> PausedSdk {
         &json!({"type": "call", "id": 3, "kind": "cmd", "name": "payload", "payload": {}}),
     );
     let command = wait_for_payload_command(&provider, &command_gate, &mut child);
-    PausedSdk {
-        child,
-        logs,
-        stderr,
+    (
+        PausedSdk {
+            child,
+            logs,
+            stderr,
+            frames,
+            provider,
+            gate,
+            command,
+            payload_started,
+            resume_reading,
+        },
         stdin,
-        frames,
-        provider,
-        gate,
-        command,
-        payload_started,
-        resume_reading,
-    }
+    )
+}
+
+fn pause_at_payload_reply(
+    child: &mut Child,
+) -> (
+    Frames,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (started, payload_started) = std::sync::mpsc::channel();
+    let (resume_reading, resume) = std::sync::mpsc::channel();
+    let frames = Frames::read_with_pause(
+        BufReader::new(child.stdout.take().expect("SDK stdout")),
+        Some(ReplyPause { started, resume }),
+    );
+    (frames, payload_started, resume_reading)
 }
 
 fn paused_stdout_plan(
@@ -2246,13 +2556,17 @@ fn paused_stdout_plan(
     plan["agents"]["waiting"] = plan["agents"]["helper"].clone();
     plan["agents"]["waiting"]["base_url"] = json!(unanswered.url);
     plan["budget"]["max_agent_calls"] = json!(3);
+    add_payload_command(&mut plan, command_gate);
+    plan
+}
+
+fn add_payload_command(plan: &mut Value, command_gate: &std::net::TcpListener) {
     let test = std::thread::current();
     let test_name = test.name().expect("test name");
     plan["commands"]["payload"] = json!({
         "argv": [std::env::current_exe().expect("test binary"), "--exact", test_name, "--nocapture"],
         "env": { PAYLOAD_GATE: command_gate.local_addr().expect("command gate address").to_string() }
     });
-    plan
 }
 
 fn wait_for_payload_command(
@@ -2384,6 +2698,14 @@ fn assert_paused_stdout_frames(raw: &[Value], ok: bool) -> OffsetDateTime {
     let final_frame = raw.last().expect("final frame");
     assert_eq!(final_frame["type"], "finished");
     assert_eq!(final_frame["ok"], ok);
+    if !ok {
+        assert!(
+            final_frame["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("controlled failure")),
+            "{final_frame}"
+        );
+    }
     let mut sequences = raw
         .iter()
         .filter(|frame| frame["type"] == "event")
