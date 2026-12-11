@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde_json::{Map, Value};
 use tracing::{debug, info, instrument, warn};
 
-use crate::agent::cancel::unless_cancelled;
+use crate::agent::cancel::{answer_unless_cancelled, unless_cancelled};
 use crate::agent::output_schema::{
     OutputContract, OutputSchema, RESPOND_TOOL, Verdict, final_turn_notice, invalid_args_feedback,
     missing_respond_feedback, reserved_turn_feedback,
@@ -127,7 +127,8 @@ fn hook_outcome(
             node.id = %st.node_id,
             agent.depth = st.req.depth,
             hook.name = hook,
-            hook.reason = %abort.reason,
+            // Host-supplied text, unredacted: only its size reaches the logs.
+            hook.reason_len = abort.reason.len(),
             "embedder hook aborted the agent run",
         );
         AgentError::HookAborted {
@@ -135,6 +136,18 @@ fn hook_outcome(
             reason: abort.reason,
         }
     })
+}
+
+/// Awaits a hook answer; a cancel already set or arriving while it is pending ends the call.
+async fn await_hook(
+    st: &RunState<'_>,
+    hook: &'static str,
+    answer: impl Future<Output = Result<(), HookAbort>>,
+) -> Result<(), AgentError> {
+    let Some(outcome) = answer_unless_cancelled(st.req.cancel.as_ref(), answer).await else {
+        return Err(st.cancelled());
+    };
+    hook_outcome(st, hook, outcome)
 }
 
 /// A subagent's hook abort ends this loop too, keeping the child's hook and reason.
@@ -558,6 +571,7 @@ impl LoopAgent {
     ) -> Result<Option<Value>, AgentError> {
         let last = tool_calls.len().saturating_sub(1);
         for (index, tool_call) in tool_calls.iter().enumerate() {
+            st.check_cancel()?;
             let (call, result, answer) = match self.dispatch_tool(st, tool_call).await? {
                 Dispatched::Responded(answer) => {
                     let mut call = tool_call.clone();
@@ -577,7 +591,9 @@ impl LoopAgent {
                     (call, result, None)
                 },
             };
-            let hooked = self.hook_after_result(st, &call, &result).await;
+            let hooked = self
+                .hook_after_result(st, &call, &result, answer.is_some())
+                .await;
             // Kept on abort too: the call already ran, so its result is not interrupted.
             batch.push(call, result);
             hooked?;
@@ -593,11 +609,10 @@ impl LoopAgent {
         st: &RunState<'_>,
         kind: RequestKind,
     ) -> Result<(), AgentError> {
-        let outcome = self
-            .hooks
-            .before_llm_call(&st.hook_context(), kind.call_kind())
-            .await;
-        hook_outcome(st, "before_llm_call", outcome)
+        let ctx = st.hook_context();
+        let answer = self.hooks.before_llm_call(&ctx, kind.call_kind());
+        await_hook(st, "before_llm_call", answer).await?;
+        st.check_cancel()
     }
 
     async fn hook_before_dispatch(
@@ -605,21 +620,28 @@ impl LoopAgent {
         st: &RunState<'_>,
         turn: &AssistantTurn<'_>,
     ) -> Result<(), AgentError> {
-        let outcome = self.hooks.before_dispatch(&st.hook_context(), turn).await;
-        hook_outcome(st, "before_dispatch", outcome)
+        let ctx = st.hook_context();
+        let answer = self.hooks.before_dispatch(&ctx, turn);
+        await_hook(st, "before_dispatch", answer).await?;
+        st.check_cancel()
     }
 
+    /// `responded` marks the result of an accepted `Respond`: its answer already
+    /// exists, so a cancel set once the hook allowed no longer fails the call.
     async fn hook_after_result(
         &self,
         st: &RunState<'_>,
         call: &OrnoChatToolCall,
         result: &OrnoChatMessage,
+        responded: bool,
     ) -> Result<(), AgentError> {
-        let outcome = self
-            .hooks
-            .after_result(&st.hook_context(), call, result)
-            .await;
-        hook_outcome(st, "after_result", outcome)
+        let ctx = st.hook_context();
+        let answer = self.hooks.after_result(&ctx, call, result);
+        await_hook(st, "after_result", answer).await?;
+        if responded {
+            return Ok(());
+        }
+        st.check_cancel()
     }
 
     /// Completion cap for the next call: what is left on the tightest limit
