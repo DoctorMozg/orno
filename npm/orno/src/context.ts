@@ -14,10 +14,20 @@ type Calls<Names extends string, Call> = Readonly<Record<
   Names, string extends Names ? Call | undefined : Call
 >>;
 
-/** Agent call options of the SDK: the pipeline's options plus a per-call abort signal. */
+/** A piece of an agent call's redacted model text, delivered while the model is still answering. */
+export interface StreamDelta {
+  readonly kind: "text";
+  readonly text: string;
+  /** The call's node id, `<agent>#<n>`. */
+  readonly nodeId: string;
+}
+
+/** Agent call options of the SDK: the pipeline's options plus a per-call abort signal and delta handler. */
 export interface SdkAgentCallOptions extends AgentCallOptions {
   /** Aborting it cancels this call in the worker; the call rejects with an `OrnoError` of kind `cancelled`. */
   signal?: RunSignal;
+  /** Called synchronously for each text delta of this call; an `async` function is rejected. */
+  onDelta?: (delta: StreamDelta) => void;
 }
 
 export interface PlanContext {
@@ -35,6 +45,25 @@ export type RunContext<P extends PlanSpec = PlanSpec> = PlanContext & {
 /** Per-call controls that stay on the host and never enter the call frame. */
 export interface CallControls {
   signal?: RunSignal;
+  onDelta?: (delta: StreamDelta) => void;
+}
+
+function checkDeltaHandler(onDelta: unknown): asserts onDelta is (delta: StreamDelta) => void {
+  if (typeof onDelta !== "function") throw new TypeError(`onDelta must be a function, got ${typeof onDelta}`);
+  // Deltas are delivered inline from the read loop, which cannot await them.
+  if (Object.prototype.toString.call(onDelta) === "[object AsyncFunction]") {
+    throw new TypeError("onDelta must be a synchronous function, not an async function");
+  }
+}
+
+function agentControls(options: SdkAgentCallOptions): CallControls | undefined {
+  const { signal, onDelta } = options;
+  if (onDelta !== undefined) checkDeltaHandler(onDelta);
+  if (signal === undefined && onDelta === undefined) return undefined;
+  return {
+    ...(signal === undefined ? {} : { signal }),
+    ...(onDelta === undefined ? {} : { onDelta }),
+  };
 }
 
 type Dispatch = <Result>(call: Omit<CallFrame, "type" | "id">, controls?: CallControls) => Promise<Result>;
@@ -77,13 +106,16 @@ export function createRunContext<P extends PlanSpec>(
   const agent = callTable("agent", Object.fromEntries(
     Object.keys(plan.agents ?? {}).map((name) => [
       name,
-      async (prompt: string, options: SdkAgentCallOptions = {}) => dispatch({
-        kind: "agent", name, ...metadata(options),
-        payload: {
-          prompt, input: options.input, timeout_secs: options.timeout_secs,
-          workspace: workspace(options.workspace), history: options.history,
-        },
-      }, options.signal === undefined ? undefined : { signal: options.signal }),
+      async (prompt: string, options: SdkAgentCallOptions = {}) => {
+        const controls = agentControls(options);
+        return dispatch({
+          kind: "agent", name, ...metadata(options),
+          payload: {
+            prompt, input: options.input, timeout_secs: options.timeout_secs,
+            workspace: workspace(options.workspace), history: options.history,
+          },
+        }, controls);
+      },
     ]),
   ));
 

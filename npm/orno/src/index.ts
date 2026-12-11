@@ -1,11 +1,13 @@
 import { addAbortListener } from "node:events";
 import { compatible, version } from "./binary.js";
-import { createRunContext, type CallControls, type PlanContext, type RunContext } from "./context.js";
+import {
+  createRunContext, type CallControls, type PlanContext, type RunContext, type StreamDelta,
+} from "./context.js";
 import { EngineProcess } from "./process.js";
 import type { RunUsage } from "./events.js";
 import {
-  isRecord, isRunUsage, readFrame, type CallFrame, type EngineFrame, type EventEnvelope, type FailFrame,
-  type JsonValue, type StartFrame, type ToolCallFrame,
+  isRecord, isRunUsage, readFrame, type CallFrame, type DeltaFrame, type EngineFrame, type EventEnvelope,
+  type FailFrame, type JsonValue, type StartFrame, type ToolCallFrame,
 } from "./protocol.js";
 import type { OrnoError as PipelineCallError, PlanSpec, SecretRef } from "./pipeline-types.js";
 
@@ -17,7 +19,7 @@ export type * from "./events.js";
 export type { BudgetKind, Effort, EffortResolution, MergeStatus, ToolDenialCode } from "./pipeline-types.js";
 export { EVENT_TYPES, isEvent } from "./events.js";
 export { isReportedUsage, type EventEnvelope, type JsonValue } from "./protocol.js";
-export type { PlanContext, RunContext, SdkAgentCallOptions } from "./context.js";
+export type { PlanContext, RunContext, SdkAgentCallOptions, StreamDelta } from "./context.js";
 
 export type Plan<P extends PlanSpec = PlanSpec> = (ctx: PlanContext) => P;
 export type RunCallback<P extends PlanSpec, Result> =
@@ -137,6 +139,7 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 interface PendingCall {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
+  onDelta?: (delta: StreamDelta) => void;
 }
 
 function missingCapability(capability: string, feature: string, workerVersion: string): OrnoError {
@@ -257,6 +260,31 @@ function deliverEvent(options: RunOptions, envelope: EventEnvelope): void {
     process.emitWarning(`onEvent threw for a ${envelope.event.type} event; the run continues: ${reason}`, {
       type: "OrnoWarning", code: "ORNO_ON_EVENT_ERROR",
     });
+  }
+}
+
+function warnDeltaError(nodeId: string, error: unknown): void {
+  let reason: string;
+  try {
+    reason = error instanceof Error ? String(error.message) : String(error);
+  } catch {
+    reason = "the thrown value could not be converted to a string";
+  }
+  process.emitWarning(`onDelta failed for ${nodeId}; the call continues: ${reason}`, {
+    type: "OrnoWarning", code: "ORNO_ON_DELTA_ERROR",
+  });
+}
+
+function deliverDelta(onDelta: (delta: StreamDelta) => void, frame: DeltaFrame): void {
+  try {
+    const result: unknown = onDelta(Object.freeze({ kind: frame.kind, text: frame.text, nodeId: frame.nodeId }));
+    if (isRecord(result) && typeof result.then === "function") {
+      // Nobody awaits the returned promise, so its rejection is reported here rather than left unhandled.
+      void Promise.resolve(result).catch((error: unknown) => { warnDeltaError(frame.nodeId, error); });
+      throw new TypeError("onDelta must be synchronous; it returned a promise");
+    }
+  } catch (error) {
+    warnDeltaError(frame.nodeId, error);
   }
 }
 
@@ -405,6 +433,10 @@ export async function run<P extends PlanSpec>(
     if (callSignal !== undefined && handshake?.capabilities.includes("cancel") !== true) {
       return Promise.reject(missingCapability("cancel", "per-call cancel", handshake?.version ?? "unknown"));
     }
+    const { onDelta } = controls;
+    if (onDelta !== undefined && handshake?.capabilities.includes("deltas") !== true) {
+      return Promise.reject(missingCapability("deltas", "streamed text deltas", handshake?.version ?? "unknown"));
+    }
     const callId = ++id;
     return new Promise((resolve, reject) => {
       let callSent = false;
@@ -434,11 +466,12 @@ export async function run<P extends PlanSpec>(
       pending.set(callId, {
         resolve: (value) => { release(); resolve(value as Reply); },
         reject: (error) => { release(); reject(error); },
+        ...(onDelta === undefined ? {} : { onDelta }),
       });
       try {
         if (nativeSignal !== undefined) subscription = addAbortListener(nativeSignal, onCallAbort);
         else callSignal?.addEventListener("abort", onCallAbort, { once: true });
-        engine.send({ ...call, type: "call", id: callId });
+        engine.send({ ...call, type: "call", id: callId, ...(onDelta === undefined ? {} : { stream: true }) });
       } catch (error) {
         pending.delete(callId);
         release();
@@ -553,6 +586,12 @@ export async function run<P extends PlanSpec>(
           if (!started) throw new Error("Orno sent a tool call before the run started");
           void callTool(frame);
           break;
+        case "delta": {
+          // A delta can trail its call's reply or cancel; with the call settled it has no reader.
+          const handler = pending.get(frame.id)?.onDelta;
+          if (handler !== undefined) deliverDelta(handler, frame);
+          break;
+        }
       }
     }
 
