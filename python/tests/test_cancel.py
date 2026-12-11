@@ -19,7 +19,7 @@ from orno import (
     run,
 )
 from orno._binary import binary_path
-from orno._protocol import decode_frame, encode_frame
+from orno._protocol import EngineFrame, decode_frame, encode_frame
 from orno._run import _Worker
 from orno.testing import FakeLlm
 
@@ -507,22 +507,29 @@ class HeldLlm(FakeLlm):
 
 
 class TerminalBatch:
-    """Sends a terminal batch and releases the provider when the worker handles cancel."""
+    """Sends a terminal batch, releases the provider once the worker closes callback
+    dispatch, and records the order of replies and node completions on the wire."""
 
     def __init__(self, provider: HeldLlm, monkeypatch: pytest.MonkeyPatch) -> None:
         self.provider = provider
         self.cancels: list[bytes] = []
         self.calls_sent: dict[str, asyncio.Event] = {}
+        self.call_ids: dict[str, int] = {}
         self.terminal_written = False
-        cancel_processed = asyncio.Event()
-        send_nowait, write = _Worker.send_nowait, _Worker.write
+        self.dispatch_closed = asyncio.Event()
+        self.callback_attempted = asyncio.Event()
+        self.wire: list[tuple[str, str | int]] = []
+        send_nowait, write, read = _Worker.send_nowait, _Worker.write, _Worker.read
 
         async def observe_diagnostics(stderr: asyncio.StreamReader) -> str:
             tail = b""
             async for line in stderr:
                 tail = (tail + line)[-8192:]
-                if b'"message":"SDK agent call cancelled"' in line:
-                    cancel_processed.set()
+                if b'"message":"callback dispatch closed"' in line:
+                    self.dispatch_closed.set()
+                # Logged when the closed hub refuses a callback the agent asked for.
+                if b'"message":"callback host is gone"' in line:
+                    self.callback_attempted.set()
             return tail.decode("utf-8", errors="replace").strip()
 
         def hold_cancel(worker: _Worker, frame: Mapping[str, object]) -> None:
@@ -537,22 +544,42 @@ class TerminalBatch:
                 await write(worker, b"".join(self.cancels) + data)
                 self.terminal_written = True
                 async with asyncio.timeout(WAIT_SECS):
-                    await cancel_processed.wait()
+                    await self.dispatch_closed.wait()
                 self.provider.release.set()
                 return
             await write(worker, data)
             if frame["type"] == "call":
-                self.sent(str(frame["name"])).set()
+                name, call_id = frame["name"], frame["id"]
+                assert isinstance(name, str) and isinstance(call_id, int)
+                self.call_ids[name] = call_id
+                self.sent(name).set()
+
+        async def record_order(worker: _Worker) -> EngineFrame | None:
+            frame = await read(worker)
+            if frame is not None and frame["type"] == "reply":
+                self.wire.append(("reply", frame["id"]))
+            elif frame is not None and frame["type"] == "event":
+                event = frame["event"]["event"]
+                node_id = event.get("node_id")
+                if event["type"] == "node_finished" and isinstance(node_id, str):
+                    self.wire.append(("node_finished", node_id))
+            return frame
 
         monkeypatch.setattr(_Worker, "send_nowait", hold_cancel)
         monkeypatch.setattr(_Worker, "write", batch_terminal)
+        monkeypatch.setattr(_Worker, "read", record_order)
         monkeypatch.setattr(
             _Worker, "_read_diagnostics", staticmethod(observe_diagnostics)
         )
-        monkeypatch.setenv("RUST_LOG", "orno::commands::run::sdk=debug")
+        monkeypatch.setenv("RUST_LOG", "orno_core::tool::callback=debug")
 
     def sent(self, name: str) -> asyncio.Event:
         return self.calls_sent.setdefault(name, asyncio.Event())
+
+    def at(self, entry: tuple[str, str | int]) -> int:
+        matches = [i for i, seen in enumerate(self.wire) if seen == entry]
+        assert len(matches) == 1, f"expected one {entry} on the wire: {self.wire}"
+        return matches[0]
 
 
 def terminal_overlap_plan(base_url: str) -> PlanSpec:
@@ -622,6 +649,9 @@ def test_real_worker_sends_no_tool_call_after_the_terminal_frame(
                     on_event=events.append,
                     timeout_secs=WAIT_SECS * 3,
                 )
+            # Bounds the wait for the worker's stderr; the attempt itself came earlier.
+            async with asyncio.timeout(WAIT_SECS):
+                await batch.callback_attempted.wait()
         finally:
             provider.release.set()
             await asyncio.gather(*siblings, return_exceptions=True)
@@ -640,10 +670,17 @@ def test_real_worker_sends_no_tool_call_after_the_terminal_frame(
         "kind": "cancelled",
         "reason": "cancelled by the embedder",
     }
-    # The sibling's response came after the terminal frame and before the cancelled
-    # call settled, so its callback was requested while the worker was settling.
-    responded_at = node_event_index(events, "llm_response_received", "helper#1")
-    assert responded_at < cancelled_at, (responded_at, cancelled_at)
+    assert batch.dispatch_closed.is_set()
+    # The provider answered only after dispatch closed, and the closed hub refused the
+    # sibling's callback, so the sibling's completion was caused by the cutoff.
+    assert batch.callback_attempted.is_set()
     assert lookups == 0, (
         "the host ran a callback the worker sent after the terminal frame"
     )
+    reply_at = batch.at(("reply", batch.call_ids["slow"]))
+    sibling_at = batch.at(("node_finished", "helper#1"))
+    assert reply_at < sibling_at, (
+        f"the sibling finished before the reply to the earlier cancel: {batch.wire}"
+    )
+    sibling = events[node_event_index(events, "node_finished", "helper#1")]["event"]
+    assert sibling.get("ok") is False

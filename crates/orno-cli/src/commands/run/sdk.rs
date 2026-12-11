@@ -199,6 +199,8 @@ impl Session {
             .spawn(move || {
                 // After a terminal frame, the bridge owns shutdown. The host can close stdin
                 // and still be reading replies from stdout.
+                // Startup watches `disconnected` while MCP servers spawn; the running bridge
+                // sees the closed `incoming` channel instead.
                 if !read_requests(&incoming) {
                     // Nothing can answer a pending callback once stdin is gone.
                     reader_callbacks.close();
@@ -229,6 +231,8 @@ impl Session {
     pub(super) fn start(mut self, tasks: &mut JoinSet<()>) -> Result<ScriptRun> {
         send(&json!({"type": "started"}))?;
         let (events, receiver) = mpsc::unbounded_channel();
+        // If this task is aborted, `close` never runs here and runner teardown drops the
+        // pending callback invocations instead.
         tasks.spawn(async move {
             let result = bridge(&mut self, &events).await;
             self.callbacks.close();
@@ -266,9 +270,11 @@ async fn bridge(
     let mut in_flight = InFlight::default();
     loop {
         tokio::select! {
-            // Host frames first: a `tool_call` written after a buffered `finish` or `fail`
-            // would already be on its way when settlement closes dispatch.
+            // Host frames before callbacks: a `tool_call` written after a buffered `finish` or
+            // `fail` would already be on its way when settlement closes dispatch. Ready replies
+            // go first so a busy host cannot starve them.
             biased;
+            Some(reply) = replies.recv() => in_flight.write_reply(&reply)?,
             request = session.incoming.recv() => match request {
                 Some(Ok(Incoming::Call(call))) => {
                     let id = call.id;
@@ -302,7 +308,6 @@ async fn bridge(
                 Some(Err(err)) => return Err(protocol_error(&err)),
                 None => return Err(ScriptError::Cancelled),
             },
-            Some(reply) = replies.recv() => in_flight.write_reply(&reply)?,
             Some(call) = session.callback_calls.recv() => write_callback(&session.callbacks, call)?,
         }
     }
@@ -349,7 +354,14 @@ impl InFlight {
     ) -> Result<(), ScriptError> {
         // The bridge stops reading host frames after `finish` or `fail`, while the host still
         // reads ours, so a `tool_call` written now would run a host function for nothing.
-        session.callbacks.close_dispatch();
+        // Agents whose callbacks it refuses wait on `cutoff`, also dropped if the bridge is
+        // aborted, so their completion cannot overtake a cancel reply written below.
+        let cutoff = session.callbacks.close_dispatch();
+        // Replies already queued are written even when no cancel is tracked.
+        for _ in 0..replies.len() {
+            let Ok(reply) = replies.try_recv() else { break };
+            self.write_reply(&reply)?;
+        }
         let grace = tokio::time::sleep(CANCEL_SETTLE_GRACE);
         tokio::pin!(grace);
         while !self.cancelled.is_empty() {
@@ -364,6 +376,7 @@ impl InFlight {
                 },
             }
         }
+        drop(cutoff);
         // Failing a sent callback earlier could free its agent's slot and let other calls
         // finish before a cancel the host sent first is answered.
         session.callbacks.close();
@@ -855,6 +868,57 @@ mod tests {
             .await
             .expect("the terminal cutoff ends the sent callback once settlement is done");
         assert_run_ended(&ended);
+        assert!(
+            session.callback_calls.try_recv().is_err(),
+            "settlement queued a callback for dispatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_releases_a_sent_callback_with_the_terminal_error_when_the_grace_expires() {
+        let (hub, calls) = CallbackHub::new();
+        let handler = lookup(&hub);
+        let bash_env = BashEnv::default();
+        let (mut session, _frames) = session(&hub, calls);
+        let (holder_call, holder) =
+            queued_call(&handler, &bash_env, &mut session.callback_calls).await;
+        write_callback(&hub, holder_call).expect("the holder's tool_call reaches the host");
+        let mut in_flight = InFlight::default();
+        let (handle, _signal) = cancel_pair();
+        in_flight
+            .handles
+            .insert(1, (handle, "drafter#1".to_string()));
+        in_flight.cancel(1, &hub);
+        // The sender stays alive, so only the grace can end the wait for call 1's reply.
+        let (_reply_tx, mut replies) = mpsc::unbounded_channel::<ExternalReply>();
+        let started = Instant::now();
+
+        tokio::pin!(holder);
+        {
+            let settle = in_flight.settle(&mut session, &mut replies);
+            tokio::pin!(settle);
+            let settled = beside(settle.as_mut(), "settlement", async {
+                tokio::time::sleep(CANCEL_SETTLE_GRACE / 2).await;
+            });
+            beside(holder.as_mut(), "the sent callback", settled).await;
+            beside(holder.as_mut(), "the sent callback", settle)
+                .await
+                .expect("the grace ends settlement without a protocol error");
+        }
+        let ended = tokio::time::timeout(STEP_BOUND, holder)
+            .await
+            .expect("the terminal cutoff ends the sent callback after the grace");
+
+        assert!(
+            started.elapsed() >= CANCEL_SETTLE_GRACE,
+            "settlement ended after {:?}, before the {CANCEL_SETTLE_GRACE:?} grace",
+            started.elapsed()
+        );
+        assert_run_ended(&ended);
+        assert!(
+            in_flight.cancelled.contains(&1),
+            "call 1 never replied, yet settlement recorded its reply"
+        );
         assert!(
             session.callback_calls.try_recv().is_err(),
             "settlement queued a callback for dispatch"
