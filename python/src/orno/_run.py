@@ -116,6 +116,16 @@ class _Worker:
     async def send(self, frame: Mapping[str, object]) -> None:
         await self.write(encode_frame(frame))
 
+    def send_nowait(self, frame: Mapping[str, object]) -> None:
+        """Buffer a frame without waiting for drain(); never raises."""
+        if self._stdin.is_closing():
+            _LOG.debug("Orno worker input is closed; dropped a %s frame", frame["type"])
+            return
+        try:
+            self._stdin.write(encode_frame(frame))
+        except ConnectionError as exc:
+            _LOG.debug("Could not send a %s frame to Orno: %s", frame["type"], exc)
+
     async def write(self, frame: bytes) -> None:
         if self._stdin.is_closing():
             raise OrnoError("The Orno worker is disconnected")
@@ -314,6 +324,9 @@ class _Session:
         self._pending: dict[int, asyncio.Future[JsonValue]] = {}
         self._next_id = 0
         self._stopped = False
+        self._capabilities: frozenset[str] = frozenset()
+        self._worker_version = ""
+        self._warned_no_cancel = False
         self._callback_error: Exception | None = None
         self._tools: Mapping[str, CallbackToolFn] = MappingProxyType({})
         self._tool_tasks: set[asyncio.Task[None]] = set()
@@ -367,12 +380,32 @@ class _Session:
         except asyncio.CancelledError:
             # The request may already be in the pipe, so accept its eventual reply.
             pending.cancel()
+            self._cancel_call(request, call_id)
             raise
         except BaseException:
             self._pending.pop(call_id, None)
             pending.cancel()
             raise
-        return await pending
+        try:
+            return await pending
+        except asyncio.CancelledError:
+            self._cancel_call(request, call_id)
+            raise
+
+    def _cancel_call(self, request: CallRequest, call_id: int) -> None:
+        # Run teardown stops the session first, so only a per-call cancellation gets here.
+        if request["kind"] != "agent" or self._stopped or call_id not in self._pending:
+            return
+        if "cancel" in self._capabilities:
+            # Shares the stdin buffer with the call frame, so it always follows the call.
+            self._worker.send_nowait({"type": "cancel", "id": call_id})
+        elif not self._warned_no_cancel:
+            self._warned_no_cancel = True
+            _LOG.warning(
+                "Orno worker %s cannot cancel a call; "
+                "cancelled agent calls keep running until they finish",
+                self._worker_version,
+            )
 
     def _reply(self, frame: Reply) -> None:
         pending = self._pending.pop(frame["id"], None)
@@ -438,6 +471,8 @@ class _Session:
         if frame["type"] != "ready":
             raise OrnoError("Orno did not open the SDK session")
         _warn_on_version_mismatch(frame["version"])
+        self._capabilities = frozenset(frame["capabilities"])
+        self._worker_version = frame["version"]
         base = PlanContext(options.env, RunInfo(frame["run_id"]))
         candidate: object = plan(base)
         if inspect.iscoroutine(candidate):
