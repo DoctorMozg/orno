@@ -844,8 +844,8 @@ impl Frames {
                     }
                     let frame: Value = serde_json::from_slice(&line)
                         .map_err(|error| format!("invalid SDK frame: {error}"))?;
-                    if !frame["type"].is_string() {
-                        return Err("SDK frame is missing its type".to_owned());
+                    if !valid_native_frame(&frame) {
+                        return Err(format!("invalid SDK frame fields: {frame}"));
                     }
                     if frames.send(Ok(Some(frame))).is_err() {
                         return Ok(None);
@@ -905,6 +905,49 @@ impl Frames {
     }
 }
 
+fn valid_native_frame(frame: &Value) -> bool {
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    let valid_id = || {
+        frame["id"]
+            .as_u64()
+            .is_some_and(|id| (1..=MAX_SAFE_INTEGER).contains(&id))
+    };
+    match frame["type"].as_str() {
+        Some("ready") => {
+            frame["run_id"].is_string()
+                && frame["version"].is_string()
+                && frame.get("capabilities").is_none_or(|value| {
+                    value
+                        .as_array()
+                        .is_some_and(|items| items.iter().all(Value::is_string))
+                })
+        },
+        Some("started") => true,
+        Some("event") => {
+            let event = &frame["event"];
+            event["schema_version"]
+                .as_u64()
+                .is_some_and(|v| v <= MAX_SAFE_INTEGER)
+                && event["seq"].as_u64().is_some_and(|v| v <= MAX_SAFE_INTEGER)
+                && event["timestamp"].is_string()
+                && event["event"]["type"].is_string()
+        },
+        Some("reply") => valid_id() && frame["ok"].is_boolean() && frame.get("value").is_some(),
+        Some("tool_call") => {
+            valid_id()
+                && frame["tool"].is_string()
+                && frame["args"].is_object()
+                && frame["agent_node_id"].is_string()
+        },
+        Some("finished") => match frame["ok"].as_bool() {
+            Some(true) => true,
+            Some(false) => frame["error"].is_string(),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 #[test]
 fn native_frames_reject_malformed_suffix() {
     assert_native_frames_reject_suffix(b"not-json\n");
@@ -913,6 +956,11 @@ fn native_frames_reject_malformed_suffix() {
 #[test]
 fn native_frames_reject_unterminated_suffix() {
     assert_native_frames_reject_suffix(br#"{"type":"finished","ok":false}"#);
+}
+
+#[test]
+fn native_frames_reject_protocol_invalid_suffix() {
+    assert_native_frames_reject_suffix(b"{\"type\":\"tool_call\"}\n");
 }
 
 fn assert_native_frames_reject_suffix(suffix: &[u8]) {

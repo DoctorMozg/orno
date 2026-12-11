@@ -2286,21 +2286,15 @@ mod tests {
                 .strip_suffix('\n')
                 .expect("subprocess output must end with a newline")
                 .trim_end_matches('\r');
-            if !matches!(
-                tail,
-                "" | "ok"
-                    | "test commands::run::sdk::tests::settle_counts_backpressured_queued_replies_in_the_cancel_grace ... ok"
-                    | "test commands::run::sdk::tests::settle_expires_reply_queued_before_terminal ... ok"
-            ) && !slow_stdout_test_summary(tail)
-            {
-                let frame: Value = serde_json::from_str(tail).expect("valid SDK tail frame");
-                assert!(frame["type"].is_string(), "missing SDK frame type: {frame}");
-                assert_ne!(
-                    frame["type"], "reply",
-                    "unexpected extra reply {}",
-                    frame["id"]
-                );
-            }
+            assert!(
+                matches!(
+                    tail,
+                    "" | "ok"
+                        | "test commands::run::sdk::tests::settle_counts_backpressured_queued_replies_in_the_cancel_grace ... ok"
+                        | "test commands::run::sdk::tests::settle_expires_reply_queued_before_terminal ... ok"
+                ) || slow_stdout_test_summary(tail),
+                "unexpected output after the only reply: {tail}"
+            );
             line.clear();
         }
         drained_tx.send(()).expect("test awaits full output");
