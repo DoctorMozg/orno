@@ -31,12 +31,17 @@ use super::agent::{
 };
 use super::js_tape::{HeaderInputs, open_resume, start_recording};
 use super::sdk;
+use super::sdk_out::{DrainGuard, SdkOut};
 use super::transport::build_transport;
 use super::{
     ExcerptPolicy, McpLaunch, RunFlags, drain_mcp_servers, referenced_servers, runner_config,
     secrets, spawn_mcp_servers,
 };
 use crate::commands::{ShutdownSignals, progress::with_progress, script::load_script_deferred};
+
+/// Why a run whose event stream lost frames fails, whatever its outcome.
+pub(super) const STREAM_WRITE_FAILED: &str =
+    "event stream write failed (downstream closed?); run output is incomplete";
 
 fn clock_now_ms() -> f64 {
     let since_epoch = SystemTime::now()
@@ -95,12 +100,19 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
 }
 
 pub async fn run_sdk() -> Result<()> {
+    let out = SdkOut::stdout().context("starting the SDK stdout writer")?;
+    let drain = DrainGuard::new(out.clone());
+    let result = run_sdk_session(out).await;
+    drain.finish(result)
+}
+
+async fn run_sdk_session(out: SdkOut) -> Result<()> {
     let mut signals = ShutdownSignals::install();
     let (callbacks, callback_calls) = CallbackHub::new();
     let (session, request) = tokio::select! {
         biased;
         sig = signals.recv() => return Err(crate::commands::Interrupted(sig).into()),
-        result = sdk::Session::open(Arc::clone(&callbacks), callback_calls) => result?,
+        result = sdk::Session::open(out, Arc::clone(&callbacks), callback_calls) => result?,
     };
     ensure!(
         request
@@ -208,10 +220,13 @@ async fn run_prepared(
         (_, Some(tape)) => (tape.header().run_id.clone(), tape.header().clock_ms),
         (_, None) => (new_run_id(), clock_now_ms()),
     };
-    let streaming_sink = Arc::new(if path.is_some() {
-        StreamingSink::stdout()
-    } else {
-        sdk::event_sink()
+    let sdk_out = match &runtime {
+        Runtime::Sdk(session) => Some(session.out.clone()),
+        Runtime::File { .. } => None,
+    };
+    let streaming_sink = Arc::new(match &sdk_out {
+        Some(out) => sdk::event_sink(out.clone()),
+        None => StreamingSink::stdout(),
     });
     let event_sink = with_progress(streaming_sink.clone(), flags.progress);
     let recorder = if let Some(path) = path {
@@ -398,8 +413,8 @@ async fn run_prepared(
         recorder.finish().context("finishing the recording")?;
     }
     let outcome = outcome?;
-    if path.is_none() {
-        sdk::send_finished(&outcome)?;
+    if let Some(out) = &sdk_out {
+        sdk::send_finished(out, &outcome)?;
     }
     finish_script_run(&streaming_sink, &outcome)
 }
@@ -471,7 +486,7 @@ pub(crate) fn finish_script_run(
     outcome: &ScriptRunOutcome,
 ) -> Result<()> {
     if streaming_sink.is_broken() {
-        bail!("event stream write failed (downstream closed?); run output is incomplete");
+        bail!(STREAM_WRITE_FAILED);
     }
     if outcome.ok {
         return Ok(());

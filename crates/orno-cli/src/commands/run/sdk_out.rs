@@ -1,0 +1,699 @@
+//! SDK stdout: one ordered, byte-capped queue of frames drained by the `orno-sdk-stdout` thread.
+
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+use tokio::sync::watch;
+
+use super::js::STREAM_WRITE_FAILED;
+use crate::commands::Interrupted;
+
+/// Queued-but-unwritten byte cap for SDK stdout (64 MiB).
+pub(super) const SDK_OUT_MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
+/// How long shutdown waits for the writer to drain (5 s).
+pub(super) const STDOUT_DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// How a shutdown ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Drain {
+    /// Every queued line was written.
+    Clean,
+    /// A write failed or the cap was crossed, so part of the stream was dropped.
+    Broken,
+    /// The writer was still busy when the grace ran out.
+    TimedOut,
+}
+
+/// Cheap to clone; all clones share one queue and one `orno-sdk-stdout` writer thread.
+#[derive(Clone)]
+pub(super) struct SdkOut(Arc<Queue>);
+
+struct Queue {
+    state: Arc<WriterState>,
+    max_queued_bytes: usize,
+    /// Taken by `shutdown`, which closes the queue for every clone at once.
+    lines: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    shutdown: Mutex<Shutdown>,
+}
+
+/// What the writer thread shares with the producers.
+struct WriterState {
+    queued_bytes: AtomicUsize,
+    broken: watch::Sender<bool>,
+}
+
+struct Shutdown {
+    /// Disconnects when the writer thread ends, i.e. the closed queue is drained.
+    writer_done: mpsc::Receiver<()>,
+    result: Option<Drain>,
+}
+
+impl WriterState {
+    fn is_broken(&self) -> bool {
+        *self.broken.borrow()
+    }
+
+    /// Sets the broken latch; true only for the call that set it.
+    fn latch(&self) -> bool {
+        self.broken
+            .send_if_modified(|broken| !std::mem::replace(broken, true))
+    }
+
+    fn release(&self, bytes: usize) {
+        self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+impl SdkOut {
+    /// Spawns the writer thread over `writer`; `max_queued_bytes` caps queued-but-unwritten bytes.
+    pub(super) fn new<W: Write + Send + 'static>(
+        writer: W,
+        max_queued_bytes: usize,
+    ) -> io::Result<Self> {
+        let (lines, receiver) = mpsc::channel();
+        let (done, writer_done) = mpsc::channel::<()>();
+        let state = Arc::new(WriterState {
+            queued_bytes: AtomicUsize::new(0),
+            broken: watch::Sender::new(false),
+        });
+        let writer_state = Arc::clone(&state);
+        thread::Builder::new()
+            .name("orno-sdk-stdout".to_string())
+            .spawn(move || {
+                write_lines(writer, &receiver, &writer_state);
+                drop(done);
+            })?;
+        Ok(Self(Arc::new(Queue {
+            state,
+            max_queued_bytes,
+            lines: Mutex::new(Some(lines)),
+            shutdown: Mutex::new(Shutdown {
+                writer_done,
+                result: None,
+            }),
+        })))
+    }
+
+    /// Production: process stdout and [`SDK_OUT_MAX_QUEUED_BYTES`].
+    pub(super) fn stdout() -> io::Result<Self> {
+        Self::new(io::stdout(), SDK_OUT_MAX_QUEUED_BYTES)
+    }
+
+    /// Queues one complete line (no trailing newline; the writer adds it). Never blocks.
+    /// Dropped once broken or shut down.
+    pub(super) fn enqueue(&self, line: Vec<u8>) {
+        let queue = &*self.0;
+        let state = &queue.state;
+        if state.is_broken() {
+            return;
+        }
+        let bytes = line.len() + 1;
+        let fits = |queued: usize| {
+            queued
+                .checked_add(bytes)
+                .filter(|total| *total <= queue.max_queued_bytes)
+        };
+        let admitted = state
+            .queued_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, fits);
+        if let Err(queued) = admitted {
+            // A gap would break the SDK's frame contract, so the stream ends instead.
+            if state.latch() {
+                tracing::warn!(
+                    sdk.queued_bytes = queued,
+                    sdk.frame_bytes = bytes,
+                    sdk.max_queued_bytes = queue.max_queued_bytes,
+                    "SDK host stopped reading stdout; dropping the rest of the stream"
+                );
+            }
+            return;
+        }
+        let sent = queue
+            .lines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|lines| lines.send(line).is_ok());
+        if !sent {
+            state.release(bytes);
+        }
+    }
+
+    pub(super) fn is_broken(&self) -> bool {
+        self.0.state.is_broken()
+    }
+
+    /// Resolves once the broken latch is set (immediately if already set).
+    pub(super) async fn broken(&self) {
+        let mut latch = self.0.state.broken.subscribe();
+        // `self` keeps the sender alive, so the wait only ends on the latch.
+        if latch.wait_for(|broken| *broken).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Closes the queue and waits at most `grace` for the writer to drain. Idempotent: a second
+    /// call returns the first call's result without waiting again.
+    pub(super) fn shutdown(&self, grace: Duration) -> Drain {
+        let mut shutdown = self
+            .0
+            .shutdown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(drain) = shutdown.result {
+            return drain;
+        }
+        drop(
+            self.0
+                .lines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        let drained = matches!(
+            shutdown.writer_done.recv_timeout(grace),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        let drain = if self.is_broken() {
+            Drain::Broken
+        } else if drained {
+            Drain::Clean
+        } else {
+            Drain::TimedOut
+        };
+        tracing::debug!(sdk.drain = ?drain, "SDK stdout shut down");
+        shutdown.result = Some(drain);
+        drain
+    }
+}
+
+fn write_lines<W: Write>(mut writer: W, lines: &mpsc::Receiver<Vec<u8>>, state: &WriterState) {
+    for line in lines {
+        if !state.is_broken()
+            && let Err(err) = write_line(&mut writer, &line)
+            && state.latch()
+        {
+            tracing::warn!(error = %err, "writing SDK stdout failed; dropping the rest of the stream");
+        }
+        state.release(line.len() + 1);
+    }
+}
+
+fn write_line(writer: &mut impl Write, line: &[u8]) -> io::Result<()> {
+    writer.write_all(line)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
+/// Owns the SDK stdout shutdown of `orno sdk-run`; `Drop` is the backstop when `finish` never ran.
+pub(super) struct DrainGuard(SdkOut);
+
+impl DrainGuard {
+    pub(super) fn new(out: SdkOut) -> Self {
+        Self(out)
+    }
+
+    /// Drains stdout for at most [`STDOUT_DRAIN_GRACE`]; only a clean drain keeps `result`,
+    /// except that an interrupt always keeps its exit code.
+    pub(super) fn finish(self, result: Result<()>) -> Result<()> {
+        let drain = tokio::task::block_in_place(|| self.0.shutdown(STDOUT_DRAIN_GRACE));
+        match result {
+            Err(err) if err.downcast_ref::<Interrupted>().is_some() => {
+                tracing::info!(sdk.drain = ?drain, "SDK run interrupted");
+                Err(err)
+            },
+            result if drain == Drain::Clean => result,
+            result => {
+                if let Err(err) = &result {
+                    tracing::warn!(
+                        error = %format_args!("{err:#}"),
+                        sdk.drain = ?drain,
+                        "SDK run failed and its output is incomplete"
+                    );
+                }
+                bail!(STREAM_WRITE_FAILED)
+            },
+        }
+    }
+}
+
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        self.0.shutdown(STDOUT_DRAIN_GRACE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// An in-memory stdout the test can read back after shutdown.
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl SharedBuf {
+        fn lines(&self) -> Vec<String> {
+            let bytes = self.0.lock().expect("buffer lock").clone();
+            let text = String::from_utf8(bytes).expect("UTF-8 output");
+            assert!(
+                text.is_empty() || text.ends_with('\n'),
+                "last line not newline-terminated: {text:?}"
+            );
+            text.lines().map(str::to_string).collect()
+        }
+
+        fn newlines(&self) -> usize {
+            let bytes = self.0.lock().expect("buffer lock");
+            String::from_utf8_lossy(&bytes).matches('\n').count()
+        }
+
+        /// Waits until `count` whole lines were written, failing after a few seconds.
+        fn wait_for_lines(&self, count: usize) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.newlines() < count {
+                assert!(
+                    Instant::now() < deadline,
+                    "only {} of {count} lines written",
+                    self.newlines()
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    impl Write for SharedBuf {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("buffer lock").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A downstream that closed: every write (or, with `flush_fails`, every flush) fails; writes are counted.
+    struct FailingWriter {
+        writes: Arc<AtomicUsize>,
+        flush_fails: bool,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            if self.flush_fails {
+                Ok(bytes.len())
+            } else {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.flush_fails {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// A host that stopped reading: the first write blocks until the test drops the sender.
+    struct StuckWriter(mpsc::Receiver<()>);
+
+    impl Write for StuckWriter {
+        fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+            let _ = self.0.recv();
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn stuck() -> (StuckWriter, mpsc::Sender<()>) {
+        let (release, wait) = mpsc::channel();
+        (StuckWriter(wait), release)
+    }
+
+    /// A writer that keeps up, just slowly.
+    struct SlowWriter(SharedBuf);
+
+    impl Write for SlowWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            thread::sleep(Duration::from_millis(1));
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A nearly full pipe: each write takes at most three bytes, so only `write_all` keeps lines whole.
+    struct ShortWriter(SharedBuf);
+
+    impl Write for ShortWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let taken = bytes.len().min(3);
+            self.0.write(&bytes[..taken])
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const BIG_CAP: usize = 1024 * 1024;
+
+    /// Runs `f` on its own thread and fails the test if it has not returned within `limit`.
+    fn within<T: Send + 'static>(
+        limit: Duration,
+        what: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || drop(done.send(f())));
+        match result.recv_timeout(limit) {
+            Ok(value) => value,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("{what} still blocked after {limit:?}"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("{what} panicked"),
+        }
+    }
+
+    /// `out.shutdown(grace)`, failing the test if it overruns the grace by more than two seconds.
+    fn shutdown_within(out: &SdkOut, grace: Duration) -> Drain {
+        let out = out.clone();
+        within(grace + Duration::from_secs(2), "shutdown", move || {
+            out.shutdown(grace)
+        })
+    }
+
+    #[test]
+    fn lines_from_many_producers_come_out_whole_and_in_producer_order() {
+        const PRODUCERS: usize = 4;
+        const LINES: usize = 200;
+        let buf = SharedBuf::default();
+        let out = SdkOut::new(buf.clone(), BIG_CAP).expect("start the writer");
+
+        let producers: Vec<_> = (0..PRODUCERS)
+            .map(|t| {
+                let out = out.clone();
+                thread::spawn(move || {
+                    for i in 0..LINES {
+                        out.enqueue(format!("p{t}-{i}").into_bytes());
+                    }
+                })
+            })
+            .collect();
+        for producer in producers {
+            producer.join().expect("producer thread");
+        }
+
+        assert_eq!(shutdown_within(&out, Duration::from_secs(5)), Drain::Clean);
+        let lines = buf.lines();
+        assert_eq!(lines.len(), PRODUCERS * LINES, "{lines:?}");
+        let mut next = [0usize; PRODUCERS];
+        for line in &lines {
+            let (producer, index) = line
+                .strip_prefix('p')
+                .and_then(|rest| rest.split_once('-'))
+                .unwrap_or_else(|| panic!("torn or foreign line {line:?}"));
+            let producer: usize = producer.parse().expect("producer number");
+            let index: usize = index.parse().expect("line number");
+            assert_eq!(index, next[producer], "producer {producer} out of order");
+            next[producer] += 1;
+        }
+        assert_eq!(next, [LINES; PRODUCERS]);
+    }
+
+    #[test]
+    fn a_slow_writer_drains_every_line_before_shutdown_returns() {
+        const LINES: usize = 200;
+        let buf = SharedBuf::default();
+        let out = SdkOut::new(SlowWriter(buf.clone()), BIG_CAP).expect("start the writer");
+
+        for i in 0..LINES {
+            out.enqueue(format!("line-{i}").into_bytes());
+        }
+
+        assert_eq!(shutdown_within(&out, Duration::from_secs(5)), Drain::Clean);
+        let expected: Vec<String> = (0..LINES).map(|i| format!("line-{i}")).collect();
+        assert_eq!(buf.lines(), expected);
+        assert!(!out.is_broken());
+    }
+
+    #[test]
+    fn short_writes_still_produce_whole_lines() {
+        let buf = SharedBuf::default();
+        let out = SdkOut::new(ShortWriter(buf.clone()), BIG_CAP).expect("start the writer");
+        let expected: Vec<String> = (0..50)
+            .map(|i| format!("{{\"type\":\"event\",\"n\":{i}}}"))
+            .collect();
+
+        for line in &expected {
+            out.enqueue(line.clone().into_bytes());
+        }
+
+        assert_eq!(shutdown_within(&out, Duration::from_secs(5)), Drain::Clean);
+        assert_eq!(buf.lines(), expected);
+    }
+
+    #[test]
+    fn written_lines_release_their_bytes_so_a_long_run_never_hits_a_small_cap() {
+        // 60 lines of 40 bytes each is 2400 bytes in total, 24 times the cap; at most two are queued at once.
+        const CAP: usize = 100;
+        const LINES: usize = 60;
+        let buf = SharedBuf::default();
+        let out = SdkOut::new(buf.clone(), CAP).expect("start the writer");
+
+        for i in 0..LINES {
+            out.enqueue(format!("line-{i:034}").into_bytes());
+            buf.wait_for_lines(i + 1);
+            assert!(!out.is_broken(), "latched broken after {} lines", i + 1);
+        }
+
+        assert_eq!(shutdown_within(&out, Duration::from_secs(5)), Drain::Clean);
+        let expected: Vec<String> = (0..LINES).map(|i| format!("line-{i:034}")).collect();
+        assert_eq!(buf.lines(), expected);
+    }
+
+    #[tokio::test]
+    async fn broken_stays_pending_while_the_writer_is_healthy() {
+        let buf = SharedBuf::default();
+        let out = SdkOut::new(buf.clone(), BIG_CAP).expect("start the writer");
+        out.enqueue(b"fine".to_vec());
+        buf.wait_for_lines(1);
+
+        let woke = tokio::time::timeout(Duration::from_millis(100), out.broken()).await;
+
+        assert!(woke.is_err(), "broken() resolved on a healthy writer");
+        assert_eq!(shutdown_within(&out, Duration::from_secs(5)), Drain::Clean);
+    }
+
+    async fn assert_failure_latches_broken_and_drops_later_lines(flush_fails: bool) {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let writer = FailingWriter {
+            writes: Arc::clone(&attempts),
+            flush_fails,
+        };
+        let out = SdkOut::new(writer, BIG_CAP).expect("start the writer");
+
+        out.enqueue(b"first".to_vec());
+        tokio::time::timeout(Duration::from_secs(5), out.broken())
+            .await
+            .expect("a failed write must wake broken()");
+
+        assert!(out.is_broken());
+        let attempted = attempts.load(Ordering::SeqCst);
+        assert!(attempted > 0, "the writer never tried to write");
+        for i in 0..5 {
+            out.enqueue(format!("after-{i}").into_bytes());
+        }
+        assert_eq!(shutdown_within(&out, Duration::from_secs(5)), Drain::Broken);
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            attempted,
+            "lines enqueued after the latch reached the writer"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_write_error_latches_broken_and_later_lines_are_dropped() {
+        assert_failure_latches_broken_and_drops_later_lines(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_flush_error_latches_broken_and_later_lines_are_dropped() {
+        assert_failure_latches_broken_and_drops_later_lines(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_stalled_host_never_blocks_enqueue_and_the_cap_latches_broken() {
+        // Each 49-byte line counts 50 bytes with its newline: five fit under 260, the sixth crosses it.
+        const CAP: usize = 260;
+        let line = vec![b'x'; 49];
+        let (writer, _release) = stuck();
+        let out = SdkOut::new(writer, CAP).expect("start the writer");
+
+        let producer = out.clone();
+        within(
+            Duration::from_secs(2),
+            "enqueue on a stalled writer",
+            move || {
+                for i in 0..5 {
+                    producer.enqueue(line.clone());
+                    assert!(!producer.is_broken(), "latched after only {} lines", i + 1);
+                }
+                producer.enqueue(line.clone());
+                assert!(
+                    producer.is_broken(),
+                    "the line crossing the cap must latch broken"
+                );
+                for _ in 0..100 {
+                    producer.enqueue(line.clone());
+                }
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(1), out.broken())
+            .await
+            .expect("broken() must resolve once the cap latched");
+
+        // The latch was set before shutdown, so it wins even though the writer is still stuck.
+        assert_eq!(
+            shutdown_within(&out, Duration::from_millis(200)),
+            Drain::Broken
+        );
+    }
+
+    /// How many 49-byte lines (50 bytes counted) a stalled writer's queue takes under `cap` before latching.
+    fn lines_accepted_before_the_latch(cap: usize) -> usize {
+        within(
+            Duration::from_secs(2),
+            "enqueue on a stalled writer",
+            move || {
+                let (writer, _release) = stuck();
+                let out = SdkOut::new(writer, cap).expect("start the writer");
+                let mut accepted = 0;
+                while accepted < 10 {
+                    out.enqueue(vec![b'x'; 49]);
+                    if out.is_broken() {
+                        return accepted;
+                    }
+                    accepted += 1;
+                }
+                panic!("cap {cap} never latched broken");
+            },
+        )
+    }
+
+    #[test]
+    fn a_queue_filled_exactly_to_the_cap_is_healthy_and_one_byte_over_latches() {
+        assert_eq!(
+            lines_accepted_before_the_latch(250),
+            5,
+            "250 bytes fit a 250-byte cap"
+        );
+        assert_eq!(
+            lines_accepted_before_the_latch(249),
+            4,
+            "250 bytes cross a 249-byte cap"
+        );
+    }
+
+    #[test]
+    fn shutdown_gives_up_on_a_busy_writer_after_the_grace() {
+        let (writer, _release) = stuck();
+        let out = SdkOut::new(writer, BIG_CAP).expect("start the writer");
+        let producer = out.clone();
+        within(
+            Duration::from_secs(2),
+            "enqueue on a stuck writer",
+            move || {
+                producer.enqueue(b"never written".to_vec());
+            },
+        );
+
+        let started = Instant::now();
+        let drain = shutdown_within(&out, Duration::from_millis(200));
+        let elapsed = started.elapsed();
+
+        assert_eq!(drain, Drain::TimedOut);
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "returned before the grace: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "overran the grace: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_second_shutdown_returns_the_first_result_without_waiting_again() {
+        let (writer, _release) = stuck();
+        let out = SdkOut::new(writer, BIG_CAP).expect("start the writer");
+        let producer = out.clone();
+        within(
+            Duration::from_secs(2),
+            "enqueue on a stuck writer",
+            move || {
+                producer.enqueue(b"never written".to_vec());
+            },
+        );
+        let first = shutdown_within(&out, Duration::from_millis(200));
+
+        let started = Instant::now();
+        let again = out.clone();
+        let second = within(Duration::from_secs(2), "the second shutdown", move || {
+            again.shutdown(Duration::from_secs(10))
+        });
+
+        assert_eq!(second, first);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the second shutdown waited again: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_second_shutdown_after_a_clean_drain_is_clean() {
+        let out = SdkOut::new(SharedBuf::default(), BIG_CAP).expect("start the writer");
+        out.enqueue(b"only".to_vec());
+
+        assert_eq!(shutdown_within(&out, Duration::from_secs(5)), Drain::Clean);
+        assert_eq!(shutdown_within(&out, Duration::from_secs(5)), Drain::Clean);
+    }
+
+    #[test]
+    fn a_line_enqueued_after_shutdown_is_dropped() {
+        let buf = SharedBuf::default();
+        let out = SdkOut::new(buf.clone(), BIG_CAP).expect("start the writer");
+        out.enqueue(b"before".to_vec());
+        assert_eq!(shutdown_within(&out, Duration::from_secs(5)), Drain::Clean);
+
+        out.enqueue(b"after".to_vec());
+        // No signal exists for "never written": this catches a line written within the window, not a later one.
+        thread::sleep(Duration::from_millis(200));
+
+        assert_eq!(buf.lines(), vec!["before".to_string()]);
+    }
+
+    // Pins the documented 64 MiB and 5 s so a change to either is a deliberate test edit.
+    #[test]
+    fn production_cap_and_grace_match_the_documented_values() {
+        assert_eq!(SDK_OUT_MAX_QUEUED_BYTES, 64 * 1024 * 1024);
+        assert_eq!(STDOUT_DRAIN_GRACE, Duration::from_secs(5));
+    }
+}

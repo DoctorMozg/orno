@@ -569,9 +569,8 @@ struct PendingCallback {
     events: Vec<Value>,
 }
 
-/// Starts a session on `callback_plan(timeout_secs)` and calls `helper`, which is scripted
-/// to call `callback.lookup` once and then answer `done`.
-fn pending_callback(dir: &std::path::Path, timeout_secs: Option<u64>) -> PendingCallback {
+/// An SDK worker in `dir` whose scripted model makes `helper` call `callback.lookup` once, then answer `done`.
+fn scripted_lookup_command(dir: &std::path::Path) -> Command {
     require_test_transport();
     let tape = dir.join("responses.json");
     let replies = json!([
@@ -581,12 +580,17 @@ fn pending_callback(dir: &std::path::Path, timeout_secs: Option<u64>) -> Pending
         {"content": "done", "finish_reason": "stop"}
     ]);
     std::fs::write(&tape, replies.to_string()).expect("write scripted replies");
-    let mut child = sdk_command()
-        .current_dir(dir)
+    let mut cmd = sdk_command();
+    cmd.current_dir(dir)
         .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
-        .env("ORNO_TEST_SCRIPTED_TAPE", &tape)
-        .spawn()
-        .expect("launch Orno");
+        .env("ORNO_TEST_SCRIPTED_TAPE", &tape);
+    cmd
+}
+
+/// Starts a session on `callback_plan(timeout_secs)` and calls `helper`, which is scripted
+/// to call `callback.lookup` once and then answer `done`.
+fn pending_callback(dir: &std::path::Path, timeout_secs: Option<u64>) -> PendingCallback {
+    let mut child = scripted_lookup_command(dir).spawn().expect("launch Orno");
     let mut stdin = child.stdin.take().expect("SDK stdin");
     let mut stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
     assert_eq!(read_message(&mut stdout)["type"], "ready");
@@ -1069,4 +1073,279 @@ fn finish_with_a_held_call_never_cancelled_tears_it_down_without_the_grace_wait(
         "only cancelled calls get the 2 s settle grace: {:?}",
         ended.elapsed
     );
+}
+
+/// The worker's exit status, or `None` after killing it once `limit` passed.
+fn exit_within(
+    child: &mut std::process::Child,
+    limit: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().expect("try waiting for Orno") {
+            return Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().expect("stop the hung worker");
+            child.wait().expect("reap Orno");
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+// Most stdout-writer tests below are unix-only: they rely on EPIPE from a closed pipe, `sh` and `kill`.
+
+/// The worker's stderr, read on a thread so a chatty worker never blocks on a full pipe.
+#[cfg(unix)]
+struct StderrReader(std::sync::mpsc::Receiver<String>);
+
+#[cfg(unix)]
+impl StderrReader {
+    fn start(child: &mut std::process::Child) -> Self {
+        let mut stderr = child.stderr.take().expect("SDK stderr");
+        let (done, text) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            if let Err(error) = stderr.read_to_string(&mut text) {
+                text = format!("{text}<reading stderr failed: {error}>");
+            }
+            // The test may have stopped waiting; nobody is left to tell.
+            drop(done.send(text));
+        });
+        Self(text)
+    }
+
+    /// Everything written to stderr; bounded, since a grandchild of a killed worker may still hold the pipe.
+    fn text(self) -> String {
+        self.0
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or_else(|_| "<stderr still open 5 s after the worker exited>".to_string())
+    }
+}
+
+#[cfg(unix)]
+const BROKEN_STDOUT: &str = "event stream write failed (downstream closed?)";
+
+/// The next frame, failing the test after `FRAME_WAIT`; hands `stdout` back so the test can close it.
+#[cfg(unix)]
+fn read_message_within(stdout: BufReader<ChildStdout>) -> (Value, BufReader<ChildStdout>) {
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut stdout = stdout;
+        let message = read_message(&mut stdout);
+        drop(done.send((message, stdout)));
+    });
+    result
+        .recv_timeout(FRAME_WAIT)
+        .expect("the worker went silent or closed stdout")
+}
+
+/// A worker past `started`, its stderr collected on a thread.
+#[cfg(unix)]
+struct StartedWorker {
+    child: std::process::Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    stderr: StderrReader,
+}
+
+#[cfg(unix)]
+impl StartedWorker {
+    /// Spawns `cmd` with stderr piped, reads `ready`, sends `start` on `plan` and reads `started`.
+    fn start(mut cmd: Command, plan: &Value) -> Self {
+        let mut child = cmd.stderr(Stdio::piped()).spawn().expect("launch Orno");
+        let stderr = StderrReader::start(&mut child);
+        let mut stdin = child.stdin.take().expect("SDK stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
+        let (ready, stdout) = read_message_within(stdout);
+        assert_eq!(ready["type"], "ready", "{ready}");
+        send(&mut stdin, &start_frame(plan, &json!({})));
+        let (started, stdout) = read_message_within(stdout);
+        assert_eq!(started["type"], "started", "{started}");
+        Self {
+            child,
+            stdin,
+            stdout,
+            stderr,
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_host_that_stops_reading_stdout_cannot_keep_the_worker_past_its_deadline() {
+    let plan = json!({
+        "budget": {"max_agent_calls": 1, "timeout_secs": 3},
+        "commands": {"spew": {"argv": ["sh", "-c", "head -c 200000 /dev/zero | tr '\\0' x"]}}
+    });
+    let StartedWorker {
+        mut child,
+        mut stdin,
+        stdout,
+        stderr: stderr_reader,
+    } = StartedWorker::start(sdk_command(), &plan);
+
+    // Ten calls of 200 KB output each, well over the pipe buffer, and nobody reads them.
+    for id in 1..=10 {
+        send(
+            &mut stdin,
+            &json!({"type": "call", "id": id, "kind": "cmd", "name": "spew", "payload": {"args": []}}),
+        );
+    }
+    let status = exit_within(&mut child, std::time::Duration::from_secs(30));
+    drop(stdout);
+    drop(stdin);
+    let stderr = stderr_reader.text();
+
+    let status = status.unwrap_or_else(|| {
+        panic!("the worker outlived its 3 s budget plus the drain grace: {stderr}")
+    });
+    assert!(
+        !status.success(),
+        "a run whose output was lost cannot succeed: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_with_a_held_call_drains_run_finished_and_exits_143() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let HeldCall {
+        mut child,
+        stdin,
+        frames,
+        ..
+    } = HeldCall::new(dir.path());
+
+    let kill = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("invoke kill");
+    assert!(kill.success(), "kill -TERM must succeed");
+    let status = exit_within(&mut child, std::time::Duration::from_secs(15));
+    let rest = frames.rest();
+    drop(stdin);
+
+    let status = status.expect("the worker ignored SIGTERM");
+    assert_eq!(status.code(), Some(143), "{status:?}: {rest:?}");
+    let last_event = rest
+        .iter()
+        .rev()
+        .find(|frame| frame["type"] == "event")
+        .unwrap_or_else(|| panic!("no event after SIGTERM: {rest:?}"));
+    let event = &last_event["event"]["event"];
+    assert_eq!(event["type"], "run_finished", "{rest:?}");
+    assert_eq!(event["ok"], false, "{event}");
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_stdout_mid_run_ends_the_worker_well_before_its_budget() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let mut plan = callback_plan(None);
+    // Far above the 15 s limit below, so only the broken stdout can end the run in time.
+    plan["budget"]["timeout_secs"] = json!(60);
+    let StartedWorker {
+        mut child,
+        mut stdin,
+        stdout,
+        stderr: stderr_reader,
+    } = StartedWorker::start(scripted_lookup_command(dir.path()), &plan);
+
+    drop(stdout);
+    send(
+        &mut stdin,
+        &json!({"type": "call", "id": 1, "kind": "agent", "name": "helper",
+            "payload": {"prompt": "who is ada?"}}),
+    );
+    let status = exit_within(&mut child, std::time::Duration::from_secs(15));
+    drop(stdin);
+    let stderr = stderr_reader.text();
+
+    let status = status.unwrap_or_else(|| {
+        panic!("a closed stdout left the worker waiting on its 60 s budget: {stderr}")
+    });
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains(BROKEN_STDOUT), "{stderr}");
+    assert!(
+        !stderr.contains("wall_clock"),
+        "the budget, not the broken stdout, ended the run: {stderr}"
+    );
+}
+
+// Nothing in the run fails, so only the broken stdout (latched mid-run or at `finished`) can make the exit non-zero.
+#[cfg(unix)]
+#[test]
+fn an_ok_run_whose_final_frames_cannot_be_written_exits_non_zero() {
+    let StartedWorker {
+        mut child,
+        mut stdin,
+        stdout,
+        stderr: stderr_reader,
+    } = StartedWorker::start(sdk_command(), &small_budget());
+
+    drop(stdout);
+    send(&mut stdin, &finish_frame());
+    let status = exit_within(&mut child, std::time::Duration::from_secs(15));
+    drop(stdin);
+    let stderr = stderr_reader.text();
+
+    let status = status
+        .unwrap_or_else(|| panic!("the worker hung on `finish` with stdout closed: {stderr}"));
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains(BROKEN_STDOUT), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stdout_closed_before_ready_ends_the_worker_without_start() {
+    let (reader, writer) = std::io::pipe().expect("stdout pipe");
+    drop(reader);
+    let mut cmd = sdk_command();
+    cmd.stdout(Stdio::from(writer)).stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("launch Orno");
+    // Closes the parent's copy of the pipe's write end, which `cmd` still holds.
+    drop(cmd);
+    let stderr_reader = StderrReader::start(&mut child);
+    let stdin = child.stdin.take().expect("SDK stdin");
+
+    let status = exit_within(&mut child, std::time::Duration::from_secs(15));
+    drop(stdin);
+    let stderr = stderr_reader.text();
+
+    let status = status
+        .unwrap_or_else(|| panic!("the worker waited for `start` with nowhere to write: {stderr}"));
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains(BROKEN_STDOUT), "{stderr}");
+}
+
+#[test]
+fn a_host_that_reads_everything_gets_finished_last_and_exit_zero() {
+    let mut child = sdk();
+    let mut stdin = child.stdin.take().expect("SDK stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
+    assert_eq!(read_message(&mut stdout)["type"], "ready");
+    send(&mut stdin, &start_frame(&small_budget(), &json!({})));
+    assert_eq!(read_message(&mut stdout)["type"], "started");
+    let frames = Frames::read(stdout);
+
+    send(&mut stdin, &finish_frame());
+    let rest = frames.rest();
+    let status = exit_within(&mut child, std::time::Duration::from_secs(15));
+    drop(stdin);
+
+    let last = rest
+        .last()
+        .unwrap_or_else(|| panic!("nothing after `started`"));
+    assert_eq!(last["type"], "finished", "{rest:?}");
+    assert_eq!(last["ok"], true, "{last}");
+    assert!(
+        rest.iter()
+            .any(|frame| frame["type"] == "event"
+                && frame["event"]["event"]["type"] == "run_finished"),
+        "{rest:?}"
+    );
+    let status = status.expect("the worker did not exit after `finished`");
+    assert!(status.success(), "{status:?}");
 }
