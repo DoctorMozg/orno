@@ -137,17 +137,6 @@ fn hook_outcome(
     })
 }
 
-/// A subagent's hook abort ends this loop too, keeping the child's hook and reason.
-fn surface_hook_abort(err: AgentError) -> AgentError {
-    match err {
-        AgentError::Tool {
-            source: ToolError::HookAborted { hook, reason },
-            ..
-        } => AgentError::HookAborted { hook, reason },
-        other => other,
-    }
-}
-
 /// Inputs fixed for the whole `run` plus the history that grows with it.
 pub(super) struct RunState<'a> {
     pub(super) run_id: &'a str,
@@ -203,6 +192,28 @@ impl RunState<'_> {
             return Err(self.cancelled());
         }
         Ok(())
+    }
+
+    fn tool_failure(&self, tool_name: &str, error: AgentError) -> AgentError {
+        match error {
+            AgentError::Tool {
+                source: ToolError::HookAborted { hook, reason },
+                ..
+            } => AgentError::HookAborted { hook, reason },
+            // The SDK fires cancel before retiring callback waiters, which can break
+            // the pipe between the select's signal poll and its tool poll.
+            AgentError::Tool {
+                source: ToolError::Invocation { ref source, .. },
+                ..
+            } if tool_name.starts_with("callback.")
+                && source
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|err| err.kind() == std::io::ErrorKind::BrokenPipe) =>
+            {
+                self.check_cancel().err().unwrap_or(error)
+            },
+            other => other,
+        }
     }
 
     fn model_output_cap(&self) -> usize {
@@ -1200,7 +1211,7 @@ impl LoopAgent {
             let Some(content) = content else {
                 return Err(st.cancelled());
             };
-            content.map_err(surface_hook_abort)?
+            content.map_err(|error| st.tool_failure(tool_name, error))?
         };
 
         self.protect_text(&st.req.middleware, &mut feedback.content)?;

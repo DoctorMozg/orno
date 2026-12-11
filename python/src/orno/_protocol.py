@@ -25,6 +25,7 @@ class Ready(TypedDict):
     type: Literal["ready"]
     run_id: str
     version: str
+    capabilities: list[str]
 
 
 class Started(TypedDict):
@@ -81,6 +82,21 @@ def optional_field(
     return field(value, key, expected)
 
 
+def _capabilities(value: Mapping[str, JsonValue]) -> list[str]:
+    # An older worker sends no list; it supports no optional feature.
+    if "capabilities" not in value:
+        return []
+    listed = value["capabilities"]
+    if not isinstance(listed, list):
+        raise OrnoError("Orno sent an invalid 'capabilities' field")
+    names: list[str] = []
+    for name in listed:
+        if not isinstance(name, str):
+            raise OrnoError("Orno sent an invalid 'capabilities' field")
+        names.append(name)
+    return names
+
+
 def _reject_constant(value: str) -> JsonValue:
     raise ValueError(f"Unsupported JSON constant {value!r}")
 
@@ -97,6 +113,7 @@ def decode_frame(line: bytes) -> EngineFrame:
                 "type": "ready",
                 "run_id": field(value, "run_id", str),
                 "version": field(value, "version", str),
+                "capabilities": _capabilities(value),
             }
         case "started":
             return {"type": "started"}

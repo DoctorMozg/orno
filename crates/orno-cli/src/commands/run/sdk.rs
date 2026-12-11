@@ -330,8 +330,7 @@ impl InFlight {
             );
             return;
         };
-        // Fire before dropping the callbacks: the agent loop then sees the cancel, not a
-        // vanished callback host.
+        // The agent loop rechecks this signal if retiring callbacks breaks their pipe.
         handle.cancel();
         hub.cancel_node(node_id);
         self.cancelled.insert(id);
