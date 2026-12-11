@@ -16,7 +16,8 @@ use orno_core::events::redactor::{RedactionSnapshot, valid_output_schema};
 use orno_core::events::{CallMetadata, DeltaRedactor, NodeFailure, Redactor, StreamingSink};
 use orno_core::execution::{RunnerConfig, ScriptRunOutcome, new_run_id};
 use orno_core::llm::{OrnoChatMessage, StreamDelta, StreamObserver};
-use orno_core::middleware::privacy::Boundary;
+use orno_core::middleware::privacy::{self, Boundary, Disposition, Payload};
+use orno_core::middleware::{MiddlewareConfig, ResolvedMiddleware};
 use orno_core::node::CallControls;
 use orno_core::script::{CallRequest, ExternalReply, HostCall, HostKind, ScriptEvent, ScriptRun};
 use orno_core::tool::{CallbackCall, CallbackHub, CallbackReply};
@@ -49,7 +50,12 @@ pub(super) struct Session {
     incoming: mpsc::Receiver<Result<Incoming>>,
     callbacks: Arc<CallbackHub>,
     callback_calls: mpsc::UnboundedReceiver<CallbackCall>,
-    agent_schemas: HashMap<String, Arc<Value>>,
+    structured_replies: serde_json::Result<HashMap<String, Arc<StructuredReply>>>,
+}
+
+struct StructuredReply {
+    schema: Value,
+    policy: ResolvedMiddleware,
 }
 
 #[derive(Deserialize)]
@@ -67,7 +73,8 @@ pub(super) struct StartRequest {
 }
 
 impl StartRequest {
-    fn agent_schemas(&self) -> HashMap<String, Arc<Value>> {
+    fn structured_replies(&self) -> serde_json::Result<HashMap<String, Arc<StructuredReply>>> {
+        let defaults = middleware_config(&self.plan)?;
         self.plan["agents"]
             .as_object()
             .into_iter()
@@ -76,7 +83,17 @@ impl StartRequest {
                 let schema = agent
                     .get("output_schema")
                     .filter(|schema| !schema.is_null())?;
-                Some((name.clone(), Arc::new(schema.clone())))
+                Some((name, agent, schema))
+            })
+            .map(|(name, agent, schema)| {
+                let policy = defaults.resolve(Some(&middleware_config(agent)?));
+                Ok((
+                    name.clone(),
+                    Arc::new(StructuredReply {
+                        schema: schema.clone(),
+                        policy,
+                    }),
+                ))
             })
             .collect()
     }
@@ -102,6 +119,14 @@ impl StartRequest {
             ..RunFlags::default()
         })
     }
+}
+
+fn middleware_config(scope: &Value) -> serde_json::Result<MiddlewareConfig> {
+    scope
+        .get("middleware")
+        .map(MiddlewareConfig::deserialize)
+        .transpose()
+        .map(Option::unwrap_or_default)
 }
 
 fn option_count(option: &str, value: Option<&Number>) -> Result<Option<u64>> {
@@ -239,7 +264,7 @@ impl Session {
             incoming: receiver,
             callbacks,
             callback_calls,
-            agent_schemas: HashMap::new(),
+            structured_replies: Ok(HashMap::new()),
         };
         send(
             &session.out,
@@ -258,7 +283,8 @@ impl Session {
         };
         match request.transpose()? {
             Some(Incoming::Start(request)) => {
-                session.agent_schemas = request.agent_schemas();
+                // Leave plan errors to the canonical validator, which masks rule values.
+                session.structured_replies = request.structured_replies();
                 Ok((session, request))
             },
             _ => bail!("expected an SDK run plan"),
@@ -355,7 +381,7 @@ struct InFlight {
 struct PendingCall {
     kind: HostKind,
     node_id: Arc<str>,
-    output_schema: Option<Arc<Value>>,
+    structured_reply: Option<Arc<StructuredReply>>,
     agent: Option<AgentCall>,
 }
 
@@ -486,8 +512,8 @@ impl PendingCall {
     }
 
     fn protect_reply(&self, reply: &mut ExternalReply, snapshot: &RedactionSnapshot<'_>) -> bool {
-        let schema = self.output_schema.as_deref().filter(|_| reply.ok);
-        if schema.is_some() {
+        let structured = self.structured_reply.as_deref().filter(|_| reply.ok);
+        if structured.is_some() {
             let Some(text) = reply.value.get_mut("text") else {
                 return false;
             };
@@ -525,14 +551,8 @@ impl PendingCall {
         if !snapshot.protect_json(&mut reply.value, boundary) {
             return false;
         }
-        if let Some(schema) = schema {
-            let Some(answer) = reply.value.get("json") else {
-                return false;
-            };
-            if !valid_output_schema(schema, answer) {
-                return false;
-            }
-            let Some(text) = safe_structured_text(snapshot, answer) else {
+        if let Some(structured) = structured {
+            let Some(text) = structured.safe_text(snapshot, &reply.value) else {
                 return false;
             };
             reply.value["text"] = text;
@@ -549,30 +569,55 @@ impl PendingCall {
     }
 }
 
-fn safe_structured_text(snapshot: &RedactionSnapshot<'_>, answer: &Value) -> Option<Value> {
-    let canonical = answer.to_string();
-    let safe = |text: String| {
-        if serde_json::from_str::<Value>(&text).ok().as_ref() != Some(answer) {
+impl StructuredReply {
+    fn safe_text(&self, snapshot: &RedactionSnapshot<'_>, reply: &Value) -> Option<Value> {
+        let answer = reply.get("json")?;
+        if !valid_output_schema(&self.schema, answer) {
             return None;
         }
-        let mut text = Value::String(text);
-        snapshot
-            .protect_json(&mut text, Boundary::Identity)
-            .then_some(text)
-    };
-    if let Some(text) = safe(canonical.clone()) {
-        return Some(text);
-    }
-    for spelling in JsonSpelling::ALTERNATES {
-        let text = repair_json_spelling(snapshot, &canonical, None, spelling);
-        // A collision can appear only after this JSON is encoded as the reply's text string.
-        let quoted = serde_json::to_string(&text).expect("serializing JSON text");
-        let alternate = repair_json_spelling(snapshot, &text, Some(&quoted), spelling);
-        if let Some(text) = safe(alternate.into_owned()) {
+        let canonical = answer.to_string();
+        let safe = |text: String| {
+            if serde_json::from_str::<Value>(&text).ok().as_ref() != Some(answer) {
+                return None;
+            }
+            let mut text = Value::String(text);
+            if !snapshot.protect_json(&mut text, Boundary::Identity) {
+                return None;
+            }
+            if self.policy.pii.is_some() {
+                let mut candidate = reply.clone();
+                // Core checks the result and its transcript separately.
+                if candidate["transcript"].is_array() {
+                    candidate.as_object_mut()?.remove("transcript");
+                }
+                candidate["text"] = text.clone();
+                // The snapshot already checked secrets. Do not reenter its redactor.
+                let decision = privacy::apply(
+                    Payload::Json(&mut candidate),
+                    Boundary::Identity,
+                    &self.policy,
+                    None,
+                );
+                if decision.disposition != Disposition::Unchanged {
+                    return None;
+                }
+            }
+            Some(text)
+        };
+        if let Some(text) = safe(canonical.clone()) {
             return Some(text);
         }
+        for spelling in JsonSpelling::ALTERNATES {
+            let text = repair_json_spelling(snapshot, &canonical, None, spelling);
+            // A collision can appear only after this JSON is encoded as the reply's text string.
+            let quoted = serde_json::to_string(&text).expect("serializing JSON text");
+            let alternate = repair_json_spelling(snapshot, &text, Some(&quoted), spelling);
+            if let Some(text) = safe(alternate.into_owned()) {
+                return Some(text);
+            }
+        }
+        None
     }
-    None
 }
 
 fn take_array_contents(value: &mut Value, field: &str) -> Option<Vec<Value>> {
@@ -772,12 +817,15 @@ impl Call {
         let mut pending = PendingCall {
             kind,
             node_id: Arc::from(call.node_id()),
-            output_schema: session.agent_schemas.get(&call.name).cloned(),
+            structured_reply: None,
             agent: None,
         };
         if kind != HostKind::Agent {
             return Ok((call, pending));
         }
+        let structured = session.structured_replies.as_ref();
+        let structured = structured.map_err(|_| anyhow!("invalid SDK reply middleware"))?;
+        pending.structured_reply = structured.get(&call.name).cloned();
         let (handle, signal) = cancel_pair();
         let deltas = self.stream.then(|| {
             Arc::new(SdkDeltas {
@@ -874,42 +922,100 @@ fn admit_frame(
 ) -> Result<bool> {
     let mut line = serde_json::to_vec(frame).context("encoding SDK frame")?;
     line.push(b'\n');
-    if admit_wire_line(out, snapshot, &mut line) {
-        return Ok(true);
+    if snapshot.has_wire_match(&line, 0..line.len()) {
+        // Fixed ASCII metadata appears verbatim in the canonical JSON.
+        if fixed_metadata.iter().any(|value| {
+            !snapshot.protect_json(&mut Value::String((*value).to_string()), Boundary::Identity)
+        }) {
+            return Ok(false);
+        }
+        let canonical = std::str::from_utf8(&line).expect("JSON is UTF-8");
+        let Some(candidate) = repair_wire_line(snapshot, canonical) else {
+            return Ok(false);
+        };
+        line = candidate;
     }
+    line.pop(); // SdkOut supplies the newline included in the safety check.
+    out.enqueue(line);
+    ensure!(!out.is_broken(), "{STDOUT_STOPPED}");
+    Ok(true)
+}
 
-    // Fixed ASCII metadata appears verbatim in the canonical JSON.
-    if fixed_metadata.iter().any(|value| {
-        !snapshot.protect_json(&mut Value::String((*value).to_string()), Boundary::Identity)
-    }) {
-        return Ok(false);
-    }
-    let canonical = std::str::from_utf8(&line).expect("JSON is UTF-8");
+fn repair_wire_line(snapshot: &RedactionSnapshot<'_>, canonical: &str) -> Option<Vec<u8>> {
+    let mut shortest = None;
     for spelling in JsonSpelling::ALTERNATES {
         let Cow::Owned(alternate) = repair_json_spelling(snapshot, canonical, None, spelling)
         else {
             continue;
         };
-        let mut alternate = alternate.into_bytes();
-        if admit_wire_line(out, snapshot, &mut alternate)
-            || admit_marker_encodings(out, snapshot, &alternate)
-        {
-            return Ok(true);
+        let alternate = alternate.into_bytes();
+        if snapshot.has_wire_match(&alternate, 0..alternate.len()) {
+            consider_marker_encodings(snapshot, &alternate, &mut shortest);
+        } else if shorter(shortest.as_deref(), alternate.len()) {
+            if alternate.len() == canonical.len() + 1 {
+                // Every spelling change adds at least a byte.
+                return Some(alternate);
+            }
+            shortest = Some(alternate);
         }
     }
-    Ok(admit_marker_encodings(out, snapshot, &line))
+    consider_marker_encodings(snapshot, canonical.as_bytes(), &mut shortest);
+    consider_single_escapes(snapshot, canonical, &mut shortest);
+    shortest
 }
 
-fn admit_wire_line(out: &SdkOut, snapshot: &RedactionSnapshot<'_>, line: &mut Vec<u8>) -> bool {
-    if snapshot.has_wire_match(line, 0..line.len()) {
-        return false;
+fn shorter(shortest: Option<&[u8]>, len: usize) -> bool {
+    shortest.is_none_or(|line| len < line.len())
+}
+
+fn consider_single_escapes(
+    snapshot: &RedactionSnapshot<'_>,
+    canonical: &str,
+    shortest: &mut Option<Vec<u8>>,
+) {
+    const MAX_SCALAR_CHOICES: usize = 16;
+    // A single edit must touch the first match. Cap the number of full rescans.
+    let Some(matched) = first_wire_match(snapshot, canonical.as_bytes()) else {
+        return;
+    };
+    let sites = json_edit_sites(canonical, false, JsonSpelling::LowerEscape)
+        .skip_while(|site| site.source < matched.start)
+        .take_while(|site| site.source < matched.end)
+        .take(MAX_SCALAR_CHOICES);
+    let mut candidate = canonical.to_owned();
+    let mut escape = String::new();
+    for site in sites {
+        let ch = site.scalar.expect("scalar escape site");
+        let source = site.source..site.source + ch.len_utf8();
+        for spelling in [JsonSpelling::LowerEscape, JsonSpelling::UpperEscape] {
+            escape.clear();
+            write_json_escape(&mut escape, ch, spelling);
+            if !shorter(
+                shortest.as_deref(),
+                canonical.len() + escape.len() - source.len(),
+            ) {
+                continue;
+            }
+            candidate.replace_range(source.clone(), &escape);
+            if !snapshot.has_wire_match(candidate.as_bytes(), 0..candidate.len()) {
+                *shortest = Some(candidate.as_bytes().to_vec());
+            }
+            candidate.replace_range(
+                site.source..site.source + escape.len(),
+                &canonical[source.clone()],
+            );
+        }
     }
-    line.pop(); // SdkOut supplies the newline checked above.
-    out.enqueue(std::mem::take(line));
-    true
 }
 
-fn admit_marker_encodings(out: &SdkOut, snapshot: &RedactionSnapshot<'_>, line: &[u8]) -> bool {
+fn consider_marker_encodings(
+    snapshot: &RedactionSnapshot<'_>,
+    line: &[u8],
+    shortest: &mut Option<Vec<u8>>,
+) {
+    if !shorter(shortest.as_deref(), line.len() + 5) {
+        return;
+    }
     let encoded = std::str::from_utf8(line).expect("JSON is UTF-8");
     let mut markers = encoded
         .match_indices("***")
@@ -920,11 +1026,11 @@ fn admit_marker_encodings(out: &SdkOut, snapshot: &RedactionSnapshot<'_>, line: 
         })
         .collect::<Vec<_>>();
     let Some(&first) = markers.first() else {
-        return false;
+        return;
     };
     let prefix = &encoded[..first];
     if snapshot.has_wire_match(prefix.as_bytes(), 0..prefix.len()) {
-        return false;
+        return;
     }
     markers.push(line.len());
     let suffixes = markers
@@ -941,25 +1047,29 @@ fn admit_marker_encodings(out: &SdkOut, snapshot: &RedactionSnapshot<'_>, line: 
         ]
         .concat()
     });
-    if let Some(mut alternate) =
+    if let Some(alternate) =
         independent_marker_spelling(snapshot, prefix, suffixes.clone(), &spellings)
-        && admit_wire_line(out, snapshot, &mut alternate)
+        && shorter(shortest.as_deref(), alternate.len())
+        && !snapshot.has_wire_match(&alternate, 0..alternate.len())
     {
-        return true;
+        *shortest = Some(alternate);
     }
     // A later match can invalidate an earlier greedy choice. Try uniform spellings as a fallback.
     for spelling in &spellings[1..] {
-        let mut alternate = Vec::with_capacity(line.len());
+        let len = line.len() + (spelling.len() - 3) * (markers.len() - 1);
+        if !shorter(shortest.as_deref(), len) {
+            continue;
+        }
+        let mut alternate = Vec::with_capacity(len);
         alternate.extend_from_slice(prefix.as_bytes());
         for suffix in suffixes.clone() {
             alternate.extend_from_slice(spelling.as_bytes());
             alternate.extend_from_slice(suffix.as_bytes());
         }
-        if admit_wire_line(out, snapshot, &mut alternate) {
-            return true;
+        if !snapshot.has_wire_match(&alternate, 0..alternate.len()) {
+            *shortest = Some(alternate);
         }
     }
-    false
 }
 
 fn independent_marker_spelling<'a>(
@@ -1030,13 +1140,7 @@ fn repair_json_spelling<'a>(
         }
         alternate.push_str(&source[copied..site.source]);
         let width = if let Some(ch) = site.scalar {
-            for unit in ch.encode_utf16(&mut [0; 2]) {
-                if matches!(spelling, JsonSpelling::UpperEscape) {
-                    write!(alternate, r"\u{unit:04X}").expect("write to String");
-                } else {
-                    write!(alternate, r"\u{unit:04x}").expect("write to String");
-                }
-            }
+            write_json_escape(&mut alternate, ch, spelling);
             ch.len_utf8()
         } else {
             alternate.push(' ');
@@ -1050,6 +1154,16 @@ fn repair_json_spelling<'a>(
     } else {
         alternate.push_str(&source[copied..]);
         Cow::Owned(alternate)
+    }
+}
+
+fn write_json_escape(out: &mut String, ch: char, spelling: JsonSpelling) {
+    for unit in ch.encode_utf16(&mut [0; 2]) {
+        if matches!(spelling, JsonSpelling::UpperEscape) {
+            write!(out, r"\u{unit:04X}").expect("write to String");
+        } else {
+            write!(out, r"\u{unit:04x}").expect("write to String");
+        }
     }
 }
 
@@ -1295,7 +1409,7 @@ mod tests {
             incoming,
             callbacks,
             callback_calls,
-            agent_schemas: std::collections::HashMap::new(),
+            structured_replies: Ok(std::collections::HashMap::new()),
         };
         (session, requests)
     }
@@ -1462,11 +1576,26 @@ mod tests {
 
     #[test]
     fn sdk_reply_keeps_clean_command_output_within_fifo_after_wire_repair() {
-        let late_token = r#"true,"type""#;
+        command_output_within_fifo(&[r#"true,"type""#], &"x".repeat(1500));
+    }
+
+    #[test]
+    fn sdk_reply_finds_an_alternate_scalar_within_fifo() {
+        command_output_within_fifo(&[r#"fixturetail""#, r"\u0066ixture"], "fixturetail");
+    }
+
+    #[test]
+    fn sdk_reply_uses_a_single_edit_for_overlapping_matches_within_fifo() {
+        command_output_within_fifo(&[r#""x***"#, r#"***y""#], "x***y");
+    }
+
+    fn command_output_within_fifo(late_tokens: &[&str], stdout: &str) {
         let redactor = Redactor::default();
-        redactor.register(late_token);
+        for token in late_tokens {
+            redactor.register(token);
+        }
         let captured = CapturedFrames::default();
-        let value = json!({"ok": true, "stdout": "x".repeat(1500), "stderr": "y".repeat(1500)});
+        let value = json!({"ok": true, "stdout": stdout, "stderr": "y".repeat(1500)});
         let canonical = serde_json::to_string(&super::ReplyFrame {
             id: 41,
             ok: true,
@@ -1474,7 +1603,7 @@ mod tests {
             value: &value,
         })
         .unwrap();
-        assert!(canonical.contains(late_token));
+        assert!(late_tokens.iter().any(|token| canonical.contains(token)));
         // Allow the newline and one alternate scalar escape above the compact reply size.
         let out = SdkOut::new(captured.clone(), canonical.len() + 6).expect("start writer");
         let mut in_flight = InFlight::default();
@@ -1483,7 +1612,7 @@ mod tests {
             super::PendingCall {
                 kind: super::HostKind::Cmd,
                 node_id: Arc::from("fixture#1"),
-                output_schema: None,
+                structured_reply: None,
                 agent: None,
             },
         );
@@ -1504,7 +1633,7 @@ mod tests {
         );
         let bytes = captured.0.lock().unwrap();
         let wire = std::str::from_utf8(&bytes).unwrap();
-        assert!(!wire.contains(late_token));
+        assert!(!late_tokens.iter().any(|token| wire.contains(token)));
         let reply: serde_json::Value = serde_json::from_str(wire).expect("single reply");
         assert_eq!(
             reply,
@@ -1555,7 +1684,7 @@ mod tests {
             "secrets": {},
         }))
         .expect("SDK start request");
-        session.agent_schemas = start.agent_schemas();
+        session.structured_replies = start.structured_replies();
         let (events, mut runner_events) = mpsc::unbounded_channel();
         let redactor = Arc::new(Redactor::default());
         let request = serde_json::from_value(json!({
