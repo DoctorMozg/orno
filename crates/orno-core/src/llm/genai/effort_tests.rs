@@ -380,7 +380,7 @@ async fn checked_completion_matches_locked_adapter_wire_defaults(
     }
     let captured = server.received_requests().await.unwrap();
     assert_eq!(captured.len(), 4);
-    for pair in captured.chunks_exact(2) {
+    for pair in captured.as_chunks::<2>().0 {
         assert_eq!(pair[0].method, pair[1].method);
         assert_eq!(pair[0].url, pair[1].url);
         assert_eq!(pair[0].headers, pair[1].headers);

@@ -2252,31 +2252,14 @@ struct BurstSdk {
 }
 
 fn start_stdout_burst(timeout_secs: u64) -> (BurstSdk, HeldProvider) {
-    let state_response = |turn: u64| {
-        let mut response = provider_tool("SetState", &json!({"key": "turn", "value": turn}));
-        response["choices"][0]["message"]["tool_calls"][0]["id"] = json!(format!("state{turn}"));
-        response
-    };
-    let mut responses: Vec<_> = (1..BURST_TOOL_TURNS).map(state_response).collect();
-    responses.push(json!({
-        "id": "last", "object": "chat.completion", "model": "m",
-        "choices": [{"index": 0, "finish_reason": "stop", "message": {
-            "role": "assistant", "content": "done"
-        }}],
-        "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
-    }));
-    let provider = HeldProvider::sequence(None, state_response(0), responses);
+    let provider = burst_provider();
     let command_gate = std::net::TcpListener::bind("127.0.0.1:0").expect("bind command gate");
     command_gate
         .set_nonblocking(true)
         .expect("bound command gate");
     let mut plan = cutoff_plan(&provider.url, false);
     plan["budget"]["timeout_secs"] = json!(timeout_secs);
-    let helper = &mut plan["agents"]["helper"];
-    helper["allowed_tools"] = json!(["SetState"]);
-    helper["policy"]["max_iterations"] = json!(BURST_TOOL_TURNS + 1);
-    helper["policy"]["max_tool_calls"] = json!(BURST_TOOL_TURNS);
-    helper["policy"]["allow_context_writes"] = json!(true);
+    configure_burst_agent(&mut plan["agents"]["helper"], &provider);
     add_payload_command(&mut plan, &command_gate);
     let child = sdk_command()
         .env("TOKIO_WORKER_THREADS", "1")
@@ -2311,6 +2294,31 @@ fn start_stdout_burst(timeout_secs: u64) -> (BurstSdk, HeldProvider) {
         },
         provider,
     )
+}
+
+fn burst_provider() -> HeldProvider {
+    let state_response = |turn: u64| {
+        let mut response = provider_tool("SetState", &json!({"key": "turn", "value": turn}));
+        response["choices"][0]["message"]["tool_calls"][0]["id"] = json!(format!("state{turn}"));
+        response
+    };
+    let mut responses: Vec<_> = (1..BURST_TOOL_TURNS).map(state_response).collect();
+    responses.push(json!({
+        "id": "last", "object": "chat.completion", "model": "m",
+        "choices": [{"index": 0, "finish_reason": "stop", "message": {
+            "role": "assistant", "content": "done"
+        }}],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
+    }));
+    HeldProvider::sequence(None, state_response(0), responses)
+}
+
+fn configure_burst_agent(agent: &mut Value, provider: &HeldProvider) {
+    agent["base_url"] = json!(provider.url);
+    agent["allowed_tools"] = json!(["SetState"]);
+    agent["policy"]["max_iterations"] = json!(BURST_TOOL_TURNS + 1);
+    agent["policy"]["max_tool_calls"] = json!(BURST_TOOL_TURNS);
+    agent["policy"]["allow_context_writes"] = json!(true);
 }
 
 fn assert_burst_events(raw: &[Value], turns: u64) {
@@ -2376,13 +2384,54 @@ fn cancel_grace_starts_with_stdout_already_blocked_on_fail() {
     assert_cancel_grace_with_paused_stdout(&fail_frame(), false, true);
 }
 
+#[test]
+fn cancel_grace_retains_a_nested_refusal_during_event_backpressure() {
+    if let Ok(address) = std::env::var(PAYLOAD_GATE) {
+        write_gated_command_payload(address);
+        return;
+    }
+    let burst = burst_provider();
+    let (mut paused, stdin) = start_paused_sdk(Some(&burst));
+    let sent = paused.send_terminal(stdin, &finish_frame(), true);
+    let (mut held, _) = paused.gate.accept().expect("cancel reply gate connected");
+
+    paused.provider.release();
+    expect_cutoff_log(&paused.logs, CutoffLog::CallbackRefused, &mut paused.child);
+    burst.release();
+    expect_cutoff_log(&paused.logs, CutoffLog::StdoutSaturated, &mut paused.child);
+    let (expired, hub_closed) =
+        observe_grace_and_hub_close(&paused.logs, sent, sent + GRACE_LATEST_EXPIRY);
+    assert!(expired.is_some() && hub_closed, "{expired:?}, {hub_closed}");
+
+    paused.resume_reading.send(()).expect("resume stdout");
+    held.write_all(b"1").expect("release cancel reply gate");
+    let raw = paused
+        .frames
+        .rest(Instant::now() + FRAME_WAIT)
+        .unwrap_or_else(|error| stop_worker(&mut paused.child, error));
+    let status = wait_for_worker(&mut paused.child, Instant::now() + FRAME_WAIT);
+    let ended = Cutoff {
+        timeline: raw.into_iter().map(frame_body).collect(),
+        status,
+        stderr: paused.stderr.join().expect("stderr reader"),
+        released: paused.provider.finish(),
+    };
+    assert!(ended.status.success(), "{}", ended.stderr);
+    let root = ended.position("helper finish", is_cutoff_sibling_finish);
+    assert_eq!(ended.timeline[root]["failure"]["kind"], "executor_error");
+    let leaf = ended.position("leaf failure", is_cutoff_leaf_failure);
+    let run = ended.position("run finish", |frame| frame["type"] == "run_finished");
+    assert!(leaf < root && root < run, "{leaf}, {root}, {run}");
+    assert_eq!(ended.timeline.last().expect("finished frame")["ok"], true);
+}
+
 fn assert_cancel_grace_with_paused_stdout(terminal: &Value, ok: bool, block_before_terminal: bool) {
     if let Ok(address) = std::env::var(PAYLOAD_GATE) {
         write_gated_command_payload(address);
         return;
     }
 
-    let (mut paused, stdin) = start_paused_sdk();
+    let (mut paused, stdin) = start_paused_sdk(None);
     let terminal_sent = paused.send_terminal(stdin, terminal, block_before_terminal);
     let PausedSdk {
         mut child,
@@ -2480,9 +2529,12 @@ impl PausedSdk {
     }
 }
 
-fn start_paused_sdk() -> (PausedSdk, ChildStdin) {
+fn start_paused_sdk(burst: Option<&HeldProvider>) -> (PausedSdk, ChildStdin) {
     let lookup = provider_tool("callback_lookup", &json!({"q": "ada"}));
-    let provider = HeldProvider::start(None, lookup.clone());
+    let first = burst
+        .is_some()
+        .then(|| provider_tool("subagent_leaf", &json!({"prompt": "find Ada"})));
+    let provider = HeldProvider::start(first, lookup.clone());
     let unanswered = HeldProvider::start(None, lookup);
     let gate = std::net::TcpListener::bind("127.0.0.1:0").expect("bind reply gate");
     gate.set_nonblocking(true)
@@ -2492,24 +2544,25 @@ fn start_paused_sdk() -> (PausedSdk, ChildStdin) {
     command_gate
         .set_nonblocking(true)
         .expect("bound command gate");
-    let plan = paused_stdout_plan(&provider, &unanswered, &command_gate);
+    let mut plan = paused_stdout_plan(&provider, &unanswered, &command_gate, burst.is_some());
+    if let Some(burst) = burst {
+        plan["agents"]["burst"] = plan["agents"]["helper"].clone();
+        configure_burst_agent(&mut plan["agents"]["burst"], burst);
+        plan["budget"]["max_agent_calls"] = json!(4);
+    }
     let (mut child, logs, stderr) = dispatch_watching_worker(port, Some(1));
     let mut stdin = child.stdin.take().expect("SDK stdin");
     let (frames, payload_started, resume_reading) = pause_at_payload_reply(&mut child);
-    let mut timeline = Vec::new();
-    let ready = frames
-        .next_past_events_until(&mut timeline, Instant::now() + FRAME_WAIT)
-        .unwrap_or_else(|error| stop_worker(&mut child, error));
-    assert_eq!(ready["type"], "ready");
-    let mut start = start_frame(&plan, &json!({}));
-    start["max_parallel"] = json!(3);
-    send(&mut stdin, &start);
-    let started = frames
-        .next_past_events_until(&mut timeline, Instant::now() + FRAME_WAIT)
-        .unwrap_or_else(|error| stop_worker(&mut child, error));
-    assert_eq!(started["type"], "started", "{started}");
+    start_cutoff_worker(&mut child, &mut stdin, &frames, || {
+        let mut start = start_frame(&plan, &json!({}));
+        start["max_parallel"] = json!(if burst.is_some() { 4 } else { 3 });
+        start
+    });
     start_unanswered_callback(unanswered, &mut stdin, &frames, &mut child);
     start_cutoff_agent(&mut stdin, None);
+    if let Some(burst) = burst {
+        start_burst_agent(&mut stdin, &mut child, burst);
+    }
     send(
         &mut stdin,
         &json!({"type": "call", "id": 3, "kind": "cmd", "name": "payload", "payload": {}}),
@@ -2529,6 +2582,19 @@ fn start_paused_sdk() -> (PausedSdk, ChildStdin) {
         },
         stdin,
     )
+}
+
+fn start_burst_agent(stdin: &mut ChildStdin, child: &mut Child, burst: &HeldProvider) {
+    send(
+        stdin,
+        &json!({"type": "call", "id": 4, "kind": "agent", "name": "burst", "payload": {"prompt": "burst"}}),
+    );
+    burst
+        .entered
+        .recv_timeout(FRAME_WAIT)
+        .unwrap_or_else(|error| {
+            stop_worker(child, format_args!("burst provider never entered: {error}"))
+        });
 }
 
 fn pause_at_payload_reply(
@@ -2551,9 +2617,11 @@ fn paused_stdout_plan(
     provider: &HeldProvider,
     unanswered: &HeldProvider,
     command_gate: &std::net::TcpListener,
+    nested: bool,
 ) -> Value {
-    let mut plan = cutoff_plan(&provider.url, false);
-    plan["agents"]["waiting"] = plan["agents"]["helper"].clone();
+    let mut plan = cutoff_plan(&provider.url, nested);
+    let waiting = if nested { "leaf" } else { "helper" };
+    plan["agents"]["waiting"] = plan["agents"][waiting].clone();
     plan["agents"]["waiting"]["base_url"] = json!(unanswered.url);
     plan["budget"]["max_agent_calls"] = json!(3);
     add_payload_command(&mut plan, command_gate);

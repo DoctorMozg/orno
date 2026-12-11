@@ -1402,7 +1402,7 @@ mod tests {
             decision.rules,
             vec![report("many", EntityType::Regex, MAX_MATCHES)]
         );
-        assert!(at_limit == REGEX_MARKER.repeat(MAX_MATCHES));
+        assert_eq!(at_limit, REGEX_MARKER.repeat(MAX_MATCHES));
 
         let original = "x".repeat(MAX_MATCHES + 1);
         let mut text = original.clone();

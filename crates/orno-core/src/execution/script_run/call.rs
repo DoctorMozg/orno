@@ -960,10 +960,11 @@ impl CallEnv {
     }
 
     async fn reject_agent_error(mut err: NodeError) -> CallOutput {
+        let publication = callback_cutoff(&mut err).map(CutOffCause::defer_publication);
         let mut output = CallOutput::rejected(Self::executor_failure(&err));
         // The executor's deadline must be resolved before settlement delays publication.
-        if let Some(cutoff) = callback_cutoff(&mut err) {
-            output.cutoff_publication = cutoff.defer_publication().await;
+        if let Some(publish) = publication {
+            output.cutoff_publication = publish.await;
         }
         output
     }

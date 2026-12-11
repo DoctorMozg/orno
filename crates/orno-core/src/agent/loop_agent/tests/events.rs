@@ -613,7 +613,7 @@ fn assert_paid_summary_lifecycle(events: &[EventEnvelope], protect: bool) {
         })
         .collect();
     assert_eq!(lifecycle.len(), if protect { 6 } else { 8 });
-    for (index, pair) in lifecycle.chunks_exact(2).enumerate() {
+    for (index, pair) in lifecycle.as_chunks::<2>().0.iter().enumerate() {
         assert!(pair[0].seq < pair[1].seq);
         assert!(
             matches!(&pair[0].event, Event::LlmRequestStarted { run_id, node_id, prompt_excerpt, .. }

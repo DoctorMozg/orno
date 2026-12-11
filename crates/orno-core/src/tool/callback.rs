@@ -140,17 +140,21 @@ impl CutOffCause {
         self.subagent_failures.push((sink, event));
     }
 
-    /// Publishes child failures after release and holds a guard through the root's publication.
+    /// Claims publication before classification and defers child events until cutoff release.
     #[cfg(feature = "script")]
-    pub(crate) async fn defer_publication(
+    pub(crate) fn defer_publication(
         &mut self,
-    ) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+    ) -> impl Future<Output = Option<tokio::sync::OwnedRwLockReadGuard<()>>> + use<> {
         let publishing = Arc::clone(&self.publishing).try_read_owned().ok();
-        let _ = self.release.clone().changed().await;
-        for (sink, event) in self.subagent_failures.drain(..) {
-            sink.record(event).await;
+        let mut release = self.release.clone();
+        let failures = std::mem::take(&mut self.subagent_failures);
+        async move {
+            let _ = release.changed().await;
+            for (sink, event) in failures {
+                sink.record(event).await;
+            }
+            publishing
         }
-        publishing
     }
 }
 
@@ -235,6 +239,22 @@ impl CallbackHub {
         if let Some(pending) = self.lock().pending.get_mut(&id) {
             pending.sent = true;
         }
+    }
+
+    /// Attempts the first unbuffered, nonblocking write while the callback can still be sent.
+    /// Returns `None` if retired and records dispatch only when the write accepts bytes.
+    pub fn try_start_frame(
+        &self,
+        id: u64,
+        write: impl FnOnce() -> std::io::Result<usize>,
+    ) -> std::io::Result<Option<usize>> {
+        let mut state = self.lock();
+        let Some(pending) = state.pending.get_mut(&id) else {
+            return Ok(None);
+        };
+        let written = write()?;
+        pending.sent |= written > 0;
+        Ok(Some(written))
     }
 
     /// Retires pending callbacks for the cancelled agent call and refuses its later callbacks.

@@ -24,6 +24,9 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use super::{RunFlags, max_parallel_calls};
 
+#[path = "sdk_stdout.rs"]
+mod stdout;
+
 /// Version of the frames below; the `ready` frame announces it.
 const PROTOCOL: u32 = 1;
 
@@ -36,6 +39,7 @@ const CANCEL_SETTLE_GRACE: Duration = Duration::from_secs(2);
 const INPUT_QUEUE_CAPACITY: usize = 32;
 const REPLY_BATCH: usize = 16;
 const STDOUT_DRAIN_GRACE: Duration = Duration::from_secs(5);
+const STDOUT_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
 pub(super) struct Session {
     pub(super) run_id: String,
@@ -220,16 +224,13 @@ impl Session {
             callbacks,
             callback_calls,
         };
-        send(
-            FrameBody::Json(json!({
-                "type": "ready",
-                "run_id": session.run_id,
-                "version": env!("CARGO_PKG_VERSION"),
-                "protocol": PROTOCOL,
-                "capabilities": CAPABILITIES,
-            })),
-            None,
-        )
+        send(FrameBody::Json(json!({
+            "type": "ready",
+            "run_id": session.run_id,
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol": PROTOCOL,
+            "capabilities": CAPABILITIES,
+        })))
         .await?;
         match session.incoming.recv().await.transpose()? {
             Some(Incoming::Start(plan)) => Ok((session, plan)),
@@ -352,7 +353,7 @@ async fn next_request(
             error = STDOUT.failed() => return Err(protocol_error(&error.into())),
             result = in_flight.wait_written(), if writing => { result?; }
             Some(reply) = replies.recv(), if !writing => {
-                in_flight.queue_reply(reply, None)?;
+                in_flight.queue_reply(reply)?;
                 *reply_count += 1;
             },
             request = session.incoming.recv() => break request.ok_or(ScriptError::Cancelled)?,
@@ -412,6 +413,8 @@ struct InFlight {
     /// Calls the host cancelled whose `reply` is not written yet.
     cancelled: BTreeSet<u32>,
     writing: Option<BridgeWrite>,
+    /// Set once at terminal handling, including for a reply already queued.
+    reply_deadline: Arc<OnceLock<Instant>>,
 }
 
 struct BridgeWrite {
@@ -436,14 +439,13 @@ impl InFlight {
         tracing::debug!(sdk.call_id = id, "SDK agent call cancelled");
     }
 
-    fn queue_reply(
-        &mut self,
-        reply: ExternalReply,
-        deadline: Option<Instant>,
-    ) -> Result<(), ScriptError> {
+    fn queue_reply(&mut self, reply: ExternalReply) -> Result<(), ScriptError> {
         let id = reply.id;
-        let flushed = enqueue_async(FrameBody::Reply(reply), deadline)
-            .map_err(|err| protocol_error(&err.into()))?;
+        let flushed = enqueue_async(
+            FrameBody::Reply(reply),
+            Some(Arc::clone(&self.reply_deadline)),
+        )
+        .map_err(|err| protocol_error(&err.into()))?;
         self.writing = Some(BridgeWrite {
             reply_id: Some(id),
             flushed,
@@ -495,15 +497,18 @@ impl InFlight {
         session: &mut Session,
         replies: &mut mpsc::UnboundedReceiver<ExternalReply>,
     ) -> Result<(), ScriptError> {
+        let publication_deadline = STDOUT.deadline.get().copied();
         let deadline = Instant::now() + CANCEL_SETTLE_GRACE;
+        let deadline = publication_deadline.map_or(deadline, |limit| deadline.min(limit));
         // The bridge stops reading host frames after `finish` or `fail`, while the host still
         // reads ours, so a `tool_call` written now would run a host function for nothing.
         let cutoff = session.callbacks.close_dispatch();
-        if self.cancelled.is_empty() {
-            self.drain_replies(replies, None).await?;
-        } else if let Ok(drained) =
-            timeout_at(deadline, self.drain_replies(replies, Some(deadline))).await
-        {
+        // The same grace applies to the live reply already in the writer's FIFO.
+        assert!(
+            self.reply_deadline.set(deadline).is_ok(),
+            "one terminal frame"
+        );
+        if let Ok(drained) = timeout_at(deadline, self.drain_replies(replies)).await {
             drained?;
         }
         if !self.cancelled.is_empty() {
@@ -514,14 +519,18 @@ impl InFlight {
         }
         // Closing sent callbacks earlier could free their agents' slots ahead of earlier cancels.
         session.callbacks.close();
-        let _ = timeout_at(deadline, cutoff.release()).await;
+        // Once released, classified failures own publication even if stdout is still full.
+        if let Some(deadline) = publication_deadline {
+            let _ = timeout_at(deadline, cutoff.release()).await;
+        } else {
+            cutoff.release().await;
+        }
         Ok(())
     }
 
     async fn drain_replies(
         &mut self,
         replies: &mut mpsc::UnboundedReceiver<ExternalReply>,
-        deadline: Option<Instant>,
     ) -> Result<(), ScriptError> {
         let queued = replies.len();
         if self.writing.is_some() {
@@ -529,7 +538,7 @@ impl InFlight {
         }
         for _ in 0..queued {
             let Ok(reply) = replies.try_recv() else { break };
-            self.queue_reply(reply, deadline)?;
+            self.queue_reply(reply)?;
             if !self.wait_written().await? {
                 return Ok(());
             }
@@ -537,7 +546,7 @@ impl InFlight {
         while !self.cancelled.is_empty()
             && let Some(reply) = replies.recv().await
         {
-            self.queue_reply(reply, deadline)?;
+            self.queue_reply(reply)?;
             if !self.wait_written().await? {
                 break;
             }
@@ -547,14 +556,17 @@ impl InFlight {
 }
 
 #[cfg(test)]
-fn write_callback(hub: &CallbackHub, call: CallbackCall) -> Result<(), ScriptError> {
+fn write_callback(hub: &Arc<CallbackHub>, call: CallbackCall) -> Result<(), ScriptError> {
     let id = call.id;
-    let Some(frame) = callback_frame(hub, call) else {
+    let Some(message) = callback_frame(hub, call) else {
         return Ok(());
     };
-    flush_through_stdout(frame).map_err(|err| protocol_error(&err))?;
-    hub.mark_sent(id);
-    Ok(())
+    flush_through_stdout(FrameBody::Callback {
+        id,
+        hub: Arc::clone(hub),
+        message,
+    })
+    .map_err(|err| protocol_error(&err))
 }
 
 /// The `tool_call` frame for `call`; `None` when nothing waits for it any more, as after
@@ -634,25 +646,18 @@ pub(super) async fn send_finished(outcome: &ScriptRunOutcome) -> Result<()> {
     if let Some(error) = error {
         finished["error"] = Value::String(error);
     }
-    let deadline = *STDOUT.deadline.get().expect("SDK run deadline");
-    // A host that resumes within the run budget can still receive the whole stream.
-    let drain_deadline = deadline.max(Instant::now() + STDOUT_DRAIN_GRACE);
-    if let Ok(result) = timeout_at(drain_deadline, send(FrameBody::Json(finished), None)).await {
-        return result.map(drop);
-    }
-    let error = io::Error::new(
-        io::ErrorKind::TimedOut,
-        "SDK stdout did not drain before the shutdown deadline",
-    );
-    STDOUT.fail(&error);
-    Err(error.into())
+    send(FrameBody::Json(finished)).await.map(drop)
 }
 
 pub(super) async fn drain_stdout() -> Result<()> {
-    timeout(STDOUT_DRAIN_GRACE, STDOUT.drained())
-        .await
-        .context("SDK stdout did not drain before the shutdown deadline")?
-        .context("writing the SDK output stream")
+    let drained = if STDOUT.deadline.get().is_some() {
+        STDOUT.drained().await
+    } else {
+        timeout(STDOUT_DRAIN_GRACE, STDOUT.drained())
+            .await
+            .context("SDK stdout did not drain before the shutdown deadline")?
+    };
+    drained.context("writing the SDK output stream")
 }
 
 pub(super) fn set_output_deadline(deadline: Instant) {
@@ -662,13 +667,13 @@ pub(super) fn set_output_deadline(deadline: Instant) {
     );
 }
 
-async fn send(body: FrameBody, deadline: Option<Instant>) -> Result<bool> {
-    wait_for_flush(enqueue_async(body, deadline)?).await
+async fn send(body: FrameBody) -> Result<bool> {
+    wait_for_flush(enqueue_async(body, None)?).await
 }
 
 fn enqueue_async(
     body: FrameBody,
-    deadline: Option<Instant>,
+    deadline: Option<Arc<OnceLock<Instant>>>,
 ) -> io::Result<oneshot::Receiver<io::Result<bool>>> {
     let (reply, flushed) = oneshot::channel();
     STDOUT.enqueue(StdoutFrame {
@@ -689,10 +694,10 @@ async fn wait_for_flush(
 }
 
 #[cfg(test)]
-fn flush_through_stdout(message: Value) -> Result<()> {
+fn flush_through_stdout(body: FrameBody) -> Result<()> {
     let (reply, flushed) = std::sync::mpsc::sync_channel(1);
     STDOUT.enqueue(StdoutFrame {
-        body: FrameBody::Json(message),
+        body,
         deadline: None,
         receipt: FlushReceipt::Sync(reply),
     })?;
@@ -758,7 +763,7 @@ struct StdoutQueue {
 
 struct StdoutFrame {
     body: FrameBody,
-    deadline: Option<Instant>,
+    deadline: Option<Arc<OnceLock<Instant>>>,
     receipt: FlushReceipt,
 }
 
@@ -831,10 +836,7 @@ impl SdkStdout {
                     Ok(Ok(permit)) => permit,
                     Ok(Err(_)) => return Err(self.failed().await),
                     Err(_) => {
-                        let error = io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "SDK stdout remained backpressured at the run's wall_clock deadline",
-                        );
+                        let error = stdout_timeout();
                         self.fail(&error);
                         return Err(error);
                     },
@@ -885,6 +887,7 @@ impl SdkStdout {
     }
 
     fn write_frames(&self) {
+        let mut stdout = stdout::open();
         loop {
             let (frame, error) = {
                 let mut queue = self.lock();
@@ -901,7 +904,11 @@ impl SdkStdout {
                 let error = queue.failure.as_ref().map(copy_io_error);
                 (frame, error)
             };
-            let result = error.map_or_else(|| frame.write(), Err);
+            let result = match (error, &mut stdout) {
+                (Some(error), _) => Err(error),
+                (None, Err(error)) => Err(copy_io_error(error)),
+                (None, Ok(stdout)) => frame.write_to(stdout, &self.deadline),
+            };
             if let Err(error) = &result {
                 self.fail(error);
             }
@@ -925,18 +932,16 @@ fn copy_io_error(error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), error.to_string())
 }
 
+fn stdout_timeout() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "SDK stdout remained backpressured at the run's wall_clock deadline",
+    )
+}
+
 impl StdoutFrame {
-    fn write(&self) -> io::Result<bool> {
-        let expired = || {
-            self.deadline.is_some_and(|deadline| {
-                Instant::now() >= deadline
-                    || matches!(&self.receipt, FlushReceipt::Async(reply) if reply.is_closed())
-            })
-        };
-        if expired() {
-            return Ok(false);
-        }
-        let bytes = match &self.body {
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        let mut bytes = match &self.body {
             FrameBody::Event(event) => serde_json::to_vec(&EventFrame {
                 frame_type: "event",
                 event,
@@ -951,21 +956,83 @@ impl StdoutFrame {
                 value: &reply.value,
             }),
         }?;
-        let mut stdout = io::stdout().lock();
-        if expired() {
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+
+    fn reply_deadline(&self) -> Option<Instant> {
+        self.deadline.as_deref().and_then(OnceLock::get).copied()
+    }
+
+    fn expired(&self) -> bool {
+        self.reply_deadline().is_some_and(|deadline| {
+            Instant::now() >= deadline
+                || matches!(&self.receipt, FlushReceipt::Async(reply) if reply.is_closed())
+        })
+    }
+
+    fn write_step(
+        &self,
+        stdout: &mut impl Write,
+        bytes: &[u8],
+        offset: usize,
+    ) -> io::Result<Option<usize>> {
+        let mut write = || stdout.write(&bytes[offset..]);
+        let result = if offset > 0 {
+            write().map(Some)
+        } else if self.expired() {
+            Ok(None)
+        } else if let FrameBody::Callback { id, hub, .. } = &self.body {
+            hub.try_start_frame(*id, write)
+        } else {
+            write().map(Some)
+        };
+        match result {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(Some(0))
+            },
+            other => other,
+        }
+    }
+
+    fn write_to(
+        &self,
+        stdout: &mut impl Write,
+        run_deadline: &OnceLock<Instant>,
+    ) -> io::Result<bool> {
+        if self.expired() {
             return Ok(false);
         }
-        if let FrameBody::Callback { id, hub, .. } = &self.body {
-            // Claim dispatch at the write boundary so cutoff can still remove queued callbacks.
-            hub.mark_sent(*id);
-            if !hub.is_pending(*id) {
-                return Ok(false);
+        let bytes = self.encode()?;
+        let mut offset = 0;
+        while offset < bytes.len() {
+            match self.write_step(stdout, &bytes, offset)? {
+                None => return Ok(false),
+                // A Windows byte pipe can report a successful write of zero bytes when full.
+                Some(0) => {
+                    let now = Instant::now();
+                    let mut retry_at = now + STDOUT_RETRY_INTERVAL;
+                    if let Some(deadline) = run_deadline.get() {
+                        if now >= *deadline {
+                            return Err(stdout_timeout());
+                        }
+                        retry_at = retry_at.min(*deadline);
+                    }
+                    if offset == 0
+                        && let Some(deadline) = self.reply_deadline()
+                    {
+                        retry_at = retry_at.min(deadline);
+                    }
+                    thread::sleep(retry_at.saturating_duration_since(now));
+                },
+                Some(written) => offset += written,
             }
         }
-        // The deadline only skips unstarted frames. Write any started frame to completion.
-        stdout.write_all(&bytes)?;
-        stdout.write_all(b"\n")?;
-        stdout.flush()?;
         Ok(true)
     }
 }
@@ -973,10 +1040,10 @@ impl StdoutFrame {
 #[cfg(test)]
 mod tests {
     use std::future::Future;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{self, BufRead, BufReader, Write};
     use std::pin::Pin;
     use std::process::{Command, Stdio};
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
     use std::task::{Context, Poll, Wake, Waker};
     use std::time::{Duration, Instant};
 
@@ -993,8 +1060,8 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::{
-        CANCEL_SETTLE_GRACE, InFlight, Incoming, STDOUT, Session, bridge, callback_frame,
-        write_callback,
+        CANCEL_SETTLE_GRACE, FlushReceipt, FrameBody, InFlight, Incoming, STDOUT, Session,
+        StdoutFrame, bridge, callback_frame, enqueue_async, write_callback,
     };
 
     type Invoke<'a> = Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>;
@@ -1079,6 +1146,148 @@ mod tests {
         assert_eq!(callback_frame(&hub, call), None);
     }
 
+    #[derive(Default)]
+    struct ControlledStdout {
+        available: usize,
+        bytes: Vec<u8>,
+        attempts: usize,
+    }
+
+    impl Write for ControlledStdout {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.attempts += 1;
+            if self.available == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let count = self.available.min(bytes.len());
+            self.bytes.extend_from_slice(&bytes[..count]);
+            self.available -= count;
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("SDK writes must reach stdout without a buffered flush")
+        }
+    }
+
+    #[tokio::test]
+    async fn callback_cutoff_arbitrates_the_first_byte() {
+        for available in [0, 1] {
+            for cancel in [false, true] {
+                let (hub, mut calls) = CallbackHub::new();
+                let handler = lookup(&hub);
+                let bash_env = BashEnv::default();
+                let (call, _invoke) = queued_call(&handler, &bash_env, &mut calls).await;
+                let id = call.id;
+                let frame = StdoutFrame {
+                    body: FrameBody::Callback {
+                        id,
+                        hub: Arc::clone(&hub),
+                        message: callback_frame(&hub, call).expect("pending callback"),
+                    },
+                    deadline: None,
+                    receipt: FlushReceipt::None,
+                };
+                let bytes = frame.encode().expect("callback bytes");
+                let mut stdout = ControlledStdout {
+                    available,
+                    ..ControlledStdout::default()
+                };
+                let accepted = frame
+                    .write_step(&mut stdout, &bytes, 0)
+                    .expect("one write attempt")
+                    .expect("dispatch is still open");
+                assert_eq!(accepted, available);
+
+                if cancel {
+                    hub.cancel_node("helper#1");
+                } else {
+                    let _cutoff = hub.close_dispatch();
+                    assert_eq!(hub.is_pending(id), accepted > 0);
+                }
+                stdout.available = bytes.len();
+                let rest = frame
+                    .write_step(&mut stdout, &bytes, accepted)
+                    .expect("retry");
+                if available == 0 {
+                    assert_eq!(rest, None);
+                    assert!(stdout.bytes.is_empty());
+                    assert_eq!(stdout.attempts, 1);
+                } else {
+                    assert_eq!(rest, Some(bytes.len() - accepted));
+                    assert_eq!(stdout.bytes, bytes);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn queued_reply_stays_revocable_after_a_full_pipe_write() {
+        let deadline = Arc::new(OnceLock::new());
+        let frame = StdoutFrame {
+            body: FrameBody::Reply(ExternalReply {
+                id: 1,
+                ok: true,
+                value: json!("done"),
+            }),
+            deadline: Some(Arc::clone(&deadline)),
+            receipt: FlushReceipt::None,
+        };
+        let bytes = frame.encode().expect("reply bytes");
+        let mut stdout = ControlledStdout::default();
+        assert_eq!(
+            frame.write_step(&mut stdout, &bytes, 0).expect("full pipe"),
+            Some(0)
+        );
+        deadline
+            .set(tokio::time::Instant::now())
+            .expect("terminal grace elapsed");
+        stdout.available = bytes.len();
+
+        assert_eq!(
+            frame
+                .write_step(&mut stdout, &bytes, 0)
+                .expect("expired reply"),
+            None
+        );
+        assert!(
+            !frame
+                .write_to(&mut stdout, &OnceLock::new())
+                .expect("revoked reply")
+        );
+        assert!(stdout.bytes.is_empty());
+        assert_eq!(stdout.attempts, 1);
+    }
+
+    #[test]
+    fn expired_run_drains_only_immediately_writable_output() {
+        let frame = StdoutFrame {
+            body: FrameBody::Json(json!({"type": "finished", "ok": false})),
+            deadline: None,
+            receipt: FlushReceipt::None,
+        };
+        let deadline = OnceLock::from(tokio::time::Instant::now());
+        let bytes = frame.encode().expect("finished bytes");
+        let mut writable = ControlledStdout {
+            available: bytes.len(),
+            ..ControlledStdout::default()
+        };
+        assert!(
+            frame
+                .write_to(&mut writable, &deadline)
+                .expect("writable stdout")
+        );
+        assert_eq!(writable.bytes, bytes);
+
+        let mut blocked = ControlledStdout::default();
+        let error = frame
+            .write_to(&mut blocked, &deadline)
+            .expect_err("blocked stdout");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(blocked.attempts, 1);
+        assert!(blocked.bytes.is_empty());
+    }
+
     /// Failure bound for one step; working settlement never comes near it.
     const STEP_BOUND: Duration = Duration::from_secs(5);
 
@@ -1137,9 +1346,9 @@ mod tests {
         };
         assert_eq!(name, "callback.lookup");
         let io = source
-            .downcast_ref::<std::io::Error>()
+            .downcast_ref::<io::Error>()
             .unwrap_or_else(|| panic!("expected the closed-hub failure, got `{source}`"));
-        assert_eq!(io.kind(), std::io::ErrorKind::BrokenPipe, "{source}");
+        assert_eq!(io.kind(), io::ErrorKind::BrokenPipe, "{source}");
     }
 
     /// Ends the bridge with `terminal` while call 1 is cancelled and its reply is held, and
@@ -1224,7 +1433,7 @@ mod tests {
         }
 
         fn wake_by_ref(self: &Arc<Self>) {
-            writeln!(std::io::stdout().lock(), "{CANCEL_PROGRESS_MARKER}")
+            writeln!(io::stdout().lock(), "{CANCEL_PROGRESS_MARKER}")
                 .expect("mark cancellation amid the wire replies");
             self.0.notify_one();
         }
@@ -1598,7 +1807,7 @@ mod tests {
 
     const SLOW_HOST_REPLY_BYTES: usize = 8 * 1024 * 1024;
 
-    async fn settle_with_a_large_queued_reply() {
+    async fn settle_with_a_large_queued_reply(preexisting: bool) {
         let (hub, calls) = CallbackHub::new();
         let (mut session, _frames) = session(&hub, calls);
         let mut in_flight = InFlight::default();
@@ -1608,13 +1817,30 @@ mod tests {
             .insert(1, (handle, "cancelled#1".to_owned()));
         in_flight.cancel(1, &hub);
         let (reply_tx, mut replies) = mpsc::unbounded_channel();
-        reply_tx
-            .send(ExternalReply {
-                id: 2,
-                ok: true,
-                value: json!({"stdout": "x".repeat(SLOW_HOST_REPLY_BYTES)}),
-            })
-            .expect("buffer the large reply before settlement");
+        let payload = json!({"stdout": "x".repeat(SLOW_HOST_REPLY_BYTES)});
+        if preexisting {
+            // This earlier frame keeps the outstanding reply at zero bytes until grace expires.
+            let _prior = enqueue_async(
+                FrameBody::Json(json!({"type": "reply", "id": 2, "ok": true, "value": payload})),
+                None,
+            )
+            .expect("queue the frame in front of the cancelled reply");
+            in_flight
+                .queue_reply(ExternalReply {
+                    id: 1,
+                    ok: false,
+                    value: json!({"kind": "cancelled", "reason": "cancelled by the embedder"}),
+                })
+                .expect("queue the live reply before settlement");
+        } else {
+            reply_tx
+                .send(ExternalReply {
+                    id: 2,
+                    ok: true,
+                    value: payload,
+                })
+                .expect("buffer the large reply before settlement");
+        }
         let started = Instant::now();
         in_flight
             .settle(&mut session, &mut replies)
@@ -1625,20 +1851,18 @@ mod tests {
             in_flight.cancelled.contains(&1),
             "the cancelled call never replied"
         );
-        writeln!(std::io::stderr().lock(), "settled {}", elapsed.as_micros())
+        writeln!(io::stderr().lock(), "settled {}", elapsed.as_micros())
             .expect("notify the host that settlement ended");
+        tokio::time::timeout(STEP_BOUND, STDOUT.drained())
+            .await
+            .expect("the writer processes its entire queue")
+            .expect("stdout drains");
     }
 
     fn start_slow_stdout_child(marker: &str) -> std::process::Child {
-        let (_, test_module) = module_path!().split_once("::").expect("test module name");
+        let test = std::thread::current();
         Command::new(std::env::current_exe().expect("current test binary"))
-            .args([
-                "--exact",
-                &format!(
-                    "{test_module}::settle_counts_backpressured_queued_replies_in_the_cancel_grace"
-                ),
-                "--nocapture",
-            ])
+            .args(["--exact", test.name().expect("test name"), "--nocapture"])
             .env(marker, "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1710,6 +1934,15 @@ mod tests {
 
     #[test]
     fn settle_counts_backpressured_queued_replies_in_the_cancel_grace() {
+        assert_settlement_with_stdout_paused(false);
+    }
+
+    #[test]
+    fn settle_expires_reply_queued_before_terminal() {
+        assert_settlement_with_stdout_paused(true);
+    }
+
+    fn assert_settlement_with_stdout_paused(preexisting: bool) {
         const CHILD: &str = "ORNO_TEST_SDK_SLOW_STDOUT_CHILD";
         if std::env::var_os(CHILD).is_some() {
             tokio::runtime::Builder::new_multi_thread()
@@ -1717,7 +1950,7 @@ mod tests {
                 .enable_all()
                 .build()
                 .expect("settlement runtime")
-                .block_on(settle_with_a_large_queued_reply());
+                .block_on(settle_with_a_large_queued_reply(preexisting));
             return;
         }
 
