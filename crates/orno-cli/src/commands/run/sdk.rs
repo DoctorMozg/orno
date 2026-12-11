@@ -1029,7 +1029,17 @@ impl StdoutFrame {
         &self,
         stdout: &mut impl Write,
         run_deadline: &OnceLock<Instant>,
+        wait: impl FnMut(Duration),
+    ) -> io::Result<bool> {
+        self.write_with_clock(stdout, run_deadline, wait, Instant::now)
+    }
+
+    fn write_with_clock(
+        &self,
+        stdout: &mut impl Write,
+        run_deadline: &OnceLock<Instant>,
         mut wait: impl FnMut(Duration),
+        now: impl Fn() -> Instant,
     ) -> io::Result<bool> {
         let bytes = self.encode()?;
         let mut offset = 0;
@@ -1037,17 +1047,19 @@ impl StdoutFrame {
         let expired = || {
             run_deadline
                 .get()
-                .is_some_and(|deadline| Instant::now() >= *deadline)
+                .is_some_and(|deadline| now() >= *deadline)
         };
         while offset < bytes.len() {
             let starting_callback = offset == 0 && matches!(self.body, FrameBody::Callback { .. });
             let write = || {
                 // This check runs under the hub lock for a callback's first byte.
-                if starting_callback && expired() {
-                    return Ok(0);
-                }
-                if (waited || offset > 0) && expired() {
-                    return Err(stdout_timeout());
+                if expired() {
+                    if starting_callback {
+                        return Ok(0);
+                    }
+                    if waited || offset > 0 {
+                        return Err(stdout_timeout());
+                    }
                 }
                 stdout.write(&bytes[offset..])
             };
@@ -1056,7 +1068,7 @@ impl StdoutFrame {
                 Some(0) if starting_callback && expired() => return Ok(false),
                 // A Windows byte pipe can report a successful write of zero bytes when full.
                 Some(0) => {
-                    let now = Instant::now();
+                    let now = now();
                     let mut retry_at = now + STDOUT_RETRY_INTERVAL;
                     if let Some(deadline) = run_deadline.get() {
                         retry_at = retry_at.min(*deadline);
@@ -1237,6 +1249,64 @@ mod tests {
         assert!(!sent, "a pending callback must not start after expiry");
         assert_eq!(stdout.attempts, 0);
         assert!(stdout.bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn callback_retry_at_the_deadline_preserves_closing_output() {
+        let (hub, mut calls) = CallbackHub::new();
+        let handler = lookup(&hub);
+        let bash_env = BashEnv::default();
+        let (call, _invoke) = queued_call(&handler, &bash_env, &mut calls).await;
+        let frame = StdoutFrame {
+            body: FrameBody::Callback {
+                id: call.id,
+                hub: Arc::clone(&hub),
+                message: callback_frame(&hub, call).expect("pending callback"),
+            },
+            receipt: FlushReceipt::None,
+        };
+        let before = tokio::time::Instant::now();
+        let limit = before + Duration::from_millis(1);
+        let deadline = OnceLock::from(limit);
+        let waited = std::cell::Cell::new(false);
+        let sampled_retry = std::cell::Cell::new(false);
+        let now = || {
+            if waited.get() && sampled_retry.replace(true) {
+                limit
+            } else {
+                before
+            }
+        };
+        let mut stdout = ControlledStdout::default();
+        let sent = frame
+            .write_with_clock(
+                &mut stdout,
+                &deadline,
+                |_| assert!(!waited.replace(true), "one capacity wait"),
+                now,
+            )
+            .expect("a zero-byte callback must not fail stdout");
+        assert!(!sent);
+        assert!(waited.get() && sampled_retry.get());
+        assert_eq!(stdout.attempts, 2);
+        assert!(stdout.bytes.is_empty());
+
+        stdout.available = usize::MAX;
+        let finished = StdoutFrame {
+            body: FrameBody::Json(json!({"type": "finished", "ok": false})),
+            receipt: FlushReceipt::None,
+        };
+        assert!(
+            finished
+                .write_with_clock(
+                    &mut stdout,
+                    &deadline,
+                    |_| panic!("stdout is writable"),
+                    now
+                )
+                .expect("closing frame drains after the callback is skipped")
+        );
+        assert_eq!(stdout.bytes, finished.encode().expect("closing bytes"));
     }
 
     #[tokio::test]
@@ -2221,9 +2291,10 @@ mod tests {
                 "" | "ok"
                     | "test commands::run::sdk::tests::settle_counts_backpressured_queued_replies_in_the_cancel_grace ... ok"
                     | "test commands::run::sdk::tests::settle_expires_reply_queued_before_terminal ... ok"
-            ) && !tail.starts_with("test result: ok. 1 passed; 0 failed;")
+            ) && !slow_stdout_test_summary(tail)
             {
                 let frame: Value = serde_json::from_str(tail).expect("valid SDK tail frame");
+                assert!(frame["type"].is_string(), "missing SDK frame type: {frame}");
                 assert_ne!(
                     frame["type"], "reply",
                     "unexpected extra reply {}",
@@ -2233,6 +2304,18 @@ mod tests {
             line.clear();
         }
         drained_tx.send(()).expect("test awaits full output");
+    }
+
+    fn slow_stdout_test_summary(line: &str) -> bool {
+        line.strip_prefix("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; ")
+            .and_then(|summary| summary.split_once(" filtered out; finished in "))
+            .is_some_and(|(count, duration)| {
+                count.parse::<usize>().is_ok()
+                    && duration
+                        .strip_suffix('s')
+                        .and_then(|duration| duration.parse::<f64>().ok())
+                        .is_some_and(|seconds| seconds.is_finite() && seconds >= 0.0)
+            })
     }
 
     #[test]
