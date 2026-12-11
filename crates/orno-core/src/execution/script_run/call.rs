@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::sync::OwnedRwLockReadGuard;
 use tracing::instrument::WithSubscriber;
 
 use crate::agent::BudgetScope;
@@ -26,7 +25,7 @@ use crate::node::{
 };
 use crate::pipeline::PipelineSpec;
 use crate::script::{HostCall, HostKind};
-use crate::tool::callback::CutOffCause;
+use crate::tool::callback::{CutOffCause, CutoffPublication};
 use crate::util::canonical_json;
 
 use super::Running;
@@ -44,7 +43,7 @@ pub(super) struct CallOutput {
     /// What the call charged to the run budget.
     pub(super) usage: CallUsage,
     /// Keeps terminal settlement open until the runner publishes this result.
-    cutoff_publication: Option<OwnedRwLockReadGuard<()>>,
+    cutoff_publication: Option<CutoffPublication>,
 }
 
 impl CallOutput {
@@ -964,7 +963,7 @@ impl CallEnv {
         let mut output = CallOutput::rejected(Self::executor_failure(&err));
         // The executor's deadline must be resolved before settlement delays publication.
         if let Some(publish) = publication {
-            output.cutoff_publication = publish.await;
+            output.cutoff_publication = Some(publish.await);
         }
         output
     }

@@ -241,7 +241,6 @@ impl Session {
     pub(super) fn start(mut self, tasks: &mut JoinSet<()>) -> Result<ScriptRun> {
         STDOUT.enqueue(StdoutFrame {
             body: FrameBody::Json(json!({"type": "started"})),
-            deadline: None,
             receipt: FlushReceipt::None,
         })?;
         let (events, receiver) = mpsc::unbounded_channel();
@@ -413,13 +412,62 @@ struct InFlight {
     /// Calls the host cancelled whose `reply` is not written yet.
     cancelled: BTreeSet<u32>,
     writing: Option<BridgeWrite>,
-    /// Set once at terminal handling, including for a reply already queued.
-    reply_deadline: Arc<OnceLock<Instant>>,
+    reply_window: Arc<ReplyWindow>,
 }
 
 struct BridgeWrite {
     reply_id: Option<u32>,
     flushed: oneshot::Receiver<io::Result<bool>>,
+}
+
+#[derive(Default)]
+struct ReplyWindow(Mutex<ReplyPhase>);
+
+#[derive(Default)]
+enum ReplyPhase {
+    #[default]
+    Live,
+    Grace(Instant),
+    Retired,
+}
+
+impl ReplyWindow {
+    fn lock(&self) -> MutexGuard<'_, ReplyPhase> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn retire_grace(&self) {
+        let mut phase = self.lock();
+        if matches!(*phase, ReplyPhase::Grace(_)) {
+            *phase = ReplyPhase::Retired;
+        }
+    }
+
+    fn try_start(&self, write: impl FnOnce() -> io::Result<usize>) -> io::Result<Option<usize>> {
+        let phase = self.lock();
+        match *phase {
+            ReplyPhase::Retired => Ok(None),
+            ReplyPhase::Grace(deadline) if Instant::now() >= deadline => Ok(None),
+            // A positive write owns the rest of this frame. Hold the lock only
+            // for the first nonblocking attempt, including when it accepts zero bytes.
+            _ => write().map(Some),
+        }
+    }
+
+    fn retry_at(&self, now: Instant, retry_at: Instant) -> Instant {
+        match *self.lock() {
+            ReplyPhase::Live => retry_at,
+            ReplyPhase::Grace(deadline) => retry_at.min(deadline),
+            ReplyPhase::Retired => now,
+        }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        // Signal-driven teardown can abort the bridge without polling settlement again.
+        self.reply_window.retire_grace();
+    }
 }
 
 impl InFlight {
@@ -441,10 +489,10 @@ impl InFlight {
 
     fn queue_reply(&mut self, reply: ExternalReply) -> Result<(), ScriptError> {
         let id = reply.id;
-        let flushed = enqueue_async(
-            FrameBody::Reply(reply),
-            Some(Arc::clone(&self.reply_deadline)),
-        )
+        let flushed = enqueue_async(FrameBody::Reply {
+            reply,
+            window: Arc::clone(&self.reply_window),
+        })
         .map_err(|err| protocol_error(&err.into()))?;
         self.writing = Some(BridgeWrite {
             reply_id: Some(id),
@@ -460,14 +508,11 @@ impl InFlight {
     ) -> Result<(), ScriptError> {
         let id = call.id;
         if let Some(message) = callback_frame(hub, call) {
-            let flushed = enqueue_async(
-                FrameBody::Callback {
-                    id,
-                    hub: Arc::clone(hub),
-                    message,
-                },
-                None,
-            )
+            let flushed = enqueue_async(FrameBody::Callback {
+                id,
+                hub: Arc::clone(hub),
+                message,
+            })
             .map_err(|err| protocol_error(&err.into()))?;
             self.writing = Some(BridgeWrite {
                 reply_id: None,
@@ -504,11 +549,10 @@ impl InFlight {
         // reads ours, so a `tool_call` written now would run a host function for nothing.
         let cutoff = session.callbacks.close_dispatch();
         // The same grace applies to the live reply already in the writer's FIFO.
-        assert!(
-            self.reply_deadline.set(deadline).is_ok(),
-            "one terminal frame"
-        );
-        if let Ok(drained) = timeout_at(deadline, self.drain_replies(replies)).await {
+        *self.reply_window.lock() = ReplyPhase::Grace(deadline);
+        let drained = timeout_at(deadline, self.drain_replies(replies)).await;
+        self.reply_window.retire_grace();
+        if let Ok(drained) = drained {
             drained?;
         }
         if !self.cancelled.is_empty() {
@@ -518,13 +562,9 @@ impl InFlight {
             );
         }
         // Closing sent callbacks earlier could free their agents' slots ahead of earlier cancels.
-        session.callbacks.close();
-        // Once released, classified failures own publication even if stdout is still full.
-        if let Some(deadline) = publication_deadline {
-            let _ = timeout_at(deadline, cutoff.release()).await;
-        } else {
-            cutoff.release().await;
-        }
+        session.callbacks.finish_dispatch();
+        // Issued refusals keep publication open, up to the run's absolute deadline.
+        let _ = timeout_at(publication_deadline.unwrap_or(deadline), cutoff.release()).await;
         Ok(())
     }
 
@@ -668,17 +708,13 @@ pub(super) fn set_output_deadline(deadline: Instant) {
 }
 
 async fn send(body: FrameBody) -> Result<bool> {
-    wait_for_flush(enqueue_async(body, None)?).await
+    wait_for_flush(enqueue_async(body)?).await
 }
 
-fn enqueue_async(
-    body: FrameBody,
-    deadline: Option<Arc<OnceLock<Instant>>>,
-) -> io::Result<oneshot::Receiver<io::Result<bool>>> {
+fn enqueue_async(body: FrameBody) -> io::Result<oneshot::Receiver<io::Result<bool>>> {
     let (reply, flushed) = oneshot::channel();
     STDOUT.enqueue(StdoutFrame {
         body,
-        deadline,
         receipt: FlushReceipt::Async(reply),
     })?;
     Ok(flushed)
@@ -698,7 +734,6 @@ fn flush_through_stdout(body: FrameBody) -> Result<()> {
     let (reply, flushed) = std::sync::mpsc::sync_channel(1);
     STDOUT.enqueue(StdoutFrame {
         body,
-        deadline: None,
         receipt: FlushReceipt::Sync(reply),
     })?;
     flushed
@@ -763,14 +798,16 @@ struct StdoutQueue {
 
 struct StdoutFrame {
     body: FrameBody,
-    deadline: Option<Arc<OnceLock<Instant>>>,
     receipt: FlushReceipt,
 }
 
 enum FrameBody {
     Event(Box<EventEnvelope>),
     Json(Value),
-    Reply(ExternalReply),
+    Reply {
+        reply: ExternalReply,
+        window: Arc<ReplyWindow>,
+    },
     Callback {
         id: u64,
         hub: Arc<CallbackHub>,
@@ -845,7 +882,6 @@ impl SdkStdout {
         };
         self.enqueue(StdoutFrame {
             body: FrameBody::Event(Box::new(event)),
-            deadline: None,
             receipt: FlushReceipt::Event(permit),
         })
     }
@@ -907,7 +943,7 @@ impl SdkStdout {
             let result = match (error, &mut stdout) {
                 (Some(error), _) => Err(error),
                 (None, Err(error)) => Err(copy_io_error(error)),
-                (None, Ok(stdout)) => frame.write_to(stdout, &self.deadline),
+                (None, Ok(stdout)) => frame.write_to(stdout, &self.deadline, thread::sleep),
             };
             if let Err(error) = &result {
                 self.fail(error);
@@ -949,7 +985,7 @@ impl StdoutFrame {
             FrameBody::Json(message) | FrameBody::Callback { message, .. } => {
                 serde_json::to_vec(message)
             },
-            FrameBody::Reply(reply) => serde_json::to_vec(&ReplyFrame {
+            FrameBody::Reply { reply, .. } => serde_json::to_vec(&ReplyFrame {
                 frame_type: "reply",
                 id: reply.id,
                 ok: reply.ok,
@@ -960,32 +996,19 @@ impl StdoutFrame {
         Ok(bytes)
     }
 
-    fn reply_deadline(&self) -> Option<Instant> {
-        self.deadline.as_deref().and_then(OnceLock::get).copied()
-    }
-
-    fn expired(&self) -> bool {
-        self.reply_deadline().is_some_and(|deadline| {
-            Instant::now() >= deadline
-                || matches!(&self.receipt, FlushReceipt::Async(reply) if reply.is_closed())
-        })
-    }
-
     fn write_step(
         &self,
-        stdout: &mut impl Write,
-        bytes: &[u8],
         offset: usize,
+        write: impl FnOnce() -> io::Result<usize>,
     ) -> io::Result<Option<usize>> {
-        let mut write = || stdout.write(&bytes[offset..]);
         let result = if offset > 0 {
             write().map(Some)
-        } else if self.expired() {
-            Ok(None)
-        } else if let FrameBody::Callback { id, hub, .. } = &self.body {
-            hub.try_start_frame(*id, write)
         } else {
-            write().map(Some)
+            match &self.body {
+                FrameBody::Callback { id, hub, .. } => hub.try_start_frame(*id, write),
+                FrameBody::Reply { window, .. } => window.try_start(write),
+                _ => write().map(Some),
+            }
         };
         match result {
             Err(error)
@@ -1004,31 +1027,41 @@ impl StdoutFrame {
         &self,
         stdout: &mut impl Write,
         run_deadline: &OnceLock<Instant>,
+        mut wait: impl FnMut(Duration),
     ) -> io::Result<bool> {
-        if self.expired() {
-            return Ok(false);
-        }
         let bytes = self.encode()?;
         let mut offset = 0;
+        let mut waited = false;
         while offset < bytes.len() {
-            match self.write_step(stdout, &bytes, offset)? {
+            let write = || {
+                // Give closing frames one immediate attempt even on normal wall-clock expiry.
+                if (waited || offset > 0)
+                    && run_deadline
+                        .get()
+                        .is_some_and(|deadline| Instant::now() >= *deadline)
+                {
+                    return Err(stdout_timeout());
+                }
+                stdout.write(&bytes[offset..])
+            };
+            match self.write_step(offset, write)? {
                 None => return Ok(false),
                 // A Windows byte pipe can report a successful write of zero bytes when full.
                 Some(0) => {
                     let now = Instant::now();
                     let mut retry_at = now + STDOUT_RETRY_INTERVAL;
                     if let Some(deadline) = run_deadline.get() {
-                        if now >= *deadline {
-                            return Err(stdout_timeout());
-                        }
                         retry_at = retry_at.min(*deadline);
                     }
                     if offset == 0
-                        && let Some(deadline) = self.reply_deadline()
+                        && let FrameBody::Reply { window, .. } = &self.body
                     {
-                        retry_at = retry_at.min(deadline);
+                        retry_at = window.retry_at(now, retry_at);
                     }
-                    thread::sleep(retry_at.saturating_duration_since(now));
+                    waited = true;
+                    if retry_at > now {
+                        wait(retry_at - now);
+                    }
                 },
                 Some(written) => offset += written,
             }
@@ -1060,8 +1093,8 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::{
-        CANCEL_SETTLE_GRACE, FlushReceipt, FrameBody, InFlight, Incoming, STDOUT, Session,
-        StdoutFrame, bridge, callback_frame, enqueue_async, write_callback,
+        CANCEL_SETTLE_GRACE, FlushReceipt, FrameBody, InFlight, Incoming, ReplyPhase, ReplyWindow,
+        STDOUT, Session, StdoutFrame, bridge, callback_frame, enqueue_async, write_callback,
     };
 
     type Invoke<'a> = Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>;
@@ -1185,7 +1218,6 @@ mod tests {
                         hub: Arc::clone(&hub),
                         message: callback_frame(&hub, call).expect("pending callback"),
                     },
-                    deadline: None,
                     receipt: FlushReceipt::None,
                 };
                 let bytes = frame.encode().expect("callback bytes");
@@ -1194,7 +1226,7 @@ mod tests {
                     ..ControlledStdout::default()
                 };
                 let accepted = frame
-                    .write_step(&mut stdout, &bytes, 0)
+                    .write_step(0, || stdout.write(&bytes))
                     .expect("one write attempt")
                     .expect("dispatch is still open");
                 assert_eq!(accepted, available);
@@ -1207,7 +1239,7 @@ mod tests {
                 }
                 stdout.available = bytes.len();
                 let rest = frame
-                    .write_step(&mut stdout, &bytes, accepted)
+                    .write_step(accepted, || stdout.write(&bytes[accepted..]))
                     .expect("retry");
                 if available == 0 {
                     assert_eq!(rest, None);
@@ -1223,47 +1255,123 @@ mod tests {
 
     #[test]
     fn queued_reply_stays_revocable_after_a_full_pipe_write() {
-        let deadline = Arc::new(OnceLock::new());
-        let frame = StdoutFrame {
-            body: FrameBody::Reply(ExternalReply {
-                id: 1,
-                ok: true,
-                value: json!("done"),
-            }),
-            deadline: Some(Arc::clone(&deadline)),
-            receipt: FlushReceipt::None,
-        };
+        let window = Arc::new(ReplyWindow::default());
+        let frame = reply_frame(&window);
         let bytes = frame.encode().expect("reply bytes");
         let mut stdout = ControlledStdout::default();
         assert_eq!(
-            frame.write_step(&mut stdout, &bytes, 0).expect("full pipe"),
+            frame
+                .write_step(0, || stdout.write(&bytes))
+                .expect("full pipe"),
             Some(0)
         );
-        deadline
-            .set(tokio::time::Instant::now())
-            .expect("terminal grace elapsed");
+        *window.lock() = ReplyPhase::Grace(tokio::time::Instant::now());
         stdout.available = bytes.len();
 
         assert_eq!(
             frame
-                .write_step(&mut stdout, &bytes, 0)
+                .write_step(0, || stdout.write(&bytes))
                 .expect("expired reply"),
             None
         );
         assert!(
             !frame
-                .write_to(&mut stdout, &OnceLock::new())
+                .write_to(&mut stdout, &OnceLock::new(), |_| panic!(
+                    "retired reply waited"
+                ))
                 .expect("revoked reply")
         );
         assert!(stdout.bytes.is_empty());
         assert_eq!(stdout.attempts, 1);
     }
 
+    fn reply_frame(window: &Arc<ReplyWindow>) -> StdoutFrame {
+        StdoutFrame {
+            body: FrameBody::Reply {
+                reply: ExternalReply {
+                    id: 1,
+                    ok: true,
+                    value: json!("done"),
+                },
+                window: Arc::clone(window),
+            },
+            receipt: FlushReceipt::None,
+        }
+    }
+
+    #[test]
+    fn reply_first_write_and_retirement_share_the_transition() {
+        for available in [0, 1] {
+            let window = Arc::new(ReplyWindow::default());
+            *window.lock() = ReplyPhase::Grace(tokio::time::Instant::now() + STEP_BOUND);
+            let frame = reply_frame(&window);
+            let bytes = frame.encode().expect("reply bytes");
+            let mut stdout = ControlledStdout {
+                available,
+                ..ControlledStdout::default()
+            };
+            let (entered, attempting_write) = std::sync::mpsc::channel();
+            let (proceed, may_write) = std::sync::mpsc::channel();
+            let accepted = std::thread::scope(|scope| {
+                let (frame, bytes, stdout) = (&frame, &bytes, &mut stdout);
+                let writer = scope.spawn(move || {
+                    frame.write_step(0, || {
+                        entered.send(()).expect("signal first write attempt");
+                        may_write
+                            .recv_timeout(STEP_BOUND)
+                            .expect("permit first write");
+                        stdout.write(bytes)
+                    })
+                });
+                attempting_write
+                    .recv_timeout(STEP_BOUND)
+                    .expect("enter writer");
+                assert!(matches!(
+                    window.0.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                proceed.send(()).expect("release the writer");
+                window.retire_grace();
+                writer
+                    .join()
+                    .expect("writer")
+                    .expect("first write")
+                    .expect("live reply")
+            });
+
+            assert_eq!(accepted, available);
+            stdout.available = bytes.len();
+            let rest = frame
+                .write_step(accepted, || stdout.write(&bytes[accepted..]))
+                .expect("write after retirement");
+            if accepted == 0 {
+                assert_eq!(rest, None);
+                assert!(stdout.bytes.is_empty());
+                assert_eq!(stdout.attempts, 1);
+            } else {
+                assert_eq!(rest, Some(bytes.len() - accepted));
+                assert_eq!(stdout.bytes, bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn bridge_teardown_retires_a_reply_in_grace() {
+        let bridge = InFlight::default();
+        let frame = reply_frame(&bridge.reply_window);
+        *bridge.reply_window.lock() = ReplyPhase::Grace(tokio::time::Instant::now() + STEP_BOUND);
+        drop(bridge);
+
+        let retired = frame
+            .write_step(0, || panic!("retired reply must not write"))
+            .expect("reply retirement");
+        assert_eq!(retired, None);
+    }
+
     #[test]
     fn expired_run_drains_only_immediately_writable_output() {
         let frame = StdoutFrame {
             body: FrameBody::Json(json!({"type": "finished", "ok": false})),
-            deadline: None,
             receipt: FlushReceipt::None,
         };
         let deadline = OnceLock::from(tokio::time::Instant::now());
@@ -1274,18 +1382,109 @@ mod tests {
         };
         assert!(
             frame
-                .write_to(&mut writable, &deadline)
+                .write_to(&mut writable, &deadline, |_| panic!(
+                    "writable frame waited"
+                ))
                 .expect("writable stdout")
         );
         assert_eq!(writable.bytes, bytes);
 
         let mut blocked = ControlledStdout::default();
         let error = frame
-            .write_to(&mut blocked, &deadline)
+            .write_to(&mut blocked, &deadline, |_| panic!("wait past deadline"))
             .expect_err("blocked stdout");
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(blocked.attempts, 1);
         assert!(blocked.bytes.is_empty());
+    }
+
+    #[test]
+    fn partial_frame_cannot_continue_past_the_run_deadline() {
+        struct DeadlineWriter<'a> {
+            deadline: &'a OnceLock<tokio::time::Instant>,
+            bytes: Vec<u8>,
+        }
+
+        impl Write for DeadlineWriter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.bytes.is_empty() {
+                    self.bytes.push(bytes[0]);
+                    self.deadline
+                        .set(tokio::time::Instant::now())
+                        .expect("run reached its deadline after one byte");
+                    return Ok(1);
+                }
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("SDK writes must reach stdout without a buffered flush")
+            }
+        }
+
+        let deadline = OnceLock::new();
+        let mut stdout = DeadlineWriter {
+            deadline: &deadline,
+            bytes: Vec::new(),
+        };
+        let frame = StdoutFrame {
+            body: FrameBody::Json(json!({"type": "finished", "ok": false})),
+            receipt: FlushReceipt::None,
+        };
+        let error = frame
+            .write_to(&mut stdout, &deadline, |_| panic!("capacity was available"))
+            .expect_err("deadline passed with an incomplete frame");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(stdout.bytes, b"{");
+    }
+
+    #[test]
+    fn capacity_wait_cannot_resume_at_the_run_deadline() {
+        struct CapacityWriter<'a> {
+            writable: &'a std::cell::Cell<bool>,
+            stdout: ControlledStdout,
+        }
+
+        impl Write for CapacityWriter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.writable.get() {
+                    self.stdout.available = bytes.len();
+                }
+                self.stdout.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.stdout.flush()
+            }
+        }
+
+        for available in [0, 1] {
+            let deadline = OnceLock::new();
+            let writable = std::cell::Cell::new(false);
+            let mut writer = CapacityWriter {
+                writable: &writable,
+                stdout: ControlledStdout {
+                    available,
+                    ..ControlledStdout::default()
+                },
+            };
+            let frame = StdoutFrame {
+                body: FrameBody::Json(json!({"type": "finished", "ok": false})),
+                receipt: FlushReceipt::None,
+            };
+            let error = frame
+                .write_to(&mut writer, &deadline, |_| {
+                    deadline
+                        .set(tokio::time::Instant::now())
+                        .expect("one capacity wait");
+                    writable.set(true);
+                })
+                .expect_err("capacity arrived too late");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(writer.stdout.bytes.len(), available);
+            assert_eq!(writer.stdout.attempts, available + 1);
+        }
     }
 
     /// Failure bound for one step; working settlement never comes near it.
@@ -1698,10 +1897,7 @@ mod tests {
             queued_call(&handler, &bash_env, &mut session.callback_calls).await;
         let holder_id = holder_call.id;
         write_callback(&hub, holder_call).expect("the holder's tool_call reaches the host");
-        assert!(
-            hub.is_pending(holder_id),
-            "the sent callback waits for the host"
-        );
+        assert!(hub.is_pending(holder_id), "sent callback is pending");
         let mut in_flight = InFlight::default();
         let (handle, _signal) = cancel_pair();
         in_flight
@@ -1734,20 +1930,20 @@ mod tests {
             poll_once(&mut holder).await.is_pending(),
             "the holder ended before settlement wrote the cancelled reply"
         );
-        tokio::time::timeout(CANCEL_SETTLE_GRACE / 2, &mut settle)
-            .await
-            .expect("settlement ends when the cancelled reply is written")
-            .expect("the cancelled reply is written");
+        tokio::time::timeout(CANCEL_SETTLE_GRACE / 2, async {
+            let (settled, ()) =
+                tokio::join!(&mut settle, async { assert_run_ended(&holder.await) });
+            settled
+        })
+        .await
+        .expect("settlement ends when the cancelled reply is written")
+        .expect("the cancelled reply is written");
         drop(settle);
 
         assert!(
             in_flight.cancelled.is_empty(),
             "the cancelled reply was written"
         );
-        let ended = tokio::time::timeout(STEP_BOUND, holder)
-            .await
-            .expect("the terminal cutoff ends the sent callback once settlement is done");
-        assert_run_ended(&ended);
         assert!(
             session.callback_calls.try_recv().is_err(),
             "settlement queued a callback for dispatch"
@@ -1781,20 +1977,19 @@ mod tests {
                 tokio::time::sleep(CANCEL_SETTLE_GRACE / 2).await;
             });
             beside(holder.as_mut(), "the sent callback", settled).await;
-            beside(holder.as_mut(), "the sent callback", settle)
-                .await
-                .expect("the grace ends settlement without a protocol error");
-        }
-        let ended = tokio::time::timeout(STEP_BOUND, holder)
+            let (settled, ()) = tokio::time::timeout(STEP_BOUND, async {
+                tokio::join!(settle, async { assert_run_ended(&holder.await) })
+            })
             .await
-            .expect("the terminal cutoff ends the sent callback after the grace");
+            .expect("the grace ends settlement and the sent callback");
+            settled.expect("settlement ends without a protocol error");
+        }
 
         assert!(
             started.elapsed() >= CANCEL_SETTLE_GRACE,
             "settlement ended after {:?}, before the {CANCEL_SETTLE_GRACE:?} grace",
             started.elapsed()
         );
-        assert_run_ended(&ended);
         assert!(
             in_flight.cancelled.contains(&1),
             "call 1 never replied, yet settlement recorded its reply"
@@ -1820,10 +2015,9 @@ mod tests {
         let payload = json!({"stdout": "x".repeat(SLOW_HOST_REPLY_BYTES)});
         if preexisting {
             // This earlier frame keeps the outstanding reply at zero bytes until grace expires.
-            let _prior = enqueue_async(
-                FrameBody::Json(json!({"type": "reply", "id": 2, "ok": true, "value": payload})),
-                None,
-            )
+            let _prior = enqueue_async(FrameBody::Json(
+                json!({"type": "reply", "id": 2, "ok": true, "value": payload}),
+            ))
             .expect("queue the frame in front of the cancelled reply");
             in_flight
                 .queue_reply(ExternalReply {

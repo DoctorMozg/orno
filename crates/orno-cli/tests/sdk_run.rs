@@ -2587,7 +2587,7 @@ fn start_paused_sdk(burst: Option<&HeldProvider>) -> (PausedSdk, ChildStdin) {
 fn start_burst_agent(stdin: &mut ChildStdin, child: &mut Child, burst: &HeldProvider) {
     send(
         stdin,
-        &json!({"type": "call", "id": 4, "kind": "agent", "name": "burst", "payload": {"prompt": "burst"}}),
+        &json!({"type": "call", "id": 5, "kind": "agent", "name": "burst", "payload": {"prompt": "burst"}}),
     );
     burst
         .entered
