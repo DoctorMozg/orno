@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 
 use orno_core::events::{Event, EventSink, ORNO_VERSION, Redactor, RunFailure, RunUsage};
@@ -16,6 +16,8 @@ use orno_core::tool::{McpToolHandler, McpToolHandlerConfig, ToolEffect, ToolHand
 use orno_core::{McpError, McpStartupTimeout};
 use serde_json::Value;
 use tokio::time::Instant;
+
+use super::{js::STREAM_WRITE_FAILED, sdk_out::SdkOut};
 
 /// All state produced by [`spawn_mcp_servers`]: live clients (drained
 /// in declaration order at run end), per-tool handlers added to the
@@ -105,23 +107,28 @@ impl RunClock {
     }
 }
 
-/// What every MCP server of a run is started with: the run clock, which
-/// bounds startup and each call, and the plan's `mcp_defaults`.
+/// Startup context for the run, including its optional SDK stdout.
 #[derive(Clone, Copy)]
 pub(super) struct McpLaunch<'a> {
     pub clock: RunClock,
     pub defaults: Option<&'a McpDefaults>,
+    sdk_out: Option<&'a SdkOut>,
 }
 
 impl<'a> McpLaunch<'a> {
     /// The launch for a run of `spec` whose wall clock began at `started`.
-    pub(super) fn for_run(spec: &'a PipelineSpec, started: Instant) -> Self {
+    pub(super) fn for_run(
+        spec: &'a PipelineSpec,
+        started: Instant,
+        sdk_out: Option<&'a SdkOut>,
+    ) -> Self {
         Self {
             clock: RunClock {
                 started,
                 timeout_secs: spec.budget.timeout_secs,
             },
             defaults: spec.mcp_defaults.as_ref(),
+            sdk_out,
         }
     }
 }
@@ -149,6 +156,7 @@ pub(super) fn referenced_servers(spec: &PipelineSpec) -> Vec<(&str, &McpServerCo
 /// order, emits the CLI-owned `RunStarted` / `RunFinished { ok: false }`
 /// lifecycle pair (since the script never starts), and returns the original
 /// error with context.
+/// Broken SDK stdout cancels the pending handshake and drains initialized clients.
 pub(super) async fn spawn_mcp_servers(
     servers: &[(&str, &McpServerConfig)],
     sink: &Arc<dyn EventSink>,
@@ -164,7 +172,21 @@ pub(super) async fn spawn_mcp_servers(
     let mut server_tool_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for &(server_name, server_cfg) in servers {
-        match init_one_mcp_server((server_name, server_cfg), sink, run_id, excerpts, launch).await {
+        let init = init_one_mcp_server((server_name, server_cfg), sink, run_id, excerpts, launch);
+        let result = match launch.sdk_out {
+            Some(out) => tokio::select! {
+                biased;
+                () = out.broken() => None,
+                result = init => Some(result),
+            },
+            None => Some(init.await),
+        };
+        let Some(result) = result else {
+            // The pending handshake has dropped, so only initialized clients need draining.
+            drain_mcp_servers(sink, run_id, &mcp_clients).await;
+            bail!(STREAM_WRITE_FAILED);
+        };
+        match result {
             Ok((shared, tools, tool_names)) => {
                 mcp_tools.extend(tools);
                 server_tool_names.insert(server_name.to_string(), tool_names);
@@ -514,7 +536,7 @@ for line in sys.stdin:
         let spec = plan(Some(json!({ "call_timeout_secs": 7 })), 123);
         let started = Instant::now();
 
-        let launch = McpLaunch::for_run(&spec, started);
+        let launch = McpLaunch::for_run(&spec, started, None);
 
         let defaults = launch
             .defaults
@@ -536,7 +558,7 @@ for line in sys.stdin:
     fn mcp_launch_for_run_without_mcp_defaults_has_none() {
         let spec = plan(None, 60);
 
-        let launch = McpLaunch::for_run(&spec, Instant::now());
+        let launch = McpLaunch::for_run(&spec, Instant::now(), None);
 
         assert!(launch.defaults.is_none());
         assert_eq!(launch.clock.timeout_secs, 60);
@@ -563,11 +585,99 @@ for line in sys.stdin:
                 redactor: &redactor,
                 metadata_only: false,
             },
-            McpLaunch::for_run(&spec, Instant::now()),
+            McpLaunch::for_run(&spec, Instant::now(), None),
         )
         .await
         .expect("the fake MCP server starts");
         (sink, spawn)
+    }
+
+    #[cfg(unix)]
+    fn plan_with_pending_handshake(handshake_entered: &std::path::Path) -> PipelineSpec {
+        PipelineSpec::from_plan_value(
+            json!({
+                "budget": {"max_agent_calls": 1, "timeout_secs": 60},
+                "mcp_servers": {
+                    "first": {
+                        "transport": "stdio",
+                        "command": ["python3", "-c", SLOW_MCP_SERVER, "0"]
+                    },
+                    "pending": {
+                        "transport": "stdio",
+                        "command": ["sh", "-c", "read -r line && touch \"$1\" && exec sleep 60",
+                                    "mcp", handshake_entered],
+                        "startup_timeout_secs": 45
+                    }
+                }
+            }),
+            &[],
+        )
+        .expect("plan is valid")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdout_failure_cancels_pending_mcp_handshake_and_drains_started_clients() {
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+
+        if !python3_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("MCP fixture directory");
+        let handshake_entered = dir.path().join("initializing");
+        let spec = plan_with_pending_handshake(&handshake_entered);
+        let servers = [
+            ("first", &spec.mcp_servers["first"]),
+            ("pending", &spec.mcp_servers["pending"]),
+        ];
+        let events = Arc::new(InMemorySink::new());
+        let sink: Arc<dyn EventSink> = events.clone();
+        let redactor = Arc::new(Redactor::default());
+        let (host, writer) = UnixStream::pair().expect("stdout socket pair");
+        let out = SdkOut::new(writer, 1024).expect("start writer");
+        let mut launch = std::pin::pin!(spawn_mcp_servers(
+            &servers,
+            &sink,
+            RUN_ID,
+            ExcerptPolicy {
+                max_bytes: 1024,
+                redactor: &redactor,
+                metadata_only: false,
+            },
+            McpLaunch::for_run(&spec, Instant::now(), Some(&out)),
+        ));
+        let wait_for_handshake = async {
+            while !handshake_entered.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            result = &mut launch => panic!("launch returned early: {:?}", result.err()),
+            entered = tokio::time::timeout(Duration::from_secs(5), wait_for_handshake) => {
+                entered.expect("pending server should receive initialize");
+            }
+        }
+
+        host.shutdown(Shutdown::Read).expect("close SDK stdout");
+        out.enqueue(br#"{"type":"event"}"#.to_vec());
+        let err = tokio::time::timeout(Duration::from_secs(7), &mut launch)
+            .await
+            .expect("broken stdout must cancel the pending handshake")
+            .err()
+            .expect("MCP launch must report the stdout error");
+        assert_eq!(err.to_string(), STREAM_WRITE_FAILED);
+
+        let lifecycle = events.snapshot();
+        let shutdowns: Vec<_> = lifecycle
+            .iter()
+            .filter_map(|entry| match &entry.event {
+                Event::McpServerShuttingDown { server, .. } => Some(("shutdown", server.as_str())),
+                Event::McpServerExited { server, .. } => Some(("exit", server.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shutdowns, [("shutdown", "first"), ("exit", "first")]);
     }
 
     /// Launches the server, calls `slow` on the returned client, drains, and
@@ -633,7 +743,7 @@ for line in sys.stdin:
             &sink,
             RUN_ID,
             excerpts,
-            McpLaunch::for_run(&spec, Instant::now()),
+            McpLaunch::for_run(&spec, Instant::now(), None),
         )
         .await
         .expect("the fake MCP servers start");
