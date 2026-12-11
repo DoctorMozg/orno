@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,11 +30,13 @@ function tempDir(t) {
 }
 
 // Runs the callback against the mock and returns the client frames it read, in order.
-async function runLogged(t, callback, { capabilities, onEvent } = {}) {
+async function runLogged(t, callback, { capabilities, onEvent, secrets } = {}) {
   const path = join(tempDir(t), "frames.ndjson");
   const workerEnv = { ...process.env, ORNO_TEST_FRAME_LOG: path };
   if (capabilities !== undefined) workerEnv.ORNO_TEST_CAPABILITIES = capabilities;
-  const result = await run(mockPlan, callback, { workerEnv, timeoutSecs: 5, ...(onEvent ? { onEvent } : {}) });
+  const result = await run(mockPlan, callback, {
+    workerEnv, timeoutSecs: 5, ...(onEvent ? { onEvent } : {}), ...(secrets ? { secrets } : {}),
+  });
   const frames = existsSync(path)
     ? readFileSync(path, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
     : [];
@@ -43,12 +46,18 @@ async function runLogged(t, callback, { capabilities, onEvent } = {}) {
 // Collects OrnoWarning codes emitted while the test runs; emitWarning delivers on a later tick.
 function captureWarnings(t) {
   const codes = [];
+  // Everything a warning listener or stderr could print, to check that no secret reaches it.
+  const texts = [];
+  const messages = [];
   const listener = (warning) => {
-    if (warning.name === "OrnoWarning") codes.push(warning.code);
+    if (warning.name !== "OrnoWarning") return;
+    codes.push(warning.code);
+    messages.push(warning.message);
+    texts.push([warning.message, warning.stack, warning.detail ?? ""].join("\n"));
   };
   process.on("warning", listener);
   t.after(() => process.off("warning", listener));
-  return { codes, settle: () => new Promise((resolve) => setImmediate(resolve)) };
+  return { codes, texts, messages, settle: () => new Promise((resolve) => setImmediate(resolve)) };
 }
 
 // The 3-character chunks the mock streams for `${prompt} done`.
@@ -219,6 +228,98 @@ describe("onDelta against the mock worker", () => {
     assert.ok(first.every((delta) => delta.nodeId === "streamer#1"), JSON.stringify(first));
     assert.ok(second.every((delta) => delta.nodeId === "streamer#2"), JSON.stringify(second));
   });
+
+  test("a handler that aborts its own call sees no buffered or flushed delta, and a concurrent call completes",
+    timeout, async (t) => {
+      const warnings = captureWarnings(t);
+      const seen = [];
+      const other = [];
+      const { result, frames } = await runLogged(t, async (ctx) => {
+        const controller = new AbortController();
+        const reply = ctx.agent.streamer("cancel-buffered", {
+          signal: controller.signal,
+          onDelta: (delta) => {
+            seen.push({ ...delta, aborted: controller.signal.aborted });
+            controller.abort();
+          },
+        });
+        const concurrent = ctx.agent.streamer("two", { onDelta: (delta) => other.push(delta) });
+        await assert.rejects(reply, (error) => {
+          assert.ok(error instanceof OrnoError, `expected an OrnoError, got ${error?.name}: ${error?.message}`);
+          assert.equal(error.kind, "cancelled");
+          assert.equal(error.node_id, "streamer#1");
+          return true;
+        });
+        return (await concurrent).text;
+      });
+      await warnings.settle();
+      assert.equal(result.output, "two done");
+      // The mock buffered a second delta beside the first and flushed a third before the cancelled reply.
+      assert.deepEqual(seen, [
+        { kind: "text", text: chunksOf("cancel-buffered done")[0], nodeId: "streamer#1", aborted: false },
+      ]);
+      assert.deepEqual(other.map((delta) => delta.text), chunksOf("two done"));
+      assert.ok(other.every((delta) => delta.nodeId === "streamer#2"), JSON.stringify(other));
+      const calls = frames.filter((frame) => frame.type === "call");
+      const cancels = frames.filter((frame) => frame.type === "cancel");
+      assert.deepEqual(cancels, [{ type: "cancel", id: calls[0].id }]);
+      assert.deepEqual(warnings.codes, []);
+    });
+
+  // Plain Errors only: a custom Error.name could itself be sensitive, so warnings need not echo it.
+  const placeholderSecret = "placeholder-secret-value";
+  for (const [label, handler, isError] of [
+    ["throws an Error", () => { throw new Error(`token is ${placeholderSecret}`); }, true],
+    ["returns a promise rejected with an Error", () => Promise.reject(new Error(`token is ${placeholderSecret}`)), true],
+    ["throws a bare string", () => { throw `token is ${placeholderSecret}`; }, false],
+  ]) {
+    test(`a handler that ${label} holding a secret warns without the secret and later deltas and the call complete`,
+      timeout, async (t) => {
+        const warnings = captureWarnings(t);
+        const unhandled = [];
+        const onUnhandled = (reason) => unhandled.push(reason);
+        process.on("unhandledRejection", onUnhandled);
+        t.after(() => process.off("unhandledRejection", onUnhandled));
+        const seen = [];
+        const { result } = await runLogged(t, async (ctx) => {
+          const answer = await ctx.agent.streamer("leaky", {
+            onDelta: (delta) => {
+              seen.push(delta.text);
+              return handler();
+            },
+          });
+          return answer.text;
+        }, { secrets: { API_TOKEN: placeholderSecret } });
+        await warnings.settle();
+        await warnings.settle();
+        assert.equal(result.output, "leaky done");
+        assert.deepEqual(seen, chunksOf("leaky done"), "every delta still reaches the handler");
+        assert.equal(unhandled.length, 0, "the SDK must handle the handler's failure");
+        assert.ok(warnings.messages.length > 0, "no OrnoWarning was emitted");
+        assert.ok(warnings.codes.every((code) => code === "ORNO_ON_DELTA_ERROR"), warnings.codes.join(","));
+        // Failure messages below never print warning text, so a leak cannot reach the test output.
+        const secretBytes = Buffer.from(placeholderSecret);
+        for (const [index, text] of warnings.texts.entries()) {
+          assert.ok(!Buffer.from(text).includes(secretBytes), `warning ${index} contains the secret bytes`);
+        }
+        for (const [index, message] of warnings.messages.entries()) {
+          assert.ok(message.includes("streamer#1"), `warning ${index} message does not name the call`);
+          if (isError) assert.ok(/\bError\b/.test(message), `warning ${index} message does not name the Error category`);
+        }
+      });
+  }
+
+  for (const [label, onDelta] of [["an async generator function", async function* () {}],
+    ["a generator function", function* () {}]]) {
+    test(`onDelta as ${label} throws TypeError without sending the call`, timeout, async (t) => {
+      const { result, calls } = await runLogged(t, async (ctx) => {
+        await assert.rejects(async () => ctx.agent.streamer("hi", { onDelta }), TypeError);
+        return (await ctx.agent.echo("still works")).text;
+      });
+      assert.equal(result.output, "echo");
+      assert.deepEqual(calls.map((call) => call.name), ["echo"]);
+    });
+  }
 });
 
 // The real worker streams only through the scripted transport, which SDK CI builds without.
@@ -301,5 +402,86 @@ describe("onDelta against the real worker", () => {
       const { deltas, text } = await streamOnRealWorker(t, plan, response);
       assert.equal(deltas.map((delta) => delta.text).join(""), "Here it is");
       assert.deepEqual(JSON.parse(text), { answer: "done" });
+    });
+});
+
+// A loopback gate for the scripted transport, which holds a streamed answer after its first chunk
+// until a byte arrives; closing the sockets ends the worker's wait instead.
+async function openGate(t) {
+  const sockets = new Set();
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.on("error", () => {});
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const close = () => {
+    for (const socket of sockets) socket.destroy();
+    server.close();
+  };
+  t.after(close);
+  return { address: `127.0.0.1:${server.address().port}`, close };
+}
+
+// Runs `callback` on the real worker with `responses` as the scripted model turns, in pop order.
+async function runOnRealWorker(t, plan, responses, callback, { secrets = {}, env = {} } = {}) {
+  const dir = tempDir(t);
+  const tape = join(dir, "responses.json");
+  writeFileSync(tape, JSON.stringify(responses));
+  const workerEnv = {
+    PATH: process.env.PATH ?? "",
+    ORNO_TEST_LLM_TRANSPORT: "scripted",
+    ORNO_TEST_SCRIPTED_TAPE: tape,
+    ...env,
+  };
+  process.env.ORNO_BINARY = streamingBinary;
+  try {
+    return await run(() => plan, callback, { cwd: dir, workerEnv, secrets });
+  } finally {
+    process.env.ORNO_BINARY = mockBinary;
+  }
+}
+
+const turn = (content) => ({
+  content, finish_reason: "stop", usage: { input_tokens: 1, output_tokens: 4, total_tokens: 5 },
+});
+
+describe("onDelta cancellation against the real worker", () => {
+  const plan = () => ({ ...realPlan(), budget: { max_agent_calls: 2, timeout_secs: 30 } });
+
+  // The gate holds after the first chunk "πλζ" (6 bytes). The secret "~" gives the redactor a 3-byte
+  // window, so only "π" is visible before the gate and "λζ" is flushed before the cancelled reply.
+  test("a handler that aborts its held call on the first delta sees no flushed delta, and a concurrent call completes",
+    { skip: skipReal, timeout: 30_000 }, async (t) => {
+      const gate = await openGate(t);
+      const seen = [];
+      let concurrentText;
+      await runOnRealWorker(t, plan(), [turn("πλζ and the rest"), turn("Concurrent answer")],
+        async (ctx) => {
+          const controller = new AbortController();
+          let concurrent;
+          const reply = ctx.agent.helper("Stream, then stop.", {
+            signal: controller.signal,
+            onDelta: (delta) => {
+              seen.push({ ...delta, aborted: controller.signal.aborted });
+              // The streamed call popped its turn before the gate, so this call gets the second one.
+              concurrent ??= ctx.agent.helper("Answer plainly.");
+              controller.abort();
+            },
+          });
+          await assert.rejects(reply, (error) => {
+            assert.ok(error instanceof OrnoError, `expected an OrnoError, got ${error?.name}: ${error?.message}`);
+            assert.equal(error.kind, "cancelled");
+            assert.equal(error.node_id, "helper#1");
+            return true;
+          });
+          gate.close();
+          assert.ok(concurrent, "onDelta never fired");
+          concurrentText = (await concurrent).text;
+        }, { secrets: { API_TOKEN: "~" }, env: { ORNO_TEST_SCRIPTED_STREAM_GATE: gate.address } });
+      assert.deepEqual(seen, [{ kind: "text", text: "π", nodeId: "helper#1", aborted: false }]);
+      assert.equal(concurrentText, "Concurrent answer");
     });
 });

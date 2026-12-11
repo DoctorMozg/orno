@@ -1,4 +1,5 @@
 import { addAbortListener } from "node:events";
+import { isNativeError } from "node:util/types";
 import { compatible, version } from "./binary.js";
 import {
   createRunContext, type CallControls, type PlanContext, type RunContext, type StreamDelta,
@@ -140,6 +141,7 @@ interface PendingCall {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   onDelta?: (delta: StreamDelta) => void;
+  signal?: RunSignal;
 }
 
 function missingCapability(capability: string, feature: string, workerVersion: string): OrnoError {
@@ -263,14 +265,13 @@ function deliverEvent(options: RunOptions, envelope: EventEnvelope): void {
   }
 }
 
-function warnDeltaError(nodeId: string, error: unknown): void {
-  let reason: string;
-  try {
-    reason = error instanceof Error ? String(error.message) : String(error);
-  } catch {
-    reason = "the thrown value could not be converted to a string";
-  }
-  process.emitWarning(`onDelta failed for ${nodeId}; the call continues: ${reason}`, {
+function errorCategory(error: unknown): string {
+  // Native branding avoids reading properties or invoking proxy traps on the thrown value.
+  return isNativeError(error) ? "Error" : typeof error;
+}
+
+function warnDeltaError(nodeId: string, diagnostic: string): void {
+  process.emitWarning(`onDelta failed for ${nodeId} (${diagnostic}). The call continues.`, {
     type: "OrnoWarning", code: "ORNO_ON_DELTA_ERROR",
   });
 }
@@ -280,11 +281,13 @@ function deliverDelta(onDelta: (delta: StreamDelta) => void, frame: DeltaFrame):
     const result: unknown = onDelta(Object.freeze({ kind: frame.kind, text: frame.text, nodeId: frame.nodeId }));
     if (isRecord(result) && typeof result.then === "function") {
       // Nobody awaits the returned promise, so its rejection is reported here rather than left unhandled.
-      void Promise.resolve(result).catch((error: unknown) => { warnDeltaError(frame.nodeId, error); });
-      throw new TypeError("onDelta must be synchronous; it returned a promise");
+      void Promise.resolve(result).catch((error: unknown) => {
+        warnDeltaError(frame.nodeId, errorCategory(error));
+      });
+      warnDeltaError(frame.nodeId, "Error: onDelta returned a promise");
     }
   } catch (error) {
-    warnDeltaError(frame.nodeId, error);
+    warnDeltaError(frame.nodeId, errorCategory(error));
   }
 }
 
@@ -453,6 +456,9 @@ export async function run<P extends PlanSpec>(
       };
       // Serializing the payload can run user code that aborts; the cancel must follow the call frame.
       const onCallAbort = (): void => {
+        // The reply entry stays so the cancelled reply is consumed; only the delta reader retires.
+        const entry = pending.get(callId);
+        if (entry !== undefined) delete entry.onDelta;
         if (callSent) sendCancel();
         else cancelRequested = true;
       };
@@ -467,6 +473,7 @@ export async function run<P extends PlanSpec>(
         resolve: (value) => { release(); resolve(value as Reply); },
         reject: (error) => { release(); reject(error); },
         ...(onDelta === undefined ? {} : { onDelta }),
+        ...(callSignal === undefined ? {} : { signal: callSignal }),
       });
       try {
         if (nativeSignal !== undefined) subscription = addAbortListener(nativeSignal, onCallAbort);
@@ -587,9 +594,12 @@ export async function run<P extends PlanSpec>(
           void callTool(frame);
           break;
         case "delta": {
-          // A delta can trail its call's reply or cancel; with the call settled it has no reader.
-          const handler = pending.get(frame.id)?.onDelta;
-          if (handler !== undefined) deliverDelta(handler, frame);
+          const request = pending.get(frame.id);
+          if (request?.onDelta !== undefined) {
+            // A structural signal can report abort before it notifies the listener.
+            if (request.signal?.aborted === true) delete request.onDelta;
+            else deliverDelta(request.onDelta, frame);
+          }
           break;
         }
       }
