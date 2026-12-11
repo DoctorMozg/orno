@@ -759,22 +759,174 @@ fn sdk_stream_and_whole_replies_do_not_form_secrets_in_raw_json() {
 
 #[test]
 fn sdk_stream_and_whole_replies_repair_a_marker_at_a_json_delimiter() {
-    assert_sdk_marker_delimiter_is_safe(false);
+    assert_sdk_marker_delimiter_is_safe(&[], true);
+}
+
+macro_rules! sdk_metadata_cases {
+    ($($name:ident: $canary:literal),+ $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                assert_sdk_repairs_wire_only_metadata($canary);
+            }
+        )+
+    };
+}
+
+sdk_metadata_cases! {
+    sdk_stream_repairs_delta_id: r#"41,"kind""#,
+    sdk_stream_repairs_delta_kind: r#":"text","#,
+    sdk_stream_repairs_delta_node_id: r#":"helper#1""#,
+    sdk_stream_repairs_delta_text_key: r#","text":"#,
+    sdk_stream_repairs_delta_type: r#":"delta""#,
+    sdk_stream_repairs_reply_id: r#"41,"ok""#,
+    sdk_stream_repairs_reply_ok: r#"true,"type""#,
+    sdk_stream_repairs_reply_type: r#":"reply""#,
+    sdk_stream_repairs_reply_value_key: r#","value":"#,
+}
+
+fn assert_sdk_repairs_wire_only_metadata(canary: &str) {
+    let response = json!({"content": "A clean reply with enough text.", "finish_reason": "stop"});
+    for stream in [false, true] {
+        let (_dir, mut worker, raw) =
+            capture_metadata_worker(&response, &json!({"CANARY": canary}));
+        worker.call_helper(stream);
+        let mut timeline = Vec::new();
+        worker.read_through_reply(&mut timeline);
+        let timeline = worker.finish(timeline);
+        assert_metadata_wire_safe(&raw, canary, timeline.len());
+        let (deltas, reply) = sdk_stream_text(&timeline);
+        assert_eq!(reply, response["content"]);
+        assert_eq!(deltas, if stream { reply } else { "" });
+    }
+}
+
+#[test]
+fn sdk_stream_withholds_a_delta_with_a_secret_in_its_decoded_type() {
+    let canary = "elta";
+    let response = json!({"content": "A clean reply", "finish_reason": "stop"});
+    for stream in [false, true] {
+        let (_dir, mut worker, raw) =
+            capture_metadata_worker(&response, &json!({"CANARY": canary}));
+        worker.call_helper(stream);
+        let mut timeline = Vec::new();
+        worker.read_through_reply(&mut timeline);
+        let timeline = worker.finish(timeline);
+        assert_metadata_wire_safe(&raw, canary, timeline.len());
+        assert!(timeline.iter().all(|frame| frame["type"] != "delta"));
+        if stream {
+            let reply = timeline
+                .iter()
+                .find(|frame| frame["type"] == "reply")
+                .unwrap();
+            assert_eq!(reply["id"], 41);
+            assert_eq!(reply["ok"], false);
+            assert_eq!(reply["value"]["kind"], "privacy_blocked");
+            assert_eq!(reply["value"]["node_id"], "helper#1");
+        } else {
+            let (deltas, reply) = sdk_stream_text(&timeline);
+            assert_eq!(deltas, "");
+            assert_eq!(reply, response["content"]);
+        }
+    }
+}
+
+#[test]
+fn sdk_stream_and_whole_replies_withhold_a_colliding_integer_id() {
+    let canary = "41";
+    let response = json!({"content": "A clean reply", "finish_reason": "stop"});
+    for stream in [false, true] {
+        let (_dir, mut worker, raw) =
+            capture_metadata_worker(&response, &json!({"CANARY": canary}));
+        worker.call_helper(stream);
+        let deadline = Instant::now() + FRAME_WAIT;
+        let mut timeline = Vec::new();
+        loop {
+            let frame = worker
+                .frames
+                .next_until(deadline)
+                .unwrap_or_else(|err| stop_worker(&mut worker.child, err));
+            let replied = frame["type"] == "reply";
+            let finished = frame["type"] == "finished";
+            timeline.push(frame);
+            if replied {
+                timeline = worker.finish(timeline);
+                break;
+            }
+            if finished {
+                drop(worker.stdin);
+                timeline.extend(
+                    worker
+                        .frames
+                        .rest(deadline)
+                        .unwrap_or_else(|err| stop_worker(&mut worker.child, err)),
+                );
+                assert!(!wait_for_worker(&mut worker.child, deadline).success());
+                break;
+            }
+        }
+        assert_metadata_wire_safe(&raw, canary, timeline.len());
+        assert!(
+            timeline
+                .iter()
+                .all(|frame| !matches!(frame["type"].as_str(), Some("delta" | "reply")))
+        );
+        assert_eq!(timeline.last().unwrap()["ok"], false);
+    }
+}
+
+fn capture_metadata_worker(
+    response: &Value,
+    secrets: &Value,
+) -> (
+    tempfile::TempDir,
+    StreamWorker,
+    std::sync::mpsc::Receiver<String>,
+) {
+    let (raw, lines) = std::sync::mpsc::channel();
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let cmd = StreamWorker::command(dir.path(), response, None);
+    let worker = StreamWorker::spawn(cmd, &start_frame(&stream_plan(), secrets), |stdout| {
+        Frames::read_with(stdout, move |line| raw.send(line.to_owned()).unwrap())
+    });
+    (dir, worker, lines)
+}
+
+fn assert_metadata_wire_safe(
+    raw: &std::sync::mpsc::Receiver<String>,
+    canary: &str,
+    timeline_len: usize,
+) {
+    let lines: Vec<_> = raw.try_iter().collect();
+    assert_eq!(lines.len(), timeline_len + 2);
+    for line in lines {
+        let frame: Value = serde_json::from_str(&line).expect("raw SDK frame");
+        if matches!(frame["type"].as_str(), Some("delta" | "reply")) {
+            assert!(
+                !line.contains(canary),
+                "wire metadata canary reached stdout"
+            );
+        }
+    }
+}
+
+#[test]
+fn sdk_stream_and_whole_replies_repair_a_marker_when_the_lowercase_escape_collides() {
+    assert_sdk_marker_delimiter_is_safe(&[r"\u002a"], true);
 }
 
 #[test]
 fn sdk_stream_and_whole_replies_withhold_an_unsafe_marker_encoding() {
-    assert_sdk_marker_delimiter_is_safe(true);
+    assert_sdk_marker_delimiter_is_safe(&[r"\u002a", r"\u002A"], false);
 }
 
-fn assert_sdk_marker_delimiter_is_safe(block_alternate_escape: bool) {
+fn assert_sdk_marker_delimiter_is_safe(blocked_escapes: &[&str], expect_success: bool) {
     let edge = "***\"";
-    let alternate_escape = r"\u002a";
     let prefix = "before ".repeat(8);
     let response = json!({"content": format!("{prefix}placeholder"), "finish_reason": "stop"});
     let mut secrets = json!({"RAW": "placeholder", "DELIMITER_EDGE": edge});
-    if block_alternate_escape {
-        secrets["ALTERNATE_ESCAPE"] = json!(alternate_escape);
+    for (index, escape) in blocked_escapes.iter().enumerate() {
+        secrets[format!("BLOCKED_ESCAPE_{index}")] = json!(escape);
     }
     let mut start = start_frame(&stream_plan(), &secrets);
     // Keep the event excerpt inside the clean prefix to isolate delta and reply framing.
@@ -794,7 +946,11 @@ fn assert_sdk_marker_delimiter_is_safe(block_alternate_escape: bool) {
             .iter()
             .find(|frame| frame["type"] == "reply")
             .unwrap();
-        if block_alternate_escape {
+        if expect_success {
+            let (deltas, reply) = sdk_stream_text(&timeline);
+            assert_eq!(reply, format!("{prefix}***"));
+            assert_eq!(deltas, if stream { reply } else { "" });
+        } else {
             assert_eq!(reply["ok"], false);
             assert_eq!(reply["value"]["kind"], "privacy_blocked");
             assert_eq!(reply["value"]["node_id"], "helper#1");
@@ -805,10 +961,6 @@ fn assert_sdk_marker_delimiter_is_safe(block_alternate_escape: bool) {
                 .map(|frame| frame["text"].as_str().expect("delta text"))
                 .collect();
             assert!(prefix.starts_with(&joined));
-        } else {
-            let (deltas, reply) = sdk_stream_text(&timeline);
-            assert_eq!(reply, format!("{prefix}***"));
-            assert_eq!(deltas, if stream { reply } else { "" });
         }
         let lines: Vec<_> = lines.try_iter().collect();
         assert_eq!(lines.len(), timeline.len() + 2);
@@ -825,8 +977,8 @@ fn assert_sdk_marker_delimiter_is_safe(block_alternate_escape: bool) {
             })
             .collect();
         assert!(matched_frames.is_empty(), "{matched_frames:?}");
-        if block_alternate_escape {
-            assert!(lines.iter().all(|line| !line.contains(alternate_escape)));
+        for &escape in blocked_escapes {
+            assert!(lines.iter().all(|line| !line.contains(escape)));
         }
     }
 }
