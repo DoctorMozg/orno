@@ -197,9 +197,12 @@ impl Session {
         thread::Builder::new()
             .name("orno-sdk-stdin".to_string())
             .spawn(move || {
-                read_requests(&incoming);
-                // Nothing can answer a pending callback once stdin is gone.
-                reader_callbacks.close();
+                // After a terminal frame, the bridge owns shutdown. The host can close stdin
+                // and still be reading replies from stdout.
+                if !read_requests(&incoming) {
+                    // Nothing can answer a pending callback once stdin is gone.
+                    reader_callbacks.close();
+                }
                 drop(connection);
             })
             .context("starting the SDK protocol reader")?;
@@ -237,16 +240,21 @@ impl Session {
     }
 }
 
-fn read_requests(incoming: &mpsc::Sender<Result<Incoming>>) {
+/// Forwards host frames until stdin ends; true when a `finish` or `fail` was queued.
+fn read_requests(incoming: &mpsc::Sender<Result<Incoming>>) -> bool {
+    let mut terminal = false;
     for line in io::stdin().lock().lines() {
         let message = line
             .context("reading an SDK run request")
             .and_then(|line| serde_json::from_str(&line).context("invalid SDK run request"));
         let invalid = message.is_err();
+        let ends_run = matches!(message, Ok(Incoming::Finish { .. } | Incoming::Fail { .. }));
         if incoming.blocking_send(message).is_err() || invalid {
             break;
         }
+        terminal |= ends_run;
     }
+    terminal
 }
 
 async fn bridge(
@@ -258,6 +266,9 @@ async fn bridge(
     let mut in_flight = InFlight::default();
     loop {
         tokio::select! {
+            // Host frames first: a `tool_call` written after a buffered `finish` or `fail`
+            // would already be on its way when settlement closes dispatch.
+            biased;
             request = session.incoming.recv() => match request {
                 Some(Ok(Incoming::Call(call))) => {
                     let id = call.id;
@@ -318,7 +329,8 @@ impl InFlight {
         handle.cancel();
         hub.cancel_node(node_id);
         self.cancelled.insert(id);
-        tracing::debug!(sdk.call_id = id, node.id = %node_id, "SDK agent call cancelled");
+        // The node id can be an identity the privacy policy blocks, so only the call id is logged.
+        tracing::debug!(sdk.call_id = id, "SDK agent call cancelled");
     }
 
     fn write_reply(&mut self, reply: &ExternalReply) -> Result<(), ScriptError> {
@@ -328,21 +340,21 @@ impl InFlight {
             .map_err(|err| protocol_error(&err))
     }
 
-    /// Forwards replies and callbacks until every cancelled call replied or the grace
-    /// passed; calls never cancelled are left to the run's teardown.
+    /// Stops callback dispatch and gives cancelled calls time to reply before failing
+    /// callbacks whose frames have already been written.
     async fn settle(
         &mut self,
         session: &mut Session,
         replies: &mut mpsc::UnboundedReceiver<ExternalReply>,
     ) -> Result<(), ScriptError> {
+        // The bridge stops reading host frames after `finish` or `fail`, while the host still
+        // reads ours, so a `tool_call` written now would run a host function for nothing.
+        session.callbacks.close_dispatch();
         let grace = tokio::time::sleep(CANCEL_SETTLE_GRACE);
         tokio::pin!(grace);
         while !self.cancelled.is_empty() {
             tokio::select! {
                 Some(reply) = replies.recv() => self.write_reply(&reply)?,
-                Some(call) = session.callback_calls.recv() => {
-                    write_callback(&session.callbacks, call)?;
-                },
                 () = &mut grace => {
                     tracing::warn!(
                         sdk.call_ids = ?self.cancelled,
@@ -352,15 +364,21 @@ impl InFlight {
                 },
             }
         }
+        // Failing a sent callback earlier could free its agent's slot and let other calls
+        // finish before a cancel the host sent first is answered.
+        session.callbacks.close();
         Ok(())
     }
 }
 
 fn write_callback(hub: &CallbackHub, call: CallbackCall) -> Result<(), ScriptError> {
-    match callback_frame(hub, call) {
-        Some(frame) => send(&frame).map_err(|err| protocol_error(&err)),
-        None => Ok(()),
-    }
+    let id = call.id;
+    let Some(frame) = callback_frame(hub, call) else {
+        return Ok(());
+    };
+    send(&frame).map_err(|err| protocol_error(&err))?;
+    hub.mark_sent(id);
+    Ok(())
 }
 
 /// The `tool_call` frame for `call`; `None` when nothing waits for it any more, as after
@@ -369,7 +387,6 @@ fn callback_frame(hub: &CallbackHub, call: CallbackCall) -> Option<Value> {
     if !hub.is_pending(call.id) {
         tracing::debug!(
             callback.id = call.id,
-            node.id = %call.agent_node_id,
             "skipping a callback nothing waits for"
         );
         return None;
@@ -488,17 +505,24 @@ mod tests {
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::Arc;
+    use std::task::Poll;
+    use std::time::{Duration, Instant};
 
-    use orno_core::error::ToolError;
+    use orno_core::agent::cancel_pair;
+    use orno_core::error::{ScriptError, ToolError};
     use orno_core::pipeline::{BashEnv, CallbackToolSpec, SearchPolicy};
+    use orno_core::script::{ExternalReply, ScriptEvent};
     use orno_core::tool::net_guard::DomainRules;
     use orno_core::tool::{
         CallbackCall, CallbackHub, CallbackToolHandler, ToolHandler, ToolInvocation,
     };
-    use serde_json::json;
-    use tokio::sync::mpsc::UnboundedReceiver;
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc::{self, UnboundedReceiver};
+    use tokio::sync::oneshot;
 
-    use super::callback_frame;
+    use super::{
+        CANCEL_SETTLE_GRACE, InFlight, Incoming, Session, bridge, callback_frame, write_callback,
+    };
 
     type Invoke<'a> = Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>;
 
@@ -580,5 +604,260 @@ mod tests {
         hub.cancel_node("helper#1");
 
         assert_eq!(callback_frame(&hub, call), None);
+    }
+
+    /// Failure bound for one step; working settlement never comes near it.
+    const STEP_BOUND: Duration = Duration::from_secs(5);
+
+    /// A session over `hub`, fed through the returned frame sender instead of stdin.
+    fn session(
+        hub: &Arc<CallbackHub>,
+        calls: UnboundedReceiver<CallbackCall>,
+    ) -> (Session, mpsc::Sender<anyhow::Result<Incoming>>) {
+        let (frames, incoming) = mpsc::channel(8);
+        let (_connection, disconnected) = oneshot::channel();
+        let session = Session {
+            run_id: "run_test".to_string(),
+            disconnected,
+            incoming,
+            callbacks: Arc::clone(hub),
+            callback_calls: calls,
+        };
+        (session, frames)
+    }
+
+    fn frame(value: Value) -> anyhow::Result<Incoming> {
+        Ok(serde_json::from_value(value).expect("valid SDK frame"))
+    }
+
+    /// Polls `invoke` once, so its call waits in the hub's queue for the session to write it.
+    async fn queue(invoke: &mut Invoke<'_>) {
+        tokio::select! {
+            biased;
+            result = invoke => panic!("the callback ended before the host saw it: {result:?}"),
+            () = std::future::ready(()) => {},
+        }
+    }
+
+    /// Runs `work` while `holder` keeps waiting; `holder` ending first fails the test.
+    async fn beside<H, W>(holder: Pin<&mut H>, what: &str, work: W) -> W::Output
+    where
+        H: Future<Output: std::fmt::Debug>,
+        W: Future,
+    {
+        let raced = async {
+            tokio::select! {
+                biased;
+                out = work => out,
+                ended = holder => panic!("{what} ended early: {ended:?}"),
+            }
+        };
+        tokio::time::timeout(STEP_BOUND, raced)
+            .await
+            .unwrap_or_else(|_| panic!("a sibling callback still waits {STEP_BOUND:?} into {what}"))
+    }
+
+    /// The closed hub's terminal error, not a cancellation retirement or a tool result.
+    fn assert_run_ended(result: &Result<String, ToolError>) {
+        let Err(ToolError::Invocation { name, source }) = result else {
+            panic!("expected the hub's terminal invocation error, got {result:?}");
+        };
+        assert_eq!(name, "callback.lookup");
+        let io = source
+            .downcast_ref::<std::io::Error>()
+            .unwrap_or_else(|| panic!("expected the closed-hub failure, got `{source}`"));
+        assert_eq!(io.kind(), std::io::ErrorKind::BrokenPipe, "{source}");
+    }
+
+    /// Ends the bridge with `terminal` while call 1 is cancelled and its reply is held, and
+    /// checks sibling callbacks are refused before that reply ends settlement.
+    async fn end_with_a_held_cancelled_reply(
+        terminal: Value,
+    ) -> Result<Option<Value>, ScriptError> {
+        let (hub, calls) = CallbackHub::new();
+        let handler = lookup(&hub);
+        let bash_env = BashEnv::default();
+        let (mut session, frames) = session(&hub, calls);
+        let (events, mut script) = mpsc::unbounded_channel();
+        let bridge = bridge(&mut session, &events);
+        tokio::pin!(bridge);
+        frames
+            .send(frame(json!({"type": "call", "id": 1, "kind": "agent",
+                "name": "drafter", "payload": {"prompt": "draft"}})))
+            .await
+            .expect("the bridge reads frames");
+        let Some(ScriptEvent::Call(cancelled)) =
+            beside(bridge.as_mut(), "the bridge", script.recv()).await
+        else {
+            panic!("call 1 never reached the runner");
+        };
+        frames
+            .send(frame(json!({"type": "cancel", "id": 1})))
+            .await
+            .expect("the bridge reads frames");
+        let mut sibling = handler.invoke(invocation(&bash_env), json!({"q": "ada"}));
+        queue(&mut sibling).await;
+
+        frames
+            .send(frame(terminal))
+            .await
+            .expect("the bridge reads frames");
+        let terminal_sent = Instant::now();
+
+        assert_run_ended(&beside(bridge.as_mut(), "the bridge", &mut sibling).await);
+        let late = handler.invoke(invocation(&bash_env), json!({"q": "grace"}));
+        assert_run_ended(&beside(bridge.as_mut(), "the bridge", late).await);
+        cancelled.reject(&json!({"kind": "cancelled", "reason": "cancelled by the embedder"}));
+        let ended = tokio::time::timeout(STEP_BOUND, bridge)
+            .await
+            .expect("the bridge ends once the cancelled call replied");
+        assert!(
+            terminal_sent.elapsed() < CANCEL_SETTLE_GRACE,
+            "the {CANCEL_SETTLE_GRACE:?} grace, not the cancelled reply, ended settlement"
+        );
+        ended
+    }
+
+    #[tokio::test]
+    async fn finish_refuses_sibling_callbacks_while_a_cancelled_call_settles() {
+        let ended =
+            end_with_a_held_cancelled_reply(json!({"type": "finish", "output": "done"})).await;
+
+        assert_eq!(ended.expect("finish ends the run"), Some(json!("done")));
+    }
+
+    #[tokio::test]
+    async fn fail_refuses_sibling_callbacks_while_a_cancelled_call_settles() {
+        let ended = end_with_a_held_cancelled_reply(
+            json!({"type": "fail", "message": "boom", "error_type": "RuntimeError"}),
+        )
+        .await;
+
+        let Err(ScriptError::Exception { message, .. }) = ended else {
+            panic!("fail ends the run with the script's exception, got {ended:?}");
+        };
+        assert_eq!(message, "RuntimeError: boom");
+    }
+
+    #[tokio::test]
+    async fn settle_drains_replies_only_and_leaves_queued_callbacks_unsent() {
+        let (hub, calls) = CallbackHub::new();
+        let handler = lookup(&hub);
+        let bash_env = BashEnv::default();
+        let (mut session, _frames) = session(&hub, calls);
+        let mut in_flight = InFlight::default();
+        let (handle, _signal) = cancel_pair();
+        in_flight
+            .handles
+            .insert(1, (handle, "drafter#1".to_string()));
+        in_flight.cancel(1, &hub);
+        let mut sibling = handler.invoke(invocation(&bash_env), json!({"q": "ada"}));
+        queue(&mut sibling).await;
+        let (reply_tx, mut replies) = mpsc::unbounded_channel();
+
+        {
+            let settle = in_flight.settle(&mut session, &mut replies);
+            tokio::pin!(settle);
+            assert_run_ended(&beside(settle.as_mut(), "settlement", &mut sibling).await);
+            let late = handler.invoke(invocation(&bash_env), json!({"q": "grace"}));
+            assert_run_ended(&beside(settle.as_mut(), "settlement", late).await);
+            reply_tx
+                .send(ExternalReply {
+                    id: 1,
+                    ok: false,
+                    value: json!({"kind": "cancelled", "reason": "cancelled by the embedder"}),
+                })
+                .expect("settlement reads replies");
+            tokio::time::timeout(STEP_BOUND, settle)
+                .await
+                .expect("settlement ends once the cancelled call replied")
+                .expect("the cancelled reply is written");
+        }
+
+        assert!(
+            in_flight.cancelled.is_empty(),
+            "the cancelled reply was written"
+        );
+        let queued = session
+            .callback_calls
+            .try_recv()
+            .expect("settlement took the queued sibling callback for dispatch");
+        assert_eq!(queued.agent_node_id, "helper#1");
+        assert!(!hub.is_pending(queued.id));
+        assert!(
+            session.callback_calls.try_recv().is_err(),
+            "the refused late callback was queued for the host"
+        );
+    }
+
+    /// Polls `future` exactly once with the test task's waker.
+    async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+        std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *future).poll(cx))).await
+    }
+
+    #[tokio::test]
+    async fn settle_keeps_a_sent_callback_pending_until_the_cancelled_reply_is_written() {
+        let (hub, calls) = CallbackHub::new();
+        let handler = lookup(&hub);
+        let bash_env = BashEnv::default();
+        let (mut session, _frames) = session(&hub, calls);
+        let (holder_call, mut holder) =
+            queued_call(&handler, &bash_env, &mut session.callback_calls).await;
+        let holder_id = holder_call.id;
+        write_callback(&hub, holder_call).expect("the holder's tool_call reaches the host");
+        assert!(
+            hub.is_pending(holder_id),
+            "the sent callback waits for the host"
+        );
+        let mut in_flight = InFlight::default();
+        let (handle, _signal) = cancel_pair();
+        in_flight
+            .handles
+            .insert(1, (handle, "drafter#1".to_string()));
+        in_flight.cancel(1, &hub);
+        let (reply_tx, mut replies) = mpsc::unbounded_channel();
+
+        let mut settle = Box::pin(in_flight.settle(&mut session, &mut replies));
+        for round in 0..3 {
+            assert!(
+                poll_once(&mut settle).await.is_pending(),
+                "settlement ended in round {round} while the cancel was unanswered"
+            );
+            if let Poll::Ready(ended) = poll_once(&mut holder).await {
+                panic!(
+                    "the host-sent callback ended before the cancelled reply was written: {ended:?}"
+                );
+            }
+            tokio::task::yield_now().await;
+        }
+        reply_tx
+            .send(ExternalReply {
+                id: 1,
+                ok: false,
+                value: json!({"kind": "cancelled", "reason": "cancelled by the embedder"}),
+            })
+            .expect("settlement reads replies");
+        assert!(
+            poll_once(&mut holder).await.is_pending(),
+            "the holder ended before settlement wrote the cancelled reply"
+        );
+        let Poll::Ready(settled) = poll_once(&mut settle).await else {
+            panic!("settlement kept waiting after the cancelled reply arrived");
+        };
+        settled.expect("the cancelled reply is written");
+        drop(settle);
+
+        assert!(
+            in_flight.cancelled.is_empty(),
+            "the cancelled reply was written"
+        );
+        let ended = tokio::time::timeout(STEP_BOUND, holder)
+            .await
+            .expect("the terminal cutoff ends the sent callback once settlement is done");
+        assert_run_ended(&ended);
+        assert!(
+            session.callback_calls.try_recv().is_err(),
+            "settlement queued a callback for dispatch"
+        );
     }
 }

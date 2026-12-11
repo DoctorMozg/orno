@@ -27,6 +27,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tracing::{debug, instrument, warn};
 
+use super::callback::CallbackFailure;
 use super::fs_util::run_blocking;
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::agent::output_schema::OutputSchema;
@@ -589,15 +590,30 @@ impl ToolHandler for SubagentHandler {
                         error: rendered.clone(),
                     })
                     .await;
-                // A hook abort is the embedder stopping the whole run, so it propagates;
-                // any other child failure goes back to the parent model to react to.
-                if let AgentError::HookAborted { hook, reason } = err {
-                    return Err(ToolError::HookAborted { hook, reason });
+                // Propagate hook aborts and carry callback retirement to the ancestor
+                // that owns the cancel signal. The parent model handles other failures.
+                match err {
+                    AgentError::HookAborted { hook, reason } => {
+                        Err(ToolError::HookAborted { hook, reason })
+                    },
+                    AgentError::Tool {
+                        source: ToolError::Invocation { source, .. },
+                        ..
+                    } if matches!(
+                        source.downcast_ref::<CallbackFailure>(),
+                        Some(CallbackFailure::Retired)
+                    ) =>
+                    {
+                        Err(ToolError::Invocation {
+                            name: self.tool_name.clone(),
+                            source,
+                        })
+                    },
+                    _ => Ok(format!(
+                        "error: subagent `{}` failed: {rendered}",
+                        self.child_agent_name,
+                    )),
                 }
-                Ok(format!(
-                    "error: subagent `{}` failed: {rendered}",
-                    self.child_agent_name,
-                ))
             },
         }
     }

@@ -156,6 +156,13 @@ with another failure. A queued call can settle as cancelled while all parallel
 slots are occupied. The run and its other calls can continue. `AbortError`
 signals run-level teardown. Only agent calls take a per-call `signal`.
 
+Privacy policy also applies to the cancellation settlement. Suppose the
+agent's `middleware.pii.fields` include a rule that blocks `/reason`, such as
+`{ id: "private-reason", pointer: "/reason", action: "block" }`. An effective
+cancel then reports failure kind `privacy_blocked` in both `node_finished` and
+the worker's reply, for a queued or a running call. The call rejects with an
+`OrnoError` of kind `privacy_blocked`.
+
 - With an already-aborted signal, the call rejects at once with kind
   `cancelled` and no `node_id`. The SDK skips sending it even with an older
   worker, so it never counts toward `max_agent_calls`.
@@ -169,7 +176,8 @@ signals run-level teardown. Only agent calls take a per-call `signal`.
   event for that call has already been emitted. When `finish` or `fail`
   reaches the worker, it waits up to 2 seconds for replies to any other
   calls whose cancellation it has received. Run teardown ends calls still
-  running after that.
+  running after that. The worker writes no new callback `tool_call` once it
+  handles `finish` or `fail` (see [Callback tools](#callback-tools)).
 
 `timeoutSecs` is a backstop against a hung worker. It defaults to the plan's
 `budget.timeout_secs` plus 60 seconds, since the worker enforces the budget
@@ -242,6 +250,16 @@ Once the worker processes the cancel request, it stops writing callbacks for
 that agent call. A callback frame already written to the worker's stdout pipe
 can still reach the SDK and run its handler after that point. The worker
 discards the late result.
+
+The same cutoff applies to the whole run once the worker handles `finish` or
+`fail`. From then on it writes no new `tool_call` for any agent call. A
+callback whose frame it has not written yet fails with the terminal invocation
+error `the SDK host that serves callback tools disconnected`. So does a
+callback an agent starts during the cancellation wait. The worker gives earlier
+cancels up to 2 seconds to reply before failing any still-pending callbacks it
+already sent with the same error. Run teardown can end the agent call before
+that error reaches it. A frame written before the cutoff can still run its
+handler, and the worker ignores its late result.
 
 ## Middleware
 

@@ -9,9 +9,18 @@ from typing import TypeVar, cast
 
 import pytest
 
-from orno import EventEnvelope, JsonValue, OrnoError, PlanSpec, RunContext, run
+from orno import (
+    AgentResult,
+    EventEnvelope,
+    JsonValue,
+    OrnoError,
+    PlanSpec,
+    RunContext,
+    run,
+)
 from orno._binary import binary_path
-from orno._protocol import decode_frame
+from orno._protocol import decode_frame, encode_frame
+from orno._run import _Worker
 from orno.testing import FakeLlm
 
 # Records a summary of every frame it reads, announces each call with a node_started
@@ -479,3 +488,162 @@ def test_real_worker_settles_a_queued_cancel_before_finishing(tmp_path: Path) ->
         "reason": "cancelled by the embedder",
     }
     assert events[-1]["event"]["type"] == "run_finished"
+
+
+class HeldLlm(FakeLlm):
+    """FakeLlm that leaves each connection unread until the test releases it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def _serve(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        self.entered.set()
+        await self.release.wait()
+        await super()._serve(reader, writer)
+
+
+class TerminalBatch:
+    """Sends a terminal batch and releases the provider when the worker handles cancel."""
+
+    def __init__(self, provider: HeldLlm, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.provider = provider
+        self.cancels: list[bytes] = []
+        self.calls_sent: dict[str, asyncio.Event] = {}
+        self.terminal_written = False
+        cancel_processed = asyncio.Event()
+        send_nowait, write = _Worker.send_nowait, _Worker.write
+
+        async def observe_diagnostics(stderr: asyncio.StreamReader) -> str:
+            tail = b""
+            async for line in stderr:
+                tail = (tail + line)[-8192:]
+                if b'"message":"SDK agent call cancelled"' in line:
+                    cancel_processed.set()
+            return tail.decode("utf-8", errors="replace").strip()
+
+        def hold_cancel(worker: _Worker, frame: Mapping[str, object]) -> None:
+            if frame["type"] == "cancel":
+                self.cancels.append(encode_frame(frame))
+            else:
+                send_nowait(worker, frame)
+
+        async def batch_terminal(worker: _Worker, data: bytes) -> None:
+            frame = cast(dict[str, JsonValue], json.loads(data))
+            if frame["type"] in ("finish", "fail"):
+                await write(worker, b"".join(self.cancels) + data)
+                self.terminal_written = True
+                async with asyncio.timeout(WAIT_SECS):
+                    await cancel_processed.wait()
+                self.provider.release.set()
+                return
+            await write(worker, data)
+            if frame["type"] == "call":
+                self.sent(str(frame["name"])).set()
+
+        monkeypatch.setattr(_Worker, "send_nowait", hold_cancel)
+        monkeypatch.setattr(_Worker, "write", batch_terminal)
+        monkeypatch.setattr(
+            _Worker, "_read_diagnostics", staticmethod(observe_diagnostics)
+        )
+        monkeypatch.setenv("RUST_LOG", "orno::commands::run::sdk=debug")
+
+    def sent(self, name: str) -> asyncio.Event:
+        return self.calls_sent.setdefault(name, asyncio.Event())
+
+
+def terminal_overlap_plan(base_url: str) -> PlanSpec:
+    """`helper` calls `callback.lookup`; `slow` has a config the worker hashes for a while."""
+    plan = blocking_tool_plan(base_url)
+    plan["budget"]["max_agent_calls"] = 2
+    plan["agents"]["slow"] = {
+        **plan["agents"]["helper"],
+        "allowed_tools": [],
+        # Hashed when the queued call is settled, which holds its reply past finish.
+        "system": "s" * (4 * 1024**2),
+    }
+    return plan
+
+
+def node_event_index(events: list[EventEnvelope], kind: str, node_id: str) -> int:
+    matches = [
+        i
+        for i, envelope in enumerate(events)
+        if envelope["event"]["type"] == kind
+        and envelope["event"].get("node_id") == node_id
+    ]
+    assert len(matches) == 1, f"expected one {kind} for {node_id}, got {len(matches)}"
+    return matches[0]
+
+
+@pytest.mark.usefixtures("real_worker")
+def test_real_worker_sends_no_tool_call_after_the_terminal_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lookups = 0
+
+    async def lookup(_args: dict[str, JsonValue]) -> JsonValue:
+        nonlocal lookups
+        lookups += 1
+        return "ada"
+
+    async def scenario() -> tuple[str, list[EventEnvelope], TerminalBatch]:
+        events: list[EventEnvelope] = []
+        siblings: list[asyncio.Task[AgentResult]] = []
+        provider = HeldLlm()
+        batch = TerminalBatch(provider, monkeypatch)
+
+        async def callback(ctx: RunContext) -> str:
+            sibling = asyncio.create_task(ctx.agent["helper"]("Who is ada?"))
+            siblings.append(sibling)
+            async with asyncio.timeout(WAIT_SECS):
+                # The sibling holds the only slot with its provider response unanswered.
+                await provider.entered.wait()
+                queued = asyncio.create_task(ctx.agent["slow"]("queued"))
+                await batch.sent("slow").wait()
+            await cancel_and_confirm(queued)
+            return "kept"
+
+        try:
+            async with provider:
+                provider.reply(
+                    tool_calls=[{"name": "callback_lookup", "input": {"q": "ada"}}]
+                )
+                provider.reply(text="done")
+                result = await run(
+                    lambda _: terminal_overlap_plan(provider.base_url),
+                    callback,
+                    cwd=tmp_path,
+                    max_parallel=1,
+                    tools={"lookup": lookup},
+                    on_event=events.append,
+                    timeout_secs=WAIT_SECS * 3,
+                )
+        finally:
+            provider.release.set()
+            await asyncio.gather(*siblings, return_exceptions=True)
+        return result.output, events, batch
+
+    output, events, batch = asyncio.run(scenario())
+
+    assert output == "kept"
+    assert len(batch.cancels) == 1, batch.cancels
+    assert batch.terminal_written
+    assert events[-1]["event"]["type"] == "run_finished"
+    cancelled_at = node_event_index(events, "node_finished", "slow#1")
+    cancelled = events[cancelled_at]["event"]
+    assert cancelled.get("ok") is False
+    assert cancelled.get("failure") == {
+        "kind": "cancelled",
+        "reason": "cancelled by the embedder",
+    }
+    # The sibling's response came after the terminal frame and before the cancelled
+    # call settled, so its callback was requested while the worker was settling.
+    responded_at = node_event_index(events, "llm_response_received", "helper#1")
+    assert responded_at < cancelled_at, (responded_at, cancelled_at)
+    assert lookups == 0, (
+        "the host ran a callback the worker sent after the terminal frame"
+    )

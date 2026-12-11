@@ -200,7 +200,8 @@ impl RunState<'_> {
                 source: ToolError::HookAborted { hook, reason },
                 ..
             } => AgentError::HookAborted { hook, reason },
-            // The hub can retire a callback after the select polled the signal.
+            // The hub can retire a callback, directly or below a subagent, after the select
+            // polled the signal.
             AgentError::Tool {
                 source: ToolError::Invocation { ref source, .. },
                 ..
