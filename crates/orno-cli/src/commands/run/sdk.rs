@@ -370,6 +370,10 @@ impl InFlight {
                 },
             }
         }
+        // The terminal request may win the select, or its last reply may trip the cap.
+        if session.out.is_broken() {
+            return Err(ScriptError::Engine(STDOUT_STOPPED.to_string()));
+        }
         Ok(())
     }
 }
@@ -499,11 +503,17 @@ impl Write for EventWriter {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::future::Future;
+    use std::io;
     use std::pin::Pin;
     use std::sync::Arc;
+    use std::task::Poll;
 
-    use orno_core::error::ToolError;
+    use orno_core::error::{ScriptError, ToolError};
+    use orno_core::events::{InMemorySink, Redactor, RunFailure};
+    use orno_core::execution::{RunnerConfig, ScriptRunInputs, ScriptRunner, ScriptTape};
+    use orno_core::node::NodeRegistry;
     use orno_core::pipeline::{BashEnv, CallbackToolSpec, SearchPolicy};
     use orno_core::tool::net_guard::DomainRules;
     use orno_core::tool::{
@@ -511,8 +521,12 @@ mod tests {
     };
     use serde_json::json;
     use tokio::sync::mpsc::UnboundedReceiver;
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::task::JoinSet;
 
-    use super::callback_frame;
+    use super::{
+        InFlight, Incoming, STDOUT_STOPPED, ScriptEvent, SdkOut, Session, bridge, callback_frame,
+    };
 
     type Invoke<'a> = Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>;
 
@@ -594,5 +608,119 @@ mod tests {
         hub.cancel_node("helper#1");
 
         assert_eq!(callback_frame(&hub, call), None);
+    }
+
+    fn session_with_queue_cap(cap: usize) -> (Session, mpsc::Sender<anyhow::Result<Incoming>>) {
+        let (callbacks, callback_calls) = CallbackHub::new();
+        let (requests, incoming) = mpsc::channel(8);
+        let session = Session {
+            run_id: "run_test".to_string(),
+            disconnected: oneshot::channel().1,
+            out: SdkOut::new(io::sink(), cap).expect("start writer"),
+            incoming,
+            callbacks,
+            callback_calls,
+        };
+        (session, requests)
+    }
+
+    #[tokio::test]
+    async fn settling_a_terminal_request_checks_the_latch_even_without_cancelled_calls() {
+        let (mut session, _requests) = session_with_queue_cap(1);
+        session.out.enqueue(b"too wide".to_vec());
+        assert!(session.out.is_broken());
+        let (_replies, mut replies) = mpsc::unbounded_channel();
+
+        let result = InFlight::default().settle(&mut session, &mut replies).await;
+
+        assert!(matches!(result, Err(ScriptError::Engine(message)) if message == STDOUT_STOPPED));
+    }
+
+    #[tokio::test]
+    async fn a_finish_queued_after_stdout_breaks_leaves_the_runner_failed() {
+        let (session, requests) = session_with_queue_cap(1);
+        session.out.enqueue(b"too wide".to_vec());
+        assert!(session.out.is_broken());
+        requests
+            .try_send(Ok(Incoming::Finish { output: None }))
+            .expect("queue finish");
+
+        let plan = json!({"budget": {"max_agent_calls": 1, "timeout_secs": 5}});
+        let inputs = ScriptRunInputs {
+            run_id: session.run_id.clone(),
+            spec: Arc::new(serde_json::from_value(plan.clone()).expect("run plan")),
+            env: BTreeMap::new(),
+            clock_ms: 0.0,
+            plan_value: plan,
+            tape: ScriptTape::default(),
+            started_at: tokio::time::Instant::now(),
+        };
+        let runner = ScriptRunner::new(
+            Arc::new(InMemorySink::new()),
+            Arc::new(NodeRegistry::new()),
+            Arc::new(Redactor::default()),
+            RunnerConfig::default(),
+        );
+        let mut tasks = JoinSet::new();
+        let script = session.start(&mut tasks).expect("start session");
+
+        let outcome = runner.run_with(inputs, |_| Ok(script)).await;
+
+        let expected = ScriptError::Engine(STDOUT_STOPPED.to_string()).to_string();
+        assert!(!outcome.ok, "{outcome:?}");
+        assert!(
+            matches!(&outcome.error, Some(RunFailure::Internal { message }) if message == &expected),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn last_cancelled_reply_breaking_stdout_overrides_either_terminal_request() {
+        for terminal in [
+            Incoming::Finish {
+                output: Some(json!({"done": true})),
+            },
+            Incoming::Fail {
+                message: "host error".to_string(),
+                error_type: String::new(),
+                stack: String::new(),
+            },
+        ] {
+            let (mut session, requests) = session_with_queue_cap(1);
+            let (events, mut runner_events) = mpsc::unbounded_channel();
+            let call = serde_json::from_value(json!({
+                "type": "call", "id": 1, "kind": "agent", "name": "helper",
+                "payload": {"prompt": "who is ada?"},
+            }))
+            .expect("agent call");
+            requests.try_send(Ok(call)).expect("queue call");
+            requests
+                .try_send(Ok(Incoming::Cancel { id: 1 }))
+                .expect("queue cancel");
+            requests
+                .try_send(Ok(terminal))
+                .expect("queue terminal request");
+
+            let run = bridge(&mut session, &events);
+            tokio::pin!(run);
+            // Enter settle before replying, so only the reply can trip the latch.
+            let first_poll = std::future::poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx))).await;
+            assert!(
+                first_poll.is_pending(),
+                "terminal request returned before the cancelled reply"
+            );
+            let ScriptEvent::Call(call) = runner_events.try_recv().expect("runner received call")
+            else {
+                panic!("expected an agent call");
+            };
+            call.reject(&json!({"kind": "cancelled"}));
+
+            let result = run.await;
+
+            assert!(
+                matches!(&result, Err(ScriptError::Engine(message)) if message == STDOUT_STOPPED),
+                "{result:?}"
+            );
+        }
     }
 }
