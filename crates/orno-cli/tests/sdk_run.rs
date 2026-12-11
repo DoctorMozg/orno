@@ -1476,24 +1476,36 @@ fn finish_with_a_held_call_never_cancelled_tears_it_down_without_the_grace_wait(
 /// An OpenAI-style provider that holds its first connection until the test releases it.
 struct HeldProvider {
     url: String,
-    entered: std::sync::mpsc::Receiver<()>,
-    /// True once the held response went out because the test released it, not the bound.
-    released: std::thread::JoinHandle<bool>,
+    entered: std::sync::mpsc::Receiver<Instant>,
+    release: Option<std::sync::mpsc::Sender<()>>,
+    worker: Option<std::thread::JoinHandle<bool>>,
 }
 
 impl HeldProvider {
-    /// Answers the first request with a `callback_lookup` call once `release` fires.
-    fn start(release: std::sync::mpsc::Receiver<()>) -> Self {
+    /// Answers the first request with a `callback_lookup` call once released.
+    fn start() -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind held provider");
+        listener
+            .set_nonblocking(true)
+            .expect("bound provider accept");
         let url = format!(
             "http://{}/v1",
             listener.local_addr().expect("provider address")
         );
         let (entered_tx, entered) = std::sync::mpsc::channel();
-        let released = std::thread::spawn(move || {
-            let (socket, _) = listener.accept().expect("the sibling reached the provider");
-            entered_tx.send(()).ok();
-            let released = release.recv_timeout(FRAME_WAIT).is_ok();
+        let (release, released) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let Some(socket) = Self::accept(&listener, &released) else {
+                return false;
+            };
+            socket
+                .set_nonblocking(false)
+                .expect("read the held HTTP request");
+            if entered_tx.send(Instant::now()).is_err()
+                || released.recv_timeout(FRAME_WAIT).is_err()
+            {
+                return false;
+            }
             let lookup = json!({
                 "id": "held", "object": "chat.completion", "model": "m",
                 "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
@@ -1504,12 +1516,63 @@ impl HeldProvider {
                 "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
             });
             answer(socket, &lookup);
-            released
+            true
         });
         Self {
             url,
             entered,
-            released,
+            release: Some(release),
+            worker: Some(worker),
+        }
+    }
+
+    fn accept(
+        listener: &std::net::TcpListener,
+        released: &std::sync::mpsc::Receiver<()>,
+    ) -> Option<std::net::TcpStream> {
+        let deadline = Instant::now() + FRAME_WAIT;
+        loop {
+            match listener.accept() {
+                Ok((socket, _)) => return Some(socket),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero()
+                        || released.recv_timeout(left.min(Duration::from_millis(5)))
+                            != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    {
+                        return None;
+                    }
+                },
+                Err(error) => panic!("the held provider could not accept its request: {error}"),
+            }
+        }
+    }
+
+    fn release(&self) {
+        self.release
+            .as_ref()
+            .expect("provider release sender")
+            .send(())
+            .expect("release the sibling's provider response");
+    }
+
+    fn finish(mut self) -> bool {
+        self.worker
+            .take()
+            .expect("provider thread")
+            .join()
+            .expect("held provider thread")
+    }
+}
+
+impl Drop for HeldProvider {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        if let Some(worker) = self.worker.take()
+            && let Err(error) = worker.join()
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(error);
         }
     }
 }
@@ -1545,8 +1608,7 @@ fn answer(mut socket: std::net::TcpStream, body: &Value) {
     .expect("provider response");
 }
 
-/// `helper` calls `callback.lookup` through `url` and has one turn; `slow` has a config
-/// large enough that settling its queued cancel takes a while.
+/// `helper` calls `callback.lookup` through `url` in its only turn.
 fn cutoff_plan(url: &str) -> Value {
     let mut plan = callback_plan(None);
     let helper = &mut plan["agents"]["helper"];
@@ -1555,7 +1617,6 @@ fn cutoff_plan(url: &str) -> Value {
     helper["policy"]["max_iterations"] = json!(1);
     let mut slow = helper.clone();
     slow["allowed_tools"] = json!([]);
-    slow["system"] = json!("s".repeat(8 * 1024 * 1024));
     plan["agents"]["slow"] = slow;
     plan
 }
@@ -1589,38 +1650,174 @@ impl Cutoff {
     }
 }
 
-/// A worker logging callback hub diagnostics; its stderr reader fires `release` once
-/// callback dispatch closes and returns the whole stderr.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CutoffLog {
+    DispatchClosed,
+    ReplyHeld,
+    CallbackRefused,
+}
+
+/// Reads the real worker's cutoff and callback refusal diagnostics over stderr.
 fn dispatch_watching_worker(
-    release: std::sync::mpsc::Sender<()>,
-) -> (Child, std::thread::JoinHandle<String>) {
+    port: u16,
+) -> (
+    Child,
+    std::sync::mpsc::Receiver<CutoffLog>,
+    std::thread::JoinHandle<String>,
+) {
     let mut child = sdk_command()
         .env_remove("OPENAI_API_KEY")
-        .env("RUST_LOG", "orno_core::tool::callback=debug")
+        .env(
+            "RUST_LOG",
+            "orno_core::tool::callback=debug,orno_sdk_test=debug",
+        )
+        .env("ORNO_TEST_SDK_REPLY_GATE", port.to_string())
         .stderr(Stdio::piped())
         .spawn()
         .expect("launch Orno");
     let stderr = BufReader::new(child.stderr.take().expect("SDK stderr"));
+    let (observed, logs) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         let mut text = String::new();
         for line in stderr.lines().map_while(Result::ok) {
-            if line.contains(r#""message":"callback dispatch closed""#) {
-                release.send(()).ok();
+            let log = if line.contains(r#""message":"callback dispatch closed""#) {
+                Some(CutoffLog::DispatchClosed)
+            } else if line.contains(r#""message":"SDK fixture holds reply""#) {
+                Some(CutoffLog::ReplyHeld)
+            } else if line.contains(r#""message":"callback host is gone""#)
+                && line.contains(r#""tool.name":"callback.lookup""#)
+            {
+                Some(CutoffLog::CallbackRefused)
+            } else {
+                None
+            };
+            if let Some(log) = log {
+                observed.send(log).ok();
             }
             text.push_str(&line);
             text.push('\n');
         }
         text
     });
-    (child, reader)
+    (child, logs, reader)
+}
+
+fn wait_for_closed_dispatch_and_held_reply(
+    logs: &std::sync::mpsc::Receiver<CutoffLog>,
+    child: &mut Child,
+) {
+    let expected = match logs.recv_timeout(FRAME_WAIT) {
+        Ok(CutoffLog::DispatchClosed) => CutoffLog::ReplyHeld,
+        Ok(CutoffLog::ReplyHeld) => CutoffLog::DispatchClosed,
+        observed => stop_worker(
+            child,
+            format_args!(
+                "expected dispatch closure and the debug reply-gate connection: {observed:?}"
+            ),
+        ),
+    };
+    expect_cutoff_log(logs, expected, child);
+}
+
+fn expect_cutoff_log(
+    logs: &std::sync::mpsc::Receiver<CutoffLog>,
+    expected: CutoffLog,
+    child: &mut Child,
+) {
+    match logs.recv_timeout(FRAME_WAIT) {
+        Ok(observed) if observed == expected => {},
+        observed if expected == CutoffLog::ReplyHeld => stop_worker(
+            child,
+            format_args!(
+                "worker did not hold reply 2: {observed:?}. Build the worker in debug mode or with test-transport"
+            ),
+        ),
+        observed => stop_worker(child, format_args!("expected {expected:?}: {observed:?}")),
+    }
+}
+
+fn is_cutoff_sibling_finish(frame: &Value) -> bool {
+    frame["type"] == "node_finished" && frame["node_id"] == "helper#1"
+}
+
+fn is_cutoff_sibling_timeout(frame: &Value) -> bool {
+    frame["type"] == "node_timed_out" && frame["node_id"] == "helper#1"
+}
+
+fn frame_body(frame: Value) -> Value {
+    if frame["type"] == "event" {
+        frame["event"]["event"].clone()
+    } else {
+        frame
+    }
+}
+
+/// Observe worker output with the confirmed cancelled reply still gated.
+fn assert_cutoff_sibling_stays_pending(
+    frames: &Frames,
+    child: &mut Child,
+    timeline: &mut Vec<Value>,
+    until: Instant,
+) {
+    loop {
+        match frames
+            .0
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+        {
+            Ok(frame) => {
+                let frame = frame_body(frame);
+                if is_cutoff_sibling_finish(&frame)
+                    || is_cutoff_sibling_timeout(&frame)
+                    || frame["type"] == "reply" && frame["id"] == 2
+                    || frame["type"] == "tool_call"
+                {
+                    stop_worker(
+                        child,
+                        format_args!("premature frame while cancel reply was held: {frame}"),
+                    );
+                }
+                timeline.push(frame);
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return,
+            Err(err) => stop_worker(
+                child,
+                format_args!("worker lost stdout during settlement: {err}"),
+            ),
+        }
+    }
+}
+
+fn start_cutoff_agent(stdin: &mut ChildStdin, timeout_secs: Option<u64>) {
+    let mut payload = json!({"prompt": "who is ada?"});
+    if let Some(timeout_secs) = timeout_secs {
+        payload["timeout_secs"] = json!(timeout_secs);
+    }
+    send(
+        stdin,
+        &json!({"type": "call", "id": 1, "kind": "agent", "name": "helper", "payload": payload}),
+    );
+}
+
+fn send_cutoff_terminal(mut stdin: ChildStdin, terminal: &Value) {
+    // Call 1 holds the only slot, so call 2 is still queued when its cancel arrives.
+    let slow = json!({"type": "call", "id": 2, "kind": "agent", "name": "slow",
+        "payload": {"prompt": "queued"}});
+    let batch = format!("{slow}\n{}\n{terminal}\n", cancel_frame(2));
+    stdin
+        .write_all(batch.as_bytes())
+        .and_then(|()| stdin.flush())
+        .expect("send call, cancel and terminal frame in one write");
 }
 
 /// Holds `helper#1` in its provider request, then writes queued call 2 to `slow`, its
 /// cancel and `terminal` in one write and releases the provider once dispatch closed.
-fn cancel_then_cutoff(terminal: &Value) -> Cutoff {
-    let (release_tx, release) = std::sync::mpsc::channel();
-    let provider = HeldProvider::start(release);
-    let (mut child, stderr_reader) = dispatch_watching_worker(release_tx);
+fn cancel_then_cutoff(terminal: &Value, timeout_secs: Option<u64>) -> Cutoff {
+    let provider = HeldProvider::start();
+    let gate = std::net::TcpListener::bind("127.0.0.1:0").expect("bind reply gate");
+    gate.set_nonblocking(true)
+        .expect("accept only after the gate signals");
+    let port = gate.local_addr().expect("reply gate address").port();
+    let (mut child, logs, stderr_reader) = dispatch_watching_worker(port);
     let mut stdin = child.stdin.take().expect("SDK stdin");
     let frames = Frames::read(BufReader::new(child.stdout.take().expect("SDK stdout")));
     let mut timeline = Vec::new();
@@ -1637,48 +1834,52 @@ fn cancel_then_cutoff(terminal: &Value) -> Cutoff {
     send(&mut stdin, &start);
     let started = next(&mut timeline, &mut child);
     assert_eq!(started["type"], "started", "{started}");
-    send(
-        &mut stdin,
-        &json!({"type": "call", "id": 1, "kind": "agent", "name": "helper",
-            "payload": {"prompt": "who is ada?"}}),
-    );
-    if let Err(err) = provider.entered.recv_timeout(FRAME_WAIT) {
+    start_cutoff_agent(&mut stdin, timeout_secs);
+    let provider_entered = provider
+        .entered
+        .recv_timeout(FRAME_WAIT)
+        .unwrap_or_else(|err| {
+            stop_worker(
+                &mut child,
+                format_args!("helper#1 never reached the provider: {err}"),
+            )
+        });
+    send_cutoff_terminal(stdin, terminal);
+    wait_for_closed_dispatch_and_held_reply(&logs, &mut child);
+    let (mut held, _) = gate.accept().unwrap_or_else(|error| {
         stop_worker(
             &mut child,
-            format_args!("helper#1 never reached the provider: {err}"),
-        );
-    }
-    // Call 1 holds the only slot, so call 2 is still queued when its cancel arrives.
-    let slow = json!({"type": "call", "id": 2, "kind": "agent", "name": "slow",
-        "payload": {"prompt": "queued"}});
-    let batch = format!("{slow}\n{}\n{terminal}\n", cancel_frame(2));
-    stdin
-        .write_all(batch.as_bytes())
-        .and_then(|()| stdin.flush())
-        .expect("send call, cancel and terminal frame in one write");
-    drop(stdin);
+            format_args!("the acknowledged reply gate did not connect: {error}"),
+        )
+    });
+    provider.release();
+    expect_cutoff_log(&logs, CutoffLog::CallbackRefused, &mut child);
+    // The worker checks the deadline before refusing the callback and starts it before provider entry.
+    let until = timeout_secs.map_or_else(
+        || Instant::now() + Duration::from_millis(250),
+        |seconds| provider_entered + Duration::from_secs(seconds) + Duration::from_millis(150),
+    );
+    assert_cutoff_sibling_stays_pending(&frames, &mut child, &mut timeline, until);
+    held.write_all(b"1").expect("release the cancelled reply");
     let rest = frames
         .rest(Instant::now() + FRAME_WAIT)
         .unwrap_or_else(|err| stop_worker(&mut child, err));
     let status = wait_for_worker(&mut child, Instant::now() + FRAME_WAIT);
-    timeline.extend(rest.into_iter().map(|frame| {
-        if frame["type"] == "event" {
-            frame["event"]["event"].clone()
-        } else {
-            frame
-        }
-    }));
+    timeline.extend(rest.into_iter().map(frame_body));
     Cutoff {
         timeline,
         status,
         stderr: stderr_reader.join().expect("stderr reader thread"),
-        released: provider.released.join().expect("held provider thread"),
+        released: provider.finish(),
     }
 }
 
 /// The cancel sent before `terminal` was answered before the sibling the cutoff refused finished.
-fn assert_cancel_reply_precedes_cutoff_sibling(terminal: &Value) -> Cutoff {
-    let ended = cancel_then_cutoff(terminal);
+fn assert_cancel_reply_precedes_cutoff_sibling(
+    terminal: &Value,
+    timeout_secs: Option<u64>,
+) -> Cutoff {
+    let ended = cancel_then_cutoff(terminal, timeout_secs);
 
     assert!(
         ended.released,
@@ -1700,6 +1901,11 @@ fn assert_cancel_reply_precedes_cutoff_sibling(terminal: &Value) -> Cutoff {
         "the worker sent a tool_call after the terminal frame: {:?}",
         ended.timeline
     );
+    assert!(
+        !ended.timeline.iter().any(is_cutoff_sibling_timeout),
+        "cutoff refusal emitted a timeout event: {:?}",
+        ended.timeline
+    );
     let reply_at = ended.position("reply to call 2", |frame| {
         frame["type"] == "reply" && frame["id"] == 2
     });
@@ -1708,13 +1914,19 @@ fn assert_cancel_reply_precedes_cutoff_sibling(terminal: &Value) -> Cutoff {
     assert_eq!(reply["value"]["kind"], "cancelled", "{reply}");
     assert_eq!(reply["value"]["node_id"], "slow#1", "{reply}");
     assert_queued_cancel_lifecycle(&ended.timeline, "slow#1");
-    let sibling_at = ended.position("node_finished for helper#1", |event| {
-        event["type"] == "node_finished" && event["node_id"] == "helper#1"
-    });
+    let sibling_at = ended.position("node_finished for helper#1", is_cutoff_sibling_finish);
     assert_eq!(
         ended.timeline[sibling_at]["ok"], false,
         "{:?}",
         ended.timeline
+    );
+    let failure = &ended.timeline[sibling_at]["failure"];
+    assert_eq!(failure["kind"], "executor_error", "{failure}");
+    assert!(
+        failure["error"].as_str().is_some_and(
+            |error| error.contains("the SDK host that serves callback tools disconnected")
+        ),
+        "{failure}"
     );
     assert!(
         reply_at < sibling_at,
@@ -1728,7 +1940,7 @@ fn assert_cancel_reply_precedes_cutoff_sibling(terminal: &Value) -> Cutoff {
 
 #[test]
 fn cancel_reply_precedes_a_sibling_the_finish_cutoff_refused() {
-    let ended = assert_cancel_reply_precedes_cutoff_sibling(&finish_frame());
+    let ended = assert_cancel_reply_precedes_cutoff_sibling(&finish_frame(), Some(1));
 
     let finished = ended.position("finished frame", |frame| frame["type"] == "finished");
     assert_eq!(ended.timeline[finished]["ok"], true, "{:?}", ended.timeline);
@@ -1739,6 +1951,7 @@ fn cancel_reply_precedes_a_sibling_the_finish_cutoff_refused() {
 fn cancel_reply_precedes_a_sibling_the_fail_cutoff_refused() {
     let ended = assert_cancel_reply_precedes_cutoff_sibling(
         &json!({"type": "fail", "message": "controlled failure"}),
+        None,
     );
 
     let finished = ended.position("finished frame", |frame| frame["type"] == "finished");

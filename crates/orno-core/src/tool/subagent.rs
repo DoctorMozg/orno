@@ -27,7 +27,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tracing::{debug, instrument, warn};
 
-use super::callback::CallbackFailure;
+use super::callback::{CallbackFailure, CutOffCause};
 use super::fs_util::run_blocking;
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::agent::output_schema::OutputSchema;
@@ -590,8 +590,8 @@ impl ToolHandler for SubagentHandler {
                         error: rendered.clone(),
                     })
                     .await;
-                // Propagate hook aborts and carry callback retirement to the ancestor
-                // that owns the cancel signal. The parent model handles other failures.
+                // The root owns cancellation and publication of cutoff failures.
+                // Ordinary errors stay model feedback.
                 match err {
                     AgentError::HookAborted { hook, reason } => {
                         Err(ToolError::HookAborted { hook, reason })
@@ -602,7 +602,7 @@ impl ToolHandler for SubagentHandler {
                     } if matches!(
                         source.downcast_ref::<CallbackFailure>(),
                         Some(CallbackFailure::Retired)
-                    ) =>
+                    ) || CutOffCause::of(source.as_ref()).is_some() =>
                     {
                         Err(ToolError::Invocation {
                             name: self.tool_name.clone(),

@@ -19,7 +19,7 @@ from orno import (
     run,
 )
 from orno._binary import binary_path
-from orno._protocol import EngineFrame, decode_frame, encode_frame
+from orno._protocol import EngineFrame, Reply, decode_frame, encode_frame
 from orno._run import _Worker
 from orno.testing import FakeLlm
 
@@ -493,22 +493,24 @@ def test_real_worker_settles_a_queued_cancel_before_finishing(tmp_path: Path) ->
 class HeldLlm(FakeLlm):
     """FakeLlm that leaves each connection unread until the test releases it."""
 
-    def __init__(self) -> None:
+    def __init__(self, delay: float = 0) -> None:
         super().__init__()
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
+        self.delay = delay
 
     async def _serve(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         self.entered.set()
         await self.release.wait()
+        if self.delay:
+            await asyncio.sleep(self.delay)
         await super()._serve(reader, writer)
 
 
 class TerminalBatch:
-    """Sends a terminal batch, releases the provider once the worker closes callback
-    dispatch, and records the order of replies and node completions on the wire."""
+    """Keeps the worker's cancel reply held while observing the sibling's cutoff."""
 
     def __init__(self, provider: HeldLlm, monkeypatch: pytest.MonkeyPatch) -> None:
         self.provider = provider
@@ -518,6 +520,11 @@ class TerminalBatch:
         self.terminal_written = False
         self.dispatch_closed = asyncio.Event()
         self.callback_attempted = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        self.held_reply: asyncio.Future[asyncio.StreamWriter] = loop.create_future()
+        self.premature: asyncio.Future[EngineFrame] = loop.create_future()
+        self.reply_released = False
+        self.cancel_replies: list[Reply] = []
         self.wire: list[tuple[str, str | int]] = []
         send_nowait, write, read = _Worker.send_nowait, _Worker.write, _Worker.read
 
@@ -528,7 +535,10 @@ class TerminalBatch:
                 if b'"message":"callback dispatch closed"' in line:
                     self.dispatch_closed.set()
                 # Logged when the closed hub refuses a callback the agent asked for.
-                if b'"message":"callback host is gone"' in line:
+                if (
+                    b'"message":"callback host is gone"' in line
+                    and b'"tool.name":"callback.lookup"' in line
+                ):
                     self.callback_attempted.set()
             return tail.decode("utf-8", errors="replace").strip()
 
@@ -545,7 +555,22 @@ class TerminalBatch:
                 self.terminal_written = True
                 async with asyncio.timeout(WAIT_SECS):
                     await self.dispatch_closed.wait()
-                self.provider.release.set()
+                try:
+                    async with asyncio.timeout(WAIT_SECS):
+                        held = await asyncio.shield(self.held_reply)
+                except TimeoutError as error:
+                    raise AssertionError(
+                        "The worker did not hold its cancel reply. Set ORNO_BINARY "
+                        "to a debug worker built from this checkout."
+                    ) from error
+                async with asyncio.timeout(WAIT_SECS):
+                    self.provider.release.set()
+                    await self.callback_attempted.wait()
+                # Watch for premature output while the acknowledged refusal is gated.
+                await asyncio.wait([self.premature], timeout=0.25)
+                self.reply_released = True
+                held.write(b"1")
+                await held.drain()
                 return
             await write(worker, data)
             if frame["type"] == "call":
@@ -556,13 +581,25 @@ class TerminalBatch:
 
         async def record_order(worker: _Worker) -> EngineFrame | None:
             frame = await read(worker)
-            if frame is not None and frame["type"] == "reply":
+            if frame is None:
+                return None
+            early = frame["type"] == "tool_call"
+            if frame["type"] == "reply":
                 self.wire.append(("reply", frame["id"]))
-            elif frame is not None and frame["type"] == "event":
+                early = frame["id"] == self.call_ids.get("slow")
+                if early:
+                    self.cancel_replies.append(frame)
+            elif frame["type"] == "event":
                 event = frame["event"]["event"]
                 node_id = event.get("node_id")
                 if event["type"] == "node_finished" and isinstance(node_id, str):
                     self.wire.append(("node_finished", node_id))
+                early = node_id == "helper#1" and event["type"] in (
+                    "node_finished",
+                    "node_timed_out",
+                )
+            if early and not self.reply_released and not self.premature.done():
+                self.premature.set_result(frame)
             return frame
 
         monkeypatch.setattr(_Worker, "send_nowait", hold_cancel)
@@ -572,6 +609,11 @@ class TerminalBatch:
             _Worker, "_read_diagnostics", staticmethod(observe_diagnostics)
         )
         monkeypatch.setenv("RUST_LOG", "orno_core::tool::callback=debug")
+
+    def hold_reply(
+        self, _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        self.held_reply.set_result(writer)
 
     def sent(self, name: str) -> asyncio.Event:
         return self.calls_sent.setdefault(name, asyncio.Event())
@@ -583,14 +625,12 @@ class TerminalBatch:
 
 
 def terminal_overlap_plan(base_url: str) -> PlanSpec:
-    """`helper` calls `callback.lookup`; `slow` has a config the worker hashes for a while."""
+    """`helper` calls `callback.lookup` while `slow` is queued for cancellation."""
     plan = blocking_tool_plan(base_url)
     plan["budget"]["max_agent_calls"] = 2
     plan["agents"]["slow"] = {
         **plan["agents"]["helper"],
         "allowed_tools": [],
-        # Hashed when the queued call is settled, which holds its reply past finish.
-        "system": "s" * (4 * 1024**2),
     }
     return plan
 
@@ -620,8 +660,11 @@ def test_real_worker_sends_no_tool_call_after_the_terminal_frame(
     async def scenario() -> tuple[str, list[EventEnvelope], TerminalBatch]:
         events: list[EventEnvelope] = []
         siblings: list[asyncio.Task[AgentResult]] = []
-        provider = HeldLlm()
+        provider = HeldLlm(float(os.environ.get("ORNO_TEST_SDK_PROVIDER_DELAY", "0")))
         batch = TerminalBatch(provider, monkeypatch)
+        gate = await asyncio.start_server(batch.hold_reply, "127.0.0.1", 0)
+        port = gate.sockets[0].getsockname()[1]
+        monkeypatch.setenv("ORNO_TEST_SDK_REPLY_GATE", str(port))
 
         async def callback(ctx: RunContext) -> str:
             sibling = asyncio.create_task(ctx.agent["helper"]("Who is ada?"))
@@ -634,8 +677,8 @@ def test_real_worker_sends_no_tool_call_after_the_terminal_frame(
             await cancel_and_confirm(queued)
             return "kept"
 
-        try:
-            async with provider:
+        async with provider, gate:
+            try:
                 provider.reply(
                     tool_calls=[{"name": "callback_lookup", "input": {"q": "ada"}}]
                 )
@@ -649,12 +692,13 @@ def test_real_worker_sends_no_tool_call_after_the_terminal_frame(
                     on_event=events.append,
                     timeout_secs=WAIT_SECS * 3,
                 )
-            # Bounds the wait for the worker's stderr; the attempt itself came earlier.
-            async with asyncio.timeout(WAIT_SECS):
-                await batch.callback_attempted.wait()
-        finally:
-            provider.release.set()
-            await asyncio.gather(*siblings, return_exceptions=True)
+            finally:
+                provider.release.set()
+                if batch.held_reply.done():
+                    writer = batch.held_reply.result()
+                    writer.close()
+                    await writer.wait_closed()
+                await asyncio.gather(*siblings, return_exceptions=True)
         return result.output, events, batch
 
     output, events, batch = asyncio.run(scenario())
@@ -671,16 +715,30 @@ def test_real_worker_sends_no_tool_call_after_the_terminal_frame(
         "reason": "cancelled by the embedder",
     }
     assert batch.dispatch_closed.is_set()
+    assert batch.reply_released
     # The provider answered only after dispatch closed, and the closed hub refused the
     # sibling's callback, so the sibling's completion was caused by the cutoff.
     assert batch.callback_attempted.is_set()
+    assert not batch.premature.done(), (
+        f"the worker published while the cancel reply was held: {batch.premature.result()}"
+    )
     assert lookups == 0, (
         "the host ran a callback the worker sent after the terminal frame"
     )
     reply_at = batch.at(("reply", batch.call_ids["slow"]))
+    (reply,) = batch.cancel_replies
+    assert reply["ok"] is False
+    value = reply["value"]
+    assert isinstance(value, dict)
+    assert value.get("kind") == "cancelled"
+    assert value.get("node_id") == "slow#1"
+    assert value.get("reason") == "cancelled by the embedder"
     sibling_at = batch.at(("node_finished", "helper#1"))
     assert reply_at < sibling_at, (
         f"the sibling finished before the reply to the earlier cancel: {batch.wire}"
     )
     sibling = events[node_event_index(events, "node_finished", "helper#1")]["event"]
     assert sibling.get("ok") is False
+    failure = sibling.get("failure")
+    assert isinstance(failure, dict) and failure.get("kind") == "executor_error"
+    assert "the SDK host that serves callback tools disconnected" in str(failure)

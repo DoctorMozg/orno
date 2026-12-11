@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{RwLock, mpsc, oneshot, watch};
 use tracing::{debug, instrument, warn};
 
 use super::{ToolEffect, ToolHandler, ToolInvocation};
@@ -54,7 +54,7 @@ struct HubState {
     /// Agent node ids whose calls were cancelled; their callbacks are refused.
     cancelled: HashSet<String>,
     /// Set by [`CallbackHub::close_dispatch`] until [`CallbackHub::close`].
-    cutoff: Option<watch::Receiver<()>>,
+    cutoff: Option<CutOffCause>,
 }
 
 #[derive(Debug)]
@@ -74,7 +74,7 @@ pub(crate) enum CallbackFailure {
     #[error("the SDK host that serves callback tools disconnected")]
     HostGone,
     #[error("the SDK host that serves callback tools disconnected")]
-    CutOff(watch::Receiver<()>),
+    CutOff(CutOffCause),
 }
 
 /// Held by the SDK session while a terminal frame settles. Callbacks the closed dispatch
@@ -82,13 +82,27 @@ pub(crate) enum CallbackFailure {
 #[derive(Debug)]
 #[must_use = "dropping the cutoff releases refused callbacks at once"]
 pub struct DispatchCutoff {
-    _release: watch::Sender<()>,
+    release: watch::Sender<()>,
+    publishing: Arc<RwLock<()>>,
+}
+
+impl DispatchCutoff {
+    /// Releases refused calls and waits for classified failures already holding publication.
+    pub async fn release(self) {
+        drop(self.release);
+        drop(self.publishing.write_owned().await);
+    }
 }
 
 /// The cause inside the terminal `BrokenPipe` of a callback refused by closed dispatch.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[error("the SDK host that serves callback tools disconnected")]
-pub(crate) struct CutOffCause(watch::Receiver<()>);
+pub(crate) struct CutOffCause {
+    #[cfg(feature = "script")]
+    release: watch::Receiver<()>,
+    #[cfg(feature = "script")]
+    publishing: Arc<RwLock<()>>,
+}
 
 impl CutOffCause {
     /// The cutoff cause carried by a tool invocation error's `source`, if any.
@@ -99,10 +113,12 @@ impl CutOffCause {
             .downcast_ref::<Self>()
     }
 
-    /// Resolves once the session drops its [`DispatchCutoff`].
-    pub(crate) async fn settled(&self) {
-        let mut cutoff = self.0.clone();
-        while cutoff.changed().await.is_ok() {}
+    /// Gives the runner a guard to keep until the released failure is published.
+    #[cfg(feature = "script")]
+    pub(crate) async fn defer_publication(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        let publishing = Arc::clone(&self.publishing).try_read_owned().ok();
+        let _ = self.release.clone().changed().await;
+        publishing
     }
 }
 
@@ -151,7 +167,14 @@ impl CallbackHub {
     /// Refuses later calls and fails pending ones not yet sent to the host. Sent ones keep
     /// waiting until [`close`](Self::close), so the run ends them in order.
     pub fn close_dispatch(&self) -> DispatchCutoff {
-        let (cutoff, refused) = watch::channel(());
+        let (release, _) = watch::channel(());
+        let publishing = Arc::new(RwLock::new(()));
+        let refused = CutOffCause {
+            #[cfg(feature = "script")]
+            release: release.subscribe(),
+            #[cfg(feature = "script")]
+            publishing: Arc::clone(&publishing),
+        };
         let (unsent, sent): (Vec<_>, usize) = {
             let mut state = self.lock();
             state.calls = None;
@@ -167,7 +190,10 @@ impl CallbackHub {
         for reply in unsent {
             drop(reply.send(Err(CallbackFailure::CutOff(refused.clone()))));
         }
-        DispatchCutoff { _release: cutoff }
+        DispatchCutoff {
+            release,
+            publishing,
+        }
     }
 
     /// Records that the frame of the pending call `id` was written to the host.
@@ -326,10 +352,7 @@ impl CallbackToolHandler {
             },
             CallbackFailure::CutOff(cutoff) => {
                 warn!(tool.name = %self.tool_name, "callback host is gone");
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    CutOffCause(cutoff),
-                ))
+                Box::new(std::io::Error::new(std::io::ErrorKind::BrokenPipe, cutoff))
             },
         };
         ToolError::Invocation {

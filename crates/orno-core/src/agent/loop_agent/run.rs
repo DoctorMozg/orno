@@ -30,7 +30,7 @@ use crate::middleware::cache::CacheTtl;
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::middleware::{ResolvedMiddleware, compress};
 use crate::pipeline::{DEFAULT_OUTPUT_CORRECTIONS, DenialRecovery, OnIterationLimit};
-use crate::tool::callback::{CallbackFailure, CutOffCause};
+use crate::tool::callback::CallbackFailure;
 use crate::tool::mcp_handler::{check_json_cap, check_rendered_json};
 use crate::tool::net_guard::DomainRules;
 use crate::tool::{StateHandle, ToolInvocation};
@@ -160,19 +160,6 @@ pub(super) struct RunState<'a> {
     iteration: u32,
     /// The effort the last conversation turn resolved to; `send_llm` only borrows the state.
     last_effort: Mutex<Option<EffortResolution>>,
-}
-
-/// Holds a callback the closed SDK dispatch refused until the session's terminal settlement
-/// ends, so the agent cannot finish before a cancel the host sent earlier is answered.
-async fn cutoff_settled(error: &AgentError) {
-    if let AgentError::Tool {
-        source: ToolError::Invocation { source, .. },
-        ..
-    } = error
-        && let Some(cutoff) = CutOffCause::of(source.as_ref())
-    {
-        cutoff.settled().await;
-    }
 }
 
 impl RunState<'_> {
@@ -1448,12 +1435,7 @@ impl LoopAgent {
             middleware: &st.req.middleware,
             model_cap: st.model_output_cap(),
         };
-        let result = self
-            .invoke_with_parse_retry(&call, inv, parse_retries_used)
-            .await;
-        if let Err(error) = &result {
-            cutoff_settled(error).await;
-        }
-        result
+        self.invoke_with_parse_retry(&call, inv, parse_retries_used)
+            .await
     }
 }
