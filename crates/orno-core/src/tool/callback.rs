@@ -14,6 +14,8 @@ use tracing::{debug, instrument, warn};
 
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::{RecoverableKind, ToolError};
+#[cfg(feature = "script")]
+use crate::events::{Event, EventSink};
 use crate::pipeline::CallbackToolSpec;
 
 /// One callback tool call on its way to the host.
@@ -95,13 +97,23 @@ impl DispatchCutoff {
 }
 
 /// The cause inside the terminal `BrokenPipe` of a callback refused by closed dispatch.
-#[derive(Clone, Debug, thiserror::Error)]
+#[derive(Clone, thiserror::Error)]
 #[error("the SDK host that serves callback tools disconnected")]
 pub(crate) struct CutOffCause {
     #[cfg(feature = "script")]
     release: watch::Receiver<()>,
     #[cfg(feature = "script")]
     publishing: Arc<RwLock<()>>,
+    #[cfg(feature = "script")]
+    subagent_failures: Vec<(Arc<dyn EventSink>, Event)>,
+}
+
+impl std::fmt::Debug for CutOffCause {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CutOffCause")
+            .finish_non_exhaustive()
+    }
 }
 
 impl CutOffCause {
@@ -113,11 +125,31 @@ impl CutOffCause {
             .downcast_ref::<Self>()
     }
 
-    /// Gives the runner a guard to keep until the released failure is published.
     #[cfg(feature = "script")]
-    pub(crate) async fn defer_publication(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+    pub(crate) fn of_mut<'a>(
+        source: &'a mut (dyn std::error::Error + 'static),
+    ) -> Option<&'a mut Self> {
+        source
+            .downcast_mut::<std::io::Error>()?
+            .get_mut()?
+            .downcast_mut::<Self>()
+    }
+
+    #[cfg(feature = "script")]
+    pub(crate) fn push_subagent_failure(&mut self, sink: Arc<dyn EventSink>, event: Event) {
+        self.subagent_failures.push((sink, event));
+    }
+
+    /// Publishes child failures after release and holds a guard through the root's publication.
+    #[cfg(feature = "script")]
+    pub(crate) async fn defer_publication(
+        &mut self,
+    ) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
         let publishing = Arc::clone(&self.publishing).try_read_owned().ok();
         let _ = self.release.clone().changed().await;
+        for (sink, event) in self.subagent_failures.drain(..) {
+            sink.record(event).await;
+        }
         publishing
     }
 }
@@ -174,6 +206,8 @@ impl CallbackHub {
             release: release.subscribe(),
             #[cfg(feature = "script")]
             publishing: Arc::clone(&publishing),
+            #[cfg(feature = "script")]
+            subagent_failures: Vec::new(),
         };
         let (unsent, sent): (Vec<_>, usize) = {
             let mut state = self.lock();

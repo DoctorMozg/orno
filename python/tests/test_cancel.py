@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import mmap
 import os
 import sys
 from collections.abc import Awaitable, Callable, Mapping
@@ -316,6 +317,39 @@ def real_worker(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
 
 
+@pytest.fixture
+def relay_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Select a worker with the compiled-in reply gate for the overlap test."""
+    candidates: list[Path] = []
+    if override := os.environ.get("ORNO_TEST_SDK_RELAY_BINARY"):
+        candidates.append(Path(override).resolve())
+    try:
+        candidates.append(binary_path())
+    except FileNotFoundError:
+        pass
+    checkout = Path(__file__).resolve().parents[2]
+    executable = "orno.exe" if os.name == "nt" else "orno"
+    target = Path(os.environ.get("CARGO_TARGET_DIR", checkout / "target"))
+    candidates.append(checkout / target / "debug" / executable)
+    for candidate in dict.fromkeys(candidates):
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            continue
+        # Both debug and test-transport builds embed the relay's env var name.
+        with candidate.open("rb") as stream:
+            if os.fstat(stream.fileno()).st_size == 0:
+                continue
+            with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as binary:
+                if binary.find(b"ORNO_TEST_SDK_REPLY_GATE") < 0:
+                    continue
+        monkeypatch.setenv("ORNO_BINARY", str(candidate))
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        return
+    pytest.skip(
+        "reply relay unavailable: build a debug worker or set "
+        "ORNO_TEST_SDK_RELAY_BINARY to a worker built with test-transport"
+    )
+
+
 def blocking_tool_plan(base_url: str) -> PlanSpec:
     return cast(
         PlanSpec,
@@ -560,8 +594,8 @@ class TerminalBatch:
                         held = await asyncio.shield(self.held_reply)
                 except TimeoutError as error:
                     raise AssertionError(
-                        "The worker did not hold its cancel reply. Set ORNO_BINARY "
-                        "to a debug worker built from this checkout."
+                        "The selected relay worker did not hold its cancel reply. "
+                        "Set ORNO_TEST_SDK_RELAY_BINARY to a worker from this checkout."
                     ) from error
                 async with asyncio.timeout(WAIT_SECS):
                     self.provider.release.set()
@@ -646,7 +680,7 @@ def node_event_index(events: list[EventEnvelope], kind: str, node_id: str) -> in
     return matches[0]
 
 
-@pytest.mark.usefixtures("real_worker")
+@pytest.mark.usefixtures("relay_worker")
 def test_real_worker_sends_no_tool_call_after_the_terminal_frame(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
