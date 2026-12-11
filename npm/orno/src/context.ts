@@ -16,7 +16,10 @@ type Calls<Names extends string, Call> = Readonly<Record<
 
 /** Agent call options of the SDK: the pipeline's options plus a per-call abort signal. */
 export interface SdkAgentCallOptions extends AgentCallOptions {
-  /** Aborting it cancels this call in the worker; the call rejects with an `OrnoError` of kind `cancelled`. */
+  /**
+   * Aborting it cancels this call in the worker, and the call rejects with an `OrnoError` of kind `cancelled`.
+   * A privacy field rule that blocks `/reason` makes the kind `privacy_blocked`, and a reply already on its way can still settle the call first.
+   */
   signal?: RunSignal;
 }
 

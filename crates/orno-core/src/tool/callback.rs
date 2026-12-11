@@ -59,6 +59,8 @@ struct HubState {
 struct Pending {
     reply: oneshot::Sender<CallbackAnswer>,
     agent_node_id: String,
+    /// Set once the session wrote the call's frame to the host.
+    sent: bool,
 }
 
 type CallbackAnswer = Result<CallbackReply, CallbackFailure>;
@@ -99,17 +101,36 @@ impl CallbackHub {
         }
     }
 
-    /// The host is gone: every pending call fails and later calls are refused.
+    /// The host is gone or the run is ending: every pending call fails and later calls
+    /// are refused, except a cancelled agent call's, which stay retired.
     pub fn close(&self) {
         let mut state = self.lock();
         state.calls = None;
         let dropped = state.pending.len();
         state.pending.clear();
         if dropped > 0 {
-            warn!(
-                pending = dropped,
-                "callback host went away with calls pending"
-            );
+            warn!(pending = dropped, "callback hub closed with calls pending");
+        }
+    }
+
+    /// Refuses later calls and fails pending ones not yet sent to the host. Sent ones keep
+    /// waiting until [`close`](Self::close), so the run ends them in order.
+    pub fn close_dispatch(&self) {
+        let mut state = self.lock();
+        state.calls = None;
+        let before = state.pending.len();
+        state.pending.retain(|_, pending| pending.sent);
+        debug!(
+            unsent = before - state.pending.len(),
+            sent = state.pending.len(),
+            "callback dispatch closed"
+        );
+    }
+
+    /// Records that the frame of the pending call `id` was written to the host.
+    pub fn mark_sent(&self, id: u64) {
+        if let Some(pending) = self.lock().pending.get_mut(&id) {
+            pending.sent = true;
         }
     }
 
@@ -124,8 +145,8 @@ impl CallbackHub {
                 .map(|(_, pending)| pending.reply)
                 .collect()
         };
+        // Node ids can carry identities the privacy policy blocks, so only the count is logged.
         debug!(
-            node.id = %agent_node_id,
             retired = retired.len(),
             "callback calls of a cancelled agent call dropped"
         );
@@ -150,7 +171,10 @@ impl CallbackHub {
         let (reply, waiting) = oneshot::channel();
         let mut state = self.lock();
         if state.cancelled.contains(&call.agent_node_id) {
-            debug!(node.id = %call.agent_node_id, "callback of a cancelled agent call refused");
+            debug!(
+                callback.id = id,
+                "callback of a cancelled agent call refused"
+            );
             return Err(CallbackFailure::Retired);
         }
         let agent_node_id = call.agent_node_id.clone();
@@ -164,6 +188,7 @@ impl CallbackHub {
             Pending {
                 reply,
                 agent_node_id,
+                sent: false,
             },
         );
         Ok((id, waiting))

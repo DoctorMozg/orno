@@ -571,6 +571,11 @@ struct PendingCallback {
 }
 
 fn callback_worker(dir: &std::path::Path) -> Child {
+    callback_command(dir).spawn().expect("launch Orno")
+}
+
+/// The worker command whose scripted `helper` calls `callback.lookup` once, then answers `done`.
+fn callback_command(dir: &std::path::Path) -> Command {
     require_test_transport();
     let tape = dir.join("responses.json");
     let replies = json!([
@@ -580,23 +585,23 @@ fn callback_worker(dir: &std::path::Path) -> Child {
         {"content": "done", "finish_reason": "stop"}
     ]);
     std::fs::write(&tape, replies.to_string()).expect("write scripted replies");
-    sdk_command()
-        .current_dir(dir)
+    let mut cmd = sdk_command();
+    cmd.current_dir(dir)
         .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
-        .env("ORNO_TEST_SCRIPTED_TAPE", &tape)
-        .spawn()
-        .expect("launch Orno")
+        .env("ORNO_TEST_SCRIPTED_TAPE", &tape);
+    cmd
 }
 
 fn start_pending_callback(
     stdin: &mut ChildStdin,
     plan: &Value,
+    secrets: &Value,
     mut next: impl FnMut(&mut Vec<Value>) -> Value,
 ) -> (Value, Vec<Value>) {
     let mut events = Vec::new();
     let ready = next(&mut events);
     assert_eq!(ready["type"], "ready", "{ready}");
-    let mut start = start_frame(plan, &json!({}));
+    let mut start = start_frame(plan, secrets);
     start["max_parallel"] = json!(1);
     send(stdin, &start);
     let started = next(&mut events);
@@ -617,7 +622,7 @@ fn pending_callback(dir: &std::path::Path, plan: &Value) -> PendingCallback {
     let mut child = callback_worker(dir);
     let mut stdin = child.stdin.take().expect("SDK stdin");
     let mut stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
-    let (tool_call, events) = start_pending_callback(&mut stdin, plan, |events| {
+    let (tool_call, events) = start_pending_callback(&mut stdin, plan, &json!({}), |events| {
         read_past_events(&mut stdout, events)
     });
     PendingCallback {
@@ -890,11 +895,15 @@ impl HeldCall {
     }
 
     fn with_plan(dir: &std::path::Path, plan: &Value) -> Self {
-        let mut child = callback_worker(dir);
+        Self::from_worker(callback_worker(dir), plan, &json!({}))
+    }
+
+    /// Holds call 1 on `child`, a worker launched from [`callback_command`], started with `secrets`.
+    fn from_worker(mut child: Child, plan: &Value, secrets: &Value) -> Self {
         let mut stdin = child.stdin.take().expect("SDK stdin");
         let frames = Frames::read(BufReader::new(child.stdout.take().expect("SDK stdout")));
         let deadline = Instant::now() + FRAME_WAIT;
-        let (tool_call, events) = start_pending_callback(&mut stdin, plan, |events| {
+        let (tool_call, events) = start_pending_callback(&mut stdin, plan, secrets, |events| {
             frames
                 .next_past_events_until(events, deadline)
                 .unwrap_or_else(|err| {
@@ -1230,6 +1239,139 @@ fn cancel_applies_the_same_privacy_rule_to_queued_and_running_calls() {
             "worker replied again to call {id}"
         );
     }
+}
+
+/// Debug records on the worker's stderr that name SDK call `id` and say it was cancelled.
+fn cancel_diagnostics(stderr: &str, id: u64) -> Vec<Value> {
+    stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|record| {
+            let fields = &record["fields"];
+            fields["sdk.call_id"] == id
+                && fields["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("cancelled"))
+        })
+        .collect()
+}
+
+/// A callback worker that logs at debug level, with its stderr read to the end on a thread.
+fn debug_callback_worker(dir: &std::path::Path) -> (Child, std::thread::JoinHandle<String>) {
+    let mut cmd = callback_command(dir);
+    cmd.env("RUST_LOG", "debug").stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("launch Orno");
+    let mut stderr = child.stderr.take().expect("SDK stderr");
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        stderr.read_to_string(&mut text).expect("read SDK stderr");
+        text
+    });
+    (child, reader)
+}
+
+/// The blocked call got one `privacy_blocked` reply and finish under one refusal ID.
+fn assert_one_identity_refusal(ended: &Ended, reply: &Value, id: u64) {
+    assert_eq!(reply["type"], "reply", "{reply}");
+    assert_eq!(reply["id"], id, "{reply}");
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["value"]["kind"], "privacy_blocked", "{reply}");
+    let refusal_id = reply["value"]["node_id"]
+        .as_str()
+        .expect("the blocked reply names its node");
+    assert!(refusal_id.starts_with("privacy-refusal:"), "{reply}");
+    let lifecycle: Vec<_> = ended
+        .timeline
+        .iter()
+        .filter(|event| event["type"] == "node_finished" && event["node_id"] == refusal_id)
+        .collect();
+    let [finished] = lifecycle.as_slice() else {
+        panic!(
+            "expected one node_finished for {refusal_id}: {:?}",
+            ended.timeline
+        );
+    };
+    assert_eq!(finished["failure"], json!({"kind": "privacy_blocked"}));
+    assert!(
+        ended
+            .timeline
+            .iter()
+            .all(|frame| frame["type"] != "reply" || frame["id"] != id),
+        "worker replied again to call {id}: {:?}",
+        ended.timeline
+    );
+}
+
+/// Only the holder `helper#1` reached the model or the host.
+fn assert_only_the_holder_left_the_worker(ended: &Ended) {
+    for event in &ended.timeline {
+        let llm = event["type"]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("llm_"));
+        assert!(
+            !llm || event["node_id"] == "helper#1",
+            "the blocked agent reached the model: {event}"
+        );
+        assert!(
+            event["type"] != "tool_call" || event["agent_node_id"] == "helper#1",
+            "the blocked agent sent a host callback: {event}"
+        );
+    }
+}
+
+#[test]
+fn cancel_of_an_identity_blocked_agent_keeps_its_name_out_of_diagnostics() {
+    // Synthetic value: the secret doubles as the blocked agent's name.
+    let secret = "orno_probe_q7Zr4kLm";
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let mut plan = callback_plan(None);
+    plan["agents"][secret] = plan["agents"]["helper"].clone();
+    let (child, stderr_reader) = debug_callback_worker(dir.path());
+    let mut held = HeldCall::from_worker(child, &plan, &json!({"PROBE_TOKEN": secret}));
+    let held_tool_call = held.tool_call.clone();
+
+    // Call 1 holds the only slot, so call 2 is still queued when its cancel arrives.
+    let blocked_call = json!({"type": "call", "id": 2, "kind": "agent", "name": secret,
+        "payload": {"prompt": "queued"}});
+    let together = format!("{blocked_call}\n{}\n", cancel_frame(2));
+    held.stdin
+        .write_all(together.as_bytes())
+        .and_then(|()| held.stdin.flush())
+        .expect("send the call and its cancel in one write");
+    let blocked_reply = held.next_reply();
+    send(
+        &mut held.stdin,
+        &json!({"type": "tool_result", "id": held.tool_call["id"], "ok": true, "content": "ada"}),
+    );
+    let holder_reply = held.next_reply();
+    let ended = held.end_with(&[finish_frame()]);
+    let stderr = stderr_reader.join().expect("stderr reader thread");
+
+    assert_eq!(holder_reply["id"], 1, "{holder_reply}");
+    assert_eq!(holder_reply["ok"], true, "{holder_reply}");
+    assert_eq!(ended.finished()["ok"], true, "{}", ended.finished());
+    assert!(ended.status.success(), "{:?}", ended.status);
+    assert_one_identity_refusal(&ended, &blocked_reply, 2);
+    assert_only_the_holder_left_the_worker(&ended);
+    assert!(
+        !cancel_diagnostics(&stderr, 2).is_empty(),
+        "no debug record of cancelling SDK call 2 was captured"
+    );
+    for frame in ended
+        .timeline
+        .iter()
+        .chain([&held_tool_call, &blocked_reply, &holder_reply])
+    {
+        assert!(!frame.to_string().contains(secret), "{frame}");
+    }
+    let leaks: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.contains(secret))
+        .collect();
+    assert!(
+        leaks.is_empty(),
+        "the blocked agent's name reached stderr: {leaks:#?}"
+    );
 }
 
 #[test]
