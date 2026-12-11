@@ -320,6 +320,97 @@ describe("onDelta against the mock worker", () => {
       assert.deepEqual(calls.map((call) => call.name), ["echo"]);
     });
   }
+
+  for (const [label, onDelta, refused] of [
+    ["a generator with a spoofed tag", Object.defineProperty(function* () {}, Symbol.toStringTag, {
+      value: "Function",
+    }), "a generator function"],
+    ["an async generator with a spoofed tag", Object.defineProperty(async function* () {}, Symbol.toStringTag, {
+      value: "Function",
+    }), "an async generator function"],
+    ["a bound async function", (async function () {}).bind(null), "an async function"],
+    ["a bound generator function", (function* () {}).bind(null), "a generator function"],
+    ["a bound async generator function", (async function* () {}).bind(null), "an async generator function"],
+  ]) {
+    test(`onDelta rejects ${label} before dispatch`, timeout, async (t) => {
+      const { result, calls } = await runLogged(t, async (ctx) => {
+        await assert.rejects(async () => ctx.agent.streamer("hi", { onDelta }), (error) => {
+          assert.ok(error instanceof TypeError);
+          assert.equal(error.message, `onDelta must be a synchronous function, not ${refused}`);
+          return true;
+        });
+        return (await ctx.agent.echo("still works")).text;
+      });
+      assert.equal(result.output, "echo");
+      assert.deepEqual(calls.map((call) => call.name), ["echo"]);
+    });
+  }
+
+  for (const [label, handler] of [
+    ["a synchronous function with a misleading tag", (seen) => Object.defineProperty(function (delta) {
+      seen.push(delta.text);
+    }, Symbol.toStringTag, { value: "GeneratorFunction" })],
+    ["a bound synchronous function", (seen) => function (delta) { this.push(delta.text); }.bind(seen)],
+    ["a synchronous arrow function", (seen) => (delta) => seen.push(delta.text)],
+  ]) {
+    test(`${label} receives every delta`, timeout, async (t) => {
+      const seen = [];
+      const onDelta = handler(seen);
+      const { result } = await runLogged(t, async (ctx) => (
+        await ctx.agent.streamer("sync", { onDelta })
+      ).text);
+      assert.equal(result.output, "sync done");
+      assert.deepEqual(seen, chunksOf("sync done"));
+    });
+  }
+
+  for (const [label, makeThenable, expectedGetterReads] of [
+    ["a getter-backed thenable", (then, read) => ({
+      get then() { return read() === 1 ? then : undefined; },
+    }), 1],
+    ["a callable thenable", (then) => Object.assign(() => {}, { then }), 0],
+    ["an array thenable", (then) => Object.assign([], { then }), 0],
+  ]) {
+    test(`${label} handles its backing rejection and later deltas and calls complete`, timeout, async (t) => {
+      const warnings = captureWarnings(t);
+      const unhandled = [];
+      const onUnhandled = (reason) => unhandled.push(reason);
+      process.on("unhandledRejection", onUnhandled);
+      t.after(() => process.off("unhandledRejection", onUnhandled));
+      const seen = [];
+      const receivers = [];
+      let thenable;
+      let reads = 0;
+      const { result } = await runLogged(t, async (ctx) => {
+        const answer = await ctx.agent.streamer("thenable", {
+          onDelta: (delta) => {
+            seen.push(delta.text);
+            if (seen.length > 1) return;
+            const backing = Promise.reject(new Error(`token is ${placeholderSecret}`));
+            function then(resolve, reject) {
+              receivers.push(this);
+              return backing.then(resolve, reject);
+            }
+            thenable = makeThenable(then, () => ++reads);
+            return thenable;
+          },
+        });
+        const echo = await ctx.agent.echo("after");
+        return `${answer.text}|${echo.text}`;
+      }, { secrets: { API_TOKEN: placeholderSecret } });
+      await warnings.settle();
+      assert.equal(result.output, "thenable done|echo");
+      assert.deepEqual(seen, chunksOf("thenable done"));
+      assert.equal(reads, expectedGetterReads, "unexpected number of then getter reads");
+      assert.equal(receivers.length, 1, "the SDK invokes then once");
+      assert.equal(receivers[0] === thenable, true, "then receives the original thenable as this");
+      assert.equal(unhandled.length, 0, "the SDK must handle the backing rejection");
+      assert.ok(warnings.codes.every((code) => code === "ORNO_ON_DELTA_ERROR"));
+      assert.ok(warnings.messages.some((message) => message.includes("streamer#1") && message.includes("(Error)")),
+        "expected a warning for the backing rejection");
+      assert.ok(warnings.texts.every((text) => !text.includes(placeholderSecret)), "a warning contains the secret");
+    });
+  }
 });
 
 // The real worker streams only through the scripted transport, which SDK CI builds without.

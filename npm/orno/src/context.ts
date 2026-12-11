@@ -1,3 +1,4 @@
+import { isAsyncFunction, isGeneratorFunction } from "node:util/types";
 import type { RunSignal } from "./index.js";
 import type {
   AgentCallOptions, AgentResult, CmdCallOptions, GitSpec, MergeOptions, PlanSpec,
@@ -49,15 +50,28 @@ export interface CallControls {
 }
 
 const UNSUPPORTED_DELTA_HANDLERS: ReadonlyMap<string, string> = new Map([
-  ["[object AsyncFunction]", "an async function"],
-  ["[object GeneratorFunction]", "a generator function"],
-  ["[object AsyncGeneratorFunction]", "an async generator function"],
+  ["AsyncFunction", "an async function"],
+  ["GeneratorFunction", "a generator function"],
+  ["AsyncGeneratorFunction", "an async generator function"],
 ]);
+
+function deltaHandlerKind(handler: object): string | undefined {
+  const isAsync = isAsyncFunction(handler);
+  if (isGeneratorFunction(handler)) return isAsync ? "AsyncGeneratorFunction" : "GeneratorFunction";
+  if (isAsync) return "AsyncFunction";
+
+  // Bound functions keep their target's prototype, including across realms.
+  const prototype = Reflect.getPrototypeOf(handler);
+  if (prototype === null) return undefined;
+  const tag: unknown = Object.getOwnPropertyDescriptor(prototype, Symbol.toStringTag)?.value;
+  return typeof tag === "string" ? tag : undefined;
+}
 
 function checkDeltaHandler(onDelta: unknown): asserts onDelta is (delta: StreamDelta) => void {
   if (typeof onDelta !== "function") throw new TypeError(`onDelta must be a function, got ${typeof onDelta}`);
   // Deltas are delivered inline from the read loop, which cannot await them or drive a generator.
-  const refused = UNSUPPORTED_DELTA_HANDLERS.get(Object.prototype.toString.call(onDelta));
+  const kind = deltaHandlerKind(onDelta);
+  const refused = kind === undefined ? undefined : UNSUPPORTED_DELTA_HANDLERS.get(kind);
   if (refused !== undefined) throw new TypeError(`onDelta must be a synchronous function, not ${refused}`);
 }
 
