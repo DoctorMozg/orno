@@ -483,8 +483,7 @@ impl StreamWorker {
     ) -> Self {
         Self::spawn(
             Self::command(dir, response, gate),
-            plan,
-            secrets,
+            &start_frame(plan, secrets),
             Frames::read,
         )
     }
@@ -506,8 +505,7 @@ impl StreamWorker {
 
     fn spawn(
         mut cmd: Command,
-        plan: &Value,
-        secrets: &Value,
+        start: &Value,
         read_frames: impl FnOnce(BufReader<ChildStdout>) -> Frames,
     ) -> Self {
         let mut child = cmd.spawn().expect("launch Orno");
@@ -515,7 +513,7 @@ impl StreamWorker {
         let frames = read_frames(BufReader::new(child.stdout.take().expect("SDK stdout")));
         let next = |frames: &Frames| frames.0.recv_timeout(FRAME_WAIT).expect("SDK frame");
         assert_eq!(next(&frames)["type"], "ready");
-        send(&mut stdin, &start_frame(plan, secrets));
+        send(&mut stdin, start);
         assert_eq!(next(&frames)["type"], "started");
         Self {
             child,
@@ -741,9 +739,10 @@ fn sdk_stream_and_whole_replies_do_not_form_secrets_in_raw_json() {
         let (raw, lines) = std::sync::mpsc::channel();
         let dir = tempfile::tempdir().expect("fixture directory");
         let cmd = StreamWorker::command(dir.path(), &response, None);
-        let mut worker = StreamWorker::spawn(cmd, &stream_plan(), &secrets, |stdout| {
-            Frames::read_with(stdout, move |line| raw.send(line.to_owned()).unwrap())
-        });
+        let mut worker =
+            StreamWorker::spawn(cmd, &start_frame(&stream_plan(), &secrets), |stdout| {
+                Frames::read_with(stdout, move |line| raw.send(line.to_owned()).unwrap())
+            });
         worker.call_helper(stream);
         let mut timeline = Vec::new();
         worker.read_through_reply(&mut timeline);
@@ -756,6 +755,80 @@ fn sdk_stream_and_whole_replies_do_not_form_secrets_in_raw_json() {
         lines.iter().any(|line| line.contains(secret))
     });
     assert_eq!(leaks, [false, false], "credential in SDK stdout");
+}
+
+#[test]
+fn sdk_stream_and_whole_replies_repair_a_marker_at_a_json_delimiter() {
+    assert_sdk_marker_delimiter_is_safe(false);
+}
+
+#[test]
+fn sdk_stream_and_whole_replies_withhold_an_unsafe_marker_encoding() {
+    assert_sdk_marker_delimiter_is_safe(true);
+}
+
+fn assert_sdk_marker_delimiter_is_safe(block_alternate_escape: bool) {
+    let edge = "***\"";
+    let alternate_escape = r"\u002a";
+    let prefix = "before ".repeat(8);
+    let response = json!({"content": format!("{prefix}placeholder"), "finish_reason": "stop"});
+    let mut secrets = json!({"RAW": "placeholder", "DELIMITER_EDGE": edge});
+    if block_alternate_escape {
+        secrets["ALTERNATE_ESCAPE"] = json!(alternate_escape);
+    }
+    let mut start = start_frame(&stream_plan(), &secrets);
+    // Keep the event excerpt inside the clean prefix to isolate delta and reply framing.
+    start["excerpt_bytes"] = json!(16);
+    for stream in [false, true] {
+        let (raw, lines) = std::sync::mpsc::channel();
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let cmd = StreamWorker::command(dir.path(), &response, None);
+        let mut worker = StreamWorker::spawn(cmd, &start, |stdout| {
+            Frames::read_with(stdout, move |line| raw.send(line.to_owned()).unwrap())
+        });
+        worker.call_helper(stream);
+        let mut timeline = Vec::new();
+        worker.read_through_reply(&mut timeline);
+        let timeline = worker.finish(timeline);
+        let reply = timeline
+            .iter()
+            .find(|frame| frame["type"] == "reply")
+            .unwrap();
+        if block_alternate_escape {
+            assert_eq!(reply["ok"], false);
+            assert_eq!(reply["value"]["kind"], "privacy_blocked");
+            assert_eq!(reply["value"]["node_id"], "helper#1");
+            assert!(stream || timeline.iter().all(|frame| frame["type"] != "delta"));
+            let joined: String = timeline
+                .iter()
+                .filter(|frame| frame["type"] == "delta")
+                .map(|frame| frame["text"].as_str().expect("delta text"))
+                .collect();
+            assert!(prefix.starts_with(&joined));
+        } else {
+            let (deltas, reply) = sdk_stream_text(&timeline);
+            assert_eq!(reply, format!("{prefix}***"));
+            assert_eq!(deltas, if stream { reply } else { "" });
+        }
+        let lines: Vec<_> = lines.try_iter().collect();
+        assert_eq!(lines.len(), timeline.len() + 2);
+        assert!(lines.iter().all(|line| !line.contains("placeholder")));
+        let matched_frames: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains(edge))
+            .map(|line| {
+                let frame: Value = serde_json::from_str(line).expect("raw SDK frame");
+                (
+                    frame["type"].clone(),
+                    frame["event"]["event"]["type"].clone(),
+                )
+            })
+            .collect();
+        assert!(matched_frames.is_empty(), "{matched_frames:?}");
+        if block_alternate_escape {
+            assert!(lines.iter().all(|line| !line.contains(alternate_escape)));
+        }
+    }
 }
 
 #[test]
@@ -840,18 +913,54 @@ fn sdk_stream_delivers_deltas_before_the_model_finishes() {
 }
 
 /// The next frame, also appended to `timeline`.
-fn record_next(frames: &Frames, timeline: &mut Vec<Value>) -> Value {
-    let frame = frames.0.recv_timeout(FRAME_WAIT).expect("SDK frame");
+fn record_next(
+    frames: &Frames,
+    child: &mut Child,
+    deadline: Instant,
+    timeline: &mut Vec<Value>,
+) -> Value {
+    let frame = frames
+        .next_until(deadline)
+        .unwrap_or_else(|err| stop_worker(child, format_args!("waiting for an SDK frame: {err}")));
     timeline.push(frame.clone());
     frame
 }
 
 /// The next `reply` frame, with everything up to it appended to `timeline`.
-fn record_through_reply(frames: &Frames, timeline: &mut Vec<Value>) -> Value {
+fn record_through_reply(
+    frames: &Frames,
+    child: &mut Child,
+    deadline: Instant,
+    timeline: &mut Vec<Value>,
+) -> Value {
     loop {
-        let frame = record_next(frames, timeline);
+        let frame = record_next(frames, child, deadline, timeline);
         if frame["type"] == "reply" {
             return frame;
+        }
+    }
+}
+
+fn record_through_held_callback(
+    frames: &Frames,
+    child: &mut Child,
+    deadline: Instant,
+    timeline: &mut Vec<Value>,
+) -> String {
+    let mut early = String::new();
+    loop {
+        let frame = record_next(frames, child, deadline, timeline);
+        if frame["type"] == "reply" {
+            stop_worker(child, "agent replied before the held callback");
+        }
+        if frame["type"] == "delta" {
+            let Some(text) = frame["text"].as_str() else {
+                stop_worker(child, "early delta had no text");
+            };
+            early.push_str(text);
+        }
+        if frame["type"] == "tool_call" {
+            return early;
         }
     }
 }
@@ -869,41 +978,28 @@ fn sdk_stream_cancel_keeps_deltas_before_the_active_reply_and_none_for_a_queued_
     let mut stdin = child.stdin.take().expect("SDK stdin");
     let frames = Frames::read(BufReader::new(child.stdout.take().expect("SDK stdout")));
     let mut timeline = Vec::new();
-    assert_eq!(record_next(&frames, &mut timeline)["type"], "ready");
+    let deadline = Instant::now() + FRAME_WAIT;
+    let ready = record_next(&frames, &mut child, deadline, &mut timeline);
     let mut start = start_frame(&callback_plan(None), &json!({"TEST_TOKEN": secret}));
     start["max_parallel"] = json!(1);
     send(&mut stdin, &start);
-    assert_eq!(record_next(&frames, &mut timeline)["type"], "started");
+    let started = record_next(&frames, &mut child, deadline, &mut timeline);
     send(
         &mut stdin,
         &json!({"type": "call", "id": 1, "kind": "agent", "name": "helper",
             "stream": true, "payload": {"prompt": "who is ada?"}}),
     );
-    let mut early = String::new();
-    loop {
-        let frame = record_next(&frames, &mut timeline);
-        assert_ne!(frame["type"], "reply", "{frame}");
-        if frame["type"] == "delta" {
-            early.push_str(frame["text"].as_str().expect("delta text"));
-        }
-        if frame["type"] == "tool_call" {
-            break;
-        }
-    }
-    assert_eq!(early, format!("{prefix}***"));
+    let early = record_through_held_callback(&frames, &mut child, deadline, &mut timeline);
     let after_callback = timeline.len();
 
     let mut queued = queued_agent_frame(2);
     queued["stream"] = json!(true);
     send(&mut stdin, &queued);
     send(&mut stdin, &cancel_frame(2));
-    let queued_reply = record_through_reply(&frames, &mut timeline);
-    assert_eq!(queued_reply["id"], 2, "{queued_reply}");
-    assert_eq!(queued_reply["value"]["kind"], "cancelled", "{queued_reply}");
-    let during_callback = &timeline[after_callback..];
-    assert!(during_callback.iter().all(|frame| frame["type"] != "delta"));
+    let queued_reply = record_through_reply(&frames, &mut child, deadline, &mut timeline);
+    let after_queued = timeline.len();
     send(&mut stdin, &cancel_frame(1));
-    assert_cancelled_reply(&record_through_reply(&frames, &mut timeline));
+    let active_reply = record_through_reply(&frames, &mut child, deadline, &mut timeline);
     send(&mut stdin, &finish_frame());
     let deadline = Instant::now() + FRAME_WAIT;
     let rest = frames
@@ -915,7 +1011,43 @@ fn sdk_stream_cancel_keeps_deltas_before_the_active_reply_and_none_for_a_queued_
         wait_for_worker(&mut child, deadline).success(),
         "{timeline:?}"
     );
+
+    assert_eq!(ready["type"], "ready");
+    assert_eq!(started["type"], "started");
+    assert_eq!(early, format!("{prefix}***"));
+    assert_eq!(queued_reply["id"], 2, "{queued_reply}");
+    assert_eq!(queued_reply["value"]["kind"], "cancelled", "{queued_reply}");
+    assert_cancelled_reply(&active_reply);
+    assert_no_delta_during_queued_cancellation(
+        &timeline[after_callback..],
+        after_queued - after_callback,
+    );
     assert_cancelled_stream(&timeline, &format!("{early}{tail}"), secret);
+}
+
+fn assert_no_delta_during_queued_cancellation(timeline: &[Value], after_queued: usize) {
+    assert!(
+        timeline[..after_queued]
+            .iter()
+            .all(|frame| frame["type"] != "delta")
+    );
+    let after_queued = &timeline[after_queued..];
+    let active_settlement = after_queued
+        .iter()
+        .position(|frame| {
+            let event = &frame["event"]["event"];
+            frame["type"] == "event"
+                && event["type"] == "node_finished"
+                && event["node_id"] == "helper#1"
+                && event["failure"]["kind"] == "cancelled"
+        })
+        .expect("active cancelled settlement");
+    assert!(
+        after_queued[..active_settlement]
+            .iter()
+            .all(|frame| frame["type"] != "delta"),
+        "tail left the worker before the active cancellation settled"
+    );
 }
 
 fn assert_cancelled_stream(timeline: &[Value], expected: &str, secret: &str) {
@@ -1292,6 +1424,14 @@ impl Frames {
         Self::read_with(stdout, |_| {})
     }
 
+    fn next_until(&self, deadline: Instant) -> Result<Value, std::sync::mpsc::RecvTimeoutError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+        }
+        self.0.recv_timeout(left)
+    }
+
     fn read_with(
         stdout: BufReader<ChildStdout>,
         mut inspect: impl FnMut(&str) + Send + 'static,
@@ -1299,8 +1439,8 @@ impl Frames {
         let (frames, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for line in stdout.lines().map_while(Result::ok) {
-                let frame = serde_json::from_str(&line).expect("SDK message");
                 inspect(&line);
+                let frame = serde_json::from_str(&line).expect("SDK message");
                 if frames.send(frame).is_err() {
                     break;
                 }
@@ -1316,11 +1456,7 @@ impl Frames {
         deadline: Instant,
     ) -> Result<Value, std::sync::mpsc::RecvTimeoutError> {
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(std::sync::mpsc::RecvTimeoutError::Timeout);
-            }
-            let frame = self.0.recv_timeout(left)?;
+            let frame = self.next_until(deadline)?;
             if frame["type"] != "event" {
                 return Ok(frame);
             }
