@@ -52,6 +52,16 @@ struct Shutdown {
     result: Option<Drain>,
 }
 
+struct WriterExitGuard<'a>(Option<&'a WriterState>);
+
+impl Drop for WriterExitGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.0 {
+            state.latch();
+        }
+    }
+}
+
 impl WriterState {
     fn is_broken(&self) -> bool {
         *self.broken.borrow()
@@ -84,7 +94,9 @@ impl SdkOut {
         thread::Builder::new()
             .name("orno-sdk-stdout".to_string())
             .spawn(move || {
+                let mut exit = WriterExitGuard(Some(&writer_state));
                 write_lines(writer, &receiver, &writer_state);
+                exit.0 = None;
                 // A disconnected receiver means shutdown already gave up or the queue is gone.
                 let _ = done.send(());
             })?;
@@ -109,6 +121,11 @@ impl SdkOut {
     pub(super) fn enqueue(&self, line: Vec<u8>) {
         let queue = &*self.0;
         let state = &queue.state;
+        // Closing the sender also ends byte admission, including overflow detection.
+        let admission = queue.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(sender) = admission.as_ref() else {
+            return;
+        };
         if state.is_broken() {
             return;
         }
@@ -123,7 +140,9 @@ impl SdkOut {
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, fits);
         if let Err(queued) = admitted {
             // A gap would break the SDK's frame contract, so the stream ends instead.
-            if state.latch() {
+            let newly_broken = state.latch();
+            drop(admission);
+            if newly_broken {
                 tracing::warn!(
                     sdk.queued_bytes = queued,
                     sdk.frame_bytes = bytes,
@@ -133,13 +152,7 @@ impl SdkOut {
             }
             return;
         }
-        let sent = queue
-            .lines
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(|lines| lines.send(line).is_ok());
-        if !sent {
+        if sender.send(line).is_err() {
             state.release(bytes);
         }
     }
@@ -364,12 +377,74 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_writer_panic_is_a_broken_drain() {
+    #[tokio::test]
+    async fn a_writer_panic_is_a_broken_drain() {
         let out = SdkOut::new(PanickingWriter, BIG_CAP).expect("start the writer");
         out.enqueue(b"lost frame".to_vec());
 
+        tokio::time::timeout(Duration::from_secs(2), out.broken())
+            .await
+            .expect("the writer panic must wake broken() before shutdown");
         assert_eq!(shutdown_within(&out, Duration::from_secs(1)), Drain::Broken);
+    }
+
+    struct PausedFlush {
+        buffer: SharedBuf,
+        gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    }
+
+    impl Write for PausedFlush {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.buffer.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if let Some((entered, resume)) = self.gate.take() {
+                entered.send(()).expect("signal the first flush");
+                resume
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("release the first flush");
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn enqueue_over_cap_during_shutdown_does_not_break_the_drain() {
+        let buffer = SharedBuf::default();
+        let (entered, flushing) = mpsc::channel();
+        let (resume, release) = mpsc::channel();
+        let writer = PausedFlush {
+            buffer: buffer.clone(),
+            gate: Some((entered, release)),
+        };
+        let out = SdkOut::new(writer, 16).expect("start the writer");
+        out.enqueue(b"first".to_vec());
+        flushing
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first line should be flushing");
+        out.enqueue(b"finished".to_vec());
+
+        let draining = out.clone();
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done.send(draining.shutdown(Duration::from_secs(5)));
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while out.0.lines.lock().unwrap().is_some() {
+            assert!(Instant::now() < deadline, "shutdown left admission open");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // The first flush and the terminal frame still use 15 of 16 bytes.
+        out.enqueue(b"late".to_vec());
+        resume.send(()).expect("resume the writer");
+
+        assert_eq!(
+            result.recv_timeout(Duration::from_secs(5)).expect("drain"),
+            Drain::Clean
+        );
+        assert_eq!(buffer.lines(), ["first", "finished"]);
+        assert!(!out.is_broken());
     }
 
     /// A writer that keeps up, just slowly.
@@ -705,15 +780,16 @@ mod tests {
     #[test]
     fn a_line_enqueued_after_shutdown_is_dropped() {
         let buf = SharedBuf::default();
-        let out = SdkOut::new(buf.clone(), BIG_CAP).expect("start the writer");
+        let out = SdkOut::new(buf.clone(), 8).expect("start the writer");
         out.enqueue(b"before".to_vec());
         assert_eq!(shutdown_within(&out, Duration::from_secs(5)), Drain::Clean);
 
         out.enqueue(b"after".to_vec());
-        // No signal exists for "never written": this catches a line written within the window, not a later one.
-        thread::sleep(Duration::from_millis(200));
+        out.enqueue(b"larger than the entire queue".to_vec());
 
         assert_eq!(buf.lines(), vec!["before".to_string()]);
+        assert!(!out.is_broken());
+        assert_eq!(shutdown_within(&out, Duration::from_secs(5)), Drain::Clean);
     }
 
     // Pins the documented 64 MiB and 5 s so a change to either is a deliberate test edit.

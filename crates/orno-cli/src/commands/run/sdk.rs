@@ -697,17 +697,58 @@ mod tests {
     }
 
     fn session_with_queue_cap(cap: usize) -> (Session, mpsc::Sender<anyhow::Result<Incoming>>) {
+        session_with_output(SdkOut::new(io::sink(), cap).expect("start writer"))
+    }
+
+    fn session_with_output(out: SdkOut) -> (Session, mpsc::Sender<anyhow::Result<Incoming>>) {
         let (callbacks, callback_calls) = CallbackHub::new();
         let (requests, incoming) = mpsc::channel(8);
         let session = Session {
             run_id: "run_test".to_string(),
             disconnected: oneshot::channel().1,
-            out: SdkOut::new(io::sink(), cap).expect("start writer"),
+            out,
             incoming,
             callbacks,
             callback_calls,
         };
         (session, requests)
+    }
+
+    #[tokio::test]
+    async fn idle_bridge_returns_engine_error_after_one_stdout_write_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        struct FailingWriter(Arc<AtomicUsize>);
+
+        impl io::Write for FailingWriter {
+            fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let writes = Arc::new(AtomicUsize::new(0));
+        let out = SdkOut::new(FailingWriter(Arc::clone(&writes)), 1024).expect("start writer");
+        let (mut session, requests) = session_with_output(out.clone());
+        let (events, _received_events) = mpsc::unbounded_channel();
+        let redactor = Arc::new(Redactor::default());
+        let mut bridge = std::pin::pin!(bridge(&mut session, &events, &redactor));
+        let first_poll = std::future::poll_fn(|cx| Poll::Ready(bridge.as_mut().poll(cx))).await;
+        assert!(first_poll.is_pending(), "{first_poll:?}");
+
+        out.enqueue(br#"{"type":"event"}"#.to_vec());
+        let result = tokio::time::timeout(Duration::from_secs(5), bridge)
+            .await
+            .expect("stdout failure must wake the idle bridge");
+        drop(requests);
+
+        assert!(matches!(result, Err(ScriptError::Engine(message)) if message == STDOUT_STOPPED));
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
     }
 
     #[derive(Clone, Default)]

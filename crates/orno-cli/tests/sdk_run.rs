@@ -1799,6 +1799,7 @@ struct StartedWorker {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     stderr: StderrReader,
+    start_sent_at: Instant,
 }
 
 #[cfg(unix)]
@@ -1811,6 +1812,7 @@ impl StartedWorker {
         let stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
         let (ready, stdout) = read_message_within(stdout);
         assert_eq!(ready["type"], "ready", "{ready}");
+        let start_sent_at = Instant::now();
         send(&mut stdin, &start_frame(plan, &json!({})));
         let (started, stdout) = read_message_within(stdout);
         assert_eq!(started["type"], "started", "{started}");
@@ -1819,6 +1821,7 @@ impl StartedWorker {
             stdin,
             stdout,
             stderr,
+            start_sent_at,
         }
     }
 }
@@ -1830,12 +1833,15 @@ fn a_host_that_stops_reading_stdout_cannot_keep_the_worker_past_its_deadline() {
         "budget": {"max_agent_calls": 1, "timeout_secs": 3},
         "commands": {"spew": {"argv": ["sh", "-c", "head -c 200000 /dev/zero | tr '\\0' x"]}}
     });
+    let mut cmd = sdk_command();
+    cmd.env("RUST_LOG", "warn");
     let StartedWorker {
         mut child,
         mut stdin,
         stdout,
         stderr: stderr_reader,
-    } = StartedWorker::start(sdk_command(), &plan);
+        start_sent_at,
+    } = StartedWorker::start(cmd, &plan);
 
     // Ten calls of 200 KB output each, well over the pipe buffer, and nobody reads them.
     for id in 1..=10 {
@@ -1845,6 +1851,7 @@ fn a_host_that_stops_reading_stdout_cannot_keep_the_worker_past_its_deadline() {
         );
     }
     let status = exit_within(&mut child, Duration::from_secs(30));
+    let elapsed = start_sent_at.elapsed();
     drop(stdout);
     drop(stdin);
     let stderr = stderr_reader.text();
@@ -1857,12 +1864,87 @@ fn a_host_that_stops_reading_stdout_cannot_keep_the_worker_past_its_deadline() {
         "a run whose output was lost cannot succeed: {stderr}"
     );
     assert!(
-        stderr
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .any(|entry| entry["level"] == "WARN" && entry["fields"]["sdk.grace_secs"] == 5),
+        elapsed <= Duration::from_secs(3 + 5 + 5),
+        "the worker took {elapsed:?} to exit after start: {stderr}"
+    );
+    let warnings: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry["level"] == "WARN")
+        .map(|entry| entry["fields"].clone())
+        .collect();
+    assert!(
+        warnings
+            .iter()
+            .any(|fields| fields["message"] == "SDK stdout drain timed out"
+                && fields["sdk.grace_secs"] == 5),
         "a stalled stdout drain should warn with its grace: {stderr}"
     );
+    assert!(
+        warnings.iter().any(|fields| fields["message"]
+            == "SDK run failed and its output is incomplete"
+            && fields["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("wall_clock"))),
+        "the incomplete-output warning should retain the wall_clock budget error: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_stdout_during_mcp_startup_ends_the_worker() {
+    use std::net::Shutdown;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let plan = json!({
+        "budget": {"max_agent_calls": 1, "timeout_secs": 60},
+        "agents": {"user": {
+            "model": "m", "provider": "openai", "allowed_tools": ["mcp.slow.*"],
+            "policy": {"max_iterations": 1, "max_total_tokens": 1000, "max_tool_calls": 1,
+                "max_subagent_depth": 0, "allow_mutations": true, "allow_network": true}
+        }},
+        "mcp_servers": {"slow": {
+            "transport": "stdio",
+            "command": ["sleep", "60"],
+            "startup_timeout_secs": 45
+        }}
+    });
+    let (host, worker) = UnixStream::pair().expect("SDK stdout socket pair");
+    host.set_read_timeout(Some(FRAME_WAIT))
+        .expect("ready read timeout");
+    let mut cmd = sdk_command();
+    cmd.stdout(Stdio::from(OwnedFd::from(worker)))
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("launch Orno");
+    drop(cmd);
+    let stderr_reader = StderrReader::start(&mut child);
+    let mut stdin = child.stdin.take().expect("SDK stdin");
+    let mut stdout = BufReader::new(host);
+    let mut line = String::new();
+    let ready = stdout
+        .read_line(&mut line)
+        .ok()
+        .and_then(|_| serde_json::from_str::<Value>(&line).ok());
+    if !ready.as_ref().is_some_and(|frame| frame["type"] == "ready") {
+        exit_within(&mut child, Duration::ZERO);
+        panic!("expected ready, got {line:?}: {}", stderr_reader.text());
+    }
+
+    // Explicit shutdown also closes the read side for any inherited descriptor.
+    stdout
+        .get_ref()
+        .shutdown(Shutdown::Read)
+        .expect("close SDK stdout");
+    send(&mut stdin, &start_frame(&plan, &json!({})));
+    let status = exit_within(&mut child, Duration::from_secs(8));
+    drop(stdin);
+    let stderr = stderr_reader.text();
+
+    let status =
+        status.unwrap_or_else(|| panic!("SDK stdout closure did not interrupt startup: {stderr}"));
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains(BROKEN_STDOUT), "{stderr}");
 }
 
 #[cfg(unix)]
@@ -1914,6 +1996,7 @@ fn closing_stdout_mid_run_ends_the_worker_well_before_its_budget() {
         mut stdin,
         stdout,
         stderr: stderr_reader,
+        ..
     } = StartedWorker::start(scripted_lookup_command(dir.path(), ""), &plan);
 
     drop(stdout);
@@ -1958,6 +2041,7 @@ fn an_ok_run_whose_final_frames_cannot_be_written_exits_non_zero() {
         mut stdin,
         stdout,
         stderr: stderr_reader,
+        ..
     } = StartedWorker::start(sdk_command(), &small_budget());
 
     // Read the last frame sent before finish so an earlier write cannot end the run.

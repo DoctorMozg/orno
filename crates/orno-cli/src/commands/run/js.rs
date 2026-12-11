@@ -282,7 +282,7 @@ async fn run_prepared(
     // The run's wall clock starts before MCP startup, so a slow server
     // spends the run's `timeout_secs` rather than adding to it.
     let started_at = tokio::time::Instant::now();
-    let launch = McpLaunch::for_run(&spec, started_at);
+    let launch = McpLaunch::for_run(&spec, started_at, sdk_out.as_ref());
     let servers = referenced_servers(&spec);
     let spawn = spawn_mcp_servers(
         &servers,
