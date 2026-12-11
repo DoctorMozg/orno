@@ -60,3 +60,22 @@ pub(super) async fn unless_cancelled<F: Future>(
         output = work => Some(output),
     }
 }
+
+/// Like [`unless_cancelled`] but biased to the answer, so a ready hook answer wins
+/// over a cancel set with it; an already-cancelled call starts no hook.
+pub(super) async fn answer_unless_cancelled<F: Future>(
+    signal: Option<&CancelSignal>,
+    work: F,
+) -> Option<F::Output> {
+    let Some(signal) = signal else {
+        return Some(work.await);
+    };
+    if signal.is_cancelled() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        output = work => Some(output),
+        () = signal.cancelled() => None,
+    }
+}

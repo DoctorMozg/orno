@@ -3,10 +3,13 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use rstest::rstest;
 use serde_json::{Value, json};
+use tokio::sync::{Notify, oneshot};
+use tokio::task::JoinHandle;
 
 use super::helpers::{
     DottedEchoTool, LongOutputTool, RecordingScriptedTransport, agent_with_tools, request,
@@ -16,14 +19,15 @@ use super::subagent::child_agent_config;
 use crate::agent::loop_agent::LoopAgent;
 use crate::agent::output_schema::final_turn_notice;
 use crate::agent::{
-    Agent, AgentRequest, AgentRun, AssistantTurn, HookAbort, HookContext, INTERRUPTED_TOOL_RESULT,
-    LlmCallKind, LoopHooks, RESPOND_ACCEPTED_RESULT,
+    Agent, AgentRequest, AgentRun, AssistantTurn, CancelHandle, HookAbort, HookContext,
+    INTERRUPTED_TOOL_RESULT, LlmCallKind, LoopHooks, RESPOND_ACCEPTED_RESULT, cancel_pair,
 };
 use crate::error::{AgentError, ToolError};
 use crate::events::{Event, EventSink, InMemorySink};
 use crate::llm::{LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall, ReasoningPart};
 use crate::pipeline::{AgentConfig, OnHistoryOverflow};
 use crate::tool::{SubagentHandler, ToolEffect, ToolHandler, ToolInvocation};
+use crate::util::trace_capture::{TRACE_CAPTURE_LOCK, capture_drain, install_global_capture};
 
 const ABORT_REASON: &str = "spend ledger refused";
 const COUNTED: &str = "counted";
@@ -508,7 +512,7 @@ async fn subagent_hooks_carry_depth() {
 fn hooked_subagents(
     transport: Arc<dyn LlmTransport>,
     sink: Arc<dyn EventSink>,
-    hooks: Arc<RecordingHooks>,
+    hooks: Arc<dyn LoopHooks>,
     children: Vec<(&'static str, AgentConfig)>,
     extra: Vec<Arc<dyn ToolHandler>>,
 ) -> Arc<LoopAgent> {
@@ -701,4 +705,498 @@ async fn after_result_sees_the_recorded_result(
         results.iter().any(|r| r.contains(&marker)),
         "{marker:?} missing from {results:?}",
     );
+}
+
+/// Generous bound so a hook await that ignores the cancel fails instead of hanging.
+const DEADLINE: Duration = Duration::from_secs(10);
+const LEAKED_REASON: &str = "sk-LEAK-42";
+const LEAK_NODE: &str = "n_leak12";
+
+type Answer = Result<(), HookAbort>;
+
+/// Logs every hook call it enters and parks one chosen call until the test answers it.
+/// A dropped answer sender leaves the parked hook pending for good.
+struct GatedHooks {
+    entries: Mutex<Vec<(Hook, u32)>>,
+    /// Taken by the call it parks, so later calls pass straight through.
+    gate: Mutex<Option<Gate>>,
+    entered: Notify,
+}
+
+/// The zero-based `nth` call of `hook` at `depth` waits for `answer`.
+struct Gate {
+    hook: Hook,
+    depth: u32,
+    nth: usize,
+    answer: oneshot::Receiver<Answer>,
+}
+
+impl GatedHooks {
+    fn open() -> Arc<Self> {
+        Arc::new(Self {
+            entries: Mutex::default(),
+            gate: Mutex::default(),
+            entered: Notify::new(),
+        })
+    }
+
+    fn gating(hook: Hook, depth: u32, nth: usize) -> (Arc<Self>, oneshot::Sender<Answer>) {
+        let (tx, answer) = oneshot::channel();
+        let hooks = Arc::new(Self {
+            entries: Mutex::default(),
+            gate: Mutex::new(Some(Gate {
+                hook,
+                depth,
+                nth,
+                answer,
+            })),
+            entered: Notify::new(),
+        });
+        (hooks, tx)
+    }
+
+    fn entries(&self) -> Vec<(Hook, u32)> {
+        self.entries
+            .lock()
+            .expect("GatedHooks mutex poisoned")
+            .clone()
+    }
+
+    async fn wait_entered(&self) {
+        tokio::time::timeout(DEADLINE, self.entered.notified())
+            .await
+            .expect("the run must reach the gated hook");
+    }
+
+    async fn pass(&self, ctx: &HookContext<'_>, hook: Hook) -> Answer {
+        let answer = {
+            let mut entries = self.entries.lock().expect("GatedHooks mutex poisoned");
+            let nth = entries.iter().filter(|e| **e == (hook, ctx.depth)).count();
+            entries.push((hook, ctx.depth));
+            let mut gate = self.gate.lock().expect("GatedHooks mutex poisoned");
+            match gate.take() {
+                Some(g) if (g.hook, g.depth, g.nth) == (hook, ctx.depth, nth) => g.answer,
+                other => {
+                    *gate = other;
+                    return Ok(());
+                },
+            }
+        };
+        self.entered.notify_one();
+        match answer.await {
+            Ok(answer) => answer,
+            Err(_) => std::future::pending().await,
+        }
+    }
+}
+
+#[async_trait]
+impl LoopHooks for GatedHooks {
+    async fn before_llm_call(&self, ctx: &HookContext<'_>, _kind: LlmCallKind) -> Answer {
+        self.pass(ctx, Hook::BeforeLlmCall).await
+    }
+
+    async fn before_dispatch(&self, ctx: &HookContext<'_>, _turn: &AssistantTurn<'_>) -> Answer {
+        self.pass(ctx, Hook::BeforeDispatch).await
+    }
+
+    async fn after_result(
+        &self,
+        ctx: &HookContext<'_>,
+        _call: &OrnoChatToolCall,
+        _result: &OrnoChatMessage,
+    ) -> Answer {
+        self.pass(ctx, Hook::AfterResult).await
+    }
+}
+
+/// How the test settles a parked hook against the cancel.
+#[derive(Debug, Clone, Copy)]
+enum Race {
+    /// Cancel while the hook is still pending.
+    Pending,
+    /// Allow, then cancel before the agent task runs again.
+    Allow,
+    /// Abort, then cancel before the agent task runs again.
+    Abort,
+}
+
+impl Race {
+    /// No `.await` between the answer and the cancel: on the current-thread test runtime the
+    /// agent task cannot run in between, so both are set when the loop next polls.
+    fn settle(self, answer: oneshot::Sender<Answer>, handle: &CancelHandle) {
+        match self {
+            Self::Pending => drop(answer),
+            Self::Allow => answer.send(Ok(())).expect("the hook is waiting"),
+            Self::Abort => answer
+                .send(Err(HookAbort::new(ABORT_REASON)))
+                .expect("the hook is waiting"),
+        }
+        handle.cancel();
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Outcome {
+    Cancelled,
+    Aborted(Hook),
+}
+
+impl Outcome {
+    fn assert(self, result: &Result<impl std::fmt::Debug, AgentError>) {
+        match self {
+            Self::Cancelled => {
+                assert!(matches!(result, Err(AgentError::Cancelled)), "{result:?}");
+            },
+            Self::Aborted(hook) => assert_aborted_by(result, hook),
+        }
+    }
+}
+
+fn spawn_run(agent: Arc<LoopAgent>, req: AgentRequest) -> JoinHandle<AgentRun> {
+    tokio::spawn(async move { agent.run("run_test", "n", req).await })
+}
+
+async fn join(task: JoinHandle<AgentRun>) -> AgentRun {
+    tokio::time::timeout(DEADLINE, task)
+        .await
+        .expect("the run must end within DEADLINE once cancelled")
+        .expect("the agent task must not panic")
+}
+
+/// Parks on the gated hook, settles it per `race`, and returns the finished run.
+async fn race_run(
+    agent: Arc<LoopAgent>,
+    mut req: AgentRequest,
+    hooks: &GatedHooks,
+    answer: oneshot::Sender<Answer>,
+    race: Race,
+) -> AgentRun {
+    let (handle, signal) = cancel_pair();
+    req.cancel = Some(signal);
+    let task = spawn_run(agent, req);
+    hooks.wait_entered().await;
+    race.settle(answer, &handle);
+    join(task).await
+}
+
+fn gated_counting_agent(
+    transport: Arc<RecordingScriptedTransport>,
+    hooks: Arc<GatedHooks>,
+) -> (Arc<LoopAgent>, Arc<CountingTool>) {
+    let tool = Arc::new(CountingTool::default());
+    let agent = agent_with_tools(transport, Arc::new(InMemorySink::new()), vec![tool.clone()])
+        .with_hooks(hooks);
+    (Arc::new(agent), tool)
+}
+
+/// One `Respond` call answering the verdict schema.
+fn respond_turn() -> (Vec<LlmResponse>, AgentRequest) {
+    let script = vec![tool_calls_response(&[(
+        "c1",
+        "Respond",
+        json!({ "verdict": "ok" }),
+    )])];
+    let mut req = counting_request();
+    req.policy.max_iterations = 3;
+    req.policy.max_tool_calls = 4;
+    req.output_schema = Some(verdict_schema());
+    (script, req)
+}
+
+#[rstest]
+#[case::cancel_while_pending(Race::Pending, Outcome::Cancelled)]
+#[case::allow_then_cancel(Race::Allow, Outcome::Cancelled)]
+#[case::abort_then_cancel(Race::Abort, Outcome::Aborted(Hook::BeforeLlmCall))]
+#[tokio::test]
+async fn root_before_llm_call_against_cancel(#[case] race: Race, #[case] expected: Outcome) {
+    let transport = scripted(vec![text_response("never requested")]);
+    let (hooks, answer) = GatedHooks::gating(Hook::BeforeLlmCall, 0, 0);
+    let sink = Arc::new(InMemorySink::new());
+    let agent =
+        agent_with_tools(transport.clone(), sink.clone(), Vec::new()).with_hooks(hooks.clone());
+
+    let run = race_run(Arc::new(agent), request(), &hooks, answer, race).await;
+
+    expected.assert(&run.result);
+    assert!(
+        transport.prompts_seen().is_empty(),
+        "no request may be sent"
+    );
+    // The completion's own cancel check hides a late stop from the transport, not from the stream.
+    assert!(
+        !sink
+            .snapshot()
+            .iter()
+            .any(|env| matches!(env.event, Event::LlmRequestStarted { .. })),
+        "no request may start",
+    );
+}
+
+#[tokio::test]
+async fn root_cancel_while_before_dispatch_pending_runs_no_tool() {
+    let transport = scripted(vec![
+        tool_calls_response(&[counted("c1"), counted("c2")]),
+        text_response("never requested"),
+    ]);
+    let (hooks, answer) = GatedHooks::gating(Hook::BeforeDispatch, 0, 0);
+    let (agent, tool) = gated_counting_agent(transport.clone(), hooks.clone());
+
+    let run = race_run(agent, counting_request(), &hooks, answer, Race::Pending).await;
+
+    Outcome::Cancelled.assert(&run.result);
+    assert_eq!(tool.calls(), 0);
+    assert_eq!(
+        turns(&run.transcript),
+        [
+            "user: say hi".to_string(),
+            "calls: c1, c2".to_string(),
+            format!("result c1: {INTERRUPTED_TOOL_RESULT}"),
+            format!("result c2: {INTERRUPTED_TOOL_RESULT}"),
+        ],
+    );
+    assert_eq!(transport.prompts_seen().len(), 1);
+}
+
+#[tokio::test]
+async fn root_before_dispatch_allow_then_cancel_accepts_no_respond() {
+    let (script, req) = respond_turn();
+    let transport = scripted(script);
+    let (hooks, answer) = GatedHooks::gating(Hook::BeforeDispatch, 0, 0);
+    let (agent, _) = gated_counting_agent(transport, hooks.clone());
+
+    let run = race_run(agent, req, &hooks, answer, Race::Allow).await;
+
+    Outcome::Cancelled.assert(&run.result);
+    let transcript = turns(&run.transcript);
+    assert!(
+        !transcript
+            .iter()
+            .any(|t| t.contains(RESPOND_ACCEPTED_RESULT)),
+        "no answer may be accepted: {transcript:?}",
+    );
+    assert_eq!(
+        transcript,
+        [
+            "user: say hi".to_string(),
+            "calls: c1".to_string(),
+            format!("result c1: {INTERRUPTED_TOOL_RESULT}"),
+        ],
+    );
+    assert_eq!(
+        hooks.entries(),
+        [(Hook::BeforeLlmCall, 0), (Hook::BeforeDispatch, 0)]
+    );
+}
+
+#[tokio::test]
+async fn root_cancel_while_after_result_pending_keeps_the_result() {
+    let transport = scripted(vec![
+        tool_calls_response(&[counted("c1"), counted("c2")]),
+        text_response("never requested"),
+    ]);
+    let (hooks, answer) = GatedHooks::gating(Hook::AfterResult, 0, 0);
+    let (agent, tool) = gated_counting_agent(transport.clone(), hooks.clone());
+
+    let run = race_run(agent, counting_request(), &hooks, answer, Race::Pending).await;
+
+    Outcome::Cancelled.assert(&run.result);
+    assert_eq!(tool.calls(), 1, "c2 must never run");
+    assert_eq!(
+        turns(&run.transcript),
+        [
+            "user: say hi".to_string(),
+            "calls: c1, c2".to_string(),
+            format!("result c1: {COUNTED}"),
+            format!("result c2: {INTERRUPTED_TOOL_RESULT}"),
+        ],
+    );
+    assert_eq!(transport.prompts_seen().len(), 1);
+}
+
+#[tokio::test]
+async fn root_accepted_respond_survives_allow_then_cancel() {
+    let (script, req) = respond_turn();
+    let (hooks, answer) = GatedHooks::gating(Hook::AfterResult, 0, 0);
+    let (agent, _) = gated_counting_agent(scripted(script), hooks.clone());
+
+    let run = race_run(agent, req, &hooks, answer, Race::Allow).await;
+
+    let output = run.result.expect("the accepted answer must be returned");
+    let answer: Value = serde_json::from_str(&output.content).expect("the answer is JSON");
+    assert_eq!(answer, json!({ "verdict": "ok" }));
+}
+
+#[tokio::test]
+async fn root_cancel_while_respond_after_result_pending() {
+    let (script, req) = respond_turn();
+    let (hooks, answer) = GatedHooks::gating(Hook::AfterResult, 0, 0);
+    let (agent, _) = gated_counting_agent(scripted(script), hooks.clone());
+
+    let run = race_run(agent, req, &hooks, answer, Race::Pending).await;
+
+    Outcome::Cancelled.assert(&run.result);
+}
+
+/// Cancels its own call from inside `invoke`, so the loop meets the cancel at `after_result`.
+struct SelfCancellingTool(CancelHandle);
+
+#[async_trait]
+impl ToolHandler for SelfCancellingTool {
+    fn name(&self) -> &str {
+        "SelfCancellingTool"
+    }
+    fn description(&self) -> &str {
+        "Cancels the call that invoked it."
+    }
+    fn schema(&self) -> Value {
+        json!({})
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+    async fn invoke(&self, _inv: ToolInvocation<'_>, _args: Value) -> Result<String, ToolError> {
+        self.0.cancel();
+        Ok("cancelled itself".to_owned())
+    }
+}
+
+#[tokio::test]
+async fn root_cancel_from_a_tool_skips_after_result() {
+    let transport = scripted(vec![
+        tool_calls_response(&[("c1", "SelfCancellingTool", json!({}))]),
+        text_response("never requested"),
+    ]);
+    let hooks = GatedHooks::open();
+    let (handle, signal) = cancel_pair();
+    let tools: Vec<Arc<dyn ToolHandler>> = vec![Arc::new(SelfCancellingTool(handle))];
+    let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), tools)
+        .with_hooks(hooks.clone());
+    let mut req = counting_request();
+    req.allowed_tools = vec!["SelfCancellingTool".into()];
+    req.cancel = Some(signal);
+
+    let run = join(spawn_run(Arc::new(agent), req)).await;
+
+    Outcome::Cancelled.assert(&run.result);
+    assert_eq!(
+        hooks.entries(),
+        [(Hook::BeforeLlmCall, 0), (Hook::BeforeDispatch, 0)],
+        "after_result must not be called once the call is cancelled",
+    );
+    assert_eq!(
+        turns(&run.transcript),
+        ["user: say hi", "calls: c1", "result c1: cancelled itself"],
+    );
+    assert_eq!(transport.prompts_seen().len(), 1);
+}
+
+/// A parent whose only call is the `child` subagent, with `hooks` shared by both loops.
+fn gated_parent(
+    transport: Arc<RecordingScriptedTransport>,
+    hooks: Arc<GatedHooks>,
+) -> (Arc<LoopAgent>, AgentRequest) {
+    let agent = hooked_subagents(
+        transport,
+        Arc::new(InMemorySink::new()),
+        hooks,
+        vec![("child", child_agent_config())],
+        Vec::new(),
+    );
+    let mut req = request();
+    req.policy.max_iterations = 3;
+    req.policy.max_tool_calls = 3;
+    req.policy.max_subagent_depth = 1;
+    req.allowed_tools = vec!["subagent.child".into()];
+    (agent, req)
+}
+
+fn child_script() -> Arc<RecordingScriptedTransport> {
+    scripted(vec![
+        tool_calls_response(&[("c1", "subagent_child", json!({"prompt": "go"}))]),
+        text_response("child done"),
+        text_response("all done"),
+    ])
+}
+
+#[rstest]
+#[case::cancel_while_pending(Race::Pending)]
+#[case::allow_then_cancel(Race::Allow)]
+#[case::abort_then_cancel(Race::Abort)]
+#[tokio::test]
+async fn child_hook_against_cancel_ends_cancelled(#[case] race: Race) {
+    let transport = child_script();
+    let (hooks, answer) = GatedHooks::gating(Hook::BeforeLlmCall, 1, 0);
+    let (agent, req) = gated_parent(transport.clone(), hooks.clone());
+
+    let run = race_run(agent, req, &hooks, answer, race).await;
+
+    Outcome::Cancelled.assert(&run.result);
+    assert_eq!(
+        transport.prompts_seen().len(),
+        1,
+        "only the parent's first turn may be sent",
+    );
+}
+
+#[tokio::test]
+async fn child_abort_consumed_before_cancel_ends_hook_aborted() {
+    let transport = child_script();
+    let (hooks, answer) = GatedHooks::gating(Hook::BeforeLlmCall, 1, 0);
+    let (agent, mut req) = gated_parent(transport, hooks.clone());
+    // Held but never fired: the run must end on the abort alone.
+    let (_handle, signal) = cancel_pair();
+    req.cancel = Some(signal);
+    let task = spawn_run(agent, req);
+    hooks.wait_entered().await;
+
+    answer
+        .send(Err(HookAbort::new(ABORT_REASON)))
+        .expect("the hook is waiting");
+    let run = join(task).await;
+
+    assert_aborted_by(&run.result, Hook::BeforeLlmCall);
+}
+
+#[expect(
+    clippy::await_holding_lock,
+    reason = "TRACE_CAPTURE_LOCK guards a `()` and only serializes capture tests; the `current_thread` runtime has no other task to contend for it."
+)]
+#[tokio::test(flavor = "current_thread")]
+async fn hook_abort_logs_reason_length_not_reason() {
+    let _capture_lock = TRACE_CAPTURE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let buf = install_global_capture();
+    let (hooks, answer) = GatedHooks::gating(Hook::BeforeLlmCall, 0, 0);
+    answer
+        .send(Err(HookAbort::new(LEAKED_REASON)))
+        .expect("the receiver is held by the hooks");
+    let (agent, _) = gated_counting_agent(scripted(vec![text_response("never")]), hooks);
+
+    // A node id of its own: parallel hook-abort tests log into the same global capture.
+    let run = agent.run("run_test", LEAK_NODE, counting_request()).await;
+
+    match &run.result {
+        Err(AgentError::HookAborted { hook, reason }) => {
+            assert_eq!(hook, "before_llm_call");
+            assert_eq!(reason, LEAKED_REASON, "the caller still gets the reason");
+        },
+        other => panic!("expected HookAborted, got {other:?}"),
+    }
+    let logs = capture_drain(&buf);
+    assert!(
+        !logs.contains(LEAKED_REASON),
+        "the reason must never be logged: {logs}"
+    );
+    let record: Value = logs
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|r| r["fields"]["node.id"] == LEAK_NODE && r["fields"]["hook.name"].is_string())
+        .unwrap_or_else(|| panic!("no hook record for {LEAK_NODE}: {logs}"));
+    assert_eq!(record["level"], "WARN", "{record}");
+    let fields = &record["fields"];
+    assert_eq!(fields["hook.reason_len"], json!(10), "{record}");
+    assert_eq!(fields["hook.name"], "before_llm_call", "{record}");
+    assert_eq!(fields["agent.depth"], json!(0), "{record}");
 }
