@@ -130,10 +130,20 @@ class _Worker:
             _LOG.debug("Could not send a %s frame to Orno: %s", frame["type"], exc)
 
     async def write(self, frame: bytes) -> None:
+        self.enqueue(frame)
+        await self.drain()
+
+    def enqueue(self, frame: bytes) -> None:
+        """Buffer a frame now, so it precedes any frame written after it."""
         if self._stdin.is_closing():
             raise OrnoError("The Orno worker is disconnected")
         try:
             self._stdin.write(frame)
+        except ConnectionError as exc:
+            raise OrnoError("The Orno worker closed its input") from exc
+
+    async def drain(self) -> None:
+        try:
             await self._stdin.drain()
         except ConnectionError as exc:
             raise OrnoError("The Orno worker closed its input") from exc
@@ -214,18 +224,14 @@ def _handshake_timeout(elapsed: float) -> OrnoError:
 
 
 class _DeltaSink:
-    """An on_delta handler bound to the task that made the call."""
+    """An on_delta handler and the future its caller awaits."""
 
-    def __init__(self, handler: DeltaCallback) -> None:
+    def __init__(
+        self, handler: DeltaCallback, caller: asyncio.Future[JsonValue]
+    ) -> None:
         self.handler = handler
-        self._task = asyncio.current_task()
-        # A cancellation the task already handled must not mute this later call.
-        self._baseline = self._task.cancelling() if self._task is not None else 0
-
-    def cancel_requested(self) -> bool:
-        # The task may still be blocked in send(), so the reply future is not cancelled yet.
-        task = self._task
-        return task is not None and (task.done() or task.cancelling() > self._baseline)
+        # Task.cancel() cancels this future at once, and uncancel() cannot undo that.
+        self.caller = caller
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,6 +282,15 @@ class _RunDeadline:
             kind="worker_timeout",
             details=details,
         )
+
+
+def _outcome(
+    future: asyncio.Future[JsonValue] | asyncio.Task[None],
+) -> BaseException | None:
+    """The exception a finished, uncancelled future holds, marked as retrieved."""
+    if not future.done() or future.cancelled():
+        return None
+    return future.exception()
 
 
 def _invalid_usage(
@@ -405,16 +420,44 @@ class _Session:
             )
         self._next_id += 1
         call_id = self._next_id
-        pending: asyncio.Future[JsonValue] = asyncio.get_running_loop().create_future()
-        self._pending[call_id] = pending
         frame: dict[str, object] = {**request, "type": "call", "id": call_id}
         if on_delta is not None:
             frame["stream"] = True
-            self._delta_sinks[call_id] = _DeltaSink(on_delta)
+        # Enqueued before any await, so a later cancel frame always follows the call.
+        self._worker.enqueue(encode_frame(frame))
+        loop = asyncio.get_running_loop()
+        pending: asyncio.Future[JsonValue] = loop.create_future()
+        self._pending[call_id] = pending
+        # The caller awaits one future through drain and reply, so a cancellation in
+        # either phase is visible to the reader before the caller unwinds.
+        caller: asyncio.Future[JsonValue] = loop.create_future()
+        drain = asyncio.create_task(self._worker.drain())
+        if on_delta is not None:
+            self._delta_sinks[call_id] = _DeltaSink(on_delta, caller)
+
+        def settle(_: object) -> None:
+            # Read both outcomes so neither is logged as unretrieved after the caller left.
+            failure = _outcome(drain)
+            error = _outcome(pending)
+            if caller.done() or not drain.done():
+                return
+            # A failed drain wins over the reply, as when the caller awaited drain first.
+            if failure is not None:
+                caller.set_exception(failure)
+            elif drain.cancelled() or pending.cancelled():
+                caller.cancel()
+            elif error is not None:
+                caller.set_exception(error)
+            elif pending.done():
+                caller.set_result(pending.result())
+
+        drain.add_done_callback(settle)
+        pending.add_done_callback(settle)
         try:
-            await self._worker.send(frame)
+            return await caller
         except asyncio.CancelledError:
             # The request may already be in the pipe, so accept its eventual reply.
+            drain.cancel()
             pending.cancel()
             self._delta_sinks.pop(call_id, None)
             self._cancel_call(request, call_id)
@@ -423,12 +466,6 @@ class _Session:
             self._pending.pop(call_id, None)
             self._delta_sinks.pop(call_id, None)
             pending.cancel()
-            raise
-        try:
-            return await pending
-        except asyncio.CancelledError:
-            self._delta_sinks.pop(call_id, None)
-            self._cancel_call(request, call_id)
             raise
 
     def _cancel_call(self, request: CallRequest, call_id: int) -> None:
@@ -448,12 +485,12 @@ class _Session:
 
     def _delta(self, frame: Delta) -> None:
         call_id = frame["id"]
-        pending = self._pending.get(call_id)
         sink = self._delta_sinks.get(call_id)
-        if sink is not None and sink.cancel_requested():
-            self._delta_sinks.pop(call_id)
+        if sink is not None and sink.caller.done():
+            # The caller left before its own cleanup ran; this delta must not reach it.
+            del self._delta_sinks[call_id]
             sink = None
-        if pending is None or sink is None or pending.cancelled():
+        if sink is None or call_id not in self._pending:
             _LOG.debug(
                 "Dropped a delta for SDK call %s (%s): no live handler",
                 call_id,
@@ -473,6 +510,8 @@ class _Session:
                 raise TypeError(
                     "on_delta must be synchronous; it returned an awaitable"
                 )
+            if inspect.isgenerator(result) or inspect.isasyncgen(result):
+                raise TypeError("on_delta must be synchronous; it returned a generator")
         # A handler's CancelledError is not the reader's own; it must not end the run.
         except (Exception, asyncio.CancelledError):
             _LOG.warning(

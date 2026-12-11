@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import weakref
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, assert_type, cast
 
@@ -466,70 +466,369 @@ class TestStubDeltas:
         assert exc_info is not None
         assert exc_info[0] is asyncio.CancelledError
 
-    def test_a_call_cancelled_while_its_send_is_pending_gets_no_more_deltas(
+    def test_a_cancelled_callback_is_released_before_the_late_reply(
         self, delta_stub: DeltaStub
     ) -> None:
-        # Two large frames keep stdin backed up, so the first call is still in send()
-        # when its deltas arrive together in one buffer.
-        big = "x" * (1 << 20)
+        # One delta only: no later delta can be what retires the callback.
         probe = delta_stub.workdir / "probe"
         delta_stub.steps(
-            {"deltas": ["a", "b"]},
-            {"wait_call": True},
+            {"delta": "a"},
             {"wait_cancel": True},
             {"wait_file": str(probe)},
             {"reply": "late"},
-            {
-                "frame": {
-                    "type": "reply",
-                    "id": "$second",
-                    "ok": True,
-                    "value": {
-                        "text": "second done",
-                        "state": {},
-                        "usage": {"input_tokens": 1, "output_tokens": 1},
-                    },
-                }
-            },
         )
         received: list[str] = []
         outcome: dict[str, bool] = {}
 
-        class CancelOwnCall:
-            def __init__(self) -> None:
-                self.task: asyncio.Task[orno.AgentResult] | None = None
-
-            def __call__(self, delta: "StreamDelta") -> None:
-                received.append(delta["text"])
-                assert self.task is not None
-                self.task.cancel()
-
-        async def start(ctx: RunContext) -> weakref.ref[CancelOwnCall]:
-            handler = CancelOwnCall()
-            handler.task = asyncio.create_task(
-                ctx.agent["helper"](big, on_delta=handler)
-            )
-            try:
-                await handler.task
-            except asyncio.CancelledError:
-                outcome["cancelled"] = True
-            return weakref.ref(handler)
-
         async def callback(ctx: RunContext) -> str:
-            first = asyncio.create_task(start(ctx))
-            # Yield once so the first call frame is written before the second one.
+            handler_ref = await start_self_cancelling_call(ctx, "Go", received, outcome)
+            # Let asyncio release its callbacks for the completed task.
             await asyncio.sleep(0)
-            second = asyncio.create_task(ctx.agent["helper"](big))
-            handler_ref = await first
             gc.collect()
             # The stub holds the late reply until this probe ran.
             outcome["collectible_before_late_reply"] = handler_ref() is None
             probe.touch()
-            return (await second).text
+            return (await ctx.agent["helper"]("Again")).text
 
-        assert delta_stub.run(callback) == "second done"
+        assert delta_stub.run(callback) == "again"
         assert received == ["a"]
         assert outcome == {"cancelled": True, "collectible_before_late_reply": True}
+
+
+class CancelOwnCall:
+    """An on_delta handler that cancels the task running its own call."""
+
+    def __init__(self, received: list[str], *, uncancel: bool = False) -> None:
+        self.task: asyncio.Task[orno.AgentResult] | None = None
+        self.received = received
+        self.uncancel = uncancel
+        self.call_read_by_worker: list[bool] = []
+        self.frames: Path | None = None
+
+    def __call__(self, delta: "StreamDelta") -> None:
+        self.received.append(delta["text"])
+        if self.frames is not None:
+            self.call_read_by_worker.append(_worker_read_a_call(self.frames))
+        assert self.task is not None
+        self.task.cancel()
+        if self.uncancel:
+            # asyncio.timeout and TaskGroup restore the count this way.
+            self.task.uncancel()
+
+
+def _worker_read_a_call(frames: Path) -> bool:
+    if not frames.exists():
+        return False
+    return any(
+        json.loads(line)["type"] == "call" for line in frames.read_text().splitlines()
+    )
+
+
+async def start_self_cancelling_call(
+    ctx: RunContext, prompt: str, received: list[str], outcome: dict[str, bool]
+) -> weakref.ref[CancelOwnCall]:
+    handler = CancelOwnCall(received)
+    handler.task = asyncio.create_task(ctx.agent["helper"](prompt, on_delta=handler))
+    try:
+        await handler.task
+    except asyncio.CancelledError:
+        outcome["cancelled"] = True
+    return weakref.ref(handler)
+
+
+# Never reads stdin before its pre-read steps finish, so a large call frame keeps the
+# host's write blocked in drain() while the stub sends deltas for call 1.
+DRAIN_WORKER = """\
+import json, os, sys, time
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\\n")
+    sys.stdout.flush()
+def wait_for(path):
+    deadline = time.monotonic() + 10
+    while not os.path.exists(path):
+        if time.monotonic() > deadline:
+            sys.exit("stub: gave up waiting for " + path)
+        time.sleep(0.01)
+def answer(text):
+    return {"text": text, "state": {},
+            "usage": {"input_tokens": 1, "output_tokens": 1}}
+def deltas(call_id, node, texts):
+    # One write and one flush, so the host reads every delta from one buffer.
+    sys.stdout.write("".join(
+        json.dumps({"type": "delta", "id": call_id, "node_id": node,
+                    "kind": "text", "text": text}) + "\\n" for text in texts))
+    sys.stdout.flush()
+send({"type": "ready", "run_id": "run_stub", "version": "0.0.0-stub",
+      "protocol": 1, "capabilities": ["cancel", "deltas"]})
+record = open(os.environ["ORNO_TEST_FRAMES"], "a")
+def read():
+    line = sys.stdin.readline()
+    if not line:
+        return None
+    frame = json.loads(line)
+    summary = {k: frame[k] for k in ("type", "id", "name", "stream") if k in frame}
+    record.write(json.dumps(summary) + "\\n")
+    record.flush()
+    return frame
+read()
+send({"type": "started"})
+for step in json.loads(os.environ["ORNO_TEST_STEPS"]):
+    if "wait_file" in step:
+        wait_for(step["wait_file"])
+    elif "deltas" in step:
+        deltas(1, "helper#1", step["deltas"])
+probe = os.environ.get("ORNO_TEST_PROBE")
+counts = {}
+open_calls = {}
+while (frame := read()) is not None:
+    if frame["type"] == "call":
+        counts[frame["name"]] = counts.get(frame["name"], 0) + 1
+        node = f"{frame['name']}#{counts[frame['name']]}"
+        if frame["id"] == 1:
+            open_calls[1] = node
+            continue
+        if frame.get("stream"):
+            deltas(frame["id"], node, ["later"])
+        send({"type": "reply", "id": frame["id"], "ok": True,
+              "value": answer(f"{frame['name']} {frame['id']} done")})
+    elif frame["type"] == "cancel" and frame["id"] in open_calls:
+        if probe:
+            wait_for(probe)
+        node = open_calls.pop(frame["id"])
+        send({"type": "reply", "id": frame["id"], "ok": False, "value": {
+            "kind": "cancelled", "message": "cancelled by the embedder",
+            "node_id": node}})
+    elif frame["type"] in ("finish", "fail"):
+        for call_id in open_calls:
+            send({"type": "reply", "id": call_id, "ok": True, "value": answer("late")})
+        send({"type": "event", "event": {
+            "schema_version": 10, "seq": 1, "timestamp": "2026-12-11T00:00:00Z",
+            "event": {"type": "run_finished", "run_id": "run_stub", "ok": True,
+                      "failed_nodes": [], "output": None,
+                      "usage": {"input_tokens": 0, "output_tokens": 0,
+                                "total_tokens": 0}}}})
+        send({"type": "finished", "ok": True})
+        break
+"""
+
+# Far above any pipe and transport buffer, so drain() cannot finish until the stub reads.
+BIG_PROMPT = "x" * (4 << 20)
+
+
+class Timeline(logging.Handler):
+    """Records drop logs for call 1 in one list with the test's own milestones."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.DEBUG)
+        self.marks: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        message = record.getMessage()
+        if record.levelno == logging.DEBUG and "delta" in message.lower():
+            if "helper#1" in message:
+                self.marks.append("dropped")
+
+
+class DrainStub:
+    """Drives DRAIN_WORKER; `go` releases its pre-read deltas."""
+
+    def __init__(self, workdir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.workdir = workdir
+        self.frames = workdir / "frames.jsonl"
+        self.go = workdir / "go"
+        self.probe = workdir / "probe"
+        self.drain_started = asyncio.Event()
+        self.draining_first = False
+        self._monkeypatch = monkeypatch
+        self._original_drain = asyncio.StreamWriter.drain
+
+    async def watch_drain(self, writer: asyncio.StreamWriter) -> None:
+        high_water = writer.transport.get_write_buffer_limits()[1]
+        if (
+            self.drain_started.is_set()
+            or writer.transport.get_write_buffer_size() <= high_water
+        ):
+            await self._original_drain(writer)
+            return
+        self.draining_first = True
+        self.drain_started.set()
+        try:
+            await self._original_drain(writer)
+        finally:
+            self.draining_first = False
+
+    def steps(self, *steps: Step) -> None:
+        self._monkeypatch.setenv("ORNO_TEST_STEPS", json.dumps(list(steps)))
+
+    def hold_cancelled_reply(self) -> None:
+        self._monkeypatch.setenv("ORNO_TEST_PROBE", str(self.probe))
+
+    def run(self, callback: Callable[[RunContext], Awaitable[str]]) -> str:
+        async def scenario() -> str:
+            result = await run(lambda _: STUB_PLAN, callback, timeout_secs=WAIT_SECS)
+            return result.output
+
+        timeline = logging.getLogger("orno")
+        level = timeline.level
+        timeline.setLevel(logging.DEBUG)
+        try:
+            return asyncio.run(scenario())
+        finally:
+            timeline.setLevel(level)
+
+
+@pytest.fixture
+def drain_stub(
+    stub_worker: Callable[[str], Path], monkeypatch: pytest.MonkeyPatch
+) -> DrainStub:
+    workdir = stub_worker(DRAIN_WORKER)
+    monkeypatch.setenv("ORNO_TEST_FRAMES", str(workdir / "frames.jsonl"))
+    stub = DrainStub(workdir, monkeypatch)
+
+    async def watch_drain(writer: asyncio.StreamWriter) -> None:
+        await stub.watch_drain(writer)
+
+    monkeypatch.setattr(asyncio.StreamWriter, "drain", watch_drain)
+    return stub
+
+
+@pytest.fixture
+def timeline() -> Iterator[Timeline]:
+    handler = Timeline()
+    logger = logging.getLogger("orno")
+    logger.addHandler(handler)
+    try:
+        yield handler
+    finally:
+        logger.removeHandler(handler)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="shebang stub worker")
+class TestDrainPhaseCancellation:
+    @pytest.mark.parametrize(
+        "uncancel",
+        [
+            pytest.param(False, id="cancel"),
+            pytest.param(True, id="cancel-then-uncancel"),
+        ],
+    )
+    def test_a_call_cancelled_in_drain_gets_no_second_buffered_delta(
+        self, drain_stub: DrainStub, timeline: Timeline, uncancel: bool
+    ) -> None:
+        drain_stub.steps({"wait_file": str(drain_stub.go)}, {"deltas": ["a", "b"]})
+        received: list[str] = []
+        handler = CancelOwnCall(received, uncancel=uncancel)
+        handler.frames = drain_stub.frames
+        outcome: dict[str, bool] = {}
+
+        def cancel_from_delta(delta: "StreamDelta") -> None:
+            outcome["in_drain_at_delta"] = drain_stub.draining_first
+            handler(delta)
+
+        async def call(ctx: RunContext) -> orno.AgentResult:
+            try:
+                return await ctx.agent["helper"](BIG_PROMPT, on_delta=cancel_from_delta)
+            finally:
+                timeline.marks.append("caller unwound")
+
+        async def callback(ctx: RunContext) -> str:
+            first = asyncio.create_task(call(ctx))
+            handler.task = first
+            async with asyncio.timeout(WAIT_SECS):
+                await drain_stub.drain_started.wait()
+            second = asyncio.create_task(ctx.agent["helper"]("Second"))
+            await asyncio.sleep(0)
+            drain_stub.go.touch()
+            try:
+                async with asyncio.timeout(WAIT_SECS):
+                    await first
+            except asyncio.CancelledError:
+                outcome["cancelled"] = True
+            return (await second).text
+
+        assert drain_stub.run(callback) == "helper 2 done"
+        assert received == ["a"]
+        assert outcome == {"in_drain_at_delta": True, "cancelled": True}
+        # The worker had not read the call frame, so the caller was still in drain().
+        assert handler.call_read_by_worker == [False]
+        # The reader routed (and dropped) the second delta before the caller unwound.
+        assert timeline.marks == ["dropped", "caller unwound"]
+
+    def test_a_drain_phase_callback_is_released_before_the_late_reply(
+        self, drain_stub: DrainStub
+    ) -> None:
+        # One delta only: dispatch cleanup, not a later delta, must retire the callback.
+        drain_stub.steps({"wait_file": str(drain_stub.go)}, {"deltas": ["a"]})
+        drain_stub.hold_cancelled_reply()
+        received: list[str] = []
+        outcome: dict[str, bool] = {}
+
+        async def callback(ctx: RunContext) -> str:
+            pending = asyncio.create_task(
+                start_self_cancelling_call(ctx, BIG_PROMPT, received, outcome)
+            )
+            async with asyncio.timeout(WAIT_SECS):
+                await drain_stub.drain_started.wait()
+                drain_stub.go.touch()
+                handler_ref = await pending
+            gc.collect()
+            outcome["collectible_before_late_reply"] = handler_ref() is None
+            drain_stub.probe.touch()
+            return (await ctx.agent["helper"]("Again")).text
+
+        assert drain_stub.run(callback) == "helper 2 done"
+        assert received == ["a"]
+        assert outcome == {"cancelled": True, "collectible_before_late_reply": True}
+
+    def test_a_timeout_in_drain_raises_and_a_later_call_still_streams(
+        self, drain_stub: DrainStub
+    ) -> None:
+        go_on = drain_stub.workdir / "go-on"
+        drain_stub.steps(
+            {"wait_file": str(drain_stub.go)},
+            {"deltas": ["a"]},
+            {"wait_file": str(go_on)},
+            {"deltas": ["b"]},
+        )
+        first: list[str] = []
+        later: list[str] = []
+        outcome: dict[str, bool] = {}
+
+        async def timed(ctx: RunContext) -> str:
+            loop = asyncio.get_running_loop()
+            try:
+                async with asyncio.timeout(None) as deadline:
+
+                    def expire_on_first(delta: "StreamDelta") -> None:
+                        first.append(delta["text"])
+                        outcome["in_drain_at_delta"] = drain_stub.draining_first
+                        deadline.reschedule(loop.time())
+
+                    await ctx.agent["helper"](BIG_PROMPT, on_delta=expire_on_first)
+            except TimeoutError:
+                outcome["timed_out"] = True
+            go_on.touch()
+            # The handled timeout restored the cancel count; this call must still stream.
+            result = await ctx.agent["helper"](
+                "Later", on_delta=lambda d: later.append(d["text"])
+            )
+            return result.text
+
+        async def callback(ctx: RunContext) -> str:
+            first_task = asyncio.create_task(timed(ctx))
+            async with asyncio.timeout(WAIT_SECS):
+                await drain_stub.drain_started.wait()
+            second = asyncio.create_task(ctx.agent["helper"]("Second"))
+            await asyncio.sleep(0)
+            drain_stub.go.touch()
+            async with asyncio.timeout(WAIT_SECS):
+                left, right = await asyncio.gather(first_task, second)
+            return f"{left}, {right.text}"
+
+        assert drain_stub.run(callback) == "helper 3 done, helper 2 done"
+        assert first == ["a"]
+        assert later == ["later"]
+        assert outcome == {"in_drain_at_delta": True, "timed_out": True}
 
 
 async def _async_handler(_delta: "StreamDelta") -> None:
@@ -541,6 +840,24 @@ class _AsyncCallable:
         return None
 
 
+def _generator_handler(_delta: "StreamDelta") -> Iterator[None]:
+    yield None
+
+
+async def _async_generator_handler(_delta: "StreamDelta") -> AsyncIterator[None]:
+    yield None
+
+
+class _GeneratorCallable:
+    def __call__(self, _delta: "StreamDelta") -> Iterator[None]:
+        yield None
+
+
+class _AsyncGeneratorCallable:
+    async def __call__(self, _delta: "StreamDelta") -> AsyncIterator[None]:
+        yield None
+
+
 @pytest.mark.skipif(os.name == "nt", reason="shebang stub worker")
 class TestOnDeltaValidation:
     @pytest.mark.parametrize(
@@ -548,6 +865,12 @@ class TestOnDeltaValidation:
         [
             pytest.param(_async_handler, id="coroutine-function"),
             pytest.param(_AsyncCallable(), id="async-callable-object"),
+            pytest.param(_generator_handler, id="generator-function"),
+            pytest.param(_async_generator_handler, id="async-generator-function"),
+            pytest.param(_GeneratorCallable(), id="generator-callable-object"),
+            pytest.param(
+                _AsyncGeneratorCallable(), id="async-generator-callable-object"
+            ),
             pytest.param("not callable", id="not-callable"),
         ],
     )
@@ -561,6 +884,38 @@ class TestOnDeltaValidation:
 
         assert delta_stub.run(callback) == "kept"
         assert delta_stub.calls() == []
+
+    @pytest.mark.parametrize(
+        "make",
+        [
+            pytest.param(_generator_handler, id="generator"),
+            pytest.param(_async_generator_handler, id="async-generator"),
+        ],
+    )
+    def test_a_wrapper_returning_a_generator_logs_a_warning_and_the_call_resolves(
+        self,
+        delta_stub: DeltaStub,
+        caplog: pytest.LogCaptureFixture,
+        make: Callable[["StreamDelta"], object],
+    ) -> None:
+        delta_stub.steps({"delta": "a"}, {"delta": "b"}, {"reply": "ab"})
+        seen: list[str] = []
+
+        def wrapper(delta: "StreamDelta") -> None:
+            # A plain function hides the generator shape from the up-front check.
+            seen.append(delta["text"])
+            return cast(None, make(delta))
+
+        async def callback(ctx: RunContext) -> str:
+            return (await ctx.agent["helper"]("Go", on_delta=wrapper)).text
+
+        with caplog.at_level(logging.WARNING, logger="orno"):
+            assert delta_stub.run(callback) == "ab"
+
+        assert seen == ["a", "b"]
+        warned = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warned) == 2, [r.getMessage() for r in warned]
+        assert all("on_delta" in r.getMessage() for r in warned)
 
 
 def typing_checks(ctx: RunContext) -> list[Awaitable[orno.AgentResult]]:
@@ -688,6 +1043,8 @@ class TestRealWorkerDeltas:
         texts = [delta["text"] for delta in received]
         assert len(texts) > 1, texts
         assert "".join(texts) == result.text
+        # Pinning the sentence catches a loss of safe text shared by both channels.
+        assert result.text == "Hello *** new world"
         assert "brave" not in result.text
         assert all(delta["node_id"] == "helper#1" for delta in received)
         assert all(delta["kind"] == "text" for delta in received)
