@@ -55,7 +55,7 @@ struct HubState {
     pending: HashMap<u64, Pending>,
     /// Agent node ids whose calls were cancelled; their callbacks are refused.
     cancelled: HashSet<String>,
-    /// Set by [`CallbackHub::close_dispatch`] until [`CallbackHub::close`].
+    /// Retains the cause of an orderly shutdown while the runner stops its calls.
     cutoff: Option<watch::Sender<Publications>>,
 }
 
@@ -254,12 +254,16 @@ impl CallbackHub {
         }
     }
 
-    /// The host is gone or the run is ending: every pending call fails and later calls
-    /// are refused, except a cancelled agent call's, which stay retired.
+    /// Fails pending calls and refuses new ones, preserving an existing terminal cutoff.
+    /// Cancelled agent calls stay retired.
     pub fn close(&self) {
         let mut state = self.lock();
+        if state.cutoff.is_some() {
+            drop(state);
+            self.finish_dispatch();
+            return;
+        }
         state.calls = None;
-        state.cutoff = None;
         let dropped = state.pending.len();
         state.pending.clear();
         if dropped > 0 {
@@ -833,6 +837,41 @@ mod tests {
             panic!("expected host disconnect, got {result:?}");
         };
         assert!(super::CutOffCause::of(source.as_ref()).is_none());
+    }
+
+    #[tokio::test]
+    async fn session_close_preserves_a_sealed_cutoff() {
+        let (handler, hub, mut rx) = lookup(None);
+        hub.close_dispatch().release().await;
+        hub.close();
+
+        let result = handler.invoke(invocation(), json!({"q": "late"})).await;
+        let Err(ToolError::Invocation { source, .. }) = result else {
+            panic!("expected a terminal refusal, got {result:?}");
+        };
+        let cause = super::CutOffCause::of(source.as_ref()).expect("typed cutoff after close");
+        #[cfg(feature = "script")]
+        assert!(cause.publication.is_none(), "close must preserve the seal");
+        #[cfg(not(feature = "script"))]
+        let _ = cause;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn session_close_refuses_a_sent_callback_after_interrupted_settlement() {
+        let (handler, hub, mut rx) = lookup(None);
+        let (result, ()) =
+            tokio::join!(handler.invoke(invocation(), json!({"q": "held"})), async {
+                let call = rx.recv().await.expect("the handler sent a call");
+                hub.mark_sent(call.id);
+                drop(hub.close_dispatch());
+                hub.close();
+            });
+
+        let Err(ToolError::Invocation { source, .. }) = result else {
+            panic!("expected a terminal refusal, got {result:?}");
+        };
+        assert!(super::CutOffCause::of(source.as_ref()).is_some());
     }
 
     #[cfg(feature = "script")]
