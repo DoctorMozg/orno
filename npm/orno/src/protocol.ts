@@ -43,6 +43,8 @@ export interface CallFrame {
   payload: unknown;
   phase?: string;
   label?: string;
+  /** Asks the worker for this agent call's text deltas; omitted otherwise. */
+  stream?: true;
 }
 
 export interface StartFrame {
@@ -85,6 +87,14 @@ export interface ToolCallFrame {
   agentNodeId: string;
 }
 
+export interface DeltaFrame {
+  type: "delta";
+  id: number;
+  nodeId: string;
+  kind: "text";
+  text: string;
+}
+
 export type EngineFrame =
   | { type: "ready"; runId: string; version: string; capabilities: readonly string[] }
   | { type: "started" }
@@ -92,7 +102,8 @@ export type EngineFrame =
   | { type: "reply"; id: number; ok: boolean; value: unknown }
   | { type: "finished"; ok: true }
   | { type: "finished"; ok: false; error: string }
-  | ToolCallFrame;
+  | ToolCallFrame
+  | DeltaFrame;
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -142,6 +153,12 @@ export function readFrame(line: string): EngineFrame {
           type: "tool_call", id: data.id, tool: data.tool,
           args: data.args as Record<string, JsonValue>, agentNodeId: data.agent_node_id,
         };
+      }
+      break;
+    case "delta":
+      if (typeof data.id === "number" && Number.isSafeInteger(data.id) && data.id > 0
+          && typeof data.node_id === "string" && data.kind === "text" && typeof data.text === "string") {
+        return { type: "delta", id: data.id, nodeId: data.node_id, kind: "text", text: data.text };
       }
       break;
     case "finished":
