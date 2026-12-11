@@ -17,7 +17,7 @@ from orno import (
     ToolCallsMessage,
 )
 from orno._context import create_run_context
-from orno._protocol import CallRequest
+from orno._protocol import CallRequest, DeltaCallback
 
 PLAN: PlanSpec = {
     "budget": {"max_agent_calls": 2, "timeout_secs": 5},
@@ -88,7 +88,9 @@ class _FakeDispatch:
         self.requests: list[CallRequest] = []
         self.transcripts: list[JsonValue] = []
 
-    async def __call__(self, request: CallRequest) -> JsonValue:
+    async def __call__(
+        self, request: CallRequest, *, on_delta: DeltaCallback | None = None
+    ) -> JsonValue:
         self.requests.append(request)
         return {
             "text": "done",
