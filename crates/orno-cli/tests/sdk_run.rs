@@ -2422,7 +2422,9 @@ fn cancel_grace_retains_a_nested_refusal_during_event_backpressure() {
     let leaf = ended.position("leaf failure", is_cutoff_leaf_failure);
     let run = ended.position("run finish", |frame| frame["type"] == "run_finished");
     assert!(leaf < root && root < run, "{leaf}, {root}, {run}");
-    assert_eq!(ended.timeline.last().expect("finished frame")["ok"], true);
+    let finished = ended.timeline.last().expect("finished frame");
+    assert_eq!(finished["type"], "finished");
+    assert_eq!(finished["ok"], true);
 }
 
 fn assert_cancel_grace_with_paused_stdout(terminal: &Value, ok: bool, block_before_terminal: bool) {
