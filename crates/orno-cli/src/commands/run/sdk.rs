@@ -1656,28 +1656,46 @@ impl StdoutFrame {
         &self,
         stdout: &mut impl Write,
         run_deadline: &OnceLock<Instant>,
+        wait: impl FnMut(Duration),
+    ) -> io::Result<bool> {
+        self.write_with_clock(stdout, run_deadline, wait, Instant::now)
+    }
+
+    fn write_with_clock(
+        &self,
+        stdout: &mut impl Write,
+        run_deadline: &OnceLock<Instant>,
         mut wait: impl FnMut(Duration),
+        now: impl Fn() -> Instant,
     ) -> io::Result<bool> {
         let bytes = &self.line;
         let mut offset = 0;
         let mut waited = false;
+        let expired = || {
+            run_deadline
+                .get()
+                .is_some_and(|deadline| now() >= *deadline)
+        };
         while offset < bytes.len() {
+            let starting_callback = offset == 0 && matches!(self.gate, FrameGate::Callback { .. });
             let write = || {
-                // Give closing frames one immediate attempt even on normal wall-clock expiry.
-                if (waited || offset > 0)
-                    && run_deadline
-                        .get()
-                        .is_some_and(|deadline| Instant::now() >= *deadline)
-                {
-                    return Err(stdout_timeout());
+                // This check runs under the hub lock for a callback's first byte.
+                if expired() {
+                    if starting_callback {
+                        return Ok(0);
+                    }
+                    if waited || offset > 0 {
+                        return Err(stdout_timeout());
+                    }
                 }
                 stdout.write(&bytes[offset..])
             };
             match self.write_step(offset, write)? {
                 None => return Ok(false),
+                Some(0) if starting_callback && expired() => return Ok(false),
                 // A Windows byte pipe can report a successful write of zero bytes when full.
                 Some(0) => {
-                    let now = Instant::now();
+                    let now = now();
                     let mut retry_at = now + STDOUT_RETRY_INTERVAL;
                     if let Some(deadline) = run_deadline.get() {
                         retry_at = retry_at.min(*deadline);
@@ -1836,6 +1854,93 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             panic!("SDK writes must reach stdout without a buffered flush")
         }
+    }
+
+    #[tokio::test]
+    async fn pending_callback_cannot_start_at_the_run_deadline() {
+        let (hub, mut calls) = CallbackHub::new();
+        let handler = lookup(&hub);
+        let bash_env = BashEnv::default();
+        let (call, _invoke) = queued_call(&handler, &bash_env, &mut calls).await;
+        let id = call.id;
+        let frame = StdoutFrame::json(
+            &callback_frame(&hub, call).expect("pending callback"),
+            FrameGate::Callback {
+                id,
+                hub: Arc::clone(&hub),
+            },
+        )
+        .expect("callback frame");
+        let deadline = OnceLock::from(tokio::time::Instant::now());
+        let mut stdout = ControlledStdout {
+            available: usize::MAX,
+            ..ControlledStdout::default()
+        };
+
+        let sent = frame
+            .write_to(&mut stdout, &deadline, |_| panic!("stdout is writable"))
+            .expect("expiry skips the callback without failing stdout");
+        assert!(!sent, "a pending callback must not start after expiry");
+        assert_eq!(stdout.attempts, 0);
+        assert!(stdout.bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn callback_retry_at_the_deadline_preserves_closing_output() {
+        let (hub, mut calls) = CallbackHub::new();
+        let handler = lookup(&hub);
+        let bash_env = BashEnv::default();
+        let (call, _invoke) = queued_call(&handler, &bash_env, &mut calls).await;
+        let id = call.id;
+        let frame = StdoutFrame::json(
+            &callback_frame(&hub, call).expect("pending callback"),
+            FrameGate::Callback {
+                id,
+                hub: Arc::clone(&hub),
+            },
+        )
+        .expect("callback frame");
+        let before = tokio::time::Instant::now();
+        let limit = before + Duration::from_millis(1);
+        let deadline = OnceLock::from(limit);
+        let waited = std::cell::Cell::new(false);
+        let sampled_retry = std::cell::Cell::new(false);
+        let now = || {
+            if waited.get() && sampled_retry.replace(true) {
+                limit
+            } else {
+                before
+            }
+        };
+        let mut stdout = ControlledStdout::default();
+        let sent = frame
+            .write_with_clock(
+                &mut stdout,
+                &deadline,
+                |_| assert!(!waited.replace(true), "one capacity wait"),
+                now,
+            )
+            .expect("a zero-byte callback must not fail stdout");
+        assert!(!sent);
+        assert!(waited.get() && sampled_retry.get());
+        assert_eq!(stdout.attempts, 2);
+        assert!(stdout.bytes.is_empty());
+
+        stdout.available = usize::MAX;
+        let finished =
+            StdoutFrame::json(&json!({"type": "finished", "ok": false}), FrameGate::None)
+                .expect("finished frame");
+        assert!(
+            finished
+                .write_with_clock(
+                    &mut stdout,
+                    &deadline,
+                    |_| panic!("stdout is writable"),
+                    now
+                )
+                .expect("closing frame drains after the callback is skipped")
+        );
+        assert_eq!(stdout.bytes, finished.line);
     }
 
     #[tokio::test]
@@ -2849,6 +2954,7 @@ mod tests {
         stdout
             .read_line(&mut line)
             .expect("read the large queued reply");
+        assert!(line.ends_with('\n'), "the queued reply is unterminated");
         let reply: Value = serde_json::from_str(&line).expect("the queued frame is intact");
         assert_eq!(reply["type"], "reply");
         assert_eq!(reply["id"], 2);
@@ -2858,17 +2964,40 @@ mod tests {
             payload.len() == SLOW_HOST_REPLY_BYTES && payload.bytes().all(|byte| byte == b'x'),
             "the queued reply changed its payload"
         );
-        for tail in stdout.lines() {
-            let tail = tail.expect("read through subprocess EOF");
-            if let Ok(frame) = serde_json::from_str::<Value>(&tail) {
-                assert_ne!(
-                    frame["type"], "reply",
-                    "unexpected extra reply {}",
-                    frame["id"]
-                );
-            }
+        line.clear();
+        while stdout
+            .read_line(&mut line)
+            .expect("read through subprocess EOF")
+            > 0
+        {
+            let tail = line
+                .strip_suffix('\n')
+                .expect("subprocess output must end with a newline")
+                .trim_end_matches('\r');
+            assert!(
+                matches!(
+                    tail,
+                    "" | "ok"
+                        | "test commands::run::sdk::tests::settle_counts_backpressured_queued_replies_in_the_cancel_grace ... ok"
+                        | "test commands::run::sdk::tests::settle_expires_reply_queued_before_terminal ... ok"
+                ) || slow_stdout_test_summary(tail),
+                "unexpected output after the only reply: {tail}"
+            );
+            line.clear();
         }
         drained_tx.send(()).expect("test awaits full output");
+    }
+
+    fn slow_stdout_test_summary(line: &str) -> bool {
+        line.strip_prefix("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; ")
+            .and_then(|summary| summary.split_once(" filtered out; finished in "))
+            .is_some_and(|(count, duration)| {
+                count.parse::<usize>().is_ok()
+                    && duration
+                        .strip_suffix('s')
+                        .and_then(|duration| duration.parse::<f64>().ok())
+                        .is_some_and(|seconds| seconds.is_finite() && seconds >= 0.0)
+            })
     }
 
     #[test]

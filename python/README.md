@@ -155,22 +155,27 @@ results move in the meantime. Write slow or blocking handlers as `async def`, or
 offload the blocking part with `await asyncio.to_thread(...)`.
 
 Once the worker processes the cancel request (see [Python differences](#python-differences)),
-it stops writing callbacks for that agent call. A callback frame already written
-to the worker's stdout pipe can still reach the SDK and run its handler after
-that point. The worker discards the late result.
+it stops starting callback frames for that agent call. A frame whose first byte
+reached the worker's stdout pipe before the cutoff can finish writing and run
+its handler. The worker discards the late result.
 
 The same cutoff applies to the whole run once the worker handles `finish` or
 `fail`. The SDK sends one of them when the run callback returns or raises. From
 then on the worker writes no new `tool_call` for any agent call. A callback
-whose frame it has not written yet fails with the terminal invocation error
+whose frame has written zero bytes fails with the terminal invocation error
 `the SDK host that serves callback tools disconnected`. So does a callback an
 agent starts during the cancellation wait. The worker gives earlier cancels up
 to 2 seconds from handling the terminal frame, including time spent writing
 queued replies. It then fails any still-pending callbacks it already sent with
 the same error. A reply frame already being written may take longer to reach a
 slow reader. Run teardown can end an agent call before the callback error
-reaches it. A callback frame written before the cutoff can still run its
-handler, and the worker ignores its late result.
+reaches it. A callback frame that started writing before the cutoff can still
+run its handler, and the worker ignores its late result.
+
+The run's wall-clock deadline (`budget.timeout_secs`) also limits callback
+dispatch. At expiry, the worker skips queued callback frames with zero bytes
+written. A frame already in progress can only continue writing before the
+original deadline.
 
 ## Python differences
 

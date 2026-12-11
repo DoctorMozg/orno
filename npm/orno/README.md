@@ -246,22 +246,27 @@ outlives `timeout_secs` gives the model a timeout error. `orno run` cannot
 serve callback tools and refuses such a plan. See
 [Tools › `callback.<name>`](https://github.com/DoctorMozg/orno/blob/master/docs/reference/tools.md#callbackname).
 
-Once the worker processes the cancel request, it stops writing callbacks for
-that agent call. A callback frame already written to the worker's stdout pipe
-can still reach the SDK and run its handler after that point. The worker
-discards the late result.
+Once the worker processes the cancel request, it stops starting callback frames
+for that agent call. A frame whose first byte reached the worker's stdout pipe
+before the cutoff can finish writing and run its handler. The worker discards
+the late result.
 
 The same cutoff applies to the whole run once the worker handles `finish` or
 `fail`. From then on it writes no new `tool_call` for any agent call. A
-callback whose frame it has not written yet fails with the terminal invocation
+callback whose frame has written zero bytes fails with the terminal invocation
 error `the SDK host that serves callback tools disconnected`. So does a
 callback an agent starts during the cancellation wait. The worker gives earlier
 cancels up to 2 seconds from handling the terminal frame, including time spent
 writing queued replies. It then fails any still-pending callbacks it already
 sent with the same error. A reply frame already being written may take longer
 to reach a slow reader. Run teardown can end an agent call before the callback
-error reaches it. A callback frame written before the cutoff can still run its
-handler, and the worker ignores its late result.
+error reaches it. A callback frame that started writing before the cutoff can
+still run its handler, and the worker ignores its late result.
+
+The run's wall-clock deadline (`budget.timeout_secs`) also limits callback
+dispatch. At expiry, the worker skips queued callback frames with zero bytes
+written. A frame already in progress can only continue writing before the
+original deadline.
 
 ## Middleware
 
