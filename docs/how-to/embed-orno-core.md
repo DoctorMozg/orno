@@ -673,6 +673,24 @@ impl McpClient for InProcessRenderer {
 }
 ```
 
+## Embed from Python or npm instead
+
+The [Python](../../python/README.md) and [npm](../../npm/orno/README.md) SDKs run the same agent loop in an `orno sdk-run` worker, driven from a plan and a run callback in your application. Most of what this guide builds by hand has an SDK equivalent:
+
+| In this guide                                                   | In the Python and npm SDKs                                                                 |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `AgentRequest.history` and `AgentRun.transcript`                | The `history` agent call option and `transcript` on the result (`ChatMessage`)             |
+| Images (`ImagePart`)                                            | `images` on a `ChatMessage` (`ImagePart`)                                                  |
+| `prompt_cache` in `ResolvedMiddleware`                          | `prompt_cache` in the plan's or an agent's `middleware`                                    |
+| `AgentRequest.effort`                                           | `effort` on an agent                                                                       |
+| Recovery policies (`max_parse_retries`, `on_tool_denied`, `on_unknown_tool`, `max_output_corrections`, `on_iteration_limit`, `on_history_overflow`) | The same keys in an agent's `policy`                 |
+| Your own `ToolHandler`                                          | Callback tools: `callback_tools` in the plan, served by your functions                     |
+| An `EventSink`                                                  | `on_event` (Python) or `onEvent` (npm)                                                     |
+| Raw blocks (`RawBlock`)                                         | `raw` on assistant and tool_calls messages, typed `RawBlock`                               |
+| [Cancel and resume](#cancel-and-resume) with `cancel_pair`      | Per-call cancel: cancel the asyncio task awaiting the call (Python), or pass `signal` to the agent call (npm) |
+
+A custom `LlmTransport` and your own `McpClient` are Rust only. The SDK worker uses its built-in transport, so pick providers and endpoints with each agent's `provider`, `model` and `base_url`. For your own tools, use callback tools, and declare MCP servers under the plan's `mcp_servers` for the worker to start.
+
 ## See also
 
 - [Add an MCP server](add-mcp-server.md): effects, credentials and failure modes, from the pipeline side.

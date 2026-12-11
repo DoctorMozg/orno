@@ -105,7 +105,7 @@ jq -c 'select(.event.node_id == "review#2") | .event' events.ndjson
 | `tool_denied`              | A tool hit a terminal denial, such as a path outside `roots` or a tool missing from `allowed_tools`. | `tool_name`, `reason_code` and `reason`.                               |
 | `output_schema_violation`  | The agent never produced an answer matching `output_schema`.          | `errors` lists the last attempt's violations. Loosen the schema or sharpen the prompt. |
 | `timed_out`                | The call's `timeout_secs` elapsed.                                    | `limit_secs`. For a command, `stderr_tail` shows its last words.                      |
-| `cancelled`                | The call was in flight when the run ended and was aborted.            | Look at the other failure: this one is a victim.                                      |
+| `cancelled`                | The call was aborted: it was in flight when the run ended, or the SDK host cancelled that one agent call (a per-call cancel). | `reason`. `cancelled by the embedder` means your SDK code cancelled it. Otherwise look at the other failure: this one is a victim. |
 
 Effect and domain denials are not call failures. The model gets a `denied: ...` result and the loop goes on. Find them with `tool_denied` events.
 

@@ -101,6 +101,38 @@ still pending in a callback rejects with an error named `AbortError`; its
 error. Don't swallow it. See the `cancelled` row of
 [`NodeFailure`](https://github.com/DoctorMozg/orno/blob/master/docs/reference/events.md#nodefailure) for the worker's side.
 
+To cancel one agent call and keep the run going, pass a `signal` in the call's
+options (`SdkAgentCallOptions`):
+
+```ts
+import { OrnoError } from "@doctormozg/orno";
+
+const review = await ctx.agent
+  .reviewer("Review the diff.", { signal: AbortSignal.timeout(60_000) })
+  .catch((error: unknown) => {
+    if (error instanceof OrnoError && error.kind === "cancelled") return null;
+    throw error;
+  });
+```
+
+Aborting the signal sends the worker a `cancel` for that call. The call
+rejects with an `OrnoError` of kind `cancelled` whose `details.node_id` names
+the call (`reviewer#1`), and its `node_finished` event fails with reason
+`cancelled by the embedder`. This is not the run-level `AbortError`: the run
+and its other calls go on. Only agent calls take a `signal`.
+
+- An already-aborted signal rejects at once with kind `cancelled` and no
+  `node_id`. The call is never sent, even to an older worker.
+- A live signal on a worker without the `cancel` capability rejects with kind
+  `protocol`, and `details.worker_version` names the worker (see the
+  [error reference](https://github.com/DoctorMozg/orno/blob/master/docs/reference/errors.md#sdk-protocol)).
+- A cancelled call still counts toward `max_agent_calls` and keeps the tokens
+  it spent.
+- You can return from the run callback right after catching the rejection.
+  Cancelled calls get up to 2 seconds to settle, so the event shows
+  `cancelled by the embedder`. A call still running after that is ended
+  by run teardown, with the teardown reason.
+
 `timeoutSecs` is a backstop against a hung worker. It defaults to the plan's
 `budget.timeout_secs` plus 60 seconds, since the worker enforces the budget
 itself after MCP setup. When it expires the SDK throws an `OrnoError` with kind
@@ -167,6 +199,11 @@ the SDK reports the error with its stack through `console.error`. A call that
 outlives `timeout_secs` gives the model a timeout error. `orno run` cannot
 serve callback tools and refuses such a plan. See
 [Tools › `callback.<name>`](https://github.com/DoctorMozg/orno/blob/master/docs/reference/tools.md#callbackname).
+
+When you cancel an agent call with its `signal`, the worker sends no new
+callback for that call once it has read the cancel. A callback it had already
+queued for sending before then may still arrive and run, and its result is
+ignored.
 
 ## Middleware
 

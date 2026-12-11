@@ -213,6 +213,22 @@ The run timer starts when the SDK sends `start`, so the message states the total
 
 The Python and npm SDKs raise an `OrnoError` with kind `protocol` and `details` `{ "kind": "protocol" }` when the worker breaks the SDK protocol: the run ends without a `run_finished` event, or `run_finished` carries no valid `usage` on a run that did not fail (a failed run keeps its own failure kind). See `_run.py` in `python/src/orno` and `index.ts` in `npm/orno/src`.
 
+The same kind reports a worker too old for a feature you asked for:
+
+```
+Orno worker 2.3.0 does not support per-call cancel; upgrade orno to match the SDK
+```
+
+The worker's `ready` frame lists its `capabilities`, and a worker that sends no list has none. An SDK checks the list only when you opt into a feature explicitly. Today that is the npm per-call `signal` on an agent call, which needs `cancel`. Streamed text deltas and loop hooks will check `deltas` and `hooks` the same way once the SDKs offer them. The error's `details`:
+
+| Field            | Meaning                                                    |
+| ---------------- | ---------------------------------------------------------- |
+| `kind`           | Always `protocol`.                                         |
+| `capability`     | The capability the worker lacks, such as `cancel`.         |
+| `worker_version` | The worker's version from its `ready` frame.               |
+
+An npm signal that is already aborted when the call starts is never checked: the call rejects with kind `cancelled` and is never sent, even to an old worker. Python per-call cancel is implicit (cancelling the asyncio task), so it never raises this error. Against a worker without `cancel`, the caller still gets `asyncio.CancelledError`, the worker runs the call to completion and its reply is dropped, and the SDK logs one warning per run on the `orno._run` logger naming the worker version.
+
 ## See also
 
 - [Events](events.md): `NodeFailure`, `RunFailure` and `LlmFailure` mirror this surface on the wire.
