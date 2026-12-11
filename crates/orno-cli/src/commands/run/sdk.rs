@@ -552,8 +552,10 @@ impl InFlight {
         *self.reply_window.lock() = ReplyPhase::Grace(deadline);
         let drained = timeout_at(deadline, self.drain_replies(replies)).await;
         self.reply_window.retire_grace();
-        if let Ok(drained) = drained {
-            drained?;
+        let drained = drained.unwrap_or(Ok(()));
+        if drained.is_err() {
+            // Preserve accepted failures without enrolling work on a failed writer.
+            cutoff.seal_admission();
         }
         if !self.cancelled.is_empty() {
             tracing::warn!(
@@ -565,7 +567,7 @@ impl InFlight {
         session.callbacks.finish_dispatch();
         // Issued refusals keep publication open, up to the run's absolute deadline.
         let _ = timeout_at(publication_deadline.unwrap_or(deadline), cutoff.release()).await;
-        Ok(())
+        drained
     }
 
     async fn drain_replies(
@@ -1548,6 +1550,62 @@ mod tests {
             .downcast_ref::<io::Error>()
             .unwrap_or_else(|| panic!("expected the closed-hub failure, got `{source}`"));
         assert_eq!(io.kind(), io::ErrorKind::BrokenPipe, "{source}");
+    }
+
+    #[tokio::test]
+    async fn failed_reply_drain_waits_only_for_accepted_publication() {
+        let (hub, mut calls) = CallbackHub::new();
+        let handler = lookup(&hub);
+        let bash_env = BashEnv::default();
+        let (sent, waiting) = queued_call(&handler, &bash_env, &mut calls).await;
+        hub.mark_sent(sent.id);
+        let (mut session, _frames) = session(&hub, calls);
+        let (_replies, mut replies) = mpsc::unbounded_channel();
+        let (flush, flushed) = oneshot::channel();
+        let mut in_flight = InFlight::default();
+        drop(in_flight.writing.replace(super::BridgeWrite {
+            reply_id: None,
+            flushed,
+        }));
+        let mut settle = std::pin::pin!(in_flight.settle(&mut session, &mut replies));
+        assert!(
+            settle
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+
+        let accepted = handler
+            .invoke(invocation(&bash_env), json!({"q": "accepted"}))
+            .await;
+        assert_run_ended(&accepted);
+        flush
+            .send(Err(io::Error::other("stdout failed")))
+            .expect("reply flush waiter");
+        assert!(
+            settle
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+
+        let sent = tokio::time::timeout(STEP_BOUND, waiting)
+            .await
+            .expect("sent callback is refused during settlement");
+        let late = handler
+            .invoke(invocation(&bash_env), json!({"q": "late"}))
+            .await;
+        assert_run_ended(&sent);
+        assert_run_ended(&late);
+        drop(accepted);
+        let result = settle
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        assert!(
+            matches!(&result, Poll::Ready(Err(ScriptError::Engine(message)))
+                if message == "writing an SDK run response"),
+            "{result:?}"
+        );
     }
 
     /// Ends the bridge with `terminal` while call 1 is cancelled and its reply is held, and
