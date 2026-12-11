@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, BufRead, Write};
-use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -13,13 +12,14 @@ use orno_core::error::ScriptError;
 use orno_core::events::redactor::{RedactionSnapshot, valid_output_schema};
 use orno_core::events::{CallMetadata, DeltaRedactor, NodeFailure, Redactor, StreamingSink};
 use orno_core::execution::{RunnerConfig, ScriptRunOutcome, new_run_id};
-use orno_core::llm::{StreamDelta, StreamObserver};
+use orno_core::llm::{OrnoChatMessage, StreamDelta, StreamObserver};
 use orno_core::middleware::privacy::Boundary;
 use orno_core::node::CallControls;
 use orno_core::script::{CallRequest, ExternalReply, HostCall, HostKind, ScriptEvent, ScriptRun};
 use orno_core::tool::{CallbackCall, CallbackHub, CallbackReply};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::ser::Formatter;
 use serde_json::{Number, Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -496,7 +496,6 @@ impl PendingCall {
         let boundary = if reply.ok {
             match self.kind {
                 HostKind::Agent => Boundary::Structured {
-                    // Core validates each transcript message with its own policy.
                     protected: &["/usage", "/finish_reason", "/transcript"],
                     is_valid: &valid_agent,
                 },
@@ -515,8 +514,97 @@ impl PendingCall {
                 },
             }
         };
-        snapshot.protect_json(&mut reply.value, boundary)
+        let transcript = if reply.ok && matches!(self.kind, HostKind::Agent) {
+            take_array_contents(&mut reply.value, "transcript")
+        } else {
+            None
+        };
+        if !snapshot.protect_json(&mut reply.value, boundary) {
+            return false;
+        }
+        if let Some(mut messages) = transcript {
+            for message in &mut messages {
+                if !protect_transcript_message(snapshot, message) {
+                    return false;
+                }
+            }
+            reply.value["transcript"] = Value::Array(messages);
+        }
+        true
     }
+}
+
+fn take_array_contents(value: &mut Value, field: &str) -> Option<Vec<Value>> {
+    value
+        .get_mut(field)
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+}
+
+/// Core has already applied PII rules. Recheck only secrets registered before admission.
+fn protect_transcript_message(snapshot: &RedactionSnapshot<'_>, message: &mut Value) -> bool {
+    let reasoning = take_array_contents(message, "reasoning");
+    let keep_reasoning_key = reasoning.is_none()
+        || snapshot.protect_json(
+            &mut Value::String("reasoning".to_string()),
+            Boundary::Identity,
+        );
+    let mut protected = vec!["/call_id".to_string()];
+    if reasoning.is_some() {
+        if keep_reasoning_key {
+            protected.push("/reasoning".to_string());
+        } else {
+            message
+                .as_object_mut()
+                .expect("chat message object")
+                .remove("reasoning");
+        }
+    }
+    if let Some(calls) = message.get("calls").and_then(Value::as_array) {
+        for index in 0..calls.len() {
+            protected.push(format!("/calls/{index}/call_id"));
+            protected.push(format!("/calls/{index}/fn_name"));
+        }
+    }
+    let protected = protected.iter().map(String::as_str).collect::<Vec<_>>();
+    let boundary = Boundary::Structured {
+        protected: &protected,
+        is_valid: &|clean| OrnoChatMessage::deserialize(clean).is_ok(),
+    };
+    if !snapshot.protect_json(message, boundary) {
+        return false;
+    }
+    if !keep_reasoning_key {
+        return OrnoChatMessage::deserialize(&*message).is_ok();
+    }
+    if let Some(parts) = reasoning {
+        let total = parts.len();
+        let kept = keep_safe_reasoning(snapshot, parts);
+        let edited = kept.len() != total;
+        if edited && kept.is_empty() {
+            message
+                .as_object_mut()
+                .expect("chat message object")
+                .remove("reasoning");
+        } else {
+            message["reasoning"] = Value::Array(kept);
+        }
+        return !edited || OrnoChatMessage::deserialize(&*message).is_ok();
+    }
+    true
+}
+
+fn keep_safe_reasoning(snapshot: &RedactionSnapshot<'_>, parts: Vec<Value>) -> Vec<Value> {
+    let mut kept = Vec::with_capacity(parts.len());
+    for mut part in parts {
+        if snapshot.protect_json(&mut part, Boundary::Identity) {
+            kept.push(part);
+        } else if matches!(part["type"].as_str(), Some("text" | "signature")) {
+            // Changing signed thinking invalidates the provider signature.
+            return Vec::new();
+        }
+    }
+    kept
 }
 
 struct SdkDeltas {
@@ -535,20 +623,17 @@ impl SdkDeltas {
         if !snapshot.protect_json(&mut node_id, Boundary::Identity) {
             return Ok(false);
         }
-        let mut prefix = format!(r#"{{"id":{},"kind":"text","node_id":"#, self.id).into_bytes();
-        let start = prefix.len();
-        serde_json::to_writer(&mut prefix, &node_id).context("encoding SDK node ID")?;
-        let node_id_bytes = start..prefix.len();
-        prefix.extend_from_slice(br#","text":"#);
-        admit_payload(
+        admit_frame(
             &self.out,
             snapshot,
-            FrameParts {
-                prefix,
-                suffix: b",\"type\":\"delta\"}\n",
-                identity: Some(node_id_bytes),
+            &DeltaFrame {
+                id: self.id,
+                kind: "text",
+                node_id: &self.node_id,
+                text,
+                frame_type: "delta",
             },
-            text,
+            &["id", "kind", "text", "node_id", "type", "delta"],
         )
     }
 
@@ -702,72 +787,176 @@ fn send(out: &SdkOut, message: &Value) -> Result<()> {
     Ok(())
 }
 
+#[derive(Serialize)]
+struct ReplyFrame<'a> {
+    id: u32,
+    ok: bool,
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+    value: &'a Value,
+}
+
+#[derive(Serialize)]
+struct DeltaFrame<'a> {
+    id: u32,
+    kind: &'static str,
+    node_id: &'a str,
+    text: &'a str,
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+}
+
 fn admit_reply(
     out: &SdkOut,
     snapshot: &RedactionSnapshot<'_>,
     reply: &ExternalReply,
 ) -> Result<bool> {
-    let prefix = format!(
-        r#"{{"id":{},"ok":{},"type":"reply","value":"#,
-        reply.id, reply.ok
-    );
-    admit_payload(
+    admit_frame(
         out,
         snapshot,
-        FrameParts {
-            prefix: prefix.into_bytes(),
-            suffix: b"}\n",
-            identity: None,
+        &ReplyFrame {
+            id: reply.id,
+            ok: reply.ok,
+            frame_type: "reply",
+            value: &reply.value,
         },
-        &reply.value,
+        &["id", "ok", "type", "reply", "value"],
     )
 }
 
-struct FrameParts {
-    prefix: Vec<u8>,
-    suffix: &'static [u8],
-    identity: Option<Range<usize>>,
-}
-
 /// Screen the actual NDJSON line while registration is ordered behind its admission.
-fn admit_payload(
+fn admit_frame(
     out: &SdkOut,
     snapshot: &RedactionSnapshot<'_>,
-    FrameParts {
-        prefix: mut line,
-        suffix,
-        identity,
-    }: FrameParts,
-    payload: &(impl Serialize + ?Sized),
+    frame: &impl Serialize,
+    fixed_metadata: &[&str],
 ) -> Result<bool> {
-    let start = line.len();
-    serde_json::to_writer(&mut line, payload).context("encoding SDK payload")?;
-    let collides = |line: &[u8], end| {
-        snapshot.has_wire_match(line, start..end)
-            || identity
-                .as_ref()
-                .is_some_and(|bytes| snapshot.has_wire_match(line, bytes.clone()))
-    };
-    let end = line.len();
-    line.extend_from_slice(suffix);
-    if collides(&line, end) {
-        let encoded = std::str::from_utf8(&line[start..end]).expect("JSON is UTF-8");
-        if !encoded.contains("***") {
-            return Ok(false);
-        }
-        // Asterisks occur only inside JSON strings. Escaping the marker leaves its value intact.
-        let escaped = encoded.replace("***", r"\u002a\u002a\u002a");
-        line.truncate(start);
-        line.extend_from_slice(escaped.as_bytes());
-        let end = line.len();
-        line.extend_from_slice(suffix);
-        if collides(&line, end) {
-            return Ok(false);
+    let mut line = serde_json::to_vec(frame).context("encoding SDK frame")?;
+    line.push(b'\n');
+    if admit_wire_line(out, snapshot, &mut line) {
+        return Ok(true);
+    }
+
+    // Fixed ASCII metadata appears verbatim in the canonical JSON.
+    if fixed_metadata.iter().any(|value| {
+        !snapshot.protect_json(&mut Value::String((*value).to_string()), Boundary::Identity)
+    }) {
+        return Ok(false);
+    }
+    if admit_marker_encodings(out, snapshot, &line) {
+        return Ok(true);
+    }
+
+    // Escape string keys and values to break collisions in wire metadata and its delimiters.
+    for upper in [false, true] {
+        line.clear();
+        frame
+            .serialize(&mut serde_json::Serializer::with_formatter(
+                &mut line,
+                MetadataEscapes { upper },
+            ))
+            .context("encoding alternate SDK frame")?;
+        line.push(b'\n');
+        if admit_wire_line(out, snapshot, &mut line) || admit_marker_encodings(out, snapshot, &line)
+        {
+            return Ok(true);
         }
     }
+    Ok(false)
+}
+
+fn admit_wire_line(out: &SdkOut, snapshot: &RedactionSnapshot<'_>, line: &mut Vec<u8>) -> bool {
+    if snapshot.has_wire_match(line, 0..line.len()) {
+        return false;
+    }
     line.pop(); // SdkOut supplies the newline checked above.
-    out.enqueue(line);
-    Ok(true)
+    out.enqueue(std::mem::take(line));
+    true
+}
+
+fn admit_marker_encodings(out: &SdkOut, snapshot: &RedactionSnapshot<'_>, line: &[u8]) -> bool {
+    let encoded = std::str::from_utf8(line).expect("JSON is UTF-8");
+    let Some((prefix, remainder)) = encoded.split_once("***") else {
+        return false;
+    };
+    if snapshot.has_wire_match(prefix.as_bytes(), 0..prefix.len()) {
+        return false;
+    }
+    // Asterisks only occur inside JSON strings. Each marker scalar has three spellings.
+    let stars = ["*", r"\u002a", r"\u002A"];
+    let spellings: [String; 27] = std::array::from_fn(|variant| {
+        [
+            stars[variant / 9],
+            stars[variant / 3 % 3],
+            stars[variant % 3],
+        ]
+        .concat()
+    });
+    if let Some(mut alternate) =
+        independent_marker_spelling(snapshot, prefix, remainder, &spellings)
+        && admit_wire_line(out, snapshot, &mut alternate)
+    {
+        return true;
+    }
+    // A later match can invalidate an earlier greedy choice. Try uniform spellings as a fallback.
+    for spelling in &spellings[1..] {
+        let mut alternate = encoded.replace("***", spelling).into_bytes();
+        if admit_wire_line(out, snapshot, &mut alternate) {
+            return true;
+        }
+    }
+    false
+}
+
+fn independent_marker_spelling(
+    snapshot: &RedactionSnapshot<'_>,
+    prefix: &str,
+    remainder: &str,
+    spellings: &[String],
+) -> Option<Vec<u8>> {
+    let mut candidate = Vec::with_capacity(prefix.len() + 3 + remainder.len());
+    candidate.extend_from_slice(prefix.as_bytes());
+    for suffix in remainder.split("***") {
+        let start = candidate.len();
+        let accepted = spellings.iter().any(|spelling| {
+            candidate.truncate(start);
+            candidate.extend_from_slice(spelling.as_bytes());
+            candidate.extend_from_slice(suffix.as_bytes());
+            !snapshot.has_wire_match(&candidate, start..candidate.len())
+        });
+        if !accepted {
+            return None;
+        }
+    }
+    Some(candidate)
+}
+
+struct MetadataEscapes {
+    upper: bool,
+}
+
+impl Formatter for MetadataEscapes {
+    fn write_string_fragment<W: Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        fragment: &str,
+    ) -> io::Result<()> {
+        // Serde keeps existing escapes separate. Preserve stars for the marker spelling search.
+        for ch in fragment.chars() {
+            if ch == '*' {
+                writer.write_all(b"*")?;
+            } else {
+                for unit in ch.encode_utf16(&mut [0; 2]) {
+                    if self.upper {
+                        write!(writer, r"\u{unit:04X}")?;
+                    } else {
+                        write!(writer, r"\u{unit:04x}")?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn event_sink(out: SdkOut) -> StreamingSink {
@@ -981,12 +1170,69 @@ mod tests {
     async fn sdk_reply_rechecks_protected_fields_after_settlement() {
         let late_token = "tok-ABC123";
         let settled = json!({"text": "safe", "state": {}, "finish_reason": late_token});
-        let reply = reply_after_registration(settled, None, late_token).await;
+        let reply = reply_after_registration(settled, None, &[late_token]).await;
         assert_eq!(reply["id"], 41);
         assert_eq!(reply["ok"], false);
         assert_eq!(reply["value"]["kind"], "privacy_blocked");
         assert!(reply["value"]["message"].is_string());
         assert_eq!(reply["value"]["node_id"], "helper#1");
+    }
+
+    #[tokio::test]
+    async fn sdk_reply_redacts_editable_transcript_content_after_settlement() {
+        let late_token = "tok-ABC123";
+        let settled = json!({
+            "text": "safe", "state": {},
+            "transcript": [{"role": "user", "content": format!("Use {late_token}")}],
+        });
+        let reply = reply_after_registration(settled, None, &[late_token]).await;
+        assert_eq!(reply["id"], 41);
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["value"]["text"], "safe");
+        assert_eq!(
+            reply["value"]["transcript"],
+            json!([{"role": "user", "content": "Use ***"}])
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_reply_rejects_a_late_secret_in_transcript_identity() {
+        let late_token = "tok-ABC123";
+        let settled = json!({
+            "text": "safe", "state": {},
+            "transcript": [
+                {"role": "tool_calls",
+                    "calls": [{"call_id": late_token, "fn_name": "Read", "fn_arguments": {}}]},
+                {"role": "tool_result", "call_id": late_token, "content": "safe"},
+            ],
+        });
+        let reply = reply_after_registration(settled, None, &[late_token]).await;
+        assert_eq!(reply["id"], 41);
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["value"]["kind"], "privacy_blocked");
+        assert_eq!(reply["value"]["node_id"], "helper#1");
+    }
+
+    #[tokio::test]
+    async fn sdk_reply_drops_signed_reasoning_with_late_secret() {
+        let late_token = "tok-ABC123";
+        let call = json!({"call_id": "call-17", "fn_name": "Read", "fn_arguments": {}});
+        let safe_turn = json!({
+            "role": "tool_calls", "calls": [call],
+            "reasoning": [{"type": "text", "text": "clean reasoning"},
+                {"type": "signature", "signature": "clean signature"}],
+        });
+        let mut unsafe_turn = safe_turn.clone();
+        unsafe_turn["reasoning"][0]["text"] = json!(late_token);
+        let settled = json!({
+            "text": "safe", "state": {}, "transcript": [safe_turn, unsafe_turn],
+        });
+        let reply = reply_after_registration(settled, None, &[late_token]).await;
+        assert_eq!(reply["ok"], true);
+        assert_eq!(
+            reply["value"]["transcript"],
+            json!([safe_turn, {"role": "tool_calls", "calls": [call]}])
+        );
     }
 
     #[tokio::test]
@@ -999,7 +1245,7 @@ mod tests {
         });
         let settled = json!({"text": "safe", "state": {}, "json": {"answer": late_token}});
         assert!(super::valid_output_schema(&schema, &settled["json"]));
-        let reply = reply_after_registration(settled, Some(schema), late_token).await;
+        let reply = reply_after_registration(settled, Some(schema), &[late_token]).await;
         assert_eq!(reply["ok"], false);
         assert_eq!(reply["value"]["kind"], "privacy_blocked");
     }
@@ -1009,15 +1255,28 @@ mod tests {
         let late_token = "tok-ABC123";
         let settled = json!({"text": late_token, "state": {}});
         let reply =
-            reply_after_registration(settled, Some(serde_json::Value::Null), late_token).await;
+            reply_after_registration(settled, Some(serde_json::Value::Null), &[late_token]).await;
         assert_eq!(reply["ok"], true);
         assert_eq!(reply["value"], json!({"text": "***", "state": {}}));
+    }
+
+    #[tokio::test]
+    async fn sdk_reply_repairs_marker_collisions_with_different_escapes_in_one_frame() {
+        let canaries = [r#"*"}"#, r#"*"]"#, r#"\u002A"}"#, r#"\u002a"]"#];
+        let settled = json!({
+            "text": "safe", "state": {},
+            "json": {"left": {"part": "***"}, "right": ["***"]},
+        });
+        let reply = reply_after_registration(settled.clone(), None, &canaries).await;
+        assert_eq!(reply["id"], 41);
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["value"], settled);
     }
 
     async fn reply_after_registration(
         mut settled: serde_json::Value,
         schema: Option<serde_json::Value>,
-        late_token: &str,
+        late_tokens: &[&str],
     ) -> serde_json::Value {
         use orno_core::middleware::{ResolvedMiddleware, privacy::Boundary};
 
@@ -1057,7 +1316,9 @@ mod tests {
         };
         assert!(redactor.protect_json(&mut settled, &ResolvedMiddleware::default(), boundary));
         call.resolve(&settled);
-        redactor.register(late_token);
+        for token in late_tokens {
+            redactor.register(token);
+        }
 
         let poll = std::future::poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx))).await;
         assert!(poll.is_pending(), "{poll:?}");
@@ -1073,7 +1334,7 @@ mod tests {
         let bytes = captured.0.lock().unwrap();
         let wire = std::str::from_utf8(&bytes).unwrap();
         assert!(
-            !wire.contains(late_token),
+            !late_tokens.iter().any(|token| wire.contains(token)),
             "stale protected field reached stdout"
         );
         let reply: serde_json::Value = serde_json::from_str(wire).expect("single reply");
@@ -1141,7 +1402,7 @@ mod tests {
     fn sdk_delta_admission_rechecks_the_node_id_after_registration() {
         use orno_core::llm::{StreamDelta, StreamObserver};
 
-        for late_token in ["helper#1", "helper#1\""] {
+        for (late_token, wire_only) in [("helper#1", false), ("helper#1\"", true)] {
             let captured = CapturedFrames::default();
             let out = SdkOut::new(captured.clone(), 4096).expect("start writer");
             let redactor = Arc::new(Redactor::default());
@@ -1175,14 +1436,30 @@ mod tests {
                 )
                 .expect("reply");
             let frames = drain_captured_frames(&out, &captured);
-            assert_eq!(frames.len(), 2);
             assert_eq!(frames[0]["type"], "delta");
             assert_eq!(frames[0]["text"], "first safe chunk");
             assert_eq!(frames[0]["node_id"], "helper#1");
-            assert_eq!(frames[1]["type"], "reply");
-            assert_eq!(frames[1]["ok"], false);
-            assert_eq!(frames[1]["value"]["kind"], "privacy_blocked");
-            assert!(frames[1]["value"].get("node_id").is_none());
+            let reply = frames.last().unwrap();
+            assert_eq!(reply["type"], "reply");
+            if wire_only {
+                assert_eq!(reply["ok"], true);
+                let mut joined = String::new();
+                for delta in &frames[1..frames.len() - 1] {
+                    assert_eq!(delta["type"], "delta");
+                    assert_eq!(delta["node_id"], "helper#1");
+                    joined.push_str(delta["text"].as_str().unwrap());
+                }
+                assert_eq!(joined, "another safe chunk ".repeat(4));
+            } else {
+                assert_eq!(frames.len(), 2);
+                assert_eq!(reply["ok"], false);
+                assert_eq!(reply["value"]["kind"], "privacy_blocked");
+                assert!(reply["value"].get("node_id").is_none());
+            }
+            let bytes = captured.0.lock().unwrap();
+            let mut lines = std::str::from_utf8(&bytes).unwrap().lines();
+            assert!(lines.next().unwrap().contains(late_token));
+            assert!(lines.all(|line| !line.contains(late_token)));
         }
     }
 

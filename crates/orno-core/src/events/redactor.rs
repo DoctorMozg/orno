@@ -917,7 +917,9 @@ impl DeltaStream {
             || self
                 .original
                 .possible_missing_crossing(patterns, self.generation)
-            || !self.emitted.covers(limit)
+            || self
+                .emitted
+                .possible_missing_match(patterns, self.generation)
             || patterns.has_match(self.emitted.suffix(limit))
         {
             return false;
@@ -1031,6 +1033,29 @@ impl StreamHistory {
                     || escaped
                         .as_ref()
                         .is_some_and(|text| pattern.value.contains(text.contents())))
+        })
+    }
+
+    fn possible_missing_match(&self, patterns: &Patterns, generation: usize) -> bool {
+        let width = patterns.max_secret_len;
+        if self.covers(width) {
+            return false;
+        }
+        let Some(&first) = self.text.as_bytes().first() else {
+            return true;
+        };
+        let first_escaped = if first < b' ' || matches!(first, b'"' | b'\\') {
+            b'\\'
+        } else {
+            first
+        };
+        // Account for the UTF-8 floor on the window and JSON's widest escape per source byte.
+        let gap = (width - self.text.len()).saturating_add(3);
+        patterns.values.iter().any(|pattern| {
+            pattern.generation > generation
+                && (pattern.value.len() <= gap.saturating_mul(6)
+                    || pattern.value.as_bytes().contains(&first)
+                    || pattern.value.as_bytes().contains(&first_escaped))
         })
     }
 
@@ -1368,6 +1393,35 @@ mod tests {
         assert_eq!(stream.push(&prefix), prefix);
         redactor.register(&(key_head + "tail"));
         assert!(stream.push("tail").is_empty());
+        assert!(stream.finish().is_empty());
+    }
+
+    #[test]
+    fn registration_can_rule_out_a_match_in_a_short_gap_in_emitted_history() {
+        let redactor = Arc::new(Redactor::default());
+        let mut stream = DeltaRedactor::new(Arc::clone(&redactor));
+        let prefix = "~".repeat(MIN_STREAM_HISTORY_BYTES + 1);
+        assert_eq!(stream.push(&prefix), prefix);
+
+        redactor.register(&format!("{}ZZ", "!".repeat(1365)));
+        assert_eq!(redactor.max_secret_len(), MIN_STREAM_HISTORY_BYTES + 1);
+        let mut tail = stream.push("clean tail");
+        tail.push_str(&stream.finish());
+        assert_eq!(tail, "clean tail");
+    }
+
+    #[test]
+    fn registration_blocks_when_a_pattern_matches_across_the_escaped_history_gap() {
+        let redactor = Arc::new(Redactor::default());
+        let mut stream = DeltaRedactor::new(Arc::clone(&redactor));
+        let prefix = format!("$\n{}", "~".repeat(MIN_STREAM_HISTORY_BYTES - 1));
+        assert_eq!(stream.push(&prefix), prefix);
+
+        redactor.register(&format!("{}ZZ", "!".repeat(1365)));
+        redactor.register(&format!(r"$\n{}", "~".repeat(32)));
+        assert_eq!(redactor.max_secret_len(), MIN_STREAM_HISTORY_BYTES + 1);
+        assert_ne!(redactor.redact(&prefix), prefix);
+        assert!(stream.push("clean tail").is_empty());
         assert!(stream.finish().is_empty());
     }
 
