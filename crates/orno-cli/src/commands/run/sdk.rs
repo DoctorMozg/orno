@@ -283,13 +283,14 @@ async fn bridge(
         tokio::select! {
             request = session.incoming.recv() => match request {
                 Some(Ok(Incoming::Call(call))) => {
+                    // SDK clients must use distinct live call IDs because deltas, cancels, and replies share them.
                     let id = call.id;
                     let (call, agent) = call.prepare(&mut seq, reply_tx.clone(), &session.out, redactor)
                         .map_err(|err| protocol_error(&err))?;
                     if let Some(agent) = agent {
                         in_flight.agents.insert(id, agent);
                     }
-                    events.send(ScriptEvent::Call(Box::new(call))).map_err(|_| ScriptError::Cancelled)?;
+                    events.send(ScriptEvent::Call(call)).map_err(|_| ScriptError::Cancelled)?;
                 },
                 Some(Ok(Incoming::Finish { output })) => {
                     in_flight.settle(session, &mut replies).await?;

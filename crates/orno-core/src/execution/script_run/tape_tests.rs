@@ -814,7 +814,7 @@ async fn drive_to_budget_reply_probe(driver: &mut Driver<'_>, vm: &ScriptVm) -> 
             panic!("expected call {id}");
         };
         assert_eq!(call.node_id(), id);
-        assert!(driver.admit(*call).is_none());
+        assert!(driver.admit(call).is_none());
     }
     let Ok(Some(ScriptEvent::Call(probe))) =
         tokio::time::timeout(Duration::from_secs(5), run.next()).await

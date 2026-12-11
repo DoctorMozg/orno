@@ -1,8 +1,11 @@
-//! Canned `LlmTransport` for tests and offline CI — returns a
-//! deterministic response without touching the network.
+//! Canned `LlmTransport` implementations for tests and offline CI.
+//! An optional loopback gate lets a test hold scripted stream completion.
 
 use std::collections::VecDeque;
+use std::io::Read as _;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -50,6 +53,58 @@ impl LlmTransport for DummyTransport {
             ..LlmResponse::default()
         })
     }
+}
+
+/// Loopback address a streamed answer waits on after its first delta.
+const STREAM_GATE_ENV: &str = "ORNO_TEST_SCRIPTED_STREAM_GATE";
+
+/// Bounds the gate's connect and read so a lost test cannot hang the worker.
+const STREAM_GATE_WAIT: Duration = Duration::from_secs(10);
+
+/// Lets a test see a delta while the scripted answer is still open.
+struct StreamGate(TcpStream);
+
+impl StreamGate {
+    /// Connect to the gate named by [`STREAM_GATE_ENV`], when set.
+    async fn from_env() -> Result<Option<Self>, LlmError> {
+        let Ok(raw) = std::env::var(STREAM_GATE_ENV) else {
+            return Ok(None);
+        };
+        let addr: SocketAddr = raw.parse().map_err(|err| {
+            LlmError::ConfigError(format!(
+                "{STREAM_GATE_ENV} `{raw}` is not a socket address: {err}"
+            ))
+        })?;
+        if !addr.ip().is_loopback() {
+            return Err(LlmError::ConfigError(format!(
+                "{STREAM_GATE_ENV} `{addr}` is not a loopback address"
+            )));
+        }
+        let stream = blocking(move || {
+            let stream = TcpStream::connect_timeout(&addr, STREAM_GATE_WAIT)?;
+            stream.set_read_timeout(Some(STREAM_GATE_WAIT))?;
+            Ok(stream)
+        })
+        .await?;
+        tracing::debug!(gate = %addr, "scripted stream connected to its gate");
+        Ok(Some(Self(stream)))
+    }
+
+    /// Wait for the test to write one byte.
+    async fn wait(self) -> Result<(), LlmError> {
+        let mut stream = self.0;
+        blocking(move || stream.read_exact(&mut [0u8; 1])).await
+    }
+}
+
+/// Run blocking socket work off the async executor.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T, LlmError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|err| LlmError::Transport(Box::new(err)))?
+        .map_err(|err| LlmError::Transport(Box::new(err)))
 }
 
 /// A test transport that returns a scripted sequence of `LlmResponse` values.
@@ -121,24 +176,36 @@ impl LlmTransport for ScriptedTransport {
             .ok_or_else(|| LlmError::Rejected("no more scripted responses".to_string()))
     }
 
-    /// Gives integration tests deltas like a streaming provider sends them.
+    /// Gives integration tests deltas like a streaming provider sends them. With
+    /// `ORNO_TEST_SCRIPTED_STREAM_GATE` set, the answer holds after its first delta.
     async fn stream(
         &self,
         req: LlmRequest,
         observer: &dyn StreamObserver,
     ) -> Result<LlmResponse, LlmError> {
         let mut response = self.complete(req).await?;
+        let content = &response.content;
+        let bounds = content
+            .char_indices()
+            .skip(3)
+            .step_by(3)
+            .map(|(at, _)| at)
+            .chain(std::iter::once(content.len()));
         let mut start = 0;
-        for (end, _) in response.content.char_indices().skip(3).step_by(3) {
+        for end in bounds.filter(|&end| end > 0) {
+            // Connect before the first delta, so the test's accept succeeds once it sees it.
+            let gate = if start == 0 {
+                StreamGate::from_env().await?
+            } else {
+                None
+            };
             observer.on_delta(&StreamDelta::Text {
-                text: response.content[start..end].to_owned(),
+                text: content[start..end].to_owned(),
             });
+            if let Some(gate) = gate {
+                gate.wait().await?;
+            }
             start = end;
-        }
-        if start < response.content.len() {
-            observer.on_delta(&StreamDelta::Text {
-                text: response.content[start..].to_owned(),
-            });
         }
         response.raw_blocks.clear();
         Ok(response)
