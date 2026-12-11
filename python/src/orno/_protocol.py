@@ -19,7 +19,6 @@ class CallRequest(CallMetadata):
     kind: HostKind
     name: str
     payload: Mapping[str, object]
-    stream: NotRequired[bool]
 
 
 class StreamDelta(TypedDict):

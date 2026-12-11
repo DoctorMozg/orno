@@ -1,8 +1,10 @@
 import asyncio
+import gc
 import inspect
 import json
 import logging
 import os
+import weakref
 from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, assert_type, cast
@@ -62,6 +64,13 @@ while (frame := read()) is not None:
             if "delta" in step:
                 send({"type": "delta", "id": call_id, "node_id": node,
                       "kind": "text", "text": step["delta"]})
+            elif "deltas" in step:
+                # One write and one flush, so the host reads every delta from one buffer.
+                sys.stdout.write("".join(
+                    json.dumps({"type": "delta", "id": call_id, "node_id": node,
+                                "kind": "text", "text": text}) + "\\n"
+                    for text in step["deltas"]))
+                sys.stdout.flush()
             elif "frame" in step:
                 send(substitute(step["frame"], call_id, second_id))
             elif "wait_call" in step:
@@ -411,6 +420,116 @@ class TestStubDeltas:
 
         assert delta_stub.run(callback) == "again"
         assert [d["text"] for d in received] == ["early"]
+
+    def test_a_handler_raising_cancelled_error_is_logged_and_the_run_continues(
+        self, delta_stub: DeltaStub, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        delta_stub.steps(
+            {"wait_call": True},
+            {"delta": "x"},
+            {"reply": "first done"},
+            {
+                "frame": {
+                    "type": "reply",
+                    "id": "$second",
+                    "ok": True,
+                    "value": {
+                        "text": "second done",
+                        "state": {},
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                    },
+                }
+            },
+        )
+        calls: list[str] = []
+
+        def read_cancelled(delta: "StreamDelta") -> None:
+            calls.append(delta["text"])
+            future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            future.cancel()
+            future.result()
+
+        async def callback(ctx: RunContext) -> str:
+            left, right = await asyncio.gather(
+                ctx.agent["helper"]("First", on_delta=read_cancelled),
+                ctx.agent["helper"]("Second"),
+            )
+            return f"{left.text}, {right.text}"
+
+        with caplog.at_level(logging.WARNING, logger="orno"):
+            assert delta_stub.run(callback) == "first done, second done"
+
+        assert calls == ["x"]
+        warned = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warned) == 1, [r.getMessage() for r in warned]
+        exc_info = warned[0].exc_info
+        assert exc_info is not None
+        assert exc_info[0] is asyncio.CancelledError
+
+    def test_a_call_cancelled_while_its_send_is_pending_gets_no_more_deltas(
+        self, delta_stub: DeltaStub
+    ) -> None:
+        # Two large frames keep stdin backed up, so the first call is still in send()
+        # when its deltas arrive together in one buffer.
+        big = "x" * (1 << 20)
+        probe = delta_stub.workdir / "probe"
+        delta_stub.steps(
+            {"deltas": ["a", "b"]},
+            {"wait_call": True},
+            {"wait_cancel": True},
+            {"wait_file": str(probe)},
+            {"reply": "late"},
+            {
+                "frame": {
+                    "type": "reply",
+                    "id": "$second",
+                    "ok": True,
+                    "value": {
+                        "text": "second done",
+                        "state": {},
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                    },
+                }
+            },
+        )
+        received: list[str] = []
+        outcome: dict[str, bool] = {}
+
+        class CancelOwnCall:
+            def __init__(self) -> None:
+                self.task: asyncio.Task[orno.AgentResult] | None = None
+
+            def __call__(self, delta: "StreamDelta") -> None:
+                received.append(delta["text"])
+                assert self.task is not None
+                self.task.cancel()
+
+        async def start(ctx: RunContext) -> weakref.ref[CancelOwnCall]:
+            handler = CancelOwnCall()
+            handler.task = asyncio.create_task(
+                ctx.agent["helper"](big, on_delta=handler)
+            )
+            try:
+                await handler.task
+            except asyncio.CancelledError:
+                outcome["cancelled"] = True
+            return weakref.ref(handler)
+
+        async def callback(ctx: RunContext) -> str:
+            first = asyncio.create_task(start(ctx))
+            # Yield once so the first call frame is written before the second one.
+            await asyncio.sleep(0)
+            second = asyncio.create_task(ctx.agent["helper"](big))
+            handler_ref = await first
+            gc.collect()
+            # The stub holds the late reply until this probe ran.
+            outcome["collectible_before_late_reply"] = handler_ref() is None
+            probe.touch()
+            return (await second).text
+
+        assert delta_stub.run(callback) == "second done"
+        assert received == ["a"]
+        assert outcome == {"cancelled": True, "collectible_before_late_reply": True}
 
 
 async def _async_handler(_delta: "StreamDelta") -> None:

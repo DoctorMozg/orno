@@ -213,6 +213,21 @@ def _handshake_timeout(elapsed: float) -> OrnoError:
     )
 
 
+class _DeltaSink:
+    """An on_delta handler bound to the task that made the call."""
+
+    def __init__(self, handler: DeltaCallback) -> None:
+        self.handler = handler
+        self._task = asyncio.current_task()
+        # A cancellation the task already handled must not mute this later call.
+        self._baseline = self._task.cancelling() if self._task is not None else 0
+
+    def cancel_requested(self) -> bool:
+        # The task may still be blocked in send(), so the reply future is not cancelled yet.
+        task = self._task
+        return task is not None and (task.done() or task.cancelling() > self._baseline)
+
+
 @dataclass(frozen=True, slots=True)
 class _RunDeadline:
     """The run-phase timer, armed once the start frame is sent."""
@@ -325,7 +340,7 @@ class _Session:
     def __init__(self, worker: _Worker) -> None:
         self._worker = worker
         self._pending: dict[int, asyncio.Future[JsonValue]] = {}
-        self._delta_handlers: dict[int, DeltaCallback] = {}
+        self._delta_sinks: dict[int, _DeltaSink] = {}
         self._next_id = 0
         self._stopped = False
         self._capabilities: frozenset[str] = frozenset()
@@ -392,23 +407,27 @@ class _Session:
         call_id = self._next_id
         pending: asyncio.Future[JsonValue] = asyncio.get_running_loop().create_future()
         self._pending[call_id] = pending
+        frame: dict[str, object] = {**request, "type": "call", "id": call_id}
         if on_delta is not None:
-            self._delta_handlers[call_id] = on_delta
+            frame["stream"] = True
+            self._delta_sinks[call_id] = _DeltaSink(on_delta)
         try:
-            await self._worker.send({**request, "type": "call", "id": call_id})
+            await self._worker.send(frame)
         except asyncio.CancelledError:
             # The request may already be in the pipe, so accept its eventual reply.
             pending.cancel()
+            self._delta_sinks.pop(call_id, None)
             self._cancel_call(request, call_id)
             raise
         except BaseException:
             self._pending.pop(call_id, None)
-            self._delta_handlers.pop(call_id, None)
+            self._delta_sinks.pop(call_id, None)
             pending.cancel()
             raise
         try:
             return await pending
         except asyncio.CancelledError:
+            self._delta_sinks.pop(call_id, None)
             self._cancel_call(request, call_id)
             raise
 
@@ -430,8 +449,11 @@ class _Session:
     def _delta(self, frame: Delta) -> None:
         call_id = frame["id"]
         pending = self._pending.get(call_id)
-        handler = self._delta_handlers.get(call_id)
-        if pending is None or handler is None or pending.cancelled():
+        sink = self._delta_sinks.get(call_id)
+        if sink is not None and sink.cancel_requested():
+            self._delta_sinks.pop(call_id)
+            sink = None
+        if pending is None or sink is None or pending.cancelled():
             _LOG.debug(
                 "Dropped a delta for SDK call %s (%s): no live handler",
                 call_id,
@@ -444,14 +466,15 @@ class _Session:
             "node_id": frame["node_id"],
         }
         try:
-            result: object = handler(delta)
+            result: object = sink.handler(delta)
             if inspect.isawaitable(result):
                 if inspect.iscoroutine(result):
                     result.close()
                 raise TypeError(
                     "on_delta must be synchronous; it returned an awaitable"
                 )
-        except Exception:
+        # A handler's CancelledError is not the reader's own; it must not end the run.
+        except (Exception, asyncio.CancelledError):
             _LOG.warning(
                 "on_delta raised for %s; the call continues",
                 frame["node_id"],
@@ -459,7 +482,7 @@ class _Session:
             )
 
     def _reply(self, frame: Reply) -> None:
-        self._delta_handlers.pop(frame["id"], None)
+        self._delta_sinks.pop(frame["id"], None)
         pending = self._pending.pop(frame["id"], None)
         if pending is None:
             raise OrnoError(f"Orno replied to an unknown SDK call {frame['id']}")
@@ -479,7 +502,7 @@ class _Session:
         for pending in self._pending.values():
             pending.cancel()
         self._pending.clear()
-        self._delta_handlers.clear()
+        self._delta_sinks.clear()
 
     async def _invoke(
         self, callback: RunCallback[OutputT], ctx: RunContext

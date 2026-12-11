@@ -267,10 +267,9 @@ class _Calls:
                 payload["input"] = options["input"]
             if "history" in options:
                 payload["history"] = list(options["history"])
-            request = _request("agent", name, payload, options)
-            if on_delta is not None:
-                request["stream"] = True
-            value = await self._dispatch(request, on_delta=on_delta)
+            value = await self._dispatch(
+                _request("agent", name, payload, options), on_delta=on_delta
+            )
             result = json_object(value, "agent result")
             usage = json_object(result.get("usage"), "token usage")
             cost = usage.get("cost_usd")
