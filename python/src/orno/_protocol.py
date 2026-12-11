@@ -21,6 +21,12 @@ class CallRequest(CallMetadata):
     payload: Mapping[str, object]
 
 
+class CallFrame(CallRequest):
+    type: Literal["call"]
+    id: int
+    stream: NotRequired[Literal[True]]
+
+
 class StreamDelta(TypedDict):
     kind: Literal["text"]
     text: str

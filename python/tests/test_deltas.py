@@ -13,6 +13,7 @@ from collections.abc import (
     Generator,
     Iterator,
 )
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, assert_type, cast
 
@@ -478,6 +479,91 @@ class TestStubDeltas:
             message = warning.partition("\n")[0]
             assert "on_delta" in message and "helper#1" in message
         assert warnings[1].count("RuntimeError: returned work failed") == 1
+
+    @pytest.mark.parametrize("case", ["completed-task", "completed-future", "pending"])
+    def test_a_handler_returning_work_from_a_closed_loop_logs_its_failure(
+        self,
+        delta_stub: DeltaStub,
+        monkeypatch: pytest.MonkeyPatch,
+        case: str,
+    ) -> None:
+        delta_stub.steps({"delta": "a"}, {"reply": "a"})
+        owner = asyncio.new_event_loop()
+        warnings: list[str] = []
+        warnings_at_reply: list[str] = []
+        unhandled: list[str] = []
+        reported = asyncio.Event()
+        failure = "LookupError: returned work failed"
+        contract = "TypeError: on_delta must be synchronous"
+
+        class WarningCapture(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if record.levelno == logging.WARNING:
+                    warning = self.format(record)
+                    warnings.append(warning)
+                    if failure in warning:
+                        reported.set()
+
+        def report_unhandled(
+            _loop: asyncio.AbstractEventLoop, context: dict[str, object]
+        ) -> None:
+            unhandled.append(str(context["message"]))
+
+        async def fail() -> None:
+            raise LookupError("returned work failed")
+
+        owner.set_exception_handler(report_unhandled)
+        work: asyncio.Future[None]
+        try:
+            if case == "completed-task":
+                work = owner.create_task(fail())
+                owner.run_until_complete(asyncio.sleep(0))
+            else:
+                work = owner.create_future()
+                if case == "completed-future":
+                    work.set_exception(LookupError("returned work failed"))
+        finally:
+            owner.close()
+        work_ref = weakref.ref(work)
+        returned = [work]
+        del work
+
+        async def callback(ctx: RunContext) -> str:
+            [work] = returned
+
+            def on_delta(_delta: "StreamDelta") -> None:
+                assert work.done() == (case != "pending")
+                return cast(None, work)
+
+            result = await ctx.agent["helper"]("Go", on_delta=on_delta)
+            warnings_at_reply.extend(warnings)
+            if case == "pending":
+                work.set_exception(LookupError("returned work failed"))
+                await asyncio.wait_for(reported.wait(), timeout=1)
+            return result.text
+
+        # Traceback objects in pytest's logging handlers can retain the work.
+        logger = logging.getLogger("orno")
+        monkeypatch.setattr(logger, "propagate", False)
+        handler = WarningCapture()
+        logger.addHandler(handler)
+        try:
+            try:
+                assert delta_stub.run(callback) == "a"
+            finally:
+                returned.clear()
+                gc.collect()
+        finally:
+            logger.removeHandler(handler)
+
+        assert sum(failure in warning for warning in warnings) == 1, warnings
+        assert len(warnings) == 2, warnings
+        assert sum(contract in warning for warning in warnings_at_reply) == 1
+        if case == "pending":
+            assert len(warnings_at_reply) == 1, warnings_at_reply
+        assert all("on_delta" in warning.partition("\n")[0] for warning in warnings)
+        assert work_ref() is None
+        assert unhandled == []
 
     def test_a_malformed_delta_frame_fails_the_run(self, delta_stub: DeltaStub) -> None:
         delta_stub.steps(
@@ -994,6 +1080,15 @@ class _AsyncGeneratorCallable:
         yield None
 
 
+def _nested_partial(handler: Callable[["StreamDelta"], object]) -> partial[object]:
+    inner = partial(handler)
+    # An instance attribute prevents functools from flattening the nested partial.
+    vars(inner)["preserve_wrapper"] = True
+    outer = partial(inner)
+    assert outer.func is inner
+    return outer
+
+
 @pytest.mark.skipif(os.name == "nt", reason="shebang stub worker")
 class TestOnDeltaValidation:
     @pytest.mark.parametrize(
@@ -1006,6 +1101,17 @@ class TestOnDeltaValidation:
             pytest.param(_GeneratorCallable(), id="generator-callable-object"),
             pytest.param(
                 _AsyncGeneratorCallable(), id="async-generator-callable-object"
+            ),
+            pytest.param(partial(_GeneratorCallable()), id="partial-generator-object"),
+            pytest.param(
+                partial(_AsyncGeneratorCallable()), id="partial-async-generator-object"
+            ),
+            pytest.param(
+                _nested_partial(_GeneratorCallable()), id="nested-partial-generator"
+            ),
+            pytest.param(
+                _nested_partial(_AsyncGeneratorCallable()),
+                id="nested-partial-async-generator",
             ),
             pytest.param("not callable", id="not-callable"),
         ],
@@ -1254,9 +1360,19 @@ class TestRealWorkerDeltas:
                 first.set()
 
             async def release_gate() -> None:
-                async with asyncio.timeout(WAIT_SECS):
-                    await first.wait()
-                    writer = await gate_conn.get()
+                try:
+                    writer = await asyncio.wait_for(gate_conn.get(), WAIT_SECS)
+                except TimeoutError as error:
+                    raise AssertionError(
+                        "scripted model did not connect to the gate"
+                    ) from error
+                try:
+                    # The worker's socket read has a ten-second deadline.
+                    await asyncio.wait_for(first.wait(), WAIT_SECS / 2)
+                except TimeoutError as error:
+                    raise AssertionError(
+                        "no first delta arrived while the gate was held"
+                    ) from error
                 # The model holds its answer after the first delta until this byte.
                 assert holder and not holder[0].done()
                 writer.write(b"1")
@@ -1264,8 +1380,8 @@ class TestRealWorkerDeltas:
 
             async with server:
                 releaser = asyncio.create_task(release_gate())
-                try:
-                    result = await stream_once(
+                streamer = asyncio.create_task(
+                    stream_once(
                         streaming_worker,
                         STREAM_AGENT,
                         {},
@@ -1273,13 +1389,16 @@ class TestRealWorkerDeltas:
                         holder,
                         ORNO_TEST_SCRIPTED_STREAM_GATE=f"{host}:{port}",
                     )
-                    await releaser
+                )
+                try:
+                    result, _ = await asyncio.gather(streamer, releaser)
                 finally:
                     server.close()
                     releaser.cancel()
+                    streamer.cancel()
                     for writer in writers:
                         writer.close()
-                    await asyncio.gather(releaser, return_exceptions=True)
+                    await asyncio.gather(streamer, releaser, return_exceptions=True)
                     await asyncio.gather(
                         *(writer.wait_closed() for writer in writers),
                         return_exceptions=True,

@@ -3,7 +3,8 @@
 import inspect
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from types import MappingProxyType
+from functools import partial
+from types import MappingProxyType, MethodType
 from typing import Protocol, TypeVar, Unpack, cast, get_args
 
 from ._protocol import (
@@ -216,8 +217,11 @@ def _effort(value: JsonValue) -> EffortResolution | None:
 def _check_on_delta(on_delta: object) -> DeltaCallback:
     if not callable(on_delta):
         raise TypeError("on_delta must be callable")
+    target: object = on_delta
+    while isinstance(target, (partial, MethodType)):
+        target = target.func if isinstance(target, partial) else target.__func__
     # Deltas are delivered inline from the read loop, which cannot await or iterate them.
-    for function in (on_delta, type(on_delta).__call__):
+    for function in (target, type(target).__call__, type(on_delta).__call__):
         if inspect.iscoroutinefunction(function):
             raise TypeError(
                 "on_delta must be a regular function, not a coroutine function"

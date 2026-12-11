@@ -9,6 +9,7 @@ import time
 import traceback
 import warnings
 from collections.abc import Awaitable, Callable, Mapping
+from contextvars import Context
 from dataclasses import dataclass
 from functools import partial
 from os import PathLike
@@ -19,6 +20,7 @@ from ._binary import UNKNOWN_VERSION, binary_path, compatible, sdk_version
 from ._context import RunContext, create_run_context
 from ._events import RunUsage
 from ._protocol import (
+    CallFrame,
     CallRequest,
     Delta,
     DeltaCallback,
@@ -62,6 +64,7 @@ _TERMINATE_TIMEOUT: float = 3
 _HANDSHAKE_TIMEOUT: float = 30
 # The worker enforces the budget itself; this margin covers MCP setup and drain.
 _TIMEOUT_MARGIN = 60
+_DELTA_OUTCOME_POLL_SECS = 0.01
 
 
 class _Worker:
@@ -304,6 +307,28 @@ def _report_delta_outcome(node_id: str, future: asyncio.Future[_FutureResult]) -
         _warn_delta_failure(node_id, error)
 
 
+def _poll_delta_outcome(node_id: str, future: asyncio.Future[_FutureResult]) -> None:
+    if future.done():
+        _report_delta_outcome(node_id, future)
+        return
+    asyncio.get_running_loop().call_later(
+        _DELTA_OUTCOME_POLL_SECS, _poll_delta_outcome, node_id, future
+    )
+
+
+def _observe_delta_outcome(node_id: str, future: asyncio.Future[_FutureResult]) -> None:
+    if future.done():
+        _report_delta_outcome(node_id, future)
+        return
+    loop = asyncio.get_running_loop()
+    if future.get_loop() is loop:
+        future.add_done_callback(partial(_report_delta_outcome, node_id))
+        return
+    # An owner may already be closed or close later. Registering on it can
+    # make the producer's set_exception() raise while scheduling the callback.
+    loop.call_soon(_poll_delta_outcome, node_id, future, context=Context())
+
+
 def _invalid_usage(
     event: Mapping[str, JsonValue], failure: dict[str, JsonValue] | None
 ) -> OrnoError:
@@ -431,7 +456,17 @@ class _Session:
             )
         self._next_id += 1
         call_id = self._next_id
-        frame: dict[str, object] = {**request, "type": "call", "id": call_id}
+        frame: CallFrame = {
+            "type": "call",
+            "id": call_id,
+            "kind": request["kind"],
+            "name": request["name"],
+            "payload": request["payload"],
+        }
+        if "phase" in request:
+            frame["phase"] = request["phase"]
+        if "label" in request:
+            frame["label"] = request["label"]
         if on_delta is not None:
             frame["stream"] = True
         # Enqueued before any await, so a later cancel frame always follows the call.
@@ -519,9 +554,7 @@ class _Session:
                 if inspect.iscoroutine(result):
                     result.close()
                 elif isinstance(result, asyncio.Future):
-                    result.add_done_callback(
-                        partial(_report_delta_outcome, frame["node_id"])
-                    )
+                    _observe_delta_outcome(frame["node_id"], result)
                 raise TypeError(
                     "on_delta must be synchronous; it returned an awaitable"
                 )
