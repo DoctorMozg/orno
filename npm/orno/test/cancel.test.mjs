@@ -85,6 +85,62 @@ describe("per-call cancel on a worker with the cancel capability", () => {
     assert.deepEqual(sent[1], { type: "cancel", id: sent[0].id });
   });
 
+  test("an earlier native abort listener cannot suppress the cancel frame", timeout, async (t) => {
+    const { result, frames } = await runLogged(t, async (ctx) => {
+      const controller = new AbortController();
+      const stop = (event) => event.stopImmediatePropagation();
+      controller.signal.addEventListener("abort", stop);
+      const reply = ctx.agent.cancellable("wait", { signal: controller.signal });
+      assert.equal(getEventListeners(controller.signal, "abort").length, 2);
+      controller.abort();
+      await assert.rejects(reply, (error) => {
+        isCancelled(error);
+        assert.equal(error.node_id, "cancellable#1");
+        return true;
+      });
+      assert.deepEqual(getEventListeners(controller.signal, "abort"), [stop]);
+      return "caught";
+    });
+    assert.equal(result.output, "caught");
+    const [call, cancel] = callAndCancelFrames(frames);
+    assert.equal(call.type, "call");
+    assert.deepEqual(cancel, { type: "cancel", id: call.id });
+    assert.equal(callAndCancelFrames(frames).length, 2);
+  });
+
+  for (const abort of [false, true]) {
+    test(`a structural signal removes its listener after ${abort ? "cancel" : "success"}`, timeout, async (t) => {
+      const listeners = new Set();
+      const signal = {
+        aborted: false,
+        addEventListener(type, listener, options) {
+          assert.equal(type, "abort");
+          assert.equal(options.once, true);
+          listeners.add(listener);
+        },
+        removeEventListener(type, listener) {
+          assert.equal(type, "abort");
+          listeners.delete(listener);
+        },
+      };
+      const { frames } = await runLogged(t, async (ctx) => {
+        const reply = ctx.agent[abort ? "cancellable" : "echo"]("hello", { signal });
+        assert.equal(listeners.size, 1);
+        if (abort) {
+          signal.aborted = true;
+          for (const listener of listeners) listener();
+          await assert.rejects(reply, isCancelled);
+        } else {
+          assert.equal((await reply).text, "echo");
+        }
+        assert.equal(listeners.size, 0);
+      });
+      const sent = callAndCancelFrames(frames);
+      assert.deepEqual(sent.map((frame) => frame.type), abort ? ["call", "cancel"] : ["call"]);
+      if (abort) assert.deepEqual(sent[1], { type: "cancel", id: sent[0].id });
+    });
+  }
+
   test("an already-aborted signal rejects as cancelled without sending the call", timeout, async (t) => {
     const { result, frames } = await runLogged(t, async (ctx) => {
       await assert.rejects(ctx.agent.cancellable("wait", { signal: AbortSignal.abort() }), isCancelled);
@@ -125,6 +181,23 @@ describe("per-call cancel on a worker with the cancel capability", () => {
     assert.equal(sent[0].type, "call");
     assert.deepEqual(sent[0].payload.input, { title: "serialized" });
     assert.deepEqual(sent[1], { type: "cancel", id: sent[0].id });
+  });
+
+  test("a call that fails to serialize disposes its native abort listener", timeout, async (t) => {
+    const { frames } = await runLogged(t, async (ctx) => {
+      const controller = new AbortController();
+      const error = new Error("cannot encode input");
+      const input = {
+        toJSON() {
+          assert.equal(getEventListeners(controller.signal, "abort").length, 1);
+          throw error;
+        },
+      };
+      await assert.rejects(ctx.agent.cancellable("wait", { input, signal: controller.signal }), error);
+      assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+      controller.abort();
+    });
+    assert.deepEqual(callAndCancelFrames(frames), []);
   });
 
   test("a run-level abort still rejects a pending call with AbortError", timeout, async (t) => {

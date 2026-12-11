@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import { compatible, version } from "./binary.js";
 import { createRunContext, type CallControls, type PlanContext, type RunContext } from "./context.js";
 import { EngineProcess } from "./process.js";
@@ -423,14 +424,20 @@ export async function run<P extends PlanSpec>(
         if (callSent) sendCancel();
         else cancelRequested = true;
       };
-      const release = (): void => { callSignal?.removeEventListener("abort", onCallAbort); };
+      const nativeSignal = callSignal instanceof AbortSignal ? callSignal : undefined;
+      let subscription: Disposable | undefined;
+      const release = (): void => {
+        if (nativeSignal !== undefined) subscription?.[Symbol.dispose]();
+        else callSignal?.removeEventListener("abort", onCallAbort);
+      };
       // The pinned Rust engine sends the result shape of the matching host operation.
       pending.set(callId, {
         resolve: (value) => { release(); resolve(value as Reply); },
         reject: (error) => { release(); reject(error); },
       });
-      callSignal?.addEventListener("abort", onCallAbort, { once: true });
       try {
+        if (nativeSignal !== undefined) subscription = addAbortListener(nativeSignal, onCallAbort);
+        else callSignal?.addEventListener("abort", onCallAbort, { once: true });
         engine.send({ ...call, type: "call", id: callId });
       } catch (error) {
         pending.delete(callId);

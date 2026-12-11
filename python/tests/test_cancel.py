@@ -417,3 +417,65 @@ def test_real_worker_ends_a_cancelled_agent_call_as_cancelled(
     assert isinstance(failure, dict), finished[0]
     assert failure.get("kind") == "cancelled"
     assert failure.get("reason") == "cancelled by the embedder"
+
+
+@pytest.mark.usefixtures("real_worker")
+def test_real_worker_settles_a_queued_cancel_before_finishing(tmp_path: Path) -> None:
+    async def scenario() -> tuple[str, list[EventEnvelope]]:
+        holder_started = asyncio.Event()
+        submitted = asyncio.Event()
+        events: list[EventEnvelope] = []
+
+        def on_event(envelope: EventEnvelope) -> None:
+            events.append(envelope)
+            event = envelope["event"]
+            if event["type"] == "node_started" and event["node_id"] == "hold#1":
+                holder_started.set()
+
+        async def queued_agent(ctx: RunContext) -> None:
+            submitted.set()
+            await ctx.agent["helper"]("queued")
+
+        async def callback(ctx: RunContext) -> str:
+            holder = asyncio.create_task(ctx.cmd["hold"]())
+            async with asyncio.timeout(WAIT_SECS):
+                await holder_started.wait()
+                call = asyncio.create_task(queued_agent(ctx))
+                await submitted.wait()
+                await cancel_and_confirm(call)
+            assert not holder.done()
+            return "kept"
+
+        async with FakeLlm() as fake:
+            plan = blocking_tool_plan(fake.base_url)
+            del plan["callback_tools"]
+            plan["agents"]["helper"]["allowed_tools"] = []
+            plan["commands"] = {
+                "hold": {"argv": [sys.executable, "-c", "import time; time.sleep(30)"]}
+            }
+            result = await run(
+                lambda _: plan,
+                callback,
+                cwd=tmp_path,
+                max_parallel=1,
+                on_event=on_event,
+                timeout_secs=WAIT_SECS * 3,
+            )
+            assert len(fake.requests) == 0
+        return result.output, events
+
+    output, events = asyncio.run(scenario())
+    assert output == "kept"
+    finished = [
+        event
+        for envelope in events
+        if (event := envelope["event"])["type"] == "node_finished"
+        and event["node_id"] == "helper#1"
+    ]
+    assert len(finished) == 1, finished
+    assert finished[0]["ok"] is False
+    assert finished[0].get("failure") == {
+        "kind": "cancelled",
+        "reason": "cancelled by the embedder",
+    }
+    assert events[-1]["event"]["type"] == "run_finished"

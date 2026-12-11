@@ -213,7 +213,9 @@ The run timer starts when the SDK sends `start`, so the message states the total
 
 The Python and npm SDKs raise an `OrnoError` with kind `protocol` and `details` `{ "kind": "protocol" }` when the worker breaks the SDK protocol: the run ends without a `run_finished` event, or `run_finished` carries no valid `usage` on a run that did not fail (a failed run keeps its own failure kind). See `_run.py` in `python/src/orno` and `index.ts` in `npm/orno/src`.
 
-The same kind reports a worker too old for a feature you asked for:
+The SDK also reports kind `protocol` when the worker's `ready` frame omits a
+capability required for the requested feature. For example, npm can report the
+following error when you pass a per-call signal:
 
 ```
 Orno worker 2.3.0 does not support per-call cancel; upgrade orno to match the SDK

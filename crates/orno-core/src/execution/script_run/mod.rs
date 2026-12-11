@@ -13,7 +13,10 @@ mod call;
 mod tape;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -23,7 +26,7 @@ use tracing::instrument;
 use tracing::instrument::WithSubscriber;
 
 use super::RunnerConfig;
-use crate::agent::BudgetScope;
+use crate::agent::{BudgetScope, CancelSignal};
 use crate::error::ScriptError;
 use crate::events::{
     BudgetKind, CallMetadata, Event, EventSink, NodeFailure, ORNO_VERSION, Redactor, RunFailure,
@@ -438,6 +441,20 @@ struct CallStart {
     identity_blocked: bool,
 }
 
+type QueuedCancel = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
+
+async fn next_queued_cancel(watches: &mut HashMap<String, QueuedCancel>) -> String {
+    poll_fn(|cx| {
+        for (node_id, watch) in &mut *watches {
+            if watch.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(node_id.clone());
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 /// The mutable state of one run: queue, running tasks, counters.
 struct Driver<'a> {
     runner: &'a ScriptRunner,
@@ -453,6 +470,7 @@ struct Driver<'a> {
     cmd_calls: u32,
     worktree_calls: u32,
     pending: VecDeque<HostCall>,
+    queued_cancels: HashMap<String, QueuedCancel>,
     tasks: JoinSet<(HostCall, CallOutput)>,
     running: HashMap<Id, Running>,
     failed: Vec<String>,
@@ -499,6 +517,7 @@ impl<'a> Driver<'a> {
             cmd_calls: 0,
             worktree_calls: 0,
             pending: VecDeque::new(),
+            queued_cancels: HashMap::new(),
             tasks: JoinSet::new(),
             running: HashMap::new(),
             failed: Vec::new(),
@@ -549,6 +568,13 @@ impl<'a> Driver<'a> {
                         return end;
                     }
                 },
+                cancelled = next_queued_cancel(&mut self.queued_cancels),
+                    if !self.queued_cancels.is_empty() => {
+                    if let Some(end) = self.settle_queued_cancel(&cancelled).await {
+                        script.abort();
+                        return end;
+                    }
+                },
                 event = script.next_with_throw() => {
                     let Some(event) = event else {
                         return End::Internal("the script runtime stopped unexpectedly".to_string());
@@ -591,8 +617,32 @@ impl<'a> Driver<'a> {
             // Bounded by the spec's `merge_into` and the run's wall clock.
             HostKind::Merge => {},
         }
+        // SDK calls can settle without a slot. Keep recorded starts in the tape's order.
+        if call.kind == HostKind::Agent
+            && self.env.recorder.is_none()
+            && self.replay.is_none()
+            && let Some(signal) = call.controls.cancel.clone()
+        {
+            self.queued_cancels.insert(
+                call.node_id(),
+                Box::pin(async move { signal.cancelled().await }),
+            );
+        }
         self.pending.push_back(call);
         None
+    }
+
+    async fn settle_queued_cancel(&mut self, node_id: &str) -> Option<End> {
+        let index = self
+            .pending
+            .iter()
+            .position(|call| call.node_id() == node_id);
+        let Some(call) = index.and_then(|index| self.pending.remove(index)) else {
+            return Some(End::Internal(
+                "cancel watch outlived its queued call".into(),
+            ));
+        };
+        self.start_call(call).await
     }
 
     /// Start queued calls in JS call order. Legacy and resume hits settle as
@@ -604,55 +654,85 @@ impl<'a> Driver<'a> {
         while self.tasks.len() < self.max_parallel
             && let Some(call) = self.pending.pop_front()
         {
-            let CallStart {
-                running,
-                decision,
-                policy,
-                prepared_input,
-                identity_blocked,
-            } = match self.prepare_call(&call, None) {
-                Ok(start) => start,
-                Err(miss) => return Some(End::ReplayMiss(miss)),
-            };
-            if identity_blocked {
-                // Cleanup must honor this refusal even if its task is cancelled before it runs.
-                self.retain_refused_worktree(&call, Some(&NodeFailure::PrivacyBlocked));
+            if let Some(end) = self.start_call(call).await {
+                return Some(end);
             }
-            self.start_node(&running).await;
-            if let Decision::Replay(entry) = decision {
-                let Some(output) = CallOutput::from_entry(&entry) else {
-                    return Some(End::Internal(
-                        "call-block replay has no recorded reply".into(),
-                    ));
-                };
-                self.env.replay(&entry).await;
-                if self.env.recorder.is_some() && !self.env.records_order() {
-                    self.env.record(&running, &output);
-                }
-                if let Some(end) = self.settle(&running, call, output).await {
-                    return Some(end);
-                }
-                continue;
-            }
-            let env = Arc::clone(&self.env);
-            let legacy_recording =
-                (env.recorder.is_some() && !env.records_order()).then(|| running.clone());
-            let call_budget = running.call_budget.clone();
-            let handle = self.tasks.spawn(async move {
-                let output = if identity_blocked {
-                    CallOutput::rejected(NodeFailure::PrivacyBlocked)
-                } else {
-                    env.execute(&call, &policy, prepared_input, call_budget)
-                        .await
-                };
-                if let Some(recording) = legacy_recording {
-                    env.record(&recording, &output);
-                }
-                (call, output)
-            });
-            self.running.insert(handle.id(), running);
         }
         None
+    }
+
+    async fn start_call(&mut self, call: HostCall) -> Option<End> {
+        let watched =
+            call.controls.cancel.is_some() && self.queued_cancels.remove(&call.node_id()).is_some();
+        let start = match self.prepare_call(&call, None) {
+            Ok(start) => start,
+            Err(miss) => return Some(End::ReplayMiss(miss)),
+        };
+        if start.identity_blocked {
+            // Cleanup must honor this refusal even if its task is cancelled before it runs.
+            self.retain_refused_worktree(&call, Some(&NodeFailure::PrivacyBlocked));
+        }
+        self.start_node(&start.running).await;
+        if watched
+            && call
+                .controls
+                .cancel
+                .as_ref()
+                .is_some_and(CancelSignal::is_cancelled)
+        {
+            tracing::debug!(node.id = %start.running.node_id, "agent call cancelled before dispatch");
+            let failure = if start.identity_blocked {
+                NodeFailure::PrivacyBlocked
+            } else {
+                NodeFailure::Cancelled {
+                    reason: "cancelled by the embedder".to_string(),
+                }
+            };
+            return self
+                .settle(&start.running, call, CallOutput::rejected(failure))
+                .await;
+        }
+        if let Decision::Replay(entry) = &start.decision {
+            let Some(output) = CallOutput::from_entry(entry) else {
+                return Some(End::Internal(
+                    "call-block replay has no recorded reply".into(),
+                ));
+            };
+            self.env.replay(entry).await;
+            if self.env.recorder.is_some() && !self.env.records_order() {
+                self.env.record(&start.running, &output);
+            }
+            return self.settle(&start.running, call, output).await;
+        }
+        self.spawn_call(call, start);
+        None
+    }
+
+    fn spawn_call(&mut self, call: HostCall, start: CallStart) {
+        let CallStart {
+            running,
+            policy,
+            prepared_input,
+            identity_blocked,
+            ..
+        } = start;
+        let env = Arc::clone(&self.env);
+        let legacy_recording =
+            (env.recorder.is_some() && !env.records_order()).then(|| running.clone());
+        let call_budget = running.call_budget.clone();
+        let handle = self.tasks.spawn(async move {
+            let output = if identity_blocked {
+                CallOutput::rejected(NodeFailure::PrivacyBlocked)
+            } else {
+                env.execute(&call, &policy, prepared_input, call_budget)
+                    .await
+            };
+            if let Some(recording) = legacy_recording {
+                env.record(&recording, &output);
+            }
+            (call, output)
+        });
+        self.running.insert(handle.id(), running);
     }
 
     fn prepare_call(
@@ -861,6 +941,7 @@ impl<'a> Driver<'a> {
     /// `node_finished`. A call that finished at the same moment keeps its
     /// own outcome.
     async fn cancel_in_flight(&mut self, reason: &str) {
+        self.queued_cancels.clear();
         self.cancel_ordered(reason).await;
         self.tasks.abort_all();
         while let Some(joined) = self.tasks.join_next_with_id().await {
