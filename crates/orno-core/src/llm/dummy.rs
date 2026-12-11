@@ -55,9 +55,6 @@ impl LlmTransport for DummyTransport {
     }
 }
 
-/// Loopback address a streamed answer waits on after its first delta.
-const STREAM_GATE_ENV: &str = "ORNO_TEST_SCRIPTED_STREAM_GATE";
-
 /// Bounds the gate's connect and read so a lost test cannot hang the worker.
 const STREAM_GATE_WAIT: Duration = Duration::from_secs(10);
 
@@ -65,19 +62,15 @@ const STREAM_GATE_WAIT: Duration = Duration::from_secs(10);
 struct StreamGate(TcpStream);
 
 impl StreamGate {
-    /// Connect to the gate named by [`STREAM_GATE_ENV`], when set.
-    async fn from_env() -> Result<Option<Self>, LlmError> {
-        let Ok(raw) = std::env::var(STREAM_GATE_ENV) else {
-            return Ok(None);
-        };
-        let addr: SocketAddr = raw.parse().map_err(|err| {
+    async fn connect(address: &str) -> Result<Self, LlmError> {
+        let addr: SocketAddr = address.parse().map_err(|err| {
             LlmError::ConfigError(format!(
-                "{STREAM_GATE_ENV} `{raw}` is not a socket address: {err}"
+                "scripted stream gate is not a socket address: {err}"
             ))
         })?;
         if !addr.ip().is_loopback() {
             return Err(LlmError::ConfigError(format!(
-                "{STREAM_GATE_ENV} `{addr}` is not a loopback address"
+                "scripted stream gate `{addr}` is not a loopback address"
             )));
         }
         let stream = blocking(move || {
@@ -87,7 +80,7 @@ impl StreamGate {
         })
         .await?;
         tracing::debug!(gate = %addr, "scripted stream connected to its gate");
-        Ok(Some(Self(stream)))
+        Ok(Self(stream))
     }
 
     /// Wait for the test to write one byte.
@@ -114,6 +107,7 @@ async fn blocking<T: Send + 'static>(
 /// rather than hang.
 pub struct ScriptedTransport {
     responses: Mutex<VecDeque<LlmResponse>>,
+    stream_gate: Option<String>,
 }
 
 impl ScriptedTransport {
@@ -122,7 +116,15 @@ impl ScriptedTransport {
     pub fn new(responses: Vec<LlmResponse>) -> Self {
         Self {
             responses: Mutex::new(responses.into()),
+            stream_gate: None,
         }
+    }
+
+    /// Hold streamed replies after their first delta until the loopback gate opens.
+    #[must_use]
+    pub fn with_stream_gate(mut self, gate: String) -> Self {
+        self.stream_gate = Some(gate);
+        self
     }
 
     /// Build a response that looks like a plain text stop.
@@ -176,8 +178,7 @@ impl LlmTransport for ScriptedTransport {
             .ok_or_else(|| LlmError::Rejected("no more scripted responses".to_string()))
     }
 
-    /// Gives integration tests deltas like a streaming provider sends them. With
-    /// `ORNO_TEST_SCRIPTED_STREAM_GATE` set, the answer holds after its first delta.
+    /// Gives integration tests deltas like a streaming provider sends them.
     async fn stream(
         &self,
         req: LlmRequest,
@@ -194,8 +195,10 @@ impl LlmTransport for ScriptedTransport {
         let mut start = 0;
         for end in bounds.filter(|&end| end > 0) {
             // Connect before the first delta, so the test's accept succeeds once it sees it.
-            let gate = if start == 0 {
-                StreamGate::from_env().await?
+            let gate = if start == 0
+                && let Some(address) = &self.stream_gate
+            {
+                Some(StreamGate::connect(address).await?)
             } else {
                 None
             };
