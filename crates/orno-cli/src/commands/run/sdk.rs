@@ -1,7 +1,10 @@
 //! Private stdio protocol between SDK clients and the Rust runner.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -19,7 +22,6 @@ use orno_core::script::{CallRequest, ExternalReply, HostCall, HostKind, ScriptEv
 use orno_core::tool::{CallbackCall, CallbackHub, CallbackReply};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::ser::Formatter;
 use serde_json::{Number, Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -484,15 +486,16 @@ impl PendingCall {
     }
 
     fn protect_reply(&self, reply: &mut ExternalReply, snapshot: &RedactionSnapshot<'_>) -> bool {
-        let valid_agent = |value: &Value| {
-            value.get("text").is_some()
-                && value.get("state").is_some()
-                && self.output_schema.as_ref().is_none_or(|schema| {
-                    value
-                        .get("json")
-                        .is_some_and(|output| valid_output_schema(schema, output))
-                })
-        };
+        let schema = self.output_schema.as_deref().filter(|_| reply.ok);
+        if schema.is_some() {
+            let Some(text) = reply.value.get_mut("text") else {
+                return false;
+            };
+            // Protect the answer first so both reply representations come from the same value.
+            *text = Value::Null;
+        }
+        let valid_agent =
+            |value: &Value| value.get("text").is_some() && value.get("state").is_some();
         let boundary = if reply.ok {
             match self.kind {
                 HostKind::Agent => Boundary::Structured {
@@ -522,6 +525,18 @@ impl PendingCall {
         if !snapshot.protect_json(&mut reply.value, boundary) {
             return false;
         }
+        if let Some(schema) = schema {
+            let Some(answer) = reply.value.get("json") else {
+                return false;
+            };
+            if !valid_output_schema(schema, answer) {
+                return false;
+            }
+            let Some(text) = safe_structured_text(snapshot, answer) else {
+                return false;
+            };
+            reply.value["text"] = text;
+        }
         if let Some(mut messages) = transcript {
             for message in &mut messages {
                 if !protect_transcript_message(snapshot, message) {
@@ -532,6 +547,32 @@ impl PendingCall {
         }
         true
     }
+}
+
+fn safe_structured_text(snapshot: &RedactionSnapshot<'_>, answer: &Value) -> Option<Value> {
+    let canonical = answer.to_string();
+    let safe = |text: String| {
+        if serde_json::from_str::<Value>(&text).ok().as_ref() != Some(answer) {
+            return None;
+        }
+        let mut text = Value::String(text);
+        snapshot
+            .protect_json(&mut text, Boundary::Identity)
+            .then_some(text)
+    };
+    if let Some(text) = safe(canonical.clone()) {
+        return Some(text);
+    }
+    for spelling in JsonSpelling::ALTERNATES {
+        let text = repair_json_spelling(snapshot, &canonical, None, spelling);
+        // A collision can appear only after this JSON is encoded as the reply's text string.
+        let quoted = serde_json::to_string(&text).expect("serializing JSON text");
+        let alternate = repair_json_spelling(snapshot, &text, Some(&quoted), spelling);
+        if let Some(text) = safe(alternate.into_owned()) {
+            return Some(text);
+        }
+    }
+    None
 }
 
 fn take_array_contents(value: &mut Value, field: &str) -> Option<Vec<Value>> {
@@ -843,26 +884,20 @@ fn admit_frame(
     }) {
         return Ok(false);
     }
-    if admit_marker_encodings(out, snapshot, &line) {
-        return Ok(true);
-    }
-
-    // Escape string keys and values to break collisions in wire metadata and its delimiters.
-    for upper in [false, true] {
-        line.clear();
-        frame
-            .serialize(&mut serde_json::Serializer::with_formatter(
-                &mut line,
-                MetadataEscapes { upper },
-            ))
-            .context("encoding alternate SDK frame")?;
-        line.push(b'\n');
-        if admit_wire_line(out, snapshot, &mut line) || admit_marker_encodings(out, snapshot, &line)
+    let canonical = std::str::from_utf8(&line).expect("JSON is UTF-8");
+    for spelling in JsonSpelling::ALTERNATES {
+        let Cow::Owned(alternate) = repair_json_spelling(snapshot, canonical, None, spelling)
+        else {
+            continue;
+        };
+        let mut alternate = alternate.into_bytes();
+        if admit_wire_line(out, snapshot, &mut alternate)
+            || admit_marker_encodings(out, snapshot, &alternate)
         {
             return Ok(true);
         }
     }
-    Ok(false)
+    Ok(admit_marker_encodings(out, snapshot, &line))
 }
 
 fn admit_wire_line(out: &SdkOut, snapshot: &RedactionSnapshot<'_>, line: &mut Vec<u8>) -> bool {
@@ -876,12 +911,26 @@ fn admit_wire_line(out: &SdkOut, snapshot: &RedactionSnapshot<'_>, line: &mut Ve
 
 fn admit_marker_encodings(out: &SdkOut, snapshot: &RedactionSnapshot<'_>, line: &[u8]) -> bool {
     let encoded = std::str::from_utf8(line).expect("JSON is UTF-8");
-    let Some((prefix, remainder)) = encoded.split_once("***") else {
+    let mut markers = encoded
+        .match_indices("***")
+        .filter_map(|(offset, marker)| {
+            snapshot
+                .has_wire_match(line, offset..offset + marker.len())
+                .then_some(offset)
+        })
+        .collect::<Vec<_>>();
+    let Some(&first) = markers.first() else {
         return false;
     };
+    let prefix = &encoded[..first];
     if snapshot.has_wire_match(prefix.as_bytes(), 0..prefix.len()) {
         return false;
     }
+    markers.push(line.len());
+    let suffixes = markers
+        .windows(2)
+        .map(|pair| &encoded[pair[0] + 3..pair[1]]);
+
     // Asterisks only occur inside JSON strings. Each marker scalar has three spellings.
     let stars = ["*", r"\u002a", r"\u002A"];
     let spellings: [String; 27] = std::array::from_fn(|variant| {
@@ -893,14 +942,19 @@ fn admit_marker_encodings(out: &SdkOut, snapshot: &RedactionSnapshot<'_>, line: 
         .concat()
     });
     if let Some(mut alternate) =
-        independent_marker_spelling(snapshot, prefix, remainder, &spellings)
+        independent_marker_spelling(snapshot, prefix, suffixes.clone(), &spellings)
         && admit_wire_line(out, snapshot, &mut alternate)
     {
         return true;
     }
     // A later match can invalidate an earlier greedy choice. Try uniform spellings as a fallback.
     for spelling in &spellings[1..] {
-        let mut alternate = encoded.replace("***", spelling).into_bytes();
+        let mut alternate = Vec::with_capacity(line.len());
+        alternate.extend_from_slice(prefix.as_bytes());
+        for suffix in suffixes.clone() {
+            alternate.extend_from_slice(spelling.as_bytes());
+            alternate.extend_from_slice(suffix.as_bytes());
+        }
         if admit_wire_line(out, snapshot, &mut alternate) {
             return true;
         }
@@ -908,15 +962,14 @@ fn admit_marker_encodings(out: &SdkOut, snapshot: &RedactionSnapshot<'_>, line: 
     false
 }
 
-fn independent_marker_spelling(
+fn independent_marker_spelling<'a>(
     snapshot: &RedactionSnapshot<'_>,
     prefix: &str,
-    remainder: &str,
+    suffixes: impl Iterator<Item = &'a str>,
     spellings: &[String],
 ) -> Option<Vec<u8>> {
-    let mut candidate = Vec::with_capacity(prefix.len() + 3 + remainder.len());
-    candidate.extend_from_slice(prefix.as_bytes());
-    for suffix in remainder.split("***") {
+    let mut candidate = prefix.as_bytes().to_vec();
+    for suffix in suffixes {
         let start = candidate.len();
         let accepted = spellings.iter().any(|spelling| {
             candidate.truncate(start);
@@ -931,32 +984,163 @@ fn independent_marker_spelling(
     Some(candidate)
 }
 
-struct MetadataEscapes {
-    upper: bool,
+#[derive(Clone, Copy)]
+enum JsonSpelling {
+    LowerEscape,
+    UpperEscape,
+    Space,
 }
 
-impl Formatter for MetadataEscapes {
-    fn write_string_fragment<W: Write + ?Sized>(
-        &mut self,
-        writer: &mut W,
-        fragment: &str,
-    ) -> io::Result<()> {
-        // Serde keeps existing escapes separate. Preserve stars for the marker spelling search.
-        for ch in fragment.chars() {
-            if ch == '*' {
-                writer.write_all(b"*")?;
-            } else {
-                for unit in ch.encode_utf16(&mut [0; 2]) {
-                    if self.upper {
-                        write!(writer, r"\u{unit:04X}")?;
-                    } else {
-                        write!(writer, r"\u{unit:04x}")?;
-                    }
+impl JsonSpelling {
+    const ALTERNATES: [Self; 3] = [Self::Space, Self::LowerEscape, Self::UpperEscape];
+}
+
+struct JsonEdit {
+    source: usize,
+    wire: usize,
+    scalar: Option<char>,
+}
+
+fn repair_json_spelling<'a>(
+    snapshot: &RedactionSnapshot<'_>,
+    source: &'a str,
+    quoted: Option<&str>,
+    spelling: JsonSpelling,
+) -> Cow<'a, str> {
+    let bytes = quoted
+        .map_or(source, |text| &text[1..text.len() - 1])
+        .as_bytes();
+    let mut sites = json_edit_sites(source, quoted.is_some(), spelling).peekable();
+    let mut alternate = String::new();
+    let mut copied = 0;
+    let mut scanned = 0;
+    while let Some(matched) = first_wire_match(snapshot, &bytes[scanned..]) {
+        let start = scanned + matched.start;
+        let end = scanned + matched.end;
+        while sites
+            .next_if(|site| site.wire < start || site.wire == start && site.scalar.is_none())
+            .is_some()
+        {}
+        let Some(site) = sites.next_if(|site| site.wire < end) else {
+            scanned = start + 1;
+            continue;
+        };
+        if alternate.is_empty() {
+            alternate.reserve(source.len());
+        }
+        alternate.push_str(&source[copied..site.source]);
+        let width = if let Some(ch) = site.scalar {
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                if matches!(spelling, JsonSpelling::UpperEscape) {
+                    write!(alternate, r"\u{unit:04X}").expect("write to String");
+                } else {
+                    write!(alternate, r"\u{unit:04x}").expect("write to String");
                 }
             }
-        }
-        Ok(())
+            ch.len_utf8()
+        } else {
+            alternate.push(' ');
+            0
+        };
+        copied = site.source + width;
+        scanned = site.wire + width;
     }
+    if alternate.is_empty() {
+        Cow::Borrowed(source)
+    } else {
+        alternate.push_str(&source[copied..]);
+        Cow::Owned(alternate)
+    }
+}
+
+fn first_wire_match(snapshot: &RedactionSnapshot<'_>, bytes: &[u8]) -> Option<Range<usize>> {
+    if !snapshot.has_wire_match(bytes, 0..bytes.len()) {
+        return None;
+    }
+    // Narrow to the first matching byte without repeatedly scanning the safe prefix.
+    let mut start = 0;
+    let mut limit = bytes.len();
+    while limit - start > 1 {
+        let mid = usize::midpoint(start, limit);
+        if snapshot.has_wire_match(bytes, start..mid) {
+            limit = mid;
+        } else {
+            start = mid;
+        }
+    }
+    // Find the earliest end, then the last possible start of a match ending there.
+    let tail = &bytes[start..];
+    let mut end = 1;
+    while !snapshot.has_wire_match(&tail[..end], 0..end) {
+        end = end.saturating_mul(2).min(tail.len());
+    }
+    let mut lower = end / 2 + 1;
+    while lower < end {
+        let mid = usize::midpoint(lower, end);
+        if snapshot.has_wire_match(&tail[..mid], 0..mid) {
+            end = mid;
+        } else {
+            lower = mid + 1;
+        }
+    }
+    let mut first = 0;
+    let mut limit = end;
+    while limit - first > 1 {
+        let mid = usize::midpoint(first, limit);
+        if snapshot.has_wire_match(&tail[mid..end], 0..end - mid) {
+            first = mid;
+        } else {
+            limit = mid;
+        }
+    }
+    Some(start + first..start + end)
+}
+
+fn json_edit_sites(
+    source: &str,
+    quoted: bool,
+    spelling: JsonSpelling,
+) -> impl Iterator<Item = JsonEdit> {
+    let mut wire_offset = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut digits = 0;
+    let mut at_token_boundary = false;
+    source.char_indices().filter_map(move |(source, ch)| {
+        let wire = wire_offset;
+        // Compact JSON has already escaped all controls. Quoting it doubles quotes and slashes.
+        wire_offset += ch.len_utf8() + usize::from(quoted && matches!(ch, '"' | '\\'));
+        let punctuation = matches!(ch, '{' | '}' | '[' | ']' | ':' | ',' | '"');
+        let can_space = !in_string && (at_token_boundary || punctuation);
+        let mut scalar = None;
+        if digits > 0 {
+            digits -= 1;
+        } else if std::mem::take(&mut escaped) {
+            if ch == 'u' {
+                digits = 4;
+            }
+        } else if ch == '"' {
+            in_string = !in_string;
+        } else if in_string {
+            escaped = ch == '\\';
+            if !escaped {
+                scalar = Some(ch);
+            }
+        }
+        at_token_boundary = !in_string && punctuation;
+        match spelling {
+            JsonSpelling::Space => can_space.then_some(JsonEdit {
+                source,
+                wire,
+                scalar: None,
+            }),
+            _ => scalar.map(|ch| JsonEdit {
+                source,
+                wire,
+                scalar: Some(ch),
+            }),
+        }
+    })
 }
 
 pub(super) fn event_sink(out: SdkOut) -> StreamingSink {
@@ -1248,6 +1432,84 @@ mod tests {
         let reply = reply_after_registration(settled, Some(schema), &[late_token]).await;
         assert_eq!(reply["ok"], false);
         assert_eq!(reply["value"]["kind"], "privacy_blocked");
+    }
+
+    #[tokio::test]
+    async fn sdk_reply_preserves_equivalent_structured_text_after_registration() {
+        let schema = json!({"type": "object", "required": ["answer"]});
+        let answer = json!({"answer": "clean"});
+        let settled = json!({"text": answer.to_string(), "state": {}, "json": answer});
+        let cases = [
+            (r#""answer":"#, answer.clone()),
+            (r#"\"answer\":"#, answer.clone()),
+            (r#"clean""#, answer),
+            ("clean", json!({"answer": "***"})),
+        ];
+        for (late_token, admitted) in cases {
+            let reply =
+                reply_after_registration(settled.clone(), Some(schema.clone()), &[late_token])
+                    .await;
+            assert_eq!(reply["ok"], true);
+            assert_eq!(reply["value"]["json"], admitted);
+            let text = reply["value"]["text"].as_str().expect("structured text");
+            assert!(!text.contains(late_token));
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(text).expect("valid structured text"),
+                admitted
+            );
+        }
+    }
+
+    #[test]
+    fn sdk_reply_keeps_clean_command_output_within_fifo_after_wire_repair() {
+        let late_token = r#"true,"type""#;
+        let redactor = Redactor::default();
+        redactor.register(late_token);
+        let captured = CapturedFrames::default();
+        let value = json!({"ok": true, "stdout": "x".repeat(1500), "stderr": "y".repeat(1500)});
+        let canonical = serde_json::to_string(&super::ReplyFrame {
+            id: 41,
+            ok: true,
+            frame_type: "reply",
+            value: &value,
+        })
+        .unwrap();
+        assert!(canonical.contains(late_token));
+        // Allow the newline and one alternate scalar escape above the compact reply size.
+        let out = SdkOut::new(captured.clone(), canonical.len() + 6).expect("start writer");
+        let mut in_flight = InFlight::default();
+        in_flight.calls.insert(
+            41,
+            super::PendingCall {
+                kind: super::HostKind::Cmd,
+                node_id: Arc::from("fixture#1"),
+                output_schema: None,
+                agent: None,
+            },
+        );
+        in_flight
+            .write_reply(
+                &out,
+                &redactor,
+                super::ExternalReply {
+                    id: 41,
+                    ok: true,
+                    value: value.clone(),
+                },
+            )
+            .expect("command reply");
+        assert_eq!(
+            out.shutdown(std::time::Duration::from_secs(5)),
+            super::super::sdk_out::Drain::Clean
+        );
+        let bytes = captured.0.lock().unwrap();
+        let wire = std::str::from_utf8(&bytes).unwrap();
+        assert!(!wire.contains(late_token));
+        let reply: serde_json::Value = serde_json::from_str(wire).expect("single reply");
+        assert_eq!(
+            reply,
+            json!({"type": "reply", "id": 41, "ok": true, "value": value})
+        );
     }
 
     #[tokio::test]
