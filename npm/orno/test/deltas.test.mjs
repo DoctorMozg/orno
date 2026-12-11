@@ -411,6 +411,112 @@ describe("onDelta against the mock worker", () => {
       assert.ok(warnings.texts.every((text) => !text.includes(placeholderSecret)), "a warning contains the secret");
     });
   }
+
+  for (const resolvesToSelf of [true, false]) {
+    const target = resolvesToSelf ? "itself" : "another thenable";
+    test(`a thenable that resolves to ${target} is observed once without following the resolution`, timeout, async (t) => {
+      const warnings = captureWarnings(t);
+      const seen = [];
+      let reads = 0;
+      let calls = 0;
+      let nestedReads = 0;
+      const nested = {
+        get then() {
+          nestedReads += 1;
+          return (_resolve, reject) => reject(new Error("the nested value must not be observed"));
+        },
+      };
+      const thenable = {
+        get then() {
+          reads += 1;
+          // Stop a recursive observer from starving the test runner's timeout.
+          if (reads > 2) return undefined;
+          return (resolve) => {
+            calls += 1;
+            resolve(resolvesToSelf ? thenable : nested);
+          };
+        },
+      };
+      const { result } = await runLogged(t, async (ctx) => (
+        await ctx.agent.streamer("resolve", {
+          onDelta: (delta) => {
+            seen.push(delta.text);
+            if (seen.length === 1) return thenable;
+          },
+        })
+      ).text);
+
+      await warnings.settle();
+      assert.equal(result.output, "resolve done");
+      assert.deepEqual(seen, chunksOf("resolve done"));
+      assert.equal(reads, 1, "the returned thenable's getter is read once");
+      assert.equal(calls, 1, "the returned thenable's method is called once");
+      assert.equal(nestedReads, 0, "the fulfillment value is ignored");
+      assert.deepEqual(warnings.codes, ["ORNO_ON_DELTA_ERROR"]);
+      assert.match(warnings.messages[0], /onDelta returned a promise/);
+    });
+  }
+
+  for (const [label, then, rejectionWarnings] of [
+    ["rejects", (_resolve, reject) => reject(new Error("callback failed")), ["ORNO_ON_DELTA_ERROR"]],
+    ["fulfills before trying to reject", (resolve, reject) => {
+      resolve("done");
+      reject(new Error("late rejection"));
+    }, []],
+    ["stays pending", () => {}, []],
+  ]) {
+    test(`a thenable that ${label} leaves delta delivery and run completion independent of settlement`,
+      timeout, async (t) => {
+        const warnings = captureWarnings(t);
+        const seen = [];
+        let calls = 0;
+        const { result } = await runLogged(t, async (ctx) => (
+          await ctx.agent.streamer("settle", {
+            onDelta: (delta) => {
+              seen.push(delta.text);
+              if (seen.length === 1) return {
+                then(resolve, reject) {
+                  calls += 1;
+                  then(resolve, reject);
+                },
+              };
+            },
+          })
+        ).text);
+
+        await warnings.settle();
+        assert.equal(result.output, "settle done");
+        assert.deepEqual(seen, chunksOf("settle done"));
+        assert.equal(calls, 1);
+        assert.deepEqual(warnings.codes, ["ORNO_ON_DELTA_ERROR", ...rejectionWarnings]);
+        assert.match(warnings.messages[0], /onDelta returned a promise/);
+        if (rejectionWarnings.length > 0) assert.match(warnings.messages[1], /\(Error\)/);
+      });
+  }
+
+  test("a synchronous onDelta returning a generator object neither iterates it nor warns", timeout, async (t) => {
+    const warnings = captureWarnings(t);
+    const seen = [];
+    let iterations = 0;
+    function* generate() {
+      iterations += 1;
+      yield "unused";
+    }
+    const { result } = await runLogged(t, async (ctx) => (
+      await ctx.agent.streamer("generate", {
+        onDelta: (delta) => {
+          seen.push(delta.text);
+          return generate();
+        },
+      })
+    ).text);
+
+    await warnings.settle();
+    assert.equal(result.output, "generate done");
+    assert.deepEqual(seen, chunksOf("generate done"));
+    assert.equal(iterations, 0);
+    assert.deepEqual(warnings.codes, []);
+  });
 });
 
 // The real worker streams only through the scripted transport, which SDK CI builds without.
@@ -574,5 +680,35 @@ describe("onDelta cancellation against the real worker", () => {
         }, { secrets: { API_TOKEN: "~" }, env: { ORNO_TEST_SCRIPTED_STREAM_GATE: gate.address } });
       assert.deepEqual(seen, [{ kind: "text", text: "π", nodeId: "helper#1", aborted: false }]);
       assert.equal(concurrentText, "Concurrent answer");
+    });
+
+  test("a structural signal stops deltas as soon as it reports aborted, before listener notification",
+    { skip: skipReal, timeout: 30_000 }, async (t) => {
+      const warnings = captureWarnings(t);
+      const seen = [];
+      const listeners = new Set();
+      const signal = {
+        aborted: false,
+        addEventListener(_type, listener) { listeners.add(listener); },
+        removeEventListener(_type, listener) { listeners.delete(listener); },
+      };
+      const { output } = await runOnRealWorker(t, plan(), [turn("One very short answer")], async (ctx) => {
+        const reply = ctx.agent.helper("Stream the answer.", {
+          signal,
+          onDelta: (delta) => {
+            seen.push({ ...delta, aborted: signal.aborted });
+            // Leave the listener unnotified so later frames exercise the signal state check.
+            signal.aborted = true;
+          },
+        });
+        assert.equal(listeners.size, 1);
+        return (await reply).text;
+      });
+
+      await warnings.settle();
+      assert.equal(output, "One very short answer");
+      assert.deepEqual(seen, [{ kind: "text", text: "One", nodeId: "helper#1", aborted: false }]);
+      assert.equal(listeners.size, 0);
+      assert.deepEqual(warnings.codes, []);
     });
 });

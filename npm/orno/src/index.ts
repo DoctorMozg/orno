@@ -281,12 +281,13 @@ function deliverDelta(onDelta: (delta: StreamDelta) => void, frame: DeltaFrame):
     const result: unknown = onDelta(Object.freeze({ kind: frame.kind, text: frame.text, nodeId: frame.nodeId }));
     if (result === null || (typeof result !== "object" && typeof result !== "function")) return;
     const then: unknown = Reflect.get(result, "then");
+    // Ignore ordinary generator objects returned by synchronous wrappers, like other non-thenables.
     if (typeof then !== "function") return;
 
-    // Keep native thenable scheduling and settlement without running the user's getter again.
+    // Keep native settlement while dropping fulfillment values to avoid recursive then lookups.
     void Promise.resolve({
       then(resolve: (value: unknown) => void, reject: (reason: unknown) => void): void {
-        Reflect.apply(then, result, [resolve, reject]);
+        Reflect.apply(then, result, [(): void => resolve(undefined), reject]);
       },
     }).catch((error: unknown) => {
       warnDeltaError(frame.nodeId, errorCategory(error));
