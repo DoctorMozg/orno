@@ -2,7 +2,7 @@
 
 This tutorial writes, validates and runs the smallest pipeline that exercises a real agent loop: one command call, one agent call, a value returned from `run()`. By the end you'll know what each part of a pipeline file does and how to read a run's output.
 
-**Time:** 10 minutes. **Prerequisites:** a Rust toolchain (MSRV 1.95) and a checkout of orno. Steps 1 to 4 need no API key and no network. See [Install](../install.md) if you haven't built orno yet.
+**Time:** 10 minutes. **Prerequisites:** a Rust toolchain (MSRV 1.98.1) and a checkout of orno. Steps 1 to 4 need no API key and no network. See [Install](../install.md) if you haven't built orno yet.
 
 ## What you'll build
 
