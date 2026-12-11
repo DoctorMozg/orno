@@ -1080,6 +1080,14 @@ fn exit_within(
     child: &mut std::process::Child,
     limit: std::time::Duration,
 ) -> Option<std::process::ExitStatus> {
+    exit_within_while(child, limit, || {})
+}
+
+fn exit_within_while(
+    child: &mut std::process::Child,
+    limit: std::time::Duration,
+    mut while_running: impl FnMut(),
+) -> Option<std::process::ExitStatus> {
     let deadline = std::time::Instant::now() + limit;
     loop {
         if let Some(status) = child.try_wait().expect("try waiting for Orno") {
@@ -1090,6 +1098,7 @@ fn exit_within(
             child.wait().expect("reap Orno");
             return None;
         }
+        while_running();
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
@@ -1205,6 +1214,13 @@ fn a_host_that_stops_reading_stdout_cannot_keep_the_worker_past_its_deadline() {
         !status.success(),
         "a run whose output was lost cannot succeed: {stderr}"
     );
+    assert!(
+        stderr
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|entry| entry["level"] == "WARN" && entry["fields"]["sdk.grace_secs"] == 5),
+        "a stalled stdout drain should warn with its grace: {stderr}"
+    );
 }
 
 #[cfg(unix)]
@@ -1242,10 +1258,13 @@ fn sigterm_with_a_held_call_drains_run_finished_and_exits_143() {
 #[cfg(unix)]
 #[test]
 fn closing_stdout_mid_run_ends_the_worker_well_before_its_budget() {
+    use std::time::{Duration, Instant};
+
     let dir = tempfile::tempdir().expect("fixture directory");
     let mut plan = callback_plan(None);
     // Far above the 15 s limit below, so only the broken stdout can end the run in time.
     plan["budget"]["timeout_secs"] = json!(60);
+    plan["commands"] = json!({"probe": {"argv": ["sh", "-c", ":"]}});
     let StartedWorker {
         mut child,
         mut stdin,
@@ -1254,12 +1273,24 @@ fn closing_stdout_mid_run_ends_the_worker_well_before_its_budget() {
     } = StartedWorker::start(scripted_lookup_command(dir.path()), &plan);
 
     drop(stdout);
-    send(
-        &mut stdin,
-        &json!({"type": "call", "id": 1, "kind": "agent", "name": "helper",
-            "payload": {"prompt": "who is ada?"}}),
-    );
-    let status = exit_within(&mut child, std::time::Duration::from_secs(15));
+    let agent = json!({"type": "call", "id": 1, "kind": "agent", "name": "helper",
+        "payload": {"prompt": "who is ada?"}});
+    drop(writeln!(stdin, "{agent}"));
+
+    // Another test spawning a child can briefly keep the pipe open past drop(stdout).
+    let interval = Duration::from_secs(1);
+    let mut next_probe = Instant::now() + interval;
+    let mut id = 2;
+    let status = exit_within_while(&mut child, Duration::from_secs(15), || {
+        let now = Instant::now();
+        if now >= next_probe {
+            let probe = json!({"type": "call", "id": id, "kind": "cmd", "name": "probe",
+                "payload": {"args": []}});
+            drop(writeln!(stdin, "{probe}"));
+            id += 1;
+            next_probe = now + interval;
+        }
+    });
     drop(stdin);
     let stderr = stderr_reader.text();
 
@@ -1285,7 +1316,15 @@ fn an_ok_run_whose_final_frames_cannot_be_written_exits_non_zero() {
         stderr: stderr_reader,
     } = StartedWorker::start(sdk_command(), &small_budget());
 
+    // Read the last frame sent before finish so an earlier write cannot end the run.
+    let (started, stdout) = read_message_within(stdout);
+    assert_eq!(
+        started["event"]["event"]["type"], "run_started",
+        "{started}"
+    );
     drop(stdout);
+    // Give other children time to close any read ends inherited while spawning.
+    std::thread::sleep(std::time::Duration::from_millis(500));
     send(&mut stdin, &finish_frame());
     let status = exit_within(&mut child, std::time::Duration::from_secs(15));
     drop(stdin);

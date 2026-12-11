@@ -22,7 +22,7 @@ pub(super) const STDOUT_DRAIN_GRACE: Duration = Duration::from_secs(5);
 pub(super) enum Drain {
     /// Every queued line was written.
     Clean,
-    /// A write failed or the cap was crossed, so part of the stream was dropped.
+    /// The stream was dropped or the writer exited without reporting completion.
     Broken,
     /// The writer was still busy when the grace ran out.
     TimedOut,
@@ -47,7 +47,7 @@ struct WriterState {
 }
 
 struct Shutdown {
-    /// Disconnects when the writer thread ends, i.e. the closed queue is drained.
+    /// Receives a marker only when the write loop returns normally.
     writer_done: mpsc::Receiver<()>,
     result: Option<Drain>,
 }
@@ -85,7 +85,8 @@ impl SdkOut {
             .name("orno-sdk-stdout".to_string())
             .spawn(move || {
                 write_lines(writer, &receiver, &writer_state);
-                drop(done);
+                // A disconnected receiver means shutdown already gave up or the queue is gone.
+                let _ = done.send(());
             })?;
         Ok(Self(Arc::new(Queue {
             state,
@@ -174,16 +175,21 @@ impl SdkOut {
                 .unwrap_or_else(PoisonError::into_inner)
                 .take(),
         );
-        let drained = matches!(
-            shutdown.writer_done.recv_timeout(grace),
-            Err(mpsc::RecvTimeoutError::Disconnected)
-        );
+        let completion = match shutdown.writer_done.recv_timeout(grace) {
+            Ok(()) => Drain::Clean,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Drain::Broken,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                tracing::warn!(
+                    sdk.grace_secs = grace.as_secs(),
+                    "SDK stdout drain timed out"
+                );
+                Drain::TimedOut
+            },
+        };
         let drain = if self.is_broken() {
             Drain::Broken
-        } else if drained {
-            Drain::Clean
         } else {
-            Drain::TimedOut
+            completion
         };
         tracing::debug!(sdk.drain = ?drain, "SDK stdout shut down");
         shutdown.result = Some(drain);
@@ -344,6 +350,26 @@ mod tests {
     fn stuck() -> (StuckWriter, mpsc::Sender<()>) {
         let (release, wait) = mpsc::channel();
         (StuckWriter(wait), release)
+    }
+
+    struct PanickingWriter;
+
+    impl Write for PanickingWriter {
+        fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+            panic!("writer panicked");
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_writer_panic_is_a_broken_drain() {
+        let out = SdkOut::new(PanickingWriter, BIG_CAP).expect("start the writer");
+        out.enqueue(b"lost frame".to_vec());
+
+        assert_eq!(shutdown_within(&out, Duration::from_secs(1)), Drain::Broken);
     }
 
     /// A writer that keeps up, just slowly.
