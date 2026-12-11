@@ -1034,20 +1034,26 @@ impl StdoutFrame {
         let bytes = self.encode()?;
         let mut offset = 0;
         let mut waited = false;
+        let expired = || {
+            run_deadline
+                .get()
+                .is_some_and(|deadline| Instant::now() >= *deadline)
+        };
         while offset < bytes.len() {
+            let starting_callback = offset == 0 && matches!(self.body, FrameBody::Callback { .. });
             let write = || {
-                // Give closing frames one immediate attempt even on normal wall-clock expiry.
-                if (waited || offset > 0)
-                    && run_deadline
-                        .get()
-                        .is_some_and(|deadline| Instant::now() >= *deadline)
-                {
+                // This check runs under the hub lock for a callback's first byte.
+                if starting_callback && expired() {
+                    return Ok(0);
+                }
+                if (waited || offset > 0) && expired() {
                     return Err(stdout_timeout());
                 }
                 stdout.write(&bytes[offset..])
             };
             match self.write_step(offset, write)? {
                 None => return Ok(false),
+                Some(0) if starting_callback && expired() => return Ok(false),
                 // A Windows byte pipe can report a successful write of zero bytes when full.
                 Some(0) => {
                     let now = Instant::now();
@@ -1203,6 +1209,34 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             panic!("SDK writes must reach stdout without a buffered flush")
         }
+    }
+
+    #[tokio::test]
+    async fn pending_callback_cannot_start_at_the_run_deadline() {
+        let (hub, mut calls) = CallbackHub::new();
+        let handler = lookup(&hub);
+        let bash_env = BashEnv::default();
+        let (call, _invoke) = queued_call(&handler, &bash_env, &mut calls).await;
+        let frame = StdoutFrame {
+            body: FrameBody::Callback {
+                id: call.id,
+                hub: Arc::clone(&hub),
+                message: callback_frame(&hub, call).expect("pending callback"),
+            },
+            receipt: FlushReceipt::None,
+        };
+        let deadline = OnceLock::from(tokio::time::Instant::now());
+        let mut stdout = ControlledStdout {
+            available: usize::MAX,
+            ..ControlledStdout::default()
+        };
+
+        let sent = frame
+            .write_to(&mut stdout, &deadline, |_| panic!("stdout is writable"))
+            .expect("expiry skips the callback without failing stdout");
+        assert!(!sent, "a pending callback must not start after expiry");
+        assert_eq!(stdout.attempts, 0);
+        assert!(stdout.bytes.is_empty());
     }
 
     #[tokio::test]
@@ -2162,6 +2196,7 @@ mod tests {
         stdout
             .read_line(&mut line)
             .expect("read the large queued reply");
+        assert!(line.ends_with('\n'), "the queued reply is unterminated");
         let reply: Value = serde_json::from_str(&line).expect("the queued frame is intact");
         assert_eq!(reply["type"], "reply");
         assert_eq!(reply["id"], 2);
@@ -2171,15 +2206,31 @@ mod tests {
             payload.len() == SLOW_HOST_REPLY_BYTES && payload.bytes().all(|byte| byte == b'x'),
             "the queued reply changed its payload"
         );
-        for tail in stdout.lines() {
-            let tail = tail.expect("read through subprocess EOF");
-            if let Ok(frame) = serde_json::from_str::<Value>(&tail) {
+        line.clear();
+        while stdout
+            .read_line(&mut line)
+            .expect("read through subprocess EOF")
+            > 0
+        {
+            let tail = line
+                .strip_suffix('\n')
+                .expect("subprocess output must end with a newline")
+                .trim_end_matches('\r');
+            if !matches!(
+                tail,
+                "" | "ok"
+                    | "test commands::run::sdk::tests::settle_counts_backpressured_queued_replies_in_the_cancel_grace ... ok"
+                    | "test commands::run::sdk::tests::settle_expires_reply_queued_before_terminal ... ok"
+            ) && !tail.starts_with("test result: ok. 1 passed; 0 failed;")
+            {
+                let frame: Value = serde_json::from_str(tail).expect("valid SDK tail frame");
                 assert_ne!(
                     frame["type"], "reply",
                     "unexpected extra reply {}",
                     frame["id"]
                 );
             }
+            line.clear();
         }
         drained_tx.send(()).expect("test awaits full output");
     }
