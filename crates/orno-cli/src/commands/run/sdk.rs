@@ -20,6 +20,7 @@ use serde_json::{Number, Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
+use super::sdk_out::SdkOut;
 use super::{RunFlags, max_parallel_calls};
 
 /// Version of the frames below; the `ready` frame announces it.
@@ -32,9 +33,13 @@ const CAPABILITIES: [&str; 1] = ["cancel"];
 /// their own `cancelled` reason rather than the run's teardown.
 const CANCEL_SETTLE_GRACE: Duration = Duration::from_secs(2);
 
+/// Why the run ends when the host's stdout breaks; the drain then reports the lost output.
+const STDOUT_STOPPED: &str = "SDK host stopped reading stdout";
+
 pub(super) struct Session {
     pub(super) run_id: String,
     pub(super) disconnected: oneshot::Receiver<()>,
+    pub(super) out: SdkOut,
     incoming: mpsc::Receiver<Result<Incoming>>,
     callbacks: Arc<CallbackHub>,
     callback_calls: mpsc::UnboundedReceiver<CallbackCall>,
@@ -187,6 +192,7 @@ impl Session {
     /// Opens the session; callback tool calls sent through `callbacks` reach the host
     /// once the run starts, and the hub closes when the host goes away.
     pub(super) async fn open(
+        out: SdkOut,
         callbacks: Arc<CallbackHub>,
         callback_calls: mpsc::UnboundedReceiver<CallbackCall>,
     ) -> Result<(Self, StartRequest)> {
@@ -206,25 +212,34 @@ impl Session {
         let mut session = Self {
             run_id: new_run_id(),
             disconnected,
+            out,
             incoming: receiver,
             callbacks,
             callback_calls,
         };
-        send(&json!({
-            "type": "ready",
-            "run_id": session.run_id,
-            "version": env!("CARGO_PKG_VERSION"),
-            "protocol": PROTOCOL,
-            "capabilities": CAPABILITIES,
-        }))?;
-        match session.incoming.recv().await.transpose()? {
+        send(
+            &session.out,
+            &json!({
+                "type": "ready",
+                "run_id": session.run_id,
+                "version": env!("CARGO_PKG_VERSION"),
+                "protocol": PROTOCOL,
+                "capabilities": CAPABILITIES,
+            }),
+        )?;
+        // A host that closed stdout but keeps stdin open would otherwise never send `start`.
+        let request = tokio::select! {
+            request = session.incoming.recv() => request,
+            () = session.out.broken() => bail!(STDOUT_STOPPED),
+        };
+        match request.transpose()? {
             Some(Incoming::Start(plan)) => Ok((session, plan)),
             _ => bail!("expected an SDK run plan"),
         }
     }
 
     pub(super) fn start(mut self, tasks: &mut JoinSet<()>) -> Result<ScriptRun> {
-        send(&json!({"type": "started"}))?;
+        send(&self.out, &json!({"type": "started"}))?;
         let (events, receiver) = mpsc::unbounded_channel();
         tasks.spawn(async move {
             let result = bridge(&mut self, &events).await;
@@ -291,8 +306,9 @@ async fn bridge(
                 Some(Err(err)) => return Err(protocol_error(&err)),
                 None => return Err(ScriptError::Cancelled),
             },
-            Some(reply) = replies.recv() => in_flight.write_reply(&reply)?,
-            Some(call) = session.callback_calls.recv() => write_callback(&session.callbacks, call)?,
+            Some(reply) = replies.recv() => in_flight.write_reply(&session.out, &reply)?,
+            Some(call) = session.callback_calls.recv() => write_callback(session, call)?,
+            () = session.out.broken() => return Err(ScriptError::Engine(STDOUT_STOPPED.to_string())),
         }
     }
 }
@@ -322,11 +338,11 @@ impl InFlight {
         tracing::debug!(sdk.call_id = id, node.id = %node_id, "SDK agent call cancelled");
     }
 
-    fn write_reply(&mut self, reply: &ExternalReply) -> Result<(), ScriptError> {
+    fn write_reply(&mut self, out: &SdkOut, reply: &ExternalReply) -> Result<(), ScriptError> {
         self.handles.remove(&reply.id);
         self.cancelled.remove(&reply.id);
-        send(&json!({"type": "reply", "id": reply.id, "ok": reply.ok, "value": reply.value}))
-            .map_err(|err| protocol_error(&err))
+        let frame = json!({"type": "reply", "id": reply.id, "ok": reply.ok, "value": reply.value});
+        send(out, &frame).map_err(|err| protocol_error(&err))
     }
 
     /// Forwards replies and callbacks until every cancelled call replied or the grace
@@ -340,9 +356,10 @@ impl InFlight {
         tokio::pin!(grace);
         while !self.cancelled.is_empty() {
             tokio::select! {
-                Some(reply) = replies.recv() => self.write_reply(&reply)?,
-                Some(call) = session.callback_calls.recv() => {
-                    write_callback(&session.callbacks, call)?;
+                Some(reply) = replies.recv() => self.write_reply(&session.out, &reply)?,
+                Some(call) = session.callback_calls.recv() => write_callback(session, call)?,
+                () = session.out.broken() => {
+                    return Err(ScriptError::Engine(STDOUT_STOPPED.to_string()));
                 },
                 () = &mut grace => {
                     tracing::warn!(
@@ -357,9 +374,9 @@ impl InFlight {
     }
 }
 
-fn write_callback(hub: &CallbackHub, call: CallbackCall) -> Result<(), ScriptError> {
-    match callback_frame(hub, call) {
-        Some(frame) => send(&frame).map_err(|err| protocol_error(&err)),
+fn write_callback(session: &Session, call: CallbackCall) -> Result<(), ScriptError> {
+    match callback_frame(&session.callbacks, call) {
+        Some(frame) => send(&session.out, &frame).map_err(|err| protocol_error(&err)),
         None => Ok(()),
     }
 }
@@ -433,7 +450,7 @@ fn protocol_error(err: &anyhow::Error) -> ScriptError {
     ScriptError::Engine(err.to_string())
 }
 
-pub(super) fn send_finished(outcome: &ScriptRunOutcome) -> Result<()> {
+pub(super) fn send_finished(out: &SdkOut, outcome: &ScriptRunOutcome) -> Result<()> {
     let error = outcome.error.as_ref().map(ToString::to_string);
     let mut finished = json!({"type": "finished", "ok": outcome.ok});
     if let Some(output) = &outcome.output {
@@ -442,46 +459,42 @@ pub(super) fn send_finished(outcome: &ScriptRunOutcome) -> Result<()> {
     if let Some(error) = error {
         finished["error"] = Value::String(error);
     }
-    send(&finished)
+    send(out, &finished)
 }
 
-fn send(message: &Value) -> Result<()> {
+fn send(out: &SdkOut, message: &Value) -> Result<()> {
     let line = serde_json::to_vec(message).context("encoding an SDK run response")?;
-    write_line(&[&line]).context("writing an SDK run response")
+    out.enqueue(line);
+    Ok(())
 }
 
-pub(super) fn event_sink() -> StreamingSink {
-    StreamingSink::new(Box::new(EventWriter(Vec::new())))
+pub(super) fn event_sink(out: SdkOut) -> StreamingSink {
+    StreamingSink::new(Box::new(EventWriter {
+        frame: Vec::new(),
+        out,
+    }))
 }
 
-// StreamingSink assigns and serializes the envelope. Keep the whole
-// frame under one stdout lock so a concurrent reply cannot split it.
-struct EventWriter(Vec<u8>);
+// StreamingSink assigns and serializes the envelope. Queue the whole
+// frame as one line so a concurrent reply cannot split it.
+struct EventWriter {
+    frame: Vec<u8>,
+    out: SdkOut,
+}
 
 impl Write for EventWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.extend_from_slice(bytes);
+        self.frame.extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let result = write_line(&[
-            br#"{"type":"event","event":"#,
-            self.0.trim_ascii_end(),
-            b"}",
-        ]);
-        self.0.clear();
-        result
+        let envelope = self.frame.trim_ascii_end();
+        let line = [br#"{"type":"event","event":"#.as_slice(), envelope, b"}"].concat();
+        self.frame.clear();
+        self.out.enqueue(line);
+        Ok(())
     }
-}
-
-fn write_line(parts: &[&[u8]]) -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
-    for part in parts {
-        stdout.write_all(part)?;
-    }
-    stdout.write_all(b"\n")?;
-    stdout.flush()
 }
 
 #[cfg(test)]

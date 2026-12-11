@@ -6,6 +6,7 @@
 //! - `js_tape`   — `--record` / `--resume` recordings
 //! - `agent`     — builtin tools, sandbox preparation, `LoopAgent` wiring
 //! - `mcp`       — MCP server spawn, tool handlers and shutdown
+//! - `sdk_out`   — ordered, bounded SDK stdout queue drained by one writer thread
 //! - `secrets`   — dotenv parsing, inline `-e` handling, `resolve_declared`
 //! - `transport` — `GenAiTransport` and the test transport escape hatch
 
@@ -14,6 +15,7 @@ pub(crate) mod js;
 mod js_tape;
 mod mcp;
 mod sdk;
+mod sdk_out;
 pub(crate) mod secrets;
 pub(super) mod transport;
 
