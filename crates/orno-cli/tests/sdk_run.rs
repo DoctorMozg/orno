@@ -646,6 +646,79 @@ fn sdk_stream_structured_output_only_streams_the_model_text() {
 }
 
 #[test]
+fn sdk_stream_structured_reply_preserves_resolved_pii_policy() {
+    let response = json!({"content": "", "finish_reason": "tool_calls", "tool_calls": [
+        {"call_id": "respond", "fn_name": "Respond", "fn_arguments": {"answer": "fixturetail"}}
+    ]});
+    let answer = json!({"answer": "fixturetail"});
+    let field = json!({"fields": [{"id": "mask-text", "pointer": "/text", "action": "redact"}]});
+    let recognizer = json!({"recognizers": [{"id": "mask-serialized-answer", "kind": "regex",
+        "pattern": r#""answer":"fixturetail""#, "action": "redact"}]});
+    let answer_field = json!({"fields": [
+        {"id": "mask-answer", "pointer": "/json/answer", "action": "redact"}
+    ]});
+    for (default, override_, expected) in [
+        (field.clone(), None, None),
+        (field, Some(json!(false)), Some(answer)),
+        (json!(false), Some(recognizer), None),
+        (
+            answer_field,
+            None,
+            Some(json!({"answer": "[REDACTED:FIELD]"})),
+        ),
+    ] {
+        let mut plan = stream_plan();
+        plan["agents"]["helper"]["output_schema"] = json!({"type": "object",
+            "properties": {"answer": {"type": "string"}}, "required": ["answer"]});
+        plan["middleware"] = json!({"pii": default});
+        if let Some(pii) = override_ {
+            plan["agents"]["helper"]["middleware"] = json!({"pii": pii});
+        }
+        let timeline = sdk_stream_call(&plan, &response, &json!({}), false);
+        assert!(timeline.iter().any(|frame| {
+            let event = &frame["event"]["event"];
+            event["type"] == "node_finished" && event["ok"] == true
+        }));
+        let reply = timeline
+            .iter()
+            .find(|frame| frame["type"] == "reply")
+            .unwrap();
+        assert_eq!(reply["ok"], expected.is_some());
+        if let Some(answer) = expected {
+            assert_eq!(reply["value"]["json"], answer);
+            assert_eq!(reply["value"]["text"], answer.to_string());
+        } else {
+            assert_eq!(reply["value"]["kind"], "privacy_blocked");
+            assert!(reply["value"].get("text").is_none());
+        }
+    }
+}
+
+#[test]
+fn sdk_stream_command_ignores_a_same_named_agent_schema() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let mut plan = stream_plan();
+    plan["agents"]["helper"]["output_schema"] = json!({"type": "object"});
+    plan["commands"] = json!({"helper": {"argv": ["printf", "fixturetail"]}});
+    let response = json!({"content": "", "finish_reason": "stop"});
+    let mut worker = StreamWorker::start(dir.path(), &plan, &response, &json!({}), None);
+    send(
+        &mut worker.stdin,
+        &json!({"type": "call", "id": 41, "kind": "cmd", "name": "helper", "payload": {}}),
+    );
+    let mut timeline = Vec::new();
+    worker.read_through_reply(&mut timeline);
+    let timeline = worker.finish(timeline);
+    let reply = timeline
+        .iter()
+        .find(|frame| frame["type"] == "reply")
+        .unwrap();
+    assert_eq!(reply["id"], 41);
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["value"]["stdout"], "fixturetail");
+}
+
+#[test]
 fn sdk_stream_redacts_overlapping_secrets_across_frames() {
     let response = json!({"content": "before abc-XYZ-def after", "finish_reason": "stop"});
     let secrets = json!({"FIRST": "abc-XYZ", "SECOND": "XYZ-def"});
