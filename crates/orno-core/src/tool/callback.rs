@@ -82,39 +82,47 @@ pub(crate) enum CallbackFailure {
 /// Held by the SDK session while a terminal frame settles. Releases deferred failure
 /// publication once the bridge has drained replies.
 #[derive(Debug)]
-#[must_use = "dropping the cutoff releases refused callbacks at once"]
+#[must_use = "dropping the cutoff seals admission and releases accepted callbacks"]
 pub struct DispatchCutoff {
     publications: watch::Sender<Publications>,
 }
 
 impl DispatchCutoff {
-    /// Releases refused calls and waits until publication seals.
-    pub async fn release(self) {
-        let mut publications = self.publications.subscribe();
-        self.allow_publication();
-        drop(publications.wait_for(Publications::sealed).await);
+    /// Stops new publications from enrolling while retaining accepted tickets.
+    pub fn seal_admission(&self) {
+        self.publications
+            .send_if_modified(|state| !std::mem::replace(&mut state.admission_closed, true));
     }
 
-    fn allow_publication(&self) {
+    /// Releases accepted callbacks and waits for their publications to settle.
+    pub async fn release(self) {
+        let mut publications = self.publications.subscribe();
         self.publications
             .send_if_modified(|state| !std::mem::replace(&mut state.released, true));
+        drop(publications.wait_for(Publications::settled).await);
     }
 }
 
 impl Drop for DispatchCutoff {
     fn drop(&mut self) {
-        self.allow_publication();
+        self.publications.send_if_modified(|state| {
+            let changed = !state.admission_closed || !state.released;
+            state.admission_closed = true;
+            state.released = true;
+            changed
+        });
     }
 }
 
 #[derive(Debug, Default)]
 struct Publications {
     released: bool,
+    admission_closed: bool,
     active: usize,
 }
 
 impl Publications {
-    fn sealed(&self) -> bool {
+    fn settled(&self) -> bool {
         self.released && self.active == 0
     }
 }
@@ -130,7 +138,7 @@ impl CutoffPublication {
         // dropping the last ticket cannot reopen it.
         publications
             .send_if_modified(|state| {
-                if state.sealed() {
+                if state.admission_closed || state.settled() {
                     return false;
                 }
                 state.active += 1;
@@ -872,6 +880,41 @@ mod tests {
             panic!("expected a terminal refusal, got {result:?}");
         };
         assert!(super::CutOffCause::of(source.as_ref()).is_some());
+    }
+
+    #[cfg(feature = "script")]
+    #[tokio::test]
+    async fn dropping_cutoff_seals_enrollment_with_an_active_ticket() {
+        let (handler, hub, _rx) = lookup(None);
+        let cutoff = hub.close_dispatch();
+        let accepted = handler.invoke(invocation(), json!({"q": "accepted"})).await;
+        let Err(ToolError::Invocation { source, .. }) = &accepted else {
+            panic!("expected a terminal refusal, got {accepted:?}");
+        };
+        assert!(
+            super::CutOffCause::of(source.as_ref())
+                .unwrap()
+                .publication
+                .is_some()
+        );
+
+        assert!(
+            tokio::time::timeout_at(tokio::time::Instant::now(), cutoff.release())
+                .await
+                .is_err(),
+            "the held ticket outlives the publication deadline"
+        );
+        let late = handler.invoke(invocation(), json!({"q": "late"})).await;
+        let Err(ToolError::Invocation { source, .. }) = late else {
+            panic!("expected a terminal refusal, got {late:?}");
+        };
+        assert!(
+            super::CutOffCause::of(source.as_ref())
+                .unwrap()
+                .publication
+                .is_none()
+        );
+        drop(accepted);
     }
 
     #[cfg(feature = "script")]
