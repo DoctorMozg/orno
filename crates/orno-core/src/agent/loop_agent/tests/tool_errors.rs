@@ -1,4 +1,6 @@
+use std::future::poll_fn;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use rstest::rstest;
@@ -13,7 +15,9 @@ use crate::error::{AgentError, RecoverableKind, ToolError};
 use crate::events::{InMemorySink, Redactor};
 use crate::llm::{OrnoChatMessage, ReasoningPart};
 use crate::pipeline::Root;
-use crate::tool::{ReadHandler, ToolEffect, ToolHandler, ToolInvocation};
+use crate::tool::{
+    CallbackHub, CallbackToolHandler, ReadHandler, ToolEffect, ToolHandler, ToolInvocation,
+};
 
 /// Handler whose every call fails with a freshly built error.
 struct FailingTool {
@@ -56,76 +60,170 @@ fn agent_with(
     })
 }
 
-struct RetiredCallback {
-    cancel_on_invoke: Option<CancelHandle>,
+#[derive(Clone, Copy)]
+enum CallbackFailure {
+    Retired,
+    HostGone { cancel: bool },
+    UnrelatedBrokenPipe,
+}
+
+struct FailingCallback {
+    failure: CallbackFailure,
+    awaiting_host: bool,
+    cancel: CancelHandle,
+    hub: Arc<CallbackHub>,
+    handler: CallbackToolHandler,
+}
+
+impl FailingCallback {
+    fn trigger_failure(&self, node_id: &str) -> Result<(), ToolError> {
+        match self.failure {
+            CallbackFailure::Retired => {
+                self.cancel.cancel();
+                self.hub.cancel_node(node_id);
+            },
+            CallbackFailure::HostGone { cancel } => {
+                self.hub.close();
+                if cancel {
+                    self.cancel.cancel();
+                }
+            },
+            CallbackFailure::UnrelatedBrokenPipe => {
+                self.cancel.cancel();
+                return Err(ToolError::Invocation {
+                    name: self.name().into(),
+                    source: Box::new(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "a Rust handler's own connection broke",
+                    )),
+                });
+            },
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
-impl ToolHandler for RetiredCallback {
+impl ToolHandler for FailingCallback {
     fn name(&self) -> &str {
-        "callback.lookup"
+        self.handler.name()
     }
     fn description(&self) -> &str {
-        "Looks up a user."
+        self.handler.description()
     }
     fn schema(&self) -> serde_json::Value {
-        json!({})
+        self.handler.schema()
     }
     fn effect(&self) -> ToolEffect {
-        ToolEffect::ReadOnly
+        self.handler.effect()
     }
     async fn invoke(
         &self,
-        _inv: ToolInvocation<'_>,
-        _args: serde_json::Value,
+        inv: ToolInvocation<'_>,
+        args: serde_json::Value,
     ) -> Result<String, ToolError> {
-        if let Some(handle) = &self.cancel_on_invoke {
-            handle.cancel();
-        }
-        Err(ToolError::Invocation {
-            name: self.name().into(),
-            source: Box::new(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "the SDK host that serves callback tools disconnected",
-            )),
+        let node_id = inv.node_id;
+        let mut callback = self.handler.invoke(inv, args);
+        poll_fn(|cx| {
+            if self.awaiting_host {
+                assert!(
+                    callback.as_mut().poll(cx).is_pending(),
+                    "the waiter must be registered"
+                );
+            }
+            self.trigger_failure(node_id)?;
+            let result = callback.as_mut().poll(cx);
+            assert!(
+                result.is_ready(),
+                "the callback failure must settle without yielding"
+            );
+            result
         })
+        .await
     }
 }
 
 #[rstest]
-#[case::cancel_during_callback_poll(true)]
-#[case::host_disconnect_without_cancel(false)]
+#[case::cancel_before_sending(CallbackFailure::Retired, false, None)]
+#[case::cancel_after_registering_waiter(CallbackFailure::Retired, true, None)]
+#[case::host_disconnect_without_cancel(
+    CallbackFailure::HostGone { cancel: false },
+    false,
+    Some("the SDK host that serves callback tools disconnected")
+)]
+#[case::host_disconnect_with_cancel(
+    CallbackFailure::HostGone { cancel: true },
+    false,
+    Some("the SDK host that serves callback tools disconnected")
+)]
+#[case::host_disconnect_after_registering_waiter_with_cancel(
+    CallbackFailure::HostGone { cancel: true },
+    true,
+    Some("the SDK host that serves callback tools disconnected")
+)]
+#[case::unrelated_broken_pipe_with_cancel(
+    CallbackFailure::UnrelatedBrokenPipe,
+    false,
+    Some("a Rust handler's own connection broke")
+)]
 #[tokio::test]
-async fn retired_callback_prefers_a_fired_call_signal(#[case] cancel_on_invoke: bool) {
+async fn callback_failure_checks_cancellation_only_for_retirement(
+    #[case] failure: CallbackFailure,
+    #[case] awaiting_host: bool,
+    #[case] expected_io_error: Option<&str>,
+) {
     let transport = Arc::new(RecordingScriptedTransport::new(vec![tool_calls_response(
         &[("c1", "callback_lookup", json!({}))],
     )]));
     let (handle, signal) = cancel_pair();
+    let (hub, mut host_calls) = CallbackHub::new();
+    let spec = serde_json::from_value(json!({
+        "description": "Looks up a user.",
+        "input_schema": {"type": "object"},
+        "effect": "read_only"
+    }))
+    .expect("callback spec");
+    let handler = CallbackToolHandler::new("lookup", &spec, Arc::clone(&hub));
     let agent = agent_with(
         transport,
-        vec![Arc::new(RetiredCallback {
-            cancel_on_invoke: cancel_on_invoke.then_some(handle),
+        vec![Arc::new(FailingCallback {
+            failure,
+            awaiting_host,
+            cancel: handle,
+            hub,
+            handler,
         })],
     );
     let mut req = request();
     req.allowed_tools = vec!["callback.lookup".into()];
     req.cancel = Some(signal);
 
-    let err = agent
-        .run("run_test", "n", req)
+    let err = tokio::time::timeout(Duration::from_secs(10), agent.run("run_test", "n", req))
         .await
+        .expect("the failed callback must settle without a host reply")
         .result
         .expect_err("the callback could not complete");
-    if cancel_on_invoke {
-        assert!(matches!(err, AgentError::Cancelled), "{err:?}");
-    } else {
+    if awaiting_host {
+        let sent = host_calls
+            .try_recv()
+            .expect("registered callback reached the host");
+        assert_eq!(sent.agent_node_id, "n");
+        assert_eq!(sent.tool, "lookup");
+    }
+    assert!(
+        host_calls.try_recv().is_err(),
+        "an unexpected callback reached the host"
+    );
+    if let Some(expected_io_error) = expected_io_error {
         assert!(
             matches!(&err, AgentError::Tool { source: ToolError::Invocation { name, source }, .. }
                 if name == "callback.lookup"
                     && source.downcast_ref::<std::io::Error>().is_some_and(|err|
-                        err.kind() == std::io::ErrorKind::BrokenPipe)),
+                        err.kind() == std::io::ErrorKind::BrokenPipe && err.to_string() == expected_io_error)),
             "{err:?}"
         );
+    } else {
+        assert!(matches!(err, AgentError::Cancelled), "{err:?}");
     }
 }
 

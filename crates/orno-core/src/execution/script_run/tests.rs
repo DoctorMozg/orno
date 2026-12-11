@@ -1436,7 +1436,8 @@ impl NodeExecutor for HeldAgentExecutor {
 #[case::keeps_budget_charge(true)]
 #[tokio::test]
 async fn sdk_cancel_settles_behind_a_live_queued_call(#[case] over_budget: bool) {
-    use std::future::Future as _;
+    use std::future::{Future as _, poll_fn};
+    use std::task::Poll;
 
     let s = script(&spec_json(&budget(3, 30)), "return 1;");
     let agent = Arc::new(HeldAgentExecutor::default());

@@ -13,14 +13,11 @@ mod call;
 mod tape;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::future::{Future, poll_fn};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::task::{Id, JoinError, JoinSet};
+use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 use tokio::time::Instant;
 use tracing::instrument;
 use tracing::instrument::WithSubscriber;
@@ -441,18 +438,27 @@ struct CallStart {
     identity_blocked: bool,
 }
 
-type QueuedCancel = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
+struct PendingCall {
+    call: HostCall,
+    cancel_watch: Option<AbortHandle>,
+}
 
-async fn next_queued_cancel(watches: &mut HashMap<String, QueuedCancel>) -> String {
-    poll_fn(|cx| {
-        for (node_id, watch) in &mut *watches {
-            if watch.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(node_id.clone());
-            }
-        }
-        Poll::Pending
-    })
-    .await
+#[derive(Default)]
+struct PendingCalls {
+    by_id: BTreeMap<u64, PendingCall>,
+}
+
+impl PendingCalls {
+    fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+
+    fn pop_front(&mut self) -> Option<HostCall> {
+        // Ordered replay reads the FIFO head and never registers a watch.
+        let (_, pending) = self.by_id.pop_first()?;
+        debug_assert!(pending.cancel_watch.is_none());
+        Some(pending.call)
+    }
 }
 
 /// The mutable state of one run: queue, running tasks, counters.
@@ -469,8 +475,10 @@ struct Driver<'a> {
     agent_calls: u32,
     cmd_calls: u32,
     worktree_calls: u32,
-    pending: VecDeque<HostCall>,
-    queued_cancels: HashMap<String, QueuedCancel>,
+    /// Admission order also lets a cancel notification remove its own call.
+    pending: PendingCalls,
+    next_call_id: u64,
+    queued_cancels: JoinSet<u64>,
     tasks: JoinSet<(HostCall, CallOutput)>,
     running: HashMap<Id, Running>,
     failed: Vec<String>,
@@ -516,8 +524,9 @@ impl<'a> Driver<'a> {
             agent_calls: 0,
             cmd_calls: 0,
             worktree_calls: 0,
-            pending: VecDeque::new(),
-            queued_cancels: HashMap::new(),
+            pending: PendingCalls::default(),
+            next_call_id: 0,
+            queued_cancels: JoinSet::new(),
             tasks: JoinSet::new(),
             running: HashMap::new(),
             failed: Vec::new(),
@@ -568,9 +577,8 @@ impl<'a> Driver<'a> {
                         return end;
                     }
                 },
-                cancelled = next_queued_cancel(&mut self.queued_cancels),
-                    if !self.queued_cancels.is_empty() => {
-                    if let Some(end) = self.settle_queued_cancel(&cancelled).await {
+                Some(cancelled) = self.queued_cancels.join_next() => {
+                    if let Some(end) = self.settle_queued_cancel(cancelled).await {
                         script.abort();
                         return end;
                     }
@@ -617,31 +625,39 @@ impl<'a> Driver<'a> {
             // Bounded by the spec's `merge_into` and the run's wall clock.
             HostKind::Merge => {},
         }
+        let id = self.next_call_id;
+        self.next_call_id += 1;
         // SDK calls can settle without a slot. Keep recorded starts in the tape's order.
-        if call.kind == HostKind::Agent
+        let cancel_watch = if call.kind == HostKind::Agent
             && self.env.recorder.is_none()
             && self.replay.is_none()
             && let Some(signal) = call.controls.cancel.clone()
         {
-            self.queued_cancels.insert(
-                call.node_id(),
-                Box::pin(async move { signal.cancelled().await }),
-            );
-        }
-        self.pending.push_back(call);
+            Some(self.queued_cancels.spawn(async move {
+                signal.cancelled().await;
+                id
+            }))
+        } else {
+            None
+        };
+        self.pending
+            .by_id
+            .insert(id, PendingCall { call, cancel_watch });
         None
     }
 
-    async fn settle_queued_cancel(&mut self, node_id: &str) -> Option<End> {
-        let index = self
-            .pending
-            .iter()
-            .position(|call| call.node_id() == node_id);
-        let Some(call) = index.and_then(|index| self.pending.remove(index)) else {
-            return Some(End::Internal(
-                "cancel watch outlived its queued call".into(),
-            ));
+    async fn settle_queued_cancel(&mut self, cancelled: Result<u64, JoinError>) -> Option<End> {
+        let id = match cancelled {
+            Ok(id) => id,
+            Err(error) if error.is_cancelled() => return None,
+            Err(error) => {
+                return Some(End::Internal(format!(
+                    "queued cancel watch failed: {error}"
+                )));
+            },
         };
+        // Taking the FIFO head may have already retired this watch.
+        let call = self.pending.by_id.remove(&id)?;
         self.start_call(call).await
     }
 
@@ -652,7 +668,7 @@ impl<'a> Driver<'a> {
             return Some(end);
         }
         while self.tasks.len() < self.max_parallel
-            && let Some(call) = self.pending.pop_front()
+            && let Some((_, call)) = self.pending.by_id.pop_first()
         {
             if let Some(end) = self.start_call(call).await {
                 return Some(end);
@@ -661,9 +677,10 @@ impl<'a> Driver<'a> {
         None
     }
 
-    async fn start_call(&mut self, call: HostCall) -> Option<End> {
-        let watched =
-            call.controls.cancel.is_some() && self.queued_cancels.remove(&call.node_id()).is_some();
+    async fn start_call(&mut self, PendingCall { call, cancel_watch }: PendingCall) -> Option<End> {
+        if let Some(watch) = &cancel_watch {
+            watch.abort();
+        }
         let start = match self.prepare_call(&call, None) {
             Ok(start) => start,
             Err(miss) => return Some(End::ReplayMiss(miss)),
@@ -673,7 +690,7 @@ impl<'a> Driver<'a> {
             self.retain_refused_worktree(&call, Some(&NodeFailure::PrivacyBlocked));
         }
         self.start_node(&start.running).await;
-        if watched
+        if cancel_watch.is_some()
             && call
                 .controls
                 .cancel
@@ -681,16 +698,15 @@ impl<'a> Driver<'a> {
                 .is_some_and(CancelSignal::is_cancelled)
         {
             tracing::debug!(node.id = %start.running.node_id, "agent call cancelled before dispatch");
-            let failure = if start.identity_blocked {
-                NodeFailure::PrivacyBlocked
+            let output = if start.identity_blocked {
+                CallOutput::rejected(NodeFailure::PrivacyBlocked)
             } else {
-                NodeFailure::Cancelled {
+                let rejected = CallOutput::rejected(NodeFailure::Cancelled {
                     reason: "cancelled by the embedder".to_string(),
-                }
+                });
+                self.env.protect_settlement(&call, rejected, &start.policy)
             };
-            return self
-                .settle(&start.running, call, CallOutput::rejected(failure))
-                .await;
+            return self.settle(&start.running, call, output).await;
         }
         if let Decision::Replay(entry) = &start.decision {
             let Some(output) = CallOutput::from_entry(entry) else {
@@ -941,9 +957,9 @@ impl<'a> Driver<'a> {
     /// `node_finished`. A call that finished at the same moment keeps its
     /// own outcome.
     async fn cancel_in_flight(&mut self, reason: &str) {
-        self.queued_cancels.clear();
         self.cancel_ordered(reason).await;
         self.tasks.abort_all();
+        self.queued_cancels.shutdown().await;
         while let Some(joined) = self.tasks.join_next_with_id().await {
             let (id, failure) = match joined {
                 Ok((id, (call, output))) => {
