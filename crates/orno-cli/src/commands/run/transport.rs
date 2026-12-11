@@ -64,7 +64,11 @@ fn try_test_transport() -> Result<Option<Arc<dyn LlmTransport>>> {
                 .with_context(|| {
                     format!("parsing scripted tape `{tape_path}` as Vec<LlmResponse>")
                 })?;
-            Ok(Some(Arc::new(ScriptedTransport::new(responses))))
+            let mut transport = ScriptedTransport::new(responses);
+            if let Ok(gate) = std::env::var("ORNO_TEST_SCRIPTED_STREAM_GATE") {
+                transport = transport.with_stream_gate(gate);
+            }
+            Ok(Some(Arc::new(transport)))
         },
         _ => Ok(None),
     }

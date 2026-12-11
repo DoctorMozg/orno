@@ -12,11 +12,11 @@
 //! share bytes can leave a fragment visible.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
-use aho_corasick::{AhoCorasick, MatchKind};
+use aho_corasick::{AhoCorasick, MatchKind, PatternID};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use serde_json::Value;
@@ -24,20 +24,17 @@ use serde_json::Value;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 
-use super::{truncate_excerpt, truncate_tail};
+use super::{TRUNCATION_MARKER, truncate_excerpt, truncate_tail};
 
 /// Derived patterns (embedded base64, per-line, escaped forms) shorter
 /// than this are dropped; a short fragment would over-redact ordinary text.
 const MIN_DERIVED_PATTERN_LEN: usize = 8;
 
-/// Default replacement for a redacted span.
+/// Every visible replacement uses the same marker, independent of credentials.
 pub(crate) const REDACTION_MARKER: &str = "***";
 
-/// Marker for pattern sets where some pattern contains `*`.
-const BLOCK_MARKER: &str = "\u{2588}\u{2588}\u{2588}";
-
-/// Fallback ranges searched when a pattern contains `█`, for use as visible markers.
-const MARKER_SCALARS: [std::ops::RangeInclusive<u32>; 2] = [0x2580..=0x25FF, 0x4E00..=0x9FFF];
+/// Allow typical late registrations to grow beyond the current matching window.
+const MIN_STREAM_HISTORY_BYTES: usize = 4096;
 
 /// Which end of an over-long string survives bounding.
 #[derive(Debug, Clone, Copy)]
@@ -46,9 +43,8 @@ pub(crate) enum Keep {
     Tail,
 }
 
-/// Replaces every occurrence of a known secret value with `"***"`, or with
-/// a marker of a scalar no secret uses when a secret itself contains `*`.
-/// If every marker candidate collides, that pattern set suppresses all output.
+/// Replaces known secret values with a fixed marker when safe. Checks
+/// replacement and omission boundaries against the same compiled patterns.
 ///
 /// Build once per run from the resolved secret map and share across
 /// the runner's emission sites. Empty-valued secrets are dropped; an
@@ -70,22 +66,27 @@ pub struct Redactor {
 /// a scan already running keeps the set it started with.
 struct Patterns {
     /// Patterns registered with the automaton; `Debug` reports their count.
-    values: Vec<String>,
+    values: Vec<Pattern>,
     /// `None` when no secrets were registered so the no-op path costs nothing.
     ac: Option<AhoCorasick>,
     max_secret_len: usize,
-    /// Replacement for a span. A missing marker suppresses output when every candidate collides.
-    marker: Option<Cow<'static, str>>,
+    generation: usize,
+}
+
+#[derive(Clone)]
+struct Pattern {
+    value: String,
+    generation: usize,
 }
 
 impl Default for Patterns {
     fn default() -> Self {
-        Self::compile(Vec::new())
+        Self::compile(Vec::new(), 0)
     }
 }
 
 impl Patterns {
-    fn compile(values: Vec<String>) -> Self {
+    fn compile(values: Vec<Pattern>, generation: usize) -> Self {
         let ac = if values.is_empty() {
             None
         } else {
@@ -95,41 +96,41 @@ impl Patterns {
             Some(
                 AhoCorasick::builder()
                     .match_kind(MatchKind::Standard)
-                    .build(&values)
+                    .build(values.iter().map(|pattern| &pattern.value))
                     .expect("Redactor: Aho-Corasick build failed on valid UTF-8 secret values"),
             )
         };
-        let max_secret_len = values.iter().map(String::len).max().unwrap_or(0);
-        let marker = pick_marker(&values);
+        let max_secret_len = values.iter().map(|p| p.value.len()).max().unwrap_or(0);
         Self {
             values,
             ac,
             max_secret_len,
-            marker,
+            generation,
         }
     }
 
     fn redact<'a>(&self, s: &'a str) -> Cow<'a, str> {
-        let Some(marker) = self.marker.as_deref() else {
-            return if s.is_empty() {
-                Cow::Borrowed(s)
-            } else {
-                Cow::Owned(String::new())
-            };
-        };
         let spans = self.secret_spans(s, 0);
         if spans.is_empty() {
             return Cow::Borrowed(s);
         }
-        let mut out = String::with_capacity(s.len());
+        let mut out = RenderedText::new(self, None);
         let mut last = 0;
         for (start, end) in spans {
-            out.push_str(&s[last..start]);
-            out.push_str(marker);
+            out.append(&s[last..start], false);
+            out.append(REDACTION_MARKER, true);
             last = end;
         }
-        out.push_str(&s[last..]);
-        Cow::Owned(out)
+        out.append(&s[last..], false);
+        Cow::Owned(out.text)
+    }
+
+    fn has_match(&self, text: &str) -> bool {
+        self.ac.as_ref().is_some_and(|ac| ac.is_match(text))
+    }
+
+    fn introduced_at(&self, pattern: PatternID) -> usize {
+        self.values[pattern.as_usize()].generation
     }
 
     /// Overlaps merge, including matches that touch retained bytes of an open span.
@@ -157,27 +158,77 @@ impl Patterns {
     }
 }
 
-/// A registered secret cannot span a replacement made from an unused scalar.
-fn pick_marker(values: &[String]) -> Option<Cow<'static, str>> {
-    if !values.iter().any(|value| value.contains('*')) {
-        return Some(Cow::Borrowed(REDACTION_MARKER));
+/// Renders clean input runs and atomic markers with the same rules in both modes.
+struct RenderedText<'a> {
+    patterns: &'a Patterns,
+    text: String,
+    committed: Option<&'a StreamHistory>,
+    committed_len: usize,
+    blocked: bool,
+}
+
+impl<'a> RenderedText<'a> {
+    fn new(patterns: &'a Patterns, committed: Option<&'a StreamHistory>) -> Self {
+        let suffix = committed.map_or("", |history| history.suffix(patterns.max_secret_len - 1));
+        Self {
+            patterns,
+            text: suffix.to_owned(),
+            committed,
+            committed_len: suffix.len(),
+            blocked: false,
+        }
     }
-    if !values.iter().any(|value| value.contains('\u{2588}')) {
-        return Some(Cow::Borrowed(BLOCK_MARKER));
+
+    fn append(&mut self, mut piece: &str, marker: bool) {
+        let Some(ac) = &self.patterns.ac else {
+            self.text.push_str(piece);
+            return;
+        };
+        let overlap = self.patterns.max_secret_len - 1;
+        while !self.blocked && !piece.is_empty() {
+            let prior_end = self.text.len();
+            let start = self
+                .text
+                .floor_char_boundary(prior_end.saturating_sub(overlap));
+            // An ordinary input run is already clean. Only its join can match.
+            let checked = if marker {
+                piece.len()
+            } else {
+                piece.ceil_char_boundary(overlap.min(piece.len()))
+            };
+            self.text.push_str(&piece[..checked]);
+            let candidate = &self.text[start..];
+            let Some(found) = ac.find(candidate) else {
+                self.text.push_str(&piece[checked..]);
+                return;
+            };
+            if start < self.committed_len
+                && self.committed.is_some_and(|history| {
+                    ac.find_overlapping_iter(candidate).any(|m| {
+                        let start = start + m.start();
+                        start < self.committed_len
+                            && history.predates(
+                                self.committed_len - start,
+                                self.patterns.introduced_at(m.pattern()),
+                            )
+                    })
+                })
+            {
+                self.blocked = true;
+                return;
+            }
+            if marker {
+                self.text.truncate(prior_end);
+                return;
+            }
+
+            // Drop the scalar that completes the first match, then check the new join.
+            let after = start + found.end() - prior_end;
+            self.text
+                .truncate(prior_end + piece.floor_char_boundary(after - 1));
+            piece = &piece[after..];
+        }
     }
-    let used: HashSet<char> = values.iter().flat_map(|value| value.chars()).collect();
-    let scalar = MARKER_SCALARS
-        .into_iter()
-        .flatten()
-        .filter_map(char::from_u32)
-        .find(|scalar| !used.contains(scalar));
-    if scalar.is_none() {
-        tracing::warn!(
-            pattern_count = values.len(),
-            "redaction suppressed because every marker candidate collides with a secret"
-        );
-    }
-    scalar.map(|scalar| Cow::Owned(scalar.to_string().repeat(3)))
 }
 
 /// Lowercase hex of `bytes`, without a dependency for one call.
@@ -206,15 +257,16 @@ impl Redactor {
             }
             return true;
         }
-        if self.is_noop() {
+        let patterns = self.current();
+        if patterns.ac.is_none() {
             return true;
         }
         if matches!(boundary, Boundary::Content) {
-            self.redact_json(value);
+            Self::redact_value(&patterns, value);
             return true;
         }
         let mut clean = value.clone();
-        self.redact_json(&mut clean);
+        Self::redact_value(&patterns, &mut clean);
         if clean == *value {
             return true;
         }
@@ -285,13 +337,24 @@ impl Redactor {
     }
 
     fn from_values(values: Vec<String>) -> Self {
+        let patterns = values
+            .into_iter()
+            .map(|value| Pattern {
+                value,
+                generation: 0,
+            })
+            .collect();
         Self {
-            patterns: RwLock::new(Arc::new(Patterns::compile(values))),
+            patterns: RwLock::new(Arc::new(Patterns::compile(patterns, 0))),
         }
     }
 
     fn current(&self) -> Arc<Patterns> {
-        Arc::clone(&self.patterns.read().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(&self.read_patterns())
+    }
+
+    fn read_patterns(&self) -> RwLockReadGuard<'_, Arc<Patterns>> {
+        self.patterns.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Add a secret that only exists after construction, such as an
@@ -305,11 +368,23 @@ impl Redactor {
             .patterns
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut values = guard.values.clone();
-        values.extend(Self::expand_encodings(&[secret]));
-        values.sort();
-        values.dedup();
-        *guard = Arc::new(Patterns::compile(values));
+        let generation = guard.generation + 1;
+        let added = Self::expand_encodings(&[secret])
+            .into_iter()
+            .filter(|value| {
+                guard
+                    .values
+                    .binary_search_by(|p| p.value.cmp(value))
+                    .is_err()
+            })
+            .map(|value| Pattern { value, generation })
+            .collect::<Vec<_>>();
+        if !added.is_empty() {
+            let mut values = guard.values.clone();
+            values.extend(added);
+            values.sort_unstable_by(|a, b| a.value.cmp(&b.value));
+            *guard = Arc::new(Patterns::compile(values, generation));
+        }
     }
 
     /// `true` when the redactor holds no secrets and can be skipped.
@@ -318,9 +393,8 @@ impl Redactor {
         self.current().values.is_empty()
     }
 
-    /// Replace every occurrence of any known secret with the marker in a
-    /// single scan. Returns `Borrowed` when nothing matched. When no marker is
-    /// safe for the current secrets, all nonempty input is suppressed.
+    /// Redact known secrets, omitting unsafe replacements and checking the joins.
+    /// Returns `Borrowed` when nothing matched.
     #[must_use]
     pub fn redact<'a>(&self, s: &'a str) -> Cow<'a, str> {
         self.current().redact(s)
@@ -330,11 +404,22 @@ impl Redactor {
     /// secret in half and leave its tail unmatched by every pattern.
     #[must_use]
     pub(crate) fn redact_bounded(&self, s: &str, max_bytes: usize, keep: Keep) -> String {
-        let redacted = self.redact(s);
-        match keep {
+        let patterns = self.current();
+        let redacted = patterns.redact(s);
+        let bounded = match keep {
             Keep::Head => truncate_excerpt(&redacted, max_bytes),
             Keep::Tail => truncate_tail(&redacted, max_bytes),
+        };
+        if !patterns.has_match(&bounded) {
+            return bounded;
         }
+        // Only the newly added ellipsis can make this substring unsafe.
+        match keep {
+            Keep::Head => bounded.strip_suffix(TRUNCATION_MARKER),
+            Keep::Tail => bounded.strip_prefix(TRUNCATION_MARKER),
+        }
+        .unwrap_or_default()
+        .to_owned()
     }
 
     /// Byte length of the longest registered pattern, derived encodings
@@ -375,38 +460,49 @@ impl Redactor {
     /// Recursively redact string leaves and object keys in place.
     /// Numbers, booleans and nulls are left untouched, and nothing is
     /// allocated when no secret matches. A redacted key that collides with
-    /// a key already in the object gets a `#2`, `#3`, ... suffix.
+    /// another key gets a safe numeric suffix if available.
     pub fn redact_json(&self, v: &mut Value) {
-        if self.is_noop() {
-            return;
+        let patterns = self.current();
+        if patterns.ac.is_some() {
+            Self::redact_value(&patterns, v);
         }
+    }
+
+    fn redact_value(patterns: &Patterns, v: &mut Value) {
         match v {
             Value::String(s) => {
-                if let Cow::Owned(redacted) = self.redact(s) {
+                if let Cow::Owned(redacted) = patterns.redact(s) {
                     *s = redacted;
                 }
             },
-            Value::Array(items) => items.iter_mut().for_each(|i| self.redact_json(i)),
+            Value::Array(items) => items
+                .iter_mut()
+                .for_each(|item| Self::redact_value(patterns, item)),
             Value::Object(map) => {
-                let leaking: Vec<String> = map
+                let leaking: Vec<(String, String)> = map
                     .keys()
-                    .filter(|k| matches!(self.redact(k), Cow::Owned(_)))
-                    .cloned()
+                    .filter_map(|key| match patterns.redact(key) {
+                        Cow::Borrowed(_) => None,
+                        Cow::Owned(target) => Some((key.clone(), target)),
+                    })
                     .collect();
-                for key in leaking {
-                    if let Some(val) = map.remove(&key) {
-                        let mut target = self.redact(&key).into_owned();
-                        if map.contains_key(&target) {
-                            // `map.len() + 1` candidates cannot all be taken.
-                            target = (2..=map.len() + 2)
-                                .map(|n| format!("{target}#{n}"))
-                                .find(|k| !map.contains_key(k))
-                                .expect("more suffix candidates than keys in the map");
-                        }
+                for (key, target) in leaking {
+                    let Some(val) = map.remove(&key) else {
+                        continue;
+                    };
+                    let target = if map.contains_key(&target) {
+                        (2..=map.len() + 2)
+                            .map(|n| format!("{target}#{n}"))
+                            .find(|key| !map.contains_key(key) && !patterns.has_match(key))
+                    } else {
+                        Some(target)
+                    };
+                    if let Some(target) = target {
                         map.insert(target, val);
                     }
                 }
-                map.values_mut().for_each(|val| self.redact_json(val));
+                map.values_mut()
+                    .for_each(|val| Self::redact_value(patterns, val));
             },
             _ => {},
         }
@@ -458,9 +554,18 @@ fn percent_encode(s: &str, lowercase_hex: bool) -> String {
 /// Redacts one stream of text, holding enough original bytes to match secrets across chunks.
 pub struct DeltaRedactor {
     redactor: Arc<Redactor>,
+    stream: DeltaStream,
+}
+
+#[derive(Default)]
+struct DeltaStream {
+    generation: usize,
     held: String,
-    /// Bytes at the start of `held` already represented by an emitted marker.
+    /// Bytes at the start of `held` already covered by a replacement or omission.
     open_end: usize,
+    original: StreamHistory,
+    emitted: StreamHistory,
+    blocked: bool,
 }
 
 impl DeltaRedactor {
@@ -469,57 +574,107 @@ impl DeltaRedactor {
     pub fn new(redactor: Arc<Redactor>) -> Self {
         Self {
             redactor,
-            held: String::new(),
-            open_end: 0,
+            stream: DeltaStream::default(),
         }
     }
 
     /// Return the redacted prefix that future chunks can no longer change.
     #[must_use]
     pub fn push(&mut self, chunk: &str) -> String {
-        let patterns = self.redactor.current();
-        if patterns.max_secret_len == 0 {
-            return chunk.to_owned();
-        }
-        let Some(marker) = patterns.marker.as_deref() else {
-            return self.fail_closed();
-        };
-        self.held.push_str(chunk);
-        self.release(&patterns, marker, patterns.max_secret_len - 1)
+        let patterns = self.redactor.read_patterns();
+        self.stream
+            .advance(&patterns, chunk, patterns.max_secret_len.saturating_sub(1))
     }
 
     /// Release the redacted tail and reset for a new stream.
     #[must_use]
     pub fn finish(&mut self) -> String {
-        let patterns = self.redactor.current();
-        match patterns.marker.as_deref() {
-            Some(marker) => self.release(&patterns, marker, 0),
-            None => self.fail_closed(),
-        }
+        let patterns = self.redactor.read_patterns();
+        let mut stream = std::mem::take(&mut self.stream);
+        stream.advance(&patterns, "", 0)
     }
 
-    /// Whole-text redaction drops every payload without a safe marker, so the stream does too.
+    #[cfg(test)]
+    pub(crate) fn held_len(&self) -> usize {
+        self.stream.held.len()
+    }
+}
+
+impl DeltaStream {
+    fn advance(&mut self, patterns: &Patterns, chunk: &str, lookbehind: usize) -> String {
+        if self.blocked {
+            return String::new();
+        }
+        if self.generation != patterns.generation {
+            self.generation = patterns.generation;
+            let limit = patterns.max_secret_len;
+            if !self.original.covers(limit)
+                || !self.emitted.covers(limit)
+                || patterns.has_match(self.emitted.suffix(limit))
+            {
+                return self.fail_closed();
+            }
+        }
+        if patterns.ac.is_none() {
+            self.original
+                .record(chunk, MIN_STREAM_HISTORY_BYTES, self.generation);
+            self.emitted
+                .record(chunk, MIN_STREAM_HISTORY_BYTES, self.generation);
+            return chunk.to_owned();
+        }
+        self.held.push_str(chunk);
+        if self
+            .original
+            .crosses_update(patterns, &self.held, self.open_end)
+        {
+            return self.fail_closed();
+        }
+
+        let mut out = RenderedText::new(patterns, Some(&self.emitted));
+        let (consumed, open_end) = self.render(patterns, &mut out, lookbehind);
+        if out.blocked {
+            return self.fail_closed();
+        }
+        let chunk = out.text.split_off(out.committed_len);
+        let limit = MIN_STREAM_HISTORY_BYTES.max(patterns.max_secret_len);
+        self.emitted.record(&chunk, limit, self.generation);
+        self.original
+            .record(&self.held[..consumed], limit, self.generation);
+        self.held.drain(..consumed);
+        self.open_end = open_end;
+        if self.held.capacity() > limit.saturating_mul(4) {
+            self.held.shrink_to_fit();
+        }
+        chunk
+    }
+
     fn fail_closed(&mut self) -> String {
-        self.held.clear();
-        self.open_end = 0;
+        *self = Self {
+            blocked: true,
+            ..Self::default()
+        };
         String::new()
     }
 
-    fn release(&mut self, patterns: &Patterns, marker: &str, lookbehind: usize) -> String {
+    fn render(
+        &self,
+        patterns: &Patterns,
+        out: &mut RenderedText<'_>,
+        lookbehind: usize,
+    ) -> (usize, usize) {
         // A later match can only start within `lookbehind` bytes of the end.
         let cut = self
             .held
             .floor_char_boundary(self.held.len().saturating_sub(lookbehind));
-        let mut out = String::new();
         let mut last = 0;
         for (start, end) in patterns.secret_spans(&self.held, self.open_end) {
             let already_marked = start == 0 && self.open_end > 0;
             if start >= cut && !already_marked {
                 break;
             }
-            out.push_str(&self.held[last..start]);
+            out.append(&self.held[last..start], false);
             if !already_marked {
-                out.push_str(marker);
+                out.append(REDACTION_MARKER, true);
             }
             if end > cut {
                 // An overlap can extend this span only through its retained tail.
@@ -527,21 +682,114 @@ impl DeltaRedactor {
                     .held
                     .floor_char_boundary(end.saturating_sub(lookbehind))
                     .max(start);
-                self.held.drain(..keep);
-                self.open_end = end - keep;
-                return out;
+                return (keep, end - keep);
             }
             last = end;
         }
-        out.push_str(&self.held[last..cut]);
-        self.held.drain(..cut);
-        self.open_end = 0;
-        out
+        out.append(&self.held[last..cut], false);
+        (cut, 0)
+    }
+}
+
+#[derive(Default)]
+struct StreamHistory {
+    text: String,
+    truncated: bool,
+    epochs: VecDeque<HistoryEpoch>,
+}
+
+struct HistoryEpoch {
+    bytes: usize,
+    generation: usize,
+}
+
+impl StreamHistory {
+    fn suffix(&self, bytes: usize) -> &str {
+        &self.text[self
+            .text
+            .floor_char_boundary(self.text.len().saturating_sub(bytes))..]
     }
 
-    #[cfg(test)]
-    pub(crate) fn held_len(&self) -> usize {
-        self.held.len()
+    fn covers(&self, bytes: usize) -> bool {
+        !self.truncated || self.text.len() >= bytes
+    }
+
+    fn record(&mut self, text: &str, limit: usize, generation: usize) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(epoch) = self.epochs.back_mut()
+            && epoch.generation == generation
+        {
+            epoch.bytes += text.len();
+        } else {
+            self.epochs.push_back(HistoryEpoch {
+                bytes: text.len(),
+                generation,
+            });
+        }
+        let dropped = if text.len() >= limit {
+            let start = text.floor_char_boundary(text.len() - limit);
+            let dropped = self.text.len() + start;
+            self.text.clear();
+            self.text.push_str(&text[start..]);
+            dropped
+        } else {
+            self.text.push_str(text);
+            if self.text.len() <= limit.saturating_mul(2) {
+                0
+            } else {
+                let keep = self.text.floor_char_boundary(self.text.len() - limit);
+                self.text.drain(..keep);
+                keep
+            }
+        };
+        self.drop_prefix(dropped);
+    }
+
+    fn drop_prefix(&mut self, mut bytes: usize) {
+        self.truncated |= bytes > 0;
+        while bytes > 0 {
+            let epoch = self
+                .epochs
+                .front_mut()
+                .expect("recorded history has an epoch");
+            if bytes < epoch.bytes {
+                epoch.bytes -= bytes;
+                break;
+            }
+            bytes -= epoch.bytes;
+            self.epochs.pop_front();
+        }
+    }
+
+    fn predates(&self, mut distance_from_end: usize, generation: usize) -> bool {
+        for epoch in self.epochs.iter().rev() {
+            if distance_from_end <= epoch.bytes {
+                return epoch.generation < generation;
+            }
+            distance_from_end -= epoch.bytes;
+        }
+        unreachable!("retained history has an epoch for every byte")
+    }
+
+    fn crosses_update(&self, patterns: &Patterns, held: &str, covered: usize) -> bool {
+        let overlap = patterns.max_secret_len - 1;
+        let suffix = self.suffix(overlap);
+        let boundary = suffix.len();
+        if boundary == 0 || held.is_empty() || !self.predates(boundary, patterns.generation) {
+            return false;
+        }
+        // An open span may have discarded original bytes that never appeared in the output.
+        let end = held.ceil_char_boundary(overlap.min(held.len()));
+        let candidate = [suffix, &held[..end]].concat();
+        patterns.ac.as_ref().is_some_and(|ac| {
+            ac.find_overlapping_iter(&candidate).any(|m| {
+                m.start() < boundary
+                    && m.end() > boundary + covered
+                    && self.predates(boundary - m.start(), patterns.introduced_at(m.pattern()))
+            })
+        })
     }
 }
 
@@ -684,7 +932,144 @@ mod tests {
         assert_eq!(redactor.redact("aaaaaaaabc-longer-secret tail"), "*** tail");
     }
 
-    /// Any replacement marker is fine as long as no registered value survives it.
+    #[test]
+    fn unused_patterns_do_not_change_a_safe_marker() {
+        let input = "before placeholder after";
+        for unused in ["other", "unused*value", "unused*█value"] {
+            let redactor = Arc::new(redactor_with(&[("raw", "placeholder"), ("unused", unused)]));
+            assert_delta_redaction(&redactor, &[input], "before *** after");
+        }
+        let redactor = Arc::new(redactor_with(&[("raw", "placeholder")]));
+        redactor.register("unused*value");
+        assert_delta_redaction(&redactor, &[input], "before *** after");
+    }
+
+    #[rstest]
+    #[case::next_push(true)]
+    #[case::direct_finish(false)]
+    fn registration_cannot_complete_a_secret_from_an_emitted_marker(#[case] push: bool) {
+        let redactor = Arc::new(redactor_with(&[("raw", "placeholder")]));
+        let mut stream = DeltaRedactor::new(Arc::clone(&redactor));
+        let input = "placeholderfake-token-suffix";
+        let before = stream.push(input);
+        assert_eq!(before, "***");
+        let late = "***fake-token-suffix";
+        redactor.register(late);
+        if push {
+            assert!(stream.push(&"z".repeat(80)).is_empty());
+            assert!(stream.push(&"w".repeat(80)).is_empty());
+        }
+        assert!(stream.finish().is_empty());
+        assert_eq!(before, "***");
+        assert!(!redactor.redact(input).contains(late));
+
+        let fresh = "a fresh turn ".repeat(12);
+        assert_eq!(stream.push(&fresh) + &stream.finish(), fresh);
+    }
+
+    #[test]
+    fn registration_checks_an_ordinary_emitted_suffix() {
+        let redactor = Arc::new(redactor_with(&[("raw", "aa")]));
+        let mut stream = DeltaRedactor::new(Arc::clone(&redactor));
+        assert_eq!(stream.push("safe tailXYZ"), "safe tail");
+        redactor.register("tailXYZ");
+        assert!(stream.finish().is_empty());
+    }
+
+    #[test]
+    fn registration_after_the_no_secret_fast_path_checks_the_live_boundary() {
+        let redactor = Arc::new(Redactor::default());
+        let mut stream = DeltaRedactor::new(Arc::clone(&redactor));
+        assert_eq!(stream.push("safe prefix "), "safe prefix ");
+        redactor.register("prefix suffix");
+        assert!(stream.push("suf").is_empty());
+        assert!(stream.push("fix").is_empty());
+        assert!(stream.finish().is_empty());
+    }
+
+    #[test]
+    fn registration_redacts_a_new_match_wholly_in_the_held_text() {
+        let redactor = Arc::new(redactor_with(&[("raw", "placeholder")]));
+        let mut stream = DeltaRedactor::new(Arc::clone(&redactor));
+        assert_eq!(stream.push("here is a long prefix and NEW"), "here is ");
+        redactor.register("NEW");
+        assert_eq!(stream.finish(), "a long prefix and ***");
+    }
+
+    #[test]
+    fn registration_checks_original_bytes_before_an_open_span() {
+        let redactor = Arc::new(redactor_with(&[("raw", "aa")]));
+        let mut stream = DeltaRedactor::new(Arc::clone(&redactor));
+        assert_eq!(stream.push("aaaaaaaa"), "***");
+        redactor.register("aaaaaNEW");
+        assert!(stream.push("NEW tail").is_empty());
+        assert!(stream.finish().is_empty());
+        assert_eq!(redactor.redact("aaaaaaaaNEW tail"), "*** tail");
+    }
+
+    #[test]
+    fn unrelated_registration_keeps_a_preexisting_boundary_repair() {
+        let redactor = Arc::new(redactor_with(&[("raw", "ab"), ("edge", "***xy")]));
+        let mut stream = DeltaRedactor::new(Arc::clone(&redactor));
+        let input = "abxyXXXXXXXX";
+        assert_eq!(stream.push(input), "***");
+        redactor.register("UNUSED");
+        let tail = stream.finish();
+        assert_eq!(tail, "xXXXXXXXX");
+        assert_eq!(redactor.redact(input), format!("***{tail}"));
+    }
+
+    #[test]
+    fn registration_with_an_unverifiable_emitted_boundary_suppresses_the_stream() {
+        let redactor = Arc::new(Redactor::default());
+        let mut stream = DeltaRedactor::new(Arc::clone(&redactor));
+        let key_head: String = (0x4e00..0x5400).filter_map(char::from_u32).collect();
+        let prefix = "x".repeat(128 * 1024) + &key_head;
+        assert_eq!(stream.push(&prefix), prefix);
+        redactor.register(&(key_head + "tail"));
+        assert!(stream.push("tail").is_empty());
+        assert!(stream.finish().is_empty());
+    }
+
+    #[test]
+    fn dense_patterns_leave_clean_text_and_a_safe_marker_intact() {
+        let dense: String = (0x2580..=0x25ff)
+            .chain(0x4e00..=0x9fff)
+            .filter_map(char::from_u32)
+            .collect();
+        let redactor = Arc::new(redactor_with(&[
+            ("dense", &dense),
+            ("unused", "unused*value"),
+            ("raw", "placeholder"),
+        ]));
+        assert_delta_redaction(&redactor, &["clean ", "placeholder"], "clean ***");
+    }
+
+    #[test]
+    fn truncation_does_not_insert_a_registered_value() {
+        let redactor = redactor_with(&[("ellipsis", "…"), ("edge", "…tail")]);
+        assert_eq!(
+            redactor.redact_bounded("before tail", 7, Keep::Tail),
+            "tail"
+        );
+        assert_eq!(
+            redactor.redact_bounded("before tail", 7, Keep::Head),
+            "befo"
+        );
+    }
+
+    #[test]
+    fn a_numeric_key_suffix_cannot_form_a_registered_value() {
+        let redactor = redactor_with(&[("key", "placeholder"), ("edge", "***#2")]);
+        let encoded = STANDARD.encode("placeholder");
+        let mut value = json!({"placeholder": 1, (encoded): 2});
+        redactor.redact_json(&mut value);
+        assert_eq!(value.as_object().unwrap().len(), 2);
+        assert!(value.get("***").is_some());
+        assert!(value.get("***#3").is_some());
+    }
+
+    /// The rendered output must contain no registered value.
     fn assert_no_secret_formed(out: &str, secrets: &[&str]) {
         for secret in secrets {
             assert!(!out.contains(secret), "{out:?} holds {secret:?}");
@@ -697,6 +1082,10 @@ mod tests {
     #[case::marker_inside_a_secret(&["tok", "x***y"], "say 🍎 xtoky now 東京", ("say 🍎 ", " now 東京"))]
     #[case::marker_is_a_secret(&["***", "real-secret"], "a *** real-secret b", ("a ", " b"))]
     #[case::secret_inside_the_marker(&["**", "real-secret"], "a**b real-secret z", ("a", " z"))]
+    #[case::left_edge(&["left***", "placeholder"], "a leftplaceholder b", ("a ", " b"))]
+    #[case::adjacent_markers(&["******", "alpha", "bravo"], "a alphabravo b", ("a ", " b"))]
+    #[case::json_escaped_edge(&["***\"suffix", "placeholder"], r#"a placeholder\"suffix b"#, ("a ", " b"))]
+    #[case::omission_forms_another_secret(&["***", "xhello", "placeholder"], "a xplaceholderhello b", ("a ", " b"))]
     fn the_marker_never_forms_a_registered_secret(
         #[case] secrets: &[&str],
         #[case] input: &str,
@@ -710,6 +1099,7 @@ mod tests {
         let redactor = Arc::new(Redactor::new(&named));
         let whole = redactor.redact(input).into_owned();
         assert_no_secret_formed(&whole, secrets);
+        assert!(redactor.current().secret_spans(&whole, 0).is_empty());
         assert!(
             whole.starts_with(edges.0) && whole.ends_with(edges.1),
             "{whole:?}"
