@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::sync::{RwLock, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, instrument, warn};
 
 use super::{ToolEffect, ToolHandler, ToolInvocation};
@@ -56,7 +56,7 @@ struct HubState {
     /// Agent node ids whose calls were cancelled; their callbacks are refused.
     cancelled: HashSet<String>,
     /// Set by [`CallbackHub::close_dispatch`] until [`CallbackHub::close`].
-    cutoff: Option<CutOffCause>,
+    cutoff: Option<watch::Sender<Publications>>,
 }
 
 #[derive(Debug)]
@@ -79,31 +79,80 @@ pub(crate) enum CallbackFailure {
     CutOff(CutOffCause),
 }
 
-/// Held by the SDK session while a terminal frame settles. Callbacks the closed dispatch
-/// refused end their agent call only once it drops, so earlier cancels reply first.
+/// Held by the SDK session while a terminal frame settles. Releases deferred failure
+/// publication once the bridge has drained replies.
 #[derive(Debug)]
 #[must_use = "dropping the cutoff releases refused callbacks at once"]
 pub struct DispatchCutoff {
-    release: watch::Sender<()>,
-    publishing: Arc<RwLock<()>>,
+    publications: watch::Sender<Publications>,
 }
 
 impl DispatchCutoff {
-    /// Releases refused calls and waits for classified failures already holding publication.
+    /// Releases refused calls and waits until publication seals.
     pub async fn release(self) {
-        drop(self.release);
-        drop(self.publishing.write_owned().await);
+        let mut publications = self.publications.subscribe();
+        self.allow_publication();
+        drop(publications.wait_for(Publications::sealed).await);
+    }
+
+    fn allow_publication(&self) {
+        self.publications
+            .send_if_modified(|state| !std::mem::replace(&mut state.released, true));
+    }
+}
+
+impl Drop for DispatchCutoff {
+    fn drop(&mut self) {
+        self.allow_publication();
+    }
+}
+
+#[derive(Debug, Default)]
+struct Publications {
+    released: bool,
+    active: usize,
+}
+
+impl Publications {
+    fn sealed(&self) -> bool {
+        self.released && self.active == 0
+    }
+}
+
+/// Keeps the SDK bridge open until a classified refusal's root call is settled.
+#[cfg(feature = "script")]
+pub(crate) struct CutoffPublication(watch::Sender<Publications>);
+
+#[cfg(feature = "script")]
+impl CutoffPublication {
+    fn enroll(publications: &watch::Sender<Publications>) -> Option<Self> {
+        // The zero count after release is also the seal. Issuing a refusal and
+        // dropping the last ticket cannot reopen it.
+        publications
+            .send_if_modified(|state| {
+                if state.sealed() {
+                    return false;
+                }
+                state.active += 1;
+                true
+            })
+            .then(|| Self(publications.clone()))
+    }
+}
+
+#[cfg(feature = "script")]
+impl Drop for CutoffPublication {
+    fn drop(&mut self) {
+        self.0.send_modify(|state| state.active -= 1);
     }
 }
 
 /// The cause inside the terminal `BrokenPipe` of a callback refused by closed dispatch.
-#[derive(Clone, thiserror::Error)]
+#[derive(thiserror::Error)]
 #[error("the SDK host that serves callback tools disconnected")]
 pub(crate) struct CutOffCause {
     #[cfg(feature = "script")]
-    release: watch::Receiver<()>,
-    #[cfg(feature = "script")]
-    publishing: Arc<RwLock<()>>,
+    publication: Option<CutoffPublication>,
     #[cfg(feature = "script")]
     subagent_failures: Vec<(Arc<dyn EventSink>, Event)>,
 }
@@ -117,6 +166,17 @@ impl std::fmt::Debug for CutOffCause {
 }
 
 impl CutOffCause {
+    fn new(publications: &watch::Sender<Publications>) -> Self {
+        #[cfg(not(feature = "script"))]
+        let _ = publications;
+        Self {
+            #[cfg(feature = "script")]
+            publication: CutoffPublication::enroll(publications),
+            #[cfg(feature = "script")]
+            subagent_failures: Vec::new(),
+        }
+    }
+
     /// The cutoff cause carried by a tool invocation error's `source`, if any.
     pub(crate) fn of<'a>(source: &'a (dyn std::error::Error + 'static)) -> Option<&'a Self> {
         source
@@ -140,20 +200,27 @@ impl CutOffCause {
         self.subagent_failures.push((sink, event));
     }
 
-    /// Claims publication before classification and defers child events until cutoff release.
+    /// Defers child events until cutoff release, then hands the ticket to the root result.
     #[cfg(feature = "script")]
-    pub(crate) fn defer_publication(
-        &mut self,
-    ) -> impl Future<Output = Option<tokio::sync::OwnedRwLockReadGuard<()>>> + use<> {
-        let publishing = Arc::clone(&self.publishing).try_read_owned().ok();
-        let mut release = self.release.clone();
+    pub(crate) fn defer_publication(&mut self) -> impl Future<Output = CutoffPublication> + use<> {
+        let publication = self.publication.take();
         let failures = std::mem::take(&mut self.subagent_failures);
         async move {
-            let _ = release.changed().await;
+            let Some(publication) = publication else {
+                // A refusal after the seal belongs to run teardown.
+                return std::future::pending().await;
+            };
+            drop(
+                publication
+                    .0
+                    .subscribe()
+                    .wait_for(|state| state.released)
+                    .await,
+            );
             for (sink, event) in failures {
                 sink.record(event).await;
             }
-            publishing
+            publication
         }
     }
 }
@@ -201,36 +268,48 @@ impl CallbackHub {
     }
 
     /// Refuses later calls and fails pending ones not yet sent to the host. Sent ones keep
-    /// waiting until [`close`](Self::close), so the run ends them in order.
+    /// waiting until [`finish_dispatch`](Self::finish_dispatch), so the run ends them in order.
     pub fn close_dispatch(&self) -> DispatchCutoff {
-        let (release, _) = watch::channel(());
-        let publishing = Arc::new(RwLock::new(()));
-        let refused = CutOffCause {
-            #[cfg(feature = "script")]
-            release: release.subscribe(),
-            #[cfg(feature = "script")]
-            publishing: Arc::clone(&publishing),
-            #[cfg(feature = "script")]
-            subagent_failures: Vec::new(),
-        };
+        let (publications, _) = watch::channel(Publications::default());
         let (unsent, sent): (Vec<_>, usize) = {
             let mut state = self.lock();
             state.calls = None;
-            state.cutoff = Some(refused.clone());
+            state.cutoff = Some(publications.clone());
             let unsent = state
                 .pending
                 .extract_if(|_, pending| !pending.sent)
-                .map(|(_, pending)| pending.reply)
+                .map(|(_, pending)| (pending.reply, CutOffCause::new(&publications)))
                 .collect();
             (unsent, state.pending.len())
         };
         debug!(unsent = unsent.len(), sent, "callback dispatch closed");
-        for reply in unsent {
-            drop(reply.send(Err(CallbackFailure::CutOff(refused.clone()))));
+        for (reply, cause) in unsent {
+            drop(reply.send(Err(CallbackFailure::CutOff(cause))));
         }
-        DispatchCutoff {
-            release,
-            publishing,
+        DispatchCutoff { publications }
+    }
+
+    /// Ends callbacks still awaiting host replies and retains the terminal cutoff.
+    pub fn finish_dispatch(&self) {
+        let pending: Vec<_> = {
+            let mut state = self.lock();
+            let HubState {
+                cutoff, pending, ..
+            } = &mut *state;
+            let Some(publications) = cutoff else { return };
+            pending
+                .drain()
+                .map(|(_, pending)| (pending.reply, CutOffCause::new(publications)))
+                .collect()
+        };
+        if !pending.is_empty() {
+            warn!(
+                pending = pending.len(),
+                "callback hub closed with calls pending"
+            );
+        }
+        for (reply, cause) in pending {
+            drop(reply.send(Err(CallbackFailure::CutOff(cause))));
         }
     }
 
@@ -304,8 +383,10 @@ impl CallbackHub {
         let Some(calls) = state.calls.as_ref() else {
             return Err(state
                 .cutoff
-                .clone()
-                .map_or(CallbackFailure::HostGone, CallbackFailure::CutOff));
+                .as_ref()
+                .map_or(CallbackFailure::HostGone, |publications| {
+                    CallbackFailure::CutOff(CutOffCause::new(publications))
+                }));
         };
         if calls.send(call).is_err() {
             state.calls = None;
@@ -748,10 +829,104 @@ mod tests {
             hub.close();
         });
 
+        let Err(ToolError::Invocation { source, .. }) = result else {
+            panic!("expected host disconnect, got {result:?}");
+        };
+        assert!(super::CutOffCause::of(source.as_ref()).is_none());
+    }
+
+    #[cfg(feature = "script")]
+    #[tokio::test]
+    async fn cutoff_waits_for_a_refusal_before_its_publisher_is_polled() {
+        let (handler, hub, _rx) = lookup(None);
+        let cutoff = hub.close_dispatch();
+        let first = handler.invoke(invocation(), json!({"q": "first"})).await;
+        let Err(ToolError::Invocation { mut source, .. }) = first else {
+            panic!("expected a terminal refusal, got {first:?}");
+        };
+        let first = super::CutOffCause::of_mut(source.as_mut()).expect("typed cutoff");
+        let mut release = std::pin::pin!(cutoff.release());
         assert!(
-            matches!(result, Err(ToolError::Invocation { .. })),
-            "{result:?}"
+            std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(release.as_mut().poll(cx).is_pending())
+            })
+            .await,
+            "the barrier must account for an issued refusal before publication begins"
         );
+        drop(first.defer_publication().await);
+        release.await;
+    }
+
+    #[cfg(feature = "script")]
+    #[tokio::test]
+    async fn cutoff_enrolls_a_late_refusal_while_a_child_event_waits_for_capacity() {
+        use std::task::{Context, Poll, Waker};
+        use tokio::sync::Semaphore;
+
+        use crate::events::{Event, EventSink};
+
+        struct BackpressuredSink(Semaphore);
+
+        #[async_trait::async_trait]
+        impl EventSink for BackpressuredSink {
+            async fn record(&self, _event: Event) {
+                self.0.acquire().await.expect("event slot").forget();
+            }
+        }
+
+        let (hub, _rx) = CallbackHub::new();
+        let cutoff = hub.close_dispatch();
+        let refuse = |node: &str| {
+            let result = hub.send(CallbackCall {
+                id: 0,
+                tool: "lookup".to_owned(),
+                args: json!({}),
+                agent_node_id: node.to_owned(),
+            });
+            let Err(CallbackFailure::CutOff(cause)) = result else {
+                panic!("expected typed cutoff for {node}, got {result:?}");
+            };
+            cause
+        };
+        let mut first = refuse("first#1");
+        hub.finish_dispatch();
+
+        let sink = Arc::new(BackpressuredSink(Semaphore::new(0)));
+        first.push_subagent_failure(
+            Arc::<BackpressuredSink>::clone(&sink),
+            Event::SubagentFailed {
+                run_id: "run_test".to_owned(),
+                parent_node_id: "first#1".to_owned(),
+                child_agent: "child".to_owned(),
+                depth: 1,
+                error: "callback closed".to_owned(),
+            },
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut barrier = std::pin::pin!(cutoff.release());
+        assert!(barrier.as_mut().poll(&mut cx).is_pending());
+        let mut first_publisher = std::pin::pin!(first.defer_publication());
+        assert!(first_publisher.as_mut().poll(&mut cx).is_pending());
+
+        let mut late = refuse("late#1");
+        sink.0.add_permits(1);
+        let Poll::Ready(first_root) = first_publisher.as_mut().poll(&mut cx) else {
+            panic!("child publication should finish when capacity is available");
+        };
+        drop(first_root);
+        assert!(barrier.as_mut().poll(&mut cx).is_pending());
+
+        let mut late_publisher = std::pin::pin!(late.defer_publication());
+        let Poll::Ready(late_root) = late_publisher.as_mut().poll(&mut cx) else {
+            panic!("the late refusal can publish after release");
+        };
+        assert!(barrier.as_mut().poll(&mut cx).is_pending());
+        drop(late_root);
+        assert!(barrier.as_mut().poll(&mut cx).is_ready());
+
+        let mut after_seal = refuse("sealed#1");
+        let mut sealed_publisher = std::pin::pin!(after_seal.defer_publication());
+        assert!(sealed_publisher.as_mut().poll(&mut cx).is_pending());
     }
 
     #[tokio::test]
