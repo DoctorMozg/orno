@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, instrument, warn};
 
 use super::{ToolEffect, ToolHandler, ToolInvocation};
@@ -53,6 +53,8 @@ struct HubState {
     pending: HashMap<u64, Pending>,
     /// Agent node ids whose calls were cancelled; their callbacks are refused.
     cancelled: HashSet<String>,
+    /// Set by [`CallbackHub::close_dispatch`] until [`CallbackHub::close`].
+    cutoff: Option<watch::Receiver<()>>,
 }
 
 #[derive(Debug)]
@@ -71,6 +73,37 @@ pub(crate) enum CallbackFailure {
     Retired,
     #[error("the SDK host that serves callback tools disconnected")]
     HostGone,
+    #[error("the SDK host that serves callback tools disconnected")]
+    CutOff(watch::Receiver<()>),
+}
+
+/// Held by the SDK session while a terminal frame settles. Callbacks the closed dispatch
+/// refused end their agent call only once it drops, so earlier cancels reply first.
+#[derive(Debug)]
+#[must_use = "dropping the cutoff releases refused callbacks at once"]
+pub struct DispatchCutoff {
+    _release: watch::Sender<()>,
+}
+
+/// The cause inside the terminal `BrokenPipe` of a callback refused by closed dispatch.
+#[derive(Debug, thiserror::Error)]
+#[error("the SDK host that serves callback tools disconnected")]
+pub(crate) struct CutOffCause(watch::Receiver<()>);
+
+impl CutOffCause {
+    /// The cutoff cause carried by a tool invocation error's `source`, if any.
+    pub(crate) fn of<'a>(source: &'a (dyn std::error::Error + 'static)) -> Option<&'a Self> {
+        source
+            .downcast_ref::<std::io::Error>()?
+            .get_ref()?
+            .downcast_ref::<Self>()
+    }
+
+    /// Resolves once the session drops its [`DispatchCutoff`].
+    pub(crate) async fn settled(&self) {
+        let mut cutoff = self.0.clone();
+        while cutoff.changed().await.is_ok() {}
+    }
 }
 
 impl CallbackHub {
@@ -84,6 +117,7 @@ impl CallbackHub {
                 calls: Some(calls),
                 pending: HashMap::new(),
                 cancelled: HashSet::new(),
+                cutoff: None,
             }),
         };
         (Arc::new(hub), receiver)
@@ -106,6 +140,7 @@ impl CallbackHub {
     pub fn close(&self) {
         let mut state = self.lock();
         state.calls = None;
+        state.cutoff = None;
         let dropped = state.pending.len();
         state.pending.clear();
         if dropped > 0 {
@@ -115,16 +150,24 @@ impl CallbackHub {
 
     /// Refuses later calls and fails pending ones not yet sent to the host. Sent ones keep
     /// waiting until [`close`](Self::close), so the run ends them in order.
-    pub fn close_dispatch(&self) {
-        let mut state = self.lock();
-        state.calls = None;
-        let before = state.pending.len();
-        state.pending.retain(|_, pending| pending.sent);
-        debug!(
-            unsent = before - state.pending.len(),
-            sent = state.pending.len(),
-            "callback dispatch closed"
-        );
+    pub fn close_dispatch(&self) -> DispatchCutoff {
+        let (cutoff, refused) = watch::channel(());
+        let (unsent, sent): (Vec<_>, usize) = {
+            let mut state = self.lock();
+            state.calls = None;
+            state.cutoff = Some(refused.clone());
+            let unsent = state
+                .pending
+                .extract_if(|_, pending| !pending.sent)
+                .map(|(_, pending)| pending.reply)
+                .collect();
+            (unsent, state.pending.len())
+        };
+        debug!(unsent = unsent.len(), sent, "callback dispatch closed");
+        for reply in unsent {
+            drop(reply.send(Err(CallbackFailure::CutOff(refused.clone()))));
+        }
+        DispatchCutoff { _release: cutoff }
     }
 
     /// Records that the frame of the pending call `id` was written to the host.
@@ -178,7 +221,12 @@ impl CallbackHub {
             return Err(CallbackFailure::Retired);
         }
         let agent_node_id = call.agent_node_id.clone();
-        let calls = state.calls.as_ref().ok_or(CallbackFailure::HostGone)?;
+        let Some(calls) = state.calls.as_ref() else {
+            return Err(state
+                .cutoff
+                .clone()
+                .map_or(CallbackFailure::HostGone, CallbackFailure::CutOff));
+        };
         if calls.send(call).is_err() {
             state.calls = None;
             return Err(CallbackFailure::HostGone);
@@ -274,6 +322,13 @@ impl CallbackToolHandler {
                 Box::new(std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
                     failure.to_string(),
+                ))
+            },
+            CallbackFailure::CutOff(cutoff) => {
+                warn!(tool.name = %self.tool_name, "callback host is gone");
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    CutOffCause(cutoff),
                 ))
             },
         };
