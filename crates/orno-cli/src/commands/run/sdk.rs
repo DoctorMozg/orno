@@ -423,7 +423,7 @@ impl SdkDeltas {
 
     fn finish(&self) -> Result<()> {
         let mut redactor = self.redactor.lock().expect("SDK delta redactor poisoned");
-        self.send_text(&redactor.finish())
+        redactor.finish_with(|text| self.send_text(&text))
     }
 }
 
@@ -433,7 +433,7 @@ impl StreamObserver for SdkDeltas {
             return;
         };
         let mut redactor = self.redactor.lock().expect("SDK delta redactor poisoned");
-        if let Err(err) = self.send_text(&redactor.push(text)) {
+        if let Err(err) = redactor.push_with(text, |text| self.send_text(&text)) {
             tracing::debug!(sdk.call_id = self.id, error = %err, "SDK delta encoding failed");
         }
     }

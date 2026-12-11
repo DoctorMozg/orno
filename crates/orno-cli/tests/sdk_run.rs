@@ -481,6 +481,15 @@ impl StreamWorker {
         secrets: &Value,
         gate: Option<&str>,
     ) -> Self {
+        Self::spawn(
+            Self::command(dir, response, gate),
+            plan,
+            secrets,
+            Frames::read,
+        )
+    }
+
+    fn command(dir: &std::path::Path, response: &Value, gate: Option<&str>) -> Command {
         require_test_transport();
         let tape = dir.join("responses.json");
         std::fs::write(&tape, json!([response]).to_string()).expect("write scripted reply");
@@ -492,9 +501,18 @@ impl StreamWorker {
         if let Some(gate) = gate {
             cmd.env("ORNO_TEST_SCRIPTED_STREAM_GATE", gate);
         }
+        cmd
+    }
+
+    fn spawn(
+        mut cmd: Command,
+        plan: &Value,
+        secrets: &Value,
+        read_frames: impl FnOnce(BufReader<ChildStdout>) -> Frames,
+    ) -> Self {
         let mut child = cmd.spawn().expect("launch Orno");
         let mut stdin = child.stdin.take().expect("SDK stdin");
-        let frames = Frames::read(BufReader::new(child.stdout.take().expect("SDK stdout")));
+        let frames = read_frames(BufReader::new(child.stdout.take().expect("SDK stdout")));
         let next = |frames: &Frames| frames.0.recv_timeout(FRAME_WAIT).expect("SDK frame");
         assert_eq!(next(&frames)["type"], "ready");
         send(&mut stdin, &start_frame(plan, secrets));
@@ -714,6 +732,33 @@ fn sdk_stream_redacts_a_secret_the_marker_would_complete() {
 }
 
 #[test]
+fn sdk_stream_and_whole_replies_do_not_form_secrets_in_raw_json() {
+    let secret = r#"***\"suffix"#;
+    let content = format!("before placeholder\"suffix {}after", "safe ".repeat(20));
+    let response = json!({"content": content, "finish_reason": "stop"});
+    let secrets = json!({"RAW": "placeholder", "ESCAPED_EDGE": secret});
+    let leaks = [false, true].map(|stream| {
+        let (raw, lines) = std::sync::mpsc::channel();
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let cmd = StreamWorker::command(dir.path(), &response, None);
+        let mut worker = StreamWorker::spawn(cmd, &stream_plan(), &secrets, |stdout| {
+            Frames::read_with(stdout, move |line| raw.send(line.to_owned()).unwrap())
+        });
+        worker.call_helper(stream);
+        let mut timeline = Vec::new();
+        worker.read_through_reply(&mut timeline);
+        let timeline = worker.finish(timeline);
+        let (deltas, reply) = sdk_stream_text(&timeline);
+        assert!(reply.starts_with("before ") && reply.ends_with("after"));
+        assert_eq!(deltas, if stream { reply } else { "" });
+        let lines: Vec<_> = lines.try_iter().collect();
+        assert_eq!(lines.len(), timeline.len() + 2);
+        lines.iter().any(|line| line.contains(secret))
+    });
+    assert_eq!(leaks, [false, false], "credential in SDK stdout");
+}
+
+#[test]
 fn sdk_stream_marker_is_stable_in_whole_replies_and_deltas() {
     let response = json!({"content": "before placeholder after", "finish_reason": "stop"});
     for stream in [false, true] {
@@ -812,7 +857,7 @@ fn record_through_reply(frames: &Frames, timeline: &mut Vec<Value>) -> Value {
 }
 
 #[test]
-fn sdk_stream_cancel_keeps_deltas_before_each_reply_and_none_for_a_queued_call() {
+fn sdk_stream_cancel_keeps_deltas_before_the_active_reply_and_none_for_a_queued_call() {
     let secret = "hidden-fixture";
     let prefix = "Looking up ada now. ";
     let tail = " safe cancellation tail.";
@@ -846,16 +891,17 @@ fn sdk_stream_cancel_keeps_deltas_before_each_reply_and_none_for_a_queued_call()
         }
     }
     assert_eq!(early, format!("{prefix}***"));
+    let after_callback = timeline.len();
 
-    send(
-        &mut stdin,
-        &json!({"type": "call", "id": 2, "kind": "agent", "name": "helper",
-            "stream": true, "payload": {"prompt": "queued"}}),
-    );
+    let mut queued = queued_agent_frame(2);
+    queued["stream"] = json!(true);
+    send(&mut stdin, &queued);
     send(&mut stdin, &cancel_frame(2));
     let queued_reply = record_through_reply(&frames, &mut timeline);
     assert_eq!(queued_reply["id"], 2, "{queued_reply}");
     assert_eq!(queued_reply["value"]["kind"], "cancelled", "{queued_reply}");
+    let during_callback = &timeline[after_callback..];
+    assert!(during_callback.iter().all(|frame| frame["type"] != "delta"));
     send(&mut stdin, &cancel_frame(1));
     assert_cancelled_reply(&record_through_reply(&frames, &mut timeline));
     send(&mut stdin, &finish_frame());
@@ -1243,10 +1289,18 @@ struct Frames(std::sync::mpsc::Receiver<Value>);
 
 impl Frames {
     fn read(stdout: BufReader<ChildStdout>) -> Self {
+        Self::read_with(stdout, |_| {})
+    }
+
+    fn read_with(
+        stdout: BufReader<ChildStdout>,
+        mut inspect: impl FnMut(&str) + Send + 'static,
+    ) -> Self {
         let (frames, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for line in stdout.lines().map_while(Result::ok) {
                 let frame = serde_json::from_str(&line).expect("SDK message");
+                inspect(&line);
                 if frames.send(frame).is_err() {
                     break;
                 }
