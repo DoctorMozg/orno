@@ -5,7 +5,14 @@ import json
 import logging
 import os
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Generator,
+    Iterator,
+)
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, assert_type, cast
 
@@ -363,6 +370,114 @@ class TestStubDeltas:
         warned = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warned) == 1, [r.getMessage() for r in warned]
         assert warned[0].exc_info is not None
+
+    @pytest.mark.parametrize(
+        "returns_task",
+        [pytest.param(True, id="task"), pytest.param(False, id="future")],
+    )
+    def test_a_handler_returning_failing_work_logs_its_exception(
+        self,
+        delta_stub: DeltaStub,
+        monkeypatch: pytest.MonkeyPatch,
+        returns_task: bool,
+    ) -> None:
+        next_delta = delta_stub.workdir / "release-second-delta"
+        delta_stub.steps(
+            {"delta": "a"},
+            {"wait_file": str(next_delta)},
+            {"delta": "b"},
+            {"reply": "ab"},
+        )
+        received: list[str] = []
+        unhandled: list[str] = []
+        awaited: list[str] = []
+        warnings: list[str] = []
+        warnings_before_next_delta: list[str] = []
+
+        class WarningCapture(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if record.levelno == logging.WARNING:
+                    warnings.append(self.format(record))
+
+        class ObservedTask(asyncio.Task[None]):
+            def __await__(self) -> Generator[object, None, None]:
+                awaited.append("task")
+                return super().__await__()
+
+        class ObservedFuture(asyncio.Future[None]):
+            def __await__(self) -> Generator[object, None, None]:
+                awaited.append("future")
+                return super().__await__()
+
+        async def callback(ctx: RunContext) -> str:
+            loop = asyncio.get_running_loop()
+            release = asyncio.Event()
+            finished = asyncio.Event()
+            returned: list[asyncio.Future[None]] = []
+
+            def report_unhandled(
+                _loop: asyncio.AbstractEventLoop, context: dict[str, object]
+            ) -> None:
+                unhandled.append(str(context["message"]))
+
+            loop.set_exception_handler(report_unhandled)
+
+            async def fail_after_reply() -> None:
+                await release.wait()
+                raise RuntimeError("returned work failed")
+
+            def release_next_delta() -> None:
+                warnings_before_next_delta.extend(warnings)
+                next_delta.touch()
+
+            def on_delta(delta: "StreamDelta") -> None:
+                received.append(delta["text"])
+                if delta["text"] == "a":
+                    work = (
+                        ObservedTask(fail_after_reply(), loop=loop)
+                        if returns_task
+                        else ObservedFuture(loop=loop)
+                    )
+                    work.add_done_callback(lambda _: finished.set())
+                    returned.append(work)
+                    loop.call_soon(release_next_delta)
+                    return cast(None, work)
+
+            result = await ctx.agent["helper"]("Go", on_delta=on_delta)
+            assert received == ["a", "b"]
+            assert len(returned) == 1
+            assert not returned[0].done()
+            assert len(warnings_before_next_delta) == 1, warnings_before_next_delta
+            [contract_warning] = warnings_before_next_delta
+            assert "TypeError: on_delta must be synchronous" in contract_warning
+            assert warnings == warnings_before_next_delta
+            if returns_task:
+                release.set()
+            else:
+                returned[0].set_exception(RuntimeError("returned work failed"))
+            async with asyncio.timeout(WAIT_SECS):
+                await finished.wait()
+            returned.clear()
+            gc.collect()
+            return result.text
+
+        # Format warnings immediately so a held traceback cannot keep the work alive.
+        logger = logging.getLogger("orno")
+        monkeypatch.setattr(logger, "propagate", False)
+        handler = WarningCapture()
+        logger.addHandler(handler)
+        try:
+            assert delta_stub.run(callback) == "ab"
+        finally:
+            logger.removeHandler(handler)
+
+        assert unhandled == []
+        assert awaited == []
+        assert len(warnings) == 2, warnings
+        for warning in warnings:
+            message = warning.partition("\n")[0]
+            assert "on_delta" in message and "helper#1" in message
+        assert warnings[1].count("RuntimeError: returned work failed") == 1
 
     def test_a_malformed_delta_frame_fails_the_run(self, delta_stub: DeltaStub) -> None:
         delta_stub.steps(
@@ -781,15 +896,12 @@ class TestDrainPhaseCancellation:
         assert outcome == {"cancelled": True, "collectible_before_late_reply": True}
 
     def test_a_timeout_in_drain_raises_and_a_later_call_still_streams(
-        self, drain_stub: DrainStub
+        self,
+        drain_stub: DrainStub,
+        timeline: Timeline,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        go_on = drain_stub.workdir / "go-on"
-        drain_stub.steps(
-            {"wait_file": str(drain_stub.go)},
-            {"deltas": ["a"]},
-            {"wait_file": str(go_on)},
-            {"deltas": ["b"]},
-        )
+        drain_stub.steps({"wait_file": str(drain_stub.go)}, {"deltas": ["a", "b"]})
         first: list[str] = []
         later: list[str] = []
         outcome: dict[str, bool] = {}
@@ -807,7 +919,7 @@ class TestDrainPhaseCancellation:
                     await ctx.agent["helper"](BIG_PROMPT, on_delta=expire_on_first)
             except TimeoutError:
                 outcome["timed_out"] = True
-            go_on.touch()
+                timeline.marks.append("caller unwound")
             # The handled timeout restored the cancel count; this call must still stream.
             result = await ctx.agent["helper"](
                 "Later", on_delta=lambda d: later.append(d["text"])
@@ -816,6 +928,24 @@ class TestDrainPhaseCancellation:
 
         async def callback(ctx: RunContext) -> str:
             first_task = asyncio.create_task(timed(ctx))
+            readline = asyncio.StreamReader.readline
+
+            async def read_after_timeout(reader: asyncio.StreamReader) -> bytes:
+                line = await readline(reader)
+                frame = cast(Frame, json.loads(line)) if line else {}
+                if (frame.get("type"), frame.get("id"), frame.get("text")) == (
+                    "delta",
+                    1,
+                    "b",
+                ):
+                    # Both deltas came in one write. Let the scheduled timeout
+                    # cancel the call before the reader routes the buffered delta.
+                    await asyncio.sleep(0)
+                    outcome["cancelling_at_second_delta"] = first_task.cancelling() > 0
+                    outcome["in_drain_at_second_delta"] = drain_stub.draining_first
+                return line
+
+            monkeypatch.setattr(asyncio.StreamReader, "readline", read_after_timeout)
             async with asyncio.timeout(WAIT_SECS):
                 await drain_stub.drain_started.wait()
             second = asyncio.create_task(ctx.agent["helper"]("Second"))
@@ -828,7 +958,13 @@ class TestDrainPhaseCancellation:
         assert drain_stub.run(callback) == "helper 3 done, helper 2 done"
         assert first == ["a"]
         assert later == ["later"]
-        assert outcome == {"in_drain_at_delta": True, "timed_out": True}
+        assert outcome == {
+            "in_drain_at_delta": True,
+            "cancelling_at_second_delta": True,
+            "in_drain_at_second_delta": True,
+            "timed_out": True,
+        }
+        assert timeline.marks == ["dropped", "caller unwound"]
 
 
 async def _async_handler(_delta: "StreamDelta") -> None:

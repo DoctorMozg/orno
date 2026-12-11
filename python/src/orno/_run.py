@@ -10,9 +10,10 @@ import traceback
 import warnings
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from os import PathLike
 from types import MappingProxyType
-from typing import Literal, TypeAlias, cast
+from typing import Literal, TypeAlias, TypeVar, cast
 
 from ._binary import UNKNOWN_VERSION, binary_path, compatible, sdk_version
 from ._context import RunContext, create_run_context
@@ -284,13 +285,23 @@ class _RunDeadline:
         )
 
 
-def _outcome(
-    future: asyncio.Future[JsonValue] | asyncio.Task[None],
-) -> BaseException | None:
+_FutureResult = TypeVar("_FutureResult")
+
+
+def _outcome(future: asyncio.Future[_FutureResult]) -> BaseException | None:
     """The exception a finished, uncancelled future holds, marked as retrieved."""
     if not future.done() or future.cancelled():
         return None
     return future.exception()
+
+
+def _warn_delta_failure(node_id: str, error: BaseException) -> None:
+    _LOG.warning("on_delta raised for %s; the call continues", node_id, exc_info=error)
+
+
+def _report_delta_outcome(node_id: str, future: asyncio.Future[_FutureResult]) -> None:
+    if (error := _outcome(future)) is not None:
+        _warn_delta_failure(node_id, error)
 
 
 def _invalid_usage(
@@ -507,18 +518,18 @@ class _Session:
             if inspect.isawaitable(result):
                 if inspect.iscoroutine(result):
                     result.close()
+                elif isinstance(result, asyncio.Future):
+                    result.add_done_callback(
+                        partial(_report_delta_outcome, frame["node_id"])
+                    )
                 raise TypeError(
                     "on_delta must be synchronous; it returned an awaitable"
                 )
             if inspect.isgenerator(result) or inspect.isasyncgen(result):
                 raise TypeError("on_delta must be synchronous; it returned a generator")
         # A handler's CancelledError is not the reader's own; it must not end the run.
-        except (Exception, asyncio.CancelledError):
-            _LOG.warning(
-                "on_delta raised for %s; the call continues",
-                frame["node_id"],
-                exc_info=True,
-            )
+        except (Exception, asyncio.CancelledError) as error:
+            _warn_delta_failure(frame["node_id"], error)
 
     def _reply(self, frame: Reply) -> None:
         self._delta_sinks.pop(frame["id"], None)
