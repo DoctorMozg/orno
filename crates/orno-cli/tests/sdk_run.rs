@@ -797,7 +797,7 @@ fn callback_tool_pending_when_the_host_disconnects_ends_the_run() {
 const FRAME_WAIT: Duration = Duration::from_secs(10);
 
 /// A worker's stdout frames, read on a thread so a hung worker fails the test instead of blocking it.
-struct Frames(std::sync::mpsc::Receiver<Value>);
+struct Frames(std::sync::mpsc::Receiver<Result<Option<Value>, String>>);
 
 struct ReplyPause {
     started: std::sync::mpsc::Sender<()>,
@@ -809,42 +809,50 @@ impl Frames {
         Self::read_with_pause(stdout, None)
     }
 
-    fn read_with_pause(mut stdout: BufReader<ChildStdout>, mut pause: Option<ReplyPause>) -> Self {
+    fn read_with_pause(
+        mut stdout: impl BufRead + Send + 'static,
+        mut pause: Option<ReplyPause>,
+    ) -> Self {
         let (frames, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            loop {
-                let mut line = Vec::new();
-                if pause.is_some() {
-                    (&mut stdout)
-                        .take(32)
-                        .read_until(b'\n', &mut line)
-                        .expect("read SDK frame header");
-                    let payload_header = line.windows(7).any(|part| part == b"\"id\":3,");
-                    if let Some(pause) = pause.take_if(|_| payload_header)
-                        && (pause.started.send(()).is_err()
-                            || pause.resume.recv_timeout(FRAME_WAIT).is_err())
-                    {
-                        break;
+            let mut read_frames = || {
+                loop {
+                    let mut line = Vec::new();
+                    if pause.is_some() {
+                        (&mut stdout)
+                            .take(32)
+                            .read_until(b'\n', &mut line)
+                            .map_err(|error| format!("reading SDK frame header: {error}"))?;
+                        let payload_header = line.windows(7).any(|part| part == b"\"id\":3,");
+                        if let Some(pause) = pause.take_if(|_| payload_header) {
+                            pause.started.send(()).map_err(|error| error.to_string())?;
+                            pause.resume.recv_timeout(FRAME_WAIT).map_err(|error| {
+                                format!("waiting for the host to resume reading: {error}")
+                            })?;
+                        }
+                    }
+                    if !line.ends_with(b"\n") {
+                        stdout
+                            .read_until(b'\n', &mut line)
+                            .map_err(|error| format!("reading SDK stdout: {error}"))?;
+                    }
+                    if line.is_empty() {
+                        return Ok(None);
+                    }
+                    if !line.ends_with(b"\n") {
+                        return Err("unterminated SDK frame".to_owned());
+                    }
+                    let frame: Value = serde_json::from_slice(&line)
+                        .map_err(|error| format!("invalid SDK frame: {error}"))?;
+                    if !frame["type"].is_string() {
+                        return Err("SDK frame is missing its type".to_owned());
+                    }
+                    if frames.send(Ok(Some(frame))).is_err() {
+                        return Ok(None);
                     }
                 }
-                if !line.ends_with(b"\n")
-                    && stdout
-                        .read_until(b'\n', &mut line)
-                        .expect("read SDK stdout")
-                        == 0
-                {
-                    assert!(
-                        line.is_empty(),
-                        "partial SDK frame: {}",
-                        String::from_utf8_lossy(&line)
-                    );
-                    break;
-                }
-                let frame: Value = serde_json::from_slice(&line).expect("SDK message");
-                if frames.send(frame).is_err() {
-                    break;
-                }
-            }
+            };
+            drop(frames.send(read_frames()));
         });
         Self(receiver)
     }
@@ -860,7 +868,11 @@ impl Frames {
             if left.is_zero() {
                 return Err(std::sync::mpsc::RecvTimeoutError::Timeout);
             }
-            let frame = self.0.recv_timeout(left)?;
+            let frame = match self.0.recv_timeout(left)? {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+                Err(error) => panic!("SDK stdout reader failed: {error}"),
+            };
             if frame["type"] != "event" {
                 return Ok(frame);
             }
@@ -877,8 +889,12 @@ impl Frames {
                 break;
             }
             match self.0.recv_timeout(left) {
-                Ok(frame) => frames.push(frame),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(frames),
+                Ok(Ok(Some(frame))) => frames.push(frame),
+                Ok(Ok(None)) => return Ok(frames),
+                Ok(Err(error)) => return Err(error),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("SDK stdout reader exited before reporting EOF".into());
+                },
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
             }
         }
@@ -887,6 +903,23 @@ impl Frames {
             frames.len()
         ))
     }
+}
+
+#[test]
+fn native_frames_reject_malformed_suffix() {
+    assert_native_frames_reject_suffix(b"not-json\n");
+}
+
+#[test]
+fn native_frames_reject_unterminated_suffix() {
+    assert_native_frames_reject_suffix(br#"{"type":"finished","ok":false}"#);
+}
+
+fn assert_native_frames_reject_suffix(suffix: &[u8]) {
+    let mut input = b"{\"type\":\"finished\",\"ok\":true}\n".to_vec();
+    input.extend_from_slice(suffix);
+    let frames = Frames::read_with_pause(std::io::Cursor::new(input), None);
+    assert!(frames.rest(Instant::now() + FRAME_WAIT).is_err());
 }
 
 fn stop_worker(child: &mut Child, problem: impl std::fmt::Display) -> ! {
@@ -1899,7 +1932,7 @@ fn assert_cutoff_sibling_stays_pending(
             .0
             .recv_timeout(until.saturating_duration_since(Instant::now()))
         {
-            Ok(frame) => {
+            Ok(Ok(Some(frame))) => {
                 let frame = frame_body(frame);
                 if is_cutoff_sibling_finish(&frame)
                     || is_cutoff_sibling_timeout(&frame)
@@ -1914,6 +1947,8 @@ fn assert_cutoff_sibling_stays_pending(
                 }
                 timeline.push(frame);
             },
+            Ok(Ok(None)) => stop_worker(child, "worker closed stdout during settlement"),
+            Ok(Err(error)) => stop_worker(child, error),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return,
             Err(err) => stop_worker(
                 child,
@@ -2193,7 +2228,9 @@ fn cancel_worker_delivers_every_event_after_stdout_pressure() {
             .recv_timeout(until.saturating_duration_since(Instant::now()))
             .unwrap_or_else(|error| {
                 stop_worker(&mut child, format_args!("agent did not reply: {error}"))
-            });
+            })
+            .unwrap_or_else(|error| stop_worker(&mut child, error))
+            .unwrap_or_else(|| stop_worker(&mut child, "worker closed stdout before agent reply"));
         if frame["type"] == "finished" {
             stop_worker(
                 &mut child,

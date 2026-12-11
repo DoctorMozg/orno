@@ -172,6 +172,11 @@ slow reader. Run teardown can end an agent call before the callback error
 reaches it. A callback frame that started writing before the cutoff can still
 run its handler, and the worker ignores its late result.
 
+The run's wall-clock deadline (`budget.timeout_secs`) also limits callback
+dispatch. At expiry, the worker skips queued callback frames with zero bytes
+written. A frame already in progress can only continue writing before the
+original deadline.
+
 ## Python differences
 
 The SDK follows the JavaScript pipeline API with a few Python idioms:
