@@ -172,31 +172,37 @@ The SDK follows the JavaScript pipeline API with a few Python idioms:
   `asyncio.gather`. The plan callback must return its `PlanSpec` synchronously.
 - When a run ends with calls still pending, or the task awaiting `run()` is
   cancelled, those calls raise `asyncio.CancelledError`. Let it propagate.
-- Cancelling the task that awaits one `ctx.agent[...]` call cancels that call
-  alone: `task.cancel()`, `asyncio.timeout`, `asyncio.wait_for`, or a cancelled
-  `asyncio.gather`. The worker gets a `cancel` for the call, the caller sees
-  `asyncio.CancelledError`, and the call's `node_finished` event fails with
-  kind `cancelled` and reason `cancelled by the embedder`.
+- Cancelling a task awaiting `ctx.agent[...]` raises `asyncio.CancelledError`
+  at the agent await. When `asyncio.timeout` or `asyncio.wait_for` reaches its
+  deadline, it cancels the await and raises `TimeoutError` to its caller.
+  Cancelling an `asyncio.gather` cancels every affected agent await.
+- For each cancelled agent call still awaiting a reply, the SDK sends the
+  worker a `cancel`. If cancellation takes effect, `node_finished` reports
+  kind `cancelled` and reason `cancelled by the embedder`. A worker reply can
+  win the race with the cancel frame.
 - Only agent calls are cancelled in the worker. A cancelled `ctx.cmd`,
   `ctx.worktree` or `ctx.merge` call raises `CancelledError` in your code while
   the worker keeps running it.
-- A cancelled call still counts toward `max_agent_calls` and keeps the tokens
-  it spent.
+- A cancelled call that the worker admitted still counts toward
+  `max_agent_calls` and keeps the tokens it spent.
 - You can return from the run callback right after catching the cancellation.
-  Cancelled calls get up to 2 seconds to settle, so the event shows
-  `cancelled by the embedder`. A call still running after that is ended
-  by run teardown, with the teardown reason.
-- A worker without the `cancel` capability (an older `orno`) cannot stop the
-  call. The caller still gets `CancelledError`, the worker runs the call to
-  completion, the SDK drops its reply and logs one warning per run on the
-  `orno._run` logger naming the worker version. Nothing is raised.
+  On `finish` or `fail`, the worker waits up to 2 seconds for pending replies
+  to calls whose cancellation it has received. Run teardown ends calls still
+  running after that with the teardown reason.
+- With an older worker that lacks `cancel`, the agent await still raises
+  `CancelledError`. Python logs one warning per run on `orno._run` with the
+  worker version and raises no capability error. The worker call keeps
+  running until it finishes or the run ends, whichever comes first. Any
+  reply that arrives after the await was cancelled is dropped.
 - `on_event` runs synchronously in the SDK's read loop, so it must be a regular
   function: a coroutine function raises `TypeError` before the worker starts.
   If it raises, the SDK logs the exception on the `orno._run` logger and the run
   continues. Pass `on_event_error="raise"` to abort the run with the exception
   instead.
 
-This callback gives one review a minute and carries on without it:
+Use this run callback with a plan that declares a `review` agent and a run
+budget longer than 60 seconds. The callback returns `None` if its deadline
+expires.
 
 ```python
 async def pipeline(ctx: orno.RunContext) -> str | None:
