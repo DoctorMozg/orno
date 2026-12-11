@@ -256,9 +256,11 @@ The same cutoff applies to the whole run once the worker handles `finish` or
 callback whose frame it has not written yet fails with the terminal invocation
 error `the SDK host that serves callback tools disconnected`. So does a
 callback an agent starts during the cancellation wait. The worker gives earlier
-cancels up to 2 seconds to reply before failing any still-pending callbacks it
-already sent with the same error. Run teardown can end the agent call before
-that error reaches it. A frame written before the cutoff can still run its
+cancels up to 2 seconds from handling the terminal frame, including time spent
+writing queued replies. It then fails any still-pending callbacks it already
+sent with the same error. A reply frame already being written may take longer
+to reach a slow reader. Run teardown can end an agent call before the callback
+error reaches it. A callback frame written before the cutoff can still run its
 handler, and the worker ignores its late result.
 
 ## Middleware

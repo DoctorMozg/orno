@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio::sync::OwnedRwLockReadGuard;
 use tracing::instrument::WithSubscriber;
 
 use crate::agent::BudgetScope;
-use crate::error::NodeError;
+use crate::error::{AgentError, NodeError, ToolError};
 use crate::events::{
     CallMetadata, Event, EventSink, NodeFailure, Redactor, truncate_excerpt, truncate_tail,
 };
@@ -25,6 +26,7 @@ use crate::node::{
 };
 use crate::pipeline::PipelineSpec;
 use crate::script::{HostCall, HostKind};
+use crate::tool::callback::CutOffCause;
 use crate::util::canonical_json;
 
 use super::Running;
@@ -41,6 +43,8 @@ pub(super) struct CallOutput {
     pub(super) js: Result<Value, Value>,
     /// What the call charged to the run budget.
     pub(super) usage: CallUsage,
+    /// Keeps terminal settlement open until the runner publishes this result.
+    cutoff_publication: Option<OwnedRwLockReadGuard<()>>,
 }
 
 impl CallOutput {
@@ -53,6 +57,7 @@ impl CallOutput {
             js: Err(detail),
             failure: Some(failure),
             usage: CallUsage::default(),
+            cutoff_publication: None,
         }
     }
 
@@ -66,12 +71,14 @@ impl CallOutput {
                 CallResult::Unsettled | CallResult::BudgetExceeded { .. } => return None,
             },
             usage: entry.usage,
+            cutoff_publication: None,
         })
     }
 
     fn privacy_blocked(self) -> Self {
         Self {
             usage: self.usage,
+            cutoff_publication: self.cutoff_publication,
             ..Self::rejected(NodeFailure::PrivacyBlocked)
         }
     }
@@ -378,6 +385,7 @@ impl CallEnv {
                     detail["message"] = Value::String(message);
                 }
                 safe.usage = output.usage;
+                safe.cutoff_publication = output.cutoff_publication;
                 return safe;
             },
         }
@@ -493,6 +501,7 @@ impl CallEnv {
                 failure: None,
                 js: Ok(resp.output),
                 usage: CallUsage::default(),
+                cutoff_publication: None,
             },
             Err(err) => CallOutput::rejected(Self::executor_failure(&err)),
         }
@@ -544,6 +553,7 @@ impl CallEnv {
                 failure: None,
                 js: Ok(resp.output),
                 usage: CallUsage::default(),
+                cutoff_publication: None,
             },
             Err(NodeError::Execution { source, .. })
                 if matches!(
@@ -609,13 +619,14 @@ impl CallEnv {
                     failure: None,
                     js: Ok(js),
                     usage: CallUsage::default(),
+                    cutoff_publication: None,
                 };
             },
             Ok(Err(failure)) => {
                 tracing::debug!(node.id = %call.node_id(), "agent executor returned a malformed transcript");
                 failure
             },
-            Err(err) => Self::executor_failure(&err),
+            Err(err) => return Self::reject_agent_error(&err).await,
         };
         CallOutput::rejected(failure)
     }
@@ -872,6 +883,7 @@ impl CallEnv {
             failure,
             js: Ok(result),
             usage: CallUsage::default(),
+            cutoff_publication: None,
         }
     }
 
@@ -947,6 +959,15 @@ impl CallEnv {
         })
     }
 
+    async fn reject_agent_error(err: &NodeError) -> CallOutput {
+        let mut output = CallOutput::rejected(Self::executor_failure(err));
+        // The executor's deadline must be resolved before settlement delays publication.
+        if let Some(cutoff) = callback_cutoff(err) {
+            output.cutoff_publication = cutoff.defer_publication().await;
+        }
+        output
+    }
+
     async fn record_timeout(&self, node_id: &str, limit: Duration, started: Instant) {
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.sink
@@ -959,6 +980,20 @@ impl CallEnv {
             .await;
         tracing::warn!(node.id = %node_id, limit_secs = limit.as_secs(), elapsed_ms, "call timed out");
     }
+}
+
+fn callback_cutoff(err: &NodeError) -> Option<&CutOffCause> {
+    let NodeError::Execution { source, .. } = err else {
+        return None;
+    };
+    let AgentError::Tool {
+        source: ToolError::Invocation { source, .. },
+        ..
+    } = source.downcast_ref::<AgentError>()?
+    else {
+        return None;
+    };
+    CutOffCause::of(source.as_ref())
 }
 
 /// The call's spend for its recording. A call under `pii` records no cache
