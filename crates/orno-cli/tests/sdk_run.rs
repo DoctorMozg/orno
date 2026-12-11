@@ -463,49 +463,93 @@ fn stream_plan() -> Value {
     })
 }
 
-fn sdk_stream_call(plan: &Value, response: &Value, secrets: &Value, stream: bool) -> Vec<Value> {
-    require_test_transport();
-    let dir = tempfile::tempdir().expect("fixture directory");
-    let tape = dir.path().join("responses.json");
-    std::fs::write(&tape, json!([response]).to_string()).expect("write scripted reply");
-    let mut child = sdk_command()
-        .current_dir(dir.path())
-        .env_remove("OPENAI_API_KEY")
-        .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
-        .env("ORNO_TEST_SCRIPTED_TAPE", &tape)
-        .spawn()
-        .expect("launch Orno");
-    let mut stdin = child.stdin.take().expect("SDK stdin");
-    let frames = Frames::read(BufReader::new(child.stdout.take().expect("SDK stdout")));
-    let next = || frames.0.recv_timeout(FRAME_WAIT).expect("SDK frame");
-    assert_eq!(next()["type"], "ready");
-    send(&mut stdin, &start_frame(plan, secrets));
-    assert_eq!(next()["type"], "started");
-    let mut call = json!({"type": "call", "id": 41, "kind": "agent", "name": "helper",
-        "payload": {"prompt": "Tell me the answer."}});
-    if stream {
-        call["stream"] = json!(true);
-    }
-    send(&mut stdin, &call);
+/// A worker on the scripted transport whose model gives `response` to agent `helper`.
+struct StreamWorker {
+    child: std::process::Child,
+    stdin: ChildStdin,
+    frames: Frames,
+}
 
-    let mut timeline = Vec::new();
-    loop {
-        let frame = next();
-        let is_reply = frame["type"] == "reply";
-        assert_ne!(frame["type"], "finished", "{frame}");
-        timeline.push(frame);
-        if is_reply {
-            break;
+impl StreamWorker {
+    /// With `gate`, the scripted model connects there before its first delta and waits for one byte.
+    fn start(
+        dir: &std::path::Path,
+        plan: &Value,
+        response: &Value,
+        secrets: &Value,
+        gate: Option<std::net::SocketAddr>,
+    ) -> Self {
+        require_test_transport();
+        let tape = dir.join("responses.json");
+        std::fs::write(&tape, json!([response]).to_string()).expect("write scripted reply");
+        let mut cmd = sdk_command();
+        cmd.current_dir(dir)
+            .env_remove("OPENAI_API_KEY")
+            .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+            .env("ORNO_TEST_SCRIPTED_TAPE", &tape);
+        if let Some(gate) = gate {
+            cmd.env("ORNO_TEST_SCRIPTED_STREAM_GATE", gate.to_string());
+        }
+        let mut child = cmd.spawn().expect("launch Orno");
+        let mut stdin = child.stdin.take().expect("SDK stdin");
+        let frames = Frames::read(BufReader::new(child.stdout.take().expect("SDK stdout")));
+        let next = |frames: &Frames| frames.0.recv_timeout(FRAME_WAIT).expect("SDK frame");
+        assert_eq!(next(&frames)["type"], "ready");
+        send(&mut stdin, &start_frame(plan, secrets));
+        assert_eq!(next(&frames)["type"], "started");
+        Self {
+            child,
+            stdin,
+            frames,
         }
     }
-    send(&mut stdin, &json!({"type": "finish"}));
-    timeline.extend(frames.rest());
-    drop(stdin);
-    assert!(
-        child.wait().expect("wait for Orno").success(),
-        "{timeline:?}"
-    );
-    timeline
+
+    fn call_helper(&mut self, stream: bool) {
+        let mut call = json!({"type": "call", "id": 41, "kind": "agent", "name": "helper",
+            "payload": {"prompt": "Tell me the answer."}});
+        if stream {
+            call["stream"] = json!(true);
+        }
+        send(&mut self.stdin, &call);
+    }
+
+    fn next(&self) -> Value {
+        self.frames.0.recv_timeout(FRAME_WAIT).expect("SDK frame")
+    }
+
+    /// Appends frames to `timeline` up to and including the first `reply`.
+    fn read_through_reply(&self, timeline: &mut Vec<Value>) {
+        loop {
+            let frame = self.next();
+            let is_reply = frame["type"] == "reply";
+            assert_ne!(frame["type"], "finished", "{frame}");
+            timeline.push(frame);
+            if is_reply {
+                return;
+            }
+        }
+    }
+
+    /// Finishes the run and returns `timeline` with every later frame.
+    fn finish(mut self, mut timeline: Vec<Value>) -> Vec<Value> {
+        send(&mut self.stdin, &json!({"type": "finish"}));
+        timeline.extend(self.frames.rest());
+        drop(self.stdin);
+        assert!(
+            self.child.wait().expect("wait for Orno").success(),
+            "{timeline:?}"
+        );
+        timeline
+    }
+}
+
+fn sdk_stream_call(plan: &Value, response: &Value, secrets: &Value, stream: bool) -> Vec<Value> {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let mut worker = StreamWorker::start(dir.path(), plan, response, secrets, None);
+    worker.call_helper(stream);
+    let mut timeline = Vec::new();
+    worker.read_through_reply(&mut timeline);
+    worker.finish(timeline)
 }
 
 fn sdk_stream_text(timeline: &[Value]) -> (String, &str) {
@@ -614,6 +658,158 @@ fn sdk_stream_rejects_command_calls() {
     );
     drop(stdin);
     assert!(!child.wait().expect("wait for Orno").success());
+}
+
+#[test]
+fn sdk_stream_redacts_a_secret_the_marker_would_complete() {
+    let response = json!({"content": "x placeholderfake-token-suffix y", "finish_reason": "stop"});
+    let secrets = json!({"FIRST": "placeholder", "SECOND": "***fake-token-suffix"});
+    let timeline = sdk_stream_call(&stream_plan(), &response, &secrets, true);
+    let (deltas, reply) = sdk_stream_text(&timeline);
+    assert_eq!(deltas, reply);
+    assert!(
+        deltas.starts_with("x ") && deltas.ends_with(" y"),
+        "{deltas:?}"
+    );
+    assert!(!deltas.contains("***fake-token-suffix"), "{deltas:?}");
+    for frame in &timeline {
+        let text = frame.to_string();
+        assert!(!text.contains("placeholder"), "{frame}");
+        assert!(!text.contains("***fake-token-suffix"), "{frame}");
+    }
+}
+
+/// The scripted model connects to the gate before its first delta and holds its
+/// answer until the host writes one byte, so the host can see deltas arrive mid-answer.
+#[test]
+fn sdk_stream_delivers_deltas_before_the_model_finishes() {
+    let content = "Streaming before the gate opens";
+    let response = json!({"content": content, "finish_reason": "stop"});
+    let gate = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the stream gate");
+    gate.set_nonblocking(true).expect("nonblocking gate");
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let mut worker = StreamWorker::start(
+        dir.path(),
+        &stream_plan(),
+        &response,
+        &json!({}),
+        Some(gate.local_addr().expect("gate address")),
+    );
+    worker.call_helper(true);
+
+    let mut timeline = Vec::new();
+    loop {
+        let frame = worker.next();
+        assert_ne!(frame["type"], "reply", "replied before any delta: {frame}");
+        assert_ne!(frame["type"], "finished", "{frame}");
+        let is_delta = frame["type"] == "delta";
+        timeline.push(frame);
+        if is_delta {
+            break;
+        }
+    }
+    // The model connected before its first delta, so the connection is already queued.
+    let (mut held, _) = gate
+        .accept()
+        .expect("the model never reached the stream gate");
+    held.set_nonblocking(false).expect("blocking gate stream");
+    held.write_all(b"1").expect("release the stream gate");
+    worker.read_through_reply(&mut timeline);
+    let timeline = worker.finish(timeline);
+
+    let (deltas, reply) = sdk_stream_text(&timeline);
+    assert_eq!(deltas, content);
+    assert_eq!(reply, content);
+}
+
+/// The next frame, also appended to `timeline`.
+fn record_next(frames: &Frames, timeline: &mut Vec<Value>) -> Value {
+    let frame = frames.0.recv_timeout(FRAME_WAIT).expect("SDK frame");
+    timeline.push(frame.clone());
+    frame
+}
+
+/// The next `reply` frame, with everything up to it appended to `timeline`.
+fn record_through_reply(frames: &Frames, timeline: &mut Vec<Value>) -> Value {
+    loop {
+        let frame = record_next(frames, timeline);
+        if frame["type"] == "reply" {
+            return frame;
+        }
+    }
+}
+
+/// Every delta belongs to call `streamed` and comes before each of the `replies`.
+fn assert_deltas_precede_replies(timeline: &[Value], streamed: u64, replies: &[u64]) {
+    let reply_at = |id: u64| {
+        timeline
+            .iter()
+            .position(|frame| frame["type"] == "reply" && frame["id"] == id)
+            .unwrap_or_else(|| panic!("no reply {id} in {timeline:?}"))
+    };
+    for (at, delta) in timeline
+        .iter()
+        .enumerate()
+        .filter(|(_, frame)| frame["type"] == "delta")
+    {
+        assert_eq!(delta["id"], streamed, "another call streamed: {delta}");
+        for &id in replies {
+            assert!(at < reply_at(id), "delta after reply {id}: {delta}");
+        }
+    }
+}
+
+#[test]
+fn sdk_stream_cancel_keeps_deltas_before_each_reply_and_none_for_a_queued_call() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let mut child = scripted_lookup_command(dir.path(), "Looking up ada now")
+        .spawn()
+        .expect("launch Orno");
+    let mut stdin = child.stdin.take().expect("SDK stdin");
+    let frames = Frames::read(BufReader::new(child.stdout.take().expect("SDK stdout")));
+    let mut timeline = Vec::new();
+    assert_eq!(record_next(&frames, &mut timeline)["type"], "ready");
+    let mut start = start_frame(&callback_plan(None), &json!({}));
+    start["max_parallel"] = json!(1);
+    send(&mut stdin, &start);
+    assert_eq!(record_next(&frames, &mut timeline)["type"], "started");
+    send(
+        &mut stdin,
+        &json!({"type": "call", "id": 1, "kind": "agent", "name": "helper",
+            "stream": true, "payload": {"prompt": "who is ada?"}}),
+    );
+    let mut early = String::new();
+    loop {
+        let frame = record_next(&frames, &mut timeline);
+        assert_ne!(frame["type"], "reply", "{frame}");
+        if frame["type"] == "delta" {
+            early.push_str(frame["text"].as_str().expect("delta text"));
+        }
+        if frame["type"] == "tool_call" {
+            break;
+        }
+    }
+    assert_eq!(early, "Looking up ada now");
+
+    send(
+        &mut stdin,
+        &json!({"type": "call", "id": 2, "kind": "agent", "name": "helper",
+            "stream": true, "payload": {"prompt": "queued"}}),
+    );
+    send(&mut stdin, &cancel_frame(2));
+    let queued_reply = record_through_reply(&frames, &mut timeline);
+    assert_eq!(queued_reply["id"], 2, "{queued_reply}");
+    assert_eq!(queued_reply["value"]["kind"], "cancelled", "{queued_reply}");
+    send(&mut stdin, &cancel_frame(1));
+    assert_cancelled_reply(&record_through_reply(&frames, &mut timeline));
+    send(&mut stdin, &finish_frame());
+    timeline.extend(frames.rest());
+    drop(stdin);
+    assert!(
+        child.wait().expect("wait for Orno").success(),
+        "{timeline:?}"
+    );
+    assert_deltas_precede_replies(&timeline, 1, &[1, 2]);
 }
 
 /// The `output_excerpt` of the one `Read` call an agent makes on a 6.8 KB file.
@@ -739,12 +935,13 @@ struct PendingCallback {
     events: Vec<Value>,
 }
 
-/// An SDK worker in `dir` whose scripted model makes `helper` call `callback.lookup` once, then answer `done`.
-fn scripted_lookup_command(dir: &std::path::Path) -> Command {
+/// An SDK worker in `dir` whose scripted model makes `helper` say `first_text` while it calls
+/// `callback.lookup` once, then answer `done`.
+fn scripted_lookup_command(dir: &std::path::Path, first_text: &str) -> Command {
     require_test_transport();
     let tape = dir.join("responses.json");
     let replies = json!([
-        {"content": "", "finish_reason": "tool_calls", "tool_calls": [
+        {"content": first_text, "finish_reason": "tool_calls", "tool_calls": [
             {"call_id": "c1", "fn_name": "callback_lookup", "fn_arguments": {"q": "ada"}}
         ]},
         {"content": "done", "finish_reason": "stop"}
@@ -760,7 +957,9 @@ fn scripted_lookup_command(dir: &std::path::Path) -> Command {
 /// Starts a session on `callback_plan(timeout_secs)` and calls `helper`, which is scripted
 /// to call `callback.lookup` once and then answer `done`.
 fn pending_callback(dir: &std::path::Path, timeout_secs: Option<u64>) -> PendingCallback {
-    let mut child = scripted_lookup_command(dir).spawn().expect("launch Orno");
+    let mut child = scripted_lookup_command(dir, "")
+        .spawn()
+        .expect("launch Orno");
     let mut stdin = child.stdin.take().expect("SDK stdin");
     let mut stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
     assert_eq!(read_message(&mut stdout)["type"], "ready");
@@ -1497,7 +1696,7 @@ fn closing_stdout_mid_run_ends_the_worker_well_before_its_budget() {
         mut stdin,
         stdout,
         stderr: stderr_reader,
-    } = StartedWorker::start(scripted_lookup_command(dir.path()), &plan);
+    } = StartedWorker::start(scripted_lookup_command(dir.path(), ""), &plan);
 
     drop(stdout);
     let agent = json!({"type": "call", "id": 1, "kind": "agent", "name": "helper",

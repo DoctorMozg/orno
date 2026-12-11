@@ -12,7 +12,7 @@
 //! share bytes can leave a fragment visible.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -30,8 +30,14 @@ use super::{truncate_excerpt, truncate_tail};
 /// than this are dropped; a short fragment would over-redact ordinary text.
 const MIN_DERIVED_PATTERN_LEN: usize = 8;
 
-/// What a redacted value is replaced with.
+/// Default replacement for a redacted span.
 pub(crate) const REDACTION_MARKER: &str = "***";
+
+/// Marker for pattern sets where some pattern contains `*`.
+const BLOCK_MARKER: &str = "\u{2588}\u{2588}\u{2588}";
+
+/// Fallback ranges searched when a pattern contains `█`, for use as visible markers.
+const MARKER_SCALARS: [std::ops::RangeInclusive<u32>; 2] = [0x2580..=0x25FF, 0x4E00..=0x9FFF];
 
 /// Which end of an over-long string survives bounding.
 #[derive(Debug, Clone, Copy)]
@@ -40,7 +46,9 @@ pub(crate) enum Keep {
     Tail,
 }
 
-/// Replaces every occurrence of a known secret value with `"***"`.
+/// Replaces every occurrence of a known secret value with `"***"`, or with
+/// a marker of a scalar no secret uses when a secret itself contains `*`.
+/// If every marker candidate collides, that pattern set suppresses all output.
 ///
 /// Build once per run from the resolved secret map and share across
 /// the runner's emission sites. Empty-valued secrets are dropped; an
@@ -60,13 +68,20 @@ pub struct Redactor {
 
 /// The compiled pattern set. [`Redactor::register`] swaps in a new one, so
 /// a scan already running keeps the set it started with.
-#[derive(Default)]
 struct Patterns {
     /// Patterns registered with the automaton; `Debug` reports their count.
     values: Vec<String>,
     /// `None` when no secrets were registered so the no-op path costs nothing.
     ac: Option<AhoCorasick>,
     max_secret_len: usize,
+    /// Replacement for a span. A missing marker suppresses output when every candidate collides.
+    marker: Option<Cow<'static, str>>,
+}
+
+impl Default for Patterns {
+    fn default() -> Self {
+        Self::compile(Vec::new())
+    }
 }
 
 impl Patterns {
@@ -85,14 +100,23 @@ impl Patterns {
             )
         };
         let max_secret_len = values.iter().map(String::len).max().unwrap_or(0);
+        let marker = pick_marker(&values);
         Self {
             values,
             ac,
             max_secret_len,
+            marker,
         }
     }
 
     fn redact<'a>(&self, s: &'a str) -> Cow<'a, str> {
+        let Some(marker) = self.marker.as_deref() else {
+            return if s.is_empty() {
+                Cow::Borrowed(s)
+            } else {
+                Cow::Owned(String::new())
+            };
+        };
         let spans = self.secret_spans(s, 0);
         if spans.is_empty() {
             return Cow::Borrowed(s);
@@ -101,7 +125,7 @@ impl Patterns {
         let mut last = 0;
         for (start, end) in spans {
             out.push_str(&s[last..start]);
-            out.push_str(REDACTION_MARKER);
+            out.push_str(marker);
             last = end;
         }
         out.push_str(&s[last..]);
@@ -131,6 +155,29 @@ impl Patterns {
         }
         spans
     }
+}
+
+/// A registered secret cannot span a replacement made from an unused scalar.
+fn pick_marker(values: &[String]) -> Option<Cow<'static, str>> {
+    if !values.iter().any(|value| value.contains('*')) {
+        return Some(Cow::Borrowed(REDACTION_MARKER));
+    }
+    if !values.iter().any(|value| value.contains('\u{2588}')) {
+        return Some(Cow::Borrowed(BLOCK_MARKER));
+    }
+    let used: HashSet<char> = values.iter().flat_map(|value| value.chars()).collect();
+    let scalar = MARKER_SCALARS
+        .into_iter()
+        .flatten()
+        .filter_map(char::from_u32)
+        .find(|scalar| !used.contains(scalar));
+    if scalar.is_none() {
+        tracing::warn!(
+            pattern_count = values.len(),
+            "redaction suppressed because every marker candidate collides with a secret"
+        );
+    }
+    scalar.map(|scalar| Cow::Owned(scalar.to_string().repeat(3)))
 }
 
 /// Lowercase hex of `bytes`, without a dependency for one call.
@@ -271,8 +318,9 @@ impl Redactor {
         self.current().values.is_empty()
     }
 
-    /// Replace every occurrence of any known secret with `"***"` in a
-    /// single scan. Returns `Borrowed` when nothing matched.
+    /// Replace every occurrence of any known secret with the marker in a
+    /// single scan. Returns `Borrowed` when nothing matched. When no marker is
+    /// safe for the current secrets, all nonempty input is suppressed.
     #[must_use]
     pub fn redact<'a>(&self, s: &'a str) -> Cow<'a, str> {
         self.current().redact(s)
@@ -303,7 +351,7 @@ impl Redactor {
     pub(crate) fn redact_capped(&self, s: &str, cap: usize) -> String {
         let patterns = self.current();
         if s.len() <= cap {
-            // A 1-2 byte secret redacts to the longer `***`, so bound this path too.
+            // A 1-2 byte secret redacts to a longer marker, so bound this path too.
             let mut out = patterns.redact(s).into_owned();
             out.truncate(out.floor_char_boundary(cap));
             return out;
@@ -407,9 +455,6 @@ fn percent_encode(s: &str, lowercase_hex: bool) -> String {
     out
 }
 
-// `AhoCorasick` is not `Debug`, so we omit it from the printed form and
-// surface only the secret count. Secret values themselves must never be
-// emitted through `Debug` — that would defeat the redactor's purpose.
 /// Redacts one stream of text, holding enough original bytes to match secrets across chunks.
 pub struct DeltaRedactor {
     redactor: Arc<Redactor>,
@@ -436,18 +481,31 @@ impl DeltaRedactor {
         if patterns.max_secret_len == 0 {
             return chunk.to_owned();
         }
+        let Some(marker) = patterns.marker.as_deref() else {
+            return self.fail_closed();
+        };
         self.held.push_str(chunk);
-        self.release(&patterns, patterns.max_secret_len - 1)
+        self.release(&patterns, marker, patterns.max_secret_len - 1)
     }
 
     /// Release the redacted tail and reset for a new stream.
     #[must_use]
     pub fn finish(&mut self) -> String {
         let patterns = self.redactor.current();
-        self.release(&patterns, 0)
+        match patterns.marker.as_deref() {
+            Some(marker) => self.release(&patterns, marker, 0),
+            None => self.fail_closed(),
+        }
     }
 
-    fn release(&mut self, patterns: &Patterns, lookbehind: usize) -> String {
+    /// Whole-text redaction drops every payload without a safe marker, so the stream does too.
+    fn fail_closed(&mut self) -> String {
+        self.held.clear();
+        self.open_end = 0;
+        String::new()
+    }
+
+    fn release(&mut self, patterns: &Patterns, marker: &str, lookbehind: usize) -> String {
         // A later match can only start within `lookbehind` bytes of the end.
         let cut = self
             .held
@@ -461,7 +519,7 @@ impl DeltaRedactor {
             }
             out.push_str(&self.held[last..start]);
             if !already_marked {
-                out.push_str(REDACTION_MARKER);
+                out.push_str(marker);
             }
             if end > cut {
                 // An overlap can extend this span only through its retained tail.
@@ -487,6 +545,7 @@ impl DeltaRedactor {
     }
 }
 
+// Report only the count so debug output cannot expose the secret values.
 impl fmt::Debug for Redactor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Redactor")
@@ -623,6 +682,53 @@ mod tests {
         let rest = stream.push("secret tail") + &stream.finish();
         assert_eq!(rest, " tail");
         assert_eq!(redactor.redact("aaaaaaaabc-longer-secret tail"), "*** tail");
+    }
+
+    /// Any replacement marker is fine as long as no registered value survives it.
+    fn assert_no_secret_formed(out: &str, secrets: &[&str]) {
+        for secret in secrets {
+            assert!(!out.contains(secret), "{out:?} holds {secret:?}");
+        }
+    }
+
+    #[rstest]
+    #[case::marker_completes_a_secret(&["placeholder", "***fake-token-suffix"], "placeholderfake-token-suffix", ("", ""))]
+    #[case::marker_completes_a_secret_in_text(&["placeholder", "***fake-token-suffix"], "a placeholderfake-token-suffix b", ("a ", " b"))]
+    #[case::marker_inside_a_secret(&["tok", "x***y"], "say 🍎 xtoky now 東京", ("say 🍎 ", " now 東京"))]
+    #[case::marker_is_a_secret(&["***", "real-secret"], "a *** real-secret b", ("a ", " b"))]
+    #[case::secret_inside_the_marker(&["**", "real-secret"], "a**b real-secret z", ("a", " z"))]
+    fn the_marker_never_forms_a_registered_secret(
+        #[case] secrets: &[&str],
+        #[case] input: &str,
+        #[case] edges: (&str, &str),
+    ) {
+        let named: BTreeMap<_, _> = secrets
+            .iter()
+            .enumerate()
+            .map(|(idx, value)| (format!("s{idx}"), (*value).to_owned()))
+            .collect();
+        let redactor = Arc::new(Redactor::new(&named));
+        let whole = redactor.redact(input).into_owned();
+        assert_no_secret_formed(&whole, secrets);
+        assert!(
+            whole.starts_with(edges.0) && whole.ends_with(edges.1),
+            "{whole:?}"
+        );
+        assert_eq!(redactor.redact(&whole), whole, "redaction must be stable");
+        for first in (0..=input.len()).filter(|&cut| input.is_char_boundary(cut)) {
+            for second in (first..=input.len()).filter(|&cut| input.is_char_boundary(cut)) {
+                let chunks = [&input[..first], &input[first..second], &input[second..]];
+                assert_delta_redaction(&redactor, &chunks, &whole);
+            }
+        }
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        for (end, _) in input.char_indices().skip(3).step_by(3) {
+            chunks.push(&input[start..end]);
+            start = end;
+        }
+        chunks.push(&input[start..]);
+        assert_delta_redaction(&redactor, &chunks, &whole);
     }
 
     #[test]
