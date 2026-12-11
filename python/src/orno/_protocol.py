@@ -1,8 +1,8 @@
 """JSON frames exchanged with the native SDK worker."""
 
 import json
-from collections.abc import Mapping, Sequence
-from typing import Literal, NotRequired, TypeAlias, TypedDict, TypeVar, cast
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Literal, NotRequired, Protocol, TypeAlias, TypedDict, TypeVar, cast
 
 from ._types import EventEnvelope, JsonValue, OrnoError
 
@@ -19,6 +19,22 @@ class CallRequest(CallMetadata):
     kind: HostKind
     name: str
     payload: Mapping[str, object]
+    stream: NotRequired[bool]
+
+
+class StreamDelta(TypedDict):
+    kind: Literal["text"]
+    text: str
+    node_id: str
+
+
+DeltaCallback: TypeAlias = Callable[[StreamDelta], None]
+
+
+class Dispatch(Protocol):
+    def __call__(
+        self, request: CallRequest, *, on_delta: DeltaCallback | None = None
+    ) -> Awaitable[JsonValue]: ...
 
 
 class Ready(TypedDict):
@@ -58,7 +74,12 @@ class ToolCall(TypedDict):
     agent_node_id: str
 
 
-EngineFrame: TypeAlias = Ready | Started | Event | Reply | Finished | ToolCall
+class Delta(StreamDelta):
+    type: Literal["delta"]
+    id: int
+
+
+EngineFrame: TypeAlias = Ready | Started | Event | Reply | Finished | ToolCall | Delta
 
 
 def json_object(value: JsonValue, label: str) -> dict[str, JsonValue]:
@@ -139,6 +160,20 @@ def decode_frame(line: bytes) -> EngineFrame:
                     "ok": field(value, "ok", bool),
                     "value": value["value"],
                 }
+        case "delta":
+            call_id = field(value, "id", int)
+            if call_id <= 0:
+                raise OrnoError("Orno sent an invalid 'id' field")
+            node_id = field(value, "node_id", str)
+            if field(value, "kind", str) != "text":
+                raise OrnoError("Orno sent an invalid 'kind' field")
+            return {
+                "type": "delta",
+                "id": call_id,
+                "node_id": node_id,
+                "kind": "text",
+                "text": field(value, "text", str),
+            }
         case "tool_call":
             return {
                 "type": "tool_call",

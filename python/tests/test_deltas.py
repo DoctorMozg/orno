@@ -1,0 +1,680 @@
+import asyncio
+import inspect
+import json
+import logging
+import os
+from collections.abc import Awaitable, Callable, Coroutine
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, assert_type, cast
+
+import pytest
+
+import orno
+from orno import JsonValue, OrnoError, PlanSpec, RunContext, run
+
+if TYPE_CHECKING:
+    from orno import DeltaCallback, StreamDelta
+
+# The stub records host frames so tests can distinguish a rejected call from a sent one.
+DELTA_WORKER = """\
+import json, os, sys, time
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\\n")
+    sys.stdout.flush()
+ready = {"type": "ready", "run_id": "run_stub", "version": "0.0.0-stub", "protocol": 1}
+capabilities = os.environ.get("ORNO_TEST_CAPABILITIES", '["cancel", "deltas"]')
+if capabilities != "absent":
+    ready["capabilities"] = json.loads(capabilities)
+send(ready)
+record = open(os.environ["ORNO_TEST_FRAMES"], "a")
+def read():
+    line = sys.stdin.readline()
+    if not line:
+        return None
+    frame = json.loads(line)
+    record.write(json.dumps(frame) + "\\n")
+    record.flush()
+    return frame
+read()
+send({"type": "started"})
+steps = json.loads(os.environ.get("ORNO_TEST_STEPS", '[{"reply": "done"}]'))
+def substitute(value, call_id, second_id):
+    if value == "$call":
+        return call_id
+    if value == "$second":
+        return second_id
+    if isinstance(value, dict):
+        return {k: substitute(v, call_id, second_id) for k, v in value.items()}
+    return value
+def answer(text):
+    return {"text": text, "state": {},
+            "usage": {"input_tokens": 1, "output_tokens": 1}}
+counts = {}
+calls_seen = 0
+while (frame := read()) is not None:
+    if frame["type"] == "call":
+        call_id = frame["id"]
+        counts[frame["name"]] = counts.get(frame["name"], 0) + 1
+        node = f"{frame['name']}#{counts[frame['name']]}"
+        calls_seen += 1
+        second_id = None
+        for step in steps if calls_seen == 1 else [{"reply": "again"}]:
+            if "delta" in step:
+                send({"type": "delta", "id": call_id, "node_id": node,
+                      "kind": "text", "text": step["delta"]})
+            elif "frame" in step:
+                send(substitute(step["frame"], call_id, second_id))
+            elif "wait_call" in step:
+                second = read()
+                assert second and second["type"] == "call", second
+                second_id = second["id"]
+            elif "wait_file" in step:
+                deadline = time.monotonic() + 10
+                while not os.path.exists(step["wait_file"]):
+                    if time.monotonic() > deadline:
+                        sys.exit("stub: gave up waiting for " + step["wait_file"])
+                    time.sleep(0.01)
+            elif "wait_cancel" in step:
+                while (seen := read()) is not None:
+                    if seen["type"] == "cancel" and seen["id"] == call_id:
+                        break
+            elif "reply" in step:
+                send({"type": "reply", "id": call_id, "ok": True,
+                      "value": answer(step["reply"])})
+            elif "cancelled" in step:
+                send({"type": "reply", "id": call_id, "ok": False, "value": {
+                    "kind": "cancelled", "message": "cancelled by the embedder",
+                    "node_id": node}})
+    elif frame["type"] in ("finish", "fail"):
+        if frame["type"] == "fail":
+            send({"type": "finished", "ok": False, "error": frame["message"]})
+            break
+        send({"type": "event", "event": {
+            "schema_version": 10, "seq": 1, "timestamp": "2026-12-11T00:00:00Z",
+            "event": {"type": "run_finished", "run_id": "run_stub", "ok": True,
+                      "failed_nodes": [], "output": None,
+                      "usage": {"input_tokens": 0, "output_tokens": 0,
+                                "total_tokens": 0}}}})
+        send({"type": "finished", "ok": True})
+        break
+"""
+
+STUB_PLAN = cast(
+    PlanSpec,
+    {"budget": {"max_agent_calls": 2, "timeout_secs": 30}, "agents": {"helper": {}}},
+)
+WAIT_SECS = 10
+Frame = dict[str, JsonValue]
+Step = dict[str, JsonValue]
+Collected = list["StreamDelta"]
+
+
+class DeltaStub:
+    """Drives DELTA_WORKER and exposes the frames it read from the host."""
+
+    def __init__(self, workdir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.workdir = workdir
+        self._monkeypatch = monkeypatch
+
+    def steps(self, *steps: Step) -> None:
+        self._monkeypatch.setenv("ORNO_TEST_STEPS", json.dumps(list(steps)))
+
+    def capabilities(self, names: list[str] | None) -> None:
+        listed = "absent" if names is None else json.dumps(names)
+        self._monkeypatch.setenv("ORNO_TEST_CAPABILITIES", listed)
+
+    def run(self, callback: Callable[[RunContext], Awaitable[str]]) -> str:
+        async def scenario() -> str:
+            result = await run(lambda _: STUB_PLAN, callback, timeout_secs=WAIT_SECS)
+            return result.output
+
+        return asyncio.run(scenario())
+
+    def calls(self) -> list[Frame]:
+        path = self.workdir / "frames.jsonl"
+        frames = [
+            cast(Frame, json.loads(line)) for line in path.read_text().splitlines()
+        ]
+        return [frame for frame in frames if frame["type"] == "call"]
+
+
+@pytest.fixture
+def delta_stub(
+    stub_worker: Callable[[str], Path], monkeypatch: pytest.MonkeyPatch
+) -> DeltaStub:
+    workdir = stub_worker(DELTA_WORKER)
+    monkeypatch.setenv("ORNO_TEST_FRAMES", str(workdir / "frames.jsonl"))
+    return DeltaStub(workdir, monkeypatch)
+
+
+def collector(into: Collected) -> "DeltaCallback":
+    return into.append
+
+
+def test_stream_types_are_exported() -> None:
+    assert "StreamDelta" in orno.__all__
+    assert "DeltaCallback" in orno.__all__
+
+
+@pytest.mark.skipif(os.name == "nt", reason="shebang stub worker")
+class TestStubDeltas:
+    def test_deltas_reach_the_handler_in_order_and_the_text_stays_in_the_result(
+        self, delta_stub: DeltaStub
+    ) -> None:
+        delta_stub.steps(
+            {"delta": "Hello"}, {"delta": " "}, {"delta": "you"}, {"reply": "Hello you"}
+        )
+        received: Collected = []
+
+        async def callback(ctx: RunContext) -> str:
+            result = await ctx.agent["helper"]("Greet", on_delta=collector(received))
+            return result.text
+
+        assert delta_stub.run(callback) == "Hello you"
+        assert received == [
+            {"kind": "text", "text": "Hello", "node_id": "helper#1"},
+            {"kind": "text", "text": " ", "node_id": "helper#1"},
+            {"kind": "text", "text": "you", "node_id": "helper#1"},
+        ]
+        [call] = delta_stub.calls()
+        assert call["stream"] is True
+        payload = call["payload"]
+        assert isinstance(payload, dict)
+        assert "on_delta" not in payload
+        assert "stream" not in payload
+        assert payload["prompt"] == "Greet"
+
+    def test_interleaved_deltas_go_to_their_own_call(
+        self, delta_stub: DeltaStub
+    ) -> None:
+        delta_stub.steps(
+            {"wait_call": True},
+            {"delta": "first"},
+            {
+                "frame": {
+                    "type": "delta",
+                    "id": "$second",
+                    "node_id": "helper#2",
+                    "kind": "text",
+                    "text": "second",
+                }
+            },
+            {"delta": "again"},
+            {"reply": "first done"},
+            {
+                "frame": {
+                    "type": "reply",
+                    "id": "$second",
+                    "ok": True,
+                    "value": {
+                        "text": "second done",
+                        "state": {},
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                    },
+                }
+            },
+        )
+        first: Collected = []
+        second: Collected = []
+
+        async def callback(ctx: RunContext) -> str:
+            left, right = await asyncio.gather(
+                ctx.agent["helper"]("First", on_delta=first.append),
+                ctx.agent["helper"]("Second", on_delta=second.append),
+            )
+            return f"{left.text}, {right.text}"
+
+        assert delta_stub.run(callback) == "first done, second done"
+        assert [(d["node_id"], d["text"]) for d in first] == [
+            ("helper#1", "first"),
+            ("helper#1", "again"),
+        ]
+        assert [(d["node_id"], d["text"]) for d in second] == [("helper#2", "second")]
+
+    def test_deltas_are_delivered_before_the_call_resolves(
+        self, delta_stub: DeltaStub
+    ) -> None:
+        go = delta_stub.workdir / "go"
+        delta_stub.steps(
+            {"delta": "one"},
+            {"delta": "two"},
+            {"wait_file": str(go)},
+            {"reply": "onetwo"},
+        )
+        seen_while_pending: list[str] = []
+        pending_at_delta: list[bool] = []
+        holder: list[asyncio.Task[orno.AgentResult]] = []
+
+        def on_delta(delta: "StreamDelta") -> None:
+            pending_at_delta.append(not holder[0].done())
+            seen_while_pending.append(delta["text"])
+            # The stub holds its reply until this file exists, so the call is still open.
+            if len(seen_while_pending) == 2:
+                go.touch()
+
+        async def callback(ctx: RunContext) -> str:
+            holder.append(
+                asyncio.create_task(ctx.agent["helper"]("Count", on_delta=on_delta))
+            )
+            result = await holder[0]
+            return result.text
+
+        assert delta_stub.run(callback) == "onetwo"
+        assert seen_while_pending == ["one", "two"]
+        assert pending_at_delta == [True, True]
+
+    def test_a_call_without_on_delta_sends_no_stream_key(
+        self, delta_stub: DeltaStub
+    ) -> None:
+        delta_stub.steps({"reply": "plain"})
+
+        async def callback(ctx: RunContext) -> str:
+            return (await ctx.agent["helper"]("Plain")).text
+
+        assert delta_stub.run(callback) == "plain"
+        [call] = delta_stub.calls()
+        assert "stream" not in call
+
+    @pytest.mark.parametrize(
+        "capabilities",
+        [
+            pytest.param(None, id="no-capabilities-key"),
+            pytest.param(["cancel"], id="cancel-only"),
+        ],
+    )
+    def test_a_worker_without_deltas_rejects_on_delta_before_sending(
+        self, delta_stub: DeltaStub, capabilities: list[str] | None
+    ) -> None:
+        delta_stub.capabilities(capabilities)
+        received: Collected = []
+
+        async def callback(ctx: RunContext) -> str:
+            with pytest.raises(OrnoError) as caught:
+                await ctx.agent["helper"]("Greet", on_delta=collector(received))
+            error = caught.value
+            assert error.kind == "protocol"
+            assert error.details == {
+                "kind": "protocol",
+                "capability": "deltas",
+                "worker_version": "0.0.0-stub",
+            }
+            assert "0.0.0-stub" in str(error)
+            return "kept"
+
+        assert delta_stub.run(callback) == "kept"
+        assert delta_stub.calls() == []
+        assert received == []
+
+    def test_a_raising_handler_logs_a_warning_and_the_call_resolves(
+        self, delta_stub: DeltaStub, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        delta_stub.steps({"delta": "a"}, {"delta": "b"}, {"reply": "ab"})
+        calls: list[str] = []
+
+        def explode(delta: "StreamDelta") -> None:
+            calls.append(delta["text"])
+            raise RuntimeError("handler boom")
+
+        async def callback(ctx: RunContext) -> str:
+            return (await ctx.agent["helper"]("Go", on_delta=explode)).text
+
+        with caplog.at_level(logging.WARNING, logger="orno"):
+            assert delta_stub.run(callback) == "ab"
+
+        # Each failing delta is logged, and later deltas still reach the handler.
+        assert calls == ["a", "b"]
+        warned = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warned) == 2, [r.getMessage() for r in warned]
+        assert all(r.exc_info is not None for r in warned)
+        assert "handler boom" in caplog.text
+
+    def test_a_handler_returning_an_awaitable_logs_a_warning_and_is_closed(
+        self, delta_stub: DeltaStub, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        delta_stub.steps({"delta": "a"}, {"reply": "a"})
+        returned: list[Coroutine[None, None, None]] = []
+
+        async def later(_delta: "StreamDelta") -> None:
+            return None
+
+        def sneaky(delta: "StreamDelta") -> None:
+            # A plain function that returns a coroutine passes the up-front check.
+            coroutine = later(delta)
+            returned.append(coroutine)
+            return cast(None, coroutine)
+
+        async def callback(ctx: RunContext) -> str:
+            return (await ctx.agent["helper"]("Go", on_delta=sneaky)).text
+
+        with caplog.at_level(logging.WARNING, logger="orno"):
+            assert delta_stub.run(callback) == "a"
+
+        [coroutine] = returned
+        assert inspect.getcoroutinestate(coroutine) == inspect.CORO_CLOSED
+        warned = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warned) == 1, [r.getMessage() for r in warned]
+        assert warned[0].exc_info is not None
+
+    def test_a_malformed_delta_frame_fails_the_run(self, delta_stub: DeltaStub) -> None:
+        delta_stub.steps(
+            {
+                "frame": {
+                    "type": "delta",
+                    "id": "$call",
+                    "node_id": "helper#1",
+                    "kind": "text",
+                }
+            },
+            {"reply": "never"},
+        )
+        received: Collected = []
+
+        async def callback(ctx: RunContext) -> str:
+            return (await ctx.agent["helper"]("Go", on_delta=collector(received))).text
+
+        with pytest.raises(OrnoError, match="invalid 'text' field"):
+            delta_stub.run(callback)
+        assert received == []
+
+    def test_late_and_unknown_deltas_are_dropped(self, delta_stub: DeltaStub) -> None:
+        delta_stub.steps(
+            {"delta": "early"},
+            {"wait_cancel": True},
+            {"delta": "late"},
+            {
+                "frame": {
+                    "type": "delta",
+                    "id": 999,
+                    "node_id": "helper#9",
+                    "kind": "text",
+                    "text": "stray",
+                }
+            },
+            {"cancelled": True},
+        )
+        received: Collected = []
+        first = asyncio.Event()
+
+        def on_delta(delta: "StreamDelta") -> None:
+            received.append(delta)
+            first.set()
+
+        async def callback(ctx: RunContext) -> str:
+            call = asyncio.create_task(ctx.agent["helper"]("Go", on_delta=on_delta))
+            async with asyncio.timeout(WAIT_SECS):
+                await first.wait()
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await call
+            # A later call proves the session survived the late and stray frames.
+            return (await ctx.agent["helper"]("Again")).text
+
+        assert delta_stub.run(callback) == "again"
+        assert [d["text"] for d in received] == ["early"]
+
+
+async def _async_handler(_delta: "StreamDelta") -> None:
+    return None
+
+
+class _AsyncCallable:
+    async def __call__(self, _delta: "StreamDelta") -> None:
+        return None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="shebang stub worker")
+class TestOnDeltaValidation:
+    @pytest.mark.parametrize(
+        "handler",
+        [
+            pytest.param(_async_handler, id="coroutine-function"),
+            pytest.param(_AsyncCallable(), id="async-callable-object"),
+            pytest.param("not callable", id="not-callable"),
+        ],
+    )
+    def test_an_invalid_handler_raises_type_error_before_dispatch(
+        self, delta_stub: DeltaStub, handler: object
+    ) -> None:
+        async def callback(ctx: RunContext) -> str:
+            with pytest.raises(TypeError, match="on_delta"):
+                await ctx.agent["helper"]("Go", on_delta=cast("DeltaCallback", handler))
+            return "kept"
+
+        assert delta_stub.run(callback) == "kept"
+        assert delta_stub.calls() == []
+
+
+def typing_checks(ctx: RunContext) -> list[Awaitable[orno.AgentResult]]:
+    """Checked by mypy only; never awaited."""
+
+    def typed(delta: "StreamDelta") -> None:
+        assert_type(delta["kind"], Literal["text"])
+        assert_type(delta["text"], str)
+        assert_type(delta["node_id"], str)
+
+    def wrong(delta: int) -> None:
+        del delta
+
+    return [
+        ctx.agent["x"]("p", on_delta=lambda d: None),
+        ctx.agent["x"]("p", on_delta=typed),
+        ctx.agent["x"]("p", on_delta=wrong),  # type: ignore[arg-type]
+    ]
+
+
+STREAM_AGENT: dict[str, JsonValue] = {
+    "model": "m",
+    "provider": "openai",
+    "allowed_tools": [],
+    "policy": {
+        "max_iterations": 1,
+        "max_total_tokens": 100_000,
+        "max_tool_calls": 1,
+        "max_subagent_depth": 0,
+        "allow_mutations": False,
+        "allow_network": False,
+        "max_parse_retries": 0,
+    },
+}
+
+
+@pytest.fixture
+def streaming_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Point ORNO_BINARY at a test-transport build; returns the tape path to fill."""
+    binary = os.environ.get("ORNO_STREAMING_BINARY")
+    if not binary:
+        pytest.skip("ORNO_STREAMING_BINARY names no test-transport worker")
+    monkeypatch.setenv("ORNO_BINARY", binary)
+    return tmp_path / "tape.json"
+
+
+def streaming_env(tape: Path, **extra: str) -> dict[str, str]:
+    return {
+        "PATH": os.environ.get("PATH", ""),
+        "ORNO_TEST_LLM_TRANSPORT": "scripted",
+        "ORNO_TEST_SCRIPTED_TAPE": str(tape),
+        **extra,
+    }
+
+
+def stream_plan(agent: dict[str, JsonValue]) -> PlanSpec:
+    return cast(
+        PlanSpec,
+        {
+            "budget": {"max_agent_calls": 1, "timeout_secs": 30},
+            "agents": {"helper": agent},
+        },
+    )
+
+
+async def stream_once(
+    tape: Path,
+    agent: dict[str, JsonValue],
+    secrets: dict[str, str],
+    on_delta: "DeltaCallback",
+    calls: list[asyncio.Task[orno.AgentResult]] | None = None,
+    **env: str,
+) -> orno.AgentResult:
+    results: list[orno.AgentResult] = []
+
+    # The run output must be JSON, so the full AgentResult leaves through a list.
+    async def callback(ctx: RunContext) -> str:
+        call = asyncio.create_task(ctx.agent["helper"]("Tell me.", on_delta=on_delta))
+        if calls is not None:
+            calls.append(call)
+        results.append(await call)
+        return "done"
+
+    await run(
+        lambda _: stream_plan(agent),
+        callback,
+        cwd=tape.parent,
+        worker_env=streaming_env(tape, **env),
+        secrets=secrets,
+        timeout_secs=WAIT_SECS * 3,
+    )
+    [result] = results
+    return result
+
+
+class TestRealWorkerDeltas:
+    def test_plain_text_deltas_join_to_the_redacted_result(
+        self, streaming_worker: Path
+    ) -> None:
+        streaming_worker.write_text(
+            json.dumps(
+                [
+                    {
+                        "content": "Hello brave new world",
+                        "finish_reason": "stop",
+                        "usage": {
+                            "input_tokens": 1,
+                            "output_tokens": 4,
+                            "total_tokens": 5,
+                        },
+                    }
+                ]
+            )
+        )
+        received: Collected = []
+        result = asyncio.run(
+            stream_once(
+                streaming_worker,
+                STREAM_AGENT,
+                {"GREETING": "brave"},
+                collector(received),
+            )
+        )
+
+        texts = [delta["text"] for delta in received]
+        assert len(texts) > 1, texts
+        assert "".join(texts) == result.text
+        assert "brave" not in result.text
+        assert all(delta["node_id"] == "helper#1" for delta in received)
+        assert all(delta["kind"] == "text" for delta in received)
+        assert all("brave" not in text for text in texts)
+
+    def test_structured_output_streams_only_the_model_text(
+        self, streaming_worker: Path
+    ) -> None:
+        streaming_worker.write_text(
+            json.dumps(
+                [
+                    {
+                        "content": "Here it is",
+                        "finish_reason": "tool_calls",
+                        "tool_calls": [
+                            {
+                                "call_id": "respond",
+                                "fn_name": "Respond",
+                                "fn_arguments": {"answer": "done"},
+                            }
+                        ],
+                    }
+                ]
+            )
+        )
+        agent: dict[str, JsonValue] = {
+            **STREAM_AGENT,
+            "output_schema": {
+                "type": "object",
+                "properties": {"answer": {"type": "string"}},
+                "required": ["answer"],
+            },
+        }
+        received: Collected = []
+        result = asyncio.run(
+            stream_once(streaming_worker, agent, {}, collector(received))
+        )
+
+        assert "".join(delta["text"] for delta in received) == "Here it is"
+        assert json.loads(result.text) == {"answer": "done"}
+        assert result.json == {"answer": "done"}
+
+    def test_deltas_arrive_while_the_model_is_still_answering(
+        self, streaming_worker: Path
+    ) -> None:
+        content = "Streaming before the gate opens"
+        streaming_worker.write_text(
+            json.dumps([{"content": content, "finish_reason": "stop"}])
+        )
+
+        async def scenario() -> tuple[orno.AgentResult, list[bool]]:
+            gate_conn: asyncio.Queue[asyncio.StreamWriter] = asyncio.Queue()
+            writers: list[asyncio.StreamWriter] = []
+
+            def on_connect(
+                _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+            ) -> None:
+                writers.append(writer)
+                gate_conn.put_nowait(writer)
+
+            server = await asyncio.start_server(on_connect, "127.0.0.1", 0)
+            host, port = server.sockets[0].getsockname()[:2]
+            first = asyncio.Event()
+            received: Collected = []
+            pending_at_delta: list[bool] = []
+            holder: list[asyncio.Task[orno.AgentResult]] = []
+
+            def on_delta(delta: "StreamDelta") -> None:
+                received.append(delta)
+                pending_at_delta.append(not holder[0].done())
+                first.set()
+
+            async def release_gate() -> None:
+                async with asyncio.timeout(WAIT_SECS):
+                    await first.wait()
+                    writer = await gate_conn.get()
+                # The model holds its answer after the first delta until this byte.
+                assert holder and not holder[0].done()
+                writer.write(b"1")
+                await writer.drain()
+
+            async with server:
+                releaser = asyncio.create_task(release_gate())
+                try:
+                    result = await stream_once(
+                        streaming_worker,
+                        STREAM_AGENT,
+                        {},
+                        on_delta,
+                        holder,
+                        ORNO_TEST_SCRIPTED_STREAM_GATE=f"{host}:{port}",
+                    )
+                    await releaser
+                finally:
+                    server.close()
+                    releaser.cancel()
+                    for writer in writers:
+                        writer.close()
+                    await asyncio.gather(releaser, return_exceptions=True)
+                    await asyncio.gather(
+                        *(writer.wait_closed() for writer in writers),
+                        return_exceptions=True,
+                    )
+            assert "".join(d["text"] for d in received) == content
+            return result, pending_at_delta
+
+        result, pending_at_delta = asyncio.run(scenario())
+        assert result.text == content
+        assert pending_at_delta and all(pending_at_delta)

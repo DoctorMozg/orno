@@ -19,9 +19,12 @@ from ._context import RunContext, create_run_context
 from ._events import RunUsage
 from ._protocol import (
     CallRequest,
+    Delta,
+    DeltaCallback,
     EngineFrame,
     Finished,
     Reply,
+    StreamDelta,
     ToolCall,
     call_error,
     decode_frame,
@@ -322,6 +325,7 @@ class _Session:
     def __init__(self, worker: _Worker) -> None:
         self._worker = worker
         self._pending: dict[int, asyncio.Future[JsonValue]] = {}
+        self._delta_handlers: dict[int, DeltaCallback] = {}
         self._next_id = 0
         self._stopped = False
         self._capabilities: frozenset[str] = frozenset()
@@ -368,13 +372,28 @@ class _Session:
         self._tool_tasks.add(task)
         task.add_done_callback(self._tool_tasks.discard)
 
-    async def _dispatch(self, request: CallRequest) -> JsonValue:
+    async def _dispatch(
+        self, request: CallRequest, *, on_delta: DeltaCallback | None = None
+    ) -> JsonValue:
         if self._stopped:
             raise OrnoError("The Orno run has already ended")
+        if on_delta is not None and "deltas" not in self._capabilities:
+            raise OrnoError(
+                f"Orno worker {self._worker_version} does not support "
+                "streamed text deltas (on_delta); upgrade orno to match the SDK",
+                kind="protocol",
+                details={
+                    "kind": "protocol",
+                    "capability": "deltas",
+                    "worker_version": self._worker_version,
+                },
+            )
         self._next_id += 1
         call_id = self._next_id
         pending: asyncio.Future[JsonValue] = asyncio.get_running_loop().create_future()
         self._pending[call_id] = pending
+        if on_delta is not None:
+            self._delta_handlers[call_id] = on_delta
         try:
             await self._worker.send({**request, "type": "call", "id": call_id})
         except asyncio.CancelledError:
@@ -384,6 +403,7 @@ class _Session:
             raise
         except BaseException:
             self._pending.pop(call_id, None)
+            self._delta_handlers.pop(call_id, None)
             pending.cancel()
             raise
         try:
@@ -407,7 +427,39 @@ class _Session:
                 self._worker_version,
             )
 
+    def _delta(self, frame: Delta) -> None:
+        call_id = frame["id"]
+        pending = self._pending.get(call_id)
+        handler = self._delta_handlers.get(call_id)
+        if pending is None or handler is None or pending.cancelled():
+            _LOG.debug(
+                "Dropped a delta for SDK call %s (%s): no live handler",
+                call_id,
+                frame["node_id"],
+            )
+            return
+        delta: StreamDelta = {
+            "kind": frame["kind"],
+            "text": frame["text"],
+            "node_id": frame["node_id"],
+        }
+        try:
+            result: object = handler(delta)
+            if inspect.isawaitable(result):
+                if inspect.iscoroutine(result):
+                    result.close()
+                raise TypeError(
+                    "on_delta must be synchronous; it returned an awaitable"
+                )
+        except Exception:
+            _LOG.warning(
+                "on_delta raised for %s; the call continues",
+                frame["node_id"],
+                exc_info=True,
+            )
+
     def _reply(self, frame: Reply) -> None:
+        self._delta_handlers.pop(frame["id"], None)
         pending = self._pending.pop(frame["id"], None)
         if pending is None:
             raise OrnoError(f"Orno replied to an unknown SDK call {frame['id']}")
@@ -427,6 +479,7 @@ class _Session:
         for pending in self._pending.values():
             pending.cancel()
         self._pending.clear()
+        self._delta_handlers.clear()
 
     async def _invoke(
         self, callback: RunCallback[OutputT], ctx: RunContext
@@ -530,6 +583,8 @@ class _Session:
                                 )
                             case "reply" if invocation is not None:
                                 self._reply(frame)
+                            case "delta":
+                                self._delta(frame)
                             case "tool_call" if invocation is not None:
                                 self._start_tool(frame)
                             case "finished" if invocation is not None:
