@@ -1002,6 +1002,9 @@ impl InFlight {
         replies: &mut ReplyReceiver<'_>,
         redactor: &Redactor,
     ) -> Result<(), ScriptError> {
+        if let Some(hooks) = &session.hooks {
+            hooks.stop_dispatch();
+        }
         let publication_deadline = session.out.deadline();
         let deadline = Instant::now() + CANCEL_SETTLE_GRACE;
         let deadline = publication_deadline.map_or(deadline, |limit| deadline.min(limit));

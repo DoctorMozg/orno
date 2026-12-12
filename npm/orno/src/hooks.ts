@@ -53,16 +53,20 @@ function isHookName(key: string | symbol): key is keyof LoopHooks {
 
 export function registerHooks(hooks: unknown): HookRegistry {
   if (hooks === undefined) hooks = {};
-  if (!isRecord(hooks) || ![Object.prototype, null].includes(Object.getPrototypeOf(hooks))) {
-    throw new TypeError("hooks must be a plain object mapping hook names to functions");
+  if (!isRecord(hooks)) {
+    throw new TypeError("hooks must be an object with hook methods");
   }
+  const prototype: unknown = Object.getPrototypeOf(hooks);
+  const keys = prototype === Object.prototype || prototype === null
+    ? Reflect.ownKeys(hooks)
+    : Object.keys(hookKinds).filter((key) => key in hooks);
   const handlers: Record<string, unknown> = Object.create(null);
   const kinds: HookKind[] = [];
-  for (const key of Reflect.ownKeys(hooks)) {
+  for (const key of keys) {
     if (!isHookName(key)) throw new TypeError(`unknown hooks key ${String(key)}`);
     const handler = hooks[key];
     if (typeof handler !== "function") throw new TypeError(`hooks.${key} must be a function`);
-    handlers[key] = handler;
+    handlers[key] = Function.prototype.bind.call(handler, hooks);
     kinds.push(hookKinds[key]);
   }
   return { handlers: handlers as LoopHooks, kinds };

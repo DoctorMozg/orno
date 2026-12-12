@@ -330,7 +330,8 @@ await run(() => plan, pipeline, { tools: { lookup }, hooks });
 ```
 
 Each optional `LoopHooks` handler takes a `HookContext` and can be
-synchronous or async.
+synchronous or async. Object and class methods keep their original `this`
+receiver.
 
 | Hook | Arguments after the context |
 | --- | --- |

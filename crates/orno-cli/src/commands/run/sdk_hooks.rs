@@ -77,10 +77,18 @@ struct PendingHook {
 
 #[derive(Default)]
 struct HubState {
-    closed: bool,
+    admission: HookAdmission,
     active: HashMap<u64, PendingHook>,
-    cancelled: HashMap<u64, HookReply>,
+    held: HashMap<u64, HookReply>,
     cancelled_nodes: HashSet<String>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum HookAdmission {
+    #[default]
+    Open,
+    Settling,
+    Disconnected,
 }
 
 pub(super) struct SdkHooks {
@@ -114,30 +122,40 @@ impl SdkHooks {
         let mut state = self.lock();
         let HubState {
             active,
-            cancelled,
+            held,
             cancelled_nodes,
             ..
         } = &mut *state;
         // The core may have checked its cancel signal before reaching hook registration.
         cancelled_nodes.insert(node_id.to_owned());
-        cancelled.extend(
+        held.extend(
             active
                 .extract_if(|_, pending| pending.node_id == node_id)
                 .map(|(id, pending)| (id, pending.reply)),
         );
     }
 
+    /// Keep pending hooks parked when terminal input stops the bridge reading answers.
+    pub(super) fn stop_dispatch(&self) {
+        let mut state = self.lock();
+        if state.admission == HookAdmission::Open {
+            state.admission = HookAdmission::Settling;
+        }
+    }
+
     pub(super) fn close(&self) {
         let mut state = self.lock();
-        state.closed = true;
-        // Dropping a cancelled sender would make an abort ready ahead of the core's cancel.
-        state.active.clear();
+        if state.admission == HookAdmission::Open {
+            state.admission = HookAdmission::Disconnected;
+            // Cancelled and settling waiters keep their senders until runner teardown.
+            state.active.clear();
+        }
     }
 
     #[cfg(test)]
     fn waiter_count(&self) -> usize {
         let state = self.lock();
-        state.active.len() + state.cancelled.len()
+        state.active.len() + state.held.len()
     }
 
     fn lock(&self) -> MutexGuard<'_, HubState> {
@@ -155,10 +173,12 @@ impl SdkHooks {
         let (reply, answer) = oneshot::channel();
         {
             let mut state = self.lock();
-            if state.cancelled_nodes.contains(ctx.node_id) {
-                state.cancelled.insert(id, reply);
+            if state.admission == HookAdmission::Settling
+                || state.cancelled_nodes.contains(ctx.node_id)
+            {
+                state.held.insert(id, reply);
             } else {
-                if state.closed {
+                if state.admission == HookAdmission::Disconnected {
                     return Err(HookAbort::new(HOST_DISCONNECTED));
                 }
                 let frame = HookFrame {
@@ -202,7 +222,7 @@ impl Drop for HookWaiter<'_> {
     fn drop(&mut self) {
         let mut state = self.hub.lock();
         state.active.remove(&self.id);
-        state.cancelled.remove(&self.id);
+        state.held.remove(&self.id);
     }
 }
 
@@ -344,6 +364,27 @@ mod tests {
         let mut after_close = hooks.before_llm_call(&ROOT, LlmCallKind::Turn);
         assert_eq!(poll_hook(&mut after_close).await, closed());
         assert_eq!(drain_captured_frames(&out, &capture).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn settling_holds_both_admitted_and_late_hooks_until_teardown() {
+        let (hooks, out, capture) = fixture();
+        let mut admitted = hooks.before_llm_call(&ROOT, LlmCallKind::Turn);
+        assert_eq!(poll_hook(&mut admitted).await, Poll::Pending);
+        hooks.stop_dispatch();
+        let mut late = hooks.before_llm_call(&ROOT, LlmCallKind::Summary);
+        assert_eq!(poll_hook(&mut late).await, Poll::Pending);
+
+        hooks.close();
+        assert_eq!(poll_hook(&mut admitted).await, Poll::Pending);
+        assert_eq!(poll_hook(&mut late).await, Poll::Pending);
+        let frames = drain_captured_frames(&out, &capture);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["llm_call"], "turn");
+
+        drop(admitted);
+        drop(late);
+        assert_eq!(hooks.waiter_count(), 0);
     }
 
     #[tokio::test]
