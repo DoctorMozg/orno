@@ -112,7 +112,7 @@ export async function hookAbortReason(invoke: HookInvocation, kind: HookKind): P
       reason = "Error: hook threw a value that could not be described";
     }
     try {
-      console.error(`Orno hook ${kind} threw; the agent call is aborted: ${reason}`);
+      console.error(`Orno hook ${kind} threw. The agent call is aborted.`);
     } catch {
       // Logging must not prevent the abort reply.
     }

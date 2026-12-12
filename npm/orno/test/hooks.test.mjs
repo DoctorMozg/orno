@@ -279,7 +279,7 @@ for (const [ErrorType, name] of [[Error, "Error"], [RangeError, "RangeError"]]) 
       hooks: { async afterResult() { throw new ErrorType("lookup hook failed"); } },
     });
 
-    assert.ok(logged.some((line) => line.includes("lookup hook failed")), logged.join("\n"));
+    assert.deepEqual(logged, ["Orno hook after_result threw. The agent call is aborted."]);
     assert.deepEqual(hookReplies(worker.frames()), [{ type: "hook_result", id: 501, abort: reason }]);
   });
 }
@@ -302,7 +302,7 @@ test("a string thrown from a hook is logged and fails the call closed", timeout,
     hooks: { afterResult() { throw message; } },
   });
 
-  assert.ok(logged.some((line) => line.includes(message)), logged.join("\n"));
+  assert.deepEqual(logged, ["Orno hook after_result threw. The agent call is aborted."]);
   const replies = hookReplies(worker.frames());
   assert.equal(replies.length, 1);
   const [reply] = replies;
