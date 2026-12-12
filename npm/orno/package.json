@@ -30,7 +30,7 @@
   "scripts": {
     "build": "node scripts/generate-types.mjs && tsc --project tsconfig.json",
     "build:examples": "npm run build && tsc --project examples/tsconfig.json",
-    "test": "npm run build && npm run typecheck && node --test test/run.test.mjs test/testing.test.mjs test/callback-tools.test.mjs",
+    "test": "npm run build && npm run typecheck && node --test test/run.test.mjs test/testing.test.mjs test/callback-tools.test.mjs test/cancel.test.mjs test/deltas.test.mjs",
     "test:middleware": "node --test test/middleware.test.mjs",
     "typecheck": "tsc --project tsconfig.test.json"
   },

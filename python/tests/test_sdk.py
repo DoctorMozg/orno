@@ -32,7 +32,7 @@ from orno import (
     secret,
 )
 from orno._context import create_run_context
-from orno._protocol import CallRequest
+from orno._protocol import CallRequest, DeltaCallback
 from orno.testing import FakeLlm, FakeToolCall, FakeUsage
 
 if TYPE_CHECKING:
@@ -1130,7 +1130,9 @@ class _FakeEngine:
         result.update(extra)
         self.results.append(result)
 
-    async def __call__(self, request: CallRequest) -> JsonValue:
+    async def __call__(
+        self, request: CallRequest, *, on_delta: DeltaCallback | None = None
+    ) -> JsonValue:
         self.requests.append(request)
         return self.results.pop(0)
 

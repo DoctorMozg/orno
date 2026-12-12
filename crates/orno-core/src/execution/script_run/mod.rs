@@ -17,13 +17,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::task::{Id, JoinError, JoinSet};
+use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 use tokio::time::Instant;
 use tracing::instrument;
 use tracing::instrument::WithSubscriber;
 
 use super::RunnerConfig;
-use crate::agent::BudgetScope;
+use crate::agent::{BudgetScope, CancelSignal};
 use crate::error::ScriptError;
 use crate::events::{
     BudgetKind, CallMetadata, Event, EventSink, NodeFailure, ORNO_VERSION, Redactor, RunFailure,
@@ -438,6 +438,29 @@ struct CallStart {
     identity_blocked: bool,
 }
 
+struct PendingCall {
+    call: HostCall,
+    cancel_watch: Option<AbortHandle>,
+}
+
+#[derive(Default)]
+struct PendingCalls {
+    by_id: BTreeMap<u64, PendingCall>,
+}
+
+impl PendingCalls {
+    fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+
+    fn pop_front(&mut self) -> Option<HostCall> {
+        // Ordered replay reads the FIFO head and never registers a watch.
+        let (_, pending) = self.by_id.pop_first()?;
+        debug_assert!(pending.cancel_watch.is_none());
+        Some(pending.call)
+    }
+}
+
 /// The mutable state of one run: queue, running tasks, counters.
 struct Driver<'a> {
     runner: &'a ScriptRunner,
@@ -452,7 +475,10 @@ struct Driver<'a> {
     agent_calls: u32,
     cmd_calls: u32,
     worktree_calls: u32,
-    pending: VecDeque<HostCall>,
+    /// Admission order also lets a cancel notification remove its own call.
+    pending: PendingCalls,
+    next_call_id: u64,
+    queued_cancels: JoinSet<u64>,
     tasks: JoinSet<(HostCall, CallOutput)>,
     running: HashMap<Id, Running>,
     failed: Vec<String>,
@@ -498,7 +524,9 @@ impl<'a> Driver<'a> {
             agent_calls: 0,
             cmd_calls: 0,
             worktree_calls: 0,
-            pending: VecDeque::new(),
+            pending: PendingCalls::default(),
+            next_call_id: 0,
+            queued_cancels: JoinSet::new(),
             tasks: JoinSet::new(),
             running: HashMap::new(),
             failed: Vec::new(),
@@ -549,6 +577,12 @@ impl<'a> Driver<'a> {
                         return end;
                     }
                 },
+                Some(cancelled) = self.queued_cancels.join_next() => {
+                    if let Some(end) = self.settle_queued_cancel(cancelled).await {
+                        script.abort();
+                        return end;
+                    }
+                },
                 event = script.next_with_throw() => {
                     let Some(event) = event else {
                         return End::Internal("the script runtime stopped unexpectedly".to_string());
@@ -591,8 +625,40 @@ impl<'a> Driver<'a> {
             // Bounded by the spec's `merge_into` and the run's wall clock.
             HostKind::Merge => {},
         }
-        self.pending.push_back(call);
+        let id = self.next_call_id;
+        self.next_call_id += 1;
+        // SDK calls can settle without a slot. Keep recorded starts in the tape's order.
+        let cancel_watch = if call.kind == HostKind::Agent
+            && self.env.recorder.is_none()
+            && self.replay.is_none()
+            && let Some(signal) = call.controls.cancel.clone()
+        {
+            Some(self.queued_cancels.spawn(async move {
+                signal.cancelled().await;
+                id
+            }))
+        } else {
+            None
+        };
+        self.pending
+            .by_id
+            .insert(id, PendingCall { call, cancel_watch });
         None
+    }
+
+    async fn settle_queued_cancel(&mut self, cancelled: Result<u64, JoinError>) -> Option<End> {
+        let id = match cancelled {
+            Ok(id) => id,
+            Err(error) if error.is_cancelled() => return None,
+            Err(error) => {
+                return Some(End::Internal(format!(
+                    "queued cancel watch failed: {error}"
+                )));
+            },
+        };
+        // Taking the FIFO head may have already retired this watch.
+        let call = self.pending.by_id.remove(&id)?;
+        self.start_call(call).await
     }
 
     /// Start queued calls in JS call order. Legacy and resume hits settle as
@@ -602,57 +668,87 @@ impl<'a> Driver<'a> {
             return Some(end);
         }
         while self.tasks.len() < self.max_parallel
-            && let Some(call) = self.pending.pop_front()
+            && let Some((_, call)) = self.pending.by_id.pop_first()
         {
-            let CallStart {
-                running,
-                decision,
-                policy,
-                prepared_input,
-                identity_blocked,
-            } = match self.prepare_call(&call, None) {
-                Ok(start) => start,
-                Err(miss) => return Some(End::ReplayMiss(miss)),
-            };
-            if identity_blocked {
-                // Cleanup must honor this refusal even if its task is cancelled before it runs.
-                self.retain_refused_worktree(&call, Some(&NodeFailure::PrivacyBlocked));
+            if let Some(end) = self.start_call(call).await {
+                return Some(end);
             }
-            self.start_node(&running).await;
-            if let Decision::Replay(entry) = decision {
-                let Some(output) = CallOutput::from_entry(&entry) else {
-                    return Some(End::Internal(
-                        "call-block replay has no recorded reply".into(),
-                    ));
-                };
-                self.env.replay(&entry).await;
-                if self.env.recorder.is_some() && !self.env.records_order() {
-                    self.env.record(&running, &output);
-                }
-                if let Some(end) = self.settle(&running, call, output).await {
-                    return Some(end);
-                }
-                continue;
-            }
-            let env = Arc::clone(&self.env);
-            let legacy_recording =
-                (env.recorder.is_some() && !env.records_order()).then(|| running.clone());
-            let call_budget = running.call_budget.clone();
-            let handle = self.tasks.spawn(async move {
-                let output = if identity_blocked {
-                    CallOutput::rejected(NodeFailure::PrivacyBlocked)
-                } else {
-                    env.execute(&call, &policy, prepared_input, call_budget)
-                        .await
-                };
-                if let Some(recording) = legacy_recording {
-                    env.record(&recording, &output);
-                }
-                (call, output)
-            });
-            self.running.insert(handle.id(), running);
         }
         None
+    }
+
+    async fn start_call(&mut self, PendingCall { call, cancel_watch }: PendingCall) -> Option<End> {
+        if let Some(watch) = &cancel_watch {
+            watch.abort();
+        }
+        let start = match self.prepare_call(&call, None) {
+            Ok(start) => start,
+            Err(miss) => return Some(End::ReplayMiss(miss)),
+        };
+        if start.identity_blocked {
+            // Cleanup must honor this refusal even if its task is cancelled before it runs.
+            self.retain_refused_worktree(&call, Some(&NodeFailure::PrivacyBlocked));
+        }
+        self.start_node(&start.running).await;
+        if cancel_watch.is_some()
+            && call
+                .controls
+                .cancel
+                .as_ref()
+                .is_some_and(CancelSignal::is_cancelled)
+        {
+            tracing::debug!(node.id = %start.running.node_id, "agent call cancelled before dispatch");
+            let output = if start.identity_blocked {
+                CallOutput::rejected(NodeFailure::PrivacyBlocked)
+            } else {
+                let rejected = CallOutput::rejected(NodeFailure::Cancelled {
+                    reason: "cancelled by the embedder".to_string(),
+                });
+                self.env.protect_settlement(&call, rejected, &start.policy)
+            };
+            return self.settle(&start.running, call, output).await;
+        }
+        if let Decision::Replay(entry) = &start.decision {
+            let Some(output) = CallOutput::from_entry(entry) else {
+                return Some(End::Internal(
+                    "call-block replay has no recorded reply".into(),
+                ));
+            };
+            self.env.replay(entry).await;
+            if self.env.recorder.is_some() && !self.env.records_order() {
+                self.env.record(&start.running, &output);
+            }
+            return self.settle(&start.running, call, output).await;
+        }
+        self.spawn_call(call, start);
+        None
+    }
+
+    fn spawn_call(&mut self, call: HostCall, start: CallStart) {
+        let CallStart {
+            running,
+            policy,
+            prepared_input,
+            identity_blocked,
+            ..
+        } = start;
+        let env = Arc::clone(&self.env);
+        let legacy_recording =
+            (env.recorder.is_some() && !env.records_order()).then(|| running.clone());
+        let call_budget = running.call_budget.clone();
+        let handle = self.tasks.spawn(async move {
+            let output = if identity_blocked {
+                CallOutput::rejected(NodeFailure::PrivacyBlocked)
+            } else {
+                env.execute(&call, &policy, prepared_input, call_budget)
+                    .await
+            };
+            if let Some(recording) = legacy_recording {
+                env.record(&recording, &output);
+            }
+            (call, output)
+        });
+        self.running.insert(handle.id(), running);
     }
 
     fn prepare_call(
@@ -863,6 +959,7 @@ impl<'a> Driver<'a> {
     async fn cancel_in_flight(&mut self, reason: &str) {
         self.cancel_ordered(reason).await;
         self.tasks.abort_all();
+        self.queued_cancels.shutdown().await;
         while let Some(joined) = self.tasks.join_next_with_id().await {
             let (id, failure) = match joined {
                 Ok((id, (call, output))) => {

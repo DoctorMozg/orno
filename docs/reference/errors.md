@@ -213,6 +213,26 @@ The run timer starts when the SDK sends `start`, so the message states the total
 
 The Python and npm SDKs raise an `OrnoError` with kind `protocol` and `details` `{ "kind": "protocol" }` when the worker breaks the SDK protocol: the run ends without a `run_finished` event, or `run_finished` carries no valid `usage` on a run that did not fail (a failed run keeps its own failure kind). See `_run.py` in `python/src/orno` and `index.ts` in `npm/orno/src`.
 
+The SDK also reports kind `protocol` when the worker's `ready` frame omits a
+capability required for the requested feature. For example, npm can report the
+following error when you pass a per-call signal:
+
+```
+Orno worker 2.3.0 does not support per-call cancel; upgrade orno to match the SDK
+```
+
+The worker's `ready` frame lists its `capabilities`, and the SDK treats a missing list as empty. A live npm per-call `signal` requires `cancel`. Streamed text deltas and loop hooks will require `deltas` and `hooks` once the SDKs offer them. Read the missing capability and the worker version in the error's `details`.
+
+| Field            | Meaning                                                    |
+| ---------------- | ---------------------------------------------------------- |
+| `kind`           | Always `protocol`.                                         |
+| `capability`     | The capability the worker lacks, such as `cancel`.         |
+| `worker_version` | The worker's version from its `ready` frame.               |
+
+For an already-aborted signal, the npm SDK rejects the call locally with kind `cancelled` before the capability check.
+
+With a worker that lacks `cancel`, the Python SDK still propagates `asyncio.CancelledError` from the agent await. It logs one warning per run on `orno._run` with the worker version and raises no capability error. The worker call keeps running until it finishes or the run ends, whichever comes first. Python drops any late reply.
+
 ## See also
 
 - [Events](events.md): `NodeFailure`, `RunFailure` and `LlmFailure` mirror this surface on the wire.

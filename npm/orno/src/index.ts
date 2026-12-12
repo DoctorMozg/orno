@@ -1,10 +1,14 @@
+import { addAbortListener } from "node:events";
+import { isNativeError } from "node:util/types";
 import { compatible, version } from "./binary.js";
-import { createRunContext, type PlanContext, type RunContext } from "./context.js";
+import {
+  createRunContext, type CallControls, type PlanContext, type RunContext, type StreamDelta,
+} from "./context.js";
 import { EngineProcess } from "./process.js";
 import type { RunUsage } from "./events.js";
 import {
-  isRecord, isRunUsage, readFrame, type CallFrame, type EngineFrame, type EventEnvelope, type FailFrame,
-  type JsonValue, type StartFrame, type ToolCallFrame,
+  isRecord, isRunUsage, readFrame, type CallFrame, type DeltaFrame, type EngineFrame, type EventEnvelope,
+  type FailFrame, type JsonValue, type StartFrame, type ToolCallFrame,
 } from "./protocol.js";
 import type { OrnoError as PipelineCallError, PlanSpec, SecretRef } from "./pipeline-types.js";
 
@@ -16,7 +20,7 @@ export type * from "./events.js";
 export type { BudgetKind, Effort, EffortResolution, MergeStatus, ToolDenialCode } from "./pipeline-types.js";
 export { EVENT_TYPES, isEvent } from "./events.js";
 export { isReportedUsage, type EventEnvelope, type JsonValue } from "./protocol.js";
-export type { PlanContext, RunContext } from "./context.js";
+export type { PlanContext, RunContext, SdkAgentCallOptions, StreamDelta } from "./context.js";
 
 export type Plan<P extends PlanSpec = PlanSpec> = (ctx: PlanContext) => P;
 export type RunCallback<P extends PlanSpec, Result> =
@@ -136,6 +140,15 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 interface PendingCall {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
+  onDelta?: (delta: StreamDelta) => void;
+  signal?: RunSignal;
+}
+
+function missingCapability(capability: string, feature: string, workerVersion: string): OrnoError {
+  return new OrnoError(
+    `Orno worker ${workerVersion} does not support ${feature}; upgrade orno to match the SDK`,
+    { kind: "protocol", capability, worker_version: workerVersion },
+  );
 }
 
 function abortError(message = "Orno run aborted", cause?: unknown): Error {
@@ -252,6 +265,39 @@ function deliverEvent(options: RunOptions, envelope: EventEnvelope): void {
   }
 }
 
+function errorCategory(error: unknown): string {
+  // Native branding avoids reading properties or invoking proxy traps on the thrown value.
+  return isNativeError(error) ? "Error" : typeof error;
+}
+
+function warnDeltaError(nodeId: string, diagnostic: string): void {
+  process.emitWarning(`onDelta failed for ${nodeId} (${diagnostic}). The call continues.`, {
+    type: "OrnoWarning", code: "ORNO_ON_DELTA_ERROR",
+  });
+}
+
+function deliverDelta(onDelta: (delta: StreamDelta) => void, frame: DeltaFrame): void {
+  try {
+    const result: unknown = onDelta(Object.freeze({ kind: frame.kind, text: frame.text, nodeId: frame.nodeId }));
+    if (result === null || (typeof result !== "object" && typeof result !== "function")) return;
+    const then: unknown = Reflect.get(result, "then");
+    // Ignore ordinary generator objects returned by synchronous wrappers, like other non-thenables.
+    if (typeof then !== "function") return;
+
+    // Keep native settlement while dropping fulfillment values to avoid recursive then lookups.
+    void Promise.resolve({
+      then(resolve: (value: unknown) => void, reject: (reason: unknown) => void): void {
+        Reflect.apply(then, result, [(): void => resolve(undefined), reject]);
+      },
+    }).catch((error: unknown) => {
+      warnDeltaError(frame.nodeId, errorCategory(error));
+    });
+    warnDeltaError(frame.nodeId, "Error: onDelta returned a promise");
+  } catch (error) {
+    warnDeltaError(frame.nodeId, errorCategory(error));
+  }
+}
+
 function warnOnVersionMismatch(workerVersion: string): void {
   if (!compatible(workerVersion)) {
     process.emitWarning(
@@ -347,7 +393,7 @@ export async function run<P extends PlanSpec>(
   const pending = new Map<number, PendingCall>();
   let id = 0;
   let stopped = false;
-  let handshake: { ctx: RunContext<P>; runId: string } | undefined;
+  let handshake: { ctx: RunContext<P>; runId: string; version: string; capabilities: readonly string[] } | undefined;
   let started = false;
   let terminal: Extract<EngineFrame, { type: "finished" }> | undefined;
   let runFailure: OrnoErrorDetails | undefined;
@@ -387,18 +433,67 @@ export async function run<P extends PlanSpec>(
   signal?.addEventListener("abort", onAbort, { once: true });
   arm(HANDSHAKE_TIMEOUT_MS, () => handshakeTimeout(elapsedSecs()));
 
-  const dispatch = <Reply>(call: Omit<CallFrame, "type" | "id">): Promise<Reply> => {
+  const dispatch = <Reply>(call: Omit<CallFrame, "type" | "id">, controls: CallControls = {}): Promise<Reply> => {
     if (stopped) return Promise.reject(endedError());
+    const callSignal = controls.signal;
+    // Nothing has reached the worker yet, so an aborted call needs no capability.
+    if (callSignal?.aborted) {
+      return Promise.reject(new OrnoError("Orno call was cancelled before it started", { kind: "cancelled" }));
+    }
+    if (callSignal !== undefined && handshake?.capabilities.includes("cancel") !== true) {
+      return Promise.reject(missingCapability("cancel", "per-call cancel", handshake?.version ?? "unknown"));
+    }
+    const { onDelta } = controls;
+    if (onDelta !== undefined && handshake?.capabilities.includes("deltas") !== true) {
+      return Promise.reject(missingCapability("deltas", "streamed text deltas", handshake?.version ?? "unknown"));
+    }
     const callId = ++id;
     return new Promise((resolve, reject) => {
+      let callSent = false;
+      let cancelRequested = false;
+      let cancelSent = false;
+      const sendCancel = (): void => {
+        if (cancelSent || stopped) return;
+        cancelSent = true;
+        try {
+          engine.send({ type: "cancel", id: callId });
+        } catch {
+          // A disconnected worker is reported by the run itself.
+        }
+      };
+      // Serializing the payload can run user code that aborts; the cancel must follow the call frame.
+      const onCallAbort = (): void => {
+        // The reply entry stays so the cancelled reply is consumed; only the delta reader retires.
+        const entry = pending.get(callId);
+        if (entry !== undefined) delete entry.onDelta;
+        if (callSent) sendCancel();
+        else cancelRequested = true;
+      };
+      const nativeSignal = callSignal instanceof AbortSignal ? callSignal : undefined;
+      let subscription: Disposable | undefined;
+      const release = (): void => {
+        if (nativeSignal !== undefined) subscription?.[Symbol.dispose]();
+        else callSignal?.removeEventListener("abort", onCallAbort);
+      };
       // The pinned Rust engine sends the result shape of the matching host operation.
-      pending.set(callId, { resolve: (value) => resolve(value as Reply), reject });
+      pending.set(callId, {
+        resolve: (value) => { release(); resolve(value as Reply); },
+        reject: (error) => { release(); reject(error); },
+        ...(onDelta === undefined ? {} : { onDelta }),
+        ...(callSignal === undefined ? {} : { signal: callSignal }),
+      });
       try {
-        engine.send({ ...call, type: "call", id: callId });
+        if (nativeSignal !== undefined) subscription = addAbortListener(nativeSignal, onCallAbort);
+        else callSignal?.addEventListener("abort", onCallAbort, { once: true });
+        engine.send({ ...call, type: "call", id: callId, ...(onDelta === undefined ? {} : { stream: true }) });
       } catch (error) {
         pending.delete(callId);
+        release();
         reject(error);
+        return;
       }
+      callSent = true;
+      if (cancelRequested || callSignal?.aborted) sendCancel();
     });
   };
 
@@ -458,7 +553,10 @@ export async function run<P extends PlanSpec>(
             throw error;
           }
           checkTools(value, tools);
-          handshake = { ctx: createRunContext<P>(base, value, dispatch), runId: frame.runId };
+          handshake = {
+            ctx: createRunContext<P>(base, value, dispatch), runId: frame.runId,
+            version: frame.version, capabilities: frame.capabilities,
+          };
           engine.send(startFrame(value, env, secrets, options));
           const runPhase = runDeadline(value, timeoutSecs, elapsedSecs());
           arm(runPhase.ms, () => runTimeout(runPhase, elapsedSecs()));
@@ -502,6 +600,15 @@ export async function run<P extends PlanSpec>(
           if (!started) throw new Error("Orno sent a tool call before the run started");
           void callTool(frame);
           break;
+        case "delta": {
+          const request = pending.get(frame.id);
+          if (request?.onDelta !== undefined) {
+            // A structural signal can report abort before it notifies the listener.
+            if (request.signal?.aborted === true) delete request.onDelta;
+            else deliverDelta(request.onDelta, frame);
+          }
+          break;
+        }
       }
     }
 

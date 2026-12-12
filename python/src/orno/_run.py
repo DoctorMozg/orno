@@ -9,19 +9,25 @@ import time
 import traceback
 import warnings
 from collections.abc import Awaitable, Callable, Mapping
+from contextvars import Context
 from dataclasses import dataclass
+from functools import partial
 from os import PathLike
 from types import MappingProxyType
-from typing import Literal, TypeAlias, cast
+from typing import Literal, TypeAlias, TypeVar, cast
 
 from ._binary import UNKNOWN_VERSION, binary_path, compatible, sdk_version
 from ._context import RunContext, create_run_context
 from ._events import RunUsage
 from ._protocol import (
+    CallFrame,
     CallRequest,
+    Delta,
+    DeltaCallback,
     EngineFrame,
     Finished,
     Reply,
+    StreamDelta,
     ToolCall,
     call_error,
     decode_frame,
@@ -58,6 +64,7 @@ _TERMINATE_TIMEOUT: float = 3
 _HANDSHAKE_TIMEOUT: float = 30
 # The worker enforces the budget itself; this margin covers MCP setup and drain.
 _TIMEOUT_MARGIN = 60
+_DELTA_OUTCOME_POLL_SECS = 0.01
 
 
 class _Worker:
@@ -116,11 +123,31 @@ class _Worker:
     async def send(self, frame: Mapping[str, object]) -> None:
         await self.write(encode_frame(frame))
 
+    def send_nowait(self, frame: Mapping[str, object]) -> None:
+        """Buffer a frame without waiting for drain(); never raises."""
+        if self._stdin.is_closing():
+            _LOG.debug("Orno worker input is closed; dropped a %s frame", frame["type"])
+            return
+        try:
+            self._stdin.write(encode_frame(frame))
+        except ConnectionError as exc:
+            _LOG.debug("Could not send a %s frame to Orno: %s", frame["type"], exc)
+
     async def write(self, frame: bytes) -> None:
+        self.enqueue(frame)
+        await self.drain()
+
+    def enqueue(self, frame: bytes) -> None:
+        """Buffer a frame now, so it precedes any frame written after it."""
         if self._stdin.is_closing():
             raise OrnoError("The Orno worker is disconnected")
         try:
             self._stdin.write(frame)
+        except ConnectionError as exc:
+            raise OrnoError("The Orno worker closed its input") from exc
+
+    async def drain(self) -> None:
+        try:
             await self._stdin.drain()
         except ConnectionError as exc:
             raise OrnoError("The Orno worker closed its input") from exc
@@ -200,6 +227,17 @@ def _handshake_timeout(elapsed: float) -> OrnoError:
     )
 
 
+class _DeltaSink:
+    """An on_delta handler and the future its caller awaits."""
+
+    def __init__(
+        self, handler: DeltaCallback, caller: asyncio.Future[JsonValue]
+    ) -> None:
+        self.handler = handler
+        # Task.cancel() cancels this future at once, and uncancel() cannot undo that.
+        self.caller = caller
+
+
 @dataclass(frozen=True, slots=True)
 class _RunDeadline:
     """The run-phase timer, armed once the start frame is sent."""
@@ -248,6 +286,47 @@ class _RunDeadline:
             kind="worker_timeout",
             details=details,
         )
+
+
+_FutureResult = TypeVar("_FutureResult")
+
+
+def _outcome(future: asyncio.Future[_FutureResult]) -> BaseException | None:
+    """The exception a finished, uncancelled future holds, marked as retrieved."""
+    if not future.done() or future.cancelled():
+        return None
+    return future.exception()
+
+
+def _warn_delta_failure(node_id: str, error: BaseException) -> None:
+    _LOG.warning("on_delta raised for %s; the call continues", node_id, exc_info=error)
+
+
+def _report_delta_outcome(node_id: str, future: asyncio.Future[_FutureResult]) -> None:
+    if (error := _outcome(future)) is not None:
+        _warn_delta_failure(node_id, error)
+
+
+def _poll_delta_outcome(node_id: str, future: asyncio.Future[_FutureResult]) -> None:
+    if future.done():
+        _report_delta_outcome(node_id, future)
+        return
+    asyncio.get_running_loop().call_later(
+        _DELTA_OUTCOME_POLL_SECS, _poll_delta_outcome, node_id, future
+    )
+
+
+def _observe_delta_outcome(node_id: str, future: asyncio.Future[_FutureResult]) -> None:
+    if future.done():
+        _report_delta_outcome(node_id, future)
+        return
+    loop = asyncio.get_running_loop()
+    if future.get_loop() is loop:
+        future.add_done_callback(partial(_report_delta_outcome, node_id))
+        return
+    # An owner may already be closed or close later. Registering on it can
+    # make the producer's set_exception() raise while scheduling the callback.
+    loop.call_soon(_poll_delta_outcome, node_id, future, context=Context())
 
 
 def _invalid_usage(
@@ -312,8 +391,12 @@ class _Session:
     def __init__(self, worker: _Worker) -> None:
         self._worker = worker
         self._pending: dict[int, asyncio.Future[JsonValue]] = {}
+        self._delta_sinks: dict[int, _DeltaSink] = {}
         self._next_id = 0
         self._stopped = False
+        self._capabilities: frozenset[str] = frozenset()
+        self._worker_version = ""
+        self._warned_no_cancel = False
         self._callback_error: Exception | None = None
         self._tools: Mapping[str, CallbackToolFn] = MappingProxyType({})
         self._tool_tasks: set[asyncio.Task[None]] = set()
@@ -355,26 +438,134 @@ class _Session:
         self._tool_tasks.add(task)
         task.add_done_callback(self._tool_tasks.discard)
 
-    async def _dispatch(self, request: CallRequest) -> JsonValue:
+    async def _dispatch(
+        self, request: CallRequest, *, on_delta: DeltaCallback | None = None
+    ) -> JsonValue:
         if self._stopped:
             raise OrnoError("The Orno run has already ended")
+        if on_delta is not None and "deltas" not in self._capabilities:
+            raise OrnoError(
+                f"Orno worker {self._worker_version} does not support "
+                "streamed text deltas (on_delta); upgrade orno to match the SDK",
+                kind="protocol",
+                details={
+                    "kind": "protocol",
+                    "capability": "deltas",
+                    "worker_version": self._worker_version,
+                },
+            )
         self._next_id += 1
         call_id = self._next_id
-        pending: asyncio.Future[JsonValue] = asyncio.get_running_loop().create_future()
+        frame: CallFrame = {
+            "type": "call",
+            "id": call_id,
+            "kind": request["kind"],
+            "name": request["name"],
+            "payload": request["payload"],
+        }
+        if "phase" in request:
+            frame["phase"] = request["phase"]
+        if "label" in request:
+            frame["label"] = request["label"]
+        if on_delta is not None:
+            frame["stream"] = True
+        # Enqueued before any await, so a later cancel frame always follows the call.
+        self._worker.enqueue(encode_frame(frame))
+        loop = asyncio.get_running_loop()
+        pending: asyncio.Future[JsonValue] = loop.create_future()
         self._pending[call_id] = pending
+        # The caller awaits one future through drain and reply, so a cancellation in
+        # either phase is visible to the reader before the caller unwinds.
+        caller: asyncio.Future[JsonValue] = loop.create_future()
+        drain = asyncio.create_task(self._worker.drain())
+        if on_delta is not None:
+            self._delta_sinks[call_id] = _DeltaSink(on_delta, caller)
+
+        def settle(_: object) -> None:
+            # Read both outcomes so neither is logged as unretrieved after the caller left.
+            failure = _outcome(drain)
+            error = _outcome(pending)
+            if caller.done() or not drain.done():
+                return
+            # A failed drain wins over the reply, as when the caller awaited drain first.
+            if failure is not None:
+                caller.set_exception(failure)
+            elif drain.cancelled() or pending.cancelled():
+                caller.cancel()
+            elif error is not None:
+                caller.set_exception(error)
+            elif pending.done():
+                caller.set_result(pending.result())
+
+        drain.add_done_callback(settle)
+        pending.add_done_callback(settle)
         try:
-            await self._worker.send({**request, "type": "call", "id": call_id})
+            return await caller
         except asyncio.CancelledError:
             # The request may already be in the pipe, so accept its eventual reply.
+            drain.cancel()
             pending.cancel()
+            self._delta_sinks.pop(call_id, None)
+            self._cancel_call(request, call_id)
             raise
         except BaseException:
             self._pending.pop(call_id, None)
+            self._delta_sinks.pop(call_id, None)
             pending.cancel()
             raise
-        return await pending
+
+    def _cancel_call(self, request: CallRequest, call_id: int) -> None:
+        # Run teardown stops the session first, so only a per-call cancellation gets here.
+        if request["kind"] != "agent" or self._stopped or call_id not in self._pending:
+            return
+        if "cancel" in self._capabilities:
+            # Shares the stdin buffer with the call frame, so it always follows the call.
+            self._worker.send_nowait({"type": "cancel", "id": call_id})
+        elif not self._warned_no_cancel:
+            self._warned_no_cancel = True
+            _LOG.warning(
+                "Orno worker %s cannot cancel a call; "
+                "cancelled agent calls keep running until they finish",
+                self._worker_version,
+            )
+
+    def _delta(self, frame: Delta) -> None:
+        call_id = frame["id"]
+        sink = self._delta_sinks.get(call_id)
+        if sink is not None and sink.caller.done():
+            # The caller left before its own cleanup ran; this delta must not reach it.
+            del self._delta_sinks[call_id]
+            sink = None
+        if sink is None or call_id not in self._pending:
+            _LOG.debug(
+                "Dropped a delta for SDK call %s (%s): no live handler",
+                call_id,
+                frame["node_id"],
+            )
+            return
+        delta: StreamDelta = {
+            "kind": frame["kind"],
+            "text": frame["text"],
+            "node_id": frame["node_id"],
+        }
+        try:
+            result: object = sink.handler(delta)
+            if inspect.isawaitable(result):
+                if inspect.iscoroutine(result):
+                    result.close()
+                elif isinstance(result, asyncio.Future):
+                    _observe_delta_outcome(frame["node_id"], result)
+                raise TypeError(
+                    "on_delta must be synchronous; it returned an awaitable"
+                )
+            if inspect.isgenerator(result) or inspect.isasyncgen(result):
+                raise TypeError("on_delta must be synchronous; it returned a generator")
+        # A handler's CancelledError is not the reader's own; it must not end the run.
+        except (Exception, asyncio.CancelledError) as error:
+            _warn_delta_failure(frame["node_id"], error)
 
     def _reply(self, frame: Reply) -> None:
+        self._delta_sinks.pop(frame["id"], None)
         pending = self._pending.pop(frame["id"], None)
         if pending is None:
             raise OrnoError(f"Orno replied to an unknown SDK call {frame['id']}")
@@ -394,6 +585,7 @@ class _Session:
         for pending in self._pending.values():
             pending.cancel()
         self._pending.clear()
+        self._delta_sinks.clear()
 
     async def _invoke(
         self, callback: RunCallback[OutputT], ctx: RunContext
@@ -438,6 +630,8 @@ class _Session:
         if frame["type"] != "ready":
             raise OrnoError("Orno did not open the SDK session")
         _warn_on_version_mismatch(frame["version"])
+        self._capabilities = frozenset(frame["capabilities"])
+        self._worker_version = frame["version"]
         base = PlanContext(options.env, RunInfo(frame["run_id"]))
         candidate: object = plan(base)
         if inspect.iscoroutine(candidate):
@@ -495,6 +689,8 @@ class _Session:
                                 )
                             case "reply" if invocation is not None:
                                 self._reply(frame)
+                            case "delta":
+                                self._delta(frame)
                             case "tool_call" if invocation is not None:
                                 self._start_tool(frame)
                             case "finished" if invocation is not None:

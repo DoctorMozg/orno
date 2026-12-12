@@ -2,12 +2,12 @@ use super::helpers::{
     AlwaysInvalid, DottedEchoTool, RecordingScriptedTransport, request, text_response,
     tool_calls_response,
 };
-use crate::agent::Agent;
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
+use crate::agent::{Agent, INTERRUPTED_TOOL_RESULT};
 use crate::error::{AgentError, LlmError};
 use crate::events::{BudgetKind, Event, EventSink, InMemorySink, Redactor, ToolDenialCode};
 use crate::llm::{
-    Effort, LlmRequest, LlmResponse, LlmTransport, OrnoChatToolCall, Usage,
+    Effort, LlmRequest, LlmResponse, LlmTransport, OrnoChatMessage, OrnoChatToolCall, Usage,
     dummy::ScriptedTransport,
 };
 use crate::pipeline::{AgentConfig, AgentPolicy, OnHistoryOverflow, Root};
@@ -705,7 +705,7 @@ async fn child_gets_its_own_system_prompt_roots_and_effort() {
     assert!(
         child_second_request.iter().any(|m| matches!(
             m,
-            crate::llm::OrnoChatMessage::ToolResult { content, .. } if content == "hello contents"
+            OrnoChatMessage::ToolResult { content, .. } if content == "hello contents"
         )),
         "the child's own root must let it read inside it: {child_second_request:?}",
     );
@@ -1167,4 +1167,191 @@ async fn subagent_web_only_leaf_without_roots_is_admitted_under_a_missing_ro_roo
     assert_eq!(leaf_denial(&events), None);
     assert_eq!(completed_depth(&events, "leaf"), Some(1));
     assert_eq!(answer, "parent done");
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LeafCallbackEnd {
+    /// The embedder cancels the root call and the hub retires the leaf's pending callback.
+    Retired,
+    /// The host goes away independently of whether the root is cancelled.
+    HostGone,
+    /// A Rust handler's own I/O fails.
+    UnrelatedBrokenPipe,
+}
+
+/// `callback.lookup` that ends its pending host call as `end` says, all within the poll
+/// that sent it, so the root's biased select has already polled its cancel signal.
+struct EndingCallback {
+    end: LeafCallbackEnd,
+    root_cancel: Option<crate::agent::CancelHandle>,
+    hub: Arc<crate::tool::CallbackHub>,
+    handler: crate::tool::CallbackToolHandler,
+}
+
+#[async_trait::async_trait]
+impl ToolHandler for EndingCallback {
+    fn name(&self) -> &str {
+        self.handler.name()
+    }
+    fn description(&self) -> &str {
+        self.handler.description()
+    }
+    fn schema(&self) -> serde_json::Value {
+        self.handler.schema()
+    }
+    fn effect(&self) -> crate::tool::ToolEffect {
+        self.handler.effect()
+    }
+    async fn invoke(
+        &self,
+        inv: crate::tool::ToolInvocation<'_>,
+        args: serde_json::Value,
+    ) -> Result<String, crate::error::ToolError> {
+        let node_id = inv.node_id;
+        let mut callback = self.handler.invoke(inv, args);
+        std::future::poll_fn(|cx| {
+            assert!(
+                callback.as_mut().poll(cx).is_pending(),
+                "the leaf's callback must be waiting on the host"
+            );
+            if let Some(cancel) = &self.root_cancel {
+                cancel.cancel();
+            }
+            match self.end {
+                LeafCallbackEnd::Retired => self.hub.cancel_node(node_id),
+                LeafCallbackEnd::HostGone => self.hub.close(),
+                LeafCallbackEnd::UnrelatedBrokenPipe => {
+                    return std::task::Poll::Ready(Err(crate::error::ToolError::Invocation {
+                        name: self.name().into(),
+                        source: Box::new(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "a Rust handler's own connection broke",
+                        )),
+                    }));
+                },
+            }
+            let result = callback.as_mut().poll(cx);
+            assert!(
+                result.is_ready(),
+                "the callback failure must settle without yielding"
+            );
+            result
+        })
+        .await
+    }
+}
+
+/// A root on its only iteration delegates `hops` levels down; the leaf's next tool is a
+/// host callback that ends as `end` says while the root's cancel signal fires.
+#[rstest::rstest]
+#[case::retired_in_a_child(LeafCallbackEnd::Retired, 1, true)]
+#[case::retired_in_a_grandchild(LeafCallbackEnd::Retired, 2, true)]
+#[case::host_gone_races_cancel(LeafCallbackEnd::HostGone, 1, true)]
+#[case::unrelated_broken_pipe_races_cancel(LeafCallbackEnd::UnrelatedBrokenPipe, 1, true)]
+#[case::host_gone_without_cancel(LeafCallbackEnd::HostGone, 1, false)]
+#[case::unrelated_broken_pipe_without_cancel(LeafCallbackEnd::UnrelatedBrokenPipe, 1, false)]
+#[tokio::test]
+async fn retired_callback_below_a_subagent_cancels_the_root_on_its_final_iteration(
+    #[case] end: LeafCallbackEnd,
+    #[case] hops: usize,
+    #[case] cancel_root: bool,
+) {
+    let names = &["mid", "leaf"][2 - hops..];
+    let mut responses = vec![tool_calls_response(&[(
+        "c0",
+        &format!("subagent_{}", names[0]),
+        serde_json::json!({"prompt": "go"}),
+    )])];
+    let mut children = Vec::new();
+    for (level, name) in names.iter().enumerate() {
+        let mut config = child_agent_config();
+        // Every tool call is charged to each ancestor, so each level covers its whole subtree.
+        config.policy.max_tool_calls = u32::try_from(names.len() - level).expect("short chain");
+        let next = if let Some(next) = names.get(level + 1) {
+            config.allowed_tools = vec![format!("subagent.{next}")];
+            config.policy.max_subagent_depth = 1;
+            format!("subagent_{next}")
+        } else {
+            config.allowed_tools = vec!["callback.lookup".into()];
+            "callback_lookup".to_string()
+        };
+        responses.push(tool_calls_response(&[(
+            "c1",
+            &next,
+            serde_json::json!({"prompt": "deeper", "q": "ada"}),
+        )]));
+        children.push((*name, config));
+    }
+    responses.push(text_response("never requested"));
+    let transport = Arc::new(RecordingScriptedTransport::new(responses));
+    let (root_cancel, signal) = crate::agent::cancel_pair();
+    let (hub, mut host_calls) = crate::tool::CallbackHub::new();
+    let spec = serde_json::from_value(serde_json::json!({
+        "description": "Looks up a user.",
+        "input_schema": {"type": "object"},
+        "effect": "read_only"
+    }))
+    .expect("callback spec");
+    let handler = crate::tool::CallbackToolHandler::new("lookup", &spec, Arc::clone(&hub));
+    let agent = agent_with_subagents(
+        transport.clone(),
+        Arc::new(InMemorySink::new()),
+        children,
+        vec![Arc::new(EndingCallback {
+            end,
+            root_cancel: cancel_root.then_some(root_cancel),
+            hub,
+            handler,
+        })],
+    );
+    let mut req = request();
+    req.policy.max_iterations = 1;
+    req.policy.max_tool_calls = 5;
+    req.policy.max_subagent_depth = u32::try_from(hops).expect("short chain");
+    req.allowed_tools = vec![format!("subagent.{}", names[0])];
+    req.cancel = Some(signal);
+
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        agent.run("run_test", "n", req),
+    )
+    .await
+    .expect("the leaf's callback must settle without a host reply");
+    let err = run
+        .result
+        .expect_err("the root cannot finish once its leaf's callback ended");
+
+    let sent = host_calls
+        .try_recv()
+        .expect("the leaf's callback reached the host");
+    assert_eq!(sent.agent_node_id, "n");
+    assert_eq!(
+        transport.max_tokens_seen().len(),
+        hops + 1,
+        "no model turn may follow the leaf's callback",
+    );
+    if cancel_root {
+        assert!(matches!(err, AgentError::Cancelled), "{err:?}");
+    } else {
+        assert!(
+            matches!(err, AgentError::IterationLimitExceeded { max: 1 }),
+            "{err:?}"
+        );
+    }
+    let Some(OrnoChatMessage::ToolResult {
+        call_id, content, ..
+    }) = run.transcript.last()
+    else {
+        panic!("expected the root's tool result, got {:?}", run.transcript);
+    };
+    assert_eq!(call_id, "c0");
+    match end {
+        LeafCallbackEnd::Retired => assert_eq!(content, INTERRUPTED_TOOL_RESULT),
+        LeafCallbackEnd::HostGone | LeafCallbackEnd::UnrelatedBrokenPipe => {
+            assert!(
+                content.starts_with("error: subagent `leaf` failed:"),
+                "{content}"
+            );
+        },
+    }
 }

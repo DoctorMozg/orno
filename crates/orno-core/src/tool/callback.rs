@@ -9,11 +9,13 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, instrument, warn};
 
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::{RecoverableKind, ToolError};
+#[cfg(feature = "script")]
+use crate::events::{Event, EventSink};
 use crate::pipeline::CallbackToolSpec;
 
 /// One callback tool call on its way to the host.
@@ -53,12 +55,182 @@ struct HubState {
     pending: HashMap<u64, Pending>,
     /// Agent node ids whose calls were cancelled; their callbacks are refused.
     cancelled: HashSet<String>,
+    /// Retains the cause of an orderly shutdown while the runner stops its calls.
+    cutoff: Option<watch::Sender<Publications>>,
 }
 
 #[derive(Debug)]
 struct Pending {
-    reply: oneshot::Sender<CallbackReply>,
+    reply: oneshot::Sender<CallbackAnswer>,
     agent_node_id: String,
+    /// Set once the session wrote the call's frame to the host.
+    sent: bool,
+}
+
+type CallbackAnswer = Result<CallbackReply, CallbackFailure>;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CallbackFailure {
+    #[error("callback retired because its agent call was cancelled")]
+    Retired,
+    #[error("the SDK host that serves callback tools disconnected")]
+    HostGone,
+    #[error("the SDK host that serves callback tools disconnected")]
+    CutOff(CutOffCause),
+}
+
+/// Held by the SDK session while a terminal frame settles. Releases deferred failure
+/// publication once the bridge has drained replies.
+#[derive(Debug)]
+#[must_use = "dropping the cutoff seals admission and releases accepted callbacks"]
+pub struct DispatchCutoff {
+    publications: watch::Sender<Publications>,
+}
+
+impl DispatchCutoff {
+    /// Stops new publications from enrolling while retaining accepted tickets.
+    pub fn seal_admission(&self) {
+        self.publications
+            .send_if_modified(|state| !std::mem::replace(&mut state.admission_closed, true));
+    }
+
+    /// Releases accepted callbacks and waits for their publications to settle.
+    pub async fn release(self) {
+        let mut publications = self.publications.subscribe();
+        self.publications
+            .send_if_modified(|state| !std::mem::replace(&mut state.released, true));
+        drop(publications.wait_for(Publications::settled).await);
+    }
+}
+
+impl Drop for DispatchCutoff {
+    fn drop(&mut self) {
+        self.publications.send_if_modified(|state| {
+            let changed = !state.admission_closed || !state.released;
+            state.admission_closed = true;
+            state.released = true;
+            changed
+        });
+    }
+}
+
+#[derive(Debug, Default)]
+struct Publications {
+    released: bool,
+    admission_closed: bool,
+    active: usize,
+}
+
+impl Publications {
+    fn settled(&self) -> bool {
+        self.released && self.active == 0
+    }
+}
+
+/// Keeps the SDK bridge open until a classified refusal's root call is settled.
+#[cfg(feature = "script")]
+pub(crate) struct CutoffPublication(watch::Sender<Publications>);
+
+#[cfg(feature = "script")]
+impl CutoffPublication {
+    fn enroll(publications: &watch::Sender<Publications>) -> Option<Self> {
+        // The zero count after release is also the seal. Issuing a refusal and
+        // dropping the last ticket cannot reopen it.
+        publications
+            .send_if_modified(|state| {
+                if state.admission_closed || state.settled() {
+                    return false;
+                }
+                state.active += 1;
+                true
+            })
+            .then(|| Self(publications.clone()))
+    }
+}
+
+#[cfg(feature = "script")]
+impl Drop for CutoffPublication {
+    fn drop(&mut self) {
+        self.0.send_modify(|state| state.active -= 1);
+    }
+}
+
+/// The cause inside the terminal `BrokenPipe` of a callback refused by closed dispatch.
+#[derive(thiserror::Error)]
+#[error("the SDK host that serves callback tools disconnected")]
+pub(crate) struct CutOffCause {
+    #[cfg(feature = "script")]
+    publication: Option<CutoffPublication>,
+    #[cfg(feature = "script")]
+    subagent_failures: Vec<(Arc<dyn EventSink>, Event)>,
+}
+
+impl std::fmt::Debug for CutOffCause {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CutOffCause")
+            .finish_non_exhaustive()
+    }
+}
+
+impl CutOffCause {
+    fn new(publications: &watch::Sender<Publications>) -> Self {
+        #[cfg(not(feature = "script"))]
+        let _ = publications;
+        Self {
+            #[cfg(feature = "script")]
+            publication: CutoffPublication::enroll(publications),
+            #[cfg(feature = "script")]
+            subagent_failures: Vec::new(),
+        }
+    }
+
+    /// The cutoff cause carried by a tool invocation error's `source`, if any.
+    pub(crate) fn of<'a>(source: &'a (dyn std::error::Error + 'static)) -> Option<&'a Self> {
+        source
+            .downcast_ref::<std::io::Error>()?
+            .get_ref()?
+            .downcast_ref::<Self>()
+    }
+
+    #[cfg(feature = "script")]
+    pub(crate) fn of_mut<'a>(
+        source: &'a mut (dyn std::error::Error + 'static),
+    ) -> Option<&'a mut Self> {
+        source
+            .downcast_mut::<std::io::Error>()?
+            .get_mut()?
+            .downcast_mut::<Self>()
+    }
+
+    #[cfg(feature = "script")]
+    pub(crate) fn push_subagent_failure(&mut self, sink: Arc<dyn EventSink>, event: Event) {
+        self.subagent_failures.push((sink, event));
+    }
+
+    /// Defers child events until cutoff release, then hands the ticket to the root result.
+    #[cfg(feature = "script")]
+    pub(crate) fn defer_publication(&mut self) -> impl Future<Output = CutoffPublication> + use<> {
+        let publication = self.publication.take();
+        let failures = std::mem::take(&mut self.subagent_failures);
+        async move {
+            let Some(publication) = publication else {
+                // A refusal after the seal belongs to run teardown.
+                return std::future::pending().await;
+            };
+            drop(
+                publication
+                    .0
+                    .subscribe()
+                    .wait_for(|state| state.released)
+                    .await,
+            );
+            for (sink, event) in failures {
+                sink.record(event).await;
+            }
+            publication
+        }
+    }
 }
 
 impl CallbackHub {
@@ -72,6 +244,7 @@ impl CallbackHub {
                 calls: Some(calls),
                 pending: HashMap::new(),
                 cancelled: HashSet::new(),
+                cutoff: None,
             }),
         };
         (Arc::new(hub), receiver)
@@ -84,39 +257,116 @@ impl CallbackHub {
             debug!(callback.id = id, "ignoring a reply to no pending callback");
             return;
         };
-        if waiting.reply.send(reply).is_err() {
+        if waiting.reply.send(Ok(reply)).is_err() {
             debug!(callback.id = id, "the callback caller stopped waiting");
         }
     }
 
-    /// The host is gone: every pending call fails and later calls are refused.
+    /// Fails pending calls and refuses new ones, preserving an existing terminal cutoff.
+    /// Cancelled agent calls stay retired.
     pub fn close(&self) {
         let mut state = self.lock();
+        if state.cutoff.is_some() {
+            drop(state);
+            self.finish_dispatch();
+            return;
+        }
         state.calls = None;
         let dropped = state.pending.len();
         state.pending.clear();
         if dropped > 0 {
-            warn!(
-                pending = dropped,
-                "callback host went away with calls pending"
-            );
+            warn!(pending = dropped, "callback hub closed with calls pending");
         }
     }
 
-    /// The agent call `agent_node_id` was cancelled: its pending calls are dropped, so their
-    /// waiters see the host gone, and its later calls are refused.
-    pub fn cancel_node(&self, agent_node_id: &str) {
+    /// Refuses later calls and fails pending ones not yet sent to the host. Sent ones keep
+    /// waiting until [`finish_dispatch`](Self::finish_dispatch), so the run ends them in order.
+    pub fn close_dispatch(&self) -> DispatchCutoff {
+        let (publications, _) = watch::channel(Publications::default());
+        let (unsent, sent): (Vec<_>, usize) = {
+            let mut state = self.lock();
+            state.calls = None;
+            state.cutoff = Some(publications.clone());
+            let unsent = state
+                .pending
+                .extract_if(|_, pending| !pending.sent)
+                .map(|(_, pending)| (pending.reply, CutOffCause::new(&publications)))
+                .collect();
+            (unsent, state.pending.len())
+        };
+        debug!(unsent = unsent.len(), sent, "callback dispatch closed");
+        for (reply, cause) in unsent {
+            drop(reply.send(Err(CallbackFailure::CutOff(cause))));
+        }
+        DispatchCutoff { publications }
+    }
+
+    /// Ends callbacks still awaiting host replies and retains the terminal cutoff.
+    pub fn finish_dispatch(&self) {
+        let pending: Vec<_> = {
+            let mut state = self.lock();
+            let HubState {
+                cutoff, pending, ..
+            } = &mut *state;
+            let Some(publications) = cutoff else { return };
+            pending
+                .drain()
+                .map(|(_, pending)| (pending.reply, CutOffCause::new(publications)))
+                .collect()
+        };
+        if !pending.is_empty() {
+            warn!(
+                pending = pending.len(),
+                "callback hub closed with calls pending"
+            );
+        }
+        for (reply, cause) in pending {
+            drop(reply.send(Err(CallbackFailure::CutOff(cause))));
+        }
+    }
+
+    /// Records that the frame of the pending call `id` was written to the host.
+    pub fn mark_sent(&self, id: u64) {
+        if let Some(pending) = self.lock().pending.get_mut(&id) {
+            pending.sent = true;
+        }
+    }
+
+    /// Attempts the first unbuffered, nonblocking write while the callback can still be sent.
+    /// Returns `None` if retired and records dispatch only when the write accepts bytes.
+    pub fn try_start_frame(
+        &self,
+        id: u64,
+        write: impl FnOnce() -> std::io::Result<usize>,
+    ) -> std::io::Result<Option<usize>> {
         let mut state = self.lock();
-        state.cancelled.insert(agent_node_id.to_string());
-        let before = state.pending.len();
-        state
-            .pending
-            .retain(|_, pending| pending.agent_node_id != agent_node_id);
+        let Some(pending) = state.pending.get_mut(&id) else {
+            return Ok(None);
+        };
+        let written = write()?;
+        pending.sent |= written > 0;
+        Ok(Some(written))
+    }
+
+    /// Retires pending callbacks for the cancelled agent call and refuses its later callbacks.
+    pub fn cancel_node(&self, agent_node_id: &str) {
+        let retired: Vec<_> = {
+            let mut state = self.lock();
+            state.cancelled.insert(agent_node_id.to_string());
+            state
+                .pending
+                .extract_if(|_, pending| pending.agent_node_id == agent_node_id)
+                .map(|(_, pending)| pending.reply)
+                .collect()
+        };
+        // Node ids can carry identities the privacy policy blocks, so only the count is logged.
         debug!(
-            node.id = %agent_node_id,
-            dropped = before - state.pending.len(),
+            retired = retired.len(),
             "callback calls of a cancelled agent call dropped"
         );
+        for reply in retired {
+            drop(reply.send(Err(CallbackFailure::Retired)));
+        }
     }
 
     /// Whether the call `id` still waits for the host's reply.
@@ -125,31 +375,44 @@ impl CallbackHub {
         self.lock().pending.contains_key(&id)
     }
 
-    /// Registers `call` and sends it; `None` when the hub is closed or the call's agent
-    /// call was cancelled.
-    fn send(&self, mut call: CallbackCall) -> Option<(u64, oneshot::Receiver<CallbackReply>)> {
+    /// Registers `call` and sends it while its agent call and the hub are open.
+    fn send(
+        &self,
+        mut call: CallbackCall,
+    ) -> Result<(u64, oneshot::Receiver<CallbackAnswer>), CallbackFailure> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         call.id = id;
         let (reply, waiting) = oneshot::channel();
         let mut state = self.lock();
         if state.cancelled.contains(&call.agent_node_id) {
-            debug!(node.id = %call.agent_node_id, "callback of a cancelled agent call refused");
-            return None;
+            debug!(
+                callback.id = id,
+                "callback of a cancelled agent call refused"
+            );
+            return Err(CallbackFailure::Retired);
         }
         let agent_node_id = call.agent_node_id.clone();
-        let calls = state.calls.as_ref()?;
+        let Some(calls) = state.calls.as_ref() else {
+            return Err(state
+                .cutoff
+                .as_ref()
+                .map_or(CallbackFailure::HostGone, |publications| {
+                    CallbackFailure::CutOff(CutOffCause::new(publications))
+                }));
+        };
         if calls.send(call).is_err() {
             state.calls = None;
-            return None;
+            return Err(CallbackFailure::HostGone);
         }
         state.pending.insert(
             id,
             Pending {
                 reply,
                 agent_node_id,
+                sent: false,
             },
         );
-        Some((id, waiting))
+        Ok((id, waiting))
     }
 
     fn forget(&self, id: u64) {
@@ -224,14 +487,24 @@ impl CallbackToolHandler {
         }
     }
 
-    fn host_gone(&self) -> ToolError {
-        warn!(tool.name = %self.tool_name, "callback host is gone");
+    fn hub_failure(&self, failure: CallbackFailure) -> ToolError {
+        let source: Box<dyn std::error::Error + Send + Sync> = match failure {
+            CallbackFailure::Retired => Box::new(failure),
+            CallbackFailure::HostGone => {
+                warn!(tool.name = %self.tool_name, "callback host is gone");
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    failure.to_string(),
+                ))
+            },
+            CallbackFailure::CutOff(cutoff) => {
+                warn!(tool.name = %self.tool_name, "callback host is gone");
+                Box::new(std::io::Error::new(std::io::ErrorKind::BrokenPipe, cutoff))
+            },
+        };
         ToolError::Invocation {
             name: self.tool_name.clone(),
-            source: Box::new(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "the SDK host that serves callback tools disconnected",
-            )),
+            source,
         }
     }
 }
@@ -281,9 +554,10 @@ impl ToolHandler for CallbackToolHandler {
             args,
             agent_node_id: inv.node_id.to_string(),
         };
-        let Some((id, waiting)) = self.hub.send(call) else {
-            return Err(self.host_gone());
-        };
+        let (id, waiting) = self
+            .hub
+            .send(call)
+            .map_err(|error| self.hub_failure(error))?;
         let _pending = PendingGuard { hub: &self.hub, id };
         debug!(
             callback.id = id,
@@ -303,9 +577,9 @@ impl ToolHandler for CallbackToolHandler {
             },
             None => waiting.await,
         };
-        let Ok(reply) = answer else {
-            return Err(self.host_gone());
-        };
+        let reply = answer
+            .unwrap_or(Err(CallbackFailure::HostGone))
+            .map_err(|error| self.hub_failure(error))?;
         if reply.ok {
             return Ok(content_text(reply.content));
         }
@@ -338,7 +612,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        CallbackCall, CallbackHub, CallbackReply, CallbackToolHandler, callback_tool_handlers,
+        CallbackCall, CallbackFailure, CallbackHub, CallbackReply, CallbackToolHandler,
+        callback_tool_handlers,
     };
     use crate::error::{RecoverableKind, ToolError};
     use crate::pipeline::CallbackToolSpec;
@@ -566,10 +841,174 @@ mod tests {
             hub.close();
         });
 
+        let Err(ToolError::Invocation { source, .. }) = result else {
+            panic!("expected host disconnect, got {result:?}");
+        };
+        assert!(super::CutOffCause::of(source.as_ref()).is_none());
+    }
+
+    #[tokio::test]
+    async fn session_close_preserves_a_sealed_cutoff() {
+        let (handler, hub, mut rx) = lookup(None);
+        hub.close_dispatch().release().await;
+        hub.close();
+
+        let result = handler.invoke(invocation(), json!({"q": "late"})).await;
+        let Err(ToolError::Invocation { source, .. }) = result else {
+            panic!("expected a terminal refusal, got {result:?}");
+        };
+        let cause = super::CutOffCause::of(source.as_ref()).expect("typed cutoff after close");
+        #[cfg(feature = "script")]
+        assert!(cause.publication.is_none(), "close must preserve the seal");
+        #[cfg(not(feature = "script"))]
+        let _ = cause;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn session_close_refuses_a_sent_callback_after_interrupted_settlement() {
+        let (handler, hub, mut rx) = lookup(None);
+        let (result, ()) =
+            tokio::join!(handler.invoke(invocation(), json!({"q": "held"})), async {
+                let call = rx.recv().await.expect("the handler sent a call");
+                hub.mark_sent(call.id);
+                drop(hub.close_dispatch());
+                hub.close();
+            });
+
+        let Err(ToolError::Invocation { source, .. }) = result else {
+            panic!("expected a terminal refusal, got {result:?}");
+        };
+        assert!(super::CutOffCause::of(source.as_ref()).is_some());
+    }
+
+    #[cfg(feature = "script")]
+    #[tokio::test]
+    async fn dropping_cutoff_seals_enrollment_with_an_active_ticket() {
+        let (handler, hub, _rx) = lookup(None);
+        let cutoff = hub.close_dispatch();
+        let accepted = handler.invoke(invocation(), json!({"q": "accepted"})).await;
+        let Err(ToolError::Invocation { source, .. }) = &accepted else {
+            panic!("expected a terminal refusal, got {accepted:?}");
+        };
         assert!(
-            matches!(result, Err(ToolError::Invocation { .. })),
-            "{result:?}"
+            super::CutOffCause::of(source.as_ref())
+                .unwrap()
+                .publication
+                .is_some()
         );
+
+        assert!(
+            tokio::time::timeout_at(tokio::time::Instant::now(), cutoff.release())
+                .await
+                .is_err(),
+            "the held ticket outlives the publication deadline"
+        );
+        let late = handler.invoke(invocation(), json!({"q": "late"})).await;
+        let Err(ToolError::Invocation { source, .. }) = late else {
+            panic!("expected a terminal refusal, got {late:?}");
+        };
+        assert!(
+            super::CutOffCause::of(source.as_ref())
+                .unwrap()
+                .publication
+                .is_none()
+        );
+        drop(accepted);
+    }
+
+    #[cfg(feature = "script")]
+    #[tokio::test]
+    async fn cutoff_waits_for_a_refusal_before_its_publisher_is_polled() {
+        let (handler, hub, _rx) = lookup(None);
+        let cutoff = hub.close_dispatch();
+        let first = handler.invoke(invocation(), json!({"q": "first"})).await;
+        let Err(ToolError::Invocation { mut source, .. }) = first else {
+            panic!("expected a terminal refusal, got {first:?}");
+        };
+        let first = super::CutOffCause::of_mut(source.as_mut()).expect("typed cutoff");
+        let mut release = std::pin::pin!(cutoff.release());
+        assert!(
+            std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(release.as_mut().poll(cx).is_pending())
+            })
+            .await,
+            "the barrier must account for an issued refusal before publication begins"
+        );
+        drop(first.defer_publication().await);
+        release.await;
+    }
+
+    #[cfg(feature = "script")]
+    #[tokio::test]
+    async fn cutoff_enrolls_a_late_refusal_while_a_child_event_waits_for_capacity() {
+        use std::task::{Context, Poll, Waker};
+        use tokio::sync::Semaphore;
+
+        use crate::events::{Event, EventSink};
+
+        struct BackpressuredSink(Semaphore);
+
+        #[async_trait::async_trait]
+        impl EventSink for BackpressuredSink {
+            async fn record(&self, _event: Event) {
+                self.0.acquire().await.expect("event slot").forget();
+            }
+        }
+
+        let (hub, _rx) = CallbackHub::new();
+        let cutoff = hub.close_dispatch();
+        let refuse = |node: &str| {
+            let result = hub.send(CallbackCall {
+                id: 0,
+                tool: "lookup".to_owned(),
+                args: json!({}),
+                agent_node_id: node.to_owned(),
+            });
+            let Err(CallbackFailure::CutOff(cause)) = result else {
+                panic!("expected typed cutoff for {node}, got {result:?}");
+            };
+            cause
+        };
+        let mut first = refuse("first#1");
+        hub.finish_dispatch();
+
+        let sink = Arc::new(BackpressuredSink(Semaphore::new(0)));
+        first.push_subagent_failure(
+            Arc::<BackpressuredSink>::clone(&sink),
+            Event::SubagentFailed {
+                run_id: "run_test".to_owned(),
+                parent_node_id: "first#1".to_owned(),
+                child_agent: "child".to_owned(),
+                depth: 1,
+                error: "callback closed".to_owned(),
+            },
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut barrier = std::pin::pin!(cutoff.release());
+        assert!(barrier.as_mut().poll(&mut cx).is_pending());
+        let mut first_publisher = std::pin::pin!(first.defer_publication());
+        assert!(first_publisher.as_mut().poll(&mut cx).is_pending());
+
+        let mut late = refuse("late#1");
+        sink.0.add_permits(1);
+        let Poll::Ready(first_root) = first_publisher.as_mut().poll(&mut cx) else {
+            panic!("child publication should finish when capacity is available");
+        };
+        drop(first_root);
+        assert!(barrier.as_mut().poll(&mut cx).is_pending());
+
+        let mut late_publisher = std::pin::pin!(late.defer_publication());
+        let Poll::Ready(late_root) = late_publisher.as_mut().poll(&mut cx) else {
+            panic!("the late refusal can publish after release");
+        };
+        assert!(barrier.as_mut().poll(&mut cx).is_pending());
+        drop(late_root);
+        assert!(barrier.as_mut().poll(&mut cx).is_ready());
+
+        let mut after_seal = refuse("sealed#1");
+        let mut sealed_publisher = std::pin::pin!(after_seal.defer_publication());
+        assert!(sealed_publisher.as_mut().poll(&mut cx).is_pending());
     }
 
     #[tokio::test]
@@ -630,11 +1069,8 @@ mod tests {
 
         assert!(!hub.is_pending(id), "the cancelled call is still pending");
         assert!(
-            matches!(
-                waiting.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-            ),
-            "the waiter must see its reply sender dropped"
+            matches!(waiting.try_recv(), Ok(Err(CallbackFailure::Retired))),
+            "the waiter must see cancellation retirement"
         );
         // Still queued for the bridge, which must now skip it.
         assert_eq!(rx.try_recv().expect("the call was queued").id, id);
@@ -645,7 +1081,10 @@ mod tests {
         let (hub, mut rx) = CallbackHub::new();
         hub.cancel_node("helper#1");
 
-        assert!(hub.send(call_from("helper#1")).is_none());
+        assert!(matches!(
+            hub.send(call_from("helper#1")),
+            Err(CallbackFailure::Retired)
+        ));
         assert!(rx.try_recv().is_err(), "a refused call reached the host");
     }
 
@@ -659,7 +1098,7 @@ mod tests {
 
         assert!(hub.is_pending(other), "another node's call was dropped");
         assert!(
-            hub.send(call_from("helper#2")).is_some(),
+            hub.send(call_from("helper#2")).is_ok(),
             "another node's later call was refused"
         );
     }

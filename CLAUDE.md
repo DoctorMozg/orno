@@ -37,7 +37,7 @@ cargo machete                                       # unused-dep scan
 cargo nextest run --workspace --all-targets         # faster test runner (optional)
 ```
 
-CI (`.github/workflows/ci.yml`) runs 15 parallel jobs: `fmt`, `clippy`, `docs`, `deny`, `machete`, `typos`, `shellcheck`, `test`, `test-mcp-real`, `test-npm`, `test-python`, `coverage`, `build-matrix`, `install-smoke`, and `dogfood`. First-party actions are tag-pinned (`actions/checkout@v6`); third-party actions are pinned to full commit SHAs. Jobs that compile Rust use `Swatinem/rust-cache`; `deny`, `machete`, `typos`, and `shellcheck` do not. Toolchain pinned by `rust-toolchain.toml` (1.95). The `docs` job enforces `RUSTDOCFLAGS="-D warnings"`.
+CI (`.github/workflows/ci.yml`) runs 15 parallel jobs: `fmt`, `clippy`, `docs`, `deny`, `machete`, `typos`, `shellcheck`, `test`, `test-mcp-real`, `test-npm`, `test-python`, `coverage`, `build-matrix`, `install-smoke`, and `dogfood`. First-party actions are tag-pinned (`actions/checkout@v6`); third-party actions are pinned to full commit SHAs. Jobs that compile Rust use `Swatinem/rust-cache`; `deny`, `machete`, `typos`, and `shellcheck` do not. Toolchain pinned by `rust-toolchain.toml` (1.98.1). The `docs` job enforces `RUSTDOCFLAGS="-D warnings"`.
 
 ## Verification after every change batch
 
@@ -125,7 +125,7 @@ Set on day 1, must be preserved:
 - LLM stack: `genai`, accessed only through `LlmTransport`.
 - MCP stack: `rmcp`, accessed only through `McpClient`.
 - `unsafe_code = "forbid"` at the crate level in both crates.
-- **MSRV policy.** `rust-version` in the root `Cargo.toml` must match `rust-toolchain.toml`'s `channel`. Bumping one requires bumping the other in the same commit. Current MSRV: 1.95.
+- **MSRV policy.** `rust-version` in the root `Cargo.toml` must match `rust-toolchain.toml`'s `channel`. Bumping one requires bumping the other in the same commit. Current MSRV: 1.98.1.
 
 Pedantic clippy is `warn` for the whole workspace via `[workspace.lints.clippy]` in the root `Cargo.toml`. Crates inherit with `[lints] workspace = true`. When a lint fires on intentional design, prefer crate-root `#![allow(...)]` with a one-line rationale in the source file. Avoid inline item-level `#[allow(...)]` — the workspace warns on `clippy::allow_attributes` to catch it. Use `#[expect(lint, reason = "...")]` for targeted inline suppression where the lint is certain to fire.
 

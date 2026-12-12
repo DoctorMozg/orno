@@ -30,6 +30,7 @@ use crate::middleware::cache::CacheTtl;
 use crate::middleware::privacy::{BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::middleware::{ResolvedMiddleware, compress};
 use crate::pipeline::{DEFAULT_OUTPUT_CORRECTIONS, DenialRecovery, OnIterationLimit};
+use crate::tool::callback::CallbackFailure;
 use crate::tool::mcp_handler::{check_json_cap, check_rendered_json};
 use crate::tool::net_guard::DomainRules;
 use crate::tool::{StateHandle, ToolInvocation};
@@ -150,17 +151,6 @@ async fn await_hook(
     hook_outcome(st, hook, outcome)
 }
 
-/// A subagent's hook abort ends this loop too, keeping the child's hook and reason.
-fn surface_hook_abort(err: AgentError) -> AgentError {
-    match err {
-        AgentError::Tool {
-            source: ToolError::HookAborted { hook, reason },
-            ..
-        } => AgentError::HookAborted { hook, reason },
-        other => other,
-    }
-}
-
 /// Inputs fixed for the whole `run` plus the history that grows with it.
 pub(super) struct RunState<'a> {
     pub(super) run_id: &'a str,
@@ -216,6 +206,28 @@ impl RunState<'_> {
             return Err(self.cancelled());
         }
         Ok(())
+    }
+
+    fn tool_failure(&self, error: AgentError) -> AgentError {
+        match error {
+            AgentError::Tool {
+                source: ToolError::HookAborted { hook, reason },
+                ..
+            } => AgentError::HookAborted { hook, reason },
+            // The hub can retire a callback, directly or below a subagent, after the select
+            // polled the signal.
+            AgentError::Tool {
+                source: ToolError::Invocation { ref source, .. },
+                ..
+            } if matches!(
+                source.downcast_ref::<CallbackFailure>(),
+                Some(CallbackFailure::Retired)
+            ) =>
+            {
+                self.check_cancel().err().unwrap_or(error)
+            },
+            other => other,
+        }
     }
 
     fn model_output_cap(&self) -> usize {
@@ -1222,7 +1234,7 @@ impl LoopAgent {
             let Some(content) = content else {
                 return Err(st.cancelled());
             };
-            content.map_err(surface_hook_abort)?
+            content.map_err(|error| st.tool_failure(error))?
         };
 
         self.protect_text(&st.req.middleware, &mut feedback.content)?;

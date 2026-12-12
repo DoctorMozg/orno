@@ -61,7 +61,8 @@ pub struct HostCall {
     pub payload: Value,
     /// Phase and label for events, separate from the request payload.
     pub metadata: CallMetadata,
-    pub(crate) agent_input: Option<AgentInput>,
+    /// Boxed so a plain call does not carry the structured input inline.
+    pub(crate) agent_input: Option<Box<AgentInput>>,
     pub(crate) controls: CallControls,
     reply: Replier,
 }
@@ -127,7 +128,7 @@ impl HostCall {
             seq: request.seq,
             payload: request.payload,
             metadata: request.metadata,
-            agent_input,
+            agent_input: agent_input.map(Box::new),
             controls: CallControls::default(),
             reply,
         }

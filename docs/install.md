@@ -4,7 +4,7 @@ orno is a Rust workspace with two crates: `orno-core` (library) and `orno` (the 
 
 ## Prerequisites
 
-- A Rust toolchain at MSRV 1.95 or later. The repo pins the channel via `rust-toolchain.toml`, so a `rustup`-managed install picks the right toolchain automatically once you `cd` into the workspace.
+- A Rust toolchain at MSRV 1.98.1 or later. The repo pins the channel via `rust-toolchain.toml`, so a `rustup`-managed install picks the right toolchain automatically once you `cd` into the workspace.
 - A working `git` for examples that consume git history (`commit-digest`, `release-notes`, `pr-review`).
 - Optional: `npx` (Node) for the stdio MCP examples that spawn `@modelcontextprotocol/server-filesystem` or `@modelcontextprotocol/server-github`.
 - Optional: an `OPENROUTER_API_KEY` if you want to run examples against a real LLM.
@@ -26,7 +26,7 @@ The script pulls `orno` from GitHub Releases into `${CARGO_HOME:-$HOME/.cargo}/b
 cargo install orno
 ```
 
-This builds the `orno` crate with Rust 1.95 or newer and puts the binary in `${CARGO_HOME:-$HOME/.cargo}/bin`. Use it on platforms without a release binary. Add `--version 3.0.0` to pin a version.
+This builds the `orno` crate with Rust 1.98.1 or newer and puts the binary in `${CARGO_HOME:-$HOME/.cargo}/bin`. Use it on platforms without a release binary. Add `--version 3.0.0` to pin a version.
 
 ## Install the Python or Node.js SDK
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 function send(message) {
@@ -13,6 +13,11 @@ const usage = process.env.ORNO_TEST_RUN_USAGE === "absent" ? undefined
   : process.env.ORNO_TEST_RUN_USAGE ? JSON.parse(process.env.ORNO_TEST_RUN_USAGE)
   : { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
 const runFinished = process.env.ORNO_TEST_RUN_FINISHED ?? "ok";
+// ORNO_TEST_CAPABILITIES is a JSON array or "absent", which simulates a worker older than capabilities.
+const capabilities = process.env.ORNO_TEST_CAPABILITIES === "absent" ? undefined
+  : process.env.ORNO_TEST_CAPABILITIES ? JSON.parse(process.env.ORNO_TEST_CAPABILITIES)
+  : ["cancel", "deltas"];
+const frameLog = process.env.ORNO_TEST_FRAME_LOG;
 
 function sendFailure(error) {
   send({
@@ -22,6 +27,93 @@ function sendFailure(error) {
       seq: 2,
       timestamp: "2026-12-06T00:00:01Z",
       event: { type: "run_finished", run_id: "run_sdk_test", ok: false, failed_nodes: [], error, usage },
+    },
+  });
+}
+
+// The streamer answers `${prompt} done`; with `stream: true` it first sends that text in 3-character deltas.
+function streamerText(call) {
+  return `${call.payload.prompt} done`;
+}
+
+function streamerDeltas(call) {
+  const text = streamerText(call);
+  const deltas = [];
+  for (let at = 0; at < text.length; at += 3) {
+    deltas.push({ type: "delta", id: call.id, node_id: call.nodeId, kind: "text", text: text.slice(at, at + 3) });
+  }
+  return call.stream === true ? deltas : [];
+}
+
+function sendStreamerReply(call) {
+  send({
+    type: "reply", id: call.id, ok: true,
+    value: {
+      text: streamerText(call), state: {}, finish_reason: "stop",
+      usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+    },
+  });
+}
+
+// Prompts steer boundary stimuli, only on a streamed call so a host without deltas sees a plain reply:
+// "hold" waits for the next streamer call and interleaves both calls' deltas; "stray" adds deltas
+// for an unknown id and for the call after its reply; "malformed" sends a delta frame without its
+// text; "cancel" sends one delta and waits for a cancel frame; "cancel-buffered" sends two deltas in
+// one write, waits for a cancel frame and, like the worker flushing held-back text, sends a third
+// delta before the cancelled reply.
+function answerStreamer(call) {
+  const prompt = call.payload.prompt;
+  const streamed = call.stream === true;
+  if (streamed && prompt.startsWith("hold")) {
+    heldStreamer = call;
+    return;
+  }
+  if (streamed && prompt === "malformed") {
+    send({ type: "delta", id: call.id, node_id: call.nodeId, kind: "text" });
+    return;
+  }
+  if (streamed && prompt === "cancel") {
+    send(streamerDeltas(call)[0]);
+    awaitingCancel.set(call.id, call.nodeId);
+    return;
+  }
+  if (streamed && prompt === "cancel-buffered") {
+    const [first, second, third] = streamerDeltas(call);
+    // One write, so the second delta is already buffered when the handler aborts on the first.
+    process.stdout.write(`${JSON.stringify(first)}\n${JSON.stringify(second)}\n`);
+    awaitingCancel.set(call.id, call.nodeId);
+    flushOnCancel.set(call.id, third);
+    return;
+  }
+  if (streamed && prompt === "stray") {
+    send({ type: "delta", id: call.id + 1000, node_id: "ghost#1", kind: "text", text: "ghost" });
+  }
+  if (heldStreamer) {
+    const held = heldStreamer;
+    heldStreamer = undefined;
+    const first = streamerDeltas(held);
+    const second = streamerDeltas(call);
+    for (let at = 0; at < Math.max(first.length, second.length); at += 1) {
+      if (at < second.length) send(second[at]);
+      if (at < first.length) send(first[at]);
+    }
+    sendStreamerReply(call);
+    sendStreamerReply(held);
+    return;
+  }
+  for (const delta of streamerDeltas(call)) send(delta);
+  sendStreamerReply(call);
+  if (streamed && prompt === "stray") {
+    send({ type: "delta", id: call.id, node_id: call.nodeId, kind: "text", text: "late" });
+  }
+}
+
+function sendCancelled(id, nodeId) {
+  send({
+    type: "reply", id, ok: false,
+    value: {
+      kind: "cancelled", message: `node ${nodeId} was cancelled`,
+      reason: "cancelled by the embedder", node_id: nodeId,
     },
   });
 }
@@ -68,6 +160,13 @@ function hang() {
 let firstCall;
 let timeout;
 let startFrame;
+// Calls still waiting for their cancel frame, by id, with their node id. Tests make at most one
+// `cancellable` call per run, so it is node cancellable#1.
+const awaitingCancel = new Map();
+// Deltas a `cancel-buffered` streamer sends between the cancel frame and its cancelled reply.
+const flushOnCancel = new Map();
+let streamerCount = 0;
+let heldStreamer;
 await new Promise((resolve) => setTimeout(resolve, Number(process.env.ORNO_TEST_READY_DELAY_MS ?? 0)));
 // Created after the delay: readline can drop lines that arrive before iteration starts.
 const lines = createInterface({ input: process.stdin });
@@ -80,9 +179,11 @@ if (process.env.ORNO_TEST_SILENT === "1") {
     run_id: "run_sdk_test",
     version: process.env.ORNO_TEST_READY_VERSION ?? packageVersion(),
     protocol: 1,
+    ...(capabilities === undefined ? {} : { capabilities }),
   });
 }
 for await (const line of lines) {
+  if (frameLog) appendFileSync(frameLog, line + "\n");
   const message = JSON.parse(line);
   switch (message.type) {
     case "start":
@@ -150,6 +251,25 @@ for await (const line of lines) {
         });
         break;
       }
+      if (message.name === "cancellable") {
+        awaitingCancel.set(message.id, "cancellable#1");
+        break;
+      }
+      if (message.name === "streamer") {
+        streamerCount += 1;
+        answerStreamer({ ...message, nodeId: `streamer#${streamerCount}` });
+        break;
+      }
+      if (message.name === "echo") {
+        send({
+          type: "reply", id: message.id, ok: true,
+          value: {
+            text: "echo", state: {}, finish_reason: "stop",
+            usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+          },
+        });
+        break;
+      }
       if (message.name === "denied") {
         send({
           type: "reply", id: message.id, ok: false,
@@ -172,6 +292,22 @@ for await (const line of lines) {
             stdout: [call.payload.args[0], call.phase, call.label].join(":"),
           },
         });
+      }
+      break;
+    case "cancel":
+      // Like the worker: a cancel for an unknown or answered id is ignored.
+      if (awaitingCancel.has(message.id)) {
+        const nodeId = awaitingCancel.get(message.id);
+        awaitingCancel.delete(message.id);
+        if (flushOnCancel.has(message.id)) {
+          send(flushOnCancel.get(message.id));
+          flushOnCancel.delete(message.id);
+        }
+        sendCancelled(message.id, nodeId);
+        // A stale delta after the cancelled reply, which the SDK must ignore.
+        if (nodeId.startsWith("streamer#")) {
+          send({ type: "delta", id: message.id, node_id: nodeId, kind: "text", text: "stale" });
+        }
       }
       break;
     case "finish": {
