@@ -225,11 +225,10 @@ async fn run_prepared(
         Runtime::File { .. } => None,
     };
     let streaming_sink = path.map(|_| Arc::new(StreamingSink::stdout()));
+    let sdk_sink = sdk_out.clone().map(sdk::event_sink);
     let sink: Arc<dyn EventSink> = match &streaming_sink {
         Some(sink) => sink.clone(),
-        None => Arc::new(sdk::event_sink(
-            sdk_out.clone().expect("SDK runtime has stdout"),
-        )),
+        None => sdk_sink.clone().expect("SDK runtime has an event sink"),
     };
     let event_sink = with_progress(sink, flags.progress);
     let recorder = if let Some(path) = path {
@@ -381,7 +380,11 @@ async fn run_prepared(
             },
             Runtime::Sdk(session) => {
                 let mut bridge = JoinSet::new();
-                let script = session.start(&mut bridge, redactor)?;
+                let script = session.start_with_sink(
+                    &mut bridge,
+                    redactor,
+                    sdk_sink.expect("SDK runtime has an event sink"),
+                )?;
                 runner_started.set(true);
                 let outcome = runner.run_with(inputs, |_| Ok(script)).await;
                 bridge.shutdown().await;
@@ -389,9 +392,15 @@ async fn run_prepared(
             },
         }
     };
+    let is_sdk = sdk_out.is_some();
+    let mut run = Box::pin(run);
     let outcome = tokio::select! {
         biased;
         sig = signals.recv() => {
+            if is_sdk {
+                // Retire provisional calls before the interrupt envelope takes the event lock.
+                drop(run);
+            }
             let kept = kept_worktrees(git.as_ref(), &run_id).await;
             crate::commands::emit_interrupted(&sink, &run_id, runner_started.get(), kept).await;
             if let Some(vm) = vm {
@@ -406,7 +415,7 @@ async fn run_prepared(
             }
             return Err(crate::commands::Interrupted(sig).into());
         }
-        outcome = run => outcome,
+        outcome = &mut run => outcome,
     };
 
     tokio::select! {

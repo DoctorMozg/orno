@@ -655,7 +655,7 @@ fn sdk_stream_structured_output_only_streams_the_model_text() {
 
 #[test]
 fn sdk_stream_structured_reply_preserves_resolved_pii_policy() {
-    let response = json!({"content": "", "finish_reason": "tool_calls", "tool_calls": [
+    let response = json!({"content": "Here it is", "finish_reason": "tool_calls", "tool_calls": [
         {"call_id": "respond", "fn_name": "Respond", "fn_arguments": {"answer": "fixturetail"}}
     ]});
     let answer = json!({"answer": "fixturetail"});
@@ -665,15 +665,16 @@ fn sdk_stream_structured_reply_preserves_resolved_pii_policy() {
     let answer_field = json!({"fields": [
         {"id": "mask-answer", "pointer": "/json/answer", "action": "redact"}
     ]});
-    for (default, override_, expected) in [
-        (field.clone(), None, None),
-        (field, Some(json!(false)), Some(answer)),
-        (json!(false), Some(recognizer), None),
+    for (default, override_, pii_active, expected) in [
+        (field.clone(), Some(json!(false)), false, Some(answer)),
         (
             answer_field,
             None,
+            true,
             Some(json!({"answer": "[REDACTED:FIELD]"})),
         ),
+        (field, None, true, None),
+        (json!(false), Some(recognizer), true, None),
     ] {
         let mut plan = stream_plan();
         plan["agents"]["helper"]["output_schema"] = json!({"type": "object",
@@ -682,23 +683,72 @@ fn sdk_stream_structured_reply_preserves_resolved_pii_policy() {
         if let Some(pii) = override_ {
             plan["agents"]["helper"]["middleware"] = json!({"pii": pii});
         }
-        let timeline = sdk_stream_call(&plan, &response, &json!({}), false);
-        assert!(timeline.iter().any(|frame| {
-            let event = &frame["event"]["event"];
-            event["type"] == "node_finished" && event["ok"] == true
-        }));
-        let reply = timeline
-            .iter()
-            .find(|frame| frame["type"] == "reply")
-            .unwrap();
-        assert_eq!(reply["ok"], expected.is_some());
-        if let Some(answer) = expected {
-            assert_eq!(reply["value"]["json"], answer);
-            assert_eq!(reply["value"]["text"], answer.to_string());
-        } else {
-            assert_eq!(reply["value"]["kind"], "privacy_blocked");
-            assert!(reply["value"].get("text").is_none());
+        for stream in [false, true] {
+            let timeline = sdk_stream_call(&plan, &response, &json!({}), stream);
+            let (reply_at, reply) = only_sdk_frame(&timeline, "reply", false);
+            assert_eq!(reply["id"], 41);
+            assert_eq!(reply["ok"], expected.is_some());
+            if let Some(answer) = &expected {
+                assert_eq!(&reply["value"]["json"], answer);
+                assert_eq!(reply["value"]["text"], answer.to_string());
+            } else {
+                assert_eq!(reply["value"]["kind"], "privacy_blocked");
+                assert!(reply["value"].get("text").is_none());
+            }
+            if !stream || pii_active {
+                assert!(timeline.iter().all(|frame| frame["type"] != "delta"));
+            } else {
+                assert_eq!(sdk_stream_text(&timeline).0, response["content"]);
+            }
+            assert_sdk_settlement(&timeline, Some(reply_at), expected.is_some());
         }
+    }
+}
+
+fn only_sdk_frame<'a>(timeline: &'a [Value], kind: &str, event: bool) -> (usize, &'a Value) {
+    let mut matching = timeline
+        .iter()
+        .enumerate()
+        .map(|(at, frame)| {
+            (
+                at,
+                if event {
+                    &frame["event"]["event"]
+                } else {
+                    frame
+                },
+            )
+        })
+        .filter(|(_, payload)| payload["type"] == kind);
+    let matched = matching
+        .next()
+        .unwrap_or_else(|| panic!("missing {kind}: {timeline:?}"));
+    assert!(matching.next().is_none(), "duplicate {kind}: {timeline:?}");
+    matched
+}
+
+fn assert_sdk_settlement(timeline: &[Value], reply_at: Option<usize>, node_ok: bool) {
+    let (node_at, node) = only_sdk_frame(timeline, "node_finished", true);
+    let (run_at, run) = only_sdk_frame(timeline, "run_finished", true);
+    let (finished_at, finished) = only_sdk_frame(timeline, "finished", false);
+    assert_eq!(node["node_id"], "helper#1", "{node}");
+    assert_eq!(node["ok"], node_ok, "{node}");
+    if node_ok {
+        assert!(node["failure"].is_null(), "{node}");
+        assert_eq!(run["failed_nodes"], json!([]), "{run}");
+    } else {
+        assert_eq!(
+            node["failure"],
+            json!({"kind": "privacy_blocked"}),
+            "{node}"
+        );
+        assert_eq!(run["failed_nodes"], json!(["helper#1"]), "{run}");
+    }
+    assert_eq!(run["ok"], reply_at.is_some(), "{run}");
+    assert_eq!(finished["ok"], reply_at.is_some(), "{finished}");
+    assert!(node_at < run_at && run_at < finished_at, "{timeline:?}");
+    if let Some(reply_at) = reply_at {
+        assert!(node_at < reply_at && reply_at < run_at, "{timeline:?}");
     }
 }
 
@@ -895,20 +945,19 @@ fn sdk_stream_withholds_a_delta_with_a_secret_in_its_decoded_type() {
         let timeline = worker.finish(timeline);
         assert_metadata_wire_safe(&raw, canary, timeline.len());
         assert!(timeline.iter().all(|frame| frame["type"] != "delta"));
+        let (reply_at, reply) = only_sdk_frame(&timeline, "reply", false);
         if stream {
-            let reply = timeline
-                .iter()
-                .find(|frame| frame["type"] == "reply")
-                .unwrap();
             assert_eq!(reply["id"], 41);
             assert_eq!(reply["ok"], false);
             assert_eq!(reply["value"]["kind"], "privacy_blocked");
             assert_eq!(reply["value"]["node_id"], "helper#1");
+            assert!(reply["value"].get("text").is_none());
         } else {
             let (deltas, reply) = sdk_stream_text(&timeline);
             assert_eq!(deltas, "");
             assert_eq!(reply, response["content"]);
         }
+        assert_sdk_settlement(&timeline, Some(reply_at), !stream);
     }
 }
 
@@ -953,6 +1002,7 @@ fn sdk_stream_and_whole_replies_withhold_a_colliding_integer_id() {
                 .all(|frame| !matches!(frame["type"].as_str(), Some("delta" | "reply")))
         );
         assert_eq!(timeline.last().unwrap()["ok"], false);
+        assert_sdk_settlement(&timeline, None, false);
     }
 }
 

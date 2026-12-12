@@ -43,7 +43,7 @@ pub(super) struct CallOutput {
     /// What the call charged to the run budget.
     pub(super) usage: CallUsage,
     /// Keeps terminal settlement open until the runner publishes this result.
-    cutoff_publication: Option<CutoffPublication>,
+    pub(super) cutoff_publication: Option<CutoffPublication>,
 }
 
 impl CallOutput {

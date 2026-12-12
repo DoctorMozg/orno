@@ -28,8 +28,12 @@ use crate::pipeline::PipelineSpec;
 use host::ConsolePolicy;
 use jail::PipelineDir;
 pub(crate) use run::Thrown;
-pub use run::{CallRequest, ExternalReply, HostCall, HostKind, RunParams, ScriptEvent, ScriptRun};
+pub use run::{
+    CallRequest, ExternalReply, ExternalSettlement, HostCall, HostKind, RunParams, ScriptEvent,
+    ScriptRun, SettlementDisposition,
+};
 use run::{Reply, RunLink, RunRequest};
+pub(crate) use run::{SettlementGate, SettlementNotice};
 
 /// Bounds on a script. Wall-clock and memory limits are the only thing
 /// standing between a pipeline author's bug and a hung CI job.
