@@ -176,6 +176,36 @@ test("start lists only the registered hook and its async answer waits while othe
   assert.deepEqual(hookReplies(frames), [{ type: "hook_result", id: 501 }]);
 });
 
+class ModelHook {
+  constructor(calls) {
+    this.calls = calls;
+  }
+
+  beforeLlmCall(ctx, kind) {
+    this.calls.push([ctx.nodeId, kind]);
+  }
+}
+
+for (const implementation of ["object", "class"]) {
+  test(`a ${implementation} hook method receives its original receiver`, timeout, async (t) => {
+    const worker = mockWorker(t);
+    const calls = [];
+    const objectHooks = {
+      beforeLlmCall(ctx, kind) {
+        assert.equal(this, objectHooks);
+        calls.push([ctx.nodeId, kind]);
+      },
+    };
+    const hooks = implementation === "class" ? new ModelHook(calls) : objectHooks;
+
+    const result = await worker.run(agentText, { hooks });
+
+    assert.equal(result.output, "hooked done");
+    assert.deepEqual(calls, [["hooked#1", "summary"]]);
+    assert.deepEqual(hookReplies(worker.frames()), [{ type: "hook_result", id: 501 }]);
+  });
+}
+
 for (const outcome of ["allows", "aborts"]) {
   test(`a pending hook that ${outcome} after the run finishes sends no answer`, timeout, async (t) => {
     const worker = mockWorker(t);

@@ -3356,6 +3356,7 @@ fn assert_cutoff_sibling_stays_pending(
                     || is_cutoff_leaf_failure(&frame)
                     || frame["type"] == "reply" && frame["id"] == 2
                     || frame["type"] == "tool_call"
+                    || frame["type"] == "hook"
                 {
                     stop_worker(
                         child,
@@ -3403,7 +3404,12 @@ fn cutoff_cancel_batch() -> String {
 
 /// Holds `helper#1` in its provider request, then writes queued call 2 to `slow`, its
 /// cancel and `terminal` in one write and releases the provider once dispatch closed.
-fn cancel_then_cutoff(terminal: &Value, timeout_secs: Option<u64>, nested: bool) -> Cutoff {
+fn cancel_then_cutoff(
+    terminal: &Value,
+    timeout_secs: Option<u64>,
+    nested: bool,
+    before_dispatch_hook: bool,
+) -> Cutoff {
     let first = nested.then(|| provider_tool("subagent_leaf", &json!({"prompt": "find Ada"})));
     let provider = HeldProvider::start(
         first,
@@ -3417,9 +3423,7 @@ fn cancel_then_cutoff(terminal: &Value, timeout_secs: Option<u64>, nested: bool)
     let mut stdin = child.stdin.take().expect("SDK stdin");
     let frames = Frames::read(BufReader::new(child.stdout.take().expect("SDK stdout")));
     let mut timeline = start_cutoff_worker(&mut child, &mut stdin, &frames, || {
-        let mut start = start_frame(&cutoff_plan(&provider.url, nested), &json!({}));
-        start["max_parallel"] = json!(1);
-        start
+        cutoff_start_frame(&provider.url, nested, before_dispatch_hook)
     });
     start_cutoff_agent(&mut stdin, timeout_secs);
     let provider_entered = provider
@@ -3440,7 +3444,11 @@ fn cancel_then_cutoff(terminal: &Value, timeout_secs: Option<u64>, nested: bool)
         )
     });
     provider.release();
-    expect_cutoff_log(&logs, CutoffLog::CallbackRefused, &mut child);
+    if before_dispatch_hook {
+        wait_for_cutoff_model_response(&frames, &mut child, &mut timeline);
+    } else {
+        expect_cutoff_log(&logs, CutoffLog::CallbackRefused, &mut child);
+    }
     // The worker checks the deadline before refusing the callback and starts it before provider entry.
     let until = timeout_secs.map_or_else(
         || Instant::now() + Duration::from_millis(250),
@@ -3458,6 +3466,31 @@ fn cancel_then_cutoff(terminal: &Value, timeout_secs: Option<u64>, nested: bool)
         status,
         stderr: stderr_reader.join().expect("stderr reader thread"),
         released: provider.finish(),
+    }
+}
+
+fn cutoff_start_frame(url: &str, nested: bool, before_dispatch_hook: bool) -> Value {
+    let mut start = start_frame(&cutoff_plan(url, nested), &json!({}));
+    start["max_parallel"] = json!(1);
+    if before_dispatch_hook {
+        start["hooks"] = json!(["before_dispatch"]);
+    }
+    start
+}
+
+fn wait_for_cutoff_model_response(frames: &Frames, child: &mut Child, timeline: &mut Vec<Value>) {
+    let deadline = Instant::now() + FRAME_WAIT;
+    loop {
+        let frame = frames
+            .next_until(deadline)
+            .unwrap_or_else(|err| stop_worker(child, err));
+        let event = frame_body(frame);
+        let model_returned =
+            event["type"] == "llm_response_received" && event["node_id"] == "helper#1";
+        timeline.push(event);
+        if model_returned {
+            return;
+        }
     }
 }
 
@@ -3488,7 +3521,7 @@ fn assert_cancel_reply_precedes_cutoff_sibling(
     timeout_secs: Option<u64>,
     nested: bool,
 ) -> Cutoff {
-    let ended = cancel_then_cutoff(terminal, timeout_secs, nested);
+    let ended = cancel_then_cutoff(terminal, timeout_secs, nested, false);
 
     assert_cutoff_refusal_observed(&ended);
     let reply_at = ended.position("reply to call 2", |frame| {
@@ -3592,6 +3625,39 @@ fn cancel_reply_precedes_a_sibling_the_fail_cutoff_refused() {
         ended.timeline
     );
     assert!(!ended.status.success(), "{:?}", ended.status);
+}
+
+#[test]
+fn finish_retires_sibling_hooks_during_cancel_settlement() {
+    assert_cutoff_retires_sibling_hooks(
+        &finish_frame(),
+        true,
+        "run() returned while the call was in flight",
+    );
+}
+
+#[test]
+fn fail_retires_sibling_hooks_during_cancel_settlement() {
+    assert_cutoff_retires_sibling_hooks(&fail_frame(), false, "run() ended with an error");
+}
+
+fn assert_cutoff_retires_sibling_hooks(terminal: &Value, ok: bool, reason: &str) {
+    let ended = cancel_then_cutoff(terminal, None, false, true);
+    assert!(ended.released);
+    assert!(ended.timeline.iter().all(|frame| frame["type"] != "hook"));
+    let reply_at = ended.position("cancel reply", |frame| {
+        frame["type"] == "reply" && frame["id"] == 2
+    });
+    assert_eq!(ended.timeline[reply_at]["value"]["kind"], "cancelled");
+    let sibling_at = ended.position("sibling finish", is_cutoff_sibling_finish);
+    assert!(reply_at < sibling_at);
+    assert_eq!(
+        ended.timeline[sibling_at]["failure"],
+        json!({"kind": "cancelled", "reason": reason})
+    );
+    let finished_at = ended.position("finished frame", |frame| frame["type"] == "finished");
+    assert_eq!(ended.timeline[finished_at]["ok"], ok);
+    assert_eq!(ended.status.success(), ok);
 }
 
 #[test]
