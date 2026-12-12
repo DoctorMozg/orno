@@ -4,7 +4,7 @@ import {
   type KnownEvent, type McpDefaults, type MiddlewareConfig, type RawBlock, type ReportedUsage,
   type RunResult, type RunUsage, type TokenUsage, type ToolDenialCode, type Plan, type PlanContext,
   type PlanSpec, type RunContext, type WorkerTimeoutDetails, type AgentCallOptions, type RunSignal,
-  type SdkAgentCallOptions,
+  type SdkAgentCallOptions, type StreamDelta,
 } from "@doctormozg/orno";
 import type { Effort as EventEffort, EffortResolution as EventEffortResolution } from "../dist/events.js";
 
@@ -322,3 +322,26 @@ void run(cancelPlan, async (ctx) => {
 // @ts-expect-error The pipeline's AgentCallOptions has no signal; per-call cancel is SDK-only.
 const pipelineOptions: AgentCallOptions = { signal: callSignal };
 void pipelineOptions;
+
+const onDelta = (delta: StreamDelta): void => {
+  const kind: "text" = delta.kind;
+  const text: string = delta.text;
+  const nodeId: string = delta.nodeId;
+  // @ts-expect-error A delta is read-only.
+  delta.text = "changed";
+  void kind, text, nodeId;
+};
+void run(cancelPlan, async (ctx) => {
+  const streamed = await ctx.agent.review("Stream", { onDelta });
+  const options: SdkAgentCallOptions = { input: { title: "Example" }, onDelta, signal: callSignal };
+  await ctx.agent.review("Both", options);
+  await ctx.agent.review("Inline", { onDelta: (delta) => void delta.nodeId });
+  // @ts-expect-error A delta handler receives a StreamDelta, not a string.
+  await ctx.agent.review("Wrong", { onDelta: (delta: string) => void delta });
+  // @ts-expect-error Only agent calls stream deltas.
+  await ctx.cmd.greet([], { onDelta });
+  return streamed.text;
+});
+// @ts-expect-error The pipeline's AgentCallOptions has no onDelta; deltas are SDK-only.
+const pipelineDeltaOptions: AgentCallOptions = { onDelta };
+void pipelineDeltaOptions;

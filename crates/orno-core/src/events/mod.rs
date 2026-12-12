@@ -26,7 +26,7 @@ use time::OffsetDateTime;
 pub use event::{CallMetadata, Event, MergeStatus, RunUsage};
 pub use failure::{BudgetKind, LlmFailure, NodeFailure, RunFailure, ToolDenialCode};
 pub use in_memory_sink::InMemorySink;
-pub use redactor::Redactor;
+pub use redactor::{DeltaRedactor, Redactor};
 pub use sink::EventSink;
 pub use streaming_sink::StreamingSink;
 

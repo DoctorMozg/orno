@@ -213,6 +213,44 @@ opening a session: its `path`, its `source` (`env` for `ORNO_BINARY`, or
 whether the two are `compatible`, which means the same major.minor. `run()`
 emits a process warning when they differ.
 
+## Stream text deltas
+
+Pass `onDelta` to an agent call to get text as the model generates it. This
+run callback uses a plan that declares a `reviewer` agent.
+
+```js
+await run(plan, async (ctx) => {
+  const result = await ctx.agent.reviewer("Review the diff.", {
+    onDelta: ({ text }) => {
+      process.stdout.write(text);
+    },
+  });
+  return result.text;
+});
+```
+
+The SDK calls `onDelta` synchronously, in order, before the agent call
+settles. Each `StreamDelta` has `kind` set to `"text"`, plus `text` and
+`nodeId`. Passing an async function throws `TypeError`. If the callback
+throws, the SDK emits an `ORNO_ON_DELTA_ERROR` warning and the call
+continues. If the worker lacks the `deltas` capability, the SDK rejects with
+an `OrnoError` of kind `protocol` before sending the call.
+
+Join the chunks to get the redacted text of the call's streamed model turns
+in order. The joined text matches `result.text` only for a successful
+plain-text single-turn call. With tool calls, it also includes text from
+earlier turns. With `output_schema`, the worker omits the validated JSON
+answer from the stream and returns it as `result.text`.
+
+The last chunk may arrive just before the reply. The worker holds back
+enough text to redact a known secret split across chunks.
+
+Only top-level conversation turns stream. The worker skips streaming for
+subagents, history-compaction summaries and calls under `pii` middleware.
+SDK runs always execute live. CLI replay of JavaScript pipelines reads
+recorded results without streaming. Streamed turns omit raw blocks, so leave
+`onDelta` unset if you need those blocks.
+
 ## Callback tools
 
 A plan's `callback_tools` are agent tools served by your own functions. Pass
@@ -376,8 +414,10 @@ script a tool call, queue `fake.reply({ toolCalls: [{ name: "Read", input:
 { path: "notes.txt" } }] })` and then the text reply that follows it; `usage`
 sets the token counts the agent reports. When the queue runs out, the fake
 answers with HTTP 500 and a message naming `FakeLlm`. Orno retries a 500 a few
-times, then the agent call rejects with an `OrnoError`. Streaming calls are not
-supported.
+times, then the agent call rejects with an `OrnoError`.
+
+`FakeLlm` only serves complete replies. Leave `onDelta` unset in tests
+that use it.
 
 The CLI continues to run standalone pipeline files. Recording and replay of
 those files are available through the CLI.

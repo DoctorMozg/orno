@@ -162,8 +162,8 @@ impl NodeExecutor for AgentExecutor {
             // Only SDK and embedder calls carry a cancel signal; JS script calls never do and
             // stop through SIGINT and per-call timeouts instead.
             cancel: controls.cancel,
-            // Scripts get the finished result; only embedders stream.
-            stream: None,
+            // A caller opts in because streaming uses a different transport path.
+            stream: controls.stream,
             workspace,
         };
 
@@ -243,6 +243,7 @@ mod tests {
     use crate::agent::{Agent, AgentOutput, AgentRequest, AgentRun, CancelSignal, cancel_pair};
     use crate::error::AgentError;
     use crate::events::InMemorySink;
+    use crate::llm::stream::tests::RecordingObserver;
     use crate::llm::{
         DummyTransport, Effort, EffortResolution, OrnoChatMessage, OrnoChatToolCall, Usage,
     };
@@ -261,6 +262,7 @@ mod tests {
         seen_workspace: std::sync::Mutex<Vec<Option<std::path::PathBuf>>>,
         /// Per request: `None` without a cancel signal, else whether it was already cancelled.
         seen_cancel: std::sync::Mutex<Vec<Option<bool>>>,
+        seen_stream: std::sync::Mutex<Vec<bool>>,
     }
 
     impl FakeAgent {
@@ -275,6 +277,7 @@ mod tests {
                 seen_history: std::sync::Mutex::new(None),
                 seen_workspace: std::sync::Mutex::new(Vec::new()),
                 seen_cancel: std::sync::Mutex::new(Vec::new()),
+                seen_stream: std::sync::Mutex::new(Vec::new()),
             })
         }
 
@@ -285,6 +288,7 @@ mod tests {
                 seen_history: std::sync::Mutex::new(None),
                 seen_workspace: std::sync::Mutex::new(Vec::new()),
                 seen_cancel: std::sync::Mutex::new(Vec::new()),
+                seen_stream: std::sync::Mutex::new(Vec::new()),
             })
         }
     }
@@ -303,6 +307,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(req.cancel.as_ref().map(CancelSignal::is_cancelled));
+            self.seen_stream.lock().unwrap().push(req.stream.is_some());
             *self.seen_history.lock().unwrap() = Some(req.history);
             AgentRun {
                 transcript: self.transcript.clone(),
@@ -665,6 +670,7 @@ mod tests {
         let (handle, signal) = cancel_pair();
         node.controls = CallControls {
             cancel: Some(signal),
+            ..CallControls::default()
         };
         // Cancelled up front, so only the caller's own signal can read as cancelled.
         handle.cancel();
@@ -686,6 +692,29 @@ mod tests {
             .expect("adapter must run the agent");
 
         assert_eq!(*fake.seen_cancel.lock().unwrap(), [None]);
+    }
+
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test]
+    async fn only_calls_with_stream_controls_reach_the_agent_with_an_observer(
+        #[case] stream: bool,
+    ) {
+        let fake = FakeAgent::ok(text_output("hello"));
+        let exec = AgentExecutor::from_agent(fake.clone());
+        let NodeRequest::Agent(mut node) = agent_node_request() else {
+            unreachable!("agent_node_request builds an agent request");
+        };
+        if stream {
+            node.controls.stream = Some(Arc::new(RecordingObserver::default()));
+        }
+
+        exec.execute("run_test", "n", NodeRequest::Agent(node))
+            .await
+            .expect("adapter must run the agent");
+
+        assert_eq!(*fake.seen_stream.lock().unwrap(), [stream]);
     }
 
     #[tokio::test]

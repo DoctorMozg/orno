@@ -29,6 +29,7 @@ fn read_past_events(stdout: &mut BufReader<ChildStdout>, events: &mut Vec<Value>
 fn sdk_command() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_orno"));
     cmd.arg("sdk-run")
+        .env_remove("ORNO_TEST_SCRIPTED_STREAM_GATE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
     cmd
@@ -270,7 +271,11 @@ fn ready_announces_the_worker_version_and_protocol() {
     assert_eq!(ready["type"], "ready");
     assert_eq!(ready["version"], env!("CARGO_PKG_VERSION"), "{ready}");
     assert_eq!(ready["protocol"], 1, "{ready}");
-    assert_eq!(ready["capabilities"], json!(["cancel"]), "{ready}");
+    assert_eq!(
+        ready["capabilities"],
+        json!(["cancel", "deltas"]),
+        "{ready}"
+    );
     drop(stdin);
     child.wait().expect("wait for Orno");
 }
@@ -449,6 +454,902 @@ fn require_test_transport() {
 #[cfg(feature = "test-transport")]
 fn require_test_transport() {}
 
+fn stream_plan() -> Value {
+    json!({
+        "budget": {"max_agent_calls": 1, "timeout_secs": 10},
+        "agents": {"helper": {
+            "model": "m", "provider": "openai", "allowed_tools": [],
+            "policy": {"max_iterations": 1, "max_total_tokens": 100_000,
+                "max_tool_calls": 1, "max_subagent_depth": 0,
+                "allow_mutations": false, "allow_network": false,
+                "max_parse_retries": 0}
+        }}
+    })
+}
+
+/// A worker on the scripted transport whose model gives `response` to agent `helper`.
+struct StreamWorker {
+    child: Child,
+    stdin: ChildStdin,
+    frames: Frames,
+}
+
+impl StreamWorker {
+    /// With `gate`, the scripted model connects there before its first delta and waits for one byte.
+    fn start(
+        dir: &std::path::Path,
+        plan: &Value,
+        response: &Value,
+        secrets: &Value,
+        gate: Option<&str>,
+    ) -> Self {
+        Self::spawn(
+            Self::command(dir, response, gate),
+            &start_frame(plan, secrets),
+            Frames::read,
+        )
+    }
+
+    fn command(dir: &std::path::Path, response: &Value, gate: Option<&str>) -> Command {
+        require_test_transport();
+        let tape = dir.join("responses.json");
+        std::fs::write(&tape, json!([response]).to_string()).expect("write scripted reply");
+        let mut cmd = sdk_command();
+        cmd.current_dir(dir)
+            .env_remove("OPENAI_API_KEY")
+            .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
+            .env("ORNO_TEST_SCRIPTED_TAPE", &tape);
+        if let Some(gate) = gate {
+            cmd.env("ORNO_TEST_SCRIPTED_STREAM_GATE", gate);
+        }
+        cmd
+    }
+
+    fn spawn(
+        mut cmd: Command,
+        start: &Value,
+        read_frames: impl FnOnce(BufReader<ChildStdout>) -> Frames,
+    ) -> Self {
+        let mut child = cmd.spawn().expect("launch Orno");
+        let mut stdin = child.stdin.take().expect("SDK stdin");
+        let frames = read_frames(BufReader::new(child.stdout.take().expect("SDK stdout")));
+        let next = || {
+            frames
+                .next_until(Instant::now() + FRAME_WAIT)
+                .expect("SDK handshake frame")
+        };
+        assert_eq!(next()["type"], "ready");
+        send(&mut stdin, start);
+        assert_eq!(next()["type"], "started");
+        Self {
+            child,
+            stdin,
+            frames,
+        }
+    }
+
+    fn call_helper(&mut self, stream: bool) {
+        let mut call = json!({"type": "call", "id": 41, "kind": "agent", "name": "helper",
+            "payload": {"prompt": "Tell me the answer."}});
+        if stream {
+            call["stream"] = json!(true);
+        }
+        send(&mut self.stdin, &call);
+    }
+
+    fn next(&self) -> Value {
+        self.frames
+            .next_until(Instant::now() + FRAME_WAIT)
+            .expect("SDK frame")
+    }
+
+    /// Appends frames to `timeline` up to and including the first `reply`.
+    fn read_through_reply(&self, timeline: &mut Vec<Value>) {
+        loop {
+            let frame = self.next();
+            let is_reply = frame["type"] == "reply";
+            assert_ne!(frame["type"], "finished", "{frame}");
+            timeline.push(frame);
+            if is_reply {
+                return;
+            }
+        }
+    }
+
+    /// Finishes the run and returns `timeline` with every later frame.
+    fn finish(mut self, mut timeline: Vec<Value>) -> Vec<Value> {
+        send(&mut self.stdin, &json!({"type": "finish"}));
+        let deadline = Instant::now() + FRAME_WAIT;
+        let rest = self
+            .frames
+            .rest(deadline)
+            .unwrap_or_else(|err| stop_worker(&mut self.child, err));
+        timeline.extend(rest);
+        drop(self.stdin);
+        assert!(
+            wait_for_worker(&mut self.child, deadline).success(),
+            "{timeline:?}"
+        );
+        timeline
+    }
+}
+
+fn sdk_stream_call(plan: &Value, response: &Value, secrets: &Value, stream: bool) -> Vec<Value> {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let mut worker = StreamWorker::start(dir.path(), plan, response, secrets, None);
+    worker.call_helper(stream);
+    let mut timeline = Vec::new();
+    worker.read_through_reply(&mut timeline);
+    worker.finish(timeline)
+}
+
+fn sdk_stream_text(timeline: &[Value]) -> (String, &str) {
+    let reply_idx = timeline
+        .iter()
+        .position(|frame| frame["type"] == "reply")
+        .unwrap();
+    let reply = &timeline[reply_idx];
+    assert_eq!(reply["id"], 41, "{reply}");
+    assert_eq!(reply["ok"], true, "{reply}");
+    let mut joined = String::new();
+    for (idx, frame) in timeline
+        .iter()
+        .enumerate()
+        .filter(|(_, frame)| frame["type"] == "delta")
+    {
+        assert!(idx < reply_idx, "delta came after reply: {frame}");
+        assert_eq!(frame["id"], 41, "{frame}");
+        assert_eq!(frame["node_id"], "helper#1", "{frame}");
+        assert_eq!(frame["kind"], "text", "{frame}");
+        let text = frame["text"].as_str().expect("delta text");
+        assert!(!text.is_empty(), "{frame}");
+        joined.push_str(text);
+    }
+    (joined, reply["value"]["text"].as_str().expect("reply text"))
+}
+
+#[test]
+fn sdk_stream_plain_text_is_opt_in() {
+    let response = json!({"content": "A plain reply", "finish_reason": "stop"});
+    for (stream, expected) in [(true, "A plain reply"), (false, "")] {
+        let timeline = sdk_stream_call(&stream_plan(), &response, &json!({}), stream);
+        let (deltas, reply) = sdk_stream_text(&timeline);
+        assert_eq!(deltas, expected);
+        assert_eq!(reply, "A plain reply");
+    }
+}
+
+#[test]
+fn sdk_stream_does_not_open_a_gate_for_a_nonstreaming_call() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let response = json!({"content": "No stream", "finish_reason": "stop"});
+    let mut worker = StreamWorker::start(
+        dir.path(),
+        &stream_plan(),
+        &response,
+        &json!({}),
+        Some("invalid-test-address"),
+    );
+    worker.call_helper(false);
+    let mut timeline = Vec::new();
+    worker.read_through_reply(&mut timeline);
+    let timeline = worker.finish(timeline);
+    let (deltas, reply) = sdk_stream_text(&timeline);
+    assert!(deltas.is_empty());
+    assert_eq!(reply, "No stream");
+}
+
+#[test]
+fn sdk_stream_structured_output_only_streams_the_model_text() {
+    let mut plan = stream_plan();
+    plan["agents"]["helper"]["output_schema"] = json!({"type": "object",
+        "properties": {"answer": {"type": "string"}}, "required": ["answer"]});
+    let response = json!({"content": "Here it is", "finish_reason": "tool_calls", "tool_calls": [
+        {"call_id": "respond", "fn_name": "Respond", "fn_arguments": {"answer": "done"}}
+    ]});
+    let timeline = sdk_stream_call(&plan, &response, &json!({}), true);
+    let (deltas, reply) = sdk_stream_text(&timeline);
+    assert_eq!(deltas, "Here it is");
+    assert_eq!(reply, r#"{"answer":"done"}"#);
+}
+
+#[test]
+fn sdk_stream_structured_reply_preserves_resolved_pii_policy() {
+    let response = json!({"content": "Here it is", "finish_reason": "tool_calls", "tool_calls": [
+        {"call_id": "respond", "fn_name": "Respond", "fn_arguments": {"answer": "fixturetail"}}
+    ]});
+    let answer = json!({"answer": "fixturetail"});
+    let field = json!({"fields": [{"id": "mask-text", "pointer": "/text", "action": "redact"}]});
+    let recognizer = json!({"recognizers": [{"id": "mask-serialized-answer", "kind": "regex",
+        "pattern": r#""answer":"fixturetail""#, "action": "redact"}]});
+    let answer_field = json!({"fields": [
+        {"id": "mask-answer", "pointer": "/json/answer", "action": "redact"}
+    ]});
+    for (default, override_, pii_active, expected) in [
+        (field.clone(), Some(json!(false)), false, Some(answer)),
+        (
+            answer_field,
+            None,
+            true,
+            Some(json!({"answer": "[REDACTED:FIELD]"})),
+        ),
+        (field, None, true, None),
+        (json!(false), Some(recognizer), true, None),
+    ] {
+        let mut plan = stream_plan();
+        plan["agents"]["helper"]["output_schema"] = json!({"type": "object",
+            "properties": {"answer": {"type": "string"}}, "required": ["answer"]});
+        plan["middleware"] = json!({"pii": default});
+        if let Some(pii) = override_ {
+            plan["agents"]["helper"]["middleware"] = json!({"pii": pii});
+        }
+        for stream in [false, true] {
+            let timeline = sdk_stream_call(&plan, &response, &json!({}), stream);
+            let (reply_at, reply) = only_sdk_frame(&timeline, "reply", false);
+            assert_eq!(reply["id"], 41);
+            assert_eq!(reply["ok"], expected.is_some());
+            if let Some(answer) = &expected {
+                assert_eq!(&reply["value"]["json"], answer);
+                assert_eq!(reply["value"]["text"], answer.to_string());
+            } else {
+                assert_eq!(reply["value"]["kind"], "privacy_blocked");
+                assert!(reply["value"].get("text").is_none());
+            }
+            if !stream || pii_active {
+                assert!(timeline.iter().all(|frame| frame["type"] != "delta"));
+            } else {
+                assert_eq!(sdk_stream_text(&timeline).0, response["content"]);
+            }
+            assert_sdk_settlement(&timeline, Some(reply_at), expected.is_some());
+        }
+    }
+}
+
+fn only_sdk_frame<'a>(timeline: &'a [Value], kind: &str, event: bool) -> (usize, &'a Value) {
+    let mut matching = timeline
+        .iter()
+        .enumerate()
+        .map(|(at, frame)| {
+            (
+                at,
+                if event {
+                    &frame["event"]["event"]
+                } else {
+                    frame
+                },
+            )
+        })
+        .filter(|(_, payload)| payload["type"] == kind);
+    let matched = matching
+        .next()
+        .unwrap_or_else(|| panic!("missing {kind}: {timeline:?}"));
+    assert!(matching.next().is_none(), "duplicate {kind}: {timeline:?}");
+    matched
+}
+
+fn assert_sdk_settlement(timeline: &[Value], reply_at: Option<usize>, node_ok: bool) {
+    let (node_at, node) = only_sdk_frame(timeline, "node_finished", true);
+    let (run_at, run) = only_sdk_frame(timeline, "run_finished", true);
+    let (finished_at, finished) = only_sdk_frame(timeline, "finished", false);
+    assert_eq!(node["node_id"], "helper#1", "{node}");
+    assert_eq!(node["ok"], node_ok, "{node}");
+    if node_ok {
+        assert!(node["failure"].is_null(), "{node}");
+        assert_eq!(run["failed_nodes"], json!([]), "{run}");
+    } else {
+        assert_eq!(
+            node["failure"],
+            json!({"kind": "privacy_blocked"}),
+            "{node}"
+        );
+        assert_eq!(run["failed_nodes"], json!(["helper#1"]), "{run}");
+    }
+    assert_eq!(run["ok"], reply_at.is_some(), "{run}");
+    assert_eq!(finished["ok"], reply_at.is_some(), "{finished}");
+    assert!(node_at < run_at && run_at < finished_at, "{timeline:?}");
+    if let Some(reply_at) = reply_at {
+        assert!(node_at < reply_at && reply_at < run_at, "{timeline:?}");
+    }
+}
+
+#[test]
+fn sdk_stream_command_ignores_a_same_named_agent_schema() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let mut plan = stream_plan();
+    plan["agents"]["helper"]["output_schema"] = json!({"type": "object"});
+    plan["commands"] = json!({"helper": {"argv": ["printf", "fixturetail"]}});
+    let response = json!({"content": "", "finish_reason": "stop"});
+    let mut worker = StreamWorker::start(dir.path(), &plan, &response, &json!({}), None);
+    send(
+        &mut worker.stdin,
+        &json!({"type": "call", "id": 41, "kind": "cmd", "name": "helper", "payload": {}}),
+    );
+    let mut timeline = Vec::new();
+    worker.read_through_reply(&mut timeline);
+    let timeline = worker.finish(timeline);
+    let reply = timeline
+        .iter()
+        .find(|frame| frame["type"] == "reply")
+        .unwrap();
+    assert_eq!(reply["id"], 41);
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["value"]["stdout"], "fixturetail");
+}
+
+#[test]
+fn sdk_stream_redacts_overlapping_secrets_across_frames() {
+    let response = json!({"content": "before abc-XYZ-def after", "finish_reason": "stop"});
+    let secrets = json!({"FIRST": "abc-XYZ", "SECOND": "XYZ-def"});
+    let timeline = sdk_stream_call(&stream_plan(), &response, &secrets, true);
+    let (deltas, reply) = sdk_stream_text(&timeline);
+    assert_eq!(deltas, "before *** after");
+    assert_eq!(deltas, reply);
+    for frame in &timeline {
+        let text = frame.to_string();
+        for fragment in ["abc-", "XYZ", "-def"] {
+            assert!(!text.contains(fragment), "{frame}");
+        }
+    }
+}
+
+#[test]
+fn sdk_stream_is_disabled_under_pii_middleware() {
+    let mut plan = stream_plan();
+    plan["middleware"] = json!({"pii": {"recognizers": [
+        {"id": "email", "kind": "email", "action": "redact"}
+    ]}});
+    let response = json!({"content": "A plain reply", "finish_reason": "stop"});
+    let timeline = sdk_stream_call(&plan, &response, &json!({}), true);
+    let (deltas, reply) = sdk_stream_text(&timeline);
+    assert!(deltas.is_empty());
+    assert_eq!(reply, "A plain reply");
+}
+
+#[test]
+fn sdk_stream_rejects_command_calls() {
+    let mut child = sdk();
+    let mut stdin = child.stdin.take().expect("SDK stdin");
+    let frames = Frames::read(BufReader::new(child.stdout.take().expect("SDK stdout")));
+    let mut events = Vec::new();
+    let mut next = || {
+        frames
+            .next_past_events_until(&mut events, Instant::now() + FRAME_WAIT)
+            .unwrap_or_else(|err| {
+                stop_worker(&mut child, format_args!("waiting for SDK frame: {err}"))
+            })
+    };
+    assert_eq!(next()["type"], "ready");
+    let mut plan = small_budget();
+    plan["commands"] = json!({"measure": {"argv": ["echo"]}});
+    send(&mut stdin, &start_frame(&plan, &json!({})));
+    assert_eq!(next()["type"], "started");
+    send(
+        &mut stdin,
+        &json!({"type": "call", "id": 1, "kind": "cmd", "name": "measure",
+        "stream": true, "payload": {"args": []}}),
+    );
+    let frame = next();
+    assert_eq!(frame["type"], "finished", "{frame}");
+    assert_eq!(frame["ok"], false, "{frame}");
+    assert!(
+        frame["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("only agent calls stream")),
+        "{frame}"
+    );
+    drop(stdin);
+    assert!(!child.wait().expect("wait for Orno").success());
+}
+
+#[test]
+fn sdk_stream_redacts_a_secret_the_marker_would_complete() {
+    let response = json!({"content": "x placeholderfake-token-suffix y", "finish_reason": "stop"});
+    let secrets = json!({"FIRST": "placeholder", "SECOND": "***fake-token-suffix"});
+    let timeline = sdk_stream_call(&stream_plan(), &response, &secrets, true);
+    let (deltas, reply) = sdk_stream_text(&timeline);
+    assert_eq!(deltas, reply);
+    assert!(
+        deltas.starts_with("x ") && deltas.ends_with(" y"),
+        "{deltas:?}"
+    );
+    assert!(!deltas.contains("***fake-token-suffix"), "{deltas:?}");
+    for frame in &timeline {
+        let text = frame.to_string();
+        assert!(!text.contains("placeholder"), "{frame}");
+        assert!(!text.contains("***fake-token-suffix"), "{frame}");
+    }
+}
+
+#[test]
+fn sdk_stream_and_whole_replies_do_not_form_secrets_in_raw_json() {
+    let secret = r#"***\"suffix"#;
+    let content = format!("before placeholder\"suffix {}after", "safe ".repeat(20));
+    let response = json!({"content": content, "finish_reason": "stop"});
+    let secrets = json!({"RAW": "placeholder", "ESCAPED_EDGE": secret});
+    let leaks = [false, true].map(|stream| {
+        let (raw, lines) = std::sync::mpsc::channel();
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let cmd = StreamWorker::command(dir.path(), &response, None);
+        let mut worker =
+            StreamWorker::spawn(cmd, &start_frame(&stream_plan(), &secrets), |stdout| {
+                Frames::read_with(stdout, move |line| raw.send(line.to_owned()).unwrap())
+            });
+        worker.call_helper(stream);
+        let mut timeline = Vec::new();
+        worker.read_through_reply(&mut timeline);
+        let timeline = worker.finish(timeline);
+        let (deltas, reply) = sdk_stream_text(&timeline);
+        assert!(reply.starts_with("before ") && reply.ends_with("after"));
+        assert_eq!(deltas, if stream { reply } else { "" });
+        let lines: Vec<_> = lines.try_iter().collect();
+        assert_eq!(lines.len(), timeline.len() + 2);
+        lines.iter().any(|line| line.contains(secret))
+    });
+    assert_eq!(leaks, [false, false], "credential in SDK stdout");
+}
+
+#[test]
+fn sdk_stream_and_whole_replies_repair_a_marker_at_a_json_delimiter() {
+    assert_sdk_marker_delimiter_is_safe(&[], true);
+}
+
+macro_rules! sdk_metadata_cases {
+    ($($name:ident: $canary:literal),+ $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                assert_sdk_repairs_wire_only_metadata($canary);
+            }
+        )+
+    };
+}
+
+sdk_metadata_cases! {
+    sdk_stream_repairs_delta_id: r#"41,"kind""#,
+    sdk_stream_repairs_delta_kind: r#":"text","#,
+    sdk_stream_repairs_delta_node_id: r#":"helper#1""#,
+    sdk_stream_repairs_delta_text_key: r#","text":"#,
+    sdk_stream_repairs_delta_type: r#":"delta""#,
+    sdk_stream_repairs_reply_id: r#"41,"ok""#,
+    sdk_stream_repairs_reply_ok: r#"true,"type""#,
+    sdk_stream_repairs_reply_type: r#":"reply""#,
+    sdk_stream_repairs_reply_value_key: r#","value":"#,
+}
+
+fn assert_sdk_repairs_wire_only_metadata(canary: &str) {
+    let response = json!({"content": "A clean reply with enough text.", "finish_reason": "stop"});
+    for stream in [false, true] {
+        let (_dir, mut worker, raw) =
+            capture_metadata_worker(&response, &json!({"CANARY": canary}));
+        worker.call_helper(stream);
+        let mut timeline = Vec::new();
+        worker.read_through_reply(&mut timeline);
+        let timeline = worker.finish(timeline);
+        assert_metadata_wire_safe(&raw, canary, timeline.len());
+        let (deltas, reply) = sdk_stream_text(&timeline);
+        assert_eq!(reply, response["content"]);
+        assert_eq!(deltas, if stream { reply } else { "" });
+    }
+}
+
+#[test]
+fn sdk_stream_withholds_a_delta_with_a_secret_in_its_decoded_type() {
+    let canary = "elta";
+    let response = json!({"content": "A clean reply", "finish_reason": "stop"});
+    for stream in [false, true] {
+        let (_dir, mut worker, raw) =
+            capture_metadata_worker(&response, &json!({"CANARY": canary}));
+        worker.call_helper(stream);
+        let mut timeline = Vec::new();
+        worker.read_through_reply(&mut timeline);
+        let timeline = worker.finish(timeline);
+        assert_metadata_wire_safe(&raw, canary, timeline.len());
+        assert!(timeline.iter().all(|frame| frame["type"] != "delta"));
+        let (reply_at, reply) = only_sdk_frame(&timeline, "reply", false);
+        if stream {
+            assert_eq!(reply["id"], 41);
+            assert_eq!(reply["ok"], false);
+            assert_eq!(reply["value"]["kind"], "privacy_blocked");
+            assert_eq!(reply["value"]["node_id"], "helper#1");
+            assert!(reply["value"].get("text").is_none());
+        } else {
+            let (deltas, reply) = sdk_stream_text(&timeline);
+            assert_eq!(deltas, "");
+            assert_eq!(reply, response["content"]);
+        }
+        assert_sdk_settlement(&timeline, Some(reply_at), !stream);
+    }
+}
+
+#[test]
+fn sdk_stream_and_whole_replies_withhold_a_colliding_integer_id() {
+    let canary = "41";
+    let response = json!({"content": "A clean reply", "finish_reason": "stop"});
+    for stream in [false, true] {
+        let (_dir, mut worker, raw) =
+            capture_metadata_worker(&response, &json!({"CANARY": canary}));
+        worker.call_helper(stream);
+        let deadline = Instant::now() + FRAME_WAIT;
+        let mut timeline = Vec::new();
+        loop {
+            let frame = worker
+                .frames
+                .next_until(deadline)
+                .unwrap_or_else(|err| stop_worker(&mut worker.child, err));
+            let replied = frame["type"] == "reply";
+            let finished = frame["type"] == "finished";
+            timeline.push(frame);
+            if replied {
+                timeline = worker.finish(timeline);
+                break;
+            }
+            if finished {
+                drop(worker.stdin);
+                timeline.extend(
+                    worker
+                        .frames
+                        .rest(deadline)
+                        .unwrap_or_else(|err| stop_worker(&mut worker.child, err)),
+                );
+                assert!(!wait_for_worker(&mut worker.child, deadline).success());
+                break;
+            }
+        }
+        assert_metadata_wire_safe(&raw, canary, timeline.len());
+        assert!(
+            timeline
+                .iter()
+                .all(|frame| !matches!(frame["type"].as_str(), Some("delta" | "reply")))
+        );
+        assert_eq!(timeline.last().unwrap()["ok"], false);
+        assert_sdk_settlement(&timeline, None, false);
+    }
+}
+
+fn capture_metadata_worker(
+    response: &Value,
+    secrets: &Value,
+) -> (
+    tempfile::TempDir,
+    StreamWorker,
+    std::sync::mpsc::Receiver<String>,
+) {
+    let (raw, lines) = std::sync::mpsc::channel();
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let cmd = StreamWorker::command(dir.path(), response, None);
+    let worker = StreamWorker::spawn(cmd, &start_frame(&stream_plan(), secrets), |stdout| {
+        Frames::read_with(stdout, move |line| raw.send(line.to_owned()).unwrap())
+    });
+    (dir, worker, lines)
+}
+
+fn assert_metadata_wire_safe(
+    raw: &std::sync::mpsc::Receiver<String>,
+    canary: &str,
+    timeline_len: usize,
+) {
+    let lines: Vec<_> = raw.try_iter().collect();
+    assert_eq!(lines.len(), timeline_len + 2);
+    for line in lines {
+        let frame: Value = serde_json::from_str(&line).expect("raw SDK frame");
+        if matches!(frame["type"].as_str(), Some("delta" | "reply")) {
+            assert!(
+                !line.contains(canary),
+                "wire metadata canary reached stdout"
+            );
+        }
+    }
+}
+
+#[test]
+fn sdk_stream_and_whole_replies_repair_a_marker_when_the_lowercase_escape_collides() {
+    assert_sdk_marker_delimiter_is_safe(&[r"\u002a"], true);
+}
+
+#[test]
+fn sdk_stream_and_whole_replies_withhold_an_unsafe_marker_encoding() {
+    assert_sdk_marker_delimiter_is_safe(&[r"\u002a", r"\u002A"], false);
+}
+
+fn assert_sdk_marker_delimiter_is_safe(blocked_escapes: &[&str], expect_success: bool) {
+    let edge = "***\"";
+    let prefix = "before ".repeat(8);
+    let response = json!({"content": format!("{prefix}placeholder"), "finish_reason": "stop"});
+    let mut secrets = json!({"RAW": "placeholder", "DELIMITER_EDGE": edge});
+    for (index, escape) in blocked_escapes.iter().enumerate() {
+        secrets[format!("BLOCKED_ESCAPE_{index}")] = json!(escape);
+    }
+    let mut start = start_frame(&stream_plan(), &secrets);
+    // Keep the event excerpt inside the clean prefix to isolate delta and reply framing.
+    start["excerpt_bytes"] = json!(16);
+    for stream in [false, true] {
+        let (raw, lines) = std::sync::mpsc::channel();
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let cmd = StreamWorker::command(dir.path(), &response, None);
+        let mut worker = StreamWorker::spawn(cmd, &start, |stdout| {
+            Frames::read_with(stdout, move |line| raw.send(line.to_owned()).unwrap())
+        });
+        worker.call_helper(stream);
+        let mut timeline = Vec::new();
+        worker.read_through_reply(&mut timeline);
+        let timeline = worker.finish(timeline);
+        let reply = timeline
+            .iter()
+            .find(|frame| frame["type"] == "reply")
+            .unwrap();
+        if expect_success {
+            let (deltas, reply) = sdk_stream_text(&timeline);
+            assert_eq!(reply, format!("{prefix}***"));
+            assert_eq!(deltas, if stream { reply } else { "" });
+        } else {
+            assert_eq!(reply["ok"], false);
+            assert_eq!(reply["value"]["kind"], "privacy_blocked");
+            assert_eq!(reply["value"]["node_id"], "helper#1");
+            assert!(stream || timeline.iter().all(|frame| frame["type"] != "delta"));
+            let joined: String = timeline
+                .iter()
+                .filter(|frame| frame["type"] == "delta")
+                .map(|frame| frame["text"].as_str().expect("delta text"))
+                .collect();
+            assert!(prefix.starts_with(&joined));
+        }
+        let lines: Vec<_> = lines.try_iter().collect();
+        assert_eq!(lines.len(), timeline.len() + 2);
+        assert!(lines.iter().all(|line| !line.contains("placeholder")));
+        let matched_frames: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains(edge))
+            .map(|line| {
+                let frame: Value = serde_json::from_str(line).expect("raw SDK frame");
+                (
+                    frame["type"].clone(),
+                    frame["event"]["event"]["type"].clone(),
+                )
+            })
+            .collect();
+        assert!(matched_frames.is_empty(), "{matched_frames:?}");
+        for &escape in blocked_escapes {
+            assert!(lines.iter().all(|line| !line.contains(escape)));
+        }
+    }
+}
+
+#[test]
+fn sdk_stream_marker_is_stable_in_whole_replies_and_deltas() {
+    let response = json!({"content": "before placeholder after", "finish_reason": "stop"});
+    for stream in [false, true] {
+        for unused in ["unused-value", "unused*value"] {
+            let secrets = json!({"RAW": "placeholder", "UNUSED": unused});
+            let timeline = sdk_stream_call(&stream_plan(), &response, &secrets, stream);
+            let (deltas, reply) = sdk_stream_text(&timeline);
+            assert_eq!(reply, "before *** after");
+            assert_eq!(deltas, if stream { reply } else { "" });
+        }
+    }
+}
+
+#[test]
+fn sdk_stream_suppresses_an_unsafe_marker_and_blocks_the_invalid_structured_reply() {
+    let mut plan = stream_plan();
+    plan["agents"]["helper"]["output_schema"] = json!({"type": "object",
+        "properties": {"answer": {"type": "string", "minLength": 1}}, "required": ["answer"]});
+    let response = json!({"content": "placeholder", "finish_reason": "tool_calls", "tool_calls": [
+        {"call_id": "respond", "fn_name": "Respond", "fn_arguments": {"answer": "placeholder"}}
+    ]});
+    let secrets = json!({"RAW": "placeholder", "MARKER": "***"});
+    let timeline = sdk_stream_call(&plan, &response, &secrets, true);
+    assert!(timeline.iter().all(|frame| frame["type"] != "delta"));
+    let reply = timeline
+        .iter()
+        .find(|frame| frame["type"] == "reply")
+        .unwrap();
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["value"]["kind"], "privacy_blocked");
+    for frame in timeline {
+        let wire = frame.to_string();
+        assert!(!wire.contains("placeholder"));
+        assert!(!wire.contains("***"));
+    }
+}
+
+/// The scripted model connects to the gate before its first delta and holds its
+/// answer until the host writes one byte, so the host can see deltas arrive mid-answer.
+#[test]
+fn sdk_stream_delivers_deltas_before_the_model_finishes() {
+    let content = "Streaming before the gate opens";
+    let response = json!({"content": content, "finish_reason": "stop"});
+    let gate = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the stream gate");
+    gate.set_nonblocking(true).expect("nonblocking gate");
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let mut worker = StreamWorker::start(
+        dir.path(),
+        &stream_plan(),
+        &response,
+        &json!({}),
+        Some(&gate.local_addr().expect("gate address").to_string()),
+    );
+    worker.call_helper(true);
+
+    let mut timeline = Vec::new();
+    loop {
+        let frame = worker.next();
+        assert_ne!(frame["type"], "reply", "replied before any delta: {frame}");
+        assert_ne!(frame["type"], "finished", "{frame}");
+        let is_delta = frame["type"] == "delta";
+        timeline.push(frame);
+        if is_delta {
+            break;
+        }
+    }
+    // The model connected before its first delta, so the connection is already queued.
+    let (mut held, _) = gate
+        .accept()
+        .expect("the model never reached the stream gate");
+    held.set_nonblocking(false).expect("blocking gate stream");
+    held.write_all(b"1").expect("release the stream gate");
+    worker.read_through_reply(&mut timeline);
+    let timeline = worker.finish(timeline);
+
+    let (deltas, reply) = sdk_stream_text(&timeline);
+    assert_eq!(deltas, content);
+    assert_eq!(reply, content);
+}
+
+/// The next frame, also appended to `timeline`.
+fn record_next(
+    frames: &Frames,
+    child: &mut Child,
+    deadline: Instant,
+    timeline: &mut Vec<Value>,
+) -> Value {
+    let frame = frames
+        .next_until(deadline)
+        .unwrap_or_else(|err| stop_worker(child, format_args!("waiting for an SDK frame: {err}")));
+    timeline.push(frame.clone());
+    frame
+}
+
+/// The next `reply` frame, with everything up to it appended to `timeline`.
+fn record_through_reply(
+    frames: &Frames,
+    child: &mut Child,
+    deadline: Instant,
+    timeline: &mut Vec<Value>,
+) -> Value {
+    loop {
+        let frame = record_next(frames, child, deadline, timeline);
+        if frame["type"] == "reply" {
+            return frame;
+        }
+    }
+}
+
+fn record_through_held_callback(
+    frames: &Frames,
+    child: &mut Child,
+    deadline: Instant,
+    timeline: &mut Vec<Value>,
+) -> String {
+    let mut early = String::new();
+    loop {
+        let frame = record_next(frames, child, deadline, timeline);
+        if frame["type"] == "reply" {
+            stop_worker(child, "agent replied before the held callback");
+        }
+        if frame["type"] == "delta" {
+            let Some(text) = frame["text"].as_str() else {
+                stop_worker(child, "early delta had no text");
+            };
+            early.push_str(text);
+        }
+        if frame["type"] == "tool_call" {
+            return early;
+        }
+    }
+}
+
+#[test]
+fn sdk_stream_cancel_keeps_deltas_before_the_active_reply_and_none_for_a_queued_call() {
+    let secret = "hidden-fixture";
+    let prefix = "Looking up ada now. ";
+    let tail = " safe cancellation tail.";
+    let content = format!("{prefix}{secret}{tail}");
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let mut child = scripted_lookup_command(dir.path(), &content)
+        .spawn()
+        .expect("launch Orno");
+    let mut stdin = child.stdin.take().expect("SDK stdin");
+    let frames = Frames::read(BufReader::new(child.stdout.take().expect("SDK stdout")));
+    let mut timeline = Vec::new();
+    let deadline = Instant::now() + FRAME_WAIT;
+    let ready = record_next(&frames, &mut child, deadline, &mut timeline);
+    let mut start = start_frame(&callback_plan(None), &json!({"TEST_TOKEN": secret}));
+    start["max_parallel"] = json!(1);
+    send(&mut stdin, &start);
+    let started = record_next(&frames, &mut child, deadline, &mut timeline);
+    send(
+        &mut stdin,
+        &json!({"type": "call", "id": 1, "kind": "agent", "name": "helper",
+            "stream": true, "payload": {"prompt": "who is ada?"}}),
+    );
+    let early = record_through_held_callback(&frames, &mut child, deadline, &mut timeline);
+    let after_callback = timeline.len();
+
+    let mut queued = queued_agent_frame(2);
+    queued["stream"] = json!(true);
+    send(&mut stdin, &queued);
+    send(&mut stdin, &cancel_frame(2));
+    let queued_reply = record_through_reply(&frames, &mut child, deadline, &mut timeline);
+    let after_queued = timeline.len();
+    send(&mut stdin, &cancel_frame(1));
+    let active_reply = record_through_reply(&frames, &mut child, deadline, &mut timeline);
+    send(&mut stdin, &finish_frame());
+    let deadline = Instant::now() + FRAME_WAIT;
+    let rest = frames
+        .rest(deadline)
+        .unwrap_or_else(|err| stop_worker(&mut child, err));
+    timeline.extend(rest);
+    drop(stdin);
+    assert!(
+        wait_for_worker(&mut child, deadline).success(),
+        "{timeline:?}"
+    );
+
+    assert_eq!(ready["type"], "ready");
+    assert_eq!(started["type"], "started");
+    assert_eq!(early, format!("{prefix}***"));
+    assert_eq!(queued_reply["id"], 2, "{queued_reply}");
+    assert_eq!(queued_reply["value"]["kind"], "cancelled", "{queued_reply}");
+    assert_cancelled_reply(&active_reply);
+    assert_no_delta_during_queued_cancellation(
+        &timeline[after_callback..],
+        after_queued - after_callback,
+    );
+    assert_cancelled_stream(&timeline, &format!("{early}{tail}"), secret);
+}
+
+fn assert_no_delta_during_queued_cancellation(timeline: &[Value], after_queued: usize) {
+    assert!(
+        timeline[..after_queued]
+            .iter()
+            .all(|frame| frame["type"] != "delta")
+    );
+    let after_queued = &timeline[after_queued..];
+    let active_settlement = after_queued
+        .iter()
+        .position(|frame| {
+            let event = &frame["event"]["event"];
+            frame["type"] == "event"
+                && event["type"] == "node_finished"
+                && event["node_id"] == "helper#1"
+                && event["failure"]["kind"] == "cancelled"
+        })
+        .expect("active cancelled settlement");
+    assert!(
+        after_queued[..active_settlement]
+            .iter()
+            .all(|frame| frame["type"] != "delta"),
+        "tail left the worker before the active cancellation settled"
+    );
+}
+
+fn assert_cancelled_stream(timeline: &[Value], expected: &str, secret: &str) {
+    let active_reply_at = timeline
+        .iter()
+        .position(|frame| frame["type"] == "reply" && frame["id"] == 1)
+        .expect("active reply");
+    let mut joined = String::new();
+    for (at, frame) in timeline.iter().enumerate() {
+        if frame["type"] == "delta" {
+            assert_eq!(frame["id"], 1, "only the active call streamed");
+            assert!(at < active_reply_at, "delta after the active reply");
+            joined.push_str(frame["text"].as_str().expect("delta text"));
+        }
+        assert!(!frame.to_string().contains(secret));
+    }
+    assert_eq!(joined, expected);
+}
+
 /// The `output_excerpt` of the one `Read` call an agent makes on a 6.8 KB file.
 fn read_excerpt(excerpt_bytes: Option<u64>) -> String {
     require_test_transport();
@@ -572,16 +1473,13 @@ struct PendingCallback {
     events: Vec<Value>,
 }
 
-fn callback_worker(dir: &std::path::Path) -> Child {
-    callback_command(dir).spawn().expect("launch Orno")
-}
-
-/// The worker command whose scripted `helper` calls `callback.lookup` once, then answers `done`.
-fn callback_command(dir: &std::path::Path) -> Command {
+/// An SDK worker in `dir` whose scripted model makes `helper` say `first_text` while it calls
+/// `callback.lookup` once, then answer `done`.
+fn scripted_lookup_command(dir: &std::path::Path, first_text: &str) -> Command {
     require_test_transport();
     let tape = dir.join("responses.json");
     let replies = json!([
-        {"content": "", "finish_reason": "tool_calls", "tool_calls": [
+        {"content": first_text, "finish_reason": "tool_calls", "tool_calls": [
             {"call_id": "c1", "fn_name": "callback_lookup", "fn_arguments": {"q": "ada"}}
         ]},
         {"content": "done", "finish_reason": "stop"}
@@ -592,6 +1490,14 @@ fn callback_command(dir: &std::path::Path) -> Command {
         .env("ORNO_TEST_LLM_TRANSPORT", "scripted")
         .env("ORNO_TEST_SCRIPTED_TAPE", &tape);
     cmd
+}
+
+fn callback_worker(dir: &std::path::Path) -> Child {
+    callback_command(dir).spawn().expect("launch Orno")
+}
+
+fn callback_command(dir: &std::path::Path) -> Command {
+    scripted_lookup_command(dir, "")
 }
 
 fn start_pending_callback(
@@ -806,12 +1712,36 @@ struct ReplyPause {
 
 impl Frames {
     fn read(stdout: BufReader<ChildStdout>) -> Self {
-        Self::read_with_pause(stdout, None)
+        Self::read_frames(stdout, None, |_| {})
     }
 
-    fn read_with_pause(
+    fn next_until(&self, deadline: Instant) -> Result<Value, std::sync::mpsc::RecvTimeoutError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+        }
+        match self.0.recv_timeout(left)? {
+            Ok(Some(frame)) => Ok(frame),
+            Ok(None) => Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+            Err(error) => panic!("SDK stdout reader failed: {error}"),
+        }
+    }
+
+    fn read_with(
+        stdout: BufReader<ChildStdout>,
+        inspect: impl FnMut(&str) + Send + 'static,
+    ) -> Self {
+        Self::read_frames(stdout, None, inspect)
+    }
+
+    fn read_with_pause(stdout: impl BufRead + Send + 'static, pause: Option<ReplyPause>) -> Self {
+        Self::read_frames(stdout, pause, |_| {})
+    }
+
+    fn read_frames(
         mut stdout: impl BufRead + Send + 'static,
         mut pause: Option<ReplyPause>,
+        mut inspect: impl FnMut(&str) + Send + 'static,
     ) -> Self {
         let (frames, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -847,6 +1777,11 @@ impl Frames {
                     if !valid_native_frame(&frame) {
                         return Err(format!("invalid SDK frame fields: {frame}"));
                     }
+                    inspect(
+                        std::str::from_utf8(&line)
+                            .map_err(|error| format!("SDK frame is not UTF-8: {error}"))?
+                            .trim_end_matches('\n'),
+                    );
                     if frames.send(Ok(Some(frame))).is_err() {
                         return Ok(None);
                     }
@@ -864,15 +1799,7 @@ impl Frames {
         deadline: Instant,
     ) -> Result<Value, std::sync::mpsc::RecvTimeoutError> {
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(std::sync::mpsc::RecvTimeoutError::Timeout);
-            }
-            let frame = match self.0.recv_timeout(left)? {
-                Ok(Some(frame)) => frame,
-                Ok(None) => return Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
-                Err(error) => panic!("SDK stdout reader failed: {error}"),
-            };
+            let frame = self.next_until(deadline)?;
             if frame["type"] != "event" {
                 return Ok(frame);
             }
@@ -939,6 +1866,12 @@ fn valid_native_frame(frame: &Value) -> bool {
                 && frame["args"].is_object()
                 && frame["agent_node_id"].is_string()
         },
+        Some("delta") => {
+            valid_id()
+                && frame["node_id"].is_string()
+                && frame["kind"] == "text"
+                && frame["text"].is_string()
+        },
         Some("finished") => match frame["ok"].as_bool() {
             Some(true) => true,
             Some(false) => frame["error"].is_string(),
@@ -961,6 +1894,33 @@ fn native_frames_reject_unterminated_suffix() {
 #[test]
 fn native_frames_reject_protocol_invalid_suffix() {
     assert_native_frames_reject_suffix(b"{\"type\":\"tool_call\"}\n");
+}
+
+#[test]
+fn native_frames_reject_invalid_delta_fields() {
+    let delta =
+        json!({"type": "delta", "id": 1, "node_id": "helper#1", "kind": "text", "text": ""});
+    for field in ["id", "node_id", "kind", "text"] {
+        let mut malformed = delta.clone();
+        malformed
+            .as_object_mut()
+            .expect("delta object")
+            .remove(field);
+        let line = format!("{malformed}\n");
+        assert_native_frames_reject_suffix(line.as_bytes());
+    }
+    for (field, invalid) in [
+        ("id", json!(0)),
+        ("id", json!(1_u64 << 53)),
+        ("node_id", json!(false)),
+        ("kind", json!("image")),
+        ("text", json!(42)),
+    ] {
+        let mut malformed = delta.clone();
+        malformed[field] = invalid;
+        let line = format!("{malformed}\n");
+        assert_native_frames_reject_suffix(line.as_bytes());
+    }
 }
 
 fn assert_native_frames_reject_suffix(suffix: &[u8]) {
@@ -1590,6 +2550,407 @@ fn finish_with_a_held_call_never_cancelled_tears_it_down_without_the_grace_wait(
         "only cancelled calls get the 2 s settle grace: {:?}",
         ended.elapsed
     );
+}
+
+/// The worker's exit status, or `None` after killing it once `limit` passed.
+fn exit_within(child: &mut Child, limit: Duration) -> Option<std::process::ExitStatus> {
+    exit_within_while(child, limit, || {})
+}
+
+fn exit_within_while(
+    child: &mut Child,
+    limit: Duration,
+    mut while_running: impl FnMut(),
+) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().expect("try waiting for Orno") {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            child.kill().expect("stop the hung worker");
+            child.wait().expect("reap Orno");
+            return None;
+        }
+        while_running();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// Most stdout-writer tests below are unix-only: they rely on EPIPE from a closed pipe, `sh` and `kill`.
+
+/// The worker's stderr, read on a thread so a chatty worker never blocks on a full pipe.
+#[cfg(unix)]
+struct StderrReader(std::sync::mpsc::Receiver<String>);
+
+#[cfg(unix)]
+impl StderrReader {
+    fn start(child: &mut Child) -> Self {
+        let mut stderr = child.stderr.take().expect("SDK stderr");
+        let (done, text) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            if let Err(error) = stderr.read_to_string(&mut text) {
+                text = format!("{text}<reading stderr failed: {error}>");
+            }
+            // The test may have stopped waiting; nobody is left to tell.
+            drop(done.send(text));
+        });
+        Self(text)
+    }
+
+    /// Everything written to stderr; bounded, since a grandchild of a killed worker may still hold the pipe.
+    fn text(self) -> String {
+        self.0
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| "<stderr still open 5 s after the worker exited>".to_string())
+    }
+}
+
+#[cfg(unix)]
+const BROKEN_STDOUT: &str = "event stream write failed (downstream closed?)";
+
+/// The next frame, failing the test after `FRAME_WAIT`; hands `stdout` back so the test can close it.
+#[cfg(unix)]
+fn read_message_within(stdout: BufReader<ChildStdout>) -> (Value, BufReader<ChildStdout>) {
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut stdout = stdout;
+        let message = read_message(&mut stdout);
+        drop(done.send((message, stdout)));
+    });
+    result
+        .recv_timeout(FRAME_WAIT)
+        .expect("the worker went silent or closed stdout")
+}
+
+/// A worker past `started`, its stderr collected on a thread.
+#[cfg(unix)]
+struct StartedWorker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    stderr: StderrReader,
+    start_sent_at: Instant,
+}
+
+#[cfg(unix)]
+impl StartedWorker {
+    /// Spawns `cmd` with stderr piped, reads `ready`, sends `start` on `plan` and reads `started`.
+    fn start(mut cmd: Command, plan: &Value) -> Self {
+        let mut child = cmd.stderr(Stdio::piped()).spawn().expect("launch Orno");
+        let stderr = StderrReader::start(&mut child);
+        let mut stdin = child.stdin.take().expect("SDK stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
+        let (ready, stdout) = read_message_within(stdout);
+        assert_eq!(ready["type"], "ready", "{ready}");
+        let start_sent_at = Instant::now();
+        send(&mut stdin, &start_frame(plan, &json!({})));
+        let (started, stdout) = read_message_within(stdout);
+        assert_eq!(started["type"], "started", "{started}");
+        Self {
+            child,
+            stdin,
+            stdout,
+            stderr,
+            start_sent_at,
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_host_that_stops_reading_stdout_cannot_keep_the_worker_past_its_deadline() {
+    let plan = json!({
+        "budget": {"max_agent_calls": 1, "timeout_secs": 3},
+        "commands": {"spew": {"argv": ["sh", "-c", "head -c 200000 /dev/zero | tr '\\0' x"]}}
+    });
+    let mut cmd = sdk_command();
+    cmd.env("RUST_LOG", "warn");
+    let StartedWorker {
+        mut child,
+        mut stdin,
+        stdout,
+        stderr: stderr_reader,
+        start_sent_at,
+    } = StartedWorker::start(cmd, &plan);
+
+    // Ten calls of 200 KB output each, well over the pipe buffer, and nobody reads them.
+    for id in 1..=10 {
+        send(
+            &mut stdin,
+            &json!({"type": "call", "id": id, "kind": "cmd", "name": "spew", "payload": {"args": []}}),
+        );
+    }
+    let status = exit_within(&mut child, Duration::from_secs(30));
+    let elapsed = start_sent_at.elapsed();
+    drop(stdout);
+    drop(stdin);
+    let stderr = stderr_reader.text();
+
+    let status = status.unwrap_or_else(|| {
+        panic!("the worker outlived its 3 s budget plus the drain grace: {stderr}")
+    });
+    assert!(
+        !status.success(),
+        "a run whose output was lost cannot succeed: {stderr}"
+    );
+    assert!(
+        elapsed <= Duration::from_secs(3 + 5 + 5),
+        "the worker took {elapsed:?} to exit after start: {stderr}"
+    );
+    let warnings: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry["level"] == "WARN")
+        .map(|entry| entry["fields"].clone())
+        .collect();
+    assert!(
+        warnings
+            .iter()
+            .any(|fields| fields["message"] == "SDK stdout drain timed out"
+                && fields["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("wall_clock deadline"))),
+        "a stalled stdout drain should warn at the run deadline: {stderr}"
+    );
+    assert!(
+        warnings.iter().any(|fields| fields["message"]
+            == "SDK run failed and its output is incomplete"
+            && fields["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("wall_clock"))),
+        "the incomplete-output warning should retain the wall_clock budget error: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_stdout_during_mcp_startup_ends_the_worker() {
+    use std::net::Shutdown;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let plan = json!({
+        "budget": {"max_agent_calls": 1, "timeout_secs": 60},
+        "agents": {"user": {
+            "model": "m", "provider": "openai", "allowed_tools": ["mcp.slow.*"],
+            "policy": {"max_iterations": 1, "max_total_tokens": 1000, "max_tool_calls": 1,
+                "max_subagent_depth": 0, "allow_mutations": true, "allow_network": true}
+        }},
+        "mcp_servers": {"slow": {
+            "transport": "stdio",
+            "command": ["sleep", "60"],
+            "startup_timeout_secs": 45
+        }}
+    });
+    let (host, worker) = UnixStream::pair().expect("SDK stdout socket pair");
+    host.set_read_timeout(Some(FRAME_WAIT))
+        .expect("ready read timeout");
+    let mut cmd = sdk_command();
+    cmd.stdout(Stdio::from(OwnedFd::from(worker)))
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("launch Orno");
+    drop(cmd);
+    let stderr_reader = StderrReader::start(&mut child);
+    let mut stdin = child.stdin.take().expect("SDK stdin");
+    let mut stdout = BufReader::new(host);
+    let mut line = String::new();
+    let ready = stdout
+        .read_line(&mut line)
+        .ok()
+        .and_then(|_| serde_json::from_str::<Value>(&line).ok());
+    if !ready.as_ref().is_some_and(|frame| frame["type"] == "ready") {
+        exit_within(&mut child, Duration::ZERO);
+        panic!("expected ready, got {line:?}: {}", stderr_reader.text());
+    }
+
+    // Explicit shutdown also closes the read side for any inherited descriptor.
+    stdout
+        .get_ref()
+        .shutdown(Shutdown::Read)
+        .expect("close SDK stdout");
+    send(&mut stdin, &start_frame(&plan, &json!({})));
+    let status = exit_within(&mut child, Duration::from_secs(8));
+    drop(stdin);
+    let stderr = stderr_reader.text();
+
+    let status =
+        status.unwrap_or_else(|| panic!("SDK stdout closure did not interrupt startup: {stderr}"));
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains(BROKEN_STDOUT), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_with_a_held_call_drains_run_finished_and_exits_143() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let HeldCall {
+        mut child,
+        stdin,
+        frames,
+        ..
+    } = HeldCall::new(dir.path());
+
+    let kill = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("invoke kill");
+    assert!(kill.success(), "kill -TERM must succeed");
+    let status = exit_within(&mut child, Duration::from_secs(15));
+    let rest = frames
+        .rest(Instant::now() + FRAME_WAIT)
+        .expect("drain SDK stdout");
+    drop(stdin);
+
+    let status = status.expect("the worker ignored SIGTERM");
+    assert_eq!(status.code(), Some(143), "{status:?}: {rest:?}");
+    let last_event = rest
+        .iter()
+        .rev()
+        .find(|frame| frame["type"] == "event")
+        .unwrap_or_else(|| panic!("no event after SIGTERM: {rest:?}"));
+    let event = &last_event["event"]["event"];
+    assert_eq!(event["type"], "run_finished", "{rest:?}");
+    assert_eq!(event["ok"], false, "{event}");
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_stdout_mid_run_ends_the_worker_well_before_its_budget() {
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let mut plan = callback_plan(None);
+    // Far above the 15 s limit below, so only the broken stdout can end the run in time.
+    plan["budget"]["timeout_secs"] = json!(60);
+    plan["commands"] = json!({"probe": {"argv": ["sh", "-c", ":"]}});
+    let StartedWorker {
+        mut child,
+        mut stdin,
+        stdout,
+        stderr: stderr_reader,
+        ..
+    } = StartedWorker::start(scripted_lookup_command(dir.path(), ""), &plan);
+
+    drop(stdout);
+    let agent = json!({"type": "call", "id": 1, "kind": "agent", "name": "helper",
+        "payload": {"prompt": "who is ada?"}});
+    drop(writeln!(stdin, "{agent}"));
+
+    // Another test spawning a child can briefly keep the pipe open past drop(stdout).
+    let interval = Duration::from_secs(1);
+    let mut next_probe = Instant::now() + interval;
+    let mut id = 2;
+    let status = exit_within_while(&mut child, Duration::from_secs(15), || {
+        let now = Instant::now();
+        if now >= next_probe {
+            let probe = json!({"type": "call", "id": id, "kind": "cmd", "name": "probe",
+                "payload": {"args": []}});
+            drop(writeln!(stdin, "{probe}"));
+            id += 1;
+            next_probe = now + interval;
+        }
+    });
+    drop(stdin);
+    let stderr = stderr_reader.text();
+
+    let status = status.unwrap_or_else(|| {
+        panic!("a closed stdout left the worker waiting on its 60 s budget: {stderr}")
+    });
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains(BROKEN_STDOUT), "{stderr}");
+    assert!(
+        !stderr.contains("wall_clock"),
+        "the budget, not the broken stdout, ended the run: {stderr}"
+    );
+}
+
+// Nothing in the run fails, so only the broken stdout (latched mid-run or at `finished`) can make the exit non-zero.
+#[cfg(unix)]
+#[test]
+fn an_ok_run_whose_final_frames_cannot_be_written_exits_non_zero() {
+    let StartedWorker {
+        mut child,
+        mut stdin,
+        stdout,
+        stderr: stderr_reader,
+        ..
+    } = StartedWorker::start(sdk_command(), &small_budget());
+
+    // Read the last frame sent before finish so an earlier write cannot end the run.
+    let (started, stdout) = read_message_within(stdout);
+    assert_eq!(
+        started["event"]["event"]["type"], "run_started",
+        "{started}"
+    );
+    drop(stdout);
+    // Give other children time to close any read ends inherited while spawning.
+    std::thread::sleep(Duration::from_millis(500));
+    send(&mut stdin, &finish_frame());
+    let status = exit_within(&mut child, Duration::from_secs(15));
+    drop(stdin);
+    let stderr = stderr_reader.text();
+
+    let status = status
+        .unwrap_or_else(|| panic!("the worker hung on `finish` with stdout closed: {stderr}"));
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains(BROKEN_STDOUT), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stdout_closed_before_ready_ends_the_worker_without_start() {
+    let (reader, writer) = std::io::pipe().expect("stdout pipe");
+    drop(reader);
+    let mut cmd = sdk_command();
+    cmd.stdout(Stdio::from(writer)).stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("launch Orno");
+    // Closes the parent's copy of the pipe's write end, which `cmd` still holds.
+    drop(cmd);
+    let stderr_reader = StderrReader::start(&mut child);
+    let stdin = child.stdin.take().expect("SDK stdin");
+
+    let status = exit_within(&mut child, Duration::from_secs(15));
+    drop(stdin);
+    let stderr = stderr_reader.text();
+
+    let status = status
+        .unwrap_or_else(|| panic!("the worker waited for `start` with nowhere to write: {stderr}"));
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains(BROKEN_STDOUT), "{stderr}");
+}
+
+#[test]
+fn a_host_that_reads_everything_gets_finished_last_and_exit_zero() {
+    let mut child = sdk();
+    let mut stdin = child.stdin.take().expect("SDK stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("SDK stdout"));
+    assert_eq!(read_message(&mut stdout)["type"], "ready");
+    send(&mut stdin, &start_frame(&small_budget(), &json!({})));
+    assert_eq!(read_message(&mut stdout)["type"], "started");
+    let frames = Frames::read(stdout);
+
+    send(&mut stdin, &finish_frame());
+    let rest = frames
+        .rest(Instant::now() + FRAME_WAIT)
+        .unwrap_or_else(|err| stop_worker(&mut child, err));
+    let status = exit_within(&mut child, Duration::from_secs(15));
+    drop(stdin);
+
+    let last = rest
+        .last()
+        .unwrap_or_else(|| panic!("nothing after `started`"));
+    assert_eq!(last["type"], "finished", "{rest:?}");
+    assert_eq!(last["ok"], true, "{last}");
+    assert!(
+        rest.iter()
+            .any(|frame| frame["type"] == "event"
+                && frame["event"]["event"]["type"] == "run_finished"),
+        "{rest:?}"
+    );
+    let status = status.expect("the worker did not exit after `finished`");
+    assert!(status.success(), "{status:?}");
 }
 
 /// An OpenAI-style provider that holds its first connection until the test releases it.

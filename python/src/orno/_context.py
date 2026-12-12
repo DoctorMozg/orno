@@ -1,14 +1,19 @@
 """Typed call factories for an Orno run."""
 
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+import inspect
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from types import MappingProxyType
+from functools import partial
+from types import MappingProxyType, MethodType
 from typing import Protocol, TypeVar, Unpack, cast, get_args
 
 from ._protocol import (
     CallMetadata,
     CallRequest,
+    DeltaCallback as DeltaCallback,
+    Dispatch,
     HostKind,
+    StreamDelta as StreamDelta,
     field,
     json_object,
     optional_field,
@@ -43,6 +48,7 @@ class CommandOptions(ExecutionOptions, total=False):
 class AgentOptions(ExecutionOptions, total=False):
     input: OutputValue
     history: Sequence[ChatMessage]
+    on_delta: DeltaCallback
 
 
 class WorktreeOptions(CallMetadata, total=False):
@@ -208,8 +214,27 @@ def _effort(value: JsonValue) -> EffortResolution | None:
     return {"requested": cast(Effort, requested), "resolved": resolved}
 
 
+def _check_on_delta(on_delta: object) -> DeltaCallback:
+    if not callable(on_delta):
+        raise TypeError("on_delta must be callable")
+    target: object = on_delta
+    while isinstance(target, (partial, MethodType)):
+        target = target.func if isinstance(target, partial) else target.__func__
+    # Deltas are delivered inline from the read loop, which cannot await or iterate them.
+    for function in (target, type(target).__call__, type(on_delta).__call__):
+        if inspect.iscoroutinefunction(function):
+            raise TypeError(
+                "on_delta must be a regular function, not a coroutine function"
+            )
+        if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(
+            function
+        ):
+            raise TypeError("on_delta must be a regular function, not a generator")
+    return cast(DeltaCallback, on_delta)
+
+
 class _Calls:
-    def __init__(self, dispatch: Callable[[CallRequest], Awaitable[JsonValue]]) -> None:
+    def __init__(self, dispatch: Dispatch) -> None:
         self._dispatch = dispatch
 
     def command(self, name: str) -> CommandCall:
@@ -242,13 +267,18 @@ class _Calls:
 
     def agent(self, name: str) -> AgentCall:
         async def invoke(prompt: str, **options: Unpack[AgentOptions]) -> AgentResult:
+            on_delta = (
+                _check_on_delta(options["on_delta"]) if "on_delta" in options else None
+            )
             payload = _execution_payload(options)
             payload["prompt"] = prompt
             if "input" in options:
                 payload["input"] = options["input"]
             if "history" in options:
                 payload["history"] = list(options["history"])
-            value = await self._dispatch(_request("agent", name, payload, options))
+            value = await self._dispatch(
+                _request("agent", name, payload, options), on_delta=on_delta
+            )
             result = json_object(value, "agent result")
             usage = json_object(result.get("usage"), "token usage")
             cost = usage.get("cost_usd")
@@ -344,7 +374,7 @@ class _CallTable(Mapping[str, CallT]):
 def create_run_context(
     base: PlanContext,
     plan: PlanSpec,
-    dispatch: Callable[[CallRequest], Awaitable[JsonValue]],
+    dispatch: Dispatch,
 ) -> RunContext:
     calls = _Calls(dispatch)
     git = plan.get("git") is not None

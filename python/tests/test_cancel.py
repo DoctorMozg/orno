@@ -561,6 +561,7 @@ class TerminalBatch:
         self.cancel_replies: list[Reply] = []
         self.wire: list[tuple[str, str | int]] = []
         send_nowait, write, read = _Worker.send_nowait, _Worker.write, _Worker.read
+        enqueue = _Worker.enqueue
 
         async def observe_diagnostics(stderr: asyncio.StreamReader) -> str:
             tail = b""
@@ -581,6 +582,16 @@ class TerminalBatch:
                 self.cancels.append(encode_frame(frame))
             else:
                 send_nowait(worker, frame)
+
+        def record_calls(worker: _Worker, data: bytes) -> None:
+            enqueue(worker, data)
+            for line in data.splitlines():
+                frame = cast(dict[str, JsonValue], json.loads(line))
+                if frame["type"] == "call":
+                    name, call_id = frame["name"], frame["id"]
+                    assert isinstance(name, str) and isinstance(call_id, int)
+                    self.call_ids[name] = call_id
+                    self.sent(name).set()
 
         async def batch_terminal(worker: _Worker, data: bytes) -> None:
             frame = cast(dict[str, JsonValue], json.loads(data))
@@ -607,11 +618,6 @@ class TerminalBatch:
                 await held.drain()
                 return
             await write(worker, data)
-            if frame["type"] == "call":
-                name, call_id = frame["name"], frame["id"]
-                assert isinstance(name, str) and isinstance(call_id, int)
-                self.call_ids[name] = call_id
-                self.sent(name).set()
 
         async def record_order(worker: _Worker) -> EngineFrame | None:
             frame = await read(worker)
@@ -637,6 +643,7 @@ class TerminalBatch:
             return frame
 
         monkeypatch.setattr(_Worker, "send_nowait", hold_cancel)
+        monkeypatch.setattr(_Worker, "enqueue", record_calls)
         monkeypatch.setattr(_Worker, "write", batch_terminal)
         monkeypatch.setattr(_Worker, "read", record_order)
         monkeypatch.setattr(

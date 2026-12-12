@@ -1,11 +1,14 @@
 import { addAbortListener } from "node:events";
+import { isNativeError } from "node:util/types";
 import { compatible, version } from "./binary.js";
-import { createRunContext, type CallControls, type PlanContext, type RunContext } from "./context.js";
+import {
+  createRunContext, type CallControls, type PlanContext, type RunContext, type StreamDelta,
+} from "./context.js";
 import { EngineProcess } from "./process.js";
 import type { RunUsage } from "./events.js";
 import {
-  isRecord, isRunUsage, readFrame, type CallFrame, type EngineFrame, type EventEnvelope, type FailFrame,
-  type JsonValue, type StartFrame, type ToolCallFrame,
+  isRecord, isRunUsage, readFrame, type CallFrame, type DeltaFrame, type EngineFrame, type EventEnvelope,
+  type FailFrame, type JsonValue, type StartFrame, type ToolCallFrame,
 } from "./protocol.js";
 import type { OrnoError as PipelineCallError, PlanSpec, SecretRef } from "./pipeline-types.js";
 
@@ -17,7 +20,7 @@ export type * from "./events.js";
 export type { BudgetKind, Effort, EffortResolution, MergeStatus, ToolDenialCode } from "./pipeline-types.js";
 export { EVENT_TYPES, isEvent } from "./events.js";
 export { isReportedUsage, type EventEnvelope, type JsonValue } from "./protocol.js";
-export type { PlanContext, RunContext, SdkAgentCallOptions } from "./context.js";
+export type { PlanContext, RunContext, SdkAgentCallOptions, StreamDelta } from "./context.js";
 
 export type Plan<P extends PlanSpec = PlanSpec> = (ctx: PlanContext) => P;
 export type RunCallback<P extends PlanSpec, Result> =
@@ -137,6 +140,8 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 interface PendingCall {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
+  onDelta?: (delta: StreamDelta) => void;
+  signal?: RunSignal;
 }
 
 function missingCapability(capability: string, feature: string, workerVersion: string): OrnoError {
@@ -257,6 +262,39 @@ function deliverEvent(options: RunOptions, envelope: EventEnvelope): void {
     process.emitWarning(`onEvent threw for a ${envelope.event.type} event; the run continues: ${reason}`, {
       type: "OrnoWarning", code: "ORNO_ON_EVENT_ERROR",
     });
+  }
+}
+
+function errorCategory(error: unknown): string {
+  // Native branding avoids reading properties or invoking proxy traps on the thrown value.
+  return isNativeError(error) ? "Error" : typeof error;
+}
+
+function warnDeltaError(nodeId: string, diagnostic: string): void {
+  process.emitWarning(`onDelta failed for ${nodeId} (${diagnostic}). The call continues.`, {
+    type: "OrnoWarning", code: "ORNO_ON_DELTA_ERROR",
+  });
+}
+
+function deliverDelta(onDelta: (delta: StreamDelta) => void, frame: DeltaFrame): void {
+  try {
+    const result: unknown = onDelta(Object.freeze({ kind: frame.kind, text: frame.text, nodeId: frame.nodeId }));
+    if (result === null || (typeof result !== "object" && typeof result !== "function")) return;
+    const then: unknown = Reflect.get(result, "then");
+    // Ignore ordinary generator objects returned by synchronous wrappers, like other non-thenables.
+    if (typeof then !== "function") return;
+
+    // Keep native settlement while dropping fulfillment values to avoid recursive then lookups.
+    void Promise.resolve({
+      then(resolve: (value: unknown) => void, reject: (reason: unknown) => void): void {
+        Reflect.apply(then, result, [(): void => resolve(undefined), reject]);
+      },
+    }).catch((error: unknown) => {
+      warnDeltaError(frame.nodeId, errorCategory(error));
+    });
+    warnDeltaError(frame.nodeId, "Error: onDelta returned a promise");
+  } catch (error) {
+    warnDeltaError(frame.nodeId, errorCategory(error));
   }
 }
 
@@ -405,6 +443,10 @@ export async function run<P extends PlanSpec>(
     if (callSignal !== undefined && handshake?.capabilities.includes("cancel") !== true) {
       return Promise.reject(missingCapability("cancel", "per-call cancel", handshake?.version ?? "unknown"));
     }
+    const { onDelta } = controls;
+    if (onDelta !== undefined && handshake?.capabilities.includes("deltas") !== true) {
+      return Promise.reject(missingCapability("deltas", "streamed text deltas", handshake?.version ?? "unknown"));
+    }
     const callId = ++id;
     return new Promise((resolve, reject) => {
       let callSent = false;
@@ -421,6 +463,9 @@ export async function run<P extends PlanSpec>(
       };
       // Serializing the payload can run user code that aborts; the cancel must follow the call frame.
       const onCallAbort = (): void => {
+        // The reply entry stays so the cancelled reply is consumed; only the delta reader retires.
+        const entry = pending.get(callId);
+        if (entry !== undefined) delete entry.onDelta;
         if (callSent) sendCancel();
         else cancelRequested = true;
       };
@@ -434,11 +479,13 @@ export async function run<P extends PlanSpec>(
       pending.set(callId, {
         resolve: (value) => { release(); resolve(value as Reply); },
         reject: (error) => { release(); reject(error); },
+        ...(onDelta === undefined ? {} : { onDelta }),
+        ...(callSignal === undefined ? {} : { signal: callSignal }),
       });
       try {
         if (nativeSignal !== undefined) subscription = addAbortListener(nativeSignal, onCallAbort);
         else callSignal?.addEventListener("abort", onCallAbort, { once: true });
-        engine.send({ ...call, type: "call", id: callId });
+        engine.send({ ...call, type: "call", id: callId, ...(onDelta === undefined ? {} : { stream: true }) });
       } catch (error) {
         pending.delete(callId);
         release();
@@ -553,6 +600,15 @@ export async function run<P extends PlanSpec>(
           if (!started) throw new Error("Orno sent a tool call before the run started");
           void callTool(frame);
           break;
+        case "delta": {
+          const request = pending.get(frame.id);
+          if (request?.onDelta !== undefined) {
+            // A structural signal can report abort before it notifies the listener.
+            if (request.signal?.aborted === true) delete request.onDelta;
+            else deliverDelta(request.onDelta, frame);
+          }
+          break;
+        }
       }
     }
 
