@@ -266,6 +266,33 @@ test("beforeDispatch can abort an agent call before the lookup runs", { skip, ti
   assert.equal(fake.requests.length, 1);
 });
 
+test("a hook abort with unpaired surrogates stays call-local", { skip, timeout: 20_000 }, async (t) => {
+  const fake = await withFake(t);
+  const reason = "blocked \ud800 é 😀 \udcff";
+  const expected = "blocked \\ud800 é 😀 \\udcff";
+  const result = await run(
+    () => callbackPlan(fake.baseUrl),
+    async (ctx) => {
+      await assert.rejects(ctx.agent.helper("Who is ada?"), (error) => {
+        assert.ok(error instanceof OrnoError);
+        assert.equal(error.kind, "executor_error");
+        assert.equal(error.node_id, "helper#1");
+        assert.ok(error.message.endsWith(expected), error.message);
+        return true;
+      });
+      return "caught hook abort";
+    },
+    {
+      cwd: tempDir(t), workerEnv, signal: t.signal,
+      tools: { lookup: () => assert.fail("no callback tool should run") },
+      hooks: { beforeLlmCall() { throw new orno.HookAbort(reason); } },
+    },
+  );
+
+  assert.equal(result.output, "caught hook abort");
+  assert.equal(fake.requests.length, 0);
+});
+
 test("beforeLlmCall gates both root iterations around a callback tool", { skip, timeout: 20_000 }, async (t) => {
   const fake = await withFake(t);
   fake.reply({ toolCalls: [{ name: "callback_lookup", input: { q: "ada" } }] });

@@ -89,6 +89,11 @@ export function hookInvocation(hooks: Readonly<LoopHooks>, frame: HookFrame): Ho
   }
 }
 
+function escapeUnpairedSurrogates(reason: string): string {
+  // Unicode matching treats pairs as single code points; the worker requires valid UTF-8.
+  return reason.replace(/[\ud800-\udfff]/gu, (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 export async function hookAbortReason(invoke: HookInvocation, kind: HookKind): Promise<string | undefined> {
   try {
     await invoke();
@@ -96,7 +101,10 @@ export async function hookAbortReason(invoke: HookInvocation, kind: HookKind): P
   } catch (error) {
     let reason: string;
     try {
-      if (error instanceof HookAbort && typeof error.reason === "string") return error.reason;
+      if (error instanceof HookAbort) {
+        const message = error.reason;
+        if (typeof message === "string") return escapeUnpairedSurrogates(message);
+      }
       reason = isNativeError(error) || error instanceof Error
         ? `${error.name}: ${error.message}` : `${typeof error}: ${String(error)}`;
     } catch {
@@ -104,10 +112,10 @@ export async function hookAbortReason(invoke: HookInvocation, kind: HookKind): P
       reason = "Error: hook threw a value that could not be described";
     }
     try {
-      console.error(`Orno hook ${kind} threw; the agent call is aborted: ${reason}`);
+      console.error(`Orno hook ${kind} threw. The agent call is aborted.`);
     } catch {
       // Logging must not prevent the abort reply.
     }
-    return reason;
+    return escapeUnpairedSurrogates(reason);
   }
 }

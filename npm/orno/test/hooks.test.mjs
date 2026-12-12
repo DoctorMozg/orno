@@ -243,6 +243,24 @@ test("HookAbort sends only the caller's reason and rejects that agent call", tim
   assert.deepEqual(hookReplies(worker.frames()), [{ type: "hook_result", id: 501, abort: "no" }]);
 });
 
+test("a HookAbort getter is read once and cannot turn an abort into allow", timeout, async (t) => {
+  const worker = mockWorker(t);
+  let reasonReads = 0;
+  const abort = new orno.HookAbort("stop");
+  Object.defineProperty(abort, "reason", {
+    get() { return ++reasonReads === 1 ? "stop" : undefined; },
+  });
+
+  const result = await worker.run(async (ctx) => {
+    await assert.rejects(ctx.agent.hooked("Look up Ada"), { kind: "executor_error" });
+    return "continued";
+  }, { hooks: { beforeDispatch() { throw abort; } } });
+
+  assert.equal(result.output, "continued");
+  assert.equal(reasonReads, 1);
+  assert.deepEqual(hookReplies(worker.frames()), [{ type: "hook_result", id: 501, abort: "stop" }]);
+});
+
 for (const [ErrorType, name] of [[Error, "Error"], [RangeError, "RangeError"]]) {
   test(`an unexpected ${name} from a hook is logged and fails the call closed`, timeout, async (t) => {
     const worker = mockWorker(t);
@@ -261,7 +279,7 @@ for (const [ErrorType, name] of [[Error, "Error"], [RangeError, "RangeError"]]) 
       hooks: { async afterResult() { throw new ErrorType("lookup hook failed"); } },
     });
 
-    assert.ok(logged.some((line) => line.includes("lookup hook failed")), logged.join("\n"));
+    assert.deepEqual(logged, ["Orno hook after_result threw. The agent call is aborted."]);
     assert.deepEqual(hookReplies(worker.frames()), [{ type: "hook_result", id: 501, abort: reason }]);
   });
 }
@@ -284,7 +302,7 @@ test("a string thrown from a hook is logged and fails the call closed", timeout,
     hooks: { afterResult() { throw message; } },
   });
 
-  assert.ok(logged.some((line) => line.includes(message)), logged.join("\n"));
+  assert.deepEqual(logged, ["Orno hook after_result threw. The agent call is aborted."]);
   const replies = hookReplies(worker.frames());
   assert.equal(replies.length, 1);
   const [reply] = replies;
