@@ -83,6 +83,7 @@ from ._events import (
     WorktreeCreatedEvent,
     is_event,
 )
+from ._hooks import AssistantTurn, HookAbort, HookContext, LlmCallKind, LoopHooks
 from ._run import (
     CallbackToolFn,
     EventCallback,
@@ -162,6 +163,7 @@ __all__ = [
     "AgentPolicy",
     "AgentResult",
     "AssistantMessage",
+    "AssistantTurn",
     "BashEnv",
     "BudgetKind",
     "BuiltinPiiRecognizer",
@@ -185,9 +187,12 @@ __all__ = [
     "EventType",
     "GitSpec",
     "HistoryCompactedEvent",
+    "HookAbort",
+    "HookContext",
     "ImagePart",
     "JsonValue",
     "KnownEvent",
+    "LlmCallKind",
     "LlmFailure",
     "LlmFailureApiError",
     "LlmFailureAuthFailed",
@@ -200,6 +205,7 @@ __all__ = [
     "LlmRequestFailedEvent",
     "LlmRequestStartedEvent",
     "LlmResponseReceivedEvent",
+    "LoopHooks",
     "McpBasicAuth",
     "McpBearerAuth",
     "McpDefaults",
