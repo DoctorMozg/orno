@@ -127,6 +127,40 @@ impl ScriptRunner {
         inputs: ScriptRunInputs,
         start: impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
     ) -> ScriptRunOutcome {
+        self.run_driver(&mut Driver::new(self, &inputs), &inputs, start)
+            .await
+    }
+
+    /// Drive an external settlement session that owns its interrupt envelope.
+    /// On interrupt, stop the bridge and publish retirements for completed candidates before returning.
+    #[instrument(skip_all, fields(pipeline.run_id = %inputs.run_id))]
+    pub async fn run_with_interrupt<T>(
+        &self,
+        inputs: ScriptRunInputs,
+        start: impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
+        interrupt: impl Future<Output = T>,
+        stop: impl FnOnce(),
+    ) -> Result<ScriptRunOutcome, T> {
+        let mut driver = Driver::new(self, &inputs);
+        let interrupted = tokio::select! {
+            biased;
+            interrupted = interrupt => interrupted,
+            outcome = self.run_driver(&mut driver, &inputs, start) => return Ok(outcome),
+        };
+        driver.settlements.gate.close();
+        driver.tasks.abort_all();
+        driver.queued_cancels.abort_all();
+        stop();
+        driver.drain_settlements().await;
+        Err(interrupted)
+    }
+
+    async fn run_driver(
+        &self,
+        driver: &mut Driver<'_>,
+        inputs: &ScriptRunInputs,
+        start: impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
+    ) -> ScriptRunOutcome {
         self.sink
             .record(Event::RunStarted {
                 run_id: inputs.run_id.clone(),
@@ -134,8 +168,7 @@ impl ScriptRunner {
             })
             .await;
 
-        let mut driver = Driver::new(self, &inputs);
-        let end = driver.drive(start, &inputs).await;
+        let end = driver.drive(start, inputs).await;
         driver.cancel_in_flight(&end.reason()).await;
         if let Some(unused) = driver.replay.as_ref().map(ReplayTape::unused)
             && unused > 0
@@ -154,13 +187,18 @@ impl ScriptRunner {
                     .is_some()
             });
         let usage = run_usage(&driver.budget, defaults.pii.is_some() || metadata_only);
-        let mut outcome = self.outcome_of(end, driver.failed, &defaults, metadata_only);
+        let mut outcome = self.outcome_of(
+            end,
+            std::mem::take(&mut driver.failed),
+            &defaults,
+            metadata_only,
+        );
         outcome.kept_worktrees = self
             .finish_worktrees(
                 &inputs.run_id,
                 outcome.ok,
                 &defaults,
-                driver.refused_worktrees,
+                std::mem::take(&mut driver.refused_worktrees),
             )
             .await;
         tracing::info!(
@@ -171,7 +209,7 @@ impl ScriptRunner {
         );
         self.sink
             .record(Event::RunFinished {
-                run_id: inputs.run_id,
+                run_id: inputs.run_id.clone(),
                 ok: outcome.ok,
                 failed_nodes: outcome.failed_nodes.clone(),
                 output: outcome.output.clone(),
@@ -450,17 +488,17 @@ struct PendingSettlement {
 }
 
 struct Settlements {
-    gate: SettlementGate,
+    gate: Arc<SettlementGate>,
     notices: tokio::sync::mpsc::UnboundedReceiver<SettlementNotice>,
     pending: BTreeMap<u64, PendingSettlement>,
     next_key: u64,
 }
 
 impl Settlements {
-    fn new() -> Self {
+    fn new(budget: Arc<BudgetScope>, deadline: Instant) -> Self {
         let (notices, receiver) = tokio::sync::mpsc::unbounded_channel();
         Self {
-            gate: SettlementGate::new(notices),
+            gate: SettlementGate::new(notices, budget, deadline),
             notices: receiver,
             pending: BTreeMap::new(),
             next_key: 0,
@@ -502,6 +540,7 @@ struct Driver<'a> {
     runner: &'a ScriptRunner,
     env: Arc<CallEnv>,
     budget: Arc<BudgetScope>,
+    deadline_at: Instant,
     run_id: String,
     max_agent_calls: u32,
     max_cmd_calls: Option<u32>,
@@ -549,10 +588,13 @@ impl<'a> Driver<'a> {
         let publications = replay
             .as_mut()
             .map_or_else(VecDeque::new, ReplayTape::take_publications);
+        let deadline_at = inputs.started_at + Duration::from_secs(limits.timeout_secs);
+        let settlements = Settlements::new(Arc::clone(&budget), deadline_at);
         Self {
             runner,
             env,
             budget,
+            deadline_at,
             run_id: inputs.run_id.clone(),
             max_agent_calls: limits.max_agent_calls,
             max_cmd_calls: limits.max_cmd_calls,
@@ -566,7 +608,7 @@ impl<'a> Driver<'a> {
             queued_cancels: JoinSet::new(),
             tasks: JoinSet::new(),
             running: HashMap::new(),
-            settlements: Settlements::new(),
+            settlements,
             failed: Vec::new(),
             refused_worktrees: HashSet::new(),
             replay,
@@ -580,12 +622,11 @@ impl<'a> Driver<'a> {
         start: impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
         inputs: &ScriptRunInputs,
     ) -> End {
-        let deadline_at = inputs.started_at + Duration::from_secs(inputs.spec.budget.timeout_secs);
-        let mut script = match start(run_params(inputs, deadline_at)) {
+        let mut script = match start(run_params(inputs, self.deadline_at)) {
             Ok(script) => script,
             Err(e) => return End::Internal(e.to_string()),
         };
-        let deadline = tokio::time::sleep_until(deadline_at);
+        let deadline = tokio::time::sleep_until(self.deadline_at);
         tokio::pin!(deadline);
 
         loop {
@@ -918,7 +959,9 @@ impl<'a> Driver<'a> {
         call: HostCall,
         output: CallOutput,
     ) -> Option<End> {
-        let output = self.offer_settlement(running, &call, output)?;
+        let Some(output) = self.offer_settlement(running, &call, output) else {
+            return self.budget.over_limit().map(End::Breach);
+        };
         self.retain_refused_worktree(&call, output.failure.as_ref());
         self.finish_node(running, output.failure.as_ref()).await;
         if let Some(budget_kind) = self.budget.over_limit() {
@@ -954,11 +997,10 @@ impl<'a> Driver<'a> {
         call: &HostCall,
         output: CallOutput,
     ) -> Option<CallOutput> {
-        let Some((id, candidates)) = call.settlement().filter(|_| {
-            self.replay.is_none()
-                && self.env.recorder.is_none()
-                && self.budget.over_limit().is_none()
-        }) else {
+        let Some((id, candidates)) = call
+            .settlement()
+            .filter(|_| self.replay.is_none() && self.env.recorder.is_none())
+        else {
             return Some(output);
         };
         let worktree = (call.kind == HostKind::Worktree)
@@ -994,9 +1036,22 @@ impl<'a> Driver<'a> {
     }
 
     async fn account_settlement(&mut self, notice: SettlementNotice) {
-        let Some(pending) = self.settlements.pending.remove(&notice.key) else {
+        let Some(pending) = self.settlements.pending.get(&notice.key) else {
             return;
         };
+        if notice.disposition.is_none() {
+            let mut event = self.node_finished(&pending.running, pending.failure.as_ref());
+            self.env.redactor.with_snapshot(|snapshot| {
+                ExternalSettlement::protect_terminal_fields(&mut event, snapshot);
+            });
+            // Interrupt can take over an event that is waiting for publication capacity.
+            self.runner.sink.record(event).await;
+        }
+        let pending = self
+            .settlements
+            .pending
+            .remove(&notice.key)
+            .expect("accounted settlement");
         let failure = if matches!(
             notice.disposition,
             Some(SettlementDisposition::PrivacyBlocked)
@@ -1010,9 +1065,7 @@ impl<'a> Driver<'a> {
         {
             self.refused_worktrees.insert(worktree);
         }
-        if notice.disposition.is_none() {
-            self.finish_node(&pending.running, failure).await;
-        } else if failure.is_some() {
+        if failure.is_some() {
             self.failed.push(pending.running.node_id);
         }
     }
@@ -1065,16 +1118,7 @@ impl<'a> Driver<'a> {
     /// own outcome.
     async fn cancel_in_flight(&mut self, reason: &str) {
         self.settlements.gate.close();
-        while let Ok(notice) = self.settlements.notices.try_recv() {
-            self.account_settlement(notice).await;
-        }
-        while let Some((&key, _)) = self.settlements.pending.first_key_value() {
-            self.account_settlement(SettlementNotice {
-                key,
-                disposition: None,
-            })
-            .await;
-        }
+        self.drain_settlements().await;
         self.cancel_ordered(reason).await;
         self.tasks.abort_all();
         self.queued_cancels.shutdown().await;
@@ -1095,6 +1139,19 @@ impl<'a> Driver<'a> {
                     .await;
                 },
             }
+        }
+    }
+
+    async fn drain_settlements(&mut self) {
+        while let Ok(notice) = self.settlements.notices.try_recv() {
+            self.account_settlement(notice).await;
+        }
+        while let Some((&key, _)) = self.settlements.pending.first_key_value() {
+            self.account_settlement(SettlementNotice {
+                key,
+                disposition: None,
+            })
+            .await;
         }
     }
 

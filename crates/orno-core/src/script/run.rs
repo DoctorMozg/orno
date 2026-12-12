@@ -13,9 +13,13 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::time::Instant;
 
+use crate::agent::BudgetScope;
 use crate::error::ScriptError;
+use crate::events::redactor::RedactionSnapshot;
 use crate::events::{CallMetadata, Event, NodeFailure};
+use crate::middleware::privacy::Boundary;
 use crate::node::CallControls;
 
 use super::Request;
@@ -121,16 +125,31 @@ pub(crate) struct SettlementNotice {
     pub(crate) disposition: Option<SettlementDisposition>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct SettlementGate(Arc<Mutex<Option<UnboundedSender<SettlementNotice>>>>);
+#[derive(Debug)]
+pub(crate) struct SettlementGate {
+    notices: Mutex<Option<UnboundedSender<SettlementNotice>>>,
+    budget: Arc<BudgetScope>,
+    deadline: Instant,
+}
 
 impl SettlementGate {
-    pub(crate) fn new(notices: UnboundedSender<SettlementNotice>) -> Self {
-        Self(Arc::new(Mutex::new(Some(notices))))
+    pub(crate) fn new(
+        notices: UnboundedSender<SettlementNotice>,
+        budget: Arc<BudgetScope>,
+        deadline: Instant,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            notices: Mutex::new(Some(notices)),
+            budget,
+            deadline,
+        })
     }
 
     pub(crate) fn close(&self) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        self.notices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
     }
 }
 
@@ -139,12 +158,17 @@ impl SettlementGate {
 pub struct ExternalSettlement {
     reply: ExternalReply,
     event: Box<Event>,
-    gate: SettlementGate,
+    gate: Arc<SettlementGate>,
     key: Option<u64>,
 }
 
 impl ExternalSettlement {
-    pub(crate) fn new(reply: ExternalReply, event: Event, gate: SettlementGate, key: u64) -> Self {
+    pub(crate) fn new(
+        reply: ExternalReply,
+        event: Event,
+        gate: Arc<SettlementGate>,
+        key: u64,
+    ) -> Self {
         Self {
             reply,
             event: Box::new(event),
@@ -182,16 +206,26 @@ impl ExternalSettlement {
     }
 
     /// Admit the terminal frames synchronously and report their disposition to the runner.
-    /// Returns `Ok(false)` after retirement. An admission error keeps the no-reply outcome.
+    /// Prepare frames and acquire any publication locks first. Returns `Ok(false)` on retirement or run limit.
     pub fn commit<E>(
         mut self,
         admit: impl FnOnce(&Self) -> Result<SettlementDisposition, E>,
     ) -> Result<bool, E> {
-        let gate = self.gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let gate = self
+            .gate
+            .notices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let Some(notices) = gate.as_ref() else {
             return Ok(false);
         };
+        // The publisher already holds its FIFO lock. Charges take only the root spend lock.
+        let spend = self.gate.budget.lock_spend();
+        if self.gate.budget.over_limit().is_some() || Instant::now() >= self.gate.deadline {
+            return Ok(false);
+        }
         let disposition = admit(&self)?;
+        drop(spend);
         let key = self.key.take().expect("one admission per settlement");
         // The same gate orders notifications with admission and run teardown.
         drop(notices.send(SettlementNotice {
@@ -200,6 +234,56 @@ impl ExternalSettlement {
         }));
         Ok(true)
     }
+
+    /// Apply the current redaction snapshot to terminal diagnostics and presentation metadata.
+    pub fn protect_terminal_fields(event: &mut Event, snapshot: &RedactionSnapshot<'_>) {
+        let Event::NodeFinished {
+            metadata, failure, ..
+        } = event
+        else {
+            return;
+        };
+        let redact = |text: &mut String| {
+            let mut value = Value::String(std::mem::take(text));
+            snapshot.protect_json(&mut value, Boundary::Content);
+            let Value::String(clean) = value else {
+                unreachable!("redacting text preserves its JSON type");
+            };
+            *text = clean;
+        };
+        for text in [&mut metadata.phase, &mut metadata.label]
+            .into_iter()
+            .flatten()
+        {
+            redact(text);
+        }
+        match failure {
+            Some(NodeFailure::ExecutorError { error }) => redact(error),
+            Some(NodeFailure::ToolDenied {
+                tool_name, reason, ..
+            }) => {
+                redact(tool_name);
+                redact(reason);
+            },
+            Some(NodeFailure::ContextOverflow { reason } | NodeFailure::Cancelled { reason }) => {
+                redact(reason);
+            },
+            Some(NodeFailure::OutputSchemaViolation { errors }) => {
+                errors.iter_mut().for_each(redact);
+            },
+            Some(
+                NodeFailure::NodePayloadFailure {
+                    stderr_tail: Some(tail),
+                    ..
+                }
+                | NodeFailure::TimedOut {
+                    stderr_tail: Some(tail),
+                    ..
+                },
+            ) => redact(tail),
+            _ => {},
+        }
+    }
 }
 
 impl Drop for ExternalSettlement {
@@ -207,7 +291,7 @@ impl Drop for ExternalSettlement {
         if let Some(key) = self.key.take()
             && let Some(notices) = self
                 .gate
-                .0
+                .notices
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .as_ref()

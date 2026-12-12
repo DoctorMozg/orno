@@ -5,8 +5,8 @@
 //! is checked, so a grandchild cannot outspend the root. Iterations are
 //! deliberately not shared: each loop keeps its own `max_iterations`.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::events::BudgetKind;
 
@@ -44,6 +44,7 @@ pub struct BudgetScope {
     cache_read_tokens: AtomicU64,
     cache_write_tokens: AtomicU64,
     cost_nanos: AtomicU64,
+    spend: Mutex<()>,
     tool_calls: AtomicU32,
     /// Calls held back for this loop's own final answer.
     reserved_tool_calls: AtomicU32,
@@ -69,6 +70,7 @@ impl BudgetScope {
             cache_read_tokens: AtomicU64::new(0),
             cache_write_tokens: AtomicU64::new(0),
             cost_nanos: AtomicU64::new(0),
+            spend: Mutex::new(()),
             tool_calls: AtomicU32::new(0),
             reserved_tool_calls: AtomicU32::new(0),
             parent,
@@ -122,6 +124,7 @@ impl BudgetScope {
     /// Errors: [`BudgetKind::Cost`] when any scope on the chain is over its limit.
     pub fn charge_cost(&self, usd: f64) -> Result<(), BudgetKind> {
         let delta = usd_to_nanos(usd);
+        let _spend = self.lock_spend();
         let mut over = false;
         for scope in self.chain() {
             let _ = scope
@@ -201,6 +204,7 @@ impl BudgetScope {
     ///
     /// Errors: [`BudgetKind::Tokens`] when any scope on the chain is over its limit.
     pub fn charge_tokens(&self, delta: u64) -> Result<(), BudgetKind> {
+        let _spend = self.lock_spend();
         let mut over = false;
         for scope in self.chain() {
             // Saturating so a huge delta cannot wrap and re-enable a spent budget.
@@ -281,6 +285,12 @@ impl BudgetScope {
 
     fn chain(&self) -> impl Iterator<Item = &BudgetScope> {
         std::iter::successors(Some(self), |s| s.parent.as_deref())
+    }
+
+    pub(crate) fn lock_spend(&self) -> Option<MutexGuard<'_, ()>> {
+        let root = self.chain().last().expect("the chain includes self");
+        (root.max_tokens > 0 || root.max_cost_nanos.is_some())
+            .then(|| root.spend.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
