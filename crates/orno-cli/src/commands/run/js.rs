@@ -420,6 +420,7 @@ async fn run_prepared(
             }
             let mut bridge = JoinSet::new();
             let sdk_sink = sdk_sink.expect("SDK runtime has an event sink");
+            let sdk_hooks = session.hooks.clone();
             let script = session.start_with_sink(&mut bridge, redactor, sdk_sink.clone())?;
             let result = Box::pin(runner.run_with_interrupt(
                 inputs,
@@ -432,6 +433,10 @@ async fn run_prepared(
                     // Queued callbacks must retire even if their writer receipt is blocked.
                     if let Some(callbacks) = &callbacks {
                         callbacks.close();
+                    }
+                    // Seal admission before publishing the interrupt's terminal event.
+                    if let Some(hooks) = &sdk_hooks {
+                        hooks.close();
                     }
                     bridge.abort_all();
                 },
@@ -557,6 +562,7 @@ mod tests {
     use std::sync::mpsc;
     use std::task::Poll;
 
+    use orno_core::agent::loop_agent::{HookContext, LlmCallKind};
     use orno_core::error::ToolError;
     use orno_core::pipeline::BashEnv;
     use orno_core::tool::ToolHandler;
@@ -569,6 +575,7 @@ mod tests {
     use crate::commands::run::sdk::tests::{
         CapturedFrames, drain_captured_frames, invocation, lookup, signal_fixture_session,
     };
+    use crate::commands::run::sdk_hooks::HookKind;
     use crate::commands::run::sdk_out::{Drain, STDOUT_DRAIN_GRACE};
 
     const STEP_BOUND: Duration = Duration::from_secs(5);
@@ -576,6 +583,58 @@ mod tests {
     #[tokio::test]
     async fn sigterm_retires_a_completed_sdk_call_while_the_candidate_is_held() {
         assert_sigterm_with_completed_call(InterruptFixture::CandidateHeld).await;
+    }
+
+    #[tokio::test]
+    async fn sigterm_seals_hook_admission_before_publishing_the_terminal_event() {
+        if !in_sigterm_child().await {
+            return;
+        }
+        let captured = CapturedFrames::default();
+        let out = SdkOut::new(captured.clone(), 4096).expect("start writer");
+        let drain = DrainGuard::new(out.clone());
+        let (callbacks, calls) = CallbackHub::new();
+        let (mut session, _connection, mut held) =
+            signal_fixture_session(out.clone(), callbacks.clone(), calls, true);
+        let hooks = Arc::new(SdkHooks::new(vec![HookKind::BeforeLlmCall], out.clone()));
+        session.hooks = Some(hooks.clone());
+        let (mut prepared, flags) = failed_command_fixture(callbacks);
+        prepared.hooks = Some(hooks.clone());
+        let mut run = Box::pin(run_prepared(
+            ShutdownSignals::install(),
+            Runtime::Sdk(session),
+            prepared,
+            flags,
+        ));
+        let _candidate = timeout(STEP_BOUND, async {
+            tokio::select! {
+                result = &mut run => panic!("run ended before the candidate arrived: {result:?}"),
+                candidate = held.recv() => candidate.expect("completed candidate"),
+            }
+        })
+        .await
+        .expect("command finishes before SIGTERM");
+        let context = HookContext {
+            run_id: "run_test",
+            node_id: "helper#1",
+            agent_name: "helper",
+            depth: 0,
+            iteration: 0,
+        };
+        let mut late_hook = hooks.before_llm_call(&context, LlmCallKind::Turn);
+        send_sigterm();
+        let interrupted = timeout(STEP_BOUND, run)
+            .await
+            .expect("interrupt finishes with the candidate still held");
+        // Poll before yielding to the bridge task's asynchronous teardown.
+        let late_result = poll_fn(|cx| Poll::Ready(late_hook.as_mut().poll(cx))).await;
+        finish_sigterm(drain, interrupted).await;
+        assert!(
+            matches!(late_result, Poll::Ready(Err(_))),
+            "the interrupt must refuse late hook admission: {late_result:?}"
+        );
+        assert_interrupt_frames(&drain_captured_frames(&out, &captured), false);
+        write_child_evidence();
     }
 
     #[tokio::test]
