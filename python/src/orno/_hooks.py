@@ -75,6 +75,14 @@ def _hook_map(hooks: object) -> LoopHooks:
     return cast(LoopHooks, checked)
 
 
+def _exception_reason(error: BaseException) -> str:
+    try:
+        message = str(error)
+    except (Exception, asyncio.CancelledError):
+        message = "exception message unavailable"
+    return f"{type(error).__name__}: {message}"
+
+
 class _HookRunner:
     def __init__(
         self,
@@ -96,7 +104,12 @@ class _HookRunner:
             )
         task = asyncio.create_task(self._answer(frame))
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        task.add_done_callback(self._task_done)
+
+    def _task_done(self, task: asyncio.Task[None]) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            _LOG.warning("Could not complete an SDK hook reply", exc_info=error)
 
     async def _answer(self, frame: Hook) -> None:
         context = frame["context"]
@@ -124,12 +137,13 @@ class _HookRunner:
                 context.node_id,
                 exc_info=True,
             )
-            reason = f"{type(exc).__name__}: {exc}"
+            reason = _exception_reason(exc)
         if self._stopped:
             return
         reply: dict[str, int | str] = {"type": "hook_result", "id": frame["id"]}
         if reason is not None:
-            reply["abort"] = reason
+            # The worker accepts Unicode scalars; preserve lone surrogates as text.
+            reply["abort"] = str.encode(reason, "utf-8", "backslashreplace").decode()
         try:
             await self._send(reply)
         except OrnoError:
@@ -140,5 +154,11 @@ class _HookRunner:
         for task in self._tasks:
             task.cancel()
 
-    async def wait(self) -> None:
-        await asyncio.gather(*self._tasks, return_exceptions=True)
+    async def wait(self, timeout: float) -> None:
+        if not self._tasks:
+            return
+        _, pending = await asyncio.wait(self._tasks, timeout=timeout)
+        if pending:
+            _LOG.warning(
+                "%d SDK hook task(s) did not finish during shutdown", len(pending)
+            )

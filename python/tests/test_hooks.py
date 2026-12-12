@@ -406,6 +406,74 @@ class TestStubHooks:
             assert str(exc) == "x"
             assert traceback is not None
 
+    def test_unformattable_exception_still_sends_an_abort(
+        self, hook_worker: Path
+    ) -> None:
+        class UnformattableError(Exception):
+            def __str__(self) -> str:
+                raise ValueError("formatting failed")
+
+        def refuse(_ctx: HookContext, _kind: LlmCallKind) -> None:
+            raise UnformattableError
+
+        configure(hook_worker, asks=[ask_hook(21, "before_llm_call", llm_call="turn")])
+        result = asyncio.run(
+            orno.run(
+                lambda _: PLAN, ask, hooks={"before_llm_call": refuse}, timeout_secs=1
+            )
+        )
+
+        assert result.output == "done"
+        assert worker_frames(hook_worker)[2] == {
+            "type": "hook_result",
+            "id": 21,
+            "abort": "UnformattableError: exception message unavailable",
+        }
+
+    def test_run_deadline_bounds_hook_cleanup(self, hook_worker: Path) -> None:
+        configure(hook_worker, asks=[ask_hook(21, "before_llm_call", llm_call="turn")])
+
+        async def scenario() -> None:
+            entered = asyncio.Event()
+            cleanup_started = asyncio.Event()
+            release = asyncio.Event()
+            exited = asyncio.Event()
+
+            async def hold(_ctx: HookContext, _kind: LlmCallKind) -> None:
+                entered.set()
+                try:
+                    await asyncio.Future[None]()
+                finally:
+                    cleanup_started.set()
+                    try:
+                        await release.wait()
+                    finally:
+                        exited.set()
+
+            run_task = asyncio.create_task(
+                orno.run(
+                    lambda _: PLAN, ask, hooks={"before_llm_call": hold}, timeout_secs=1
+                )
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), WAIT_SECS)
+                await asyncio.wait_for(cleanup_started.wait(), WAIT_SECS)
+                completed, _ = await asyncio.wait({run_task}, timeout=1)
+                assert run_task in completed, "a stalled hook held up the run deadline"
+                with pytest.raises(OrnoError) as caught:
+                    await run_task
+                assert caught.value.kind == "worker_timeout"
+                assert not exited.is_set()
+            finally:
+                release.set()
+                await asyncio.gather(run_task, return_exceptions=True)
+            await asyncio.wait_for(exited.wait(), WAIT_SECS)
+
+        asyncio.run(scenario())
+        assert not any(
+            frame["type"] == "hook_result" for frame in worker_frames(hook_worker)
+        )
+
     @pytest.mark.parametrize("ready", [{}, {"capabilities": ["cancel", "deltas"]}])
     def test_missing_capability_rejects_before_start(
         self, hook_worker: Path, ready: Frame
@@ -570,7 +638,14 @@ class TestStubHooks:
 
 @pytest.mark.usefixtures("no_provider_key")
 class TestRealWorkerHooks:
-    def test_before_dispatch_abort_prevents_callback_tool(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("reason", "expected"),
+        [("blocked", "blocked"), ("blocked\udcff", r"blocked\udcff")],
+        ids=["plain-reason", "surrogate-reason"],
+    )
+    def test_before_dispatch_abort_prevents_callback_tool(
+        self, tmp_path: Path, reason: str, expected: str
+    ) -> None:
         from orno import HookAbort
 
         async def scenario() -> None:
@@ -583,14 +658,15 @@ class TestRealWorkerHooks:
 
             def block(_ctx: HookContext, turn: AssistantTurn) -> None:
                 seen.extend(turn.calls)
-                raise HookAbort("blocked")
+                raise HookAbort(reason)
 
             async def callback(ctx: RunContext) -> str:
                 with pytest.raises(OrnoError) as caught:
                     await ask(ctx)
                 assert caught.value.kind == "executor_error"
-                assert "hook `before_dispatch` aborted the agent run: blocked" in str(
-                    caught.value
+                assert (
+                    f"hook `before_dispatch` aborted the agent run: {expected}"
+                    in str(caught.value)
                 )
                 return "handled"
 
