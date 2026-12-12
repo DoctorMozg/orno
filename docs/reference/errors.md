@@ -114,9 +114,10 @@ The agent loop raises these. Each variant maps to one of the [five strictness di
 | `Llm`                    | `#[from] LlmError` (tuple variant)                  | The transport returned `LlmError`. Terminates the node.                                                                                                                |
 | `HookAborted`            | `hook: String`, `reason: String`                    | An embedder's `LoopHooks` method returned `HookAbort`. `hook` is `before_llm_call`, `before_dispatch` or `after_result`, and it counts when the hook ran in a subagent at any depth. Reported as `executor_error`, not a typed failure. |
 
-In Python and npm, a hook abort rejects the awaited agent call with `OrnoError` kind
-`executor_error`. The message includes
-``hook `<kind>` aborted the agent run: <reason>``. If the SDK registers hooks
+In Python and npm, a winning hook abort normally rejects the awaited agent call
+with `OrnoError` kind `executor_error`. The worker may redact or shorten
+``hook `<kind>` aborted the agent run: <reason>``, or report `privacy_blocked`
+if settlement privacy rules block the reply. If the SDK registers hooks
 and the worker lacks the `hooks` capability, the run fails before it starts
 with an [SDK `protocol` error](#sdk-protocol).
 

@@ -181,12 +181,14 @@ original deadline.
 
 Pass `hooks=` to let your application decide whether an agent loop can
 continue. For example, add a `before_dispatch` hook to the callback tool
-example above to block `callback.lookup` before it runs. The hook sees the
-model-facing name `callback_lookup`.
+example above to block the lookup before it runs. Match both the model-facing
+name `callback_lookup` and the declared name `callback.lookup`.
 
 ```python
 def block_lookup(_ctx: orno.HookContext, turn: orno.AssistantTurn) -> None:
-    if any(call["fn_name"] == "callback_lookup" for call in turn.calls):
+    if any(
+        call["fn_name"] in {"callback_lookup", "callback.lookup"} for call in turn.calls
+    ):
         raise orno.HookAbort("Lookups are disabled for this run")
 
 
@@ -216,10 +218,10 @@ the agent call. For other exceptions, the SDK sends
 `<ExceptionType>: <message>` as the abort reason, when available. The reply
 to the worker carries the reason, and the warning reports the hook and
 traceback frame locations. A disconnect while the worker is waiting also
-fails the hook closed. An abort reaches the awaited agent call as
-`OrnoError` with kind `executor_error` and a message containing
-``hook `<kind>` aborted the agent run: <reason>``. If that error escapes the
-run callback, the run fails.
+fails the hook closed. A winning abort normally raises `OrnoError` with kind
+`executor_error`. The worker may redact or shorten the message, which starts
+as ``hook `<kind>` aborted the agent run: <reason>``. Settlement privacy rules
+can return `privacy_blocked`. The run fails if the error escapes its callback.
 
 If you register any handlers, the worker's `ready` frame must advertise
 `hooks`. Otherwise `run()` raises `OrnoError` with kind `protocol` before
@@ -230,11 +232,13 @@ abort reason. SDK runs execute live, and replay does not fire hooks.
 
 In `before_dispatch`, the model's `turn.calls[].fn_arguments` and
 `turn.reasoning` reach the hook unredacted. Both skip `pii` filtering and
-secret redaction. The turn text, tool names and IDs, and
-`turn.raw` provider blocks have passed the response privacy check.
-`after_result` receives the protected call and result stored in history and
-the transcript. Store tool data from this hook. Interrupted tool results
-are recorded in the transcript without firing the hook.
+secret redaction. When `pii` is enabled, the response privacy check covers
+the turn text, tool names and IDs, and readable data in `turn.raw` provider
+blocks. Opaque raw fields pass through. `after_result` receives the call and
+result prepared for core history and the transcript. The worker can apply
+further protection when it settles the SDK reply. Follow your application's
+data policy before storing hook inputs. Interrupted tool results are
+recorded in the transcript without firing the hook.
 
 With no separate hook timeout, the worker waits for a hung hook only up to
 the run deadline. The SDK waits for async hook cleanup for at most the

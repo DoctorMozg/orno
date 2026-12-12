@@ -384,8 +384,8 @@ let agent = LoopAgent::new(config).with_hooks(Arc::new(ledger));
 | `after_result`    | After each tool result, with the exact `ToolResult` message history and transcript receive.    | Skips the turn's later calls. |
 
 - `before_dispatch` sees tool arguments and reasoning as the model sent them, without `pii` filtering or secret redaction.
-- The turn's text, tool names and IDs, and provider blocks in `raw` have passed the response privacy check.
-- `after_result` sees the protected call and result that history and the transcript record. Store tool data from this hook. Read the transcript for `INTERRUPTED_TOOL_RESULT` closures, which skip the hook.
+- When `pii` is enabled, the response privacy check covers the turn text, tool names and IDs, and readable data in provider blocks in `raw`. Opaque raw fields pass through.
+- `after_result` sees the call and result prepared for core history and the transcript. Apply your application's data policy before storing hook inputs. Read the transcript for `INTERRUPTED_TOOL_RESULT` closures, which skip the hook.
 
 Hooks have no timeout of their own. An abort that reaches the root call
 returns `AgentError::HookAborted { hook, reason }`, where `hook` is the method
@@ -718,8 +718,11 @@ dispatch hook unredacted. When depth is greater than zero, `node_id`
 The worker reads hook answers and cancels in order. For a pending root hook,
 an answer read before the cancel takes precedence, with the post-allow check
 described above. At every depth, the worker ignores answers read after the
-cancel. A child hook answer or failure event alone does not confirm the
-outcome of the root call. Wait for the call's terminal reply.
+cancel. A child hook answer or failure event alone does not confirm the root
+call's outcome. In npm, await the root call's reply. In Python, cancelling
+the awaiting task raises `asyncio.CancelledError` before the worker settles
+the call. Read the root `node_finished` event through `on_event` if you need
+the worker's outcome.
 
 On SIGTERM the SDK worker stops admitting new hooks before it publishes the
 terminal event. A hook frame already admitted can still arrive. SDK runs

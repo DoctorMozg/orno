@@ -310,15 +310,17 @@ original deadline.
 
 Pass the `hooks` option to let your application decide whether an agent loop
 can continue. For example, add a `beforeDispatch` hook to the callback tool
-example above to block `callback.lookup` before it runs. The hook sees the
-model-facing name `callback_lookup`.
+example above to block the lookup before it runs. Match both the model-facing
+name `callback_lookup` and the declared name `callback.lookup`.
 
 ```ts
 import { HookAbort, run, type LoopHooks } from "@doctormozg/orno";
 
 const hooks: LoopHooks = {
   beforeDispatch(_ctx, turn): void {
-    if (turn.calls.some((call): boolean => call.fn_name === "callback_lookup")) {
+    if (turn.calls.some((call): boolean =>
+      call.fn_name === "callback_lookup" || call.fn_name === "callback.lookup"
+    )) {
       throw new HookAbort("Lookups are disabled for this run");
     }
   },
@@ -346,10 +348,10 @@ the agent call. When a handler throws an unexpected error, the SDK sends
 an error it uses the value's type and text when available. The reason goes
 in the reply to the worker. The SDK logs a fixed `console.error` message
 naming the hook. A disconnect while the worker is waiting also fails
-the hook closed. An abort reaches the awaited agent call as `OrnoError`
-with kind `executor_error` and a message containing
-``hook `<kind>` aborted the agent run: <reason>``. If that error escapes the
-run callback, the run fails.
+the hook closed. A winning abort normally rejects with `OrnoError` kind
+`executor_error`. The worker may redact or shorten the message, which starts
+as ``hook `<kind>` aborted the agent run: <reason>``. Settlement privacy rules
+can return `privacy_blocked`. The run fails if the error escapes its callback.
 
 If you register any handlers, the worker's `ready` frame must advertise
 `hooks`. Otherwise `run()` rejects with `OrnoError` kind `protocol` before
@@ -361,11 +363,13 @@ reason. SDK runs execute live, and replay does not fire hooks.
 
 In `beforeDispatch`, the model's `turn.calls[].fn_arguments` and
 `turn.reasoning` reach the hook unredacted. Both skip `pii` filtering and
-secret redaction. The turn text, tool names and IDs, and
-`turn.raw` provider blocks have passed the response privacy check.
-`afterResult` receives the protected call and result stored in history and
-the transcript. Store tool data from this hook. Interrupted tool results
-are recorded in the transcript without firing the hook.
+secret redaction. When `pii` is enabled, the response privacy check covers
+the turn text, tool names and IDs, and readable data in `turn.raw` provider
+blocks. Opaque raw fields pass through. `afterResult` receives the call and
+result prepared for core history and the transcript. The worker can apply
+further protection when it settles the SDK reply. Follow your application's
+data policy before storing hook inputs. Interrupted tool results are
+recorded in the transcript without firing the hook.
 
 With no separate hook timeout, the worker waits for a hung hook only up to
 the run deadline. Your handler may keep running after the worker stops
@@ -376,8 +380,10 @@ hooks again.
 
 Aborting the agent call's `signal` requests cancellation. When the worker
 observes the cancel, it drops a pending hook. At any depth, it ignores
-answers it reads after the cancel. A cancelled agent call rejects with
-`OrnoError` kind `cancelled`. At the root, an answer the worker reads
+answers it reads after the cancel. When cancellation takes effect, the call
+normally rejects with `OrnoError` kind `cancelled`. See the cancellation
+example above for how privacy rules can yield `privacy_blocked`. At the root,
+an answer the worker reads
 first takes precedence. An abort can end the call with `executor_error`.
 An allow is followed by another cancel check, except for an allowed
 `afterResult` after an already accepted `Respond`. For a subagent, the
