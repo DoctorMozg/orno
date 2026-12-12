@@ -6,9 +6,10 @@ import {
 } from "./context.js";
 import { EngineProcess } from "./process.js";
 import type { RunUsage } from "./events.js";
+import { hookAbortReason, hookInvocation, registerHooks, type HookInvocation, type HookKind, type LoopHooks } from "./hooks.js";
 import {
   isRecord, isRunUsage, readFrame, type CallFrame, type DeltaFrame, type EngineFrame, type EventEnvelope,
-  type FailFrame, type JsonValue, type StartFrame, type ToolCallFrame,
+  type FailFrame, type HookFrame, type JsonValue, type StartFrame, type ToolCallFrame,
 } from "./protocol.js";
 import type { OrnoError as PipelineCallError, PlanSpec, SecretRef } from "./pipeline-types.js";
 
@@ -21,6 +22,7 @@ export type { BudgetKind, Effort, EffortResolution, MergeStatus, ToolDenialCode 
 export { EVENT_TYPES, isEvent } from "./events.js";
 export { isReportedUsage, type EventEnvelope, type JsonValue } from "./protocol.js";
 export type { PlanContext, RunContext, SdkAgentCallOptions, StreamDelta } from "./context.js";
+export { HookAbort, type AssistantTurn, type HookContext, type LlmCallKind, type LoopHooks, type ToolResultMessage } from "./hooks.js";
 
 export type Plan<P extends PlanSpec = PlanSpec> = (ctx: PlanContext) => P;
 export type RunCallback<P extends PlanSpec, Result> =
@@ -68,6 +70,8 @@ export interface RunOptions {
   maxNodeOutputBytes?: number;
   /** One function per entry of the plan's `callback_tools`; the keys must match exactly. */
   tools?: Readonly<Record<string, CallbackToolFn>>;
+  /** A handler allows the agent loop to continue by returning, or aborts it by throwing. */
+  hooks?: LoopHooks;
 }
 
 export interface RunResult<Result> {
@@ -315,7 +319,7 @@ function failFrame(error: unknown): FailFrame {
 }
 
 function startFrame(plan: PlanSpec, env: Readonly<Record<string, string>>, secrets: Readonly<Record<string, string>>,
-  options: RunOptions): StartFrame {
+  options: RunOptions, hooks: readonly HookKind[]): StartFrame {
   // The worker checks the ranges, exactly as for the matching `orno run` flags.
   const { maxParallel, excerptBytes, maxNodeOutputBytes } = options;
   return {
@@ -323,6 +327,7 @@ function startFrame(plan: PlanSpec, env: Readonly<Record<string, string>>, secre
     ...(maxParallel === undefined ? {} : { max_parallel: maxParallel }),
     ...(excerptBytes === undefined ? {} : { excerpt_bytes: excerptBytes }),
     ...(maxNodeOutputBytes === undefined ? {} : { max_node_output_bytes: maxNodeOutputBytes }),
+    ...(hooks.length === 0 ? {} : { hooks }),
   };
 }
 
@@ -385,6 +390,7 @@ export async function run<P extends PlanSpec>(
   }
   const secrets = secretMap(options.secrets);
   const tools = toolMap(options.tools);
+  const hooks = registerHooks(options.hooks);
   checkOnEvent(options.onEvent, options.onEventError);
   const env = Object.freeze({ ...options.env });
   const spawnedAt = performance.now();
@@ -519,6 +525,16 @@ export async function run<P extends PlanSpec>(
     }
   };
 
+  const runHook = async (frame: HookFrame, handler: HookInvocation): Promise<void> => {
+    const abort = await hookAbortReason(handler, frame.hook);
+    if (stopped) return;
+    try {
+      engine.send({ type: "hook_result", id: frame.id, ...(abort === undefined ? {} : { abort }) });
+    } catch {
+      // The run reports a disconnected worker.
+    }
+  };
+
   const invoke = async (context: RunContext<P>): Promise<void> => {
     try {
       const value = await callback(context);
@@ -542,6 +558,9 @@ export async function run<P extends PlanSpec>(
         case "ready": {
           if (handshake !== undefined) throw new Error("Orno sent a repeated ready frame");
           warnOnVersionMismatch(frame.version);
+          if (hooks.kinds.length > 0 && !frame.capabilities.includes("hooks")) {
+            throw missingCapability("hooks", "loop hooks", frame.version);
+          }
           const base = Object.freeze({ env, run: Object.freeze({ id: frame.runId }) });
           const value = plan(base);
           if (!isRecord(value) || typeof value.then === "function") {
@@ -557,7 +576,7 @@ export async function run<P extends PlanSpec>(
             ctx: createRunContext<P>(base, value, dispatch), runId: frame.runId,
             version: frame.version, capabilities: frame.capabilities,
           };
-          engine.send(startFrame(value, env, secrets, options));
+          engine.send(startFrame(value, env, secrets, options, hooks.kinds));
           const runPhase = runDeadline(value, timeoutSecs, elapsedSecs());
           arm(runPhase.ms, () => runTimeout(runPhase, elapsedSecs()));
           break;
@@ -600,6 +619,13 @@ export async function run<P extends PlanSpec>(
           if (!started) throw new Error("Orno sent a tool call before the run started");
           void callTool(frame);
           break;
+        case "hook": {
+          if (!started) throw new OrnoError("Orno sent a hook before the run started", PROTOCOL);
+          const handler = hookInvocation(hooks.handlers, frame);
+          if (handler === undefined) throw new OrnoError(`Orno sent an unregistered hook ${frame.hook}`, PROTOCOL);
+          void runHook(frame, handler);
+          break;
+        }
         case "delta": {
           const request = pending.get(frame.id);
           if (request?.onDelta !== undefined) {

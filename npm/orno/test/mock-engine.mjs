@@ -16,8 +16,11 @@ const runFinished = process.env.ORNO_TEST_RUN_FINISHED ?? "ok";
 // ORNO_TEST_CAPABILITIES is a JSON array or "absent", which simulates a worker older than capabilities.
 const capabilities = process.env.ORNO_TEST_CAPABILITIES === "absent" ? undefined
   : process.env.ORNO_TEST_CAPABILITIES ? JSON.parse(process.env.ORNO_TEST_CAPABILITIES)
-  : ["cancel", "deltas"];
+  : ["cancel", "deltas", "hooks"];
 const frameLog = process.env.ORNO_TEST_FRAME_LOG;
+const injectedHook = process.env.ORNO_TEST_HOOK_FRAME && JSON.parse(process.env.ORNO_TEST_HOOK_FRAME);
+const hookBeforeStarted = process.env.ORNO_TEST_HOOK_BEFORE_STARTED === "1";
+const useOtherHookPayloads = process.env.ORNO_TEST_HOOK_PAYLOADS === "other_without_images";
 
 function sendFailure(error) {
   send({
@@ -118,6 +121,50 @@ function sendCancelled(id, nodeId) {
   });
 }
 
+const toolCall = { call_id: "lookup-7", fn_name: "callback_lookup", fn_arguments: { name: "Ada" } };
+const hookPayloads = {
+  before_llm_call: { llm_call: useOtherHookPayloads ? "other" : "summary" },
+  before_dispatch: {
+    turn: {
+      content: "Looking up Ada",
+      calls: [toolCall],
+      reasoning: [{ type: "signature", signature: "hook-signature-fixture" }],
+      raw: [{ provider: "anthropic", model: "m", data: { type: "server_tool_use", id: "hook-signature-fixture" } }],
+    },
+  },
+  after_result: {
+    call: toolCall,
+    result: {
+      role: "tool_result", call_id: "lookup-7", content: "found Ada",
+      ...(useOtherHookPayloads ? {} : { images: [{ media_type: "image/png", data: "aGVsbG8=" }] }),
+    },
+  },
+};
+const pendingHooks = new Map();
+let hookId = 500;
+let hookedCount = 0;
+
+function sendNextHook(call) {
+  const hook = call.hooks.shift();
+  if (hook === undefined) {
+    send({
+      type: "reply", id: call.id, ok: true,
+      value: {
+        text: "hooked done", state: {}, finish_reason: "stop",
+        usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+      },
+    });
+    return;
+  }
+
+  const id = ++hookId;
+  pendingHooks.set(id, { call, hook });
+  send({
+    type: "hook", id, hook, node_id: call.nodeId, agent_name: "leaf", depth: 2, iteration: 3,
+    ...hookPayloads[hook],
+  });
+}
+
 if (process.argv[2] === "--version") {
   process.stdout.write("orno 2.1.0\n");
   process.exit(0);
@@ -140,6 +187,7 @@ if (process.argv[2] === "--signal-probe") {
 if (process.argv[2] !== "sdk-run") {
   throw new Error("expected sdk-run");
 }
+if (process.env.ORNO_TEST_SPAWN_LOG) writeFileSync(process.env.ORNO_TEST_SPAWN_LOG, String(process.pid));
 
 function packageVersion() {
   try {
@@ -212,6 +260,7 @@ for await (const line of lines) {
         lines.close();
         break;
       }
+      if (hookBeforeStarted) send(injectedHook);
       send({ type: "started" });
       send({
         type: "event",
@@ -258,6 +307,14 @@ for await (const line of lines) {
       if (message.name === "streamer") {
         streamerCount += 1;
         answerStreamer({ ...message, nodeId: `streamer#${streamerCount}` });
+        break;
+      }
+      if (message.name === "hooked") {
+        if (injectedHook && !hookBeforeStarted) send(injectedHook);
+        sendNextHook({
+          id: message.id, nodeId: `hooked#${++hookedCount}`,
+          hooks: injectedHook ? [] : [...(startFrame.hooks ?? [])],
+        });
         break;
       }
       if (message.name === "echo") {
@@ -310,6 +367,24 @@ for await (const line of lines) {
         }
       }
       break;
+    case "hook_result": {
+      const active = pendingHooks.get(message.id);
+      if (!active) break;
+      pendingHooks.delete(message.id);
+      const { call, hook } = active;
+      if (message.abort === undefined) {
+        sendNextHook(call);
+      } else {
+        send({
+          type: "reply", id: call.id, ok: false,
+          value: {
+            kind: "executor_error", node_id: call.nodeId,
+            message: `hook \`${hook}\` aborted the agent run: ${message.abort}`,
+          },
+        });
+      }
+      break;
+    }
     case "finish": {
       if (timeout === 1 || runFinished === "failed") {
         const budgetKind = timeout === 1 ? "wall_clock" : "tokens";
@@ -336,7 +411,9 @@ for await (const line of lines) {
         ok: true,
         output,
       });
-      lines.close();
+      // Keep logging actual input until EOF when an in-flight hook outlives the run.
+      if (pendingHooks.size === 0) lines.close();
+      pendingHooks.clear();
       break;
     }
     case "fail": {
