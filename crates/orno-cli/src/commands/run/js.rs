@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 
+use orno_core::agent::loop_agent::LoopHooks;
 use orno_core::events::sink::GitEventSink;
 use orno_core::events::{EventSink, Redactor, StreamingSink};
 use orno_core::execution::{
@@ -31,6 +32,7 @@ use super::agent::{
 };
 use super::js_tape::{HeaderInputs, open_resume, start_recording};
 use super::sdk;
+use super::sdk_hooks::SdkHooks;
 use super::sdk_out::{DrainGuard, SdkOut};
 use super::transport::build_transport;
 use super::{
@@ -86,6 +88,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         secrets: loaded.secrets,
         redactor,
         callbacks: None,
+        hooks: None,
     };
     run_prepared(
         signals,
@@ -109,7 +112,7 @@ pub async fn run_sdk() -> Result<()> {
 async fn run_sdk_session(out: SdkOut) -> Result<()> {
     let mut signals = ShutdownSignals::install();
     let (callbacks, callback_calls) = CallbackHub::new();
-    let (session, request) = tokio::select! {
+    let (mut session, request) = tokio::select! {
         biased;
         sig = signals.recv() => return Err(crate::commands::Interrupted(sig).into()),
         result = sdk::Session::open(out, Arc::clone(&callbacks), callback_calls) => result?,
@@ -131,6 +134,9 @@ async fn run_sdk_session(out: SdkOut) -> Result<()> {
         .resolve_secrets(&secrets)
         .context("resolving secrets of the SDK pipeline")?;
     let redactor = Arc::new(Redactor::new(&secrets::redaction_values(&spec, &secrets)));
+    session.hooks = (!request.hooks.is_empty())
+        .then(|| Arc::new(SdkHooks::new(request.hooks, session.out.clone())));
+    let hooks = session.hooks.clone().map(|hub| hub as Arc<dyn LoopHooks>);
     let prepared = Prepared {
         plan,
         spec,
@@ -138,6 +144,7 @@ async fn run_sdk_session(out: SdkOut) -> Result<()> {
         secrets,
         redactor,
         callbacks: Some(callbacks),
+        hooks,
     };
     run_prepared(signals, Runtime::Sdk(session), prepared, flags).await
 }
@@ -150,6 +157,7 @@ struct Prepared {
     redactor: Arc<Redactor>,
     /// The SDK session's callback hub; `None` for `orno run`, which refuses callback tools.
     callbacks: Option<Arc<CallbackHub>>,
+    hooks: Option<Arc<dyn LoopHooks>>,
 }
 
 enum Runtime<'a> {
@@ -174,6 +182,7 @@ async fn run_prepared(
         secrets,
         redactor,
         callbacks,
+        hooks,
     } = prepared;
     let (path, vm) = match &runtime {
         Runtime::File { path, vm } => (Some(*path), Some(*vm)),
@@ -353,6 +362,7 @@ async fn run_prepared(
             redactor: Arc::clone(&redactor),
             body_excerpt_max_bytes,
             run_deadline: Some(run_deadline.into_std()),
+            hooks,
         },
         runner_config,
         shell,
@@ -839,6 +849,7 @@ mod tests {
                 secrets: request.secrets,
                 redactor: Arc::new(Redactor::default()),
                 callbacks: Some(hub),
+                hooks: None,
             },
             flags,
         )
