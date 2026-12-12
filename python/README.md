@@ -177,6 +177,83 @@ dispatch. At expiry, the worker skips queued callback frames with zero bytes
 written. A frame already in progress can only continue writing before the
 original deadline.
 
+## Loop hooks
+
+Pass `hooks=` to let your application decide whether an agent loop can
+continue. For example, add a `before_dispatch` hook to the callback tool
+example above to block `callback.lookup` before it runs. The hook sees the
+model-facing name `callback_lookup`.
+
+```python
+def block_lookup(_ctx: orno.HookContext, turn: orno.AssistantTurn) -> None:
+    if any(call["fn_name"] == "callback_lookup" for call in turn.calls):
+        raise orno.HookAbort("Lookups are disabled for this run")
+
+
+result = await orno.run(
+    plan,
+    pipeline,
+    tools={"lookup": lookup},
+    hooks={"before_dispatch": block_lookup},
+)
+```
+
+Every handler takes a frozen `HookContext` and can be synchronous or async.
+Register any of these `LoopHooks` entries.
+
+| Hook | Arguments after the context |
+| --- | --- |
+| `before_llm_call` | `LlmCallKind` (`"turn"`, `"summary"`, or `"other"`) before a model request |
+| `before_dispatch` | `AssistantTurn` before any tool call in the turn runs |
+| `after_result` | `ChatToolCall` and `ToolResultMessage` after a tool result is ready to record |
+
+`node_id` identifies the root call even inside a subagent. For the agent
+running the hook, use `agent_name`, `depth` (0 at the root), and its zero-based
+`iteration`.
+
+Return to allow the loop to continue. Raise `orno.HookAbort(reason)` to stop
+the agent call. For other exceptions, the SDK sends
+`<ExceptionType>: <message>` as the abort reason, when available. The reply
+to the worker carries the reason, and the warning reports the hook and
+traceback frame locations. A disconnect while the worker is waiting also
+fails the hook closed. An abort reaches the awaited agent call as
+`OrnoError` with kind `executor_error` and a message containing
+``hook `<kind>` aborted the agent run: <reason>``. If that error escapes the
+run callback, the run fails.
+
+If you register any handlers, the worker's `ready` frame must advertise
+`hooks`. Otherwise `run()` raises `OrnoError` with kind `protocol` before
+sending `start`. In the `start` frame, the SDK lists just the registered
+hooks and omits the list when it is empty. For each invocation, the worker
+sends a `hook` frame and waits for a matching `hook_result` with an optional
+abort reason. SDK runs execute live, and replay does not fire hooks.
+
+In `before_dispatch`, the model's `turn.calls[].fn_arguments` and
+`turn.reasoning` reach the hook unredacted. Both skip `pii` filtering and
+secret redaction. The turn text, tool names and IDs, and
+`turn.raw` provider blocks have passed the response privacy check.
+`after_result` receives the protected call and result stored in history and
+the transcript. Store tool data from this hook. Interrupted tool results
+are recorded in the transcript without firing the hook.
+
+With no separate hook timeout, the worker waits for a hung hook only up to
+the run deadline. The SDK waits for async hook cleanup for at most the
+time left on its run deadline. A handler may keep running after the
+SDK stops waiting for it. While an async hook is suspended, the SDK can
+still read other replies. Awaiting another call from the same run can wait
+for a scheduler slot that the paused call holds, and a new agent call can
+enter the same hooks again.
+
+Cancelling the asyncio task awaiting an agent call raises
+`asyncio.CancelledError` and requests cancellation from the worker. When
+the worker observes the cancel, it drops a pending hook. At any depth, it
+ignores answers it reads after the cancel. At the root, an answer it reads
+first takes precedence. An abort can end the worker call with
+`executor_error`. An allow is followed by another cancel check, except for
+an allowed `after_result` after an already accepted `Respond`. For a
+subagent, the parent can still cancel until root dispatch receives the
+child's abort. A child failure event alone does not settle the call.
+
 ## Python differences
 
 The SDK follows the JavaScript pipeline API with a few Python idioms:

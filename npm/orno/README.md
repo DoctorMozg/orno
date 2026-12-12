@@ -306,6 +306,84 @@ dispatch. At expiry, the worker skips queued callback frames with zero bytes
 written. A frame already in progress can only continue writing before the
 original deadline.
 
+## Loop hooks
+
+Pass the `hooks` option to let your application decide whether an agent loop
+can continue. For example, add a `beforeDispatch` hook to the callback tool
+example above to block `callback.lookup` before it runs. The hook sees the
+model-facing name `callback_lookup`.
+
+```ts
+import { HookAbort, run, type LoopHooks } from "@doctormozg/orno";
+
+const hooks: LoopHooks = {
+  beforeDispatch(_ctx, turn): void {
+    if (turn.calls.some((call): boolean => call.fn_name === "callback_lookup")) {
+      throw new HookAbort("Lookups are disabled for this run");
+    }
+  },
+};
+
+await run(() => plan, pipeline, { tools: { lookup }, hooks });
+```
+
+Each optional `LoopHooks` handler takes a `HookContext` and can be
+synchronous or async.
+
+| Hook | Arguments after the context |
+| --- | --- |
+| `beforeLlmCall` | `LlmCallKind` (`"turn"`, `"summary"`, or `"other"`) before a model request |
+| `beforeDispatch` | `AssistantTurn` before any tool call in the turn runs |
+| `afterResult` | `ChatToolCall` and `ToolResultMessage` after a tool result is ready to record |
+
+`nodeId` identifies the root call even inside a subagent. For the agent
+running the hook, use `agentName`, `depth` (0 at the root), and its zero-based
+`iteration`.
+
+Return to allow the loop to continue. Throw `new HookAbort(reason)` to stop
+the agent call. When a handler throws an unexpected error, the SDK sends
+`<ErrorName>: <message>` as the abort reason. For a thrown value other than
+an error it uses the value's type and text when available. The reason goes
+in the reply to the worker. The SDK logs a fixed `console.error` message
+naming the hook. A disconnect while the worker is waiting also fails
+the hook closed. An abort reaches the awaited agent call as `OrnoError`
+with kind `executor_error` and a message containing
+``hook `<kind>` aborted the agent run: <reason>``. If that error escapes the
+run callback, the run fails.
+
+If you register any handlers, the worker's `ready` frame must advertise
+`hooks`. Otherwise `run()` rejects with `OrnoError` kind `protocol` before
+sending `start`. In the `start` frame, the SDK lists just the registered hooks
+using the wire names `before_llm_call`, `before_dispatch`, and `after_result`.
+An empty registry omits the list. For each invocation, the worker sends a
+`hook` frame and waits for a matching `hook_result` with an optional abort
+reason. SDK runs execute live, and replay does not fire hooks.
+
+In `beforeDispatch`, the model's `turn.calls[].fn_arguments` and
+`turn.reasoning` reach the hook unredacted. Both skip `pii` filtering and
+secret redaction. The turn text, tool names and IDs, and
+`turn.raw` provider blocks have passed the response privacy check.
+`afterResult` receives the protected call and result stored in history and
+the transcript. Store tool data from this hook. Interrupted tool results
+are recorded in the transcript without firing the hook.
+
+With no separate hook timeout, the worker waits for a hung hook only up to
+the run deadline. Your handler may keep running after the worker stops
+waiting. While an async hook is suspended, the SDK can still read other
+replies. Awaiting another call from the same run can wait for a scheduler
+slot that the paused call holds, and a new agent call can enter the same
+hooks again.
+
+Aborting the agent call's `signal` requests cancellation. When the worker
+observes the cancel, it drops a pending hook. At any depth, it ignores
+answers it reads after the cancel. A cancelled agent call rejects with
+`OrnoError` kind `cancelled`. At the root, an answer the worker reads
+first takes precedence. An abort can end the call with `executor_error`.
+An allow is followed by another cancel check, except for an allowed
+`afterResult` after an already accepted `Respond`. For a subagent, the
+parent can still cancel until root dispatch receives the child's abort.
+A child failure event alone does not settle the call.
+
 ## Middleware
 
 Set `middleware` in `PlanSpec` to configure defaults. An agent inherits any
