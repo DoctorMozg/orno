@@ -1095,10 +1095,11 @@ async fn root_cancel_from_a_tool_skips_after_result() {
 fn gated_parent(
     transport: Arc<RecordingScriptedTransport>,
     hooks: Arc<GatedHooks>,
+    sink: Arc<dyn EventSink>,
 ) -> (Arc<LoopAgent>, AgentRequest) {
     let agent = hooked_subagents(
         transport,
-        Arc::new(InMemorySink::new()),
+        sink,
         hooks,
         vec![("child", child_agent_config())],
         Vec::new(),
@@ -1127,7 +1128,11 @@ fn child_script() -> Arc<RecordingScriptedTransport> {
 async fn child_hook_against_cancel_ends_cancelled(#[case] race: Race) {
     let transport = child_script();
     let (hooks, answer) = GatedHooks::gating(Hook::BeforeLlmCall, 1, 0);
-    let (agent, req) = gated_parent(transport.clone(), hooks.clone());
+    let (agent, req) = gated_parent(
+        transport.clone(),
+        hooks.clone(),
+        Arc::new(InMemorySink::new()),
+    );
 
     let run = race_run(agent, req, &hooks, answer, race).await;
 
@@ -1140,10 +1145,10 @@ async fn child_hook_against_cancel_ends_cancelled(#[case] race: Race) {
 }
 
 #[tokio::test]
-async fn child_abort_consumed_before_cancel_ends_hook_aborted() {
+async fn child_abort_reaches_root_as_hook_aborted() {
     let transport = child_script();
     let (hooks, answer) = GatedHooks::gating(Hook::BeforeLlmCall, 1, 0);
-    let (agent, mut req) = gated_parent(transport, hooks.clone());
+    let (agent, mut req) = gated_parent(transport, hooks.clone(), Arc::new(InMemorySink::new()));
     // Held but never fired: the run must end on the abort alone.
     let (_handle, signal) = cancel_pair();
     req.cancel = Some(signal);
@@ -1156,6 +1161,55 @@ async fn child_abort_consumed_before_cancel_ends_hook_aborted() {
     let run = join(task).await;
 
     assert_aborted_by(&run.result, Hook::BeforeLlmCall);
+}
+
+#[derive(Default)]
+struct PausedSubagentFailure(Notify);
+
+#[async_trait]
+impl EventSink for PausedSubagentFailure {
+    async fn record(&self, event: Event) {
+        if let Event::SubagentFailed { error, .. } = event {
+            assert!(
+                error.contains(ABORT_REASON),
+                "unexpected child error: {error}"
+            );
+            self.0.notify_one();
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn root_cancel_before_child_abort_reaches_dispatch() {
+    let transport = child_script();
+    let sink = Arc::new(PausedSubagentFailure::default());
+    let (hooks, answer) = GatedHooks::gating(Hook::BeforeLlmCall, 1, 0);
+    let (agent, mut req) = gated_parent(transport.clone(), hooks.clone(), sink.clone());
+    let (handle, signal) = cancel_pair();
+    req.cancel = Some(signal);
+    let task = spawn_run(agent, req);
+    hooks.wait_entered().await;
+    answer
+        .send(Err(HookAbort::new(ABORT_REASON)))
+        .expect("the hook is waiting");
+    tokio::time::timeout(DEADLINE, sink.0.notified())
+        .await
+        .expect("the child abort must reach failure publication");
+    handle.cancel();
+
+    let run = join(task).await;
+
+    Outcome::Cancelled.assert(&run.result);
+    assert_eq!(
+        turns(&run.transcript),
+        [
+            "user: say hi".to_string(),
+            "calls: c1".to_string(),
+            format!("result c1: {INTERRUPTED_TOOL_RESULT}"),
+        ],
+    );
+    assert_eq!(transport.prompts_seen().len(), 1);
 }
 
 #[expect(
