@@ -39,6 +39,8 @@ Version history: 5 added `run_finished.output` / `error`, the `cancelled` failur
 
 [`schemas/events.schema.json`](../../schemas/events.schema.json) is the JSON Schema of an envelope, generated from the Rust types; `orno schema --events` prints the same document. Fields that are always written are `required`, and a nullable field is written as `null`. A field the event may leave out is not required. The SDK event types are generated from this file, one per variant: `RunFinishedEvent` and the others in the Python and npm packages, plus a `KnownEvent` union. An envelope's `event` stays open, so events from a newer engine still type-check. Narrow one with `is_event(event, "run_finished")` in Python or `isEvent(event, "run_finished")` in TypeScript.
 
+SDK text deltas travel in separate `delta` frames outside the event schema and the `on_event` and `onEvent` streams.
+
 ## Nodes
 
 Each `ctx.agent.<name>(...)` or `ctx.cmd.<name>(...)` call is a node with the id `<name>#<n>`, where `n` counts calls of that name from 1 in the order the script made them. A `ctx.worktree.create` call is `worktree#<n>` and a `ctx.merge` call `merge#<n>`. Ids are the same on every run of the same script and inputs. Nodes start in call order, and with `Promise.all` their later events interleave. If a command exits non-zero, it finishes `ok: false` with a `node_payload_failure`, although the script still receives its result. Calls the script never makes, and calls rejected before dispatch for an unknown name or bad argument, emit nothing.

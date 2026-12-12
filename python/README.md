@@ -240,6 +240,45 @@ async def pipeline(ctx: orno.RunContext) -> str | None:
         return None
 ```
 
+## Stream text deltas
+
+Pass `on_delta` to an agent call to get text as the model generates it. This
+run callback uses a plan that declares a `review` agent.
+
+```python
+import orno
+
+
+async def pipeline(ctx: orno.RunContext) -> str:
+    def show(delta: orno.StreamDelta) -> None:
+        print(delta["text"], end="", flush=True)
+
+    result = await ctx.agent["review"]("Review the diff.", on_delta=show)
+    return result.text
+```
+
+The SDK calls `show` synchronously, in order, before the agent call returns.
+Each `StreamDelta` has `kind` set to `"text"`, plus `text` and `node_id`.
+Passing a coroutine function raises `TypeError`. If the callback raises, the
+SDK logs a warning on `orno._run` and the call continues. If the worker lacks
+the `deltas` capability, the SDK raises an `OrnoError` of kind `protocol`
+before sending the call.
+
+Join the chunks to get the redacted text of the call's streamed model turns
+in order. The joined text matches `result.text` only for a successful
+plain-text single-turn call. With tool calls, it also includes text from
+earlier turns. With `output_schema`, the worker omits the validated JSON
+answer from the stream and returns it as `result.text`.
+
+The last chunk may arrive just before the reply. The worker holds back
+enough text to redact a known secret split across chunks.
+
+Only top-level conversation turns stream. The worker skips streaming for
+subagents, history-compaction summaries and calls under `pii` middleware.
+SDK runs always execute live. CLI replay of JavaScript pipelines reads
+recorded results without streaming. Streamed turns omit raw blocks, so leave
+`on_delta` unset if you need those blocks.
+
 ## Middleware
 
 Set `middleware` in the `PlanSpec` for run-wide defaults. An agent inherits
@@ -346,8 +385,10 @@ script a tool call, queue `fake.reply(tool_calls=[{"name": "Read", "input":
 {"path": "notes.txt"}}])` and then the text reply that follows it; `usage`
 sets the token counts the agent reports. When the queue runs out, the fake
 answers with HTTP 500 and a message naming `FakeLlm`. Orno retries a 500 a few
-times, then the agent call raises `OrnoError`. Streaming calls are not
-supported.
+times, then the agent call raises `OrnoError`.
+
+`FakeLlm` only serves complete replies. Leave `on_delta` unset in tests
+that use it.
 
 Orno supports Python 3.11 and later. Wheels contain an Orno executable for
 Linux x64 and ARM64 (static, for glibc and musl distributions), macOS ARM64, or
