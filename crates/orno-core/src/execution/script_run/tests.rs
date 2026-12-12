@@ -11,7 +11,7 @@ use crate::llm::{LlmRequest, LlmResponse, LlmTransport, Usage};
 use crate::node::agent::AgentExecutor;
 use crate::node::shell::ShellExecutor;
 use crate::node::{NodeExecutor, NodeRequest, NodeResponse};
-use crate::script::{CallRequest, ExternalReply, ScriptLimits};
+use crate::script::{CallRequest, ExternalReply, ExternalSettlement, ScriptLimits};
 use crate::tool::SubagentHandler;
 use crate::util::read_tape;
 
@@ -1270,6 +1270,123 @@ async fn sdk_agent_call(
     let finished = run.finish(s, outcome);
     let reply = caller.await.expect("caller task");
     (reply, finished)
+}
+
+#[tokio::test]
+async fn sdk_external_settlement_accounts_for_the_admitted_outcome_once() {
+    use std::future::{Future as _, poll_fn};
+    use std::task::Poll;
+
+    let s = script(&spec_json(&budget(1, 30)), "return 1;");
+    let (run, inputs) = TestRun::new(
+        &s,
+        FakeTransport::echo(),
+        RunnerConfig::default(),
+        TapeSetup::default(),
+    );
+    let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (settlements, mut candidates) = tokio::sync::mpsc::unbounded_channel();
+    let call = sdk_lens_settlement_call(settlements);
+    events.send(ScriptEvent::Call(call)).expect("send call");
+    let mut executing = std::pin::pin!(
+        run.runner
+            .run_with(inputs, |_| Ok(ScriptRun::external(receiver)))
+    );
+    let candidate = tokio::select! {
+        outcome = &mut executing => panic!("run ended before settlement: {outcome:?}"),
+        candidate = candidates.recv() => candidate.expect("SDK settlement candidate"),
+    };
+    assert_eq!(candidate.reply().id, 41);
+    assert!(candidate.reply().ok);
+    assert_eq!(candidate.reply().value["text"], "echo: go");
+    assert_eq!(candidate.node_id(), "lens#1");
+    assert!(
+        poll_fn(|cx| Poll::Ready(executing.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    assert!(run.memory.snapshot().iter().all(|envelope| !matches!(
+        envelope.event,
+        Event::NodeFinished { .. } | Event::RunFinished { .. }
+    )));
+
+    admit_sdk_privacy_refusal(candidate, &run.memory, &events);
+    let outcome = executing.await;
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.failed_nodes, ["lens#1"]);
+    assert_sdk_privacy_refusal_events(run.finish(&s, outcome));
+}
+
+fn sdk_lens_settlement_call(
+    settlements: tokio::sync::mpsc::UnboundedSender<ExternalSettlement>,
+) -> HostCall {
+    HostCall::external_with_settlement(
+        41,
+        CallRequest {
+            kind: HostKind::Agent,
+            name: "lens".to_string(),
+            seq: 1,
+            payload: json!({"prompt": "go"}),
+            metadata: CallMetadata::default(),
+        },
+        settlements,
+    )
+    .expect("an SDK call")
+}
+
+fn admit_sdk_privacy_refusal(
+    candidate: ExternalSettlement,
+    memory: &InMemorySink,
+    events: &tokio::sync::mpsc::UnboundedSender<ScriptEvent>,
+) {
+    use std::future::Future as _;
+    use std::task::{Context, Waker};
+
+    use crate::script::SettlementDisposition;
+
+    let admitted = candidate
+        .commit(|candidate| {
+            let disposition = SettlementDisposition::PrivacyBlocked;
+            let event = candidate.node_finished(disposition);
+            let mut publish = std::pin::pin!(memory.record(event));
+            assert!(
+                publish
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_ready()
+            );
+            // The host can finish as soon as the reply is admitted, before the runner sees the commit.
+            events
+                .send(ScriptEvent::Finished(Ok(None)))
+                .expect("send finish");
+            Ok::<_, std::convert::Infallible>(disposition)
+        })
+        .expect("commit disposition");
+    assert!(admitted);
+}
+
+fn assert_sdk_privacy_refusal_events(finished: Finished) {
+    let terminal: Vec<_> = finished
+        .events
+        .into_iter()
+        .map(|envelope| envelope["event"].clone())
+        .filter(|event| {
+            matches!(
+                event["type"].as_str(),
+                Some("node_finished" | "run_finished")
+            )
+        })
+        .collect();
+    let [node, finished] = terminal.as_slice() else {
+        panic!("expected one node event and one run event: {terminal:?}");
+    };
+    assert_eq!(node["type"], "node_finished");
+    assert_eq!(node["node_id"], "lens#1");
+    assert_eq!(node["ok"], false);
+    assert_eq!(node["failure"], json!({"kind": "privacy_blocked"}));
+    assert_eq!(finished["type"], "run_finished");
+    assert_eq!(finished["ok"], true);
+    assert_eq!(finished["failed_nodes"], json!(["lens#1"]));
 }
 
 /// Waits on its request's cancel signal and ends `Cancelled`, like `LoopAgent` does.

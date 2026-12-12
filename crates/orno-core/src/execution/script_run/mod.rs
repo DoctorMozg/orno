@@ -34,7 +34,11 @@ use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 use crate::node::NodeRegistry;
 use crate::node::worktree::with_worktree_privacy;
 use crate::pipeline::PipelineSpec;
-use crate::script::{HostCall, HostKind, RunParams, ScriptEvent, ScriptRun, ScriptVm, Thrown};
+use crate::script::{
+    ExternalReply, ExternalSettlement, HostCall, HostKind, RunParams, ScriptEvent, ScriptRun,
+    ScriptVm, SettlementDisposition, SettlementGate, SettlementNotice, Thrown,
+};
+use crate::tool::callback::CutoffPublication;
 use call::{AdmittedInput, CallEnv, CallOutput};
 pub use tape::{
     CallEntry, CallResult, CallUsage, OnMiss, ReplayTape, ScriptRef, ScriptTape,
@@ -123,6 +127,40 @@ impl ScriptRunner {
         inputs: ScriptRunInputs,
         start: impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
     ) -> ScriptRunOutcome {
+        self.run_driver(&mut Driver::new(self, &inputs), &inputs, start)
+            .await
+    }
+
+    /// Drive an external settlement session that owns its interrupt envelope.
+    /// On interrupt, stop the bridge and publish retirements for completed candidates before returning.
+    #[instrument(skip_all, fields(pipeline.run_id = %inputs.run_id))]
+    pub async fn run_with_interrupt<T>(
+        &self,
+        inputs: ScriptRunInputs,
+        start: impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
+        interrupt: impl Future<Output = T>,
+        stop: impl FnOnce(),
+    ) -> Result<ScriptRunOutcome, T> {
+        let mut driver = Driver::new(self, &inputs);
+        let interrupted = tokio::select! {
+            biased;
+            interrupted = interrupt => interrupted,
+            outcome = self.run_driver(&mut driver, &inputs, start) => return Ok(outcome),
+        };
+        driver.settlements.gate.close();
+        driver.tasks.abort_all();
+        driver.queued_cancels.abort_all();
+        stop();
+        driver.drain_settlements().await;
+        Err(interrupted)
+    }
+
+    async fn run_driver(
+        &self,
+        driver: &mut Driver<'_>,
+        inputs: &ScriptRunInputs,
+        start: impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
+    ) -> ScriptRunOutcome {
         self.sink
             .record(Event::RunStarted {
                 run_id: inputs.run_id.clone(),
@@ -130,8 +168,7 @@ impl ScriptRunner {
             })
             .await;
 
-        let mut driver = Driver::new(self, &inputs);
-        let end = driver.drive(start, &inputs).await;
+        let end = driver.drive(start, inputs).await;
         driver.cancel_in_flight(&end.reason()).await;
         if let Some(unused) = driver.replay.as_ref().map(ReplayTape::unused)
             && unused > 0
@@ -150,13 +187,18 @@ impl ScriptRunner {
                     .is_some()
             });
         let usage = run_usage(&driver.budget, defaults.pii.is_some() || metadata_only);
-        let mut outcome = self.outcome_of(end, driver.failed, &defaults, metadata_only);
+        let mut outcome = self.outcome_of(
+            end,
+            std::mem::take(&mut driver.failed),
+            &defaults,
+            metadata_only,
+        );
         outcome.kept_worktrees = self
             .finish_worktrees(
                 &inputs.run_id,
                 outcome.ok,
                 &defaults,
-                driver.refused_worktrees,
+                std::mem::take(&mut driver.refused_worktrees),
             )
             .await;
         tracing::info!(
@@ -167,7 +209,7 @@ impl ScriptRunner {
         );
         self.sink
             .record(Event::RunFinished {
-                run_id: inputs.run_id,
+                run_id: inputs.run_id.clone(),
                 ok: outcome.ok,
                 failed_nodes: outcome.failed_nodes.clone(),
                 output: outcome.output.clone(),
@@ -438,6 +480,38 @@ struct CallStart {
     identity_blocked: bool,
 }
 
+struct PendingSettlement {
+    running: Running,
+    failure: Option<NodeFailure>,
+    worktree: Option<String>,
+    _cutoff_publication: Option<CutoffPublication>,
+}
+
+struct Settlements {
+    gate: Arc<SettlementGate>,
+    notices: tokio::sync::mpsc::UnboundedReceiver<SettlementNotice>,
+    pending: BTreeMap<u64, PendingSettlement>,
+    next_key: u64,
+}
+
+impl Settlements {
+    fn new(budget: Arc<BudgetScope>, deadline: Instant) -> Self {
+        let (notices, receiver) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            gate: SettlementGate::new(notices, budget, deadline),
+            notices: receiver,
+            pending: BTreeMap::new(),
+            next_key: 0,
+        }
+    }
+}
+
+impl Drop for Settlements {
+    fn drop(&mut self) {
+        self.gate.close();
+    }
+}
+
 struct PendingCall {
     call: HostCall,
     cancel_watch: Option<AbortHandle>,
@@ -466,6 +540,7 @@ struct Driver<'a> {
     runner: &'a ScriptRunner,
     env: Arc<CallEnv>,
     budget: Arc<BudgetScope>,
+    deadline_at: Instant,
     run_id: String,
     max_agent_calls: u32,
     max_cmd_calls: Option<u32>,
@@ -481,6 +556,7 @@ struct Driver<'a> {
     queued_cancels: JoinSet<u64>,
     tasks: JoinSet<(HostCall, CallOutput)>,
     running: HashMap<Id, Running>,
+    settlements: Settlements,
     failed: Vec<String>,
     refused_worktrees: HashSet<String>,
     replay: Option<ReplayTape>,
@@ -512,10 +588,13 @@ impl<'a> Driver<'a> {
         let publications = replay
             .as_mut()
             .map_or_else(VecDeque::new, ReplayTape::take_publications);
+        let deadline_at = inputs.started_at + Duration::from_secs(limits.timeout_secs);
+        let settlements = Settlements::new(Arc::clone(&budget), deadline_at);
         Self {
             runner,
             env,
             budget,
+            deadline_at,
             run_id: inputs.run_id.clone(),
             max_agent_calls: limits.max_agent_calls,
             max_cmd_calls: limits.max_cmd_calls,
@@ -529,6 +608,7 @@ impl<'a> Driver<'a> {
             queued_cancels: JoinSet::new(),
             tasks: JoinSet::new(),
             running: HashMap::new(),
+            settlements,
             failed: Vec::new(),
             refused_worktrees: HashSet::new(),
             replay,
@@ -542,22 +622,11 @@ impl<'a> Driver<'a> {
         start: impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
         inputs: &ScriptRunInputs,
     ) -> End {
-        let deadline_at = inputs.started_at + Duration::from_secs(inputs.spec.budget.timeout_secs);
-        let timeout = deadline_at.saturating_duration_since(Instant::now());
-        let params = RunParams {
-            env: inputs.env.clone(),
-            run_id: inputs.run_id.clone(),
-            clock_ms: inputs.clock_ms,
-            timeout,
-            agents: inputs.spec.agents.keys().cloned().collect(),
-            commands: inputs.spec.commands.keys().cloned().collect(),
-            worktrees: inputs.spec.git.is_some(),
-        };
-        let mut script = match start(params) {
+        let mut script = match start(run_params(inputs, self.deadline_at)) {
             Ok(script) => script,
             Err(e) => return End::Internal(e.to_string()),
         };
-        let deadline = tokio::time::sleep_until(deadline_at);
+        let deadline = tokio::time::sleep_until(self.deadline_at);
         tokio::pin!(deadline);
 
         loop {
@@ -570,6 +639,13 @@ impl<'a> Driver<'a> {
                 () = &mut deadline => {
                     script.abort();
                     return End::Breach(BudgetKind::WallClock);
+                },
+                Some(notice) = self.settlements.notices.recv() => {
+                    self.account_settlement(notice).await;
+                    if let Some(kind) = self.budget.over_limit() {
+                        script.abort();
+                        return End::Breach(kind);
+                    }
                 },
                 Some(joined) = self.tasks.join_next_with_id() => {
                     if let Some(end) = self.complete(joined).await {
@@ -667,7 +743,7 @@ impl<'a> Driver<'a> {
         if let Some(end) = self.replay_ready().await {
             return Some(end);
         }
-        while self.tasks.len() < self.max_parallel
+        while self.tasks.len() + self.settlements.pending.len() < self.max_parallel
             && let Some((_, call)) = self.pending.by_id.pop_first()
         {
             if let Some(end) = self.start_call(call).await {
@@ -883,6 +959,9 @@ impl<'a> Driver<'a> {
         call: HostCall,
         output: CallOutput,
     ) -> Option<End> {
+        let Some(output) = self.offer_settlement(running, &call, output) else {
+            return self.budget.over_limit().map(End::Breach);
+        };
         self.retain_refused_worktree(&call, output.failure.as_ref());
         self.finish_node(running, output.failure.as_ref()).await;
         if let Some(budget_kind) = self.budget.over_limit() {
@@ -905,13 +984,90 @@ impl<'a> Driver<'a> {
             Ok(value) => call.resolve(&value),
             Err(mut detail) => {
                 // Added after recording, so replay attaches it the same way.
-                if let Some(map) = detail.as_object_mut() {
-                    map.insert("node_id".into(), Value::String(running.node_id.clone()));
-                }
+                attach_node_id(&mut detail, &running.node_id);
                 call.reject(&detail);
             },
         }
         None
+    }
+
+    fn offer_settlement(
+        &mut self,
+        running: &Running,
+        call: &HostCall,
+        output: CallOutput,
+    ) -> Option<CallOutput> {
+        let Some((id, candidates)) = call
+            .settlement()
+            .filter(|_| self.replay.is_none() && self.env.recorder.is_none())
+        else {
+            return Some(output);
+        };
+        let worktree = (call.kind == HostKind::Worktree)
+            .then(|| call.payload["name"].as_str().map(str::to_owned))
+            .flatten();
+        let event = self.node_finished(running, output.failure.as_ref());
+        let reply = ExternalReply {
+            id,
+            ok: output.js.is_ok(),
+            value: match output.js {
+                Ok(value) => value,
+                Err(mut detail) => {
+                    attach_node_id(&mut detail, &running.node_id);
+                    detail
+                },
+            },
+        };
+        let key = self.settlements.next_key;
+        self.settlements.next_key += 1;
+        self.settlements.pending.insert(
+            key,
+            PendingSettlement {
+                running: running.clone(),
+                failure: output.failure,
+                worktree,
+                _cutoff_publication: output.cutoff_publication,
+            },
+        );
+        let candidate = ExternalSettlement::new(reply, event, self.settlements.gate.clone(), key);
+        // A closed publisher drops the candidate into the no-reply path.
+        drop(candidates.send(candidate));
+        None
+    }
+
+    async fn account_settlement(&mut self, notice: SettlementNotice) {
+        let Some(pending) = self.settlements.pending.get(&notice.key) else {
+            return;
+        };
+        if notice.disposition.is_none() {
+            let mut event = self.node_finished(&pending.running, pending.failure.as_ref());
+            self.env.redactor.with_snapshot(|snapshot| {
+                ExternalSettlement::protect_terminal_fields(&mut event, snapshot);
+            });
+            // Interrupt can take over an event that is waiting for publication capacity.
+            self.runner.sink.record(event).await;
+        }
+        let pending = self
+            .settlements
+            .pending
+            .remove(&notice.key)
+            .expect("accounted settlement");
+        let failure = if matches!(
+            notice.disposition,
+            Some(SettlementDisposition::PrivacyBlocked)
+        ) {
+            Some(&NodeFailure::PrivacyBlocked)
+        } else {
+            pending.failure.as_ref()
+        };
+        if matches!(failure, Some(NodeFailure::PrivacyBlocked))
+            && let Some(worktree) = pending.worktree
+        {
+            self.refused_worktrees.insert(worktree);
+        }
+        if failure.is_some() {
+            self.failed.push(pending.running.node_id);
+        }
     }
 
     fn retain_refused_worktree(&mut self, call: &HostCall, failure: Option<&NodeFailure>) {
@@ -929,15 +1085,19 @@ impl<'a> Driver<'a> {
         }
         self.runner
             .sink
-            .record(Event::NodeFinished {
-                run_id: self.run_id.clone(),
-                node_id: running.node_id.clone(),
-                node_kind: running.kind.as_str().to_string(),
-                metadata: running.metadata.clone(),
-                ok: failure.is_none(),
-                failure: failure.cloned(),
-            })
+            .record(self.node_finished(running, failure))
             .await;
+    }
+
+    fn node_finished(&self, running: &Running, failure: Option<&NodeFailure>) -> Event {
+        Event::NodeFinished {
+            run_id: self.run_id.clone(),
+            node_id: running.node_id.clone(),
+            node_kind: running.kind.as_str().to_string(),
+            metadata: running.metadata.clone(),
+            ok: failure.is_none(),
+            failure: failure.cloned(),
+        }
     }
 
     async fn finish_unsettled(
@@ -957,28 +1117,69 @@ impl<'a> Driver<'a> {
     /// `node_finished`. A call that finished at the same moment keeps its
     /// own outcome.
     async fn cancel_in_flight(&mut self, reason: &str) {
+        self.settlements.gate.close();
+        self.drain_settlements().await;
         self.cancel_ordered(reason).await;
         self.tasks.abort_all();
         self.queued_cancels.shutdown().await;
         while let Some(joined) = self.tasks.join_next_with_id().await {
-            let (id, failure) = match joined {
+            match joined {
                 Ok((id, (call, output))) => {
                     self.retain_refused_worktree(&call, output.failure.as_ref());
-                    (id, output.failure)
+                    self.finish_cancelled_task(id, output.failure.as_ref())
+                        .await;
                 },
-                Err(error) => (
-                    error.id(),
-                    Some(NodeFailure::Cancelled {
-                        reason: reason.to_string(),
-                    }),
-                ),
-            };
-            if let Some(running) = self.running.remove(&id) {
-                let usage = call::usage_of(running.call_budget.as_deref(), running.pii);
-                self.finish_unsettled(&running, failure.as_ref(), CallResult::Unsettled, usage)
+                Err(error) => {
+                    self.finish_cancelled_task(
+                        error.id(),
+                        Some(&NodeFailure::Cancelled {
+                            reason: reason.to_string(),
+                        }),
+                    )
                     .await;
+                },
             }
         }
+    }
+
+    async fn drain_settlements(&mut self) {
+        while let Ok(notice) = self.settlements.notices.try_recv() {
+            self.account_settlement(notice).await;
+        }
+        while let Some((&key, _)) = self.settlements.pending.first_key_value() {
+            self.account_settlement(SettlementNotice {
+                key,
+                disposition: None,
+            })
+            .await;
+        }
+    }
+
+    async fn finish_cancelled_task(&mut self, id: Id, failure: Option<&NodeFailure>) {
+        if let Some(running) = self.running.remove(&id) {
+            let usage = call::usage_of(running.call_budget.as_deref(), running.pii);
+            self.finish_unsettled(&running, failure, CallResult::Unsettled, usage)
+                .await;
+        }
+    }
+}
+
+fn run_params(inputs: &ScriptRunInputs, deadline_at: Instant) -> RunParams {
+    let timeout = deadline_at.saturating_duration_since(Instant::now());
+    RunParams {
+        env: inputs.env.clone(),
+        run_id: inputs.run_id.clone(),
+        clock_ms: inputs.clock_ms,
+        timeout,
+        agents: inputs.spec.agents.keys().cloned().collect(),
+        commands: inputs.spec.commands.keys().cloned().collect(),
+        worktrees: inputs.spec.git.is_some(),
+    }
+}
+
+fn attach_node_id(detail: &mut Value, node_id: &str) {
+    if let Some(map) = detail.as_object_mut() {
+        map.insert("node_id".into(), Value::String(node_id.to_string()));
     }
 }
 

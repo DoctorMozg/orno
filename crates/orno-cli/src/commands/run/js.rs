@@ -225,11 +225,12 @@ async fn run_prepared(
         Runtime::File { .. } => None,
     };
     let streaming_sink = path.map(|_| Arc::new(StreamingSink::stdout()));
+    let sdk_sink = sdk_out
+        .clone()
+        .map(|out| sdk::SdkEventSink::new(out, Some(redactor.clone())));
     let sink: Arc<dyn EventSink> = match &streaming_sink {
         Some(sink) => sink.clone(),
-        None => Arc::new(sdk::event_sink(
-            sdk_out.clone().expect("SDK runtime has stdout"),
-        )),
+        None => sdk_sink.clone().expect("SDK runtime has an event sink"),
     };
     let event_sink = with_progress(sink, flags.progress);
     let recorder = if let Some(path) = path {
@@ -373,40 +374,71 @@ async fn run_prepared(
     // A signal that wins before the first poll leaves the runner without a
     // `RunStarted`, which the interrupt path then owes.
     let runner_started = Cell::new(false);
-    let run = async {
-        match runtime {
-            Runtime::File { vm, .. } => {
-                runner_started.set(true);
-                Ok(runner.run(vm, inputs).await)
-            },
-            Runtime::Sdk(session) => {
-                let mut bridge = JoinSet::new();
-                let script = session.start(&mut bridge, redactor)?;
-                runner_started.set(true);
-                let outcome = runner.run_with(inputs, |_| Ok(script)).await;
-                bridge.shutdown().await;
-                Ok::<_, anyhow::Error>(outcome)
-            },
+    let on_signal = async |signals: &mut ShutdownSignals, sig| {
+        let kept = kept_worktrees(git.as_ref(), &run_id).await;
+        crate::commands::emit_interrupted(&sink, &run_id, runner_started.get(), kept).await;
+        if let Some(vm) = vm {
+            vm.cancel();
         }
+        tokio::select! {
+            () = drain_mcp_servers(&sink, &run_id, &mcp_clients) => {},
+            second = signals.recv() => tracing::warn!(
+                signal = second.name(),
+                "second signal; skipping graceful shutdown"
+            ),
+        }
+        Err(crate::commands::Interrupted(sig).into())
     };
-    let outcome = tokio::select! {
-        biased;
-        sig = signals.recv() => {
-            let kept = kept_worktrees(git.as_ref(), &run_id).await;
-            crate::commands::emit_interrupted(&sink, &run_id, runner_started.get(), kept).await;
-            if let Some(vm) = vm {
-                vm.cancel();
-            }
+    let outcome = match runtime {
+        Runtime::File { vm, .. } => {
+            let run = async {
+                runner_started.set(true);
+                runner.run(vm, inputs).await
+            };
+            tokio::pin!(run);
             tokio::select! {
-                () = drain_mcp_servers(&sink, &run_id, &mcp_clients) => {},
-                second = signals.recv() => tracing::warn!(
-                    signal = second.name(),
-                    "second signal; skipping graceful shutdown"
-                ),
+                biased;
+                sig = signals.recv() => return on_signal(&mut signals, sig).await,
+                outcome = &mut run => outcome,
             }
-            return Err(crate::commands::Interrupted(sig).into());
-        }
-        outcome = run => outcome,
+        },
+        Runtime::Sdk(session) => {
+            tokio::select! {
+                biased;
+                sig = signals.recv() => return on_signal(&mut signals, sig).await,
+                () = std::future::ready(()) => {},
+            }
+            let mut bridge = JoinSet::new();
+            let sdk_sink = sdk_sink.expect("SDK runtime has an event sink");
+            let script = session.start_with_sink(&mut bridge, redactor, sdk_sink.clone())?;
+            let result = Box::pin(runner.run_with_interrupt(
+                inputs,
+                |_| {
+                    runner_started.set(true);
+                    Ok(script)
+                },
+                signals.recv(),
+                || {
+                    // Queued callbacks must retire even if their writer receipt is blocked.
+                    if let Some(callbacks) = &callbacks {
+                        callbacks.close();
+                    }
+                    bridge.abort_all();
+                },
+            ))
+            .await;
+            let mut outcome = match result {
+                Ok(outcome) => outcome,
+                Err(sig) => return on_signal(&mut signals, sig).await,
+            };
+            tokio::select! {
+                biased;
+                sig = signals.recv() => return on_signal(&mut signals, sig).await,
+                () = bridge.shutdown() => {},
+            }
+            outcome.failed_nodes = sdk_sink.failed_nodes();
+            outcome
+        },
     };
 
     tokio::select! {
@@ -417,7 +449,6 @@ async fn run_prepared(
     if let Some(recorder) = &recorder {
         recorder.finish().context("finishing the recording")?;
     }
-    let outcome = outcome?;
     if let Some(streaming_sink) = streaming_sink {
         return finish_script_run(&streaming_sink, &outcome);
     }
@@ -505,5 +536,356 @@ fn check_run_outcome(outcome: &ScriptRunOutcome) -> Result<()> {
     match &outcome.error {
         Some(error) => bail!("run failed: {error}"),
         None => bail!("run failed"),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::future::poll_fn;
+    use std::io::{self, Write};
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::task::Poll;
+
+    use orno_core::error::ToolError;
+    use orno_core::pipeline::BashEnv;
+    use orno_core::tool::ToolHandler;
+    use serde_json::{Value, json};
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::commands::Interrupted;
+    use crate::commands::run::sdk::tests::{
+        CapturedFrames, drain_captured_frames, invocation, lookup, signal_fixture_session,
+    };
+    use crate::commands::run::sdk_out::{Drain, STDOUT_DRAIN_GRACE};
+
+    const STEP_BOUND: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn sigterm_retires_a_completed_sdk_call_while_the_candidate_is_held() {
+        assert_sigterm_with_completed_call(InterruptFixture::CandidateHeld).await;
+    }
+
+    #[tokio::test]
+    async fn sigterm_cuts_off_queued_callbacks_and_preserves_the_admitted_reply() {
+        assert_sigterm_with_completed_call(InterruptFixture::FlushHeld).await;
+    }
+
+    #[tokio::test]
+    async fn sigterm_preserves_an_admitted_sdk_reply_while_flush_is_held() {
+        assert_sigterm_with_completed_call(InterruptFixture::Admitted).await;
+    }
+
+    #[tokio::test]
+    async fn sigterm_with_an_admitted_sdk_reply_blocked_bounds_stdout_drain() {
+        assert_sigterm_with_completed_call(InterruptFixture::FlushStalled).await;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum InterruptFixture {
+        CandidateHeld,
+        Admitted,
+        FlushHeld,
+        FlushStalled,
+    }
+
+    async fn assert_sigterm_with_completed_call(fixture: InterruptFixture) {
+        if !in_sigterm_child().await {
+            return;
+        }
+        let captured = CapturedFrames::default();
+        let (at_reply, reply_held) = oneshot::channel();
+        let (resume, held) = mpsc::channel();
+        let gating_writer = HoldReplyFlush {
+            captured: captured.clone(),
+            gate: Some((at_reply, held)),
+            wrote_reply: false,
+        };
+        let out = SdkOut::new(gating_writer, 4096).expect("start writer");
+        let drain = DrainGuard::new(out.clone());
+        let (hub, calls) = CallbackHub::new();
+        let hold_candidate = fixture == InterruptFixture::CandidateHeld;
+        let (session, _connection, mut held) =
+            signal_fixture_session(out.clone(), hub.clone(), calls, hold_candidate);
+        let (prepared, flags) = failed_command_fixture(hub.clone());
+        let signals = ShutdownSignals::install();
+        let run = Box::pin(run_prepared(
+            signals,
+            Runtime::Sdk(session),
+            prepared,
+            flags,
+        ));
+        if hold_candidate {
+            assert_sigterm_retires_held_candidate(run, &mut held, drain, &out, &captured).await;
+            write_child_evidence();
+            return;
+        }
+
+        let writer = HeldReplyWriter {
+            out,
+            captured,
+            drain,
+            resume,
+        };
+        assert_sigterm_after_admission(fixture, run, writer, hub, reply_held).await;
+        write_child_evidence();
+    }
+
+    const CHILD_EVIDENCE: &str = "completed SDK SIGTERM fixture";
+
+    async fn in_sigterm_child() -> bool {
+        const CHILD: &str = "ORNO_TEST_SIGTERM_RETIRES_HELD_CANDIDATE";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let thread = std::thread::current();
+        let mut child =
+            tokio::process::Command::new(std::env::current_exe().expect("current test binary"));
+        child
+            .args(["--exact", thread.name().expect("test name"), "--nocapture"])
+            .env(CHILD, "1")
+            .env("ORNO_TEST_LLM_TRANSPORT", "dummy")
+            .kill_on_drop(true);
+        let result = timeout(
+            Duration::from_secs(4 * STEP_BOUND.as_secs()),
+            child.output(),
+        )
+        .await
+        .expect("the isolated signal fixture exits within its test bound")
+        .expect("run signal test in isolation");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            result.status.success() && stderr.lines().any(|line| line == CHILD_EVIDENCE),
+            "{stderr}\n{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        false
+    }
+
+    fn write_child_evidence() {
+        writeln!(io::stderr().lock(), "{CHILD_EVIDENCE}").expect("write test evidence");
+    }
+
+    struct HeldReplyWriter {
+        out: SdkOut,
+        captured: CapturedFrames,
+        drain: DrainGuard,
+        resume: mpsc::Sender<()>,
+    }
+
+    async fn assert_sigterm_after_admission(
+        fixture: InterruptFixture,
+        mut run: std::pin::Pin<Box<impl Future<Output = Result<()>>>>,
+        writer: HeldReplyWriter,
+        hub: Arc<CallbackHub>,
+        reply_held: oneshot::Receiver<()>,
+    ) {
+        timeout(STEP_BOUND, async {
+            tokio::select! {
+                result = &mut run => panic!("run ended before the reply reached the writer: {result:?}"),
+                held = reply_held => held.expect("admitted reply reached flush"),
+            }
+        })
+        .await
+        .expect("admit command before SIGTERM");
+        let callback = lookup(&hub);
+        let bash_env = BashEnv::default();
+        let mut queued = callback.invoke(invocation(&bash_env), json!({"q": "ada"}));
+        if fixture == InterruptFixture::FlushHeld {
+            assert!(
+                poll_fn(|cx| Poll::Ready(queued.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            assert!(hub.is_pending(1), "callback queued at the hub");
+        }
+        send_sigterm();
+        let interrupted = timeout(STEP_BOUND, run)
+            .await
+            .expect("interrupt does not wait for the admitted receipt");
+        let cutoff = if fixture == InterruptFixture::FlushHeld {
+            Some(poll_fn(|cx| Poll::Ready(queued.as_mut().poll(cx))).await)
+        } else {
+            None
+        };
+        let pending = hub.is_pending(1);
+        if fixture != InterruptFixture::FlushStalled {
+            writer.resume.send(()).expect("resume admitted reply");
+        }
+        finish_sigterm(writer.drain, interrupted).await;
+        if fixture == InterruptFixture::FlushStalled {
+            assert_eq!(writer.out.shutdown(Duration::ZERO), Drain::TimedOut);
+            writer.resume.send(()).expect("release stalled reply");
+        } else {
+            assert_interrupt_frames(&drain_captured_frames(&writer.out, &writer.captured), true);
+        }
+        if let Some(cutoff) = cutoff {
+            assert_callback_cutoff(&cutoff, pending);
+        }
+    }
+
+    fn assert_callback_cutoff(cutoff: &Poll<Result<String, ToolError>>, pending: bool) {
+        assert!(
+            matches!(cutoff, Poll::Ready(Err(ToolError::Invocation { source, .. }))
+                if source.downcast_ref::<io::Error>().is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe))
+                && !pending,
+            "shutdown must retire the queued callback while the reply is held: {cutoff:?}"
+        );
+    }
+
+    struct HoldReplyFlush {
+        captured: CapturedFrames,
+        gate: Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
+        wrote_reply: bool,
+    }
+
+    impl Write for HoldReplyFlush {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.wrote_reply =
+                serde_json::from_slice::<Value>(bytes).is_ok_and(|frame| frame["type"] == "reply");
+            self.captured.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.wrote_reply
+                && let Some((entered, release)) = self.gate.take()
+            {
+                entered.send(()).expect("test is waiting for the reply");
+                let _ = release.recv();
+            }
+            Ok(())
+        }
+    }
+
+    async fn assert_sigterm_retires_held_candidate(
+        mut run: std::pin::Pin<Box<impl Future<Output = Result<()>>>>,
+        held: &mut tokio::sync::mpsc::UnboundedReceiver<orno_core::script::ExternalSettlement>,
+        drain: DrainGuard,
+        out: &SdkOut,
+        captured: &CapturedFrames,
+    ) {
+        let candidate = timeout(STEP_BOUND, async {
+            tokio::select! {
+                result = &mut run => panic!("run ended before the candidate arrived: {result:?}"),
+                candidate = held.recv() => candidate.expect("completed candidate"),
+            }
+        })
+        .await
+        .expect("command finishes before SIGTERM");
+        assert_eq!(candidate.node_id(), "failed#1");
+        assert_eq!(candidate.reply().id, 41);
+        assert_eq!(candidate.reply().value["exit_code"], 3);
+        send_sigterm();
+        let interrupted = timeout(STEP_BOUND, run)
+            .await
+            .expect("interrupt finishes with the candidate still held");
+        finish_sigterm(drain, interrupted).await;
+        assert_interrupt_frames(&drain_captured_frames(out, captured), false);
+        let committed = candidate
+            .commit::<io::Error>(|_| panic!("candidate can still admit after the interrupt"))
+            .expect("check retirement");
+        assert!(!committed);
+    }
+
+    fn send_sigterm() {
+        assert!(
+            Command::new("kill")
+                .args(["-TERM", &std::process::id().to_string()])
+                .status()
+                .expect("invoke kill")
+                .success()
+        );
+    }
+
+    async fn finish_sigterm(drain: DrainGuard, run: Result<()>) {
+        let interrupted = timeout(STDOUT_DRAIN_GRACE + STEP_BOUND, drain.finish(run))
+            .await
+            .expect("interrupt drain observes the grace bound")
+            .expect_err("SIGTERM interrupts the run");
+        let signal = interrupted
+            .downcast_ref::<Interrupted>()
+            .expect("typed interrupt")
+            .0;
+        assert_eq!(signal.exit_code(), 143);
+    }
+
+    fn failed_command_fixture(hub: Arc<CallbackHub>) -> (Prepared, RunFlags) {
+        let request: sdk::StartRequest = serde_json::from_value(json!({
+            "plan": {
+                "budget": {"max_agent_calls": 1, "timeout_secs": 30},
+                "commands": {"failed": {"argv": ["sh", "-c", "printf 'sigterm fixture' >&2; exit 3"]}},
+                "callback_tools": {"lookup": {
+                    "description": "Look a user up by name.",
+                    "input_schema": {"type": "object"},
+                    "effect": "read_only"
+                }}
+            },
+            "env": {},
+            "secrets": {},
+        }))
+        .expect("SDK fixture start request");
+        let flags = request.run_flags().expect("SDK fixture run limits");
+        let plan = PipelineSpec::from_plan_value(request.plan, &[]).expect("run plan");
+        let spec = plan
+            .resolve_secrets(&request.secrets)
+            .expect("fixture has no credentials");
+        (
+            Prepared {
+                plan,
+                spec,
+                env: request.env,
+                secrets: request.secrets,
+                redactor: Arc::new(Redactor::default()),
+                callbacks: Some(hub),
+            },
+            flags,
+        )
+    }
+
+    fn assert_interrupt_frames(frames: &[Value], admitted: bool) {
+        assert!(frames.iter().all(|frame| frame["type"] != "tool_call"));
+        let terminal: Vec<_> = frames
+            .iter()
+            .filter(|frame| {
+                matches!(frame["type"].as_str(), Some("reply" | "finished"))
+                    || matches!(
+                        frame["event"]["event"]["type"].as_str(),
+                        Some("node_finished" | "run_finished")
+                    )
+            })
+            .collect();
+        let (node, summary) = match terminal.as_slice() {
+            [node, reply, summary] if admitted => {
+                assert_eq!(reply["type"], "reply");
+                assert_eq!(reply["id"], 41);
+                assert_eq!(reply["ok"], true);
+                assert_eq!(reply["value"]["ok"], false);
+                assert_eq!(reply["value"]["exit_code"], 3);
+                assert_eq!(reply["value"]["stderr"], "sigterm fixture");
+                (node, summary)
+            },
+            [node, summary] if !admitted => (node, summary),
+            _ => panic!("completed node must finish before the interrupt: {terminal:?}"),
+        };
+        let node = &node["event"]["event"];
+        assert_eq!(node["type"], "node_finished");
+        assert_eq!(node["node_id"], "failed#1");
+        assert_eq!(node["ok"], false);
+        assert_eq!(node["failure"]["kind"], "node_payload_failure");
+        assert_eq!(node["failure"]["exit_code"], 3);
+        assert_eq!(node["failure"]["stderr_tail"], "sigterm fixture");
+        let summary = &summary["event"]["event"];
+        assert_eq!(summary["type"], "run_finished");
+        assert_eq!(summary["ok"], false);
+        assert_eq!(
+            summary["failed_nodes"],
+            json!(["failed#1", "<interrupted>"])
+        );
+        assert_eq!(
+            &frames.last().expect("wire terminal")["event"]["event"],
+            summary
+        );
     }
 }
