@@ -6,9 +6,8 @@
 //! settles the promise. Nothing here knows what an agent or a command is.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -16,7 +15,7 @@ use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::error::ScriptError;
-use crate::events::CallMetadata;
+use crate::events::{CallMetadata, Event, NodeFailure};
 use crate::node::CallControls;
 
 use super::Request;
@@ -92,6 +91,10 @@ enum Replier {
         id: u32,
         replies: UnboundedSender<ExternalReply>,
     },
+    Settlement {
+        id: u32,
+        candidates: UnboundedSender<ExternalSettlement>,
+    },
 }
 
 /// The result sent back to an external callback client.
@@ -102,23 +105,155 @@ pub struct ExternalReply {
     pub value: Value,
 }
 
+/// The outcome admitted by an external settlement publisher.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum SettlementDisposition {
+    /// Preserve the runner's result, including failed command payloads.
+    Original,
+    /// Replace the original outcome with a typed privacy refusal.
+    PrivacyBlocked,
+}
+
+#[derive(Debug)]
+pub(crate) struct SettlementNotice {
+    pub(crate) key: u64,
+    pub(crate) disposition: Option<SettlementDisposition>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SettlementGate(Arc<Mutex<Option<UnboundedSender<SettlementNotice>>>>);
+
+impl SettlementGate {
+    pub(crate) fn new(notices: UnboundedSender<SettlementNotice>) -> Self {
+        Self(Arc::new(Mutex::new(Some(notices))))
+    }
+
+    pub(crate) fn close(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    }
+}
+
+/// A provisional outcome whose publisher owns admission of the event and reply.
+#[derive(Debug)]
+pub struct ExternalSettlement {
+    reply: ExternalReply,
+    event: Box<Event>,
+    gate: SettlementGate,
+    key: Option<u64>,
+}
+
+impl ExternalSettlement {
+    pub(crate) fn new(reply: ExternalReply, event: Event, gate: SettlementGate, key: u64) -> Self {
+        Self {
+            reply,
+            event: Box::new(event),
+            gate,
+            key: Some(key),
+        }
+    }
+
+    /// The runner's original reply before external admission.
+    #[must_use]
+    pub const fn reply(&self) -> &ExternalReply {
+        &self.reply
+    }
+
+    /// The actual node identity assigned by the runner.
+    #[must_use]
+    pub fn node_id(&self) -> &str {
+        match self.event.as_ref() {
+            Event::NodeFinished { node_id, .. } => node_id,
+            _ => unreachable!("a settlement always carries a node finish"),
+        }
+    }
+
+    /// The terminal event to publish for the chosen disposition.
+    #[must_use]
+    pub fn node_finished(&self, disposition: SettlementDisposition) -> Event {
+        let mut event = self.event.as_ref().clone();
+        if matches!(disposition, SettlementDisposition::PrivacyBlocked)
+            && let Event::NodeFinished { ok, failure, .. } = &mut event
+        {
+            *ok = false;
+            *failure = Some(NodeFailure::PrivacyBlocked);
+        }
+        event
+    }
+
+    /// Admit the terminal frames synchronously and report their disposition to the runner.
+    /// Returns `Ok(false)` after retirement. An admission error keeps the no-reply outcome.
+    pub fn commit<E>(
+        mut self,
+        admit: impl FnOnce(&Self) -> Result<SettlementDisposition, E>,
+    ) -> Result<bool, E> {
+        let gate = self.gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(notices) = gate.as_ref() else {
+            return Ok(false);
+        };
+        let disposition = admit(&self)?;
+        let key = self.key.take().expect("one admission per settlement");
+        // The same gate orders notifications with admission and run teardown.
+        drop(notices.send(SettlementNotice {
+            key,
+            disposition: Some(disposition),
+        }));
+        Ok(true)
+    }
+}
+
+impl Drop for ExternalSettlement {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take()
+            && let Some(notices) = self
+                .gate
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+        {
+            drop(notices.send(SettlementNotice {
+                key,
+                disposition: None,
+            }));
+        }
+    }
+}
+
 impl HostCall {
     /// Create a host call from an external callback.
     pub fn external(
         id: u32,
-        mut request: CallRequest,
+        request: CallRequest,
         replies: UnboundedSender<ExternalReply>,
     ) -> Result<Self, ScriptError> {
+        Self::external_call(request, Replier::External { id, replies })
+    }
+
+    /// Create an external call whose publisher commits its terminal event and reply together.
+    /// Use with a live, unrecorded run and consume or drop each candidate once.
+    pub fn external_with_settlement(
+        id: u32,
+        request: CallRequest,
+        candidates: UnboundedSender<ExternalSettlement>,
+    ) -> Result<Self, ScriptError> {
+        Self::external_call(request, Replier::Settlement { id, candidates })
+    }
+
+    fn external_call(mut request: CallRequest, reply: Replier) -> Result<Self, ScriptError> {
         let agent_input = if request.kind == HostKind::Agent {
             prepare_external_input(&mut request.payload)?
         } else {
             None
         };
-        Ok(Self::new(
-            request,
-            agent_input,
-            Replier::External { id, replies },
-        ))
+        Ok(Self::new(request, agent_input, reply))
+    }
+
+    pub(crate) fn settlement(&self) -> Option<(u32, &UnboundedSender<ExternalSettlement>)> {
+        match &self.reply {
+            Replier::Settlement { id, candidates } => Some((*id, candidates)),
+            _ => None,
+        }
     }
 
     fn new(request: CallRequest, agent_input: Option<AgentInput>, reply: Replier) -> Self {
@@ -170,7 +305,7 @@ impl HostCall {
 impl Replier {
     const fn id(&self) -> u32 {
         match self {
-            Self::Vm { id, .. } | Self::External { id, .. } => *id,
+            Self::Vm { id, .. } | Self::External { id, .. } | Self::Settlement { id, .. } => *id,
         }
     }
 
@@ -191,6 +326,7 @@ impl Replier {
                     value: value.clone(),
                 })
                 .is_ok(),
+            Self::Settlement { .. } => false,
         };
         if !sent {
             tracing::debug!(

@@ -41,7 +41,7 @@ struct Queue {
     state: Arc<WriterState>,
     max_queued_bytes: usize,
     /// Taken by `shutdown`, which closes the queue for every clone at once.
-    lines: Mutex<Option<mpsc::Sender<QueuedFrame>>>,
+    lines: Mutex<Option<mpsc::Sender<QueuedFrames>>>,
     shutdown: Mutex<Shutdown>,
 }
 
@@ -57,6 +57,31 @@ struct QueuedFrame {
     frame: StdoutFrame,
     _event: Option<OwnedSemaphorePermit>,
     written: Option<oneshot::Sender<io::Result<bool>>>,
+}
+
+enum QueuedFrames {
+    Single(QueuedFrame),
+    Settlement(Box<[Option<QueuedFrame>; 3]>),
+}
+
+impl QueuedFrames {
+    fn total_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Single(queued) => Some(queued.frame.len()),
+            Self::Settlement(frames) => frames
+                .iter()
+                .flatten()
+                .map(|queued| queued.frame.len())
+                .try_fold(0usize, usize::checked_add),
+        }
+    }
+
+    fn into_frames(self) -> [Option<QueuedFrame>; 3] {
+        match self {
+            Self::Single(queued) => [Some(queued), None, None],
+            Self::Settlement(frames) => *frames,
+        }
+    }
 }
 
 struct Shutdown {
@@ -141,7 +166,11 @@ impl SdkOut {
     }
 
     pub(super) fn enqueue_line(&self, frame: StdoutFrame) -> io::Result<()> {
-        self.admit(frame, None, None)
+        self.admit(QueuedFrames::Single(QueuedFrame {
+            frame,
+            _event: None,
+            written: None,
+        }))
     }
 
     pub(super) fn enqueue_frame(
@@ -149,23 +178,36 @@ impl SdkOut {
         frame: StdoutFrame,
     ) -> io::Result<oneshot::Receiver<io::Result<bool>>> {
         let (receipt, written) = oneshot::channel();
-        self.admit(frame, None, Some(receipt))?;
+        self.admit(QueuedFrames::Single(QueuedFrame {
+            frame,
+            _event: None,
+            written: Some(receipt),
+        }))?;
         Ok(written)
     }
 
     pub(super) async fn enqueue_event(&self, frame: StdoutFrame) -> io::Result<()> {
+        let permit = self.reserve_event().await?;
+        self.admit(QueuedFrames::Single(QueuedFrame {
+            frame,
+            _event: Some(permit),
+            written: None,
+        }))
+    }
+
+    pub(super) async fn reserve_event(&self) -> io::Result<OwnedSemaphorePermit> {
         let state = &self.0.state;
-        let permit = match Arc::clone(&state.event_capacity).try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(TryAcquireError::Closed) => return Err(io::ErrorKind::BrokenPipe.into()),
+        match Arc::clone(&state.event_capacity).try_acquire_owned() {
+            Ok(permit) => Ok(permit),
+            Err(TryAcquireError::Closed) => Err(io::ErrorKind::BrokenPipe.into()),
             Err(TryAcquireError::NoPermits) => {
                 // A runner awaiting an event may not be polling its own deadline.
                 tracing::debug!("SDK event publication is waiting for stdout");
                 let deadline = self.deadline().expect("SDK run deadline");
                 match timeout_at(deadline, Arc::clone(&state.event_capacity).acquire_owned()).await
                 {
-                    Ok(Ok(permit)) => permit,
-                    Ok(Err(_)) => return Err(io::ErrorKind::BrokenPipe.into()),
+                    Ok(Ok(permit)) => Ok(permit),
+                    Ok(Err(_)) => Err(io::ErrorKind::BrokenPipe.into()),
                     Err(_) => {
                         let error = super::sdk::stdout_timeout();
                         let admission = self.0.lines.lock().unwrap_or_else(PoisonError::into_inner);
@@ -174,12 +216,47 @@ impl SdkOut {
                         if failed {
                             tracing::warn!(%error, "SDK stdout drain timed out");
                         }
-                        return Err(error);
+                        Err(error)
                     },
                 }
             },
+        }
+    }
+
+    pub(super) fn enqueue_settlement(
+        &self,
+        permit: OwnedSemaphorePermit,
+        event: StdoutFrame,
+        tail: Option<StdoutFrame>,
+        reply: Option<StdoutFrame>,
+    ) -> io::Result<Option<oneshot::Receiver<io::Result<bool>>>> {
+        let event = QueuedFrame {
+            frame: event,
+            _event: Some(permit),
+            written: None,
         };
-        self.admit(frame, Some(permit), None)
+        let tail = tail.map(|frame| QueuedFrame {
+            frame,
+            _event: None,
+            written: None,
+        });
+        let (reply, written) = reply.map_or((None, None), |frame| {
+            let (receipt, written) = oneshot::channel();
+            (
+                Some(QueuedFrame {
+                    frame,
+                    _event: None,
+                    written: Some(receipt),
+                }),
+                Some(written),
+            )
+        });
+        self.admit(QueuedFrames::Settlement(Box::new([
+            Some(event),
+            tail,
+            reply,
+        ])))?;
+        Ok(written)
     }
 
     pub(super) fn set_deadline(&self, deadline: Instant) {
@@ -193,12 +270,7 @@ impl SdkOut {
         self.0.state.deadline.get().copied()
     }
 
-    fn admit(
-        &self,
-        frame: StdoutFrame,
-        event: Option<OwnedSemaphorePermit>,
-        written: Option<oneshot::Sender<io::Result<bool>>>,
-    ) -> io::Result<()> {
+    fn admit(&self, frames: QueuedFrames) -> io::Result<()> {
         let queue = &*self.0;
         let state = &queue.state;
         let admission = queue.lines.lock().unwrap_or_else(PoisonError::into_inner);
@@ -208,10 +280,10 @@ impl SdkOut {
         if state.is_broken() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let bytes = frame.len();
+        let bytes = frames.total_bytes();
         let fits = |queued: usize| {
-            queued
-                .checked_add(bytes)
+            bytes
+                .and_then(|bytes| queued.checked_add(bytes))
                 .filter(|total| *total <= queue.max_queued_bytes)
         };
         let admitted = state
@@ -224,22 +296,15 @@ impl SdkOut {
             if newly_broken {
                 tracing::warn!(
                     sdk.queued_bytes = queued,
-                    sdk.frame_bytes = bytes,
+                    sdk.frame_bytes = bytes.unwrap_or(usize::MAX),
                     sdk.max_queued_bytes = queue.max_queued_bytes,
                     "SDK host stopped reading stdout; dropping the rest of the stream"
                 );
             }
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        if sender
-            .send(QueuedFrame {
-                frame,
-                _event: event,
-                written,
-            })
-            .is_err()
-        {
-            state.release(bytes);
+        if sender.send(frames).is_err() {
+            state.release(bytes.expect("checked admission has a byte count"));
             state.latch();
             return Err(io::ErrorKind::BrokenPipe.into());
         }
@@ -297,12 +362,12 @@ impl SdkOut {
     }
 }
 
-fn write_lines<W: Write>(mut writer: W, lines: &mpsc::Receiver<QueuedFrame>, state: &WriterState) {
+fn write_lines<W: Write>(mut writer: W, lines: &mpsc::Receiver<QueuedFrames>, state: &WriterState) {
     for QueuedFrame {
         frame,
         _event,
         written,
-    } in lines
+    } in lines.iter().flat_map(QueuedFrames::into_frames).flatten()
     {
         let result = if state.is_broken() {
             Err(io::ErrorKind::BrokenPipe.into())
@@ -516,6 +581,78 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn settlement_batch_enforces_existing_stdout_byte_cap() {
+        const FULL: usize = b"first\nevent\ntail\nreply\n".len();
+        let frame =
+            |line: &[u8]| StdoutFrame::new(line.to_vec(), super::super::sdk::FrameGate::None);
+
+        for cap in [FULL, FULL - 1] {
+            let (out, buffer, resume) = pause_writer_at_event_flush(cap, frame(b"first\n")).await;
+            let state = &out.0.state;
+            assert_eq!(state.queued_bytes.load(Ordering::Acquire), b"first\n".len());
+            assert_eq!(state.event_capacity.available_permits(), EVENT_CAPACITY - 1);
+
+            let permit = out.reserve_event().await.expect("reserve node event");
+            let settlement = out.enqueue_settlement(
+                permit,
+                frame(b"event\n"),
+                Some(frame(b"tail\n")),
+                Some(frame(b"reply\n")),
+            );
+            if cap == FULL {
+                let receipt = settlement.expect("exact fit").expect("reply receipt");
+                assert_eq!(state.queued_bytes.load(Ordering::Acquire), FULL);
+                assert_eq!(state.event_capacity.available_permits(), EVENT_CAPACITY - 2);
+                assert!(!out.is_broken());
+                resume.send(()).expect("resume the writer");
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(5), receipt)
+                        .await
+                        .expect("reply flushed")
+                        .expect("writer receipt")
+                        .expect("write succeeded")
+                );
+                assert_eq!(shutdown_within(&out, Duration::from_secs(5)), Drain::Clean);
+                assert_eq!(buffer.lines(), ["first", "event", "tail", "reply"]);
+            } else {
+                assert_eq!(settlement.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+                tokio::time::timeout(Duration::from_secs(5), out.broken())
+                    .await
+                    .expect("byte overflow wakes the broken notification");
+                assert_eq!(state.queued_bytes.load(Ordering::Acquire), b"first\n".len());
+                assert_eq!(state.event_capacity.available_permits(), EVENT_CAPACITY - 1);
+                resume.send(()).expect("resume the writer");
+                assert_eq!(shutdown_within(&out, Duration::from_secs(5)), Drain::Broken);
+                assert_eq!(buffer.lines(), ["first"]);
+            }
+            assert_eq!(state.queued_bytes.load(Ordering::Acquire), 0);
+            assert_eq!(state.event_capacity.available_permits(), EVENT_CAPACITY);
+        }
+    }
+
+    async fn pause_writer_at_event_flush(
+        cap: usize,
+        first: StdoutFrame,
+    ) -> (SdkOut, SharedBuf, mpsc::Sender<()>) {
+        let buffer = SharedBuf::default();
+        let (entered, flushing) = mpsc::channel();
+        let (resume, release) = mpsc::channel();
+        let out = SdkOut::new(
+            PausedFlush {
+                buffer: buffer.clone(),
+                gate: Some((entered, release)),
+            },
+            cap,
+        )
+        .expect("start the writer");
+        out.enqueue_event(first).await.expect("first event");
+        flushing
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first event is flushing");
+        (out, buffer, resume)
     }
 
     #[test]

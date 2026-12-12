@@ -34,7 +34,11 @@ use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 use crate::node::NodeRegistry;
 use crate::node::worktree::with_worktree_privacy;
 use crate::pipeline::PipelineSpec;
-use crate::script::{HostCall, HostKind, RunParams, ScriptEvent, ScriptRun, ScriptVm, Thrown};
+use crate::script::{
+    ExternalReply, ExternalSettlement, HostCall, HostKind, RunParams, ScriptEvent, ScriptRun,
+    ScriptVm, SettlementDisposition, SettlementGate, SettlementNotice, Thrown,
+};
+use crate::tool::callback::CutoffPublication;
 use call::{AdmittedInput, CallEnv, CallOutput};
 pub use tape::{
     CallEntry, CallResult, CallUsage, OnMiss, ReplayTape, ScriptRef, ScriptTape,
@@ -438,6 +442,38 @@ struct CallStart {
     identity_blocked: bool,
 }
 
+struct PendingSettlement {
+    running: Running,
+    failure: Option<NodeFailure>,
+    worktree: Option<String>,
+    _cutoff_publication: Option<CutoffPublication>,
+}
+
+struct Settlements {
+    gate: SettlementGate,
+    notices: tokio::sync::mpsc::UnboundedReceiver<SettlementNotice>,
+    pending: BTreeMap<u64, PendingSettlement>,
+    next_key: u64,
+}
+
+impl Settlements {
+    fn new() -> Self {
+        let (notices, receiver) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            gate: SettlementGate::new(notices),
+            notices: receiver,
+            pending: BTreeMap::new(),
+            next_key: 0,
+        }
+    }
+}
+
+impl Drop for Settlements {
+    fn drop(&mut self) {
+        self.gate.close();
+    }
+}
+
 struct PendingCall {
     call: HostCall,
     cancel_watch: Option<AbortHandle>,
@@ -481,6 +517,7 @@ struct Driver<'a> {
     queued_cancels: JoinSet<u64>,
     tasks: JoinSet<(HostCall, CallOutput)>,
     running: HashMap<Id, Running>,
+    settlements: Settlements,
     failed: Vec<String>,
     refused_worktrees: HashSet<String>,
     replay: Option<ReplayTape>,
@@ -529,6 +566,7 @@ impl<'a> Driver<'a> {
             queued_cancels: JoinSet::new(),
             tasks: JoinSet::new(),
             running: HashMap::new(),
+            settlements: Settlements::new(),
             failed: Vec::new(),
             refused_worktrees: HashSet::new(),
             replay,
@@ -543,17 +581,7 @@ impl<'a> Driver<'a> {
         inputs: &ScriptRunInputs,
     ) -> End {
         let deadline_at = inputs.started_at + Duration::from_secs(inputs.spec.budget.timeout_secs);
-        let timeout = deadline_at.saturating_duration_since(Instant::now());
-        let params = RunParams {
-            env: inputs.env.clone(),
-            run_id: inputs.run_id.clone(),
-            clock_ms: inputs.clock_ms,
-            timeout,
-            agents: inputs.spec.agents.keys().cloned().collect(),
-            commands: inputs.spec.commands.keys().cloned().collect(),
-            worktrees: inputs.spec.git.is_some(),
-        };
-        let mut script = match start(params) {
+        let mut script = match start(run_params(inputs, deadline_at)) {
             Ok(script) => script,
             Err(e) => return End::Internal(e.to_string()),
         };
@@ -570,6 +598,13 @@ impl<'a> Driver<'a> {
                 () = &mut deadline => {
                     script.abort();
                     return End::Breach(BudgetKind::WallClock);
+                },
+                Some(notice) = self.settlements.notices.recv() => {
+                    self.account_settlement(notice).await;
+                    if let Some(kind) = self.budget.over_limit() {
+                        script.abort();
+                        return End::Breach(kind);
+                    }
                 },
                 Some(joined) = self.tasks.join_next_with_id() => {
                     if let Some(end) = self.complete(joined).await {
@@ -667,7 +702,7 @@ impl<'a> Driver<'a> {
         if let Some(end) = self.replay_ready().await {
             return Some(end);
         }
-        while self.tasks.len() < self.max_parallel
+        while self.tasks.len() + self.settlements.pending.len() < self.max_parallel
             && let Some((_, call)) = self.pending.by_id.pop_first()
         {
             if let Some(end) = self.start_call(call).await {
@@ -883,6 +918,7 @@ impl<'a> Driver<'a> {
         call: HostCall,
         output: CallOutput,
     ) -> Option<End> {
+        let output = self.offer_settlement(running, &call, output)?;
         self.retain_refused_worktree(&call, output.failure.as_ref());
         self.finish_node(running, output.failure.as_ref()).await;
         if let Some(budget_kind) = self.budget.over_limit() {
@@ -905,13 +941,80 @@ impl<'a> Driver<'a> {
             Ok(value) => call.resolve(&value),
             Err(mut detail) => {
                 // Added after recording, so replay attaches it the same way.
-                if let Some(map) = detail.as_object_mut() {
-                    map.insert("node_id".into(), Value::String(running.node_id.clone()));
-                }
+                attach_node_id(&mut detail, &running.node_id);
                 call.reject(&detail);
             },
         }
         None
+    }
+
+    fn offer_settlement(
+        &mut self,
+        running: &Running,
+        call: &HostCall,
+        output: CallOutput,
+    ) -> Option<CallOutput> {
+        let Some((id, candidates)) = call.settlement().filter(|_| {
+            self.replay.is_none()
+                && self.env.recorder.is_none()
+                && self.budget.over_limit().is_none()
+        }) else {
+            return Some(output);
+        };
+        let worktree = (call.kind == HostKind::Worktree)
+            .then(|| call.payload["name"].as_str().map(str::to_owned))
+            .flatten();
+        let event = self.node_finished(running, output.failure.as_ref());
+        let reply = ExternalReply {
+            id,
+            ok: output.js.is_ok(),
+            value: match output.js {
+                Ok(value) => value,
+                Err(mut detail) => {
+                    attach_node_id(&mut detail, &running.node_id);
+                    detail
+                },
+            },
+        };
+        let key = self.settlements.next_key;
+        self.settlements.next_key += 1;
+        self.settlements.pending.insert(
+            key,
+            PendingSettlement {
+                running: running.clone(),
+                failure: output.failure,
+                worktree,
+                _cutoff_publication: output.cutoff_publication,
+            },
+        );
+        let candidate = ExternalSettlement::new(reply, event, self.settlements.gate.clone(), key);
+        // A closed publisher drops the candidate into the no-reply path.
+        drop(candidates.send(candidate));
+        None
+    }
+
+    async fn account_settlement(&mut self, notice: SettlementNotice) {
+        let Some(pending) = self.settlements.pending.remove(&notice.key) else {
+            return;
+        };
+        let failure = if matches!(
+            notice.disposition,
+            Some(SettlementDisposition::PrivacyBlocked)
+        ) {
+            Some(&NodeFailure::PrivacyBlocked)
+        } else {
+            pending.failure.as_ref()
+        };
+        if matches!(failure, Some(NodeFailure::PrivacyBlocked))
+            && let Some(worktree) = pending.worktree
+        {
+            self.refused_worktrees.insert(worktree);
+        }
+        if notice.disposition.is_none() {
+            self.finish_node(&pending.running, failure).await;
+        } else if failure.is_some() {
+            self.failed.push(pending.running.node_id);
+        }
     }
 
     fn retain_refused_worktree(&mut self, call: &HostCall, failure: Option<&NodeFailure>) {
@@ -929,15 +1032,19 @@ impl<'a> Driver<'a> {
         }
         self.runner
             .sink
-            .record(Event::NodeFinished {
-                run_id: self.run_id.clone(),
-                node_id: running.node_id.clone(),
-                node_kind: running.kind.as_str().to_string(),
-                metadata: running.metadata.clone(),
-                ok: failure.is_none(),
-                failure: failure.cloned(),
-            })
+            .record(self.node_finished(running, failure))
             .await;
+    }
+
+    fn node_finished(&self, running: &Running, failure: Option<&NodeFailure>) -> Event {
+        Event::NodeFinished {
+            run_id: self.run_id.clone(),
+            node_id: running.node_id.clone(),
+            node_kind: running.kind.as_str().to_string(),
+            metadata: running.metadata.clone(),
+            ok: failure.is_none(),
+            failure: failure.cloned(),
+        }
     }
 
     async fn finish_unsettled(
@@ -957,28 +1064,65 @@ impl<'a> Driver<'a> {
     /// `node_finished`. A call that finished at the same moment keeps its
     /// own outcome.
     async fn cancel_in_flight(&mut self, reason: &str) {
+        self.settlements.gate.close();
+        while let Ok(notice) = self.settlements.notices.try_recv() {
+            self.account_settlement(notice).await;
+        }
+        while let Some((&key, _)) = self.settlements.pending.first_key_value() {
+            self.account_settlement(SettlementNotice {
+                key,
+                disposition: None,
+            })
+            .await;
+        }
         self.cancel_ordered(reason).await;
         self.tasks.abort_all();
         self.queued_cancels.shutdown().await;
         while let Some(joined) = self.tasks.join_next_with_id().await {
-            let (id, failure) = match joined {
+            match joined {
                 Ok((id, (call, output))) => {
                     self.retain_refused_worktree(&call, output.failure.as_ref());
-                    (id, output.failure)
+                    self.finish_cancelled_task(id, output.failure.as_ref())
+                        .await;
                 },
-                Err(error) => (
-                    error.id(),
-                    Some(NodeFailure::Cancelled {
-                        reason: reason.to_string(),
-                    }),
-                ),
-            };
-            if let Some(running) = self.running.remove(&id) {
-                let usage = call::usage_of(running.call_budget.as_deref(), running.pii);
-                self.finish_unsettled(&running, failure.as_ref(), CallResult::Unsettled, usage)
+                Err(error) => {
+                    self.finish_cancelled_task(
+                        error.id(),
+                        Some(&NodeFailure::Cancelled {
+                            reason: reason.to_string(),
+                        }),
+                    )
                     .await;
+                },
             }
         }
+    }
+
+    async fn finish_cancelled_task(&mut self, id: Id, failure: Option<&NodeFailure>) {
+        if let Some(running) = self.running.remove(&id) {
+            let usage = call::usage_of(running.call_budget.as_deref(), running.pii);
+            self.finish_unsettled(&running, failure, CallResult::Unsettled, usage)
+                .await;
+        }
+    }
+}
+
+fn run_params(inputs: &ScriptRunInputs, deadline_at: Instant) -> RunParams {
+    let timeout = deadline_at.saturating_duration_since(Instant::now());
+    RunParams {
+        env: inputs.env.clone(),
+        run_id: inputs.run_id.clone(),
+        clock_ms: inputs.clock_ms,
+        timeout,
+        agents: inputs.spec.agents.keys().cloned().collect(),
+        commands: inputs.spec.commands.keys().cloned().collect(),
+        worktrees: inputs.spec.git.is_some(),
+    }
+}
+
+fn attach_node_id(detail: &mut Value, node_id: &str) {
+    if let Some(map) = detail.as_object_mut() {
+        map.insert("node_id".into(), Value::String(node_id.to_string()));
     }
 }
 
