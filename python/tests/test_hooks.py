@@ -430,6 +430,34 @@ class TestStubHooks:
             "abort": "UnformattableError: exception message unavailable",
         }
 
+    def test_exception_text_with_custom_format_still_sends_an_abort(
+        self, hook_worker: Path
+    ) -> None:
+        class ExceptionText(str):
+            def __format__(self, _format_spec: str) -> str:
+                raise ValueError("formatting failed")
+
+        class HookError(Exception):
+            def __str__(self) -> str:
+                return ExceptionText("hook failed")
+
+        def refuse(_ctx: HookContext, _kind: LlmCallKind) -> None:
+            raise HookError
+
+        configure(hook_worker, asks=[ask_hook(21, "before_llm_call", llm_call="turn")])
+        result = asyncio.run(
+            orno.run(
+                lambda _: PLAN, ask, hooks={"before_llm_call": refuse}, timeout_secs=1
+            )
+        )
+
+        assert result.output == "done"
+        assert worker_frames(hook_worker)[2] == {
+            "type": "hook_result",
+            "id": 21,
+            "abort": "HookError: hook failed",
+        }
+
     def test_run_deadline_bounds_hook_cleanup(self, hook_worker: Path) -> None:
         configure(hook_worker, asks=[ask_hook(21, "before_llm_call", llm_call="turn")])
 

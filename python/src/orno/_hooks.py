@@ -80,7 +80,7 @@ def _exception_reason(error: BaseException) -> str:
         message = str(error)
     except (Exception, asyncio.CancelledError):
         message = "exception message unavailable"
-    return f"{type(error).__name__}: {message}"
+    return "".join((type(error).__name__, ": ", message))
 
 
 class _HookRunner:
