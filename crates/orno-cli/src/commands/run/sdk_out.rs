@@ -43,6 +43,8 @@ struct Queue {
     /// Taken by `shutdown`, which closes the queue for every clone at once.
     lines: Mutex<Option<mpsc::Sender<QueuedFrames>>>,
     shutdown: Mutex<Shutdown>,
+    #[cfg(test)]
+    settlement_checkpoint: Mutex<Option<tests::AdmissionCheckpoint>>,
 }
 
 /// What the writer thread shares with the producers.
@@ -57,6 +59,14 @@ struct QueuedFrame {
     frame: StdoutFrame,
     _event: Option<OwnedSemaphorePermit>,
     written: Option<oneshot::Sender<io::Result<bool>>>,
+}
+
+type WriteReceipt = oneshot::Receiver<io::Result<bool>>;
+
+pub(super) struct SettlementFrames {
+    pub(super) event: StdoutFrame,
+    pub(super) tail: Option<StdoutFrame>,
+    pub(super) reply: Option<StdoutFrame>,
 }
 
 enum QueuedFrames {
@@ -151,6 +161,8 @@ impl SdkOut {
                 writer_done,
                 result: None,
             }),
+            #[cfg(test)]
+            settlement_checkpoint: Mutex::new(None),
         })))
     }
 
@@ -186,8 +198,16 @@ impl SdkOut {
         Ok(written)
     }
 
+    #[cfg(test)]
     pub(super) async fn enqueue_event(&self, frame: StdoutFrame) -> io::Result<()> {
-        let permit = self.reserve_event().await?;
+        self.enqueue_reserved_event(self.reserve_event().await?, frame)
+    }
+
+    pub(super) fn enqueue_reserved_event(
+        &self,
+        permit: OwnedSemaphorePermit,
+        frame: StdoutFrame,
+    ) -> io::Result<()> {
         self.admit(QueuedFrames::Single(QueuedFrame {
             frame,
             _event: Some(permit),
@@ -223,13 +243,26 @@ impl SdkOut {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn enqueue_settlement(
         &self,
         permit: OwnedSemaphorePermit,
         event: StdoutFrame,
         tail: Option<StdoutFrame>,
         reply: Option<StdoutFrame>,
-    ) -> io::Result<Option<oneshot::Receiver<io::Result<bool>>>> {
+    ) -> io::Result<Option<WriteReceipt>> {
+        let frames = SettlementFrames { event, tail, reply };
+        self.enqueue_settlement_with(permit, frames, |push| push().map(|()| true))
+            .map(|(_, receipt)| receipt)
+    }
+
+    pub(super) fn enqueue_settlement_with(
+        &self,
+        permit: OwnedSemaphorePermit,
+        frames: SettlementFrames,
+        arbitrate: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<bool>,
+    ) -> io::Result<(bool, Option<WriteReceipt>)> {
+        let SettlementFrames { event, tail, reply } = frames;
         let event = QueuedFrame {
             frame: event,
             _event: Some(permit),
@@ -251,12 +284,11 @@ impl SdkOut {
                 Some(written),
             )
         });
-        self.admit(QueuedFrames::Settlement(Box::new([
-            Some(event),
-            tail,
-            reply,
-        ])))?;
-        Ok(written)
+        let admitted = self.admit_with(
+            QueuedFrames::Settlement(Box::new([Some(event), tail, reply])),
+            arbitrate,
+        )?;
+        Ok((admitted, written.filter(|_| admitted)))
     }
 
     pub(super) fn set_deadline(&self, deadline: Instant) {
@@ -271,6 +303,19 @@ impl SdkOut {
     }
 
     fn admit(&self, frames: QueuedFrames) -> io::Result<()> {
+        self.admit_with(frames, |push| push().map(|()| true))
+            .map(drop)
+    }
+
+    fn admit_with(
+        &self,
+        frames: QueuedFrames,
+        arbitrate: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        #[cfg(test)]
+        if matches!(&frames, QueuedFrames::Settlement(_)) {
+            tests::reach_admission_checkpoint(self);
+        }
         let queue = &*self.0;
         let state = &queue.state;
         let admission = queue.lines.lock().unwrap_or_else(PoisonError::into_inner);
@@ -281,34 +326,43 @@ impl SdkOut {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         let bytes = frames.total_bytes();
+        let mut frames = Some(frames);
         let fits = |queued: usize| {
             bytes
                 .and_then(|bytes| queued.checked_add(bytes))
                 .filter(|total| *total <= queue.max_queued_bytes)
         };
-        let admitted = state
-            .queued_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, fits);
-        if let Err(queued) = admitted {
-            // A gap in the stream is fatal, so every later frame is refused too.
-            let newly_broken = state.latch();
-            drop(admission);
-            if newly_broken {
-                tracing::warn!(
-                    sdk.queued_bytes = queued,
-                    sdk.frame_bytes = bytes.unwrap_or(usize::MAX),
-                    sdk.max_queued_bytes = queue.max_queued_bytes,
-                    "SDK host stopped reading stdout; dropping the rest of the stream"
-                );
+        let mut overflow = None;
+        let result = arbitrate(&mut || {
+            let frames = frames.take().expect("FIFO admission runs once");
+            if let Err(queued) =
+                state
+                    .queued_bytes
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, fits)
+            {
+                // A gap in the stream is fatal, so every later frame is refused too.
+                if state.latch() {
+                    overflow = Some(queued);
+                }
+                return Err(io::ErrorKind::BrokenPipe.into());
             }
-            return Err(io::ErrorKind::BrokenPipe.into());
+            if sender.send(frames).is_err() {
+                state.release(bytes.expect("checked admission has a byte count"));
+                state.latch();
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(())
+        });
+        drop(admission);
+        if let Some(queued) = overflow {
+            tracing::warn!(
+                sdk.queued_bytes = queued,
+                sdk.frame_bytes = bytes.unwrap_or(usize::MAX),
+                sdk.max_queued_bytes = queue.max_queued_bytes,
+                "SDK host stopped reading stdout; dropping the rest of the stream"
+            );
         }
-        if sender.send(frames).is_err() {
-            state.release(bytes.expect("checked admission has a byte count"));
-            state.latch();
-            return Err(io::ErrorKind::BrokenPipe.into());
-        }
-        Ok(())
+        result
     }
 
     pub(super) fn is_broken(&self) -> bool {
@@ -441,7 +495,7 @@ impl Drop for DrainGuard {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::commands::run) mod tests {
     use std::io::{self, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
@@ -449,6 +503,44 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    pub(super) type AdmissionCheckpoint = (oneshot::Sender<()>, mpsc::Receiver<()>);
+
+    pub(in crate::commands::run) fn pause_settlement_admission(
+        out: &SdkOut,
+    ) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, wait) = oneshot::channel();
+        let (resume, paused) = mpsc::channel();
+        let previous = out
+            .0
+            .settlement_checkpoint
+            .lock()
+            .unwrap()
+            .replace((entered, paused));
+        assert!(previous.is_none(), "only one settlement checkpoint");
+        (wait, resume)
+    }
+
+    pub(super) fn reach_admission_checkpoint(out: &SdkOut) {
+        let checkpoint = out.0.settlement_checkpoint.lock().unwrap().take();
+        if let Some((entered, resume)) = checkpoint {
+            entered.send(()).expect("test is waiting for FIFO entry");
+            resume
+                .recv_timeout(Duration::from_secs(5))
+                .expect("resume admission");
+        }
+    }
+
+    pub(in crate::commands::run) fn hold_available_event_permits(
+        out: &SdkOut,
+    ) -> OwnedSemaphorePermit {
+        let capacity = &out.0.state.event_capacity;
+        let available = u32::try_from(capacity.available_permits()).expect("event capacity fits");
+        assert!(available > 0, "fixture needs event capacity to hold");
+        Arc::clone(capacity)
+            .try_acquire_many_owned(available)
+            .expect("hold the remaining event permits")
+    }
 
     /// An in-memory stdout the test can read back after shutdown.
     #[derive(Clone, Default)]

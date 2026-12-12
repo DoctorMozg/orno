@@ -34,7 +34,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 
-use super::sdk_out::{STDOUT_DRAIN_GRACE, SdkOut};
+use super::sdk_out::{STDOUT_DRAIN_GRACE, SdkOut, SettlementFrames};
 
 use super::{RunFlags, max_parallel_calls};
 
@@ -67,6 +67,8 @@ pub(super) struct Session {
     callbacks: Arc<CallbackHub>,
     callback_calls: mpsc::UnboundedReceiver<CallbackCall>,
     structured_replies: serde_json::Result<HashMap<String, Arc<StructuredReply>>>,
+    #[cfg(all(test, unix))]
+    fixture_candidate: Option<mpsc::UnboundedSender<ExternalSettlement>>,
 }
 
 struct StructuredReply {
@@ -288,6 +290,8 @@ impl Session {
             callbacks,
             callback_calls,
             structured_replies: Ok(HashMap::new()),
+            #[cfg(all(test, unix))]
+            fixture_candidate: None,
         };
         let ready = json!({
             "type": "ready",
@@ -337,6 +341,8 @@ impl Session {
         // pending callback invocations instead.
         tasks.spawn(async move {
             let (candidates, mut receiver) = mpsc::unbounded_channel();
+            #[cfg(all(test, unix))]
+            let candidates = self.fixture_candidate.take().unwrap_or(candidates);
             let result = bridge_with_replies(
                 &mut self,
                 &events,
@@ -794,27 +800,24 @@ impl InFlight {
             let (deltas_safe, tail) = tail?;
             let (disposition, line) =
                 call.encode_settlement_reply(snapshot, &candidate, deltas_safe)?;
-            let (tail, reply, protocol_failure) = match line {
-                Ok(line) => {
-                    let gate = FrameGate::Reply(Arc::clone(&self.reply_window));
-                    (tail, Some(StdoutFrame::new(line, gate)), None)
-                },
-                Err(error) => (None, None, Some(error)),
-            };
-            let event = candidate.node_finished(disposition);
+            let mut event = candidate.node_finished(disposition);
+            ExternalSettlement::protect_terminal_fields(&mut event, snapshot);
             let envelope = EventEnvelope::new(*seq + 1, event);
-            let frame = SdkEventSink::encode_event(&envelope)?;
-            let mut receipt = None;
-            if self.reply_window.is_open()
-                && candidate.commit(|_| {
-                    receipt = sink.out.enqueue_settlement(permit, frame, tail, reply)?;
-                    *seq += 1;
-                    sink.note_settlement(envelope.event);
-                    Ok::<_, io::Error>(disposition)
-                })?
-                && let Some(error) = protocol_failure
-            {
-                return Err(error);
+            let (frames, protocol_failure) =
+                self.prepare_settlement_frames(&envelope, tail, line)?;
+            let (admitted, receipt) = sink.out.enqueue_settlement_with(permit, frames, |push| {
+                if self.reply_window.is_open() {
+                    candidate.commit(|_| push().map(|()| disposition))
+                } else {
+                    Ok(false)
+                }
+            })?;
+            if admitted {
+                *seq += 1;
+                sink.note_terminal(envelope.event);
+                if let Some(error) = protocol_failure {
+                    return Err(error);
+                }
             }
             Ok(receipt)
         };
@@ -835,6 +838,23 @@ impl InFlight {
             flushed,
         });
         Ok(())
+    }
+
+    fn prepare_settlement_frames(
+        &self,
+        envelope: &EventEnvelope,
+        tail: Option<StdoutFrame>,
+        line: Result<Vec<u8>>,
+    ) -> serde_json::Result<(SettlementFrames, Option<anyhow::Error>)> {
+        let event = SdkEventSink::encode_event(envelope)?;
+        let (tail, reply, protocol_failure) = match line {
+            Ok(line) => {
+                let gate = FrameGate::Reply(Arc::clone(&self.reply_window));
+                (tail, Some(StdoutFrame::new(line, gate)), None)
+            },
+            Err(error) => (None, None, Some(error)),
+        };
+        Ok((SettlementFrames { event, tail, reply }, protocol_failure))
     }
 
     #[cfg(test)]
@@ -1515,16 +1535,14 @@ async fn wait_for_flush(
         .context("writing an SDK run response")
 }
 
-pub(super) fn event_sink(out: SdkOut) -> Arc<SdkEventSink> {
-    Arc::new(SdkEventSink {
-        out,
-        seq: tokio::sync::Mutex::new(0),
-        terminal: Mutex::new(TerminalEvents::default()),
-    })
+#[cfg(test)]
+fn event_sink(out: SdkOut) -> Arc<SdkEventSink> {
+    SdkEventSink::new(out, None)
 }
 
 pub(super) struct SdkEventSink {
     out: SdkOut,
+    redactor: Option<Arc<Redactor>>,
     seq: tokio::sync::Mutex<u64>,
     terminal: Mutex<TerminalEvents>,
 }
@@ -1532,8 +1550,7 @@ pub(super) struct SdkEventSink {
 #[derive(Default)]
 struct TerminalEvents {
     finished: bool,
-    // The signal path emits RunFinished after dropping the runner's ledger.
-    failed_settlements: Vec<String>,
+    failed_nodes: Vec<String>,
 }
 
 struct SettlementSlot<'a> {
@@ -1556,6 +1573,15 @@ async fn reserve_settlement(
 }
 
 impl SdkEventSink {
+    pub(super) fn new(out: SdkOut, redactor: Option<Arc<Redactor>>) -> Arc<Self> {
+        Arc::new(Self {
+            out,
+            redactor,
+            seq: tokio::sync::Mutex::new(0),
+            terminal: Mutex::new(TerminalEvents::default()),
+        })
+    }
+
     fn encode_event(envelope: &EventEnvelope) -> serde_json::Result<StdoutFrame> {
         StdoutFrame::json(
             &EventFrame {
@@ -1570,13 +1596,20 @@ impl SdkEventSink {
         self.terminal.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn note_settlement(&self, event: Event) {
-        if let Event::NodeFinished {
-            node_id, ok: false, ..
-        } = event
-        {
-            self.terminal().failed_settlements.push(node_id);
+    fn note_terminal(&self, event: Event) {
+        match event {
+            Event::NodeFinished {
+                node_id, ok: false, ..
+            } => {
+                self.terminal().failed_nodes.push(node_id);
+            },
+            Event::RunFinished { .. } => self.terminal().finished = true,
+            _ => {},
         }
+    }
+
+    pub(super) fn failed_nodes(&self) -> Vec<String> {
+        self.terminal().failed_nodes.clone()
     }
 }
 
@@ -1585,35 +1618,48 @@ impl EventSink for SdkEventSink {
     async fn record(&self, mut event: Event) {
         // Keep sequence assignment and enqueue ordered across concurrent producers.
         let mut seq = self.seq.lock().await;
-        let finished = matches!(event, Event::RunFinished { .. });
-        if finished {
+        if let Event::RunFinished {
+            ok,
+            error,
+            failed_nodes,
+            ..
+        } = &mut event
+        {
             let terminal = self.terminal();
             if terminal.finished {
                 return;
             }
-            if let Event::RunFinished {
-                ok: false,
-                error: None,
-                failed_nodes,
-                ..
-            } = &mut event
-            {
-                failed_nodes.splice(..0, terminal.failed_settlements.iter().cloned());
+            if !*ok && error.is_none() {
+                failed_nodes.splice(..0, terminal.failed_nodes.iter().cloned());
+            } else {
+                failed_nodes.clone_from(&terminal.failed_nodes);
             }
         }
-        let envelope = EventEnvelope::new(*seq + 1, event);
-        let result = match Self::encode_event(&envelope) {
-            Ok(frame) => self.out.enqueue_event(frame).await,
-            Err(error) => Err(error.into()),
-        };
-        match result {
-            Ok(()) => {
-                *seq += 1;
-                if finished {
-                    self.terminal().finished = true;
-                }
-            },
-            Err(error) => tracing::debug!(%error, "SDK event publication stopped"),
+        let result = async {
+            let permit = self.out.reserve_event().await?;
+            let enqueue = |event| {
+                let envelope = EventEnvelope::new(*seq + 1, event);
+                let frame = Self::encode_event(&envelope)?;
+                self.out.enqueue_reserved_event(permit, frame)?;
+                Ok::<_, io::Error>(envelope.event)
+            };
+            let event = if let Some(redactor) = &self.redactor
+                && matches!(event, Event::NodeFinished { .. })
+            {
+                redactor.with_snapshot(|snapshot| {
+                    ExternalSettlement::protect_terminal_fields(&mut event, snapshot);
+                    enqueue(event)
+                })?
+            } else {
+                enqueue(event)?
+            };
+            *seq += 1;
+            self.note_terminal(event);
+            Ok::<_, io::Error>(())
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::debug!(%error, "SDK event publication stopped");
         }
     }
 }
@@ -2126,7 +2172,7 @@ impl StdoutFrame {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::commands::run) mod tests {
     use std::collections::{BTreeMap, HashMap};
     use std::future::Future;
     use std::io::{self, BufRead, BufReader, Write};
@@ -2138,7 +2184,7 @@ mod tests {
 
     use orno_core::agent::cancel_pair;
     use orno_core::error::{ScriptError, ToolError};
-    use orno_core::events::{InMemorySink, Redactor, RunFailure};
+    use orno_core::events::{BudgetKind, InMemorySink, Redactor, RunFailure};
     use orno_core::execution::{RunnerConfig, ScriptRunInputs, ScriptRunner, ScriptTape};
     use orno_core::node::NodeRegistry;
     use orno_core::pipeline::{BashEnv, CallbackToolSpec, SearchPolicy};
@@ -2160,7 +2206,46 @@ mod tests {
 
     type Invoke<'a> = Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>;
 
-    fn lookup(hub: &Arc<CallbackHub>) -> CallbackToolHandler {
+    #[cfg(unix)]
+    pub(in crate::commands::run) fn signal_fixture_session(
+        out: SdkOut,
+        callbacks: Arc<CallbackHub>,
+        callback_calls: UnboundedReceiver<CallbackCall>,
+        hold_candidate: bool,
+    ) -> (
+        Session,
+        oneshot::Sender<()>,
+        UnboundedReceiver<super::ExternalSettlement>,
+    ) {
+        let (frames, incoming) = mpsc::channel(1);
+        let (connection, disconnected) = oneshot::channel();
+        let (fixture_candidate, held) = mpsc::unbounded_channel();
+        let call = serde_json::from_value(json!({
+            "type": "call", "id": 41, "kind": "cmd", "name": "failed", "payload": {}
+        }))
+        .expect("valid SDK fixture call");
+        frames.try_send(Ok(call)).expect("queue the SDK call");
+        tokio::spawn(async move {
+            // Keep stdin connected until after the interrupt finishes.
+            frames.closed().await;
+        });
+        (
+            Session {
+                run_id: "run_test".into(),
+                disconnected,
+                out,
+                incoming,
+                callbacks,
+                callback_calls,
+                structured_replies: Ok(HashMap::new()),
+                fixture_candidate: hold_candidate.then_some(fixture_candidate),
+            },
+            connection,
+            held,
+        )
+    }
+
+    pub(in crate::commands::run) fn lookup(hub: &Arc<CallbackHub>) -> CallbackToolHandler {
         let spec: CallbackToolSpec = serde_json::from_value(json!({
             "description": "Look a user up by name.",
             "input_schema": {"type": "object"},
@@ -2170,7 +2255,7 @@ mod tests {
         CallbackToolHandler::new("lookup", &spec, Arc::clone(hub))
     }
 
-    fn invocation(bash_env: &BashEnv) -> ToolInvocation<'_> {
+    pub(in crate::commands::run) fn invocation(bash_env: &BashEnv) -> ToolInvocation<'_> {
         ToolInvocation {
             run_id: "run_test",
             node_id: "helper#1",
@@ -2642,6 +2727,8 @@ mod tests {
             callbacks: Arc::clone(hub),
             callback_calls: calls,
             structured_replies: Ok(HashMap::new()),
+            #[cfg(unix)]
+            fixture_candidate: None,
         };
         (session, frames)
     }
@@ -3486,6 +3573,8 @@ mod tests {
             callbacks,
             callback_calls,
             structured_replies: Ok(HashMap::new()),
+            #[cfg(unix)]
+            fixture_candidate: None,
         };
         (session, requests)
     }
@@ -3527,7 +3616,7 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct CapturedFrames(Arc<std::sync::Mutex<Vec<u8>>>);
+    pub(in crate::commands::run) struct CapturedFrames(Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl Write for CapturedFrames {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -3639,6 +3728,668 @@ mod tests {
         for (stream, after_admission) in [(false, false), (true, false), (true, true)] {
             assert_settlement_registration(stream, after_admission).await;
         }
+    }
+
+    const SETTLEMENT_STDERR: &str = "command failed: opaque-late-settlement-fixture";
+
+    struct SettlementRepairFixture;
+
+    #[async_trait::async_trait]
+    impl orno_core::node::NodeExecutor for SettlementRepairFixture {
+        async fn execute(
+            &self,
+            run_id: &str,
+            id: &str,
+            request: orno_core::node::NodeRequest,
+        ) -> Result<orno_core::node::NodeResponse, orno_core::error::NodeError> {
+            if matches!(&request, orno_core::node::NodeRequest::Shell(_)) {
+                return Ok(orno_core::node::NodeResponse {
+                    node_id: id.into(),
+                    output: json!({"exit_code": 3, "stderr": SETTLEMENT_STDERR}),
+                });
+            }
+            SettlementFixture.execute(run_id, id, request).await
+        }
+    }
+
+    fn settlement_repair_runner(
+        sink: Arc<dyn orno_core::events::EventSink>,
+        redactor: Arc<Redactor>,
+        budget: &Value,
+        executor: Arc<dyn orno_core::node::NodeExecutor>,
+    ) -> (ScriptRunner, ScriptRunInputs) {
+        let plan = json!({
+            "budget": budget,
+            "commands": {"failed": {"argv": ["fixture"]}},
+            "agents": {"helper": {"model": "m", "provider": "openai", "allowed_tools": [],
+                "policy": {"max_iterations": 1, "max_total_tokens": 1000, "max_tool_calls": 0,
+                    "max_subagent_depth": 0, "allow_mutations": false, "allow_network": false}}}
+        });
+        let inputs = ScriptRunInputs {
+            run_id: "run_test".into(),
+            spec: Arc::new(serde_json::from_value(plan.clone()).expect("run plan")),
+            env: BTreeMap::new(),
+            clock_ms: 0.0,
+            plan_value: plan,
+            tape: ScriptTape::default(),
+            started_at: tokio::time::Instant::now(),
+        };
+        let mut registry = NodeRegistry::new();
+        registry.register("agent", executor.clone());
+        registry.register("shell", executor);
+        let runner = ScriptRunner::new(sink, Arc::new(registry), redactor, RunnerConfig::default());
+        (runner, inputs)
+    }
+
+    #[tokio::test]
+    async fn sdk_settlement_redacts_failed_command_diagnostics_at_admission() {
+        let (out, captured, first_flush, resume) = PausedSettlementWriter::start();
+        let sink = super::event_sink(out.clone());
+        let redactor = Arc::new(Redactor::default());
+        let (runner, inputs) = settlement_repair_runner(
+            sink.clone(),
+            redactor.clone(),
+            &json!({"max_agent_calls": 1, "timeout_secs": 10}),
+            Arc::new(SettlementRepairFixture),
+        );
+        out.set_deadline(inputs.started_at + Duration::from_secs(10));
+        let (events, incoming) = mpsc::unbounded_channel();
+        let (settlement, mut candidates) = mpsc::unbounded_channel();
+        let (call, mut in_flight) = prepare_failed_command(41, 1, settlement);
+        events.send(ScriptEvent::Call(call)).expect("send call");
+        let mut run = std::pin::pin!(
+            runner.run_with(inputs, |_| { Ok(super::ScriptRun::external(incoming)) })
+        );
+        let candidate = beside(run.as_mut(), "run", candidates.recv())
+            .await
+            .expect("command completed");
+        assert_eq!(candidate.reply().value["stderr"], SETTLEMENT_STDERR);
+        tokio::time::timeout(STEP_BOUND, first_flush)
+            .await
+            .expect("writer starts")
+            .expect("first flush held");
+        let slot = reserve_after_checkpoint(&sink, async {
+            redactor.register(LATE_SETTLEMENT_TOKEN);
+        })
+        .await;
+        in_flight
+            .commit_reply(slot, &redactor, candidate)
+            .expect("admit failed command");
+        resume.send(()).expect("resume writer");
+        wait_for_settlement_reply(&mut in_flight).await;
+        events
+            .send(ScriptEvent::Finished(Ok(None)))
+            .expect("finish after reply");
+        let outcome = tokio::time::timeout(STEP_BOUND, run)
+            .await
+            .expect("finish run");
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.failed_nodes, ["failed#1"]);
+
+        let frames = drain_captured_frames(&out, &captured);
+        assert_late_diagnostic_frames(&frames);
+        let bytes = captured.0.lock().unwrap();
+        assert!(
+            !std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains(LATE_SETTLEMENT_TOKEN)
+        );
+    }
+
+    fn assert_late_diagnostic_frames(frames: &[Value]) {
+        let terminal = terminal_frames(frames);
+        let [node, reply, summary] = terminal.as_slice() else {
+            panic!("expected only the command finish, reply and run summary: {terminal:?}");
+        };
+        let node = &node["event"]["event"];
+        assert_eq!(node["node_id"], "failed#1");
+        assert_eq!(node["ok"], false);
+        assert_eq!(node["failure"]["kind"], "node_payload_failure");
+        assert_eq!(node["failure"]["exit_code"], 3);
+        assert_eq!(reply["type"], "reply");
+        assert_eq!(reply["id"], 41);
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["value"]["ok"], false);
+        assert_eq!(reply["value"]["exit_code"], 3);
+        assert_eq!(reply["value"]["stderr"], "command failed: ***");
+        assert_eq!(node["failure"]["stderr_tail"], reply["value"]["stderr"]);
+        assert_eq!(
+            summary["event"]["event"]["failed_nodes"],
+            json!(["failed#1"])
+        );
+    }
+
+    fn prepare_failed_command(
+        id: u32,
+        seq: u32,
+        settlement: mpsc::UnboundedSender<super::ExternalSettlement>,
+    ) -> (super::HostCall, InFlight) {
+        let call = super::HostCall::external_with_settlement(
+            id,
+            super::CallRequest {
+                kind: HostKind::Cmd,
+                name: "failed".into(),
+                seq,
+                payload: json!({}),
+                metadata: orno_core::events::CallMetadata::default(),
+            },
+            settlement,
+        )
+        .expect("SDK command");
+        let mut in_flight = InFlight::default();
+        in_flight.calls.insert(
+            id,
+            PendingCall {
+                kind: HostKind::Cmd,
+                node_id: Arc::from(format!("failed#{seq}")),
+                structured_reply: None,
+                agent: None,
+            },
+        );
+        (call, in_flight)
+    }
+
+    fn terminal_frames(frames: &[Value]) -> Vec<&Value> {
+        frames
+            .iter()
+            .filter(|frame| {
+                frame["type"] == "reply"
+                    || matches!(
+                        frame["event"]["event"]["type"].as_str(),
+                        Some("node_finished" | "run_finished")
+                    )
+            })
+            .collect()
+    }
+
+    async fn settlement_slot(sink: &super::SdkEventSink) -> super::SettlementSlot<'_> {
+        tokio::time::timeout(STEP_BOUND, super::reserve_settlement(Some(sink)))
+            .await
+            .expect("settlement gets a slot")
+            .expect("reserve event capacity")
+    }
+
+    async fn wait_for_settlement_reply(in_flight: &mut InFlight) {
+        assert!(
+            tokio::time::timeout(STEP_BOUND, in_flight.wait_written())
+                .await
+                .expect("settlement reply flushes")
+                .expect("write receipt")
+        );
+    }
+
+    struct HoldRunnerFinish {
+        sink: Arc<super::SdkEventSink>,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        published: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl super::EventSink for HoldRunnerFinish {
+        async fn record(&self, event: super::Event) {
+            let held = matches!(&event, super::Event::NodeFinished { node_id, .. } if node_id == "failed#1");
+            if held {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.sink.record(event).await;
+            if held {
+                self.published.notify_one();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_settlement_orders_failed_nodes_by_mixed_publication() {
+        assert_mixed_publication(false).await;
+    }
+
+    #[tokio::test]
+    async fn sdk_settlement_preserves_runner_first_failure_order() {
+        assert_mixed_publication(true).await;
+    }
+
+    async fn assert_mixed_publication(runner_first: bool) {
+        let captured = CapturedFrames::default();
+        let out = SdkOut::new(captured.clone(), 4096).expect("start writer");
+        let sink = Arc::new(HoldRunnerFinish {
+            sink: super::event_sink(out.clone()),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            published: tokio::sync::Notify::new(),
+        });
+        let redactor = Arc::new(Redactor::default());
+        let (runner, inputs) = settlement_repair_runner(
+            sink.clone(),
+            redactor.clone(),
+            &json!({"max_agent_calls": 1, "timeout_secs": 10}),
+            Arc::new(SettlementRepairFixture),
+        );
+        let (events, incoming) = mpsc::unbounded_channel();
+        let (first, mut retired) = mpsc::unbounded_channel();
+        let (second, mut admitted) = mpsc::unbounded_channel();
+        let (first_call, _) = prepare_failed_command(41, 1, first);
+        let (second_call, mut in_flight) = prepare_failed_command(42, 2, second);
+        events
+            .send(ScriptEvent::Call(first_call))
+            .expect("send first call");
+        events
+            .send(ScriptEvent::Call(second_call))
+            .expect("send second call");
+
+        let mut run = std::pin::pin!(
+            runner.run_with(inputs, |_| { Ok(super::ScriptRun::external(incoming)) })
+        );
+        let first = beside(run.as_mut(), "run", retired.recv())
+            .await
+            .expect("first candidate");
+        let second = beside(run.as_mut(), "run", admitted.recv())
+            .await
+            .expect("second candidate");
+        drop(first);
+        beside(run.as_mut(), "run", sink.entered.notified()).await;
+        if runner_first {
+            sink.release.notify_one();
+            beside(run.as_mut(), "run", sink.published.notified()).await;
+        }
+        let slot = settlement_slot(&sink.sink).await;
+        in_flight
+            .commit_reply(slot, &redactor, second)
+            .expect("admit the second command");
+        wait_for_settlement_reply(&mut in_flight).await;
+        events
+            .send(ScriptEvent::Finished(Ok(None)))
+            .expect("finish after reply");
+        if !runner_first {
+            sink.release.notify_one();
+        }
+        let outcome = tokio::time::timeout(STEP_BOUND, run)
+            .await
+            .expect("finish run");
+
+        assert!(outcome.ok, "{outcome:?}");
+        assert_mixed_publication_frames(&drain_captured_frames(&out, &captured), runner_first);
+    }
+
+    fn assert_mixed_publication_frames(frames: &[Value], runner_first: bool) {
+        let terminal = terminal_frames(frames);
+        let terminal = terminal.as_slice();
+        let ([earlier, later], reply, summary) = match terminal {
+            [earlier, later, reply, summary] if runner_first => ([earlier, later], reply, summary),
+            [earlier, reply, later, summary] => ([earlier, later], reply, summary),
+            _ => {
+                panic!("expected two node finishes, one reply and one run summary: {terminal:?}");
+            },
+        };
+        let published: Vec<_> = [earlier, later]
+            .into_iter()
+            .map(|frame| {
+                let node = &frame["event"]["event"];
+                assert_eq!(node["type"], "node_finished");
+                assert_eq!(node["failure"]["kind"], "node_payload_failure");
+                node["node_id"].as_str().expect("published node id")
+            })
+            .collect();
+        assert_eq!(
+            published,
+            if runner_first {
+                ["failed#1", "failed#2"]
+            } else {
+                ["failed#2", "failed#1"]
+            },
+            "fixture controls the publication order"
+        );
+        assert_eq!(reply["type"], "reply");
+        assert_eq!(reply["id"], 42);
+        assert_eq!(reply["value"]["exit_code"], 3);
+        let summary = &summary["event"]["event"];
+        assert_eq!(summary["type"], "run_finished");
+        assert_eq!(summary["ok"], true);
+        assert_eq!(summary["failed_nodes"], json!(published));
+    }
+
+    struct SettlementCharge {
+        kind: BudgetKind,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        charged: tokio::sync::Notify,
+    }
+
+    impl SettlementCharge {
+        fn new(kind: BudgetKind) -> Self {
+            Self {
+                kind,
+                started: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                charged: tokio::sync::Notify::new(),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BudgetBoundary {
+        BeforeCommit,
+        WhileWaitingForCapacity,
+        AtFifoEntry,
+        AfterAdmission,
+    }
+
+    #[async_trait::async_trait]
+    impl orno_core::node::NodeExecutor for SettlementCharge {
+        async fn execute(
+            &self,
+            run_id: &str,
+            id: &str,
+            request: orno_core::node::NodeRequest,
+        ) -> Result<orno_core::node::NodeResponse, orno_core::error::NodeError> {
+            if id != "helper#2" {
+                return SettlementFixture.execute(run_id, id, request).await;
+            }
+            let orno_core::node::NodeRequest::Agent(agent) = request else {
+                panic!("expected the sibling agent");
+            };
+            let budget = agent.parent_budget.expect("sibling shares the run budget");
+            self.started.notify_one();
+            self.release.notified().await;
+            let charge = match self.kind {
+                BudgetKind::Tokens => budget.charge_tokens(2),
+                BudgetKind::Cost => budget.charge_cost(2.0),
+                kind => panic!("no sibling charge for {kind}"),
+            };
+            assert_eq!(charge, Err(self.kind));
+            self.charged.notify_one();
+            // The budget breach is observable before the sibling returns to the driver.
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_settlement_token_charge_before_admission_withholds_reply() {
+        assert_settlement_budget(BudgetKind::Tokens, BudgetBoundary::BeforeCommit).await;
+    }
+
+    #[tokio::test]
+    async fn sdk_settlement_cost_charge_before_admission_withholds_reply() {
+        assert_settlement_budget(BudgetKind::Cost, BudgetBoundary::WhileWaitingForCapacity).await;
+    }
+
+    #[tokio::test]
+    async fn sdk_settlement_deadline_before_admission_withholds_reply() {
+        assert_settlement_budget(BudgetKind::WallClock, BudgetBoundary::AtFifoEntry).await;
+    }
+
+    #[tokio::test]
+    async fn sdk_settlement_admission_survives_later_token_charge() {
+        assert_settlement_budget(BudgetKind::Tokens, BudgetBoundary::AfterAdmission).await;
+    }
+
+    #[tokio::test]
+    async fn sdk_settlement_admission_survives_later_cost_charge() {
+        assert_settlement_budget(BudgetKind::Cost, BudgetBoundary::AfterAdmission).await;
+    }
+
+    #[tokio::test]
+    async fn sdk_settlement_admission_survives_later_deadline() {
+        assert_settlement_budget(BudgetKind::WallClock, BudgetBoundary::AfterAdmission).await;
+    }
+
+    async fn assert_settlement_budget(kind: BudgetKind, boundary: BudgetBoundary) {
+        let (out, captured, first_flush, resume) = PausedSettlementWriter::start();
+        let sink = super::event_sink(out.clone());
+        let redactor = Arc::new(Redactor::default());
+        let charge = Arc::new(SettlementCharge::new(kind));
+        let wall_clock = kind == BudgetKind::WallClock;
+        let timeout_secs = if wall_clock { 2 } else { 10 };
+        let (runner, inputs) = settlement_repair_runner(
+            sink.clone(),
+            redactor.clone(),
+            &json!({"max_agent_calls": 2, "timeout_secs": timeout_secs,
+                "max_total_tokens": 1, "max_cost_usd": 1.0}),
+            charge.clone(),
+        );
+        let deadline = inputs.started_at + Duration::from_secs(timeout_secs);
+        out.set_deadline(deadline);
+        let (events, incoming) = mpsc::unbounded_channel();
+        let (settlement, mut candidates) = mpsc::unbounded_channel();
+        redactor.register("longer-seed-that-keeps-the-fixture-delta-buffered-until-settlement");
+        let (call, in_flight) = prepare_settlement_call(&out, &redactor, true, settlement.clone());
+        events.send(ScriptEvent::Call(call)).expect("send call");
+        if !wall_clock {
+            queue_budget_sibling(&events, settlement);
+        }
+        let mut run = std::pin::pin!(
+            runner.run_with(inputs, |_| { Ok(super::ScriptRun::external(incoming)) })
+        );
+        let candidate = beside(run.as_mut(), "run", candidates.recv())
+            .await
+            .expect("completed call");
+        assert_eq!(candidate.reply().id, 41);
+        assert!(candidate.reply().ok);
+        if !wall_clock {
+            beside(run.as_mut(), "run", charge.started.notified()).await;
+        }
+        tokio::time::timeout(STEP_BOUND, first_flush)
+            .await
+            .expect("writer starts")
+            .expect("first flush held");
+        // Keep the driver unpolled so only admission can veto.
+        let breach = wait_for_budget_breach(&charge, deadline);
+        commit_around_budget(
+            boundary,
+            BudgetAdmission {
+                sink: &sink,
+                redactor: &redactor,
+                in_flight,
+                candidate,
+            },
+            breach,
+        )
+        .await;
+        resume.send(()).expect("resume writer");
+        assert_run_budget_result(run, kind).await;
+        assert_settlement_budget_frames(
+            &drain_captured_frames(&out, &captured),
+            kind,
+            boundary == BudgetBoundary::AfterAdmission,
+        );
+    }
+
+    async fn wait_for_budget_breach(charge: &SettlementCharge, deadline: super::Instant) {
+        if charge.kind == BudgetKind::WallClock {
+            tokio::time::sleep_until(deadline).await;
+        } else {
+            charge.release.notify_one();
+            tokio::time::timeout(STEP_BOUND, charge.charged.notified())
+                .await
+                .expect("sibling crosses limit");
+        }
+    }
+
+    async fn assert_run_budget_result(
+        run: impl Future<Output = super::ScriptRunOutcome>,
+        kind: BudgetKind,
+    ) {
+        let outcome = tokio::time::timeout(STEP_BOUND, run)
+            .await
+            .expect("finish run");
+        assert!(
+            matches!(outcome.error, Some(RunFailure::BudgetExceeded { budget_kind }) if budget_kind == kind),
+            "{outcome:?}"
+        );
+    }
+
+    struct BudgetAdmission<'a> {
+        sink: &'a Arc<super::SdkEventSink>,
+        redactor: &'a Arc<Redactor>,
+        in_flight: InFlight,
+        candidate: super::ExternalSettlement,
+    }
+
+    async fn commit_around_budget(
+        boundary: BudgetBoundary,
+        admission: BudgetAdmission<'_>,
+        breach: impl Future<Output = ()>,
+    ) {
+        let BudgetAdmission {
+            sink,
+            redactor,
+            mut in_flight,
+            candidate,
+        } = admission;
+        match boundary {
+            BudgetBoundary::BeforeCommit => {
+                let slot = settlement_slot(sink).await;
+                breach.await;
+                in_flight
+                    .commit_reply(slot, redactor, candidate)
+                    .expect("retire after breach");
+            },
+            BudgetBoundary::WhileWaitingForCapacity => {
+                let slot = reserve_after_checkpoint(sink, breach).await;
+                in_flight
+                    .commit_reply(slot, redactor, candidate)
+                    .expect("retire after capacity wait");
+            },
+            BudgetBoundary::AtFifoEntry => {
+                commit_across_deadline(in_flight, sink, redactor, candidate).await;
+            },
+            BudgetBoundary::AfterAdmission => {
+                let slot = settlement_slot(sink).await;
+                in_flight
+                    .commit_reply(slot, redactor, candidate)
+                    .expect("commit before breach");
+                let mut receipt = std::pin::pin!(in_flight.wait_written());
+                assert!(
+                    std::future::poll_fn(|cx| Poll::Ready(receipt.as_mut().poll(cx)))
+                        .await
+                        .is_pending(),
+                    "the accepted reply must still be blocked on flush"
+                );
+                breach.await;
+            },
+        }
+    }
+
+    fn queue_budget_sibling(
+        events: &mpsc::UnboundedSender<ScriptEvent>,
+        settlement: mpsc::UnboundedSender<super::ExternalSettlement>,
+    ) {
+        let sibling = super::HostCall::external_with_settlement(
+            42,
+            super::CallRequest {
+                kind: HostKind::Agent,
+                name: "helper".into(),
+                seq: 2,
+                payload: json!({"prompt": "charge the shared budget"}),
+                metadata: orno_core::events::CallMetadata::default(),
+            },
+            settlement,
+        )
+        .expect("sibling call");
+        events
+            .send(ScriptEvent::Call(sibling))
+            .expect("send sibling");
+    }
+
+    async fn reserve_after_checkpoint(
+        sink: &super::SdkEventSink,
+        checkpoint: impl Future<Output = ()>,
+    ) -> super::SettlementSlot<'_> {
+        let permits = super::super::sdk_out::tests::hold_available_event_permits(&sink.out);
+        let mut waiting = std::pin::pin!(settlement_slot(sink));
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        checkpoint.await;
+        drop(permits);
+        waiting.await
+    }
+
+    async fn commit_across_deadline(
+        mut in_flight: InFlight,
+        sink: &Arc<super::SdkEventSink>,
+        redactor: &Arc<Redactor>,
+        candidate: super::ExternalSettlement,
+    ) {
+        let deadline = sink.out.deadline().expect("shared run deadline");
+        let (entered, resume) = super::super::sdk_out::tests::pause_settlement_admission(&sink.out);
+        let sink = sink.clone();
+        let redactor = redactor.clone();
+        let commit = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(async {
+                let slot = settlement_slot(&sink).await;
+                in_flight.commit_reply(slot, &redactor, candidate)
+            })
+        });
+        tokio::time::timeout(STEP_BOUND, entered)
+            .await
+            .expect("settlement reached FIFO admission")
+            .expect("admission checkpoint is live");
+        assert!(
+            super::Instant::now() < deadline,
+            "settlement must reach FIFO admission before the run deadline"
+        );
+        tokio::time::sleep_until(deadline).await;
+        assert!(super::Instant::now() >= deadline);
+        resume.send(()).expect("resume FIFO admission");
+        tokio::time::timeout(STEP_BOUND, commit)
+            .await
+            .expect("settlement ends")
+            .expect("settlement thread")
+            .expect("retire after the deadline");
+    }
+
+    fn assert_settlement_budget_frames(frames: &[Value], kind: BudgetKind, admitted_first: bool) {
+        let terminal: Vec<_> = frames
+            .iter()
+            .filter(|frame| {
+                let event = &frame["event"]["event"];
+                matches!(frame["type"].as_str(), Some("reply" | "delta"))
+                    || event["type"] == "run_finished"
+                    || (event["type"] == "node_finished" && event["node_id"] == "helper#1")
+            })
+            .collect();
+        let (node, summary) = if admitted_first {
+            let [node, tail, reply, summary] = terminal.as_slice() else {
+                panic!("expected node, tail, reply and run summary: {terminal:?}");
+            };
+            assert_eq!(tail["type"], "delta");
+            assert_eq!(tail["id"], 41);
+            assert_eq!(tail["node_id"], "helper#1");
+            assert_eq!(tail["text"], LATE_SETTLEMENT_TOKEN);
+            assert_eq!(reply["type"], "reply");
+            assert_eq!(reply["id"], 41);
+            assert_eq!(reply["ok"], true);
+            assert_eq!(reply["value"]["text"], "fixture reply");
+            (node, summary)
+        } else {
+            let [node, summary] = terminal.as_slice() else {
+                panic!(
+                    "expected node and run summary with no reply or delta after breach: {terminal:?}"
+                );
+            };
+            (node, summary)
+        };
+        let node = &node["event"]["event"];
+        assert_eq!(node["type"], "node_finished");
+        assert_eq!(node["node_id"], "helper#1");
+        assert_eq!(node["ok"], true);
+        let summary = &summary["event"]["event"];
+        assert_eq!(summary["type"], "run_finished");
+        assert_eq!(summary["ok"], false);
+        assert_eq!(
+            summary["error"],
+            json!({"kind": "budget_exceeded", "budget_kind": kind})
+        );
+        assert!(
+            !summary["failed_nodes"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("helper#1"))
+        );
     }
 
     async fn assert_settlement_registration(stream: bool, after_admission: bool) {
@@ -4223,7 +4974,10 @@ mod tests {
         assert_eq!(frames[0]["value"]["node_id"], "privacy-refusal:41");
     }
 
-    fn drain_captured_frames(out: &SdkOut, captured: &CapturedFrames) -> Vec<Value> {
+    pub(in crate::commands::run) fn drain_captured_frames(
+        out: &SdkOut,
+        captured: &CapturedFrames,
+    ) -> Vec<Value> {
         assert_eq!(
             out.shutdown(Duration::from_secs(5)),
             super::super::sdk_out::Drain::Clean
