@@ -74,7 +74,8 @@ export type ClientFrame =
   | CallFrame
   | { type: "finish"; output?: JsonValue }
   | FailFrame
-  | ToolResultFrame;
+  | ToolResultFrame
+  | { type: "cancel"; id: number };
 
 export interface ToolCallFrame {
   type: "tool_call";
@@ -85,7 +86,7 @@ export interface ToolCallFrame {
 }
 
 export type EngineFrame =
-  | { type: "ready"; runId: string; version: string }
+  | { type: "ready"; runId: string; version: string; capabilities: readonly string[] }
   | { type: "started" }
   | { type: "event"; event: EventEnvelope }
   | { type: "reply"; id: number; ok: boolean; value: unknown }
@@ -103,6 +104,10 @@ function isEvent(value: unknown): value is EventEnvelope {
     && isRecord(value.event) && typeof value.event.type === "string";
 }
 
+function isStringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
 export function readFrame(line: string): EngineFrame {
   let data: unknown;
   try {
@@ -113,8 +118,10 @@ export function readFrame(line: string): EngineFrame {
   if (!isRecord(data)) throw new Error("Orno emitted a malformed SDK frame");
   switch (data.type) {
     case "ready":
-      if (typeof data.run_id === "string" && typeof data.version === "string") {
-        return { type: "ready", runId: data.run_id, version: data.version };
+      // A worker older than capability negotiation omits the key.
+      if (typeof data.run_id === "string" && typeof data.version === "string"
+          && (data.capabilities === undefined || isStringArray(data.capabilities))) {
+        return { type: "ready", runId: data.run_id, version: data.version, capabilities: data.capabilities ?? [] };
       }
       break;
     case "started":

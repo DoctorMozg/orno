@@ -42,7 +42,7 @@ Vocabulary you will see in the docs, in the codebase, and in event logs. Terms a
 
 **Wall clock.** The run's `timeout_secs`, also the deadline for `run()`. A script stuck in `while (true) {}` is interrupted at the deadline.
 
-**`cancelled`.** The failure kind of a call that was still in flight when the run ended (budget breach, uncaught throw, `run()` returning, interrupt).
+**`cancelled`.** The failure kind of a call that was still in flight when the run ended (budget breach, uncaught throw, `run()` returning, interrupt), or of a call the host cancelled on its own. An SDK host cancels one agent call with a per-call cancel (Python task cancellation, an npm `signal`), and the failure's reason is then `cancelled by the embedder`. In a direct `orno-core` embed, a `CancelHandle` does the same and the call returns `AgentError::Cancelled`.
 
 ## Agent loop
 

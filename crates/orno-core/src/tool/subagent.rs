@@ -27,6 +27,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tracing::{debug, instrument, warn};
 
+use super::callback::{CallbackFailure, CutOffCause};
 use super::fs_util::run_blocking;
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::agent::output_schema::OutputSchema;
@@ -96,6 +97,22 @@ impl std::fmt::Debug for SubagentHandler {
 }
 
 impl SubagentHandler {
+    async fn record_failure(&self, error: &mut AgentError, failure: Event) {
+        #[cfg(feature = "script")]
+        if let AgentError::Tool {
+            source: ToolError::Invocation { source, .. },
+            ..
+        } = error
+            && let Some(cutoff) = CutOffCause::of_mut(source.as_mut())
+        {
+            cutoff.push_subagent_failure(Arc::clone(&self.sink), failure);
+            return;
+        }
+        #[cfg(not(feature = "script"))]
+        let _ = error;
+        self.sink.record(failure).await;
+    }
+
     /// Build a handler that dispatches to the named child agent
     /// through the supplied `LoopAgent`. `tool_name` must match the
     /// `allowed_tools` entry exactly — the CLI builds it as
@@ -550,7 +567,7 @@ impl ToolHandler for SubagentHandler {
                     .await;
                 self.parent_feedback(&inv, output, model_cap)
             },
-            Err(err) => {
+            Err(mut err) => {
                 let has_field_rules = inv
                     .middleware
                     .and_then(|policy| policy.pii.as_ref())
@@ -580,24 +597,41 @@ impl ToolHandler for SubagentHandler {
                         rendered.clear();
                     }
                 }
-                self.sink
-                    .record(Event::SubagentFailed {
+                self.record_failure(
+                    &mut err,
+                    Event::SubagentFailed {
                         run_id: inv.run_id.to_string(),
                         parent_node_id: inv.node_id.to_string(),
                         child_agent: self.child_agent_name.clone(),
                         depth: child_depth,
                         error: rendered.clone(),
-                    })
-                    .await;
-                // A hook abort is the embedder stopping the whole run, so it propagates;
-                // any other child failure goes back to the parent model to react to.
-                if let AgentError::HookAborted { hook, reason } = err {
-                    return Err(ToolError::HookAborted { hook, reason });
+                    },
+                )
+                .await;
+                // The root owns cancellation and publication of cutoff failures.
+                // Ordinary errors stay model feedback.
+                match err {
+                    AgentError::HookAborted { hook, reason } => {
+                        Err(ToolError::HookAborted { hook, reason })
+                    },
+                    AgentError::Tool {
+                        source: ToolError::Invocation { source, .. },
+                        ..
+                    } if matches!(
+                        source.downcast_ref::<CallbackFailure>(),
+                        Some(CallbackFailure::Retired)
+                    ) || CutOffCause::of(source.as_ref()).is_some() =>
+                    {
+                        Err(ToolError::Invocation {
+                            name: self.tool_name.clone(),
+                            source,
+                        })
+                    },
+                    _ => Ok(format!(
+                        "error: subagent `{}` failed: {rendered}",
+                        self.child_agent_name,
+                    )),
                 }
-                Ok(format!(
-                    "error: subagent `{}` failed: {rendered}",
-                    self.child_agent_name,
-                ))
             },
         }
     }

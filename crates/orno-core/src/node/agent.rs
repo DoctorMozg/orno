@@ -130,6 +130,7 @@ impl NodeExecutor for AgentExecutor {
             parent_budget,
             deadline,
             workspace,
+            controls,
         } = *agent_node;
 
         let middleware = self.middleware.get(&agent).cloned().unwrap_or_default();
@@ -158,8 +159,9 @@ impl NodeExecutor for AgentExecutor {
             retry,
             deadline: earliest(deadline, self.run_deadline),
             price,
-            // Script runs keep SIGINT and per-call timeouts; only embedders cancel this way.
-            cancel: None,
+            // Only SDK and embedder calls carry a cancel signal; JS script calls never do and
+            // stop through SIGINT and per-call timeouts instead.
+            cancel: controls.cancel,
             // Scripts get the finished result; only embedders stream.
             stream: None,
             workspace,
@@ -238,12 +240,13 @@ fn agent_output_to_json(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::{Agent, AgentOutput, AgentRequest, AgentRun};
+    use crate::agent::{Agent, AgentOutput, AgentRequest, AgentRun, CancelSignal, cancel_pair};
     use crate::error::AgentError;
     use crate::events::InMemorySink;
     use crate::llm::{
         DummyTransport, Effort, EffortResolution, OrnoChatMessage, OrnoChatToolCall, Usage,
     };
+    use crate::node::CallControls;
     use crate::pipeline::{AgentPolicy, OnHistoryOverflow};
 
     /// Hand-rolled fake `Agent` for adapter tests. Returns a preset
@@ -256,6 +259,8 @@ mod tests {
         seen_history: std::sync::Mutex<Option<Vec<OrnoChatMessage>>>,
         /// The `workspace` of each request it was run with.
         seen_workspace: std::sync::Mutex<Vec<Option<std::path::PathBuf>>>,
+        /// Per request: `None` without a cancel signal, else whether it was already cancelled.
+        seen_cancel: std::sync::Mutex<Vec<Option<bool>>>,
     }
 
     impl FakeAgent {
@@ -269,6 +274,7 @@ mod tests {
                 transcript,
                 seen_history: std::sync::Mutex::new(None),
                 seen_workspace: std::sync::Mutex::new(Vec::new()),
+                seen_cancel: std::sync::Mutex::new(Vec::new()),
             })
         }
 
@@ -278,6 +284,7 @@ mod tests {
                 transcript: Vec::new(),
                 seen_history: std::sync::Mutex::new(None),
                 seen_workspace: std::sync::Mutex::new(Vec::new()),
+                seen_cancel: std::sync::Mutex::new(Vec::new()),
             })
         }
     }
@@ -292,6 +299,10 @@ mod tests {
                 .take()
                 .expect("FakeAgent called more than once");
             self.seen_workspace.lock().unwrap().push(req.workspace);
+            self.seen_cancel
+                .lock()
+                .unwrap()
+                .push(req.cancel.as_ref().map(CancelSignal::is_cancelled));
             *self.seen_history.lock().unwrap() = Some(req.history);
             AgentRun {
                 transcript: self.transcript.clone(),
@@ -372,6 +383,7 @@ mod tests {
             parent_budget: None,
             deadline: None,
             workspace: None,
+            controls: CallControls::default(),
         }))
     }
 
@@ -641,6 +653,39 @@ mod tests {
 
         let seen = fake.seen_workspace.lock().unwrap().clone();
         assert_eq!(seen, [bound.map(std::path::PathBuf::from)]);
+    }
+
+    #[tokio::test]
+    async fn forwards_the_call_cancel_signal_to_the_agent_request() {
+        let fake = FakeAgent::ok(text_output("hello"));
+        let exec = AgentExecutor::from_agent(fake.clone());
+        let NodeRequest::Agent(mut node) = agent_node_request() else {
+            unreachable!("agent_node_request builds an agent request");
+        };
+        let (handle, signal) = cancel_pair();
+        node.controls = CallControls {
+            cancel: Some(signal),
+        };
+        // Cancelled up front, so only the caller's own signal can read as cancelled.
+        handle.cancel();
+
+        exec.execute("run_test", "n", NodeRequest::Agent(node))
+            .await
+            .expect("adapter must run the agent");
+
+        assert_eq!(*fake.seen_cancel.lock().unwrap(), [Some(true)]);
+    }
+
+    #[tokio::test]
+    async fn a_call_without_controls_reaches_the_agent_without_a_cancel_signal() {
+        let fake = FakeAgent::ok(text_output("hello"));
+        let exec = AgentExecutor::from_agent(fake.clone());
+
+        exec.execute("run_test", "n", agent_node_request())
+            .await
+            .expect("adapter must run the agent");
+
+        assert_eq!(*fake.seen_cancel.lock().unwrap(), [None]);
     }
 
     #[tokio::test]

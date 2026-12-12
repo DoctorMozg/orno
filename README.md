@@ -11,7 +11,7 @@
   <a href="https://github.com/DoctorMozg/orno/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/DoctorMozg/orno/ci.yml?branch=master&amp;label=CI&amp;logo=github&amp;style=flat" alt="CI" /></a>
   <a href="https://github.com/DoctorMozg/orno/releases"><img src="https://img.shields.io/github/v/release/DoctorMozg/orno?include_prereleases&amp;sort=semver&amp;logo=github&amp;label=release&amp;style=flat" alt="GitHub release" /></a>
   <a href="https://github.com/DoctorMozg/orno/blob/master/LICENSE"><img src="https://img.shields.io/github/license/DoctorMozg/orno?color=blue&amp;style=flat" alt="License: AGPL-3.0-only" /></a>
-  <a href="https://github.com/DoctorMozg/orno/blob/master/Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.95%2B-A44716?style=flat&amp;logo=rust" alt="Rust: 1.95+" /></a>
+  <a href="https://github.com/DoctorMozg/orno/blob/master/Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.98.1%2B-A44716?style=flat&amp;logo=rust" alt="Rust: 1.98.1+" /></a>
   <a href="https://github.com/DoctorMozg/orno/blob/master/README.md#use-as-a-github-action"><img src="https://img.shields.io/badge/GitHub%20Action-505C69?style=flat&amp;logo=githubactions" alt="GitHub Action" /></a>
   <a href="https://github.com/DoctorMozg/orno/blob/master/docs/tutorials/record-replay.md"><img src="https://img.shields.io/badge/replay-offline-126B67?style=flat" alt="replay: offline" /></a>
 </p>
@@ -56,7 +56,7 @@ The script pulls `orno` from GitHub Releases and drops it into `${CARGO_HOME:-$H
 
 Supported targets: `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (static, for any Linux distribution), `aarch64-apple-darwin`, and `x86_64-pc-windows-msvc` (via Git Bash). Releases before v2.3.0 ship only `x86_64-unknown-linux-gnu` for Linux, which the script picks for those versions.
 
-On any other platform, build it from crates.io with Rust 1.95 or newer:
+On any other platform, build it from crates.io with Rust 1.98.1 or newer:
 
 ```bash
 cargo install orno
@@ -89,7 +89,7 @@ Pin to a tagged release (`@v3.0.0`) when you want the run reproducible. Pin to t
 
 ### Build from source
 
-Build against the workspace's pinned toolchain (MSRV 1.95):
+Build against the workspace's pinned toolchain (MSRV 1.98.1):
 
 ```bash
 git clone https://github.com/DoctorMozg/orno.git

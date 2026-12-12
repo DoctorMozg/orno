@@ -3,7 +3,8 @@ import {
   type BudgetKind, type ChatMessage, type Effort, type EffortResolution, type EventEnvelope, type EventType,
   type KnownEvent, type McpDefaults, type MiddlewareConfig, type RawBlock, type ReportedUsage,
   type RunResult, type RunUsage, type TokenUsage, type ToolDenialCode, type Plan, type PlanContext,
-  type PlanSpec, type RunContext, type WorkerTimeoutDetails,
+  type PlanSpec, type RunContext, type WorkerTimeoutDetails, type AgentCallOptions, type RunSignal,
+  type SdkAgentCallOptions,
 } from "@doctormozg/orno";
 import type { Effort as EventEffort, EffortResolution as EventEffortResolution } from "../dist/events.js";
 
@@ -293,3 +294,31 @@ const runTimeout: WorkerTimeoutDetails = {
   kind: "worker_timeout", phase: "run", timeout_secs: 0.5, elapsed_secs: 1.6, budget_secs: 30, margin_secs: 60,
 };
 void handshakeTimeout, runTimeout;
+
+// tsconfig.test.json declares no DOM or Node types, so a structural signal stands in for AbortController's.
+const callSignal: RunSignal = { aborted: false, addEventListener() {}, removeEventListener() {} };
+const cancelPlan = () => ({
+  budget: { max_agent_calls: 1, timeout_secs: 30 },
+  agents: {
+    review: {
+      model: "gpt-5-mini",
+      provider: "openai",
+      policy: {
+        max_iterations: 2, max_total_tokens: 4096, max_tool_calls: 2,
+        max_subagent_depth: 0, allow_mutations: false, allow_network: false,
+      },
+    },
+  },
+  commands: { greet: { argv: ["echo"] } },
+}) satisfies PlanSpec;
+void run(cancelPlan, async (ctx) => {
+  const options: SdkAgentCallOptions = { input: { title: "Example" }, signal: callSignal };
+  const first = await ctx.agent.review("Summarize", options);
+  const second = await ctx.agent.review("Again", { signal: callSignal, history: first.transcript ?? [] });
+  // @ts-expect-error Only agent calls take a per-call signal.
+  await ctx.cmd.greet([], { signal: callSignal });
+  return second.text;
+});
+// @ts-expect-error The pipeline's AgentCallOptions has no signal; per-call cancel is SDK-only.
+const pipelineOptions: AgentCallOptions = { signal: callSignal };
+void pipelineOptions;

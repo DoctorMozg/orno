@@ -5,7 +5,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
-use crate::error::{LlmError, NodeError};
+use crate::error::{AgentError, LlmError, NodeError};
 use crate::events::InMemorySink;
 use crate::llm::{LlmRequest, LlmResponse, LlmTransport, Usage};
 use crate::node::agent::AgentExecutor;
@@ -1270,6 +1270,285 @@ async fn sdk_agent_call(
     let finished = run.finish(s, outcome);
     let reply = caller.await.expect("caller task");
     (reply, finished)
+}
+
+/// Waits on its request's cancel signal and ends `Cancelled`, like `LoopAgent` does.
+#[derive(Default)]
+struct CancellableAgent {
+    started: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl crate::agent::Agent for CancellableAgent {
+    async fn run(
+        &self,
+        _run_id: &str,
+        _node_id: &str,
+        req: crate::agent::AgentRequest,
+    ) -> crate::agent::AgentRun {
+        self.started.notify_one();
+        let result = match req.cancel {
+            // Bounded so a signal that never fires fails the test instead of hanging it.
+            Some(signal) => tokio::time::timeout(Duration::from_secs(10), signal.cancelled())
+                .await
+                .map_or_else(
+                    |_| Err(AgentError::InvalidPolicy("never cancelled".into())),
+                    |()| Err(AgentError::Cancelled),
+                ),
+            None => Err(AgentError::InvalidPolicy(
+                "no cancel signal reached the agent".into(),
+            )),
+        };
+        crate::agent::AgentRun {
+            transcript: Vec::new(),
+            result,
+        }
+    }
+}
+
+fn sdk_lens_call(
+    id: u32,
+    seq: u32,
+    replies: &tokio::sync::mpsc::UnboundedSender<ExternalReply>,
+) -> HostCall {
+    HostCall::external(
+        id,
+        CallRequest {
+            kind: HostKind::Agent,
+            name: "lens".to_string(),
+            seq,
+            payload: json!({ "prompt": "go" }),
+            metadata: CallMetadata::default(),
+        },
+        replies.clone(),
+    )
+    .expect("an SDK call")
+}
+
+/// An SDK agent call cancelled while it runs, then (optionally) a second plain call and
+/// the script's end; returns the first call's reply and the run.
+async fn cancelled_sdk_call(max_agent_calls: u32, second_call: bool) -> (ExternalReply, Finished) {
+    let s = script(&spec_json(&budget(max_agent_calls, 30)), "return 1;");
+    let agent = Arc::new(CancellableAgent::default());
+    let setup = TapeSetup {
+        agent_executor: Some(Arc::new(AgentExecutor::from_agent(agent.clone()))),
+        ..TapeSetup::default()
+    };
+    let (run, inputs) = TestRun::new(&s, FakeTransport::echo(), RunnerConfig::default(), setup);
+    let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (replies, mut reply) = tokio::sync::mpsc::unbounded_channel::<ExternalReply>();
+    let (handle, signal) = crate::agent::cancel_pair();
+    let call = sdk_lens_call(1, 1, &replies).with_controls(crate::node::CallControls {
+        cancel: Some(signal),
+    });
+    events.send(ScriptEvent::Call(call)).expect("send call");
+    let host = tokio::spawn(async move {
+        agent.started.notified().await;
+        handle.cancel();
+        let answer = reply.recv().await.expect("the call is answered");
+        if second_call {
+            events
+                .send(ScriptEvent::Call(sdk_lens_call(2, 2, &replies)))
+                .expect("send the second call");
+        }
+        // A run that already ended has dropped the receiver.
+        events.send(ScriptEvent::Finished(Ok(None))).ok();
+        answer
+    });
+
+    let outcome = run
+        .runner
+        .run_with(inputs, |_| Ok(ScriptRun::external(receiver)))
+        .await;
+    let finished = run.finish(&s, outcome);
+    (host.await.expect("host task"), finished)
+}
+
+#[tokio::test]
+async fn sdk_agent_call_cancelled_while_running_replies_cancelled() {
+    let (reply, done) = cancelled_sdk_call(4, false).await;
+
+    assert!(
+        done.outcome.ok,
+        "cancel ends the call, not the run: {:?}",
+        done.outcome
+    );
+    assert!(!reply.ok, "{:?}", reply.value);
+    assert_eq!(reply.value["kind"], "cancelled", "{:?}", reply.value);
+    assert_eq!(reply.value["node_id"], "lens#1", "{:?}", reply.value);
+    let finished = done
+        .events
+        .iter()
+        .map(|envelope| &envelope["event"])
+        .find(|event| event["type"] == "node_finished" && event["node_id"] == "lens#1")
+        .expect("lens#1 finished");
+    assert_eq!(
+        finished["failure"],
+        json!({ "kind": "cancelled", "reason": "cancelled by the embedder" }),
+        "{finished}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_sdk_agent_call_keeps_its_agent_call_charge() {
+    let (reply, done) = cancelled_sdk_call(1, true).await;
+
+    assert_eq!(reply.value["kind"], "cancelled", "{:?}", reply.value);
+    assert!(
+        matches!(
+            done.outcome.error,
+            Some(RunFailure::BudgetExceeded {
+                budget_kind: BudgetKind::AgentCalls
+            })
+        ),
+        "the second call must exceed max_agent_calls = 1: {:?}",
+        done.outcome
+    );
+}
+
+#[derive(Default)]
+struct HeldAgentExecutor {
+    release: tokio::sync::Notify,
+    invoked: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl NodeExecutor for HeldAgentExecutor {
+    async fn execute(
+        &self,
+        _run_id: &str,
+        id: &str,
+        _request: NodeRequest,
+    ) -> Result<NodeResponse, NodeError> {
+        self.invoked.lock().expect("lock").push(id.to_string());
+        if id == "lens#1" {
+            self.release.notified().await;
+        }
+        Ok(NodeResponse {
+            node_id: id.to_string(),
+            output: json!({"output": "done"}),
+        })
+    }
+}
+
+#[rstest::rstest]
+#[case::preserves_fifo(false)]
+#[case::keeps_budget_charge(true)]
+#[tokio::test]
+async fn sdk_cancel_settles_behind_a_live_queued_call(#[case] over_budget: bool) {
+    use std::future::{Future as _, poll_fn};
+    use std::task::Poll;
+
+    let s = script(&spec_json(&budget(3, 30)), "return 1;");
+    let agent = Arc::new(HeldAgentExecutor::default());
+    let setup = TapeSetup {
+        agent_executor: Some(agent.clone()),
+        ..TapeSetup::default()
+    };
+    let config = RunnerConfig {
+        max_parallel_calls: 1,
+        ..RunnerConfig::default()
+    };
+    let (run, inputs) = TestRun::new(&s, FakeTransport::echo(), config, setup);
+    let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (replies, mut reply) = tokio::sync::mpsc::unbounded_channel::<ExternalReply>();
+    let (handle, signal) = crate::agent::cancel_pair();
+    for call in [
+        sdk_lens_call(1, 1, &replies),
+        sdk_lens_call(2, 2, &replies),
+        sdk_lens_call(3, 3, &replies).with_controls(crate::node::CallControls {
+            cancel: Some(signal),
+        }),
+    ] {
+        events.send(ScriptEvent::Call(call)).expect("send call");
+    }
+
+    let memory = Arc::clone(&run.memory);
+    let (waiting, admitted) = tokio::sync::oneshot::channel();
+    let driver = tokio::spawn(async move {
+        let driver = run
+            .runner
+            .run_with(inputs, |_| Ok(ScriptRun::external(receiver)));
+        tokio::pin!(driver);
+        // The host cancels only after the driver has polled through admission.
+        poll_fn(|cx| {
+            assert!(driver.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        waiting.send(()).expect("notify the host");
+        driver.await
+    });
+    let host = async {
+        admitted.await.expect("the driver is waiting");
+        handle.cancel();
+        let answer = reply.recv().await.expect("the cancellation is answered");
+        assert_eq!(answer.id, 3);
+        assert!(!answer.ok);
+        assert_eq!(answer.value["kind"], "cancelled");
+        assert_eq!(answer.value["node_id"], "lens#3");
+        assert_queued_cancel_lifecycle(&memory, &s);
+
+        if over_budget {
+            events
+                .send(ScriptEvent::Call(sdk_lens_call(4, 4, &replies)))
+                .expect("send the over-budget call");
+        } else {
+            agent.release.notify_one();
+            for id in [1, 2] {
+                let answer = reply.recv().await.expect("live call answered");
+                assert_eq!(answer.id, id);
+                assert!(answer.ok, "{answer:?}");
+            }
+            events
+                .send(ScriptEvent::Finished(Ok(None)))
+                .expect("finish");
+        }
+    };
+    let (outcome, ()) =
+        tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(driver, host) })
+            .await
+            .expect("the queued cancel must settle while the slot is held");
+    let outcome = outcome.expect("driver task");
+    assert!(reply.try_recv().is_err(), "unexpected extra reply");
+    if over_budget {
+        assert!(matches!(
+            outcome.error,
+            Some(RunFailure::BudgetExceeded {
+                budget_kind: BudgetKind::AgentCalls
+            })
+        ));
+    } else {
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(*agent.invoked.lock().expect("lock"), ["lens#1", "lens#2"]);
+    }
+    assert!(
+        !agent
+            .invoked
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|id| id == "lens#3")
+    );
+}
+
+fn assert_queued_cancel_lifecycle(sink: &InMemorySink, script: &Script) {
+    let events = normalized(sink, script);
+    let lifecycle: Vec<_> = events
+        .iter()
+        .map(|entry| &entry["event"])
+        .filter(|event| event["node_id"] == "lens#3")
+        .collect();
+    let [started, finished] = lifecycle.as_slice() else {
+        panic!("expected one start and finish: {lifecycle:?}");
+    };
+    assert_eq!(started["type"], "node_started");
+    assert_eq!(finished["type"], "node_finished");
+    assert_eq!(finished["ok"], false);
+    assert_eq!(
+        finished["failure"],
+        json!({"kind": "cancelled", "reason": "cancelled by the embedder"})
+    );
 }
 
 #[rstest::rstest]

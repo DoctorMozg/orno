@@ -1,5 +1,6 @@
+import type { RunSignal } from "./index.js";
 import type {
-  AgentCallOptions, CmdCallOptions, GitSpec, MergeOptions, PlanSpec,
+  AgentCallOptions, AgentResult, CmdCallOptions, GitSpec, MergeOptions, PlanSpec,
   RunContext as PipelineRunContext, Worktree, WorktreeCreateOptions,
 } from "./pipeline-types.js";
 import type { CallFrame } from "./protocol.js";
@@ -13,19 +14,33 @@ type Calls<Names extends string, Call> = Readonly<Record<
   Names, string extends Names ? Call | undefined : Call
 >>;
 
+/** Agent call options of the SDK: the pipeline's options plus a per-call abort signal. */
+export interface SdkAgentCallOptions extends AgentCallOptions {
+  /**
+   * Aborting it cancels this call in the worker, and the call rejects with an `OrnoError` of kind `cancelled`.
+   * A privacy field rule that blocks `/reason` makes the kind `privacy_blocked`, and a reply already on its way can still settle the call first.
+   */
+  signal?: RunSignal;
+}
+
 export interface PlanContext {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly run: PipelineRunContext["run"];
 }
 
 export type RunContext<P extends PlanSpec = PlanSpec> = PlanContext & {
-  readonly agent: Calls<AgentNames<P>, PipelineRunContext["agent"][string]>;
+  readonly agent: Calls<AgentNames<P>, (prompt: string, options?: SdkAgentCallOptions) => Promise<AgentResult>>;
   readonly cmd: Calls<CommandNames<P>, PipelineRunContext["cmd"][string]>;
 } & (P extends { git: GitSpec } ? Required<GitContext>
   : "git" extends keyof P ? GitContext
     : { readonly worktree?: never; readonly merge?: never });
 
-type Dispatch = <Result>(call: Omit<CallFrame, "type" | "id">) => Promise<Result>;
+/** Per-call controls that stay on the host and never enter the call frame. */
+export interface CallControls {
+  signal?: RunSignal;
+}
+
+type Dispatch = <Result>(call: Omit<CallFrame, "type" | "id">, controls?: CallControls) => Promise<Result>;
 
 type ExecutionOptions = { phase?: string; label?: string };
 
@@ -65,13 +80,13 @@ export function createRunContext<P extends PlanSpec>(
   const agent = callTable("agent", Object.fromEntries(
     Object.keys(plan.agents ?? {}).map((name) => [
       name,
-      async (prompt: string, options: AgentCallOptions = {}) => dispatch({
+      async (prompt: string, options: SdkAgentCallOptions = {}) => dispatch({
         kind: "agent", name, ...metadata(options),
         payload: {
           prompt, input: options.input, timeout_secs: options.timeout_secs,
           workspace: workspace(options.workspace), history: options.history,
         },
-      }),
+      }, options.signal === undefined ? undefined : { signal: options.signal }),
     ]),
   ));
 

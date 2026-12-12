@@ -1360,7 +1360,7 @@ fn assert_proxy_console(pii: &str, privacy_active: bool) {
         if privacy_active {
             assert!(!stderr.contains("opaque-proxy-"), "{stderr}");
         }
-        for (pair, stage) in rows.chunks_exact(2).zip(stages) {
+        for (pair, stage) in rows.as_chunks::<2>().0.iter().zip(stages) {
             let rendered = if privacy_active {
                 let omission = "[console argument omitted by privacy policy]";
                 format!("{stage} {omission} {omission} safe-tail")

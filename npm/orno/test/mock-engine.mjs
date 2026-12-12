@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 function send(message) {
@@ -13,6 +13,11 @@ const usage = process.env.ORNO_TEST_RUN_USAGE === "absent" ? undefined
   : process.env.ORNO_TEST_RUN_USAGE ? JSON.parse(process.env.ORNO_TEST_RUN_USAGE)
   : { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
 const runFinished = process.env.ORNO_TEST_RUN_FINISHED ?? "ok";
+// ORNO_TEST_CAPABILITIES is a JSON array or "absent", which simulates a worker older than capabilities.
+const capabilities = process.env.ORNO_TEST_CAPABILITIES === "absent" ? undefined
+  : process.env.ORNO_TEST_CAPABILITIES ? JSON.parse(process.env.ORNO_TEST_CAPABILITIES)
+  : ["cancel"];
+const frameLog = process.env.ORNO_TEST_FRAME_LOG;
 
 function sendFailure(error) {
   send({
@@ -22,6 +27,16 @@ function sendFailure(error) {
       seq: 2,
       timestamp: "2026-12-06T00:00:01Z",
       event: { type: "run_finished", run_id: "run_sdk_test", ok: false, failed_nodes: [], error, usage },
+    },
+  });
+}
+
+function sendCancelled(id) {
+  send({
+    type: "reply", id, ok: false,
+    value: {
+      kind: "cancelled", message: "node cancellable#1 was cancelled",
+      reason: "cancelled by the embedder", node_id: "cancellable#1",
     },
   });
 }
@@ -68,6 +83,9 @@ function hang() {
 let firstCall;
 let timeout;
 let startFrame;
+// Ids of `cancellable` calls still waiting for their cancel frame. Tests make at most one per run,
+// so sendCancelled reports node cancellable#1.
+const awaitingCancel = new Set();
 await new Promise((resolve) => setTimeout(resolve, Number(process.env.ORNO_TEST_READY_DELAY_MS ?? 0)));
 // Created after the delay: readline can drop lines that arrive before iteration starts.
 const lines = createInterface({ input: process.stdin });
@@ -80,9 +98,11 @@ if (process.env.ORNO_TEST_SILENT === "1") {
     run_id: "run_sdk_test",
     version: process.env.ORNO_TEST_READY_VERSION ?? packageVersion(),
     protocol: 1,
+    ...(capabilities === undefined ? {} : { capabilities }),
   });
 }
 for await (const line of lines) {
+  if (frameLog) appendFileSync(frameLog, line + "\n");
   const message = JSON.parse(line);
   switch (message.type) {
     case "start":
@@ -150,6 +170,20 @@ for await (const line of lines) {
         });
         break;
       }
+      if (message.name === "cancellable") {
+        awaitingCancel.add(message.id);
+        break;
+      }
+      if (message.name === "echo") {
+        send({
+          type: "reply", id: message.id, ok: true,
+          value: {
+            text: "echo", state: {}, finish_reason: "stop",
+            usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+          },
+        });
+        break;
+      }
       if (message.name === "denied") {
         send({
           type: "reply", id: message.id, ok: false,
@@ -173,6 +207,10 @@ for await (const line of lines) {
           },
         });
       }
+      break;
+    case "cancel":
+      // Like the worker: a cancel for an unknown or answered id is ignored.
+      if (awaitingCancel.delete(message.id)) sendCancelled(message.id);
       break;
     case "finish": {
       if (timeout === 1 || runFinished === "failed") {

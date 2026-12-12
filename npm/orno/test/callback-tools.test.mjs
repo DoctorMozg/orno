@@ -192,6 +192,48 @@ test("callback tool past its timeout gives the model a timeout", { skip }, async
   assert.ok(elapsed < 8_000, `the run waited ${elapsed} ms for a 1 s callback timeout`);
 });
 
+test("aborting an agent call while its callback tool is pending cancels the call", { skip, timeout: 20_000 }, async (t) => {
+  const fake = await withFake(t);
+  fake.reply({ toolCalls: [{ name: "callback_lookup", input: { q: "ada" } }] });
+  fake.reply({ text: "done" });
+  let started;
+  const lookupStarted = new Promise((resolve) => { started = resolve; });
+  let timer;
+  t.after(() => clearTimeout(timer));
+  // The late answer unblocks an uncancelled agent, so a missing cancel fails instead of hanging.
+  const lookup = () => {
+    started();
+    return new Promise((resolve) => { timer = setTimeout(() => resolve("too late"), 3_000); });
+  };
+  const events = [];
+  let callError;
+
+  const result = await run(
+    () => callbackPlan(fake.baseUrl),
+    async (ctx) => {
+      const controller = new AbortController();
+      const reply = ctx.agent.helper("Who is ada?", { signal: controller.signal });
+      await lookupStarted;
+      controller.abort();
+      try {
+        await reply;
+      } catch (error) {
+        callError = error;
+      }
+      return "returned";
+    },
+    { cwd: tempDir(t), workerEnv, tools: { lookup }, onEvent: ({ event }) => events.push(event) },
+  );
+
+  assert.equal(result.output, "returned");
+  assert.ok(callError instanceof OrnoError, `expected an OrnoError, got ${callError}`);
+  assert.equal(callError.kind, "cancelled");
+  assert.equal(callError.node_id, "helper#1");
+  const finished = events.find((event) => event.type === "node_finished" && event.node_id === "helper#1");
+  assert.equal(finished?.ok, false);
+  assert.equal(finished.failure?.kind, "cancelled");
+});
+
 // Answers `ready`, records a `start` frame if one arrives, then exits.
 function stubWorker(dir) {
   const path = join(dir, "orno");

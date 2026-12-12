@@ -95,6 +95,18 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
 }
 
 pub async fn run_sdk() -> Result<()> {
+    let result = run_sdk_session().await;
+    let drained = sdk::drain_stdout().await;
+    if result
+        .as_ref()
+        .is_err_and(anyhow::Error::is::<crate::commands::Interrupted>)
+    {
+        return result;
+    }
+    drained.and(result)
+}
+
+async fn run_sdk_session() -> Result<()> {
     let mut signals = ShutdownSignals::install();
     let (callbacks, callback_calls) = CallbackHub::new();
     let (session, request) = tokio::select! {
@@ -208,12 +220,12 @@ async fn run_prepared(
         (_, Some(tape)) => (tape.header().run_id.clone(), tape.header().clock_ms),
         (_, None) => (new_run_id(), clock_now_ms()),
     };
-    let streaming_sink = Arc::new(if path.is_some() {
-        StreamingSink::stdout()
-    } else {
-        sdk::event_sink()
-    });
-    let event_sink = with_progress(streaming_sink.clone(), flags.progress);
+    let streaming_sink = path.map(|_| Arc::new(StreamingSink::stdout()));
+    let sink: Arc<dyn EventSink> = match &streaming_sink {
+        Some(sink) => sink.clone(),
+        None => Arc::new(sdk::event_sink()),
+    };
+    let event_sink = with_progress(sink, flags.progress);
     let recorder = if let Some(path) = path {
         start_recording(
             &flags,
@@ -267,6 +279,10 @@ async fn run_prepared(
     // The run's wall clock starts before MCP startup, so a slow server
     // spends the run's `timeout_secs` rather than adding to it.
     let started_at = tokio::time::Instant::now();
+    let run_deadline = started_at + Duration::from_secs(spec.budget.timeout_secs);
+    if path.is_none() {
+        sdk::set_output_deadline(run_deadline);
+    }
     let launch = McpLaunch::for_run(&spec, started_at);
     let servers = referenced_servers(&spec);
     let spawn = spawn_mcp_servers(
@@ -329,9 +345,7 @@ async fn run_prepared(
             sink: sink.clone(),
             redactor,
             body_excerpt_max_bytes,
-            run_deadline: Some(
-                (started_at + Duration::from_secs(spec.budget.timeout_secs)).into_std(),
-            ),
+            run_deadline: Some(run_deadline.into_std()),
         },
         runner_config,
         shell,
@@ -398,10 +412,11 @@ async fn run_prepared(
         recorder.finish().context("finishing the recording")?;
     }
     let outcome = outcome?;
-    if path.is_none() {
-        sdk::send_finished(&outcome)?;
+    if let Some(streaming_sink) = streaming_sink {
+        return finish_script_run(&streaming_sink, &outcome);
     }
-    finish_script_run(&streaming_sink, &outcome)
+    sdk::send_finished(&outcome).await?;
+    check_run_outcome(&outcome)
 }
 
 /// What an interrupted run left on disk, for its closing `run_finished`.
@@ -473,6 +488,10 @@ pub(crate) fn finish_script_run(
     if streaming_sink.is_broken() {
         bail!("event stream write failed (downstream closed?); run output is incomplete");
     }
+    check_run_outcome(outcome)
+}
+
+fn check_run_outcome(outcome: &ScriptRunOutcome) -> Result<()> {
     if outcome.ok {
         return Ok(());
     }
