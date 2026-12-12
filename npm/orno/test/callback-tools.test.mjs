@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { OrnoError, run } from "../dist/index.js";
+import * as orno from "../dist/index.js";
 import { FakeLlm } from "../dist/testing.js";
+
+const { OrnoError, run } = orno;
 
 // Callback tools need the real worker, so never fall back to mock-engine.mjs.
 const binaryName = process.platform === "win32" ? "orno.exe" : "orno";
@@ -229,6 +231,114 @@ test("aborting an agent call while its callback tool is pending cancels the call
   assert.ok(callError instanceof OrnoError, `expected an OrnoError, got ${callError}`);
   assert.equal(callError.kind, "cancelled");
   assert.equal(callError.node_id, "helper#1");
+  const finished = events.find((event) => event.type === "node_finished" && event.node_id === "helper#1");
+  assert.equal(finished?.ok, false);
+  assert.equal(finished.failure?.kind, "cancelled");
+});
+
+test("beforeDispatch can abort an agent call before the lookup runs", { skip, timeout: 20_000 }, async (t) => {
+  const fake = await withFake(t);
+  fake.reply({ toolCalls: [{ name: "callback_lookup", input: { q: "ada" } }] });
+  fake.reply({ text: "done" });
+  const lookups = [];
+
+  const result = await run(
+    () => callbackPlan(fake.baseUrl),
+    async (ctx) => {
+      await assert.rejects(ctx.agent.helper("Who is ada?"), (error) => {
+        assert.ok(error instanceof OrnoError);
+        assert.equal(error.kind, "executor_error");
+        assert.equal(error.node_id, "helper#1");
+        assert.match(error.message, /hook `before_dispatch` aborted the agent run: blocked/);
+        return true;
+      });
+      return "caught hook abort";
+    },
+    {
+      cwd: tempDir(t), workerEnv, signal: t.signal,
+      tools: { lookup: (args) => { lookups.push(args); return "found Ada"; } },
+      hooks: { beforeDispatch() { throw new orno.HookAbort("blocked"); } },
+    },
+  );
+
+  assert.equal(result.output, "caught hook abort");
+  assert.deepEqual(lookups, []);
+  assert.equal(fake.requests.length, 1);
+});
+
+test("beforeLlmCall gates both root iterations around a callback tool", { skip, timeout: 20_000 }, async (t) => {
+  const fake = await withFake(t);
+  fake.reply({ toolCalls: [{ name: "callback_lookup", input: { q: "ada" } }] });
+  fake.reply({ text: "done" });
+  const seen = [];
+
+  const result = await run(
+    () => callbackPlan(fake.baseUrl),
+    async (ctx) => (await ctx.agent.helper("Who is ada?")).text,
+    {
+      cwd: tempDir(t), workerEnv, signal: t.signal,
+      tools: { lookup: () => "found Ada" },
+      hooks: {
+        beforeLlmCall(context, kind) {
+          seen.push({ context, kind, modelRequests: fake.requests.length });
+        },
+      },
+    },
+  );
+
+  assert.equal(result.output, "done");
+  assert.equal(fake.requests.length, 2);
+  assert.deepEqual(seen, [0, 1].map((iteration) => ({
+    context: { nodeId: "helper#1", agentName: "helper", depth: 0, iteration },
+    kind: "turn", modelRequests: iteration,
+  })));
+});
+
+test("cancelling a call during a pending beforeLlmCall skips the model request", { skip, timeout: 20_000 }, async (t) => {
+  const fake = await withFake(t);
+  fake.reply({ text: "done" });
+  let enterHook;
+  const hookEntered = new Promise((resolve) => { enterHook = resolve; });
+  const events = [];
+  let callError;
+
+  const result = await run(
+    () => callbackPlan(fake.baseUrl),
+    async (ctx) => {
+      const controller = new AbortController();
+      const reply = ctx.agent.helper("Who is ada?", { signal: controller.signal });
+      const first = await Promise.race([
+        hookEntered.then(() => "hook entered"),
+        reply.then(() => "call resolved before hook", () => "call rejected before hook"),
+      ]);
+      if (first !== "hook entered") return first;
+      controller.abort();
+      try {
+        await reply;
+      } catch (error) {
+        callError = error;
+        return "caught cancellation";
+      }
+      return "call resolved after cancel";
+    },
+    {
+      cwd: tempDir(t), workerEnv, signal: t.signal,
+      tools: { lookup: () => "found Ada" },
+      hooks: {
+        beforeLlmCall() {
+          enterHook();
+          return new Promise(() => {});
+        },
+      },
+      onEvent: ({ event }) => events.push(event),
+    },
+  );
+
+  assert.equal(result.output, "caught cancellation");
+  assert.ok(callError instanceof OrnoError);
+  assert.equal(callError.kind, "cancelled");
+  assert.equal(callError.node_id, "helper#1");
+  assert.deepEqual(fake.requests, []);
   const finished = events.find((event) => event.type === "node_finished" && event.node_id === "helper#1");
   assert.equal(finished?.ok, false);
   assert.equal(finished.failure?.kind, "cancelled");

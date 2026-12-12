@@ -1,0 +1,113 @@
+import { isNativeError } from "node:util/types";
+import type { ChatMessage, ChatToolCall, RawBlock } from "./pipeline-types.js";
+import { isRecord, type HookFrame } from "./protocol.js";
+
+export class HookAbort extends Error {
+  override readonly name = "HookAbort";
+
+  constructor(readonly reason: string) {
+    super(reason);
+  }
+}
+
+export interface HookContext {
+  readonly nodeId: string;
+  readonly agentName: string;
+  readonly depth: number;
+  readonly iteration: number;
+}
+
+export type LlmCallKind = "turn" | "summary" | "other";
+
+export interface AssistantTurn {
+  readonly content: string;
+  readonly calls: readonly ChatToolCall[];
+  readonly reasoning: readonly unknown[];
+  readonly raw: readonly RawBlock[];
+}
+
+export type ToolResultMessage = Extract<ChatMessage, { role: "tool_result" }>;
+
+export interface LoopHooks {
+  beforeLlmCall?(ctx: HookContext, kind: LlmCallKind): void | Promise<void>;
+  beforeDispatch?(ctx: HookContext, turn: AssistantTurn): void | Promise<void>;
+  afterResult?(ctx: HookContext, call: ChatToolCall, result: ToolResultMessage): void | Promise<void>;
+}
+
+const hookKinds = {
+  beforeLlmCall: "before_llm_call",
+  beforeDispatch: "before_dispatch",
+  afterResult: "after_result",
+} as const satisfies Record<keyof LoopHooks, string>;
+
+export type HookKind = typeof hookKinds[keyof LoopHooks];
+
+interface HookRegistry {
+  readonly handlers: Readonly<LoopHooks>;
+  readonly kinds: readonly HookKind[];
+}
+
+function isHookName(key: string | symbol): key is keyof LoopHooks {
+  return Object.hasOwn(hookKinds, key);
+}
+
+export function registerHooks(hooks: unknown): HookRegistry {
+  if (hooks === undefined) hooks = {};
+  if (!isRecord(hooks) || ![Object.prototype, null].includes(Object.getPrototypeOf(hooks))) {
+    throw new TypeError("hooks must be a plain object mapping hook names to functions");
+  }
+  const handlers: Record<string, unknown> = Object.create(null);
+  const kinds: HookKind[] = [];
+  for (const key of Reflect.ownKeys(hooks)) {
+    if (!isHookName(key)) throw new TypeError(`unknown hooks key ${String(key)}`);
+    const handler = hooks[key];
+    if (typeof handler !== "function") throw new TypeError(`hooks.${key} must be a function`);
+    handlers[key] = handler;
+    kinds.push(hookKinds[key]);
+  }
+  return { handlers: handlers as LoopHooks, kinds };
+}
+
+export type HookInvocation = () => void | Promise<void>;
+
+export function hookInvocation(hooks: Readonly<LoopHooks>, frame: HookFrame): HookInvocation | undefined {
+  const { nodeId, agentName, depth, iteration } = frame;
+  const context: HookContext = { nodeId, agentName, depth, iteration };
+  switch (frame.hook) {
+    case "before_llm_call": {
+      const handler = hooks.beforeLlmCall;
+      return handler === undefined ? undefined : () => handler(context, frame.llmCall);
+    }
+    case "before_dispatch": {
+      const handler = hooks.beforeDispatch;
+      return handler === undefined ? undefined : () => handler(context, frame.turn);
+    }
+    case "after_result": {
+      const handler = hooks.afterResult;
+      return handler === undefined ? undefined : () => handler(context, frame.call, frame.result);
+    }
+  }
+}
+
+export async function hookAbortReason(invoke: HookInvocation, kind: HookKind): Promise<string | undefined> {
+  try {
+    await invoke();
+    return undefined;
+  } catch (error) {
+    let reason: string;
+    try {
+      if (error instanceof HookAbort && typeof error.reason === "string") return error.reason;
+      reason = isNativeError(error) || error instanceof Error
+        ? `${error.name}: ${error.message}` : `${typeof error}: ${String(error)}`;
+    } catch {
+      // Reading an error property or coercing a thrown value can itself throw.
+      reason = "Error: hook threw a value that could not be described";
+    }
+    try {
+      console.error(`Orno hook ${kind} threw; the agent call is aborted: ${reason}`);
+    } catch {
+      // Logging must not prevent the abort reply.
+    }
+    return reason;
+  }
+}
