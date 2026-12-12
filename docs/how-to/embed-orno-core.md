@@ -686,8 +686,11 @@ The [Python](../../python/README.md) and [npm](../../npm/orno/README.md) SDKs ru
 | Recovery policies (`max_parse_retries`, `on_tool_denied`, `on_unknown_tool`, `max_output_corrections`, `on_iteration_limit`, `on_history_overflow`) | The same keys in an agent's `policy`                 |
 | Your own `ToolHandler`                                          | Declare `callback_tools` in the plan and serve them with your functions. Callback results are text or JSON. Attaching images to live tool results requires a Rust `ToolHandler`. |
 | An `EventSink`                                                  | `on_event` (Python) or `onEvent` (npm)                                                     |
+| [Stream text deltas](#stream-text-deltas)                        | `on_delta` (Python) or `onDelta` (npm) on an agent call                                     |
 | Raw blocks (`RawBlock`)                                         | `raw` on assistant and tool_calls messages, typed `RawBlock`                               |
 | [Cancel and resume](#cancel-and-resume) with `cancel_pair`      | Cancel the asyncio task awaiting the call (Python), or pass `signal` to the agent call (npm). The SDK call returns no interrupted transcript. Start a new call with previously saved `history`. This can repeat tool effects. Use [stable application keys](#wait-for-a-human-inside-a-tool) to make side-effecting tools idempotent. |
+
+Rust observers receive raw text. The SDK worker redacts secrets even when they span chunk boundaries. The joined deltas contain the redacted text of every streamed turn, in order. They match the result's `text` only for a successful plain-text single-turn call.
 
 A custom `LlmTransport` and your own `McpClient` are Rust only. The SDK worker uses its built-in transport, so pick providers and endpoints with each agent's `provider`, `model` and `base_url`. For your own tools, use callback tools. Declare MCP servers under the plan's `mcp_servers`. The worker starts stdio servers and connects to HTTP servers that are already running.
 
