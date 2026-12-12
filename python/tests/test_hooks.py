@@ -357,7 +357,9 @@ class TestStubHooks:
         ("explicit", "reason"),
         [
             pytest.param(True, "no", id="hook-abort"),
-            pytest.param(False, "ValueError: x", id="unexpected-error"),
+            pytest.param(
+                False, "ValueError: synthetic hook payload", id="unexpected-error"
+            ),
         ],
     )
     def test_raising_sends_abort(
@@ -375,7 +377,7 @@ class TestStubHooks:
             await asyncio.sleep(0)
             if explicit:
                 raise HookAbort("no")
-            raise ValueError("x")
+            raise ValueError("synthetic hook payload")
 
         with caplog.at_level(logging.WARNING, logger="orno"):
             result = asyncio.run(
@@ -394,17 +396,59 @@ class TestStubHooks:
         assert reply == {"type": "hook_result", "id": 21, "abort": reason}
         assert finish["type"] == "finish"
         raised = [
-            record.exc_info
+            record
             for record in caplog.records
-            if record.levelno == logging.WARNING and record.exc_info
+            if record.levelno == logging.WARNING and record.name == "orno._hooks"
         ]
         if explicit:
             assert raised == []
         else:
-            [(exc_type, exc, traceback)] = raised
-            assert exc_type is ValueError
-            assert str(exc) == "x"
-            assert traceback is not None
+            [record] = raised
+            assert record.exc_info is None
+            assert "before_llm_call" in record.getMessage()
+            assert "refuse:" in record.getMessage()
+            assert "synthetic hook payload" not in caplog.text
+
+    def test_failing_log_handler_does_not_print_the_hook_error(
+        self,
+        hook_worker: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        class FailingFormatter(logging.Formatter):
+            def format(self, record: logging.LogRecord) -> str:
+                raise ValueError("test formatter failed")
+
+        def refuse(_ctx: HookContext, _kind: LlmCallKind) -> None:
+            raise ValueError("synthetic unredacted hook payload")
+
+        configure(hook_worker, asks=[ask_hook(21, "before_llm_call", llm_call="turn")])
+        logger = logging.getLogger("orno._hooks")
+        handler = logging.StreamHandler()
+        handler.setFormatter(FailingFormatter())
+        monkeypatch.setattr(logging, "raiseExceptions", True)
+        logger.addHandler(handler)
+        try:
+            result = asyncio.run(
+                orno.run(
+                    lambda _: PLAN,
+                    ask,
+                    hooks={"before_llm_call": refuse},
+                    timeout_secs=WAIT_SECS,
+                )
+            )
+        finally:
+            logger.removeHandler(handler)
+
+        stderr = capsys.readouterr().err
+        assert "test formatter failed" in stderr
+        assert "synthetic unredacted hook payload" not in stderr
+        assert result.output == "done"
+        assert worker_frames(hook_worker)[2] == {
+            "type": "hook_result",
+            "id": 21,
+            "abort": "ValueError: synthetic unredacted hook payload",
+        }
 
     def test_unformattable_exception_still_sends_an_abort(
         self, hook_worker: Path
