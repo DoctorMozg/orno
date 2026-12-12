@@ -34,6 +34,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 
+use super::sdk_hooks::{HookKind, SdkHooks};
 use super::sdk_out::{STDOUT_DRAIN_GRACE, SdkOut, SettlementFrames};
 
 use super::{RunFlags, max_parallel_calls};
@@ -49,7 +50,7 @@ pub(super) fn open_stdout() -> io::Result<impl Write> {
 const PROTOCOL: u32 = 1;
 
 /// Optional features of this protocol version, announced in the `ready` frame.
-const CAPABILITIES: [&str; 2] = ["cancel", "deltas"];
+const CAPABILITIES: [&str; 3] = ["cancel", "deltas", "hooks"];
 
 /// How long `finish` or `fail` waits for cancelled calls to reply, so they end with
 /// their own `cancelled` reason rather than the run's teardown.
@@ -63,6 +64,7 @@ pub(super) struct Session {
     pub(super) run_id: String,
     pub(super) disconnected: oneshot::Receiver<()>,
     pub(super) out: SdkOut,
+    pub(super) hooks: Option<Arc<SdkHooks>>,
     incoming: mpsc::Receiver<Result<Incoming>>,
     callbacks: Arc<CallbackHub>,
     callback_calls: mpsc::UnboundedReceiver<CallbackCall>,
@@ -82,6 +84,8 @@ pub(super) struct StartRequest {
     pub(super) env: BTreeMap<String, String>,
     #[serde(deserialize_with = "secret_values")]
     pub(super) secrets: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(super) hooks: Vec<HookKind>,
     #[serde(default)]
     max_parallel: Option<Number>,
     #[serde(default)]
@@ -219,6 +223,11 @@ enum Incoming {
         #[serde(default)]
         content: Value,
     },
+    HookResult {
+        id: u64,
+        #[serde(default)]
+        abort: Option<String>,
+    },
     Cancel {
         id: u32,
     },
@@ -286,6 +295,7 @@ impl Session {
             run_id: new_run_id(),
             disconnected,
             out,
+            hooks: None,
             incoming: receiver,
             callbacks,
             callback_calls,
@@ -300,9 +310,11 @@ impl Session {
             "protocol": PROTOCOL,
             "capabilities": CAPABILITIES,
         });
-        timeout(STDOUT_DRAIN_GRACE, send(&session.out, &ready))
-            .await
-            .context("SDK stdout did not write ready before the startup deadline")??;
+        timeout(STDOUT_DRAIN_GRACE, async {
+            wait_for_flush(send(&session.out, &ready)?).await
+        })
+        .await
+        .context("SDK stdout did not write ready before the startup deadline")??;
         let request = tokio::select! {
             biased;
             () = session.out.broken() => bail!(STDOUT_STOPPED),
@@ -364,11 +376,36 @@ impl Session {
                 std::future::pending::<()>().await;
             }
             self.callbacks.close();
+            // Let the bridge consume any answers queued before EOF.
+            self.close_hooks();
             if events.send(ScriptEvent::Finished(result)).is_err() {
                 tracing::debug!("the SDK run ended before its callback settled");
             }
         });
         Ok(ScriptRun::external(receiver))
+    }
+
+    fn resolve_hook(&self, id: u64, abort: Option<String>) {
+        if let Some(hooks) = &self.hooks {
+            hooks.resolve(id, abort);
+        } else {
+            tracing::debug!(
+                hook.id = id,
+                "ignoring a result with no SDK hooks registered"
+            );
+        }
+    }
+
+    fn close_hooks(&mut self) {
+        if let Some(hooks) = self.hooks.take() {
+            hooks.close();
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.close_hooks();
     }
 }
 
@@ -557,7 +594,10 @@ async fn bridge_with_replies(
             Incoming::ToolResult { id, ok, content } => {
                 session.callbacks.resolve(id, CallbackReply { ok, content });
             },
-            Incoming::Cancel { id } => in_flight.cancel(id, &session.callbacks),
+            Incoming::HookResult { id, abort } => session.resolve_hook(id, abort),
+            Incoming::Cancel { id } => {
+                in_flight.cancel(id, &session.callbacks, session.hooks.as_deref());
+            },
             Incoming::Start(_) => {
                 return Err(ScriptError::Engine(
                     "SDK run was already started".to_string(),
@@ -737,7 +777,7 @@ impl Drop for InFlight {
 }
 
 impl InFlight {
-    fn cancel(&mut self, id: u32, hub: &CallbackHub) {
+    fn cancel(&mut self, id: u32, hub: &CallbackHub, hooks: Option<&SdkHooks>) {
         let Some(PendingCall {
             agent: Some(AgentCall { cancel, .. }),
             node_id,
@@ -753,6 +793,9 @@ impl InFlight {
         // The agent loop rechecks this signal if the hub reports callback retirement.
         cancel.cancel();
         hub.cancel_node(node_id);
+        if let Some(hooks) = hooks {
+            hooks.cancel_node(node_id);
+        }
         self.cancelled.insert(id);
         tracing::debug!(sdk.call_id = id, "SDK agent call cancelled");
     }
@@ -1518,12 +1561,15 @@ pub(super) async fn send_finished(out: &SdkOut, outcome: &ScriptRunOutcome) -> R
     if let Some(error) = error {
         finished["error"] = Value::String(error);
     }
-    send(out, &finished).await.map(drop)
+    wait_for_flush(send(out, &finished)?).await.map(drop)
 }
 
-async fn send(out: &SdkOut, message: &Value) -> Result<bool> {
+pub(super) fn send(
+    out: &SdkOut,
+    message: &impl Serialize,
+) -> Result<oneshot::Receiver<io::Result<bool>>> {
     let frame = StdoutFrame::json(message, FrameGate::None)?;
-    wait_for_flush(out.enqueue_frame(frame)?).await
+    Ok(out.enqueue_frame(frame)?)
 }
 
 async fn wait_for_flush(
@@ -2182,7 +2228,7 @@ pub(in crate::commands::run) mod tests {
     use std::task::{Context, Poll, Wake, Waker};
     use std::time::{Duration, Instant};
 
-    use orno_core::agent::cancel_pair;
+    use orno_core::agent::{HookAbort, HookContext, LlmCallKind, LoopHooks, cancel_pair};
     use orno_core::error::{ScriptError, ToolError};
     use orno_core::events::{BudgetKind, InMemorySink, Redactor, RunFailure};
     use orno_core::execution::{RunnerConfig, ScriptRunInputs, ScriptRunner, ScriptTape};
@@ -2203,6 +2249,7 @@ pub(in crate::commands::run) mod tests {
         ReplyPhase, ReplyWindow, STDOUT_STOPPED, SdkOut, Session, StdoutFrame, bridge,
         callback_frame, wait_for_flush,
     };
+    use crate::commands::run::sdk_hooks::{HookKind, SdkHooks};
 
     type Invoke<'a> = Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>;
 
@@ -2234,6 +2281,7 @@ pub(in crate::commands::run) mod tests {
                 run_id: "run_test".into(),
                 disconnected,
                 out,
+                hooks: None,
                 incoming,
                 callbacks,
                 callback_calls,
@@ -2723,6 +2771,7 @@ pub(in crate::commands::run) mod tests {
             run_id: "run_test".to_string(),
             disconnected,
             out: SdkOut::new(io::sink(), super::super::sdk_out::SDK_OUT_MAX_QUEUED_BYTES).unwrap(),
+            hooks: None,
             incoming,
             callbacks: Arc::clone(hub),
             callback_calls: calls,
@@ -3157,7 +3206,7 @@ pub(in crate::commands::run) mod tests {
         let (mut session, _frames) = session(&hub, calls);
         let mut in_flight = InFlight::default();
         register_agent(&mut in_flight, "drafter#1");
-        in_flight.cancel(1, &hub);
+        in_flight.cancel(1, &hub, None);
         let mut sibling = handler.invoke(invocation(&bash_env), json!({"q": "ada"}));
         queue(&mut sibling).await;
         let (reply_tx, mut replies) = mpsc::unbounded_channel();
@@ -3216,7 +3265,7 @@ pub(in crate::commands::run) mod tests {
         assert!(hub.is_pending(holder_id), "sent callback is pending");
         let mut in_flight = InFlight::default();
         register_agent(&mut in_flight, "drafter#1");
-        in_flight.cancel(1, &hub);
+        in_flight.cancel(1, &hub, None);
         let (reply_tx, mut replies) = mpsc::unbounded_channel();
 
         let redactor = Redactor::default();
@@ -3275,7 +3324,7 @@ pub(in crate::commands::run) mod tests {
         write_callback(&session.out, &hub, holder_call).await;
         let mut in_flight = InFlight::default();
         register_agent(&mut in_flight, "drafter#1");
-        in_flight.cancel(1, &hub);
+        in_flight.cancel(1, &hub, None);
         // The sender stays alive, so only the grace can end the wait for call 1's reply.
         let (_reply_tx, mut replies) = mpsc::unbounded_channel::<ExternalReply>();
         let started = Instant::now();
@@ -3319,7 +3368,7 @@ pub(in crate::commands::run) mod tests {
         let (mut session, _frames) = session(&hub, calls);
         let mut in_flight = InFlight::default();
         register_agent(&mut in_flight, "cancelled#1");
-        in_flight.cancel(1, &hub);
+        in_flight.cancel(1, &hub, None);
         let (reply_tx, mut replies) = mpsc::unbounded_channel();
         session.out = SdkOut::stdout().expect("SDK stdout");
         let out = session.out.clone();
@@ -3569,6 +3618,7 @@ pub(in crate::commands::run) mod tests {
             run_id: "run_test".to_string(),
             disconnected: oneshot::channel().1,
             out,
+            hooks: None,
             incoming,
             callbacks,
             callback_calls,
@@ -3626,6 +3676,114 @@ pub(in crate::commands::run) mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    const SDK_HOOK_CONTEXT: HookContext<'static> = HookContext {
+        run_id: "run_test",
+        node_id: "helper#1",
+        agent_name: "helper",
+        depth: 0,
+        iteration: 0,
+    };
+
+    async fn flush_hook_frames(out: &SdkOut) {
+        // A receipt for the next FIFO frame makes the hook IDs readable without closing stdout.
+        let barrier = StdoutFrame::json(&json!({"type": "barrier"}), FrameGate::None).unwrap();
+        let receipt = out.enqueue_frame(barrier).expect("queue writer barrier");
+        assert!(
+            tokio::time::timeout(STEP_BOUND, wait_for_flush(receipt))
+                .await
+                .expect("flush the writer barrier")
+                .expect("barrier was written")
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_hook_bridge_cancel_ignores_a_later_answer_for_that_call() {
+        let capture = CapturedFrames::default();
+        let out = SdkOut::new(capture.clone(), 4096).expect("start writer");
+        let (mut session, requests) = session_with_output(out.clone());
+        let hub = Arc::new(SdkHooks::new(vec![HookKind::BeforeLlmCall], out.clone()));
+        session.hooks = Some(Arc::clone(&hub));
+        let sibling = HookContext {
+            node_id: "helper#2",
+            ..SDK_HOOK_CONTEXT
+        };
+        let mut held = hub.before_llm_call(&SDK_HOOK_CONTEXT, LlmCallKind::Turn);
+        let mut sibling = hub.before_llm_call(&sibling, LlmCallKind::Turn);
+        assert_eq!(poll_once(&mut held).await, Poll::Pending);
+        assert_eq!(poll_once(&mut sibling).await, Poll::Pending);
+
+        flush_hook_frames(&out).await;
+        let frames: Vec<Value> = std::str::from_utf8(&capture.0.lock().unwrap())
+            .expect("UTF-8 SDK output")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("SDK frame"))
+            .collect();
+        let [held_frame, sibling_frame, marker] = frames.as_slice() else {
+            panic!("expected the two hook frames and the barrier: {frames:?}");
+        };
+        assert_eq!(held_frame["node_id"], SDK_HOOK_CONTEXT.node_id);
+        assert_eq!(sibling_frame["node_id"], "helper#2");
+        assert_eq!(marker["type"], "barrier");
+
+        for request in [
+            frame(
+                json!({"type": "call", "id": 41, "kind": "agent", "name": "helper",
+                "payload": {"prompt": "Find Ada"}}),
+            ),
+            Ok(Incoming::Cancel { id: 41 }),
+            Ok(Incoming::HookResult {
+                id: held_frame["id"].as_u64().expect("held hook ID"),
+                abort: Some("late".into()),
+            }),
+            Ok(Incoming::HookResult {
+                id: sibling_frame["id"].as_u64().expect("sibling hook ID"),
+                abort: None,
+            }),
+        ] {
+            requests.try_send(request).expect("queue SDK request");
+        }
+        drop(requests);
+
+        let (events, mut received) = mpsc::unbounded_channel();
+        let redactor = Arc::new(Redactor::default());
+        let result = tokio::time::timeout(STEP_BOUND, bridge(&mut session, &events, &redactor))
+            .await
+            .expect("bridge consumes every request before EOF");
+        assert!(matches!(result, Err(ScriptError::Cancelled)), "{result:?}");
+        let ScriptEvent::Call(call) = received.try_recv().expect("bridge admitted the call") else {
+            panic!("expected the agent call");
+        };
+        assert_eq!(call.node_id(), SDK_HOOK_CONTEXT.node_id);
+        assert_eq!(poll_once(&mut held).await, Poll::Pending);
+        assert_eq!(poll_once(&mut sibling).await, Poll::Ready(Ok(())));
+    }
+
+    #[tokio::test]
+    async fn sdk_hook_session_bridge_eof_fails_an_independently_held_hook_closed() {
+        let out = SdkOut::new(io::sink(), 4096).expect("start writer");
+        let (mut session, requests) = session_with_output(out.clone());
+        let hub = Arc::new(SdkHooks::new(vec![HookKind::BeforeLlmCall], out));
+        session.hooks = Some(Arc::clone(&hub));
+        let mut waiter = hub.before_llm_call(&SDK_HOOK_CONTEXT, LlmCallKind::Turn);
+        assert_eq!(poll_once(&mut waiter).await, Poll::Pending);
+
+        let mut tasks = JoinSet::new();
+        let _run = session
+            .start(&mut tasks, Arc::new(Redactor::default()))
+            .expect("start the SDK bridge");
+        drop(requests);
+        tokio::time::timeout(STEP_BOUND, tasks.join_next())
+            .await
+            .expect("the bridge exits after EOF")
+            .expect("bridge task")
+            .expect("bridge task exits normally");
+
+        assert_eq!(
+            poll_once(&mut waiter).await,
+            Poll::Ready(Err(HookAbort::new("the SDK host disconnected")))
+        );
     }
 
     struct PausedSettlementWriter {
