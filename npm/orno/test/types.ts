@@ -1,12 +1,14 @@
 import {
-  EVENT_TYPES, isEvent, isReportedUsage, OrnoError, run, version, workerInfo, type AgentConfig, type AgentResult,
-  type BudgetKind, type ChatMessage, type Effort, type EffortResolution, type EventEnvelope, type EventType,
-  type KnownEvent, type McpDefaults, type MiddlewareConfig, type RawBlock, type ReportedUsage,
-  type RunResult, type RunUsage, type TokenUsage, type ToolDenialCode, type Plan, type PlanContext,
+  EVENT_TYPES, HookAbort, isEvent, isReportedUsage, OrnoError, run, version, workerInfo, type AgentConfig, type AgentResult,
+  type AssistantTurn, type BudgetKind, type ChatMessage, type ChatToolCall, type Effort, type EffortResolution,
+  type EventEnvelope, type EventType, type HookContext, type KnownEvent, type LlmCallKind, type LoopHooks,
+  type McpDefaults, type MiddlewareConfig, type RawBlock, type ReportedUsage,
+  type RunOptions, type RunResult, type RunUsage, type TokenUsage, type ToolDenialCode, type Plan, type PlanContext,
   type PlanSpec, type RunContext, type WorkerTimeoutDetails, type AgentCallOptions, type RunSignal,
   type SdkAgentCallOptions, type StreamDelta,
 } from "@doctormozg/orno";
 import type { Effort as EventEffort, EffortResolution as EventEffortResolution } from "../dist/events.js";
+import type { RunContext as PipelineRunContext } from "../dist/pipeline-types.js";
 
 const result = await run(
   (ctx): { budget: PlanSpec["budget"]; commands: { greet: { argv: string[] } } } => {
@@ -345,3 +347,80 @@ void run(cancelPlan, async (ctx) => {
 // @ts-expect-error The pipeline's AgentCallOptions has no onDelta; deltas are SDK-only.
 const pipelineDeltaOptions: AgentCallOptions = { onDelta };
 void pipelineDeltaOptions;
+
+const hookOption: Equal<Pick<RunOptions, "hooks">, { hooks?: LoopHooks }> = true;
+const llmCallKinds: Equal<LlmCallKind, "turn" | "summary" | "other"> = true;
+const hookContext: Equal<HookContext, {
+  readonly nodeId: string;
+  readonly agentName: string;
+  readonly depth: number;
+  readonly iteration: number;
+}> = true;
+const assistantTurn: Equal<AssistantTurn, {
+  readonly content: string;
+  readonly calls: readonly ChatToolCall[];
+  readonly reasoning: readonly unknown[];
+  readonly raw: readonly RawBlock[];
+}> = true;
+void hookOption, llmCallKinds, hookContext, assistantTurn;
+
+const emptyHooks: LoopHooks = {};
+void run(cancelPlan, () => undefined, { hooks: emptyHooks });
+void run(cancelPlan, () => undefined, { hooks: { beforeLlmCall() {} } });
+
+const beforeLlmCallReturn: Equal<ReturnType<NonNullable<LoopHooks["beforeLlmCall"]>>, void | Promise<void>> = true;
+const beforeDispatchReturn: Equal<ReturnType<NonNullable<LoopHooks["beforeDispatch"]>>, void | Promise<void>> = true;
+const afterResultReturn: Equal<ReturnType<NonNullable<LoopHooks["afterResult"]>>, void | Promise<void>> = true;
+void beforeLlmCallReturn, beforeDispatchReturn, afterResultReturn;
+
+const beforeLlmCallParameters: Equal<Parameters<NonNullable<LoopHooks["beforeLlmCall"]>>, [HookContext, LlmCallKind]> = true;
+const beforeDispatchParameters: Equal<Parameters<NonNullable<LoopHooks["beforeDispatch"]>>, [HookContext, AssistantTurn]> = true;
+const afterResultParameters: Equal<Parameters<NonNullable<LoopHooks["afterResult"]>>, [
+  HookContext, ChatToolCall, Extract<ChatMessage, { role: "tool_result" }>,
+]> = true;
+void beforeLlmCallParameters, beforeDispatchParameters, afterResultParameters;
+
+const loopHooks: LoopHooks = {
+  beforeLlmCall(ctx, kind): void {
+    const context: HookContext = ctx;
+    const callKind: LlmCallKind = kind;
+    const scopes: [string, string, number, number] = [ctx.nodeId, ctx.agentName, ctx.depth, ctx.iteration];
+    // @ts-expect-error Hook context is read-only.
+    ctx.iteration = 4;
+    if (callKind === "other") throw new HookAbort("declined");
+    void context, scopes;
+  },
+  async beforeDispatch(_ctx, turn): Promise<void> {
+    const assistant: AssistantTurn = turn;
+    const fullTurn: [string, readonly ChatToolCall[], readonly unknown[], readonly RawBlock[]] = [
+      turn.content, turn.calls, turn.reasoning, turn.raw,
+    ];
+    // @ts-expect-error The list of proposed calls is read-only.
+    turn.calls.pop();
+    void assistant, fullTurn;
+  },
+  afterResult(_ctx, call, result): void {
+    const tool: ChatToolCall = call;
+    const message: Extract<ChatMessage, { role: "tool_result" }> = result;
+    void tool, message;
+  },
+};
+const hookAbort: Error = new HookAbort("declined");
+const hookAbortReason: string = new HookAbort("declined").reason;
+void hookAbort, hookAbortReason;
+void run(cancelPlan, () => undefined, { hooks: loopHooks });
+
+const wrongHookSignatures: LoopHooks = {
+  // @ts-expect-error The only model call kinds are turn, summary, and other.
+  beforeLlmCall: (_ctx: HookContext, _kind: "retry"): void => {},
+  // @ts-expect-error The dispatch hook receives the assistant turn, including its tool calls.
+  beforeDispatch: (_ctx: HookContext, _turn: string): void => {},
+  // @ts-expect-error The result hook receives a tool result message.
+  afterResult: (_ctx: HookContext, _call: ChatToolCall, _result: Extract<ChatMessage, { role: "assistant" }>): void => {},
+};
+void wrongHookSignatures;
+
+const noPlanHooks: "hooks" extends keyof PlanSpec ? never : true = true;
+const noPipelineContextHooks: "hooks" extends keyof PipelineRunContext ? never : true = true;
+const noSdkContextHooks: "hooks" extends keyof RunContext ? never : true = true;
+void noPlanHooks, noPipelineContextHooks, noSdkContextHooks;

@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 
+use orno_core::agent::loop_agent::LoopHooks;
 use orno_core::agent::{LoopAgent, LoopAgentConfig};
 use orno_core::events::{EventSink, Redactor};
 use orno_core::llm::LlmTransport;
@@ -110,6 +111,7 @@ pub(crate) struct BuildLoopAgentArgs<'a> {
     pub body_excerpt_max_bytes: usize,
     /// The run's wall-clock end; LLM retry waits that would reach it are not taken.
     pub run_deadline: Option<Instant>,
+    pub hooks: Option<Arc<dyn LoopHooks>>,
 }
 
 /// Build the `LoopAgent` inside `Arc::new_cyclic` so each
@@ -131,6 +133,7 @@ pub(crate) fn build_agent_executor(args: BuildLoopAgentArgs<'_>) -> AgentExecuto
         redactor,
         body_excerpt_max_bytes,
         run_deadline,
+        hooks,
     } = args;
     let middleware: BTreeMap<_, _> = spec
         .agents
@@ -157,13 +160,17 @@ pub(crate) fn build_agent_executor(args: BuildLoopAgentArgs<'_>) -> AgentExecuto
             }
             tools.push(Arc::new(handler));
         }
-        LoopAgent::new(LoopAgentConfig {
+        let agent = LoopAgent::new(LoopAgentConfig {
             transport,
             sink,
             redactor,
             body_excerpt_max_bytes,
             tools,
-        })
+        });
+        match hooks {
+            Some(hooks) => agent.with_hooks(hooks),
+            None => agent,
+        }
     });
     let retry = spec
         .agents
@@ -306,6 +313,7 @@ mod tests {
             redactor: Arc::new(Redactor::default()),
             body_excerpt_max_bytes: 256,
             run_deadline: None,
+            hooks: None,
         });
 
         for (name, node_id) in [("lead", "lead#1"), ("helper", "helper#1")] {
@@ -381,6 +389,7 @@ mod tests {
             redactor,
             body_excerpt_max_bytes: 256,
             run_deadline: None,
+            hooks: None,
         });
 
         let call =

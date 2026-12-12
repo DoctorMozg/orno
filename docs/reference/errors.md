@@ -114,6 +114,13 @@ The agent loop raises these. Each variant maps to one of the [five strictness di
 | `Llm`                    | `#[from] LlmError` (tuple variant)                  | The transport returned `LlmError`. Terminates the node.                                                                                                                |
 | `HookAborted`            | `hook: String`, `reason: String`                    | An embedder's `LoopHooks` method returned `HookAbort`. `hook` is `before_llm_call`, `before_dispatch` or `after_result`, and it counts when the hook ran in a subagent at any depth. Reported as `executor_error`, not a typed failure. |
 
+In Python and npm, a winning hook abort normally rejects the awaited agent call
+with `OrnoError` kind `executor_error`. The worker may redact or shorten
+``hook `<kind>` aborted the agent run: <reason>``, or report `privacy_blocked`
+if settlement privacy rules block the reply. If the SDK registers hooks
+and the worker lacks the `hooks` capability, the run fails before it starts
+with an [SDK `protocol` error](#sdk-protocol).
+
 ## `SandboxError`
 
 Raised when a configured sandbox cannot be applied. The first three stop a run before it starts. The CLI prints them as `the run needs a sandbox it cannot set up: ...`.
@@ -221,7 +228,7 @@ following error when you pass a per-call signal:
 Orno worker 2.3.0 does not support per-call cancel; upgrade orno to match the SDK
 ```
 
-The worker's `ready` frame lists its `capabilities`, and the SDK treats a missing list as empty. A live npm per-call `signal` requires `cancel`. Streamed text deltas and loop hooks will require `deltas` and `hooks` once the SDKs offer them. Read the missing capability and the worker version in the error's `details`.
+The worker's `ready` frame lists its `capabilities`, and the SDK treats a missing list as empty. A live npm per-call `signal` requires `cancel`. Streamed text deltas require `deltas`. Registering any loop hook requires `hooks`, and the SDK checks it before sending `start`. Read the missing capability and the worker version in the error's `details`.
 
 | Field            | Meaning                                                    |
 | ---------------- | ---------------------------------------------------------- |

@@ -19,6 +19,7 @@ from typing import Literal, TypeAlias, TypeVar, cast
 from ._binary import UNKNOWN_VERSION, binary_path, compatible, sdk_version
 from ._context import RunContext, create_run_context
 from ._events import RunUsage
+from ._hooks import LoopHooks, _HookRunner, _hook_map
 from ._protocol import (
     CallFrame,
     CallRequest,
@@ -211,6 +212,7 @@ class _Options:
     on_event_error: EventErrorPolicy
     timeout_secs: float | None
     tools: Mapping[str, CallbackToolFn]
+    hooks: LoopHooks
 
 
 def _handshake_timeout(elapsed: float) -> OrnoError:
@@ -340,6 +342,14 @@ def _invalid_usage(
     return OrnoError(message, kind="protocol", details={"kind": "protocol"})
 
 
+def _hook_before_started() -> OrnoError:
+    return OrnoError(
+        "Orno requested a hook before the SDK session started",
+        kind="protocol",
+        details={"kind": "protocol"},
+    )
+
+
 def _warn_on_version_mismatch(worker: str) -> None:
     sdk = sdk_version()
     # A source checkout has no release version to compare.
@@ -388,7 +398,7 @@ def _check_tools(spec: PlanSpec, tools: Mapping[str, CallbackToolFn]) -> None:
 
 
 class _Session:
-    def __init__(self, worker: _Worker) -> None:
+    def __init__(self, worker: _Worker, hooks: LoopHooks) -> None:
         self._worker = worker
         self._pending: dict[int, asyncio.Future[JsonValue]] = {}
         self._delta_sinks: dict[int, _DeltaSink] = {}
@@ -400,6 +410,7 @@ class _Session:
         self._callback_error: Exception | None = None
         self._tools: Mapping[str, CallbackToolFn] = MappingProxyType({})
         self._tool_tasks: set[asyncio.Task[None]] = set()
+        self._hooks = _HookRunner(hooks, worker.send)
 
     async def _call_tool(self, call: ToolCall) -> None:
         name = call["tool"]
@@ -627,11 +638,24 @@ class _Session:
         if frame is None:
             status = await self._worker.close()
             raise OrnoError(await self._worker.failure_message(status))
+        if frame["type"] == "hook":
+            raise _hook_before_started()
         if frame["type"] != "ready":
             raise OrnoError("Orno did not open the SDK session")
         _warn_on_version_mismatch(frame["version"])
         self._capabilities = frozenset(frame["capabilities"])
         self._worker_version = frame["version"]
+        if options.hooks and "hooks" not in self._capabilities:
+            raise OrnoError(
+                f"Orno worker {self._worker_version} does not support loop hooks; "
+                "upgrade orno to match the SDK",
+                kind="protocol",
+                details={
+                    "kind": "protocol",
+                    "capability": "hooks",
+                    "worker_version": self._worker_version,
+                },
+            )
         base = PlanContext(options.env, RunInfo(frame["run_id"]))
         candidate: object = plan(base)
         if inspect.iscoroutine(candidate):
@@ -641,15 +665,16 @@ class _Session:
         spec = cast(PlanSpec, candidate)
         _check_tools(spec, options.tools)
         self._tools = options.tools
-        await self._worker.send(
-            {
-                "type": "start",
-                "plan": spec,
-                "env": dict(options.env),
-                "secrets": dict(options.secrets),
-                **options.limits,
-            }
-        )
+        start_frame: dict[str, object] = {
+            "type": "start",
+            "plan": spec,
+            "env": dict(options.env),
+            "secrets": dict(options.secrets),
+            **options.limits,
+        }
+        if options.hooks:
+            start_frame["hooks"] = list(options.hooks)
+        await self._worker.send(start_frame)
         context = create_run_context(base, spec, self._dispatch)
         run_deadline = _RunDeadline.arm(
             spec, options.timeout_secs, self._worker.elapsed()
@@ -693,6 +718,10 @@ class _Session:
                                 self._delta(frame)
                             case "tool_call" if invocation is not None:
                                 self._start_tool(frame)
+                            case "hook":
+                                if invocation is None:
+                                    raise _hook_before_started()
+                                self._hooks.start(frame)
                             case "finished" if invocation is not None:
                                 terminal = frame
                                 break
@@ -704,6 +733,9 @@ class _Session:
                 if not deadline.expired():
                     raise
                 raise run_deadline.expired(self._worker.elapsed()) from None
+            finally:
+                # No hook reply should race the worker shutdown.
+                self._hooks.stop()
 
             status = await self._worker.close()
             kind = failure_details.get("kind") if failure_details is not None else None
@@ -753,6 +785,13 @@ class _Session:
             if invocation is not None:
                 await asyncio.gather(invocation, return_exceptions=True)
             await asyncio.gather(*tool_tasks, return_exceptions=True)
+            limit = deadline.when()
+            timeout = _SHUTDOWN_TIMEOUT
+            if limit is not None:
+                timeout = min(
+                    timeout, max(0.0, limit - asyncio.get_running_loop().time())
+                )
+            await self._hooks.wait(timeout)
 
 
 def _secret_map(secrets: object) -> dict[str, str]:
@@ -821,6 +860,7 @@ async def run(
     excerpt_bytes: int | None = None,
     max_node_output_bytes: int | None = None,
     tools: Mapping[str, CallbackToolFn] | None = None,
+    hooks: LoopHooks | None = None,
 ) -> RunResult[OutputT]:
     """Validate a plan and execute a Python callback with the native Orno engine.
 
@@ -828,7 +868,8 @@ async def run(
     The env mapping remains the pipeline data exposed in ctx.env. secrets maps
     each declared secret name to its value. timeout_secs bounds a hung worker
     and defaults to the budget's timeout_secs + 60. tools maps each of the
-    plan's callback_tools to the function that serves it.
+    plan's callback_tools to the function that serves it. hooks gates agent
+    loop steps with handlers that allow by returning or abort by raising.
     """
     if not callable(plan) or not callable(callback):
         raise TypeError("orno.run() requires plan and run callbacks")
@@ -862,9 +903,10 @@ async def run(
         on_event_error=on_event_error,
         timeout_secs=timeout_secs,
         tools=tool_handlers,
+        hooks=_hook_map(hooks),
     )
     worker = await _Worker.start(cwd, worker_env)
     try:
-        return await _Session(worker).run(plan, callback, options)
+        return await _Session(worker, options.hooks).run(plan, callback, options)
     finally:
         await worker.close()

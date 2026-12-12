@@ -10,7 +10,9 @@ use async_trait::async_trait;
 use crate::llm::{OrnoChatMessage, OrnoChatToolCall, RawBlock, ReasoningPart};
 
 /// Embedder callbacks awaited without a timeout, for the root agent and every subagent.
-/// A [`HookAbort`] at any depth ends the root run with that hook's `AgentError::HookAborted`.
+/// An already-set cancel skips a root hook. Once waiting, a ready answer is polled before cancel.
+/// A [`HookAbort`] ends the root run with `AgentError::HookAborted` once it reaches root dispatch.
+/// Root cancellation can drop a subagent while its failure event is still being published.
 #[async_trait]
 pub trait LoopHooks: Send + Sync {
     /// Runs before every paid model request, once its provider copy is ready

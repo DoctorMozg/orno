@@ -383,11 +383,28 @@ let agent = LoopAgent::new(config).with_hooks(Arc::new(ledger));
 | `before_dispatch` | Before a turn's tool calls run, with arguments as the model sent them and reasoning verbatim.  | Runs none of the calls.       |
 | `after_result`    | After each tool result, with the exact `ToolResult` message history and transcript receive.    | Skips the turn's later calls. |
 
-- A `HookAbort` ends the root call with `AgentError::HookAborted { hook, reason }`, where `hook` is the method name.
-- Subagents run the same hooks with `ctx.depth > 0` and their own `agent_name`. An abort at any depth ends the root call.
-- `before_dispatch` arguments are raw: they skip the `pii` middleware and secret redaction. Redact them before you store them, or store from `after_result`, whose `call` is the protected copy the transcript records.
-- `after_result` never sees the `INTERRUPTED_TOOL_RESULT` closures. Reconcile those from the transcript.
-- Hooks are awaited without a timeout. The root agent's hooks are not raced against a cancel, but a subagent's hooks run inside its tool future, and a cancel drops that future mid-await. Make hook side effects idempotent or atomic. Keep human waits out of hooks and put them in a tool.
+- `before_dispatch` sees tool arguments and reasoning as the model sent them, without `pii` filtering or secret redaction.
+- When `pii` is enabled, the response privacy check covers the turn text, tool names and IDs, and readable data in provider blocks in `raw`. Opaque raw fields pass through.
+- `after_result` sees the call and result prepared for core history and the transcript. Apply your application's data policy before storing hook inputs. Read the transcript for `INTERRUPTED_TOOL_RESULT` closures, which skip the hook.
+
+Hooks have no timeout of their own. An abort that reaches the root call
+returns `AgentError::HookAborted { hook, reason }`, where `hook` is the method
+name.
+
+- At depth 0, `answer_unless_cancelled` skips the hook if the call is already
+  cancelled. Once the hook is waiting, a ready answer takes precedence over
+  cancellation. Cancellation drops a still-pending hook. If an abort wins, it
+  ends the call. If an allow wins, the loop checks cancellation again before
+  sending another model request, running a tool, or accepting `Respond`.
+  An allow from `after_result` for an already accepted `Respond` lets the call
+  succeed with the answer it has.
+- For subagents at depth 1 and deeper, the parent polls cancellation before
+  the subagent tool future and drops that future if cancelled. The subagent
+  runs the same hooks with its own `agent_name`, `depth`, and `iteration`.
+  Its abort ends the root call once root dispatch receives the typed `HookAborted`.
+  Cancellation can still win while the child failure event is being published.
+
+Make hook side effects idempotent or atomic. Put waits for human input in a tool.
 
 ## Cancel and resume
 
@@ -418,8 +435,8 @@ if matches!(run.result, Err(AgentError::Cancelled)) {
 The timer needs tokio's `time` feature.
 
 - `cancel()` is idempotent and stays in force: it cancels every call holding a signal of the pair, now and later. Create a fresh pair for each call. Dropping the handle cancels nothing.
-- A cancel drops whatever is running: an LLM request, a tool future, or a whole subagent loop. No model request follows it.
-- The call returns `AgentError::Cancelled`. The transcript closes every open call with `INTERRUPTED_TOOL_RESULT`, so `history ++ transcript` is a valid history.
+- A cancel can drop an LLM request, a tool future, a whole subagent loop, or a [pending hook](#gate-the-loop-with-hooks). No model request follows it.
+- When the call returns `AgentError::Cancelled`, the transcript closes every open call with `INTERRUPTED_TOOL_RESULT`, so `history ++ transcript` is a valid history.
 - To resume, pass that history with a new `initial_prompt`, or with an empty one to let the model continue.
 
 ### Wait for a human inside a tool
@@ -689,8 +706,27 @@ The [Python](../../python/README.md) and [npm](../../npm/orno/README.md) SDKs ru
 | [Stream text deltas](#stream-text-deltas)                        | `on_delta` (Python) or `onDelta` (npm) on an agent call                                     |
 | Raw blocks (`RawBlock`)                                         | `raw` on assistant and tool_calls messages, typed `RawBlock`                               |
 | [Cancel and resume](#cancel-and-resume) with `cancel_pair`      | Cancel the asyncio task awaiting the call (Python), or pass `signal` to the agent call (npm). The SDK call returns no interrupted transcript. Start a new call with previously saved `history`. This can repeat tool effects. Use [stable application keys](#wait-for-a-human-inside-a-tool) to make side-effecting tools idempotent. |
+| [Gate the loop with hooks](#gate-the-loop-with-hooks)           | `hooks=` on `orno.run` (Python) or the `hooks` option on `run` (npm)                       |
 
 Rust observers receive raw text. The SDK worker redacts secrets even when they span chunk boundaries. The joined deltas contain the redacted text of every streamed turn, in order. They match the result's `text` only for a successful plain-text single-turn call.
+
+The SDK worker sends the model's tool arguments and reasoning to the
+dispatch hook unredacted. When depth is greater than zero, `node_id`
+(`nodeId` in npm) still identifies the root call. Use `agent_name`
+(`agentName` in npm) and `depth` to identify the agent that reached the hook.
+
+The worker reads hook answers and cancels in order. For a pending root hook,
+an answer read before the cancel takes precedence, with the post-allow check
+described above. At every depth, the worker ignores answers read after the
+cancel. A child hook answer or failure event alone does not confirm the root
+call's outcome. In npm, await the root call's reply. In Python, cancelling
+the awaiting task raises `asyncio.CancelledError` before the worker settles
+the call. Read the root `node_finished` event through `on_event` if you need
+the worker's outcome.
+
+On SIGTERM the SDK worker stops admitting new hooks before it publishes the
+terminal event. A hook frame already admitted can still arrive. SDK runs
+execute live, and replay does not invoke hooks.
 
 A custom `LlmTransport` and your own `McpClient` are Rust only. The SDK worker uses its built-in transport, so pick providers and endpoints with each agent's `provider`, `model` and `base_url`. For your own tools, use callback tools. Declare MCP servers under the plan's `mcp_servers`. The worker starts stdio servers and connects to HTTP servers that are already running.
 

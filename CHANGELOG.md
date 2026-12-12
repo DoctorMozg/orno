@@ -10,7 +10,8 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 ### Features
 
 - Agent `history` and `transcript`: a call continues an earlier conversation from `AgentRequest.history` and returns the messages it added in `AgentRun.transcript`. JS agent calls take a `history` option and resolve with `transcript`. See [Carry history across calls](docs/how-to/embed-orno-core.md#carry-history-across-calls). ([#67](https://github.com/DoctorMozg/orno/pull/67))
-- `LoopHooks` on `LoopAgent` (`before_llm_call`, `before_dispatch`, `after_result`), awaited for the root agent and every subagent. A `HookAbort` at any depth ends the run. See [Gate the loop with hooks](docs/how-to/embed-orno-core.md#gate-the-loop-with-hooks). ([#67](https://github.com/DoctorMozg/orno/pull/67))
+- `LoopHooks` on `LoopAgent` (`before_llm_call`, `before_dispatch`, `after_result`), awaited for the root agent and every subagent. A subagent's `HookAbort` takes effect when root dispatch receives it. See [Gate the loop with hooks](docs/how-to/embed-orno-core.md#gate-the-loop-with-hooks). ([#67](https://github.com/DoctorMozg/orno/pull/67))
+- SDK loop hooks gate model calls, tool dispatch and tool results through Python `hooks=` and npm `hooks`. Hook aborts normally return `executor_error` and can return `privacy_blocked` under settlement privacy rules.
 - Embedder cancellation through `cancel_pair`, `CancelHandle` and `AgentRequest.cancel`. A cancelled call closes its open tool calls with `INTERRUPTED_TOOL_RESULT`, so `history` plus `transcript` resumes it. See [Cancel and resume](docs/how-to/embed-orno-core.md#cancel-and-resume). ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - `orno-core` cargo features `script`, `mcp`, `mcp-auth` and `sandbox`, all on by default. See [Pick cargo features](docs/how-to/embed-orno-core.md#pick-cargo-features). ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - `LlmTransport::stream` and `StreamObserver`: model text deltas reach the observer set on `AgentRequest.stream`. The default `stream` calls `complete`. See [Stream text deltas](docs/how-to/embed-orno-core.md#stream-text-deltas). ([#67](https://github.com/DoctorMozg/orno/pull/67))
@@ -60,6 +61,7 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ### Changes
 
+- `AgentRequest.cancel` interrupts a pending root `LoopHooks` callback. A ready hook answer takes precedence, and cancellation prevents further tool dispatch or `Respond` acceptance.
 - Completions and the models probe use the named Anthropic API-version constants `ANTHROPIC_API_VERSION` and `ANTHROPIC_MODELS_API_VERSION`. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - The default LLM retry budget is 3 requests in total (`retry.max_attempts: 3` counts the first try), and 2.x made up to 4 (1 + 3 retries). ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - SDK callback results must be plain JSON in both SDKs, and other values (`Date` or `toJSON` objects in npm, `NaN`, cycles) are reported as `tool_reported`. ([#67](https://github.com/DoctorMozg/orno/pull/67))

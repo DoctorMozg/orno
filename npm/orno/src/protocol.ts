@@ -1,5 +1,6 @@
 import type { ReportedUsage, RunUsage } from "./events.js";
-import type { PlanSpec } from "./pipeline-types.js";
+import type { AssistantTurn, HookContext, HookKind, LlmCallKind, ToolResultMessage } from "./hooks.js";
+import type { ChatToolCall, ImagePart, PlanSpec, RawBlock } from "./pipeline-types.js";
 
 export type JsonValue =
   | null | boolean | number | string
@@ -55,6 +56,7 @@ export interface StartFrame {
   max_parallel?: number;
   excerpt_bytes?: number;
   max_node_output_bytes?: number;
+  hooks?: readonly HookKind[];
 }
 
 export interface FailFrame {
@@ -77,6 +79,7 @@ export type ClientFrame =
   | { type: "finish"; output?: JsonValue }
   | FailFrame
   | ToolResultFrame
+  | { type: "hook_result"; id: number; abort?: string }
   | { type: "cancel"; id: number };
 
 export interface ToolCallFrame {
@@ -95,6 +98,17 @@ export interface DeltaFrame {
   text: string;
 }
 
+interface HookFrameBase extends HookContext {
+  type: "hook";
+  id: number;
+}
+
+export type HookFrame = HookFrameBase & (
+  | { hook: "before_llm_call"; llmCall: LlmCallKind }
+  | { hook: "before_dispatch"; turn: AssistantTurn }
+  | { hook: "after_result"; call: ChatToolCall; result: ToolResultMessage }
+);
+
 export type EngineFrame =
   | { type: "ready"; runId: string; version: string; capabilities: readonly string[] }
   | { type: "started" }
@@ -103,7 +117,8 @@ export type EngineFrame =
   | { type: "finished"; ok: true }
   | { type: "finished"; ok: false; error: string }
   | ToolCallFrame
-  | DeltaFrame;
+  | DeltaFrame
+  | HookFrame;
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -117,6 +132,61 @@ function isEvent(value: unknown): value is EventEnvelope {
 
 function isStringArray(value: unknown): value is readonly string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function isU32(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 0xffff_ffff;
+}
+
+function isChatToolCall(value: unknown): value is ChatToolCall {
+  return isRecord(value) && typeof value.call_id === "string" && typeof value.fn_name === "string"
+    && Object.hasOwn(value, "fn_arguments");
+}
+
+function isRawBlock(value: unknown): value is RawBlock {
+  return isRecord(value) && typeof value.provider === "string" && typeof value.model === "string"
+    && Object.hasOwn(value, "data");
+}
+
+function isAssistantTurn(value: unknown): value is AssistantTurn {
+  return isRecord(value) && typeof value.content === "string"
+    && Array.isArray(value.calls) && value.calls.every(isChatToolCall)
+    && Array.isArray(value.reasoning) && Array.isArray(value.raw) && value.raw.every(isRawBlock);
+}
+
+function isImagePart(value: unknown): value is ImagePart {
+  return isRecord(value) && typeof value.media_type === "string" && typeof value.data === "string";
+}
+
+function isToolResultMessage(value: unknown): value is ToolResultMessage {
+  return isRecord(value) && value.role === "tool_result"
+    && typeof value.call_id === "string" && typeof value.content === "string"
+    && (value.images === undefined || (Array.isArray(value.images) && value.images.every(isImagePart)));
+}
+
+function readHookFrame(data: Record<string, unknown>): HookFrame | undefined {
+  const { id, hook, node_id: nodeId, agent_name: agentName, depth, iteration } = data;
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0
+      || typeof nodeId !== "string" || typeof agentName !== "string" || !isU32(depth) || !isU32(iteration)) {
+    return undefined;
+  }
+  const base: HookFrameBase = { type: "hook", id, nodeId, agentName, depth, iteration };
+  switch (hook) {
+    case "before_llm_call": {
+      const llmCall = data.llm_call;
+      if (llmCall === "turn" || llmCall === "summary" || llmCall === "other") return { ...base, hook, llmCall };
+      break;
+    }
+    case "before_dispatch":
+      if (isAssistantTurn(data.turn)) return { ...base, hook, turn: data.turn };
+      break;
+    case "after_result":
+      if (isChatToolCall(data.call) && isToolResultMessage(data.result)) {
+        return { ...base, hook, call: data.call, result: data.result };
+      }
+      break;
+  }
+  return undefined;
 }
 
 export function readFrame(line: string): EngineFrame {
@@ -161,6 +231,11 @@ export function readFrame(line: string): EngineFrame {
         return { type: "delta", id: data.id, nodeId: data.node_id, kind: "text", text: data.text };
       }
       break;
+    case "hook": {
+      const frame = readHookFrame(data);
+      if (frame !== undefined) return frame;
+      break;
+    }
     case "finished":
       if (data.ok === true) return { type: "finished", ok: true };
       if (data.ok === false && typeof data.error === "string") {
