@@ -785,7 +785,13 @@ class _Session:
             if invocation is not None:
                 await asyncio.gather(invocation, return_exceptions=True)
             await asyncio.gather(*tool_tasks, return_exceptions=True)
-            await self._hooks.wait()
+            limit = deadline.when()
+            timeout = _SHUTDOWN_TIMEOUT
+            if limit is not None:
+                timeout = min(
+                    timeout, max(0.0, limit - asyncio.get_running_loop().time())
+                )
+            await self._hooks.wait(timeout)
 
 
 def _secret_map(secrets: object) -> dict[str, str]:
