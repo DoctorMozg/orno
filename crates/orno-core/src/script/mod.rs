@@ -294,6 +294,7 @@ impl ScriptVm {
 
     /// Release console snapshots only after the caller has accepted the plan
     /// and any recording preflight. The policy applies to subsequent logs too.
+    /// If recovery requires an explicit replacement plan, admit that plan again.
     /// If the deferred buffer fills, admission reports the number of later records omitted.
     pub fn admit_console(&self, spec: &PipelineSpec, redactor: &Arc<Redactor>) {
         let middleware = spec.middleware.resolve(None);

@@ -3247,10 +3247,20 @@ async fn check_prior_run_dependent_setup_recovery() {
 
 #[test]
 fn recovery_admission_discards_setup_from_a_divergent_live_file_replay() {
-    run_recovery_test(check_divergent_file_replay_recovery);
+    let _capture_lock = TRACE_CAPTURE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let buffer = install_global_capture();
+    run_recovery_test(move || {
+        check_divergent_file_replay_recovery(move || {
+            capture_drain(&buffer)
+                .matches("replacement plan ready")
+                .count()
+        })
+    });
 }
 
-async fn check_divergent_file_replay_recovery() {
+async fn check_divergent_file_replay_recovery(replacement_messages: impl Fn() -> usize) {
     let (dir, vm) = vm_for_recovery_admission();
     let accepted = accept_recovery_plan(&vm, "live");
     std::fs::write(dir.path().join("live.txt"), "changed setup").expect("change plan input");
@@ -3262,11 +3272,35 @@ async fn check_divergent_file_replay_recovery() {
         .await
         .expect_err("the changed plan input invalidates automatic recovery");
     assert_recovery_required(&error);
-    assert_eq!(accept_recovery_plan(&vm, "replacement"), accepted);
+    let replacement = vm
+        .plan(BTreeMap::from([(
+            "E1".to_owned(),
+            "replacement-logged".to_owned(),
+        )]))
+        .expect("replacement plan succeeds");
+    assert_eq!(replacement, accepted);
+    assert_eq!(replacement_messages(), 0, "replacement awaits admission");
+    let spec = PipelineSpec::from_plan_value(replacement, &vm.declared().secrets)
+        .expect("valid replacement plan");
+    let redactor = Arc::new(Redactor::new(&BTreeMap::new()));
+    vm.admit_console(&spec, &redactor);
+    assert_eq!(
+        replacement_messages(),
+        1,
+        "replacement admission flushes once"
+    );
+    vm.admit_console(&spec, &redactor);
+    assert_eq!(
+        replacement_messages(),
+        1,
+        "later admission does not flush again"
+    );
     assert_recovery_admission_run(&vm, "recovered", "replacement: unconfigured").await;
 }
 
-fn run_recovery_test<F: Future<Output = ()> + 'static>(scenario: fn() -> F) {
+fn run_recovery_test<F: Future<Output = ()> + 'static>(
+    scenario: impl FnOnce() -> F + Send + 'static,
+) {
     with_recovery_deadline(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -3311,6 +3345,10 @@ fn vm_for_recovery_admission() -> (TempDir, ScriptVm) {
             switch (ctx.env.E1) {
               case 'derive': setup = previous; break;
               case 'live': setup = file('live.txt'); break;
+              case 'replacement-logged':
+                console.warn('replacement plan ready');
+                setup = 'replacement: ' + setup;
+                break;
               case 'replacement': setup = 'replacement: ' + setup; break;
               default: setup = ctx.env.E1;
             }

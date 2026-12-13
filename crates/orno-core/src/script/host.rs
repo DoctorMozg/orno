@@ -247,6 +247,11 @@ impl ScriptConsole {
             .push(DeferredConsoleRecord { level, arguments });
     }
 
+    /// Defer output until the replacement plan has an admitted policy.
+    pub(crate) fn defer_until_admitted(&mut self) {
+        self.policy = None;
+    }
+
     pub(crate) fn admit(
         &mut self,
         policy: Box<ConsolePolicy>,
