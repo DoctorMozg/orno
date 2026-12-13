@@ -11,8 +11,23 @@ pub(crate) struct Watchdog {
     deadline: Cell<Option<Instant>>,
     timed_out: Cell<bool>,
     drain_abort: Cell<bool>,
+    suspended: Cell<bool>,
     vm_cancel: Arc<AtomicBool>,
     run_cancel: RefCell<Option<Arc<AtomicBool>>>,
+}
+
+/// Temporarily suppresses watchdog interrupts while native code runs internal
+/// classification helpers.
+#[must_use]
+pub(crate) struct SuspendGuard<'a> {
+    watchdog: &'a Watchdog,
+    previous: bool,
+}
+
+impl Drop for SuspendGuard<'_> {
+    fn drop(&mut self) {
+        self.watchdog.suspended.set(self.previous);
+    }
 }
 
 impl Watchdog {
@@ -21,6 +36,7 @@ impl Watchdog {
             deadline: Cell::new(None),
             timed_out: Cell::new(false),
             drain_abort: Cell::new(false),
+            suspended: Cell::new(false),
             vm_cancel,
             run_cancel: RefCell::new(None),
         }
@@ -55,8 +71,12 @@ impl Watchdog {
         *self.run_cancel.borrow_mut() = None;
     }
 
-    pub(crate) fn cancel_vm(&self) {
-        self.vm_cancel.store(true, Ordering::Relaxed);
+    pub(crate) fn suspend(&self) -> SuspendGuard<'_> {
+        let previous = self.suspended.replace(true);
+        SuspendGuard {
+            watchdog: self,
+            previous,
+        }
     }
 
     pub(crate) fn expired(&self) -> bool {
@@ -86,6 +106,9 @@ impl Watchdog {
     /// The engine's interrupt callback: `true` aborts the running script
     /// with an exception it cannot catch.
     pub(crate) fn should_interrupt(&self) -> bool {
+        if self.suspended.get() {
+            return false;
+        }
         if self.drain_abort.get() || self.cancelled() {
             return true;
         }

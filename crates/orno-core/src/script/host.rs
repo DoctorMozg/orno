@@ -51,6 +51,12 @@ pub(crate) fn build_prelude_host<'js>(
 
     host.set("dispatch", dispatch_function(ctx, state)?)?;
 
+    let draining = Rc::clone(state);
+    host.set(
+        "isDraining",
+        Function::new(ctx.clone(), move || draining.draining.get())?,
+    )?;
+
     Ok(host)
 }
 
@@ -182,6 +188,7 @@ fn dispatch_function<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Funct
 
 const OMITTED_ARGUMENT: &str = "[console argument omitted by privacy policy]";
 
+#[derive(Clone)]
 pub(crate) struct ConsolePolicy {
     pub(crate) middleware: ResolvedMiddleware,
     pub(crate) redactor: Arc<Redactor>,

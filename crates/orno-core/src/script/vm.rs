@@ -2,16 +2,17 @@
 //! and serves requests until the owning `ScriptVm` is dropped.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
+use rquickjs::promise::PromiseState;
 use rquickjs::{
-    CaughtError, Context, Ctx, Exception, Function, JobError, Module, Object, Persistent, Runtime,
-    Value,
+    Context, Ctx, Exception, Function, JobError, Module, Object, Persistent, Runtime, Value,
 };
 use serde_json::Value as Json;
 
@@ -47,26 +48,93 @@ pub(crate) struct Boot {
     pub(crate) cancel: Arc<AtomicBool>,
 }
 
+const HEADROOM_BYTES: usize = 256 * 1024;
+
+/// Temporarily raises `QuickJS`'s memory limit during internal error
+/// classification and post-run teardown so already-exhausted heaps do not fail
+/// cleanup or error inspection. Always constructed outside `Context::with`.
+#[must_use]
+struct MemoryHeadroomGuard<'a> {
+    runtime: &'a Runtime,
+    restore_bytes: usize,
+}
+
+impl<'a> MemoryHeadroomGuard<'a> {
+    fn enter(runtime: &'a Runtime, base_bytes: usize) -> Self {
+        let limit = if base_bytes == 0 {
+            0
+        } else {
+            base_bytes.saturating_add(HEADROOM_BYTES)
+        };
+        runtime.set_memory_limit(limit);
+        Self {
+            runtime,
+            restore_bytes: base_bytes,
+        }
+    }
+}
+
+impl Drop for MemoryHeadroomGuard<'_> {
+    fn drop(&mut self) {
+        self.runtime.set_memory_limit(self.restore_bytes);
+    }
+}
+
+enum SavedFailure {
+    Error(rquickjs::Error),
+    Value {
+        value: Persistent<Value<'static>>,
+        is_exception: bool,
+    },
+}
+
+impl SavedFailure {
+    fn from_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> Self {
+        if let rquickjs::Error::Exception = error {
+            let value = ctx.catch();
+            let is_exception = value
+                .as_object()
+                .and_then(|obj| Exception::from_object(obj.clone()))
+                .is_some();
+            Self::Value {
+                value: Persistent::save(ctx, value),
+                is_exception,
+            }
+        } else {
+            Self::Error(error)
+        }
+    }
+
+    fn from_job(ctx: &Ctx<'_>, job: &JobError) -> Self {
+        match job.into_value(ctx) {
+            Ok(value) => {
+                let is_exception = value
+                    .as_object()
+                    .and_then(|obj| Exception::from_object(obj.clone()))
+                    .is_some();
+                Self::Value {
+                    value: Persistent::save(ctx, value),
+                    is_exception,
+                }
+            },
+            Err(e) => Self::Error(e),
+        }
+    }
+
+    fn discard(self, context: &Context) {
+        if let Self::Value { value, .. } = self {
+            context.with(|_| drop(value));
+        }
+    }
+}
+
 /// What the error classifier needs to explain a failure.
 struct Guards {
     watchdog: Rc<Watchdog>,
+    runtime: Runtime,
     make_rejection: MakeRejectionSlot,
     take_rejection: MakeRejectionSlot,
     limits: ScriptLimits,
-}
-
-/// Drops JS `Persistent` handles inside `context.with(...)` before `Context`
-/// and `Runtime` drop, preventing leaked GC references during runtime teardown.
-struct SlotCleanup {
-    make_rejection: MakeRejectionSlot,
-    take_rejection: MakeRejectionSlot,
-}
-
-impl Drop for SlotCleanup {
-    fn drop(&mut self) {
-        *self.make_rejection.borrow_mut() = None;
-        *self.take_rejection.borrow_mut() = None;
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -78,25 +146,13 @@ enum Phase {
 }
 
 impl Guards {
-    fn take_matching_rejection(&self, error: &CaughtError<'_>) -> Option<Rejection> {
-        let value = match error {
-            CaughtError::Exception(ex) => ex.as_object().as_value(),
-            CaughtError::Value(val) => val,
-            CaughtError::Error(rquickjs::Error::Resolving {
-                base,
-                name,
-                message,
-            }) => {
-                return message.clone().map(|reason| Rejection {
-                    importer: base.clone(),
-                    specifier: name.clone(),
-                    reason,
-                });
-            },
-            CaughtError::Error(_) => return None,
-        };
+    fn take_matching_rejection<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        value: &Value<'js>,
+    ) -> Option<Rejection> {
+        let _suspend = self.watchdog.suspend();
         let take_rejection = self.take_rejection.borrow().clone()?;
-        let ctx = value.ctx();
         let Ok(take_fn) = take_rejection.restore(ctx) else {
             return None;
         };
@@ -120,43 +176,56 @@ impl Guards {
         })
     }
 
-    fn classify(&self, error: CaughtError<'_>, phase: Phase) -> ScriptError {
+    fn timeout_error(&self, phase: Phase) -> ScriptError {
+        match phase {
+            Phase::Load => ScriptError::Timeout {
+                phase: "module load",
+                limit: self.limits.load_deadline,
+            },
+            Phase::Plan => ScriptError::Timeout {
+                phase: "plan()",
+                limit: self.limits.plan_deadline,
+            },
+            Phase::Run(limit) => ScriptError::Timeout {
+                phase: "run()",
+                limit,
+            },
+        }
+    }
+
+    fn classify_value(
+        &self,
+        ctx: &Ctx<'_>,
+        value: Persistent<Value<'static>>,
+        is_exception: bool,
+        phase: Phase,
+    ) -> ScriptError {
+        let Ok(value) = value.restore(ctx) else {
+            return ScriptError::Engine("failed to inspect JS error".to_string());
+        };
+        let ex = if is_exception {
+            value.clone().into_object().and_then(Exception::from_object)
+        } else {
+            None
+        };
+        if let Some(ex) = &ex
+            && ex.message().unwrap_or_default().contains("out of memory")
+        {
+            return ScriptError::MemoryLimit {
+                limit_bytes: self.limits.memory_bytes,
+            };
+        }
         if self.watchdog.cancelled() {
             return ScriptError::Cancelled;
         }
         if self.watchdog.expired() {
-            return match phase {
-                Phase::Load => ScriptError::Timeout {
-                    phase: "module load",
-                    limit: self.limits.load_deadline,
-                },
-                Phase::Plan => ScriptError::Timeout {
-                    phase: "plan()",
-                    limit: self.limits.plan_deadline,
-                },
-                Phase::Run(limit) => ScriptError::Timeout {
-                    phase: "run()",
-                    limit,
-                },
-            };
-        }
-        let memory_limit = || ScriptError::MemoryLimit {
-            limit_bytes: self.limits.memory_bytes,
-        };
-        match &error {
-            CaughtError::Error(rquickjs::Error::Allocation) => return memory_limit(),
-            CaughtError::Exception(ex)
-                if ex.message().unwrap_or_default().contains("out of memory") =>
-            {
-                return memory_limit();
-            },
-            _ => {},
+            return self.timeout_error(phase);
         }
         if let Some(Rejection {
             importer,
             specifier,
             reason,
-        }) = self.take_matching_rejection(&error)
+        }) = self.take_matching_rejection(ctx, &value)
         {
             return ScriptError::ModuleRejected {
                 importer,
@@ -164,17 +233,61 @@ impl Guards {
                 reason,
             };
         }
-        match error {
-            CaughtError::Exception(ex) => ScriptError::Exception {
+        let err = if let Some(ex) = ex {
+            ScriptError::Exception {
                 message: ex.message().unwrap_or_default(),
                 stack: ex.stack().unwrap_or_default(),
-            },
-            CaughtError::Value(value) => ScriptError::Exception {
+            }
+        } else {
+            ScriptError::Exception {
                 message: describe_thrown(&value),
                 stack: String::new(),
-            },
-            CaughtError::Error(e) => ScriptError::Engine(e.to_string()),
+            }
+        };
+        if self.watchdog.cancelled() {
+            return ScriptError::Cancelled;
         }
+        if self.watchdog.expired() {
+            return self.timeout_error(phase);
+        }
+        err
+    }
+
+    fn classify(&self, context: &Context, failure: SavedFailure, phase: Phase) -> ScriptError {
+        if self.watchdog.cancelled() {
+            failure.discard(context);
+            return ScriptError::Cancelled;
+        }
+        if self.watchdog.expired() {
+            failure.discard(context);
+            return self.timeout_error(phase);
+        }
+        let (value, is_exception) = match failure {
+            SavedFailure::Error(rquickjs::Error::Allocation) => {
+                return ScriptError::MemoryLimit {
+                    limit_bytes: self.limits.memory_bytes,
+                };
+            },
+            SavedFailure::Error(rquickjs::Error::Resolving {
+                base,
+                name,
+                message: Some(reason),
+            }) => {
+                return ScriptError::ModuleRejected {
+                    importer: base,
+                    specifier: name,
+                    reason,
+                };
+            },
+            SavedFailure::Error(e) => return ScriptError::Engine(e.to_string()),
+            SavedFailure::Value {
+                value,
+                is_exception,
+            } => (value, is_exception),
+        };
+
+        let _headroom = MemoryHeadroomGuard::enter(&self.runtime, self.limits.memory_bytes);
+        context.with(|ctx| self.classify_value(&ctx, value, is_exception, phase))
     }
 }
 
@@ -188,47 +301,115 @@ fn describe_thrown(value: &Value<'_>) -> String {
         .unwrap_or_else(|| "a non-error value was thrown".to_string())
 }
 
+struct Realm {
+    loaded: Option<Loaded>,
+    context: Option<Context>,
+    guards: Guards,
+}
+
+impl Realm {
+    fn context(&self) -> &Context {
+        self.context
+            .as_ref()
+            .expect("realm context is alive while serving")
+    }
+
+    fn runtime(&self) -> &Runtime {
+        &self.guards.runtime
+    }
+
+    fn build(boot: &Boot, console_policy: Option<&ConsolePolicy>) -> Result<Self, ScriptError> {
+        if boot.cancel.load(Ordering::Relaxed) {
+            return Err(ScriptError::Cancelled);
+        }
+        let (runtime, context) = build_runtime(boot)?;
+        let watchdog = Rc::new(Watchdog::new(Arc::clone(&boot.cancel)));
+        let handler_watchdog = Rc::clone(&watchdog);
+        runtime.set_interrupt_handler(Some(Box::new(move || handler_watchdog.should_interrupt())));
+
+        let make_rejection: MakeRejectionSlot = Rc::new(RefCell::new(None));
+        let take_rejection: MakeRejectionSlot = Rc::new(RefCell::new(None));
+        runtime.set_loader(
+            JailResolver {
+                jail: boot.jail.clone(),
+                make_rejection: Rc::clone(&make_rejection),
+            },
+            JailLoader {
+                jail: boot.jail.clone(),
+            },
+        );
+        let guards = Guards {
+            watchdog,
+            runtime,
+            make_rejection,
+            take_rejection,
+            limits: boot.limits.clone(),
+        };
+        let mut realm = Self {
+            loaded: None,
+            context: Some(context),
+            guards,
+        };
+
+        let host_state = Rc::new(HostState {
+            jail: boot.jail.clone(),
+            console: RefCell::new(None),
+            declared_secrets: RefCell::new(None),
+            run: RefCell::new(None),
+            draining: Cell::new(false),
+        });
+        // The import resolver can log details before the plan establishes policy.
+        let unresolved = tracing::Dispatch::none();
+        let loaded = tracing::dispatcher::with_default(&unresolved, || {
+            load(realm.context(), &realm.guards, boot, &host_state)
+        })?;
+        realm.loaded = Some(loaded);
+
+        if let Some(policy) = console_policy {
+            let _ = release_console(&realm, policy, &unresolved);
+        }
+        Ok(realm)
+    }
+}
+
+impl Drop for Realm {
+    fn drop(&mut self) {
+        let loaded = self.loaded.take();
+        if let Some(context) = self.context.take() {
+            // Clear Persistent handles inside context.with before Context and Runtime drop.
+            context.with(|_ctx| {
+                *self.guards.make_rejection.borrow_mut() = None;
+                *self.guards.take_rejection.borrow_mut() = None;
+                drop(loaded);
+            });
+            drop(context);
+        }
+    }
+}
+
 pub(crate) fn run(
     boot: Boot,
     ready: &SyncSender<Result<Declared, ScriptError>>,
     inbox: &Receiver<Request>,
 ) {
-    let (runtime, context) = match build_runtime(&boot) {
-        Ok(pair) => pair,
+    let realm = match Realm::build(&boot, None) {
+        Ok(realm) => realm,
         Err(e) => {
             report_load_failure(ready, e);
             return;
         },
     };
-    let watchdog = Rc::new(Watchdog::new(Arc::clone(&boot.cancel)));
-    let handler_watchdog = Rc::clone(&watchdog);
-    runtime.set_interrupt_handler(Some(Box::new(move || handler_watchdog.should_interrupt())));
-
-    let make_rejection: MakeRejectionSlot = Rc::new(RefCell::new(None));
-    let take_rejection: MakeRejectionSlot = Rc::new(RefCell::new(None));
-    runtime.set_loader(
-        JailResolver {
-            jail: boot.jail.clone(),
-            make_rejection: Rc::clone(&make_rejection),
-        },
-        JailLoader {
-            jail: boot.jail.clone(),
-        },
-    );
-    let guards = Guards {
-        watchdog,
-        make_rejection: Rc::clone(&make_rejection),
-        take_rejection: Rc::clone(&take_rejection),
-        limits: boot.limits.clone(),
+    let Some(declared) = realm.loaded.as_ref().map(|l| l.declared.clone()) else {
+        report_load_failure(
+            ready,
+            ScriptError::Engine("missing loaded module".to_string()),
+        );
+        return;
     };
-
-    context.with(|ctx| {
-        let _slot_cleanup = SlotCleanup {
-            make_rejection,
-            take_rejection,
-        };
-        serve(&ctx, boot, &guards, ready, inbox);
-    });
+    if ready.send(Ok(declared)).is_err() {
+        return;
+    }
+    serve(boot, Some(realm), inbox);
 }
 
 fn report_load_failure(ready: &SyncSender<Result<Declared, ScriptError>>, error: ScriptError) {
@@ -247,64 +428,75 @@ fn build_runtime(boot: &Boot) -> Result<(Runtime, Context), ScriptError> {
 }
 
 /// The functions the prelude hands back.
-struct Prelude<'js> {
-    make_ctx: Function<'js>,
-    make_run_ctx: Function<'js>,
-    configure: Function<'js>,
-    retire_run: Function<'js>,
-    set_draining: Function<'js>,
-    flush_console: Function<'js>,
-    settle: Function<'js>,
-    start_run: Function<'js>,
-    take_outcome: Function<'js>,
+struct Prelude {
+    make_ctx: Persistent<Function<'static>>,
+    make_run_ctx: Persistent<Function<'static>>,
+    configure: Persistent<Function<'static>>,
+    retire_run: Persistent<Function<'static>>,
+    flush_console: Persistent<Function<'static>>,
+    settle: Persistent<Function<'static>>,
+    start_run: Persistent<Function<'static>>,
+    take_outcome: Persistent<Function<'static>>,
 }
 
-struct Loaded<'js> {
-    plan: Function<'js>,
-    namespace: Object<'js>,
-    prelude: Prelude<'js>,
+struct Loaded {
+    plan: Persistent<Function<'static>>,
+    namespace: Persistent<Object<'static>>,
+    prelude: Prelude,
     declared: Declared,
     host_state: Rc<HostState>,
-    needs_plan_reseed: Cell<bool>,
 }
 
-fn serve(
-    ctx: &Ctx<'_>,
+struct ServeState {
     boot: Boot,
-    guards: &Guards,
-    ready: &SyncSender<Result<Declared, ScriptError>>,
-    inbox: &Receiver<Request>,
-) {
-    let host_state = Rc::new(HostState {
-        jail: boot.jail.clone(),
-        console: RefCell::new(None),
-        declared_secrets: RefCell::new(None),
-        run: RefCell::new(None),
-        draining: Cell::new(false),
-    });
-    // The import resolver can log details before the plan establishes policy.
-    let unresolved = tracing::Dispatch::none();
-    let loaded = match tracing::dispatcher::with_default(&unresolved, || {
-        load(ctx, boot, guards, &host_state)
-    }) {
-        Ok(loaded) => loaded,
-        Err(e) => {
-            report_load_failure(ready, e);
-            return;
-        },
-    };
-    if ready.send(Ok(loaded.declared.clone())).is_err() {
-        return;
+    realm: Option<Realm>,
+    console_policy: Option<Box<ConsolePolicy>>,
+    rebuild_failure: Option<String>,
+    unresolved: tracing::Dispatch,
+}
+
+impl ServeState {
+    fn unavailable_error(&self) -> ScriptError {
+        if self.boot.cancel.load(Ordering::Relaxed) {
+            ScriptError::Cancelled
+        } else if let Some(msg) = &self.rebuild_failure {
+            ScriptError::Engine(msg.clone())
+        } else {
+            ScriptError::VmUnavailable
+        }
     }
 
-    while let Ok(request) = inbox.recv() {
+    fn rebuild(&mut self) {
+        drop(self.realm.take());
+        if self.boot.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        match Realm::build(&self.boot, self.console_policy.as_deref()) {
+            Ok(fresh) => {
+                self.realm = Some(fresh);
+                self.rebuild_failure = None;
+            },
+            Err(ScriptError::Cancelled) => {},
+            Err(err) => {
+                tracing::warn!(error = ?err, "failed to rebuild JS realm after drain exhaustion");
+                self.rebuild_failure = Some(format!("failed to rebuild JS realm: {err}"));
+            },
+        }
+    }
+
+    fn handle_request(&mut self, inbox: &Receiver<Request>, request: Request) -> bool {
         match request {
             Request::Plan { env, reply } => {
-                let result = tracing::dispatcher::with_default(&unresolved, || {
-                    run_plan(ctx, &loaded, guards, &env)
-                });
+                let (result, clean) = if let Some(active) = self.realm.as_ref() {
+                    tracing::dispatcher::with_default(&self.unresolved, || run_plan(active, &env))
+                } else {
+                    (Err(self.unavailable_error()), true)
+                };
                 if reply.send(result).is_err() {
                     tracing::debug!("plan() caller stopped waiting");
+                }
+                if !clean {
+                    self.rebuild();
                 }
             },
             Request::AdmitConsole {
@@ -312,117 +504,220 @@ fn serve(
                 subscriber,
                 reply,
             } => {
-                let admitted =
-                    release_console(ctx, &loaded.prelude, &host_state, policy, &subscriber);
+                let admitted = if self.console_policy.is_some() {
+                    false
+                } else if let Some(active) = self.realm.as_ref() {
+                    let ok = release_console(active, &policy, &subscriber);
+                    if ok {
+                        self.console_policy = Some(policy);
+                    }
+                    ok
+                } else {
+                    false
+                };
                 if reply.send(admitted).is_err() {
                     tracing::debug!("console admission caller stopped waiting");
                 }
             },
             Request::Run(run) => {
-                let keep_serving = run_script(ctx, &loaded, guards, inbox, &run);
+                let (keep_serving, clean) = if let Some(active) = self.realm.as_ref() {
+                    run_script(active, inbox, &run)
+                } else {
+                    run.link.finish(Err(self.unavailable_error()), None);
+                    (true, true)
+                };
                 if !keep_serving {
-                    break;
+                    return false;
+                }
+                if !clean {
+                    self.rebuild();
                 }
             },
-            Request::Shutdown => break,
+            Request::Shutdown => return false,
             Request::Reply(_) | Request::Abort { .. } | Request::CancelVm => {
                 tracing::debug!("ignoring a run message while no run is active");
             },
         }
+        true
     }
 }
 
-fn release_console(
-    ctx: &Ctx<'_>,
-    prelude: &Prelude<'_>,
-    host: &HostState,
-    policy: Box<ConsolePolicy>,
-    subscriber: &tracing::Dispatch,
-) -> bool {
-    if host.console.borrow().is_some() {
-        return false;
-    }
-    *host.console.borrow_mut() = Some(policy);
-    tracing::dispatcher::with_default(subscriber, || {
-        if prelude.flush_console.call::<_, ()>(()).is_err() {
-            ctx.catch();
-            tracing::warn!("failed to release pending JS console records");
+fn serve(boot: Boot, realm: Option<Realm>, inbox: &Receiver<Request>) {
+    let mut state = ServeState {
+        boot,
+        realm,
+        console_policy: None,
+        rebuild_failure: None,
+        unresolved: tracing::Dispatch::none(),
+    };
+    while let Ok(request) = inbox.recv() {
+        if !state.handle_request(inbox, request) {
+            break;
         }
-    });
-    true
+    }
 }
 
-fn bootstrap_orno<'js>(
-    ctx: &Ctx<'js>,
+fn release_console(realm: &Realm, policy: &ConsolePolicy, subscriber: &tracing::Dispatch) -> bool {
+    realm.context().with(|ctx| {
+        let Some(loaded) = realm.loaded.as_ref() else {
+            return false;
+        };
+        if loaded.host_state.console.borrow().is_some() {
+            return false;
+        }
+        *loaded.host_state.console.borrow_mut() = Some(Box::new(policy.clone()));
+        tracing::dispatcher::with_default(subscriber, || {
+            if let Ok(flush_console) = loaded.prelude.flush_console.clone().restore(&ctx)
+                && flush_console.call::<_, ()>(()).is_err()
+            {
+                ctx.catch();
+                tracing::warn!("failed to release pending JS console records");
+            }
+        });
+        true
+    })
+}
+
+fn inspect_promise_state<'js>(ctx: Ctx<'js>, value: &Value<'js>) -> rquickjs::Result<Value<'js>> {
+    let Some(promise) = value.as_promise() else {
+        return Ok(Value::new_null(ctx));
+    };
+    match promise.state() {
+        PromiseState::Pending => Ok(Value::new_int(ctx, 0)),
+        PromiseState::Resolved => {
+            let obj = Object::new_proto(ctx.clone(), None)?;
+            let val: Value<'js> = match promise.result() {
+                Some(Ok(v)) => v,
+                Some(Err(e)) => return Err(e),
+                None => Value::new_undefined(ctx),
+            };
+            obj.set("state", 1)?;
+            obj.set("value", val)?;
+            Ok(obj.into_value())
+        },
+        PromiseState::Rejected => {
+            let obj = Object::new_proto(ctx.clone(), None)?;
+            let reason = match promise.result::<Value<'js>>() {
+                Some(Err(rquickjs::Error::Exception)) => ctx.catch(),
+                Some(Err(e)) => return Err(e),
+                Some(Ok(v)) => v,
+                None => Value::new_undefined(ctx),
+            };
+            obj.set("state", 2)?;
+            obj.set("reason", reason)?;
+            Ok(obj.into_value())
+        },
+    }
+}
+
+fn bootstrap_orno(
+    context: &Context,
     guards: &Guards,
     host_state: &Rc<HostState>,
-    fence: Function<'js>,
+    fence: Persistent<Function<'static>>,
     deadline: Duration,
 ) -> Result<(), ScriptError> {
-    let classify =
-        |e: rquickjs::Error| guards.classify(CaughtError::from_error(ctx, e), Phase::Load);
-    let orno_host = build_orno_host(ctx, host_state, fence).map_err(classify)?;
-    ctx.globals()
-        .set("__orno_host", orno_host)
-        .map_err(classify)?;
-    guards.watchdog.arm(deadline);
-    let orno_namespace = evaluate_module(ctx, ORNO_SPECIFIER, ORNO_SOURCE.to_string());
-    let orno_result = orno_namespace.map_err(classify);
-    let cancelled = guards.watchdog.cancelled();
-    let expired = guards.watchdog.expired();
-    guards.watchdog.disarm();
-    if let Err(e) = ctx.globals().remove("__orno_host") {
-        tracing::debug!(error = %e, "host handoff global already gone");
+    let res = context.with(|ctx| {
+        let fence_fn = fence
+            .restore(&ctx)
+            .map_err(|e| SavedFailure::from_error(&ctx, e))?;
+        let orno_host = build_orno_host(&ctx, host_state, fence_fn)
+            .map_err(|e| SavedFailure::from_error(&ctx, e))?;
+        ctx.globals()
+            .set("__orno_host", orno_host)
+            .map_err(|e| SavedFailure::from_error(&ctx, e))?;
+        guards.watchdog.arm(deadline);
+        let orno_namespace = evaluate_module(&ctx, ORNO_SPECIFIER, ORNO_SOURCE.to_string())
+            .map_err(|e| SavedFailure::from_error(&ctx, e));
+        let cancelled = guards.watchdog.cancelled();
+        let expired = guards.watchdog.expired();
+        guards.watchdog.disarm();
+        if let Err(e) = ctx.globals().remove("__orno_host") {
+            tracing::debug!(error = %e, "host handoff global already gone");
+        }
+        orno_namespace?;
+        Ok((cancelled, expired))
+    });
+    match res {
+        Ok((cancelled, expired)) => {
+            if cancelled {
+                return Err(ScriptError::Cancelled);
+            }
+            if expired {
+                return Err(ScriptError::Timeout {
+                    phase: "module load",
+                    limit: deadline,
+                });
+            }
+            Ok(())
+        },
+        Err(failure) => {
+            let cancelled = guards.watchdog.cancelled();
+            let expired = guards.watchdog.expired();
+            let err = guards.classify(context, failure, Phase::Load);
+            if cancelled {
+                Err(ScriptError::Cancelled)
+            } else if expired {
+                Err(ScriptError::Timeout {
+                    phase: "module load",
+                    limit: deadline,
+                })
+            } else {
+                Err(err)
+            }
+        },
     }
-    orno_result?;
-    if cancelled {
-        return Err(ScriptError::Cancelled);
-    }
-    if expired {
-        return Err(ScriptError::Timeout {
-            phase: "module load",
-            limit: deadline,
-        });
-    }
-    Ok(())
 }
 
-fn bootstrap_prelude<'js>(
+fn bootstrap_prelude_ctx<'js>(
     ctx: &Ctx<'js>,
     guards: &Guards,
     host_state: &Rc<HostState>,
-) -> Result<(Prelude<'js>, Function<'js>), ScriptError> {
-    let classify =
-        |e: rquickjs::Error| guards.classify(CaughtError::from_error(ctx, e), Phase::Load);
-    let prelude_host = build_prelude_host(ctx, host_state).map_err(classify)?;
+) -> rquickjs::Result<(Prelude, Persistent<Function<'static>>)> {
+    let prelude_host = build_prelude_host(ctx, host_state)?;
 
-    let prelude: Function = ctx.eval(PRELUDE).map_err(classify)?;
-    let cfg = Object::new(ctx.clone()).map_err(classify)?;
-    cfg.set("clock_ms", PLAN_CLOCK_MS).map_err(classify)?;
-    cfg.set("rng_seed", PLAN_RNG_SEED).map_err(classify)?;
+    let prelude_fn: Function = ctx.eval(PRELUDE)?;
+    let cfg = Object::new(ctx.clone())?;
+    cfg.set("clock_ms", PLAN_CLOCK_MS)?;
+    cfg.set("rng_seed", PLAN_RNG_SEED)?;
     // Keep the class check private to the prelude. JS_IsProxy never runs traps.
-    let is_proxy =
-        Function::new(ctx.clone(), |value: Value<'js>| value.is_proxy()).map_err(classify)?;
-    let prelude_out: Object = prelude
-        .call((prelude_host, cfg, is_proxy))
-        .map_err(classify)?;
-    let fence: Function = prelude_out.get("fence").map_err(classify)?;
-    let make_rejection: Function = prelude_out.get("makeRejection").map_err(classify)?;
-    let take_rejection: Function = prelude_out.get("takeRejection").map_err(classify)?;
+    let is_proxy = Function::new(ctx.clone(), |value: Value<'js>| value.is_proxy())?;
+    let promise_state = Function::new(ctx.clone(), |ctx: Ctx<'js>, value: Value<'js>| {
+        inspect_promise_state(ctx, &value)
+    })?;
+    let prelude_out: Object = prelude_fn.call((prelude_host, cfg, is_proxy, promise_state))?;
+    let fence: Function = prelude_out.get("fence")?;
+    let make_rejection: Function = prelude_out.get("makeRejection")?;
+    let take_rejection: Function = prelude_out.get("takeRejection")?;
     *guards.make_rejection.borrow_mut() = Some(Persistent::save(ctx, make_rejection));
     *guards.take_rejection.borrow_mut() = Some(Persistent::save(ctx, take_rejection));
-    let prelude = Prelude {
-        make_ctx: prelude_out.get("makeCtx").map_err(classify)?,
-        make_run_ctx: prelude_out.get("makeRunCtx").map_err(classify)?,
-        configure: prelude_out.get("configure").map_err(classify)?,
-        retire_run: prelude_out.get("retireRun").map_err(classify)?,
-        set_draining: prelude_out.get("setDraining").map_err(classify)?,
-        flush_console: prelude_out.get("flushConsole").map_err(classify)?,
-        settle: prelude_out.get("settle").map_err(classify)?,
-        start_run: prelude_out.get("startRun").map_err(classify)?,
-        take_outcome: prelude_out.get("takeOutcome").map_err(classify)?,
+    let save_fn = |name: &str| -> rquickjs::Result<Persistent<Function<'static>>> {
+        let f: Function = prelude_out.get(name)?;
+        Ok(Persistent::save(ctx, f))
     };
-    Ok((prelude, fence))
+    let prelude = Prelude {
+        make_ctx: save_fn("makeCtx")?,
+        make_run_ctx: save_fn("makeRunCtx")?,
+        configure: save_fn("configure")?,
+        retire_run: save_fn("retireRun")?,
+        flush_console: save_fn("flushConsole")?,
+        settle: save_fn("settle")?,
+        start_run: save_fn("startRun")?,
+        take_outcome: save_fn("takeOutcome")?,
+    };
+    Ok((prelude, Persistent::save(ctx, fence)))
+}
+
+fn bootstrap_prelude(
+    context: &Context,
+    guards: &Guards,
+    host_state: &Rc<HostState>,
+) -> Result<(Prelude, Persistent<Function<'static>>), ScriptError> {
+    let res = context.with(|ctx| {
+        bootstrap_prelude_ctx(&ctx, guards, host_state)
+            .map_err(|e| SavedFailure::from_error(&ctx, e))
+    });
+    res.map_err(|failure| guards.classify(context, failure, Phase::Load))
 }
 
 fn check_load_guards(guards: &Guards) -> Result<(), ScriptError> {
@@ -438,48 +733,39 @@ fn check_load_guards(guards: &Guards) -> Result<(), ScriptError> {
     Ok(())
 }
 
-fn evaluate_and_extract_exports<'js>(
-    ctx: &Ctx<'js>,
-    name: &str,
-    source: String,
+enum ExportOutcome {
+    Ok(
+        Persistent<Object<'static>>,
+        Persistent<Function<'static>>,
+        Declared,
+    ),
+    Invalid(ScriptError),
+    Failure(SavedFailure),
+}
+
+fn extract_declared_names(
+    ctx: &Ctx<'_>,
+    namespace: &Object<'_>,
+    name: &'static str,
     guards: &Guards,
-) -> Result<(Object<'js>, Function<'js>, Declared), ScriptError> {
-    let classify =
-        |e: rquickjs::Error| guards.classify(CaughtError::from_error(ctx, e), Phase::Load);
-    let namespace = evaluate_module(ctx, name, source).map_err(classify)?;
-    if let Err(job) = ctx.drain_jobs() {
-        return Err(classify_job(ctx, guards, &job, Phase::Load));
-    }
-    check_load_guards(guards)?;
-
-    let plan_res = namespace_function(&namespace, "plan").map_err(classify)?;
-    check_load_guards(guards)?;
-    let plan = plan_res?;
-
-    let env_res = declared_names(&namespace, "env").map_err(classify)?;
-    check_load_guards(guards)?;
-    let env = env_res?;
-
-    let secrets_res = declared_names(&namespace, "secrets").map_err(classify)?;
-    check_load_guards(guards)?;
-    let secrets = secrets_res?;
-
-    let exports_run = namespace_function(&namespace, "run")
-        .map_err(classify)?
-        .is_ok();
-    check_load_guards(guards)?;
-    if let Err(job) = ctx.drain_jobs() {
-        return Err(classify_job(ctx, guards, &job, Phase::Load));
-    }
-    check_load_guards(guards)?;
-
-    let declared = Declared {
-        env,
-        secrets,
-        exports_run,
+) -> Result<Vec<String>, ExportOutcome> {
+    let res = match declared_names(namespace, name) {
+        Ok(res) => res,
+        Err(e) => return Err(ExportOutcome::Failure(SavedFailure::from_error(ctx, e))),
     };
-    for name in &declared.env {
-        if declared.secrets.contains(name) {
+    if let Err(e) = check_load_guards(guards) {
+        return Err(ExportOutcome::Invalid(e));
+    }
+    res.map_err(ExportOutcome::Invalid)
+}
+
+fn build_declared(
+    env: Vec<String>,
+    secrets: Vec<String>,
+    exports_run: bool,
+) -> Result<Declared, ScriptError> {
+    for name in &env {
+        if secrets.contains(name) {
             return Err(ScriptError::InvalidExport {
                 name: "secrets",
                 reason: format!(
@@ -488,23 +774,96 @@ fn evaluate_and_extract_exports<'js>(
             });
         }
     }
-    Ok((namespace, plan, declared))
+    Ok(Declared {
+        env,
+        secrets,
+        exports_run,
+    })
 }
 
-fn load<'js>(
-    ctx: &Ctx<'js>,
-    boot: Boot,
+fn evaluate_and_extract_exports(
+    ctx: &Ctx<'_>,
+    name: &str,
+    source: String,
     guards: &Guards,
+) -> ExportOutcome {
+    let wrap = |e: rquickjs::Error| ExportOutcome::Failure(SavedFailure::from_error(ctx, e));
+    let namespace = match evaluate_module(ctx, name, source) {
+        Ok(ns) => ns,
+        Err(e) => return wrap(e),
+    };
+    if let Err(job) = ctx.drain_jobs() {
+        return ExportOutcome::Failure(SavedFailure::from_job(ctx, &job));
+    }
+    if let Err(e) = check_load_guards(guards) {
+        return ExportOutcome::Invalid(e);
+    }
+
+    let plan_res = match namespace_function(&namespace, "plan") {
+        Ok(res) => res,
+        Err(e) => return wrap(e),
+    };
+    if let Err(e) = check_load_guards(guards) {
+        return ExportOutcome::Invalid(e);
+    }
+    let plan = match plan_res {
+        Ok(f) => f,
+        Err(e) => return ExportOutcome::Invalid(e),
+    };
+
+    let env = match extract_declared_names(ctx, &namespace, "env", guards) {
+        Ok(names) => names,
+        Err(outcome) => return outcome,
+    };
+    let secrets = match extract_declared_names(ctx, &namespace, "secrets", guards) {
+        Ok(names) => names,
+        Err(outcome) => return outcome,
+    };
+
+    let exports_run = match namespace_function(&namespace, "run") {
+        Ok(res) => res.is_ok(),
+        Err(e) => return wrap(e),
+    };
+    if let Err(e) = check_load_guards(guards) {
+        return ExportOutcome::Invalid(e);
+    }
+    if let Err(job) = ctx.drain_jobs() {
+        return ExportOutcome::Failure(SavedFailure::from_job(ctx, &job));
+    }
+    if let Err(e) = check_load_guards(guards) {
+        return ExportOutcome::Invalid(e);
+    }
+
+    match build_declared(env, secrets, exports_run) {
+        Ok(declared) => ExportOutcome::Ok(
+            Persistent::save(ctx, namespace),
+            Persistent::save(ctx, plan),
+            declared,
+        ),
+        Err(e) => ExportOutcome::Invalid(e),
+    }
+}
+
+fn load(
+    context: &Context,
+    guards: &Guards,
+    boot: &Boot,
     host_state: &Rc<HostState>,
-) -> Result<Loaded<'js>, ScriptError> {
+) -> Result<Loaded, ScriptError> {
     if guards.watchdog.cancelled() {
         return Err(ScriptError::Cancelled);
     }
-    let (prelude, fence) = bootstrap_prelude(ctx, guards, host_state)?;
+    let (prelude, fence) = bootstrap_prelude(context, guards, host_state)?;
 
     // Pre-evaluate built-in `orno` with its own capability-scoped host before
     // any user entry or helper module runs, then remove the bootstrap global.
-    bootstrap_orno(ctx, guards, host_state, fence, boot.limits.load_deadline)?;
+    bootstrap_orno(
+        context,
+        guards,
+        host_state,
+        fence,
+        boot.limits.load_deadline,
+    )?;
 
     let name = boot
         .main
@@ -518,9 +877,15 @@ fn load<'js>(
         })?
         .to_owned();
     guards.watchdog.arm(boot.limits.load_deadline);
-    let load_result = evaluate_and_extract_exports(ctx, &name, boot.source, guards);
+    let outcome =
+        context.with(|ctx| evaluate_and_extract_exports(&ctx, &name, boot.source.clone(), guards));
+    let classified = match outcome {
+        ExportOutcome::Ok(namespace, plan, declared) => Ok((namespace, plan, declared)),
+        ExportOutcome::Invalid(err) => Err(err),
+        ExportOutcome::Failure(failure) => Err(guards.classify(context, failure, Phase::Load)),
+    };
     guards.watchdog.disarm();
-    let (namespace, plan, declared) = load_result?;
+    let (namespace, plan, declared) = classified?;
     *host_state.declared_secrets.borrow_mut() = Some(declared.secrets.clone());
 
     Ok(Loaded {
@@ -529,7 +894,6 @@ fn load<'js>(
         prelude,
         declared,
         host_state: Rc::clone(host_state),
-        needs_plan_reseed: Cell::new(false),
     })
 }
 
@@ -589,78 +953,82 @@ fn declared_names(
     Ok(Ok(names))
 }
 
-fn run_plan<'js>(
-    ctx: &Ctx<'js>,
-    loaded: &Loaded<'js>,
-    guards: &Guards,
-    env: &std::collections::BTreeMap<String, String>,
-) -> Result<Json, ScriptError> {
-    if guards.watchdog.cancelled() {
-        return Err(ScriptError::Cancelled);
-    }
-    guards.watchdog.arm(guards.limits.plan_deadline);
-    let outcome = reseed_for_plan(loaded).and_then(|()| call_plan(ctx, loaded, env));
-    let result = match outcome {
-        Ok(inner) => {
-            if guards.watchdog.cancelled() {
-                Err(ScriptError::Cancelled)
-            } else if guards.watchdog.expired() {
-                Err(ScriptError::Timeout {
-                    phase: "plan()",
-                    limit: guards.limits.plan_deadline,
-                })
-            } else {
-                match inner {
-                    Ok(spec) => {
-                        if let Err(job) = ctx.drain_jobs() {
-                            Err(classify_job(ctx, guards, &job, Phase::Plan))
-                        } else if guards.watchdog.cancelled() {
-                            Err(ScriptError::Cancelled)
-                        } else if guards.watchdog.timed_out() || guards.watchdog.expired() {
-                            Err(ScriptError::Timeout {
-                                phase: "plan()",
-                                limit: guards.limits.plan_deadline,
-                            })
-                        } else {
-                            Ok(spec)
-                        }
-                    },
-                    Err(err) => Err(err),
-                }
-            }
-        },
-        Err(e) => Err(guards.classify(CaughtError::from_error(ctx, e), Phase::Plan)),
-    };
-    guards.watchdog.disarm();
-    if result.is_err() {
-        drain_leftover_jobs(ctx, loaded, guards);
-    }
-    result
+enum PlanTurn {
+    Ok(Json),
+    Invalid(ScriptError),
+    Failure(SavedFailure),
 }
 
-fn reseed_for_plan(loaded: &Loaded<'_>) -> rquickjs::Result<()> {
-    if loaded.needs_plan_reseed.replace(false) {
-        loaded
-            .prelude
-            .configure
-            .call::<_, ()>((PLAN_CLOCK_MS, PLAN_RNG_SEED))?;
+fn run_plan(realm: &Realm, env: &BTreeMap<String, String>) -> (Result<Json, ScriptError>, bool) {
+    if realm.guards.watchdog.cancelled() {
+        return (Err(ScriptError::Cancelled), true);
     }
-    Ok(())
+    let Some(loaded) = realm.loaded.as_ref() else {
+        return (Err(ScriptError::Cancelled), false);
+    };
+    realm.guards.watchdog.arm(realm.guards.limits.plan_deadline);
+    let turn = realm
+        .context()
+        .with(|ctx| match call_plan(&ctx, loaded, env) {
+            Ok(Ok(spec)) => {
+                if let Err(job) = ctx.drain_jobs() {
+                    PlanTurn::Failure(SavedFailure::from_job(&ctx, &job))
+                } else if realm.guards.watchdog.cancelled() {
+                    PlanTurn::Invalid(ScriptError::Cancelled)
+                } else if realm.guards.watchdog.timed_out() || realm.guards.watchdog.expired() {
+                    PlanTurn::Invalid(ScriptError::Timeout {
+                        phase: "plan()",
+                        limit: realm.guards.limits.plan_deadline,
+                    })
+                } else {
+                    PlanTurn::Ok(spec)
+                }
+            },
+            Ok(Err(err)) => {
+                if realm.guards.watchdog.cancelled() {
+                    PlanTurn::Invalid(ScriptError::Cancelled)
+                } else if realm.guards.watchdog.expired() {
+                    PlanTurn::Invalid(ScriptError::Timeout {
+                        phase: "plan()",
+                        limit: realm.guards.limits.plan_deadline,
+                    })
+                } else {
+                    PlanTurn::Invalid(err)
+                }
+            },
+            Err(e) => PlanTurn::Failure(SavedFailure::from_error(&ctx, e)),
+        });
+    let result = match turn {
+        PlanTurn::Ok(spec) => Ok(spec),
+        PlanTurn::Invalid(err) => Err(err),
+        PlanTurn::Failure(failure) => {
+            Err(realm.guards.classify(realm.context(), failure, Phase::Plan))
+        },
+    };
+    realm.guards.watchdog.disarm();
+    let clean = if result.is_err() {
+        drain_leftover_jobs(realm)
+    } else {
+        true
+    };
+    (result, clean)
 }
 
 /// The outer `Result` is the engine's (a throw or a limit), the inner one is
 /// about the shape of what `plan()` returned.
-fn call_plan<'js>(
-    ctx: &Ctx<'js>,
-    loaded: &Loaded<'js>,
-    env: &std::collections::BTreeMap<String, String>,
+fn call_plan(
+    ctx: &Ctx<'_>,
+    loaded: &Loaded,
+    env: &BTreeMap<String, String>,
 ) -> rquickjs::Result<Result<Json, ScriptError>> {
     let env_object = Object::new(ctx.clone())?;
     for (key, value) in env {
         env_object.set(key.as_str(), value.as_str())?;
     }
-    let plan_ctx: Object = loaded.prelude.make_ctx.call((env_object, PLAN_RUN_ID))?;
-    let result: Value = loaded.plan.call((plan_ctx,))?;
+    let make_ctx = loaded.prelude.make_ctx.clone().restore(ctx)?;
+    let plan_fn = loaded.plan.clone().restore(ctx)?;
+    let plan_ctx: Object = make_ctx.call((env_object, PLAN_RUN_ID))?;
+    let result: Value = plan_fn.call((plan_ctx,))?;
 
     let unusable = |reason: &str| {
         Ok(Err(ScriptError::PlanResult {
@@ -701,144 +1069,208 @@ impl RunEnd {
 const MAX_DRAIN_JOB_ERRORS: usize = 262_144;
 const DRAIN_DEADLINE: Duration = Duration::from_millis(250);
 
-struct DrainGuard<'a, 'js> {
+struct DrainGuard<'a> {
     host_state: &'a HostState,
-    set_draining: &'a Function<'js>,
     watchdog: &'a Watchdog,
 }
 
-impl<'a, 'js> DrainGuard<'a, 'js> {
-    fn enter(
-        host_state: &'a HostState,
-        set_draining: &'a Function<'js>,
-        watchdog: &'a Watchdog,
-    ) -> Self {
+impl<'a> DrainGuard<'a> {
+    fn enter(host_state: &'a HostState, watchdog: &'a Watchdog) -> Self {
         host_state.draining.set(true);
-        if set_draining.call::<_, ()>((true,)).is_err() {
-            set_draining.ctx().catch();
-        }
         Self {
             host_state,
-            set_draining,
             watchdog,
         }
     }
 }
 
-impl Drop for DrainGuard<'_, '_> {
+impl Drop for DrainGuard<'_> {
     fn drop(&mut self) {
         self.host_state.draining.set(false);
         self.watchdog.disarm();
-        if self.set_draining.call::<_, ()>((false,)).is_err() {
-            self.set_draining.ctx().catch();
-        }
     }
 }
 
 /// Drain any `QuickJS` microtasks left behind by an interrupted or finished phase
 /// while `host_state.run` is `None`, native host capabilities and console
-/// buffering are gated, and the active run token is retired. If the job queue
-/// cannot empty cleanly within the bound, permanently cancel the VM so a
-/// poisoned queue can never execute inside a later run.
-fn drain_leftover_jobs<'js>(ctx: &Ctx<'js>, loaded: &Loaded<'js>, guards: &Guards) {
-    let drain_guard = DrainGuard::enter(
-        &loaded.host_state,
-        &loaded.prelude.set_draining,
-        &guards.watchdog,
-    );
-    if loaded.prelude.retire_run.call::<_, ()>(()).is_err() {
-        ctx.catch();
-    }
-    guards.watchdog.arm_drain_abort();
-    let drain_deadline = Instant::now().checked_add(DRAIN_DEADLINE);
-    let mut drained = false;
-    for _ in 0..MAX_DRAIN_JOB_ERRORS {
-        match ctx.drain_jobs() {
-            Ok(()) => {
-                drained = true;
-                break;
-            },
-            Err(_job) => {
-                if drain_deadline.is_some_and(|d| Instant::now() >= d) {
-                    break;
+/// buffering are gated, and the active run token is retired. Returns `false`
+/// when retirement fails or the job queue cannot empty cleanly within the
+/// bound, so the caller can rebuild a clean realm without poisoning the whole VM.
+fn drain_leftover_jobs(realm: &Realm) -> bool {
+    let _headroom = MemoryHeadroomGuard::enter(realm.runtime(), realm.guards.limits.memory_bytes);
+    let clean = realm.context().with(|ctx| {
+        let Some(loaded) = realm.loaded.as_ref() else {
+            return false;
+        };
+        let drain_guard = DrainGuard::enter(&loaded.host_state, &realm.guards.watchdog);
+        let retired_ok = match loaded.prelude.retire_run.clone().restore(&ctx) {
+            Ok(retire_run) => {
+                if retire_run.call::<_, ()>(()).is_ok() {
+                    true
+                } else {
+                    if ctx.has_exception() {
+                        drop(ctx.catch());
+                    }
+                    false
                 }
             },
+            Err(_) => false,
+        };
+        realm.guards.watchdog.arm_drain_abort();
+        let drain_deadline = Instant::now().checked_add(DRAIN_DEADLINE);
+        let mut drained = false;
+        let mut popped_errors: usize = 0;
+        while popped_errors < MAX_DRAIN_JOB_ERRORS {
+            match ctx.drain_jobs() {
+                Ok(()) => {
+                    drained = true;
+                    break;
+                },
+                Err(_job) => {
+                    popped_errors += 1;
+                    if popped_errors.is_multiple_of(64)
+                        && drain_deadline.is_some_and(|d| Instant::now() >= d)
+                    {
+                        break;
+                    }
+                },
+            }
         }
-    }
-    drop(drain_guard);
-    if !drained {
-        tracing::warn!("leftover JS job queue did not drain cleanly; cancelling VM");
-        guards.watchdog.cancel_vm();
-    }
+        if !drained && ctx.drain_jobs().is_ok() {
+            drained = true;
+        }
+        drop(drain_guard);
+        if !retired_ok {
+            tracing::warn!("failed to retire JS run cleanly; rebuilding realm");
+        } else if !drained {
+            tracing::warn!("leftover JS job queue did not drain cleanly; rebuilding realm");
+        }
+        retired_ok && drained
+    });
+    realm.runtime().run_gc();
+    clean
 }
 
 /// Run `run(ctx)` to completion and report it on the run's channel. Returns
-/// `false` when the VM has been told to shut down.
-fn run_script<'js>(
-    ctx: &Ctx<'js>,
-    loaded: &Loaded<'js>,
-    guards: &Guards,
-    inbox: &Receiver<Request>,
-    run: &RunRequest,
-) -> bool {
-    guards
+/// `(keep_serving, realm_clean)`: `keep_serving == false` means the VM was
+/// told to shut down, and `realm_clean == false` means leftover cleanup did
+/// not finish cleanly so the realm should be rebuilt.
+fn run_script(realm: &Realm, inbox: &Receiver<Request>, run: &RunRequest) -> (bool, bool) {
+    let Some(loaded) = realm.loaded.as_ref() else {
+        run.link.finish(Err(ScriptError::Cancelled), None);
+        return (true, false);
+    };
+    realm
+        .guards
         .watchdog
         .arm_run(run.params.timeout, Arc::clone(&run.cancel));
     *loaded.host_state.run.borrow_mut() = Some(run.link.clone());
-    let end = drive_run(ctx, loaded, guards, inbox, run);
+    let end = drive_run(realm, loaded, inbox, run);
     *loaded.host_state.run.borrow_mut() = None;
-    guards.watchdog.disarm();
-    if !end.shutdown {
-        drain_leftover_jobs(ctx, loaded, guards);
-    }
+    realm.guards.watchdog.disarm();
+    let clean = if end.shutdown {
+        true
+    } else {
+        drain_leftover_jobs(realm)
+    };
     run.link.finish(end.result, end.thrown);
-    !end.shutdown
+    (!end.shutdown, clean)
 }
 
-fn drive_run<'js>(
-    ctx: &Ctx<'js>,
-    loaded: &Loaded<'js>,
-    guards: &Guards,
+enum StartTurn {
+    Started,
+    Invalid(ScriptError),
+    Failure(SavedFailure),
+}
+
+enum PollTurn {
+    Pending,
+    End(RunEnd),
+    Failure(SavedFailure),
+}
+
+fn poll_run_turn(
+    realm: &Realm,
+    loaded: &Loaded,
+    phase: Phase,
+    timeout: Duration,
+) -> Option<RunEnd> {
+    let poll = realm.context().with(|ctx| {
+        if let Err(job) = ctx.drain_jobs() {
+            return PollTurn::Failure(SavedFailure::from_job(&ctx, &job));
+        }
+        if realm.guards.watchdog.cancelled()
+            || realm.guards.watchdog.timed_out()
+            || realm.guards.watchdog.expired()
+        {
+            return PollTurn::Pending;
+        }
+        match read_outcome(&ctx, loaded) {
+            Ok(Some(end)) => PollTurn::End(end),
+            Ok(None) => PollTurn::Pending,
+            Err(e) => PollTurn::Failure(SavedFailure::from_error(&ctx, e)),
+        }
+    });
+    match poll {
+        PollTurn::Failure(failure) => {
+            return Some(RunEnd::done(Err(realm.guards.classify(
+                realm.context(),
+                failure,
+                phase,
+            ))));
+        },
+        PollTurn::End(end) => return Some(end),
+        PollTurn::Pending => {},
+    }
+    if realm.guards.watchdog.cancelled() {
+        return Some(RunEnd::done(Err(ScriptError::Cancelled)));
+    }
+    if realm.guards.watchdog.timed_out() || realm.guards.watchdog.expired() {
+        return Some(RunEnd::done(Err(ScriptError::Timeout {
+            phase: "run()",
+            limit: timeout,
+        })));
+    }
+    None
+}
+
+fn drive_run(
+    realm: &Realm,
+    loaded: &Loaded,
     inbox: &Receiver<Request>,
     run: &RunRequest,
 ) -> RunEnd {
     let params = &run.params;
     let phase = Phase::Run(params.timeout);
-    let caught = |e: rquickjs::Error| guards.classify(CaughtError::from_error(ctx, e), phase);
 
-    if guards.watchdog.cancelled() {
+    if realm.guards.watchdog.cancelled() {
         return RunEnd::done(Err(ScriptError::Cancelled));
     }
-    match start_run(ctx, loaded, params) {
-        Ok(Ok(())) => {},
-        Ok(Err(e)) => return RunEnd::done(Err(e)),
-        Err(e) => return RunEnd::done(Err(caught(e))),
+    let started = realm
+        .context()
+        .with(|ctx| match start_run(&ctx, loaded, params) {
+            Ok(Ok(())) => StartTurn::Started,
+            Ok(Err(e)) => StartTurn::Invalid(e),
+            Err(e) => StartTurn::Failure(SavedFailure::from_error(&ctx, e)),
+        });
+    match started {
+        StartTurn::Started => {},
+        StartTurn::Invalid(e) => return RunEnd::done(Err(e)),
+        StartTurn::Failure(failure) => {
+            return RunEnd::done(Err(realm.guards.classify(realm.context(), failure, phase)));
+        },
     }
 
     loop {
-        if let Err(job) = ctx.drain_jobs() {
-            return RunEnd::done(Err(classify_job(ctx, guards, &job, phase)));
-        }
-        if guards.watchdog.cancelled() {
-            return RunEnd::done(Err(ScriptError::Cancelled));
-        }
-        if guards.watchdog.timed_out() || guards.watchdog.expired() {
-            return RunEnd::done(Err(ScriptError::Timeout {
-                phase: "run()",
-                limit: params.timeout,
-            }));
-        }
-        match read_outcome(loaded) {
-            Ok(Some(end)) => return end,
-            Ok(None) => {},
-            Err(e) => return RunEnd::done(Err(caught(e))),
+        if let Some(end) = poll_run_turn(realm, loaded, phase, params.timeout) {
+            return end;
         }
 
-        let request = match recv_run_request(guards, inbox, params.timeout) {
+        let request = match recv_run_request(&realm.guards, inbox, params.timeout) {
             NextEvent::Request(request) => request,
             NextEvent::End(end) => return end,
         };
-        if let Some(end) = handle_run_request(ctx, loaded, guards, run, request) {
+        if let Some(end) = handle_run_request(realm, loaded, run, request) {
             return end;
         }
     }
@@ -879,10 +1311,9 @@ fn recv_run_request(guards: &Guards, inbox: &Receiver<Request>, timeout: Duratio
     }
 }
 
-fn handle_run_request<'js>(
-    ctx: &Ctx<'js>,
-    loaded: &Loaded<'js>,
-    guards: &Guards,
+fn handle_run_request(
+    realm: &Realm,
+    loaded: &Loaded,
     run: &RunRequest,
     request: Request,
 ) -> Option<RunEnd> {
@@ -898,13 +1329,17 @@ fn handle_run_request<'js>(
             None
         },
         Request::Reply(reply) => {
-            let settled = loaded
-                .prelude
-                .settle
-                .call::<_, ()>((reply.id, reply.ok, reply.json));
-            settled
-                .err()
-                .map(|e| RunEnd::done(Err(guards.classify(CaughtError::from_error(ctx, e), phase))))
+            let failure = realm.context().with(|ctx| {
+                let settle = match loaded.prelude.settle.clone().restore(&ctx) {
+                    Ok(f) => f,
+                    Err(e) => return Some(SavedFailure::from_error(&ctx, e)),
+                };
+                settle
+                    .call::<_, ()>((reply.id, reply.ok, reply.json))
+                    .err()
+                    .map(|e| SavedFailure::from_error(&ctx, e))
+            });
+            failure.map(|f| RunEnd::done(Err(realm.guards.classify(realm.context(), f, phase))))
         },
         Request::Abort { epoch } if epoch != run.epoch => {
             tracing::debug!(
@@ -945,12 +1380,13 @@ fn handle_run_request<'js>(
 
 /// Reseed the sandbox, build the run's `ctx` and queue `run(ctx)`. The outer
 /// `Result` is the engine's, the inner one is about the module's exports.
-fn start_run<'js>(
-    ctx: &Ctx<'js>,
-    loaded: &Loaded<'js>,
+fn start_run(
+    ctx: &Ctx<'_>,
+    loaded: &Loaded,
     params: &RunParams,
 ) -> rquickjs::Result<Result<(), ScriptError>> {
-    let run_fn = match namespace_function(&loaded.namespace, "run")? {
+    let namespace = loaded.namespace.clone().restore(ctx)?;
+    let run_fn = match namespace_function(&namespace, "run")? {
         Ok(f) => f,
         Err(e) => return Ok(Err(e)),
     };
@@ -961,31 +1397,37 @@ fn start_run<'js>(
         digest.as_bytes()[2],
         digest.as_bytes()[3],
     ]);
-    loaded.needs_plan_reseed.set(true);
     loaded
         .prelude
         .configure
+        .clone()
+        .restore(ctx)?
         .call::<_, ()>((params.clock_ms, seed))?;
 
     let env = Object::new(ctx.clone())?;
     for (key, value) in &params.env {
         env.set(key.as_str(), value.as_str())?;
     }
-    let run_ctx: Object = loaded.prelude.make_run_ctx.call((
+    let run_ctx: Object = loaded.prelude.make_run_ctx.clone().restore(ctx)?.call((
         env,
         params.run_id.as_str(),
         params.agents.clone(),
         params.commands.clone(),
         params.worktrees,
     ))?;
-    loaded.prelude.start_run.call::<_, ()>((run_fn, run_ctx))?;
+    loaded
+        .prelude
+        .start_run
+        .clone()
+        .restore(ctx)?
+        .call::<_, ()>((run_fn, run_ctx))?;
     Ok(Ok(()))
 }
 
 /// `Some` once `run()` has settled: its JSON (`None` for `undefined` or
 /// `null`), or why it failed.
-fn read_outcome(loaded: &Loaded<'_>) -> rquickjs::Result<Option<RunEnd>> {
-    let value: Value = loaded.prelude.take_outcome.call(())?;
+fn read_outcome(ctx: &Ctx<'_>, loaded: &Loaded) -> rquickjs::Result<Option<RunEnd>> {
+    let value: Value = loaded.prelude.take_outcome.clone().restore(ctx)?.call(())?;
     let Some(outcome) = value.as_object() else {
         return Ok(None);
     };
@@ -1026,15 +1468,4 @@ fn read_outcome(loaded: &Loaded<'_>) -> rquickjs::Result<Option<RunEnd>> {
         end.thrown = Some(Thrown::Opaque);
     }
     Ok(Some(end))
-}
-
-fn classify_job(ctx: &Ctx<'_>, guards: &Guards, job: &JobError, phase: Phase) -> ScriptError {
-    let caught = match job.into_value(ctx) {
-        Ok(value) => match value.clone().into_object().and_then(Exception::from_object) {
-            Some(exception) => CaughtError::Exception(exception),
-            None => CaughtError::Value(value),
-        },
-        Err(e) => CaughtError::Error(e),
-    };
-    guards.classify(caught, phase)
 }

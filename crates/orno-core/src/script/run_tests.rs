@@ -1930,3 +1930,204 @@ async fn deep_path_deferred_orno_import_survives_300_caught_rejections_and_host_
         other => panic!("expected ModuleRejected, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn cleanup_bound_exhaustion_preserves_vm_reuse() {
+    let (_dir, vm) = vm_for(
+        "if (ctx.run.id === \"run1\") {\n\
+           const h = {};\n\
+           const p = new Proxy(() => {}, h);\n\
+           h.apply = queueMicrotask.bind(null, p);\n\
+           for (let i = 0; i < 16384; i++) {\n\
+             queueMicrotask(p);\n\
+           }\n\
+           await ctx.agent.triage(\"gate\");\n\
+           return \"unreachable\";\n\
+         }\n\
+         const r = await ctx.agent.triage(ctx.run.id);\n\
+         return { ok: r.text };",
+    );
+
+    let mut run1 = vm
+        .run(params_with_id("run1", Duration::from_secs(5)))
+        .expect("run1 starts");
+    let call1 = next_call_bounded(&mut run1, "run1 gate call").await;
+    assert_eq!(call1.kind, HostKind::Agent);
+    assert_eq!(call1.node_id(), "triage#1");
+    assert_eq!(call1.payload["prompt"], "gate");
+
+    run1.abort();
+    assert!(matches!(
+        finished_bounded(&mut run1, "run1 aborted").await,
+        Err(ScriptError::Cancelled)
+    ));
+    drop(call1);
+
+    let mut run2 = vm
+        .run(params_with_id("run2", Duration::from_secs(5)))
+        .expect("run2 starts");
+    let call2 = next_call_bounded(&mut run2, "run2 call").await;
+    assert_eq!(call2.kind, HostKind::Agent);
+    assert_eq!(call2.node_id(), "triage#1");
+    assert_eq!(call2.payload["prompt"], "run2");
+    call2.resolve(&json!({ "text": "run2-ok" }));
+    assert_eq!(
+        finished_bounded(&mut run2, "run2 finish")
+            .await
+            .expect("VM must stay reusable after drain bound exhaustion"),
+        Some(json!({ "ok": "run2-ok" }))
+    );
+}
+
+#[rstest::rstest]
+#[case::bogus_ctor("Promise.prototype.constructor = function BogusPromise() {};")]
+#[case::throwing_ctor_getter(
+    "Object.defineProperty(Promise.prototype, \"constructor\", {\n\
+       configurable: true,\n\
+       get() { throw new Error(\"tampered constructor\"); },\n\
+     });"
+)]
+#[tokio::test]
+async fn frozen_promise_settles_without_mutation_after_promise_prototype_tampering(
+    #[case] ctor_poison: &str,
+) {
+    let dir = TempDir::new().expect("tempdir");
+    let source = format!(
+        "export const env = [\"E1\"];\n\
+         export function plan() {{ return {{}}; }}\n\
+         let stashed;\n\
+         export function run(ctx) {{\n\
+           if (ctx.run.id === \"run1\") {{\n\
+             Promise.prototype.then = () => {{ throw new Error(\"tampered then\"); }};\n\
+             {ctor_poison}\n\
+             return \"poisoned\";\n\
+           }}\n\
+           if (ctx.run.id === \"run2\") {{\n\
+             const p = Object.freeze(Promise.resolve({{ ok: true }}));\n\
+             stashed = p;\n\
+             return p;\n\
+           }}\n\
+           return {{\n\
+             isFrozen: Object.isFrozen(stashed),\n\
+             hasOwnCtor: Object.hasOwn(stashed, \"constructor\"),\n\
+             hasOwnThen: Object.hasOwn(stashed, \"then\"),\n\
+           }};\n\
+         }}\n"
+    );
+    std::fs::write(dir.path().join("pipeline.js"), source).expect("write fixture");
+    let vm = ScriptVm::load(&dir.path().join("pipeline.js"), &ScriptLimits::default())
+        .expect("module loads");
+
+    let mut run1 = vm
+        .run(params_with_id("run1", Duration::from_secs(5)))
+        .expect("run1 starts");
+    assert_eq!(
+        finished_bounded(&mut run1, "run1 poison")
+            .await
+            .expect("run1 ok"),
+        Some(json!("poisoned"))
+    );
+
+    let mut run2 = vm
+        .run(params_with_id("run2", Duration::from_secs(5)))
+        .expect("run2 starts");
+    assert_eq!(
+        finished_bounded(&mut run2, "run2 frozen promise")
+            .await
+            .expect("frozen promise must settle cleanly after Promise.prototype tampering"),
+        Some(json!({ "ok": true }))
+    );
+
+    let mut run3 = vm
+        .run(params_with_id("run3", Duration::from_secs(5)))
+        .expect("run3 starts");
+    assert_eq!(
+        finished_bounded(&mut run3, "run3 inspect stashed promise")
+            .await
+            .expect("run3 ok"),
+        Some(json!({
+            "isFrozen": true,
+            "hasOwnCtor": false,
+            "hasOwnThen": false,
+        }))
+    );
+}
+
+#[tokio::test]
+async fn plan_run_plan_preserves_plan_prng_progression() {
+    let script = "\
+        import { fence } from \"orno\";\n\
+        export const env = [\"E1\"];\n\
+        export function plan() {\n\
+          return {\n\
+            r: [Math.random(), Math.random()],\n\
+            f: fence(\"probe\"),\n\
+            now: Date.now(),\n\
+          };\n\
+        }\n\
+        export async function run() {\n\
+          return { r: Math.random(), f: fence(\"in-run\") };\n\
+        }\n";
+
+    let dir_a = TempDir::new().expect("tempdir a");
+    std::fs::write(dir_a.path().join("pipeline.js"), script).expect("write a");
+    let vm_a = ScriptVm::load(&dir_a.path().join("pipeline.js"), &ScriptLimits::default())
+        .expect("vm_a loads");
+
+    let dir_b = TempDir::new().expect("tempdir b");
+    std::fs::write(dir_b.path().join("pipeline.js"), script).expect("write b");
+    let vm_b = ScriptVm::load(&dir_b.path().join("pipeline.js"), &ScriptLimits::default())
+        .expect("vm_b loads");
+
+    let plan_env = BTreeMap::from([("E1".to_string(), "one".to_string())]);
+    let a1 = vm_a.plan(plan_env.clone()).expect("vm_a plan 1");
+    let a2 = vm_a.plan(plan_env.clone()).expect("vm_a plan 2");
+
+    let b1 = vm_b.plan(plan_env.clone()).expect("vm_b plan 1");
+    let mut run = vm_b
+        .run(params_with_id("run1", Duration::from_secs(5)))
+        .expect("run starts");
+    let run_out = finished_bounded(&mut run, "intervening run")
+        .await
+        .expect("run ok");
+    assert!(run_out.is_some());
+    let b2 = vm_b.plan(plan_env).expect("vm_b plan 2 after run");
+
+    assert_eq!(a1, b1, "initial plan() outputs must match across VMs");
+    assert_ne!(a2, a1, "consecutive plan() calls must advance PRNG state");
+    assert_eq!(
+        b2, a2,
+        "intervening run() must not rewind or perturb plan() PRNG progression"
+    );
+}
+
+#[rstest::rstest]
+#[case::outside_relative("await import(\"../outside.js\");", "../outside.js")]
+#[case::orno_with_attributes("await import(\"orno\", { with: { type: \"json\" } });", "orno")]
+#[tokio::test]
+async fn module_rejection_error_exposes_no_own_symbols_and_preserves_classification(
+    #[case] import_stmt: &str,
+    #[case] expected_specifier: &str,
+) {
+    let (_dir, vm) = vm_for(&format!(
+        "try {{\n\
+           {import_stmt}\n\
+         }} catch (err) {{\n\
+           if (Object.getOwnPropertySymbols(err).length !== 0) {{\n\
+             throw new Error(\"leaked own symbol\");\n\
+           }}\n\
+           throw err;\n\
+         }}"
+    ));
+    let mut run = start(&vm);
+
+    match finished_bounded(&mut run, "module rejection symbol inspection")
+        .await
+        .expect_err("module rejection must fail")
+    {
+        ScriptError::ModuleRejected { specifier, .. } => {
+            assert_eq!(specifier, expected_specifier);
+        },
+        other => panic!("expected ModuleRejected, got {other:?}"),
+    }
+}
