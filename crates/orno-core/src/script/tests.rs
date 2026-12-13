@@ -1112,6 +1112,8 @@ mod bootstrap_isolation {
     use crate::events::Redactor;
     use crate::script::jail::PipelineDir;
     use crate::script::modules::{JailLoader, ORNO_SPECIFIER};
+    use crate::script::run_tests::with_recovery_deadline;
+    use crate::script::{RunParams, ScriptEvent};
     use crate::util::trace_capture::{TRACE_CAPTURE_LOCK, capture_drain, install_global_capture};
 
     #[derive(Clone)]
@@ -1348,6 +1350,10 @@ mod bootstrap_isolation {
 
     #[test]
     fn dirty_recovery_preserves_deferred_console_beyond_the_new_realms_headroom() {
+        with_console_recovery_capture(check_deferred_console_after_recovery);
+    }
+
+    fn check_deferred_console_after_recovery(buffer: &Arc<Mutex<Vec<u8>>>) {
         let dir = TempDir::new().expect("tempdir");
         let entry = dir.path().join("pipeline.js");
         write_console_recovery_pipeline(&entry);
@@ -1359,10 +1365,6 @@ mod bootstrap_isolation {
             "TEST_VALUE".to_owned(),
             "fixture-private-value".to_owned(),
         )])));
-        let _capture_lock = TRACE_CAPTURE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let buffer = install_global_capture();
         let vm = ScriptVm::load(&entry, &limits).expect("startup allocation fits");
         let error = vm
             .plan(BTreeMap::from([("E1".to_owned(), "fail".to_owned())]))
@@ -1375,22 +1377,64 @@ mod bootstrap_isolation {
         assert_eq!(value["budget"]["timeout_secs"], json!(1784));
         let spec =
             PipelineSpec::from_plan_value(value, &vm.declared().secrets).expect("valid spec");
-        let ambient = capture_drain(&buffer);
+        let ambient = capture_drain(buffer);
         assert!(
             !ambient.contains("retry-") && !ambient.contains("fixture-private-value"),
             "script diagnostics reached the ambient subscriber before admission"
         );
 
         vm.admit_console(&spec, &redactor);
-        let captured = capture_drain(&buffer);
+        let captured = capture_drain(buffer);
         assert!(!captured.contains("fixture-private-value"));
         let admitted = console_recovery_messages(&captured);
         assert_recovered_console_history(&admitted);
 
         vm.admit_console(&spec, &redactor);
         assert!(
-            console_recovery_messages(&capture_drain(&buffer)) == admitted,
+            console_recovery_messages(&capture_drain(buffer)) == admitted,
             "a second admission emitted more records"
+        );
+
+        assert_console_after_recovered_run(&vm, buffer, &admitted);
+    }
+
+    fn assert_console_after_recovered_run(
+        vm: &ScriptVm,
+        buffer: &Arc<Mutex<Vec<u8>>>,
+        admitted: &[String],
+    ) {
+        let mut run = vm
+            .run(RunParams {
+                env: env(),
+                run_id: "run_console_recovery".to_owned(),
+                clock_ms: 0.0,
+                timeout: Duration::from_secs(5),
+                agents: Vec::new(),
+                commands: Vec::new(),
+                worktrees: false,
+            })
+            .expect("run starts after admission");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test runtime");
+        let event = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), run.next())
+                .await
+                .expect("run finishes within its deadline")
+        });
+        match event {
+            Some(ScriptEvent::Finished(Ok(value))) => assert_eq!(value, Some(json!(1784))),
+            other => panic!("expected a successful run on the rebuilt realm: {other:?}"),
+        }
+        let captured = capture_drain(buffer);
+        assert!(!captured.contains("fixture-private-value"));
+        let messages = console_recovery_messages(&captured);
+        let (last, history) = messages.split_last().expect("run emits a console record");
+        assert_eq!(last, "retry-run ***");
+        assert!(
+            history == admitted,
+            "the following run changed or repeated the admitted console history"
         );
     }
 
@@ -1411,6 +1455,10 @@ mod bootstrap_isolation {
                 }
                 console.warn('retry-plan-ready');
                 return { budget: { max_agent_calls: 1, timeout_secs: startup.byteLength / 1024 } };
+              }
+              export function run() {
+                console.warn('retry-run fixture-private-value');
+                return startup.byteLength / 1024;
               }",
         )
         .expect("write pipeline");
@@ -1443,6 +1491,116 @@ mod bootstrap_isolation {
             );
         }
         assert_eq!(records[17], "retry-plan-ready");
+    }
+
+    #[test]
+    fn deferred_console_bounds_accumulated_records_across_dirty_recoveries() {
+        with_console_recovery_capture(check_console_overflow_admission);
+    }
+
+    fn with_console_recovery_capture(scenario: fn(&Arc<Mutex<Vec<u8>>>)) {
+        let _capture_lock = TRACE_CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let buffer = install_global_capture();
+        with_recovery_deadline(move || scenario(&buffer));
+    }
+
+    fn check_console_overflow_admission(buffer: &Arc<Mutex<Vec<u8>>>) {
+        let dir = TempDir::new().expect("tempdir");
+        write(
+            dir.path(),
+            "pipeline.js",
+            r"export const env = ['E1'];
+              let failed = false;
+              export function plan(ctx) {
+                if (failed) throw new Error('expected a fresh realm');
+                if (ctx.env.E1 === 'one') {
+                  return { budget: { max_agent_calls: 1, timeout_secs: 60 } };
+                }
+                const start = Number(ctx.env.E1) * 16;
+                const text = 'x'.repeat(32 * 1024);
+                for (let i = start; i < start + 16; i++) {
+                  console.warn('overflow-record-' + i, 'overflow-private-value', text);
+                }
+                failed = true;
+                queueMicrotask(() => {});
+                throw new Error('overflow fixture plan failed');
+              }",
+        );
+        let limits = ScriptLimits {
+            memory_bytes: 1024 * 1024,
+            ..ScriptLimits::default()
+        };
+        let redactor = Arc::new(Redactor::new(&BTreeMap::from([(
+            "TEST_VALUE".to_owned(),
+            "overflow-private-value".to_owned(),
+        )])));
+        let vm = ScriptVm::load(&dir.path().join("pipeline.js"), &limits).expect("loads");
+        for batch in ["0", "1", "2", "3"] {
+            let error = vm
+                .plan(BTreeMap::from([("E1".to_owned(), batch.to_owned())]))
+                .expect_err("plan fails after logging");
+            assert!(
+                matches!(error, ScriptError::Exception { ref message, .. } if message.contains("overflow fixture plan failed")),
+                "{error:?}"
+            );
+        }
+        let value = vm.plan(env()).expect("rebuilt realm can plan");
+        let spec =
+            PipelineSpec::from_plan_value(value, &vm.declared().secrets).expect("valid spec");
+        assert!(console_overflow_records(&capture_drain(buffer)).is_empty());
+
+        vm.admit_console(&spec, &redactor);
+        let records = console_overflow_records(&capture_drain(buffer));
+        assert_console_overflow_prefix(&records, limits.memory_bytes);
+
+        vm.admit_console(&spec, &redactor);
+        assert!(
+            console_overflow_records(&capture_drain(buffer)) == records,
+            "a second admission changed the overflow records"
+        );
+    }
+
+    fn assert_console_overflow_prefix(records: &[serde_json::Value], byte_limit: usize) {
+        let (omission, admitted) = records
+            .split_last()
+            .expect("admission reports omitted records");
+        let text = "x".repeat(32 * 1024);
+        assert!(
+            (1..64).contains(&admitted.len()),
+            "expected a proper prefix"
+        );
+        assert_eq!(omission["omitted"], json!(64 - admitted.len()));
+        let mut admitted_bytes = 0;
+        for (i, record) in admitted.iter().enumerate() {
+            let prefix = format!("overflow-record-{i}");
+            let expected = format!("{prefix} *** {text}");
+            assert!(
+                record["message"].as_str() == Some(expected.as_str()),
+                "deferred record {i} should be redacted and in order"
+            );
+            admitted_bytes += prefix.len() + " overflow-private-value ".len() + text.len();
+        }
+        assert!(
+            admitted_bytes <= byte_limit,
+            "admitted {admitted_bytes} message bytes with a {byte_limit}-byte limit"
+        );
+    }
+
+    fn console_overflow_records(captured: &str) -> Vec<serde_json::Value> {
+        captured
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("tracing JSON"))
+            .map(|mut event| event["fields"].take())
+            .filter(|fields| {
+                fields["message"].as_str().is_some_and(|message| {
+                    message.starts_with("overflow-record-")
+                        || message
+                            == "deferred JS console records exceeded their retained bytes limit"
+                })
+            })
+            .collect()
     }
 
     #[test]
