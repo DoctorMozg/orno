@@ -76,6 +76,9 @@ const HOST_TARGET = RELEASE_TARGETS.find(
   (entry) => entry.os === process.platform && entry.cpu === process.arch,
 );
 
+const STAGE_TEMP_NAME_RE = /^\.orno-pub-[^/]+-\d+\.tmp$/;
+const BACKUP_TEMP_NAME_RE = /^\.orno-pub-[^/]+-\d+\.bak$/;
+
 function findExecutableInPath(name) {
   const dirs = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
   for (const dir of dirs) {
@@ -943,6 +946,13 @@ test(
     0,
     `expected packaging to succeed:\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
   );
+  for (const entry of RELEASE_TARGETS) {
+    const tgzName = `doctormozg-orno-${entry.os}-${entry.cpu}-${version}.tgz`;
+    assert.ok(
+      result.stdout.includes(tgzName),
+      `expected CLI stdout to forward npm pack tarball filename ${tgzName}, got:\n${result.stdout}`,
+    );
+  }
 
   assertPackedPackagesValid(outputDir, version, assets, join(dir, "extracted-host"));
 });
@@ -2938,11 +2948,12 @@ test("publishPackedTarballs preserves pre-existing tarballs and cleans up staged
     openSync(filePath, ...rest) {
       const fd = openSync(filePath, ...rest);
       openFds.add(fd);
-      if (dirname(filePath) === outputDir && basename(filePath).startsWith(".orno-stage-")) {
-        observedStageNames.push(basename(filePath));
-      }
-      if (dirname(filePath) === outputDir && basename(filePath).includes(expectedNames[2])) {
-        thirdStageFds.add(fd);
+      const name = basename(filePath);
+      if (dirname(filePath) === outputDir && STAGE_TEMP_NAME_RE.test(name)) {
+        observedStageNames.push(name);
+        if (observedStageNames.length === 3) {
+          thirdStageFds.add(fd);
+        }
       }
       return fd;
     },
@@ -2972,6 +2983,7 @@ test("publishPackedTarballs preserves pre-existing tarballs and cleans up staged
 
   assert.ok(observedStageNames.length > 0, "expected EXDEV staging temp files to be created");
   for (const stageName of observedStageNames) {
+    assert.match(stageName, STAGE_TEMP_NAME_RE, `expected short staged temp name, got ${stageName}`);
     assert.equal(stageName.endsWith(".tmp"), true, `expected staged name ${stageName} to end with .tmp`);
     assert.equal(stageName.endsWith(".tgz"), false, `expected staged name ${stageName} not to end with .tgz`);
   }
@@ -2995,7 +3007,7 @@ test("publishPackedTarballs preserves pre-existing tarballs and cleans up staged
   assert.deepEqual(
     readdirSync(outputDir).sort(),
     [...expectedNames.slice(0, 3), "unrelated.txt"].sort(),
-    "outputDir must contain zero .orno-stage-* or .orno-backup-* leftovers",
+    "outputDir must contain zero .orno-pub-* or .orno-publish.lock leftovers",
   );
   for (let i = 0; i < expectedNames.length; i++) {
     assert.ok(
@@ -3042,15 +3054,17 @@ test("publishPackedTarballs restores backups, removes newly placed tarballs, and
   const observedBackupNames = [];
   const fsOps = {
     renameSync(from, to) {
-      if (dirname(to) === outputDir && basename(to).startsWith(".orno-stage-")) {
-        observedStageNames.push(basename(to));
+      const fromName = basename(from);
+      const toName = basename(to);
+      if (dirname(to) === outputDir && STAGE_TEMP_NAME_RE.test(toName)) {
+        observedStageNames.push(toName);
       }
-      if (dirname(to) === outputDir && basename(to).startsWith(".orno-backup-")) {
-        observedBackupNames.push(basename(to));
+      if (dirname(to) === outputDir && BACKUP_TEMP_NAME_RE.test(toName)) {
+        observedBackupNames.push(toName);
       }
       if (
         dirname(from) === outputDir &&
-        basename(from).startsWith(".orno-stage-") &&
+        STAGE_TEMP_NAME_RE.test(fromName) &&
         to === join(outputDir, expectedNames[2])
       ) {
         throw Object.assign(new Error("EIO: simulated commit failure on target 3"), {
@@ -3072,11 +3086,13 @@ test("publishPackedTarballs restores backups, removes newly placed tarballs, and
 
   assert.ok(observedStageNames.length > 0, "expected staged temp filenames");
   for (const name of observedStageNames) {
+    assert.match(name, STAGE_TEMP_NAME_RE, `expected short staged temp name, got ${name}`);
     assert.equal(name.endsWith(".tmp"), true, `expected ${name} to end with .tmp`);
     assert.equal(name.endsWith(".tgz"), false, `expected ${name} not to end with .tgz`);
   }
   assert.ok(observedBackupNames.length > 0, "expected backup temp filenames");
   for (const name of observedBackupNames) {
+    assert.match(name, BACKUP_TEMP_NAME_RE, `expected short backup temp name, got ${name}`);
     assert.equal(name.endsWith(".bak"), true, `expected ${name} to end with .bak`);
     assert.equal(name.endsWith(".tgz"), false, `expected ${name} not to end with .tgz`);
   }
@@ -3105,7 +3121,7 @@ test("publishPackedTarballs restores backups, removes newly placed tarballs, and
   assert.deepEqual(
     readdirSync(outputDir).sort(),
     [expectedNames[0], expectedNames[2], expectedNames[3], "unrelated.txt"].sort(),
-    "outputDir must contain zero .orno-stage-* or .orno-backup-* leftovers after rollback",
+    "outputDir must contain zero .orno-pub-* or .orno-publish.lock leftovers after rollback",
   );
 });
 
@@ -3154,7 +3170,7 @@ test("publishPackedTarballs replaces pre-existing tarballs cleanly via same-FS r
   assert.deepEqual(
     readdirSync(outputDir).sort(),
     [...expectedNames, "unrelated.txt"].sort(),
-    "outputDir must contain zero .orno-stage-* or .orno-backup-* leftovers",
+    "outputDir must contain zero .orno-pub-* or .orno-publish.lock leftovers",
   );
   assert.deepEqual(readdirSync(packDir), [], "packDir must have no leftover tarballs");
 });
@@ -3230,7 +3246,7 @@ test("publishPackedTarballs falls back to multi-chunk copy on EXDEV, replaces pr
   assert.deepEqual(
     readdirSync(outputDir).sort(),
     [...expectedNames, "unrelated.txt"].sort(),
-    "outputDir must contain zero .orno-stage-* or .orno-backup-* leftovers",
+    "outputDir must contain zero .orno-pub-* or .orno-publish.lock leftovers",
   );
   assert.deepEqual(
     readdirSync(packDir),
@@ -3303,15 +3319,15 @@ test("publishPackedTarballs retains unrestored backup and reports backup path wh
   const observedStageNames = [];
   const fsOps = {
     renameSync(from, to) {
-      if (dirname(to) === outputDir && basename(to).startsWith(".orno-stage-")) {
+      if (dirname(to) === outputDir && STAGE_TEMP_NAME_RE.test(basename(to))) {
         observedStageNames.push(basename(to));
       }
-      if (from === join(outputDir, expectedNames[0]) && basename(to).startsWith(".orno-backup-")) {
+      if (from === join(outputDir, expectedNames[0]) && BACKUP_TEMP_NAME_RE.test(basename(to))) {
         retainedBackupPath0 = to;
       }
       if (
         dirname(from) === outputDir &&
-        basename(from).startsWith(".orno-stage-") &&
+        STAGE_TEMP_NAME_RE.test(basename(from)) &&
         to === join(outputDir, expectedNames[1])
       ) {
         throw Object.assign(new Error("EIO: simulated commit failure on target 2"), {
@@ -3352,7 +3368,7 @@ test("publishPackedTarballs retains unrestored backup and reports backup path wh
         error.message.includes(retainedBackupPath0),
         `expected error message to include retained backup path ${retainedBackupPath0}, got: ${error.message}`,
       );
-      assert.match(error.message, /\.orno-backup-/);
+      assert.match(error.message, /\.orno-pub-[^/]+-\d+\.bak/);
       assert.ok(error.cause instanceof Error, "expected error to preserve commit cause");
       assert.equal(error.cause.code, "EIO");
       assert.equal(error.cause.message, "EIO: simulated commit failure on target 2");
@@ -3361,6 +3377,7 @@ test("publishPackedTarballs retains unrestored backup and reports backup path wh
   );
 
   assert.ok(retainedBackupPath0);
+  assert.match(basename(retainedBackupPath0), BACKUP_TEMP_NAME_RE);
   assert.equal(
     basename(retainedBackupPath0).endsWith(".bak"),
     true,
@@ -3372,6 +3389,7 @@ test("publishPackedTarballs retains unrestored backup and reports backup path wh
     `expected retained backup ${retainedBackupPath0} not to end with .tgz`,
   );
   for (const stageName of observedStageNames) {
+    assert.match(stageName, STAGE_TEMP_NAME_RE, `expected short staged temp name, got ${stageName}`);
     assert.equal(stageName.endsWith(".tmp"), true, `expected ${stageName} to end with .tmp`);
   }
   assert.equal(existsSync(retainedBackupPath0), true, "unrestored backup file must remain on disk");
@@ -3389,14 +3407,14 @@ test("publishPackedTarballs retains unrestored backup and reports backup path wh
   );
   assert.ok(readFileSync(join(outputDir, "unrelated.txt")).equals(unrelatedBytes));
   assert.deepEqual(
-    readdirSync(outputDir).filter((name) => name.startsWith(".orno-stage-")),
+    readdirSync(outputDir).filter((name) => STAGE_TEMP_NAME_RE.test(name)),
     [],
-    "no .orno-stage-* temp files may remain after rollback",
+    "no .orno-pub-*.tmp temp files may remain after rollback",
   );
   assert.deepEqual(
-    readdirSync(outputDir).filter((name) => name.startsWith(".orno-backup-")),
+    readdirSync(outputDir).filter((name) => name.startsWith(".orno-")),
     [basename(retainedBackupPath0)],
-    "only the unrestored backup may remain in outputDir",
+    "only the unrestored backup may remain in outputDir (lock and temp files must be removed)",
   );
 });
 
@@ -3450,7 +3468,7 @@ test("publishPackedTarballs rejects pre-existing non-regular directory destinati
   assert.deepEqual(
     readdirSync(outputDir).filter((name) => name.startsWith(".orno-")),
     [],
-    "zero .orno-stage-* or .orno-backup-* files may be created on upfront rejection",
+    "zero .orno-pub-* or .orno-publish.lock entries may remain on upfront rejection",
   );
   assert.deepEqual(readdirSync(packDir).sort(), [...expectedNames].sort());
 });
@@ -3530,18 +3548,18 @@ test("publishPackedTarballs deletes remaining backups and EXDEV copies when firs
 
   const failedCleanupPaths = [];
   const observedStageNames = [];
+  const backupPathByTarget = new Map();
   const maybeFailBackupCleanup = (targetPath) => {
-    if (dirname(targetPath) !== outputDir || !basename(targetPath).startsWith(".orno-backup-")) {
+    if (dirname(targetPath) !== outputDir || !BACKUP_TEMP_NAME_RE.test(basename(targetPath))) {
       return;
     }
-    const name = basename(targetPath);
-    if (name.includes(expectedNames[0])) {
+    if (targetPath === backupPathByTarget.get(expectedNames[0])) {
       failedCleanupPaths.push(targetPath);
       throw Object.assign(new Error("EIO: simulated backup cleanup failure on target 1"), {
         code: "EIO",
       });
     }
-    if (name.includes(expectedNames[1])) {
+    if (targetPath === backupPathByTarget.get(expectedNames[1])) {
       failedCleanupPaths.push(targetPath);
       throw Object.assign(new Error("EIO: simulated backup cleanup failure on target 2"), {
         code: "EIO",
@@ -3556,7 +3574,10 @@ test("publishPackedTarballs deletes remaining backups and EXDEV copies when firs
           code: "EXDEV",
         });
       }
-      if (dirname(from) === outputDir && basename(from).startsWith(".orno-stage-")) {
+      if (dirname(from) === outputDir && BACKUP_TEMP_NAME_RE.test(basename(to))) {
+        backupPathByTarget.set(basename(from), to);
+      }
+      if (dirname(from) === outputDir && STAGE_TEMP_NAME_RE.test(basename(from))) {
         observedStageNames.push(basename(from));
       }
       return renameSync(from, to);
@@ -3600,7 +3621,7 @@ test("publishPackedTarballs deletes remaining backups and EXDEV copies when firs
     "outputDir must contain only the 4 committed .tgz tarballs (retained backups must not end in .tgz)",
   );
   const remainingBackups = readdirSync(outputDir)
-    .filter((name) => name.startsWith(".orno-backup-"))
+    .filter((name) => BACKUP_TEMP_NAME_RE.test(name))
     .sort();
   assert.equal(
     remainingBackups.length,
@@ -3608,29 +3629,25 @@ test("publishPackedTarballs deletes remaining backups and EXDEV copies when firs
     `expected only the failing target 1 and target 2 backups to remain, got ${JSON.stringify(remainingBackups)}`,
   );
   for (const backupName of remainingBackups) {
+    assert.match(backupName, BACKUP_TEMP_NAME_RE);
     assert.equal(backupName.endsWith(".bak"), true, `expected ${backupName} to end with .bak`);
     assert.equal(backupName.endsWith(".tgz"), false, `expected ${backupName} not to end with .tgz`);
   }
   for (const stageName of observedStageNames) {
+    assert.match(stageName, STAGE_TEMP_NAME_RE);
     assert.equal(stageName.endsWith(".tmp"), true, `expected ${stageName} to end with .tmp`);
   }
-  assert.ok(
-    remainingBackups.some((name) => name.includes(expectedNames[0])),
-    `expected target 1 backup to remain in ${JSON.stringify(remainingBackups)}`,
-  );
-  assert.ok(
-    remainingBackups.some((name) => name.includes(expectedNames[1])),
-    `expected target 2 backup to remain in ${JSON.stringify(remainingBackups)}`,
-  );
-  assert.equal(
-    remainingBackups.some((name) => name.includes(expectedNames[2]) || name.includes(expectedNames[3])),
-    false,
-    `expected target 3 and target 4 backups to be deleted, got ${JSON.stringify(remainingBackups)}`,
+  const backup0Name = basename(backupPathByTarget.get(expectedNames[0]));
+  const backup1Name = basename(backupPathByTarget.get(expectedNames[1]));
+  assert.deepEqual(
+    remainingBackups,
+    [backup0Name, backup1Name].sort(),
+    `expected only target 1 and target 2 backups to remain, got ${JSON.stringify(remainingBackups)}`,
   );
   assert.deepEqual(
-    readdirSync(outputDir).filter((name) => name.startsWith(".orno-stage-")),
-    [],
-    "no .orno-stage-* files may remain",
+    readdirSync(outputDir).filter((name) => name.startsWith(".orno-")).sort(),
+    [backup0Name, backup1Name].sort(),
+    "no .orno-pub-*.tmp or .orno-publish.lock entries may remain",
   );
   assert.deepEqual(
     readdirSync(packDir),
@@ -3809,7 +3826,7 @@ test("verifyHostBinaryVersion reports ENOBUFS rather than external signal termin
   );
 });
 
-test("verifyHostBinaryVersion caps formatted stderr at 8192 characters via execFile seam", async () => {
+test("verifyHostBinaryVersion preserves head and tail of oversized stderr within 8192 characters via execFile seam", async () => {
   const mod = await import("./package-binaries.mjs");
   const executable = join(tmpdir(), "orno-stderr-cap-probe");
   const resolvedExecutable = resolve(executable);
@@ -3817,19 +3834,23 @@ test("verifyHostBinaryVersion caps formatted stderr at 8192 characters via execF
   const cases = [
     {
       label: "string-stderr",
-      stderr: `${"A".repeat(8192)}TAIL_SENTINEL${"B".repeat(12_000)}`,
-      headMarker: "A".repeat(128),
-      forbiddenMarker: "TAIL_SENTINEL",
+      stderr: `HEAD_SENTINEL:${"A".repeat(8192)}MIDDLE_NOISE_SENTINEL${"B".repeat(12_000)}:END_TAIL_SENTINEL`,
+      headMarker: "HEAD_SENTINEL",
+      tailMarker: "END_TAIL_SENTINEL",
+      forbiddenMarker: "MIDDLE_NOISE_SENTINEL",
     },
     {
       label: "buffer-stderr",
-      stderr: Buffer.from(`${"C".repeat(8192)}TAIL_SENTINEL${"D".repeat(12_000)}`),
-      headMarker: "C".repeat(128),
-      forbiddenMarker: "TAIL_SENTINEL",
+      stderr: Buffer.from(
+        `HEAD_SENTINEL:${"C".repeat(8192)}MIDDLE_NOISE_SENTINEL${"D".repeat(12_000)}:END_TAIL_SENTINEL`,
+      ),
+      headMarker: "HEAD_SENTINEL",
+      tailMarker: "END_TAIL_SENTINEL",
+      forbiddenMarker: "MIDDLE_NOISE_SENTINEL",
     },
   ];
 
-  for (const { label, stderr, headMarker, forbiddenMarker } of cases) {
+  for (const { label, stderr, headMarker, tailMarker, forbiddenMarker } of cases) {
     const cause = Object.assign(new Error(`spawnSync orno failed (${label})`), {
       status: 1,
       stderr,
@@ -3853,10 +3874,24 @@ test("verifyHostBinaryVersion caps formatted stderr at 8192 characters via execF
           error.message.includes(headMarker),
           `expected error to preserve leading stderr (${label})`,
         );
+        assert.ok(
+          error.message.includes(tailMarker),
+          `expected error to preserve trailing stderr (${label})`,
+        );
+        assert.ok(
+          error.message.includes("...[truncated]..."),
+          `expected error to include truncation marker (${label})`,
+        );
         assert.equal(
           error.message.includes(forbiddenMarker),
           false,
-          `expected formatted stderr (${label}) to exclude characters past 8192`,
+          `expected formatted stderr (${label}) to omit middle noise`,
+        );
+        const stderrMatch = /\(stderr:\s*([\s\S]*?)\)/.exec(error.message);
+        assert.ok(stderrMatch, `expected formatted stderr wrapper (${label}), got: ${error.message}`);
+        assert.ok(
+          stderrMatch[1].length <= 8192,
+          `expected formatted stderr excerpt <= 8192 chars (${label}), got ${stderrMatch[1].length}`,
         );
         assert.ok(
           error.message.length < 9000,
@@ -4574,25 +4609,67 @@ test("readCargoWorkspaceVersion supports workspace inline tables and rejects inl
   assertCargoTomlRejected(mod, dir, invalidValueCases, { filePrefix: "invalid-" });
 });
 
-test("readCargoWorkspaceVersion rejects [[workspace]] and [[workspace.package.extra]] array-of-tables conflicts", async (t) => {
+test("readCargoWorkspaceVersion accepts valid array-of-tables descendants under [workspace.package] and rejects array-of-tables on workspace, workspace.package, or workspace.package.version", async (t) => {
   const mod = await import("./package-binaries.mjs");
   const dir = mkdtempSync(join(tmpdir(), "orno-npm-toml-workspace-aot-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const validCases = [
+    [
+      "table-then-aot-workspace-package-extra",
+      '[workspace.package]\nversion = "1.2.3"\n[[workspace.package.extra]]\nname = "ok"\n',
+      "1.2.3",
+    ],
+    [
+      "aot-workspace-package-extra-then-table",
+      '[[workspace.package.extra]]\nname = "ok"\n[workspace.package]\nversion = "1.2.3"\n',
+      "1.2.3",
+    ],
+    [
+      "table-then-multiple-aot-workspace-package-extra",
+      '[workspace.package]\nversion = "1.2.3"\n[[workspace.package.extra]]\nname = "first"\n[[workspace.package.extra]]\nname = "second"\n',
+      "1.2.3",
+    ],
+    [
+      "aot-workspace-package-extra-with-subtable",
+      '[[workspace.package.extra]]\nname = "a"\n[workspace.package.extra.meta]\nkey = "v"\n[workspace.package]\nversion = "1.2.3"\n',
+      "1.2.3",
+    ],
+  ];
+
+  for (const [label, toml, expected] of validCases) {
+    const filePath = join(dir, `valid-${label}.toml`);
+    writeFileSync(filePath, toml);
+    assert.equal(mod.readCargoWorkspaceVersion(filePath), expected, `failed ${label}`);
+  }
 
   const conflictCases = [
     ["aot-workspace-then-table", '[[workspace]]\n[workspace.package]\nversion = "3.0.0"\n'],
     ["table-then-aot-workspace", '[workspace.package]\nversion = "3.0.0"\n[[workspace]]\n'],
     [
-      "aot-workspace-package-extra-then-table",
-      '[[workspace.package.extra]]\n[workspace.package]\nversion = "3.0.0"\n',
-    ],
-    [
-      "table-then-aot-workspace-package-extra",
-      '[workspace.package]\nversion = "3.0.0"\n[[workspace.package.extra]]\n',
-    ],
-    [
       "aot-workspace-with-inline-package",
       '[[workspace]]\npackage = { version = "3.0.0" }\n',
+    ],
+    ["aot-workspace-package-only", '[[workspace.package]]\nversion = "3.0.0"\n'],
+    [
+      "aot-workspace-package-then-table",
+      '[[workspace.package]]\n[workspace.package]\nversion = "3.0.0"\n',
+    ],
+    [
+      "table-then-aot-workspace-package",
+      '[workspace.package]\nversion = "3.0.0"\n[[workspace.package]]\n',
+    ],
+    [
+      "aot-workspace-package-version-only",
+      '[[workspace.package.version]]\nmajor = 1\n',
+    ],
+    [
+      "aot-workspace-package-version-then-table",
+      '[[workspace.package.version]]\nmajor = 1\n[workspace.package]\nversion = "3.0.0"\n',
+    ],
+    [
+      "table-then-aot-workspace-package-version",
+      '[workspace.package]\nversion = "3.0.0"\n[[workspace.package.version]]\nmajor = 1\n',
     ],
   ];
 
@@ -4603,9 +4680,14 @@ test("readCargoWorkspaceVersion rejects [[workspace]] and [[workspace.package.ex
       () => mod.readCargoWorkspaceVersion(filePath),
       (error) => {
         assert.ok(error instanceof Error);
+        assert.equal(
+          error instanceof TypeError || error instanceof ReferenceError || error instanceof SyntaxError,
+          false,
+          `${label}: unexpected ${error?.constructor?.name}: ${error?.message}`,
+        );
         assert.match(
           error.message,
-          /array-of-tables|conflict/i,
+          /array-of-tables|conflict|duplicate|reopen|already defined|table|invalid|missing/i,
           `expected array-of-tables conflict error for ${label}: ${error.message}`,
         );
         return true;
@@ -4614,8 +4696,65 @@ test("readCargoWorkspaceVersion rejects [[workspace]] and [[workspace.package.ex
   }
 });
 
+test("readCargoWorkspaceVersion rejects scalar or array overwrites of defined tables and cross-scope dotted table reopening", async (t) => {
+  const mod = await import("./package-binaries.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "orno-npm-toml-overwrite-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const validCases = [
+    [
+      "workspace-sibling-scalar-and-subtable",
+      '[workspace]\nresolver = "2"\n[workspace.package]\nversion = "3.0.0"\n',
+      "3.0.0",
+    ],
+    [
+      "same-scope-dotted-siblings",
+      '[workspace]\npackage.edition = "2024"\npackage.version = "3.0.0"\n',
+      "3.0.0",
+    ],
+  ];
+
+  for (const [label, toml, expected] of validCases) {
+    const filePath = join(dir, `valid-${label}.toml`);
+    writeFileSync(filePath, toml);
+    assert.equal(mod.readCargoWorkspaceVersion(filePath), expected, `failed ${label}`);
+  }
+
+  const invalidCases = [
+    [
+      "dotted-package-overwritten-by-boolean",
+      '[workspace]\npackage.version = "3.0.0"\npackage = false\n',
+    ],
+    [
+      "dotted-package-overwritten-by-array",
+      '[workspace]\npackage.version = "3.0.0"\npackage = ["bad"]\n',
+    ],
+    [
+      "header-package-overwritten-by-string-under-workspace",
+      '[workspace.package]\nversion = "3.0.0"\n[workspace]\npackage = "oops"\n',
+    ],
+    [
+      "root-dotted-workspace-overwritten-by-string",
+      'workspace.package.version = "3.0.0"\nworkspace = "oops"\n',
+    ],
+    [
+      "cross-scope-dotted-package-reopening",
+      '[workspace.package]\nversion = "3.0.0"\n[workspace]\npackage.extra = 1\n',
+    ],
+    [
+      "header-package-overwritten-by-array-under-workspace",
+      '[workspace.package]\nversion = "3.0.0"\n[workspace]\npackage = ["oops"]\n',
+    ],
+  ];
+
+  assertCargoTomlRejectedDiagnostic(mod, dir, invalidCases, {
+    filePrefix: "invalid-",
+    defaultPattern: /duplicate|reopen|already defined|redefin|conflict|table|scalar|array|dotted|overwrite|invalid/i,
+  });
+});
+
 test(
-  "verifyHostBinaryVersion and CLI bound oversized stderr and report exit status on real non-zero exit",
+  "verifyHostBinaryVersion and CLI preserve head and tail of bounded oversized stderr on real non-zero exit",
   { skip: POSIX_SKIP },
   async (t) => {
     const dir = mkdtempSync(join(tmpdir(), "orno-npm-real-stderr-cap-"));
@@ -4624,7 +4763,7 @@ test(
     // Flush the full >20 KiB stderr payload before exiting so parent pipes observe both head and tail bytes.
     const hostPayload = [
       "#!/bin/sh",
-      `exec ${shellSingleQuote(process.execPath)} -e 'process.stderr.write("X".repeat(8192) + "TAIL_SENTINEL" + "Y".repeat(12000), () => process.exit(7))'`,
+      `exec ${shellSingleQuote(process.execPath)} -e 'process.stderr.write("HEAD_SENTINEL:" + "X".repeat(8192) + "MIDDLE_NOISE_SENTINEL" + "Y".repeat(12000) + ":END_TAIL_SENTINEL", () => process.exit(7))'`,
       "",
     ].join("\n");
 
@@ -4647,13 +4786,27 @@ test(
           `expected executable path in error message, got: ${error.message}`,
         );
         assert.ok(
-          error.message.includes("X".repeat(128)),
-          "expected leading stderr excerpt to be preserved",
+          error.message.includes("HEAD_SENTINEL"),
+          "expected leading stderr sentinel to be preserved",
+        );
+        assert.ok(
+          error.message.includes("END_TAIL_SENTINEL"),
+          "expected trailing stderr sentinel to be preserved",
+        );
+        assert.ok(
+          error.message.includes("...[truncated]..."),
+          "expected truncation marker in bounded stderr excerpt",
         );
         assert.equal(
-          error.message.includes("TAIL_SENTINEL"),
+          error.message.includes("MIDDLE_NOISE_SENTINEL"),
           false,
-          "expected stderr past 8192 characters to be truncated",
+          "expected middle stderr noise to be omitted",
+        );
+        const stderrMatch = /\(stderr:\s*([\s\S]*?)\)/.exec(error.message);
+        assert.ok(stderrMatch, `expected formatted stderr wrapper, got: ${error.message}`);
+        assert.ok(
+          stderrMatch[1].length <= 8192,
+          `expected formatted stderr excerpt <= 8192 chars, got ${stderrMatch[1].length}`,
         );
         assert.ok(
           error.message.length < 9500,
@@ -4684,10 +4837,28 @@ test(
         result.stderr.includes("exited with status 7"),
         `expected CLI stderr to report exit status 7, got: ${result.stderr}`,
       );
+      assert.ok(
+        result.stderr.includes("HEAD_SENTINEL"),
+        "expected CLI stderr to preserve leading stderr sentinel",
+      );
+      assert.ok(
+        result.stderr.includes("END_TAIL_SENTINEL"),
+        "expected CLI stderr to preserve trailing stderr sentinel",
+      );
+      assert.ok(
+        result.stderr.includes("...[truncated]..."),
+        "expected CLI stderr to include truncation marker",
+      );
       assert.equal(
-        result.stderr.includes("TAIL_SENTINEL"),
+        result.stderr.includes("MIDDLE_NOISE_SENTINEL"),
         false,
-        "expected CLI stderr not to dump raw uncaught cause stderr past 8192 bytes",
+        "expected CLI stderr to omit middle noise",
+      );
+      const cliStderrMatch = /\(stderr:\s*([\s\S]*?)\)/.exec(result.stderr);
+      assert.ok(cliStderrMatch, `expected CLI stderr wrapper, got: ${result.stderr}`);
+      assert.ok(
+        cliStderrMatch[1].length <= 8192,
+        `expected CLI formatted stderr excerpt <= 8192 chars, got ${cliStderrMatch[1].length}`,
       );
       assert.ok(
         result.stderr.length < 9500,
@@ -4698,11 +4869,13 @@ test(
   },
 );
 
-test("verifyHostBinaryVersion bounds generic error reason when execFile fails without status, code, or signal", async () => {
+test("verifyHostBinaryVersion preserves head and tail of bounded generic error reason when execFile fails without status, code, or signal", async () => {
   const mod = await import("./package-binaries.mjs");
   const executable = join(tmpdir(), "orno-generic-error-probe");
   const resolvedExecutable = resolve(executable);
-  const cause = new Error(`${"X".repeat(8192)}TAIL_SENTINEL${"Y".repeat(12_000)}`);
+  const cause = new Error(
+    `HEAD_SENTINEL:${"X".repeat(8192)}MIDDLE_NOISE_SENTINEL${"Y".repeat(12_000)}:END_TAIL_SENTINEL`,
+  );
 
   await assert.rejects(
     async () =>
@@ -4715,8 +4888,19 @@ test("verifyHostBinaryVersion bounds generic error reason when execFile fails wi
       assert.ok(error instanceof Error);
       assert.ok(error.message.includes("Host binary --version check failed for "));
       assert.ok(error.message.includes(resolvedExecutable));
-      assert.ok(error.message.includes("X".repeat(128)));
-      assert.equal(error.message.includes("TAIL_SENTINEL"), false);
+      assert.ok(error.message.includes("HEAD_SENTINEL"));
+      assert.ok(error.message.includes("END_TAIL_SENTINEL"));
+      assert.ok(error.message.includes("...[truncated]..."));
+      assert.equal(error.message.includes("MIDDLE_NOISE_SENTINEL"), false);
+      const headIdx = error.message.indexOf("HEAD_SENTINEL");
+      const tailEnd = "END_TAIL_SENTINEL";
+      const tailIdx = error.message.indexOf(tailEnd, headIdx);
+      assert.ok(headIdx !== -1 && tailIdx !== -1);
+      const reasonExcerpt = error.message.slice(headIdx, tailIdx + tailEnd.length);
+      assert.ok(
+        reasonExcerpt.length <= 8192,
+        `expected bounded reason excerpt <= 8192 chars, got ${reasonExcerpt.length}`,
+      );
       assert.ok(
         error.message.length < 9500,
         `expected bounded error length < 9500, got ${error.message.length}`,
@@ -4760,15 +4944,15 @@ test("publishPackedTarballs restores source tarballs in packDir on same-FS commi
     const observedBackupNames = [];
     const fsOps = {
       renameSync(from, to) {
-        if (dirname(to) === outputDir && basename(to).startsWith(".orno-stage-")) {
+        if (dirname(to) === outputDir && STAGE_TEMP_NAME_RE.test(basename(to))) {
           observedStageNames.push(basename(to));
         }
-        if (dirname(to) === outputDir && basename(to).startsWith(".orno-backup-")) {
+        if (dirname(to) === outputDir && BACKUP_TEMP_NAME_RE.test(basename(to))) {
           observedBackupNames.push(basename(to));
         }
         if (
           dirname(from) === outputDir &&
-          basename(from).startsWith(".orno-stage-") &&
+          STAGE_TEMP_NAME_RE.test(basename(from)) &&
           to === join(outputDir, expectedNames[1])
         ) {
           throw Object.assign(new Error("EIO: simulated commit failure on target 2"), {
@@ -4786,10 +4970,12 @@ test("publishPackedTarballs restores source tarballs in packDir on same-FS commi
 
     assert.ok(observedStageNames.length > 0, "expected staged temp filenames");
     for (const name of observedStageNames) {
+      assert.match(name, STAGE_TEMP_NAME_RE);
       assert.equal(name.endsWith(".tmp"), true, `expected ${name} to end with .tmp`);
     }
     assert.ok(observedBackupNames.length > 0, "expected backup temp filenames");
     for (const name of observedBackupNames) {
+      assert.match(name, BACKUP_TEMP_NAME_RE);
       assert.equal(name.endsWith(".bak"), true, `expected ${name} to end with .bak`);
     }
 
@@ -4831,15 +5017,15 @@ test("publishPackedTarballs restores source tarballs in packDir on same-FS commi
     const observedBackupNames = [];
     const fsOps = {
       renameSync(from, to) {
-        if (dirname(to) === outputDir && basename(to).startsWith(".orno-stage-")) {
+        if (dirname(to) === outputDir && STAGE_TEMP_NAME_RE.test(basename(to))) {
           observedStageNames.push(basename(to));
         }
-        if (dirname(to) === outputDir && basename(to).startsWith(".orno-backup-")) {
+        if (dirname(to) === outputDir && BACKUP_TEMP_NAME_RE.test(basename(to))) {
           observedBackupNames.push(basename(to));
         }
         if (
           dirname(from) === outputDir &&
-          basename(from).startsWith(".orno-stage-") &&
+          STAGE_TEMP_NAME_RE.test(basename(from)) &&
           to === join(outputDir, expectedNames[1])
         ) {
           throw Object.assign(new Error("EIO: simulated commit failure on target 2"), {
@@ -4857,6 +5043,7 @@ test("publishPackedTarballs restores source tarballs in packDir on same-FS commi
 
     assert.ok(observedStageNames.length > 0, "expected staged temp filenames");
     for (const name of observedStageNames) {
+      assert.match(name, STAGE_TEMP_NAME_RE);
       assert.equal(name.endsWith(".tmp"), true, `expected ${name} to end with .tmp`);
     }
     assert.deepEqual(observedBackupNames, [], "no backup files needed when outputDir has no prior tarballs");
@@ -4945,12 +5132,12 @@ test("publishPackedTarballs reports unremoved partial output path and preserves 
   const observedStageNames = [];
   const fsOps = {
     renameSync(from, to) {
-      if (dirname(to) === outputDir && basename(to).startsWith(".orno-stage-")) {
+      if (dirname(to) === outputDir && STAGE_TEMP_NAME_RE.test(basename(to))) {
         observedStageNames.push(basename(to));
       }
       if (
         dirname(from) === outputDir &&
-        basename(from).startsWith(".orno-stage-") &&
+        STAGE_TEMP_NAME_RE.test(basename(from)) &&
         to === secondDest
       ) {
         throw Object.assign(new Error("EIO: simulated commit failure on target 2"), {
@@ -4994,6 +5181,7 @@ test("publishPackedTarballs reports unremoved partial output path and preserves 
 
   assert.ok(observedStageNames.length > 0, "expected staged temp filenames");
   for (const name of observedStageNames) {
+    assert.match(name, STAGE_TEMP_NAME_RE);
     assert.equal(name.endsWith(".tmp"), true, `expected ${name} to end with .tmp`);
   }
 
@@ -5004,7 +5192,7 @@ test("publishPackedTarballs reports unremoved partial output path and preserves 
   assert.deepEqual(
     readdirSync(outputDir).filter((name) => name.startsWith(".orno-")),
     [],
-    "no .orno-stage-* or .orno-backup-* temp files may remain",
+    "no .orno-pub-* temp/backup files or .orno-publish.lock may remain",
   );
 });
 
@@ -6473,14 +6661,32 @@ function createPaxRecord(keyword, value) {
   }
 }
 
+function createPaxPayload(records) {
+  return Buffer.concat(
+    Object.entries(records).map(([k, v]) => createPaxRecord(k, v)),
+  );
+}
+
 function createTarBuffer(entries, options = {}) {
   const { eofBlocks = 2 } = options;
   const parts = [];
   for (const entry of entries) {
-    if (entry.paxRecords) {
-      const paxPayload = Buffer.concat(
-        Object.entries(entry.paxRecords).map(([k, v]) => createPaxRecord(k, v)),
+    if (entry.globalPaxRecords) {
+      const globalPaxPayload = createPaxPayload(entry.globalPaxRecords);
+      parts.push(
+        createTarHeader({
+          name: "pax_global_header",
+          typeflag: "g",
+          size: globalPaxPayload.length,
+          mode: 0o644,
+        }),
       );
+      parts.push(globalPaxPayload);
+      const globalPaxPad = (512 - (globalPaxPayload.length % 512)) % 512;
+      if (globalPaxPad > 0) parts.push(Buffer.alloc(globalPaxPad, 0));
+    }
+    if (entry.paxRecords) {
+      const paxPayload = createPaxPayload(entry.paxRecords);
       parts.push(
         createTarHeader({
           name: `PaxHeaders/${entry.name ?? "entry"}`,
@@ -6923,7 +7129,7 @@ test(
   },
 );
 
-test("verifyTarGzRegularMember validates ustar, PAX, and GNU LongLink regular members, skips non-gzip bytes, and rejects malformed or non-regular entries", async (t) => {
+test("verifyTarGzRegularMember validates ustar, PAX, and GNU LongLink regular members and rejects non-gzip, malformed, or non-regular entries", async (t) => {
   const mod = await import("./package-binaries.mjs");
   assert.equal(
     typeof mod.verifyTarGzRegularMember,
@@ -7033,15 +7239,25 @@ test("verifyTarGzRegularMember validates ustar, PAX, and GNU LongLink regular me
   const nonGzipCases = [
     ["empty-file", Buffer.alloc(0)],
     ["one-byte-file", Buffer.from([0x1f])],
+    ["two-byte-non-gzip", Buffer.from([0x1f, 0x00])],
     ["mock-tar-placeholder", Buffer.from("synthetic-mock-tar-placeholder")],
   ];
 
   for (const [caseName, bytes] of nonGzipCases) {
     const filePath = join(dir, `nongzip-${caseName}.tar.gz`);
     writeFileSync(filePath, bytes);
-    assert.doesNotThrow(
+    assert.throws(
       () => mod.verifyTarGzRegularMember(filePath, "orno", label),
-      `expected non-gzip input ${caseName} to return without throwing`,
+      (error) => {
+        assert.ok(error instanceof Error, `${caseName}: expected Error`);
+        assert.match(
+          error.message,
+          /missing or invalid gzip header/i,
+          `${caseName}: expected missing or invalid gzip header error, got: ${error.message}`,
+        );
+        return true;
+      },
+      `expected non-gzip input ${caseName} to throw missing or invalid gzip header`,
     );
   }
 
@@ -7176,6 +7392,160 @@ test("verifyTarGzRegularMember validates ustar, PAX, and GNU LongLink regular me
         return true;
       },
       `expected invalid archive ${caseName} to be rejected`,
+    );
+  }
+});
+
+test("verifyTarGzRegularMember enforces 0x67 PAX global extended header path tracking and precedence", async (t) => {
+  const mod = await import("./package-binaries.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "orno-npm-targz-global-pax-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const label = "orno-v1.0.0-x86_64-unknown-linux-musl.tar.gz";
+
+  const validArchives = [
+    [
+      "global-pax-path-single-regular",
+      createTarGzBuffer([
+        { name: "pax_global_header", typeflag: "g", data: createPaxPayload({ path: "orno" }) },
+        { name: "decoy", typeflag: "0", data: "global-pax-binary\n", mode: 0o755 },
+      ]),
+    ],
+    [
+      "global-pax-overridden-by-per-entry-x-then-inherited",
+      createTarGzBuffer([
+        { name: "pax_global_header", typeflag: "g", data: createPaxPayload({ path: "orno" }) },
+        {
+          name: "decoy-symlink",
+          typeflag: "2",
+          linkname: "target",
+          data: Buffer.alloc(0),
+          paxRecords: { path: "other" },
+        },
+        { name: "decoy-regular", typeflag: "0", data: "real-binary\n", mode: 0o755 },
+      ]),
+    ],
+    [
+      "global-pax-other-overridden-by-per-entry-x-orno",
+      createTarGzBuffer([
+        { name: "pax_global_header", typeflag: "g", data: createPaxPayload({ path: "other" }) },
+        {
+          name: "decoy",
+          typeflag: "0",
+          data: "real-binary\n",
+          mode: 0o755,
+          paxRecords: { path: "orno" },
+        },
+      ]),
+    ],
+    [
+      "global-pax-superseded-by-later-global-pax",
+      createTarGzBuffer([
+        { name: "pax_global_header", typeflag: "g", data: createPaxPayload({ path: "other" }) },
+        { name: "decoy1", typeflag: "0", data: "ignored\n" },
+        { name: "pax_global_header", typeflag: "g", data: createPaxPayload({ path: "./orno" }) },
+        { name: "decoy2", typeflag: "0", data: "real-binary\n", mode: 0o755 },
+      ]),
+    ],
+    [
+      "global-pax-non-path-record-preserves-ustar",
+      createTarGzBuffer([
+        { name: "pax_global_header", typeflag: "g", data: createPaxPayload({ comment: "build" }) },
+        { name: "orno", typeflag: "0", data: "real-binary\n", mode: 0o755 },
+      ]),
+    ],
+  ];
+
+  for (const [caseName, bytes] of validArchives) {
+    const filePath = join(dir, `valid-${caseName}.tar.gz`);
+    writeFileSync(filePath, bytes);
+    assert.doesNotThrow(
+      () => mod.verifyTarGzRegularMember(filePath, "orno", label),
+      `expected valid global PAX archive ${caseName} to pass`,
+    );
+  }
+
+  const invalidArchives = [
+    [
+      "global-pax-symlink-member",
+      /symlink|non-regular|regular|not a regular/i,
+      createTarGzBuffer([
+        { name: "pax_global_header", typeflag: "g", data: createPaxPayload({ path: "orno" }) },
+        { name: "decoy", typeflag: "2", linkname: "target", data: Buffer.alloc(0) },
+      ]),
+    ],
+    [
+      "global-pax-hardlink-member",
+      /hardlink|hard link|link|non-regular|regular|not a regular/i,
+      createTarGzBuffer([
+        { name: "pax_global_header", typeflag: "g", data: createPaxPayload({ path: "orno" }) },
+        { name: "decoy", typeflag: "1", linkname: "target", data: Buffer.alloc(0) },
+      ]),
+    ],
+    [
+      "global-pax-directory-member",
+      /directory|non-regular|regular|not a regular/i,
+      createTarGzBuffer([
+        { name: "pax_global_header", typeflag: "g", data: createPaxPayload({ path: "orno" }) },
+        { name: "decoy", typeflag: "5", data: Buffer.alloc(0) },
+      ]),
+    ],
+    [
+      "global-pax-zero-byte-member",
+      /empty|zero|size|0-byte|0 byte/i,
+      createTarGzBuffer([
+        { name: "pax_global_header", typeflag: "g", data: createPaxPayload({ path: "orno" }) },
+        { name: "decoy", typeflag: "0", data: Buffer.alloc(0) },
+      ]),
+    ],
+    [
+      "global-pax-duplicate-regular-members",
+      /duplicate|multiple/i,
+      createTarGzBuffer([
+        { name: "pax_global_header", typeflag: "g", data: createPaxPayload({ path: "orno" }) },
+        { name: "decoy1", typeflag: "0", data: "first\n" },
+        { name: "decoy2", typeflag: "0", data: "second\n" },
+      ]),
+    ],
+    [
+      "global-pax-nested-path-alone",
+      /nested|directory|regular|conflict|missing|not found|invalid/i,
+      createTarGzBuffer([
+        { name: "pax_global_header", typeflag: "g", data: createPaxPayload({ path: "orno/sub" }) },
+        { name: "decoy", typeflag: "0", data: "nested\n" },
+      ]),
+    ],
+    [
+      "global-pax-nested-path-alongside-orno",
+      /duplicate|nested|directory|regular|conflict|invalid/i,
+      createTarGzBuffer([
+        { name: "orno", typeflag: "0", data: "real\n", mode: 0o755 },
+        { name: "pax_global_header", typeflag: "g", data: createPaxPayload({ path: "orno/sub" }) },
+        { name: "decoy", typeflag: "0", data: "nested\n" },
+      ]),
+    ],
+  ];
+
+  for (const [caseName, pattern, bytes] of invalidArchives) {
+    const filePath = join(dir, `invalid-${caseName}.tar.gz`);
+    writeFileSync(filePath, bytes);
+    assert.throws(
+      () => mod.verifyTarGzRegularMember(filePath, "orno", label),
+      (error) => {
+        assert.ok(error instanceof Error, `${caseName}: expected Error`);
+        assert.equal(
+          error instanceof TypeError || error instanceof ReferenceError || error instanceof SyntaxError,
+          false,
+          `${caseName}: unexpected ${error?.constructor?.name}: ${error?.message}`,
+        );
+        assert.match(
+          error.message,
+          pattern,
+          `${caseName}: expected diagnostic matching ${pattern}, got: ${error.message}`,
+        );
+        return true;
+      },
+      `expected invalid global PAX archive ${caseName} to be rejected`,
     );
   }
 });
@@ -7420,7 +7790,7 @@ test(
 );
 
 test(
-  "packageBinaries builds npm pack env from explicit allowlist, strips secrets and non-cache npm_config_*, preserves case-insensitive npm_config_cache, and isolates empty .npmrc files",
+  "packageBinaries builds npm pack env from explicit allowlist, preserves toolchain/linker vars, strips secrets and non-cache npm_config_*, preserves case-insensitive npm_config_cache, isolates empty .npmrc files, and forwards npm pack stdout",
   { skip: POSIX_SKIP },
   (t) => {
     const version = readRepoVersion();
@@ -7462,6 +7832,18 @@ test(
       const fakeUserProfile = join(dir, "allow-userprofile");
       const fakeAppData = join(dir, "allow-appdata");
       const fakeLocalAppData = join(dir, "allow-localappdata");
+      const fakeVoltaHome = join(dir, "allow-volta-home");
+      const fakeCorepackHome = join(dir, "allow-corepack-home");
+      const fakeNvmDir = join(dir, "allow-nvm-dir");
+      const fakeNvmBin = join(dir, "allow-nvm-bin");
+      const fakeFnmDir = join(dir, "allow-fnm-dir");
+      const fakeFnmMultishellPath = join(dir, "allow-fnm-multishell");
+      const fakeAsdfDir = join(dir, "allow-asdf-dir");
+      const fakeAsdfDataDir = join(dir, "allow-asdf-data-dir");
+      const fakeMiseDataDir = join(dir, "allow-mise-data-dir");
+      const fakeNPrefix = join(dir, "allow-n-prefix");
+      const fakeLdLibraryPath = join(dir, "allow-ld-library-path");
+      const fakeDyldLibraryPath = join(dir, "allow-dyld-library-path");
       for (const dirPath of [
         customTmpDir,
         customTemp,
@@ -7469,6 +7851,18 @@ test(
         fakeUserProfile,
         fakeAppData,
         fakeLocalAppData,
+        fakeVoltaHome,
+        fakeCorepackHome,
+        fakeNvmDir,
+        fakeNvmBin,
+        fakeFnmDir,
+        fakeFnmMultishellPath,
+        fakeAsdfDir,
+        fakeAsdfDataDir,
+        fakeMiseDataDir,
+        fakeNPrefix,
+        fakeLdLibraryPath,
+        fakeDyldLibraryPath,
       ]) {
         mkdirSync(dirPath, { recursive: true });
       }
@@ -7511,6 +7905,18 @@ test(
         TMPDIR: customTmpDir,
         TEMP: customTemp,
         TMP: customTmp,
+        VOLTA_HOME: fakeVoltaHome,
+        COREPACK_HOME: fakeCorepackHome,
+        NVM_DIR: fakeNvmDir,
+        NVM_BIN: fakeNvmBin,
+        FNM_DIR: fakeFnmDir,
+        FNM_MULTISHELL_PATH: fakeFnmMultishellPath,
+        ASDF_DIR: fakeAsdfDir,
+        ASDF_DATA_DIR: fakeAsdfDataDir,
+        MISE_DATA_DIR: fakeMiseDataDir,
+        N_PREFIX: fakeNPrefix,
+        LD_LIBRARY_PATH: fakeLdLibraryPath,
+        DYLD_LIBRARY_PATH: fakeDyldLibraryPath,
       };
       const expectCachePreserved = cacheMode === "custom";
       const allowedNpmPackKeys = new Set([
@@ -7534,12 +7940,16 @@ test(
         "node_auth_token",
         "orno_pack_stage_dir",
       ]);
+      const allowlistedKeysLower = new Set(
+        Object.keys(allowlistedOsValues).map((key) => key.toLowerCase()),
+      );
 
       const cleanedEnv = Object.fromEntries(
         Object.entries(process.env).filter(
           ([key]) =>
             !key.toLowerCase().startsWith("npm_config_") &&
             !secretKeysLower.has(key.toLowerCase()) &&
+            !allowlistedKeysLower.has(key.toLowerCase()) &&
             key.toLowerCase() !== "unrelated_parent_var",
         ),
       );
@@ -7579,6 +7989,12 @@ test(
         0,
         `expected packaging (${label}) to succeed:\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
       );
+      for (const tgzName of expectedTgzNames) {
+        assert.ok(
+          result.stdout.includes(tgzName),
+          `${label}: expected CLI stdout to include emitted tarball name ${tgzName}, got:\n${result.stdout}`,
+        );
+      }
 
       const calls = readFileSync(logFile, "utf8")
         .split(/\r?\n/)
@@ -7754,10 +8170,10 @@ test("publishPackedTarballs removes newly committed EXDEV destination when backu
           code: "EXDEV",
         });
       }
-      if (from === dest0 && basename(to).startsWith(".orno-backup-")) {
+      if (from === dest0 && BACKUP_TEMP_NAME_RE.test(basename(to))) {
         retainedBackupPath0 = to;
       }
-      if (dirname(from) === outputDir && basename(from).startsWith(".orno-stage-") && to === dest1) {
+      if (dirname(from) === outputDir && STAGE_TEMP_NAME_RE.test(basename(from)) && to === dest1) {
         throw commitError;
       }
       if (retainedBackupPath0 && from === retainedBackupPath0 && to === dest0) {
@@ -7790,6 +8206,7 @@ test("publishPackedTarballs removes newly committed EXDEV destination when backu
   );
 
   assert.ok(retainedBackupPath0);
+  assert.match(basename(retainedBackupPath0), BACKUP_TEMP_NAME_RE);
   assert.equal(existsSync(retainedBackupPath0), true, "preserved backup must remain on disk");
   assert.ok(
     readFileSync(retainedBackupPath0).equals(prior0),
@@ -7804,11 +8221,11 @@ test("publishPackedTarballs removes newly committed EXDEV destination when backu
   assert.ok(readFileSync(dest2).equals(prior2), "target 3 must remain untouched");
   assert.ok(readFileSync(join(outputDir, "unrelated.txt")).equals(unrelatedBytes));
   assert.deepEqual(
-    readdirSync(outputDir).filter((name) => name.startsWith(".orno-stage-")),
+    readdirSync(outputDir).filter((name) => STAGE_TEMP_NAME_RE.test(name)),
     [],
   );
   assert.deepEqual(
-    readdirSync(outputDir).filter((name) => name.startsWith(".orno-backup-")),
+    readdirSync(outputDir).filter((name) => name.startsWith(".orno-")),
     [basename(retainedBackupPath0)],
   );
   for (let i = 0; i < expectedNames.length; i++) {
@@ -7869,10 +8286,10 @@ test("publishPackedTarballs reports both retained backup and unremoved EXDEV des
           code: "EXDEV",
         });
       }
-      if (from === dest0 && basename(to).startsWith(".orno-backup-")) {
+      if (from === dest0 && BACKUP_TEMP_NAME_RE.test(basename(to))) {
         retainedBackupPath0 = to;
       }
-      if (dirname(from) === outputDir && basename(from).startsWith(".orno-stage-") && to === dest1) {
+      if (dirname(from) === outputDir && STAGE_TEMP_NAME_RE.test(basename(from)) && to === dest1) {
         throw commitError;
       }
       if (retainedBackupPath0 && from === retainedBackupPath0 && to === dest0) {
@@ -7919,6 +8336,7 @@ test("publishPackedTarballs reports both retained backup and unremoved EXDEV des
   );
 
   assert.ok(retainedBackupPath0);
+  assert.match(basename(retainedBackupPath0), BACKUP_TEMP_NAME_RE);
   assert.equal(existsSync(retainedBackupPath0), true, "preserved backup must remain untouched");
   assert.ok(readFileSync(retainedBackupPath0).equals(prior0));
   assert.equal(existsSync(dest0), true, "unremoved destination remains when rmSync fails");
@@ -7927,11 +8345,11 @@ test("publishPackedTarballs reports both retained backup and unremoved EXDEV des
   assert.ok(readFileSync(dest2).equals(prior2));
   assert.ok(readFileSync(join(outputDir, "unrelated.txt")).equals(unrelatedBytes));
   assert.deepEqual(
-    readdirSync(outputDir).filter((name) => name.startsWith(".orno-stage-")),
+    readdirSync(outputDir).filter((name) => STAGE_TEMP_NAME_RE.test(name)),
     [],
   );
   assert.deepEqual(
-    readdirSync(outputDir).filter((name) => name.startsWith(".orno-backup-")),
+    readdirSync(outputDir).filter((name) => name.startsWith(".orno-")),
     [basename(retainedBackupPath0)],
   );
   for (let i = 0; i < expectedNames.length; i++) {
@@ -7981,8 +8399,13 @@ test("publishPackedTarballs reports EXDEV packDir source cleanup errors by defau
     assert.deepEqual(listTgzFiles(outputDir), [...expectedNames].sort());
     assert.ok(readFileSync(join(outputDir, "unrelated.txt")).equals(unrelatedBytes));
     assert.deepEqual(
-      readdirSync(outputDir).filter((name) => name.startsWith(".orno-stage-")),
+      readdirSync(outputDir).filter((name) => STAGE_TEMP_NAME_RE.test(name)),
       [],
+    );
+    assert.equal(
+      existsSync(join(outputDir, ".orno-publish.lock")),
+      false,
+      "publish lock must be removed after commit",
     );
   }
 
@@ -8038,7 +8461,7 @@ test("publishPackedTarballs reports EXDEV packDir source cleanup errors by defau
 
     assertCommittedOutputs(caseA.outputDir, caseA.newPayloads, caseA.unrelatedBytes);
     assert.deepEqual(
-      readdirSync(caseA.outputDir).filter((name) => name.startsWith(".orno-backup-")),
+      readdirSync(caseA.outputDir).filter((name) => name.startsWith(".orno-")),
       [],
     );
     assert.deepEqual(
@@ -8082,9 +8505,9 @@ test("publishPackedTarballs reports EXDEV packDir source cleanup errors by defau
 
     assertCommittedOutputs(caseB.outputDir, caseB.newPayloads, caseB.unrelatedBytes);
     assert.deepEqual(
-      readdirSync(caseB.outputDir).filter((name) => name.startsWith(".orno-backup-")),
+      readdirSync(caseB.outputDir).filter((name) => name.startsWith(".orno-")),
       [],
-      "all outputDir backups must be removed when only packDir source cleanup fails",
+      "all outputDir backups and lock directory must be removed when only packDir source cleanup fails",
     );
     assert.deepEqual(
       readdirSync(caseB.packDir).sort(),
@@ -8127,11 +8550,18 @@ test("publishPackedTarballs reports EXDEV packDir source cleanup errors by defau
       new Error("EIO: simulated outputDir backup unlink failure 0"),
       { code: "EIO" },
     );
+    let backupPath0 = null;
     let failedBackupPath = null;
     const sourceWarnings = [];
 
     const fsOps = {
       renameSync(from, to) {
+        if (
+          from === join(caseC.outputDir, expectedNames[0]) &&
+          BACKUP_TEMP_NAME_RE.test(basename(to))
+        ) {
+          backupPath0 = to;
+        }
         if (dirname(from) === caseC.packDir) {
           throw Object.assign(new Error("EXDEV: cross-device link not permitted"), {
             code: "EXDEV",
@@ -8143,11 +8573,7 @@ test("publishPackedTarballs reports EXDEV packDir source cleanup errors by defau
         if (targetPath === srcPath1) {
           throw srcError1;
         }
-        if (
-          dirname(targetPath) === caseC.outputDir &&
-          basename(targetPath).startsWith(".orno-backup-") &&
-          basename(targetPath).includes(expectedNames[0])
-        ) {
+        if (backupPath0 && targetPath === backupPath0) {
           failedBackupPath = targetPath;
           throw backupError0;
         }
@@ -8190,7 +8616,7 @@ test("publishPackedTarballs reports EXDEV packDir source cleanup errors by defau
 
     assertCommittedOutputs(caseC.outputDir, caseC.newPayloads, caseC.unrelatedBytes);
     assert.deepEqual(
-      readdirSync(caseC.outputDir).filter((name) => name.startsWith(".orno-backup-")),
+      readdirSync(caseC.outputDir).filter((name) => name.startsWith(".orno-")),
       [basename(failedBackupPath)],
     );
     assert.deepEqual(readdirSync(caseC.packDir), [expectedNames[1]]);
@@ -8206,6 +8632,226 @@ test("publishPackedTarballs reports EXDEV packDir source cleanup errors by defau
     );
     assert.equal(sourceWarnings[0].error, srcError1);
     assert.equal(sourceWarnings[0].error.code, "EIO");
+  }
+});
+
+test("publishPackedTarballs publishes and overwrites 240-byte tarball filenames using short temp and backup basenames", async (t) => {
+  const mod = await import("./package-binaries.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "orno-npm-pub-long-name-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const packDir = join(dir, "packed");
+  const outputDir = join(dir, "output");
+  mkdirSync(packDir, { recursive: true });
+  mkdirSync(outputDir, { recursive: true });
+
+  const longName0 = `${"a".repeat(236)}.tgz`;
+  const longName1 = `${"b".repeat(236)}.tgz`;
+  assert.equal(Buffer.byteLength(longName0, "utf8"), 240);
+  assert.equal(Buffer.byteLength(longName1, "utf8"), 240);
+  const expectedNames = [longName0, longName1];
+
+  const initialPayloads = [Buffer.from("long-initial-0"), Buffer.from("long-initial-1")];
+  for (let i = 0; i < expectedNames.length; i++) {
+    writeFileSync(join(packDir, expectedNames[i]), initialPayloads[i]);
+  }
+
+  const initialStageNames = [];
+  const initialBackupNames = [];
+  await mod.publishPackedTarballs(packDir, outputDir, expectedNames, {
+    renameSync(from, to) {
+      if (dirname(to) === outputDir && STAGE_TEMP_NAME_RE.test(basename(to))) {
+        initialStageNames.push(basename(to));
+      }
+      if (dirname(to) === outputDir && BACKUP_TEMP_NAME_RE.test(basename(to))) {
+        initialBackupNames.push(basename(to));
+      }
+      return renameSync(from, to);
+    },
+  });
+
+  assert.equal(initialStageNames.length, expectedNames.length);
+  assert.deepEqual(initialBackupNames, []);
+  for (const name of initialStageNames) {
+    assert.match(name, STAGE_TEMP_NAME_RE);
+    assert.ok(Buffer.byteLength(name, "utf8") < 64, `expected short stage name < 64 bytes: ${name}`);
+    assert.equal(name.includes("a".repeat(32)), false);
+    assert.equal(name.includes("b".repeat(32)), false);
+  }
+  for (let i = 0; i < expectedNames.length; i++) {
+    assert.ok(readFileSync(join(outputDir, expectedNames[i])).equals(initialPayloads[i]));
+  }
+  assert.deepEqual(readdirSync(packDir), []);
+  assert.deepEqual(readdirSync(outputDir).sort(), [...expectedNames].sort());
+
+  const updatedPayloads = [Buffer.from("long-updated-0"), Buffer.from("long-updated-1")];
+  for (let i = 0; i < expectedNames.length; i++) {
+    writeFileSync(join(packDir, expectedNames[i]), updatedPayloads[i]);
+  }
+
+  const overwriteOpenStageNames = [];
+  const overwriteBackupNames = [];
+  await mod.publishPackedTarballs(packDir, outputDir, expectedNames, {
+    renameSync(from, to) {
+      if (dirname(from) === packDir) {
+        throw Object.assign(new Error("EXDEV: cross-device link not permitted"), {
+          code: "EXDEV",
+        });
+      }
+      if (dirname(to) === outputDir && BACKUP_TEMP_NAME_RE.test(basename(to))) {
+        overwriteBackupNames.push(basename(to));
+      }
+      return renameSync(from, to);
+    },
+    openSync(filePath, ...rest) {
+      if (dirname(filePath) === outputDir && STAGE_TEMP_NAME_RE.test(basename(filePath))) {
+        overwriteOpenStageNames.push(basename(filePath));
+      }
+      return openSync(filePath, ...rest);
+    },
+  });
+
+  assert.equal(overwriteOpenStageNames.length, expectedNames.length);
+  assert.equal(overwriteBackupNames.length, expectedNames.length);
+  for (const name of overwriteOpenStageNames) {
+    assert.match(name, STAGE_TEMP_NAME_RE);
+    assert.ok(Buffer.byteLength(name, "utf8") < 64, `expected short stage name < 64 bytes: ${name}`);
+    assert.equal(name.includes("a".repeat(32)), false);
+    assert.equal(name.includes("b".repeat(32)), false);
+  }
+  for (const name of overwriteBackupNames) {
+    assert.match(name, BACKUP_TEMP_NAME_RE);
+    assert.ok(Buffer.byteLength(name, "utf8") < 64, `expected short backup name < 64 bytes: ${name}`);
+    assert.equal(name.includes("a".repeat(32)), false);
+    assert.equal(name.includes("b".repeat(32)), false);
+  }
+  for (let i = 0; i < expectedNames.length; i++) {
+    assert.ok(readFileSync(join(outputDir, expectedNames[i])).equals(updatedPayloads[i]));
+  }
+  assert.deepEqual(readdirSync(packDir), []);
+  assert.deepEqual(readdirSync(outputDir).sort(), [...expectedNames].sort());
+});
+
+test("publishPackedTarballs enforces exclusive .orno-publish.lock directory and cleans up lock on success and rollback", async (t) => {
+  const mod = await import("./package-binaries.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "orno-npm-pub-lock-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const expectedNames = [
+    "doctormozg-orno-linux-x64-1.0.0.tgz",
+    "doctormozg-orno-linux-arm64-1.0.0.tgz",
+  ];
+
+  // Pre-existing .orno-publish.lock rejects without mutating files or deleting existing lock.
+  {
+    const packDir = join(dir, "locked-pack");
+    const outputDir = join(dir, "locked-out");
+    mkdirSync(packDir, { recursive: true });
+    mkdirSync(outputDir, { recursive: true });
+
+    const newPayloads = [Buffer.from("locked-new-0"), Buffer.from("locked-new-1")];
+    const prior0 = Buffer.from("locked-prior-0");
+    const unrelatedBytes = Buffer.from("keep-unrelated");
+    writeFileSync(join(packDir, expectedNames[0]), newPayloads[0]);
+    writeFileSync(join(packDir, expectedNames[1]), newPayloads[1]);
+    writeFileSync(join(outputDir, expectedNames[0]), prior0);
+    writeFileSync(join(outputDir, "unrelated.txt"), unrelatedBytes);
+
+    const lockDir = join(outputDir, ".orno-publish.lock");
+    mkdirSync(lockDir);
+    writeFileSync(join(lockDir, "holder.txt"), "external-holder");
+
+    await assert.rejects(
+      async () => await mod.publishPackedTarballs(packDir, outputDir, expectedNames),
+      (error) => {
+        assert.ok(error instanceof Error);
+        assert.match(
+          error.message,
+          /lock|concurrent|already in progress|EEXIST/i,
+          `expected concurrent publication lock error, got: ${error.message}`,
+        );
+        return true;
+      },
+    );
+
+    assert.ok(readFileSync(join(outputDir, expectedNames[0])).equals(prior0));
+    assert.equal(existsSync(join(outputDir, expectedNames[1])), false);
+    assert.ok(readFileSync(join(outputDir, "unrelated.txt")).equals(unrelatedBytes));
+    assert.ok(readFileSync(join(packDir, expectedNames[0])).equals(newPayloads[0]));
+    assert.ok(readFileSync(join(packDir, expectedNames[1])).equals(newPayloads[1]));
+    assert.equal(lstatSync(lockDir).isDirectory(), true, "pre-existing lock directory must remain");
+    assert.equal(readFileSync(join(lockDir, "holder.txt"), "utf8"), "external-holder");
+    assert.deepEqual(
+      readdirSync(outputDir).filter((name) => name.startsWith(".orno-pub-")),
+      [],
+      "zero .orno-pub-* files may be created when lock is held",
+    );
+  }
+
+  // Lock is acquired during commit and removed after both rollback failure and normal success.
+  {
+    const packDir = join(dir, "lifecycle-pack");
+    const outputDir = join(dir, "lifecycle-out");
+    mkdirSync(packDir, { recursive: true });
+    mkdirSync(outputDir, { recursive: true });
+
+    const lockDir = join(outputDir, ".orno-publish.lock");
+    const payloads = [Buffer.from("lifecycle-0"), Buffer.from("lifecycle-1")];
+    const prior0 = Buffer.from("lifecycle-prior-0");
+    writeFileSync(join(packDir, expectedNames[0]), payloads[0]);
+    writeFileSync(join(packDir, expectedNames[1]), payloads[1]);
+    writeFileSync(join(outputDir, expectedNames[0]), prior0);
+
+    let sawLockOnRollbackRun = false;
+    await assert.rejects(
+      async () =>
+        await mod.publishPackedTarballs(packDir, outputDir, expectedNames, {
+          renameSync(from, to) {
+            if (existsSync(lockDir) && lstatSync(lockDir).isDirectory()) {
+              sawLockOnRollbackRun = true;
+            }
+            if (
+              dirname(from) === outputDir &&
+              STAGE_TEMP_NAME_RE.test(basename(from)) &&
+              to === join(outputDir, expectedNames[1])
+            ) {
+              throw Object.assign(new Error("EIO: simulated commit failure under lock"), {
+                code: "EIO",
+              });
+            }
+            return renameSync(from, to);
+          },
+        }),
+      (error) => error instanceof Error && error.code === "EIO",
+    );
+
+    assert.equal(sawLockOnRollbackRun, true, "expected .orno-publish.lock to exist during publish");
+    assert.equal(
+      existsSync(lockDir),
+      false,
+      ".orno-publish.lock must be removed after rollback failure",
+    );
+    assert.ok(readFileSync(join(outputDir, expectedNames[0])).equals(prior0));
+    assert.equal(existsSync(join(outputDir, expectedNames[1])), false);
+    assert.ok(readFileSync(join(packDir, expectedNames[0])).equals(payloads[0]));
+    assert.ok(readFileSync(join(packDir, expectedNames[1])).equals(payloads[1]));
+
+    let sawLockOnSuccessRun = false;
+    await mod.publishPackedTarballs(packDir, outputDir, expectedNames, {
+      renameSync(from, to) {
+        if (existsSync(lockDir) && lstatSync(lockDir).isDirectory()) {
+          sawLockOnSuccessRun = true;
+        }
+        return renameSync(from, to);
+      },
+    });
+
+    assert.equal(sawLockOnSuccessRun, true, "expected .orno-publish.lock to exist during retry");
+    assert.equal(existsSync(lockDir), false, ".orno-publish.lock must be removed after success");
+    assert.ok(readFileSync(join(outputDir, expectedNames[0])).equals(payloads[0]));
+    assert.ok(readFileSync(join(outputDir, expectedNames[1])).equals(payloads[1]));
+    assert.deepEqual(readdirSync(packDir), []);
+    assert.deepEqual(readdirSync(outputDir).sort(), [...expectedNames].sort());
   }
 });
 

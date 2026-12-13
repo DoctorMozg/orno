@@ -63,6 +63,18 @@ const NPM_PACK_ENV_ALLOWLIST = [
   "TMPDIR",
   "TEMP",
   "TMP",
+  "VOLTA_HOME",
+  "COREPACK_HOME",
+  "NVM_DIR",
+  "NVM_BIN",
+  "FNM_DIR",
+  "FNM_MULTISHELL_PATH",
+  "ASDF_DIR",
+  "ASDF_DATA_DIR",
+  "MISE_DATA_DIR",
+  "N_PREFIX",
+  "LD_LIBRARY_PATH",
+  "DYLD_LIBRARY_PATH",
 ];
 const HOST_WIN32_ENV_ALLOWLIST = ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"];
 
@@ -484,42 +496,53 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
     return value;
   }
 
-  function isWorkspaceConflictArrayHeader(segments) {
-    return (
-      segments[0] === "workspace" &&
-      (segments.length === 1 || segments[1] === "package")
-    );
+  function createTableNode(origin, scopeId) {
+    return {
+      kind: "table",
+      origin,
+      closed: origin === "inline",
+      scopeId,
+      children: new Map(),
+    };
   }
 
-  function isTargetVersionSubkeyPath(fullPath) {
-    return (
-      fullPath.length >= 4 &&
-      fullPath[0] === "workspace" &&
-      fullPath[1] === "package" &&
-      fullPath[2] === "version"
-    );
-  }
+  const root = createTableNode("root", 0);
+  let nextScopeId = 1;
+  let currentTable = root;
+  let currentScopeId = 0;
 
-  function getTrackedTableKey(segments) {
-    if (segments.length === 1 && segments[0] === "workspace") {
-      return "workspace";
-    }
-    if (segments.length === 2 && segments[0] === "workspace" && segments[1] === "package") {
-      return "workspace.package";
-    }
-    return null;
-  }
-
-  function isTargetVersionKey(tableSegments, keySegments) {
-    if (tableSegments === null || tableSegments.length + keySegments.length !== 3) {
+  function isWorkspacePackageTable(node) {
+    const workspaceNode = root.children.get("workspace");
+    if (!workspaceNode || workspaceNode.kind !== "table") {
       return false;
     }
-    const fullPath = [...tableSegments, ...keySegments];
-    return (
-      fullPath[0] === "workspace" &&
-      fullPath[1] === "package" &&
-      fullPath[2] === "version"
-    );
+    return workspaceNode.children.get("package") === node;
+  }
+
+  function walkHeaderParent(segments, headerLabel) {
+    let node = root;
+    for (let i = 0; i < segments.length - 1; i++) {
+      const seg = segments[i];
+      let child = node.children.get(seg);
+      if (!child) {
+        child = createTableNode("implicit", currentScopeId);
+        node.children.set(seg, child);
+      } else if (child.kind === "table") {
+        if (child.closed) {
+          throw new Error(
+            `Duplicate or reopened closed inline [${segments.slice(0, i + 1).join(".")}] table with ${headerLabel} in Cargo.toml`,
+          );
+        }
+      } else if (child.kind === "array") {
+        child = child.items[child.items.length - 1];
+      } else {
+        throw new Error(
+          `${headerLabel} conflicts with existing scalar at "${segments.slice(0, i + 1).join(".")}" in Cargo.toml`,
+        );
+      }
+      node = child;
+    }
+    return node;
   }
 
   function skipInlineTableTrivia() {
@@ -537,7 +560,7 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
     }
   }
 
-  function parseInlineTable(tableSegments) {
+  function parseInlineTable(inlineNode, inlineScopeId) {
     pos += 1;
     skipInlineTableTrivia();
     if (pos < text.length && text[pos] === "}") {
@@ -546,7 +569,7 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
     }
 
     while (pos < text.length) {
-      handleKeyValueAssignment(tableSegments, true);
+      handleKeyValueAssignment(inlineNode, inlineScopeId, true);
       skipInlineTableTrivia();
       if (pos >= text.length) {
         break;
@@ -571,53 +594,7 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
     throw new Error("Unclosed inline table in Cargo.toml");
   }
 
-  function recordDottedWorkspaceUsage(tableSegments, keySegments, inInlineTable) {
-    if (tableSegments === null) {
-      return;
-    }
-    if (tableSegments.length === 0 && keySegments[0] === "workspace" && keySegments.length >= 2) {
-      if (!inInlineTable && inlineDefinedTables.has("workspace")) {
-        throw new Error(
-          "Duplicate or reopened inline-defined [workspace] table via dotted key in Cargo.toml",
-        );
-      }
-      dottedDefinedTables.add("workspace");
-      if (keySegments.length >= 3 && keySegments[1] === "package") {
-        if (inlineDefinedTables.has("workspace.package")) {
-          throw new Error(
-            "Duplicate or reopened inline-defined [workspace.package] table via dotted key in Cargo.toml",
-          );
-        }
-        if (openedHeaderTables.has("workspace.package")) {
-          throw new Error(
-            "Duplicate or reopened [workspace.package] table via dotted key in Cargo.toml",
-          );
-        }
-        dottedDefinedTables.add("workspace.package");
-      }
-      return;
-    }
-    if (
-      tableSegments.length === 1 &&
-      tableSegments[0] === "workspace" &&
-      keySegments[0] === "package" &&
-      keySegments.length >= 2
-    ) {
-      if (inlineDefinedTables.has("workspace.package")) {
-        throw new Error(
-          "Duplicate or reopened inline-defined [workspace.package] table via dotted key in Cargo.toml",
-        );
-      }
-      if (openedHeaderTables.has("workspace.package")) {
-        throw new Error(
-          "Duplicate or reopened [workspace.package] table via dotted key in Cargo.toml",
-        );
-      }
-      dottedDefinedTables.add("workspace.package");
-    }
-  }
-
-  function handleKeyValueAssignment(tableSegments, inInlineTable) {
+  function handleKeyValueAssignment(targetTable, targetScopeId, inInlineTable) {
     const keySegments = parseDottedKey();
     skipHorizontalWhitespace();
     if (text[pos] !== "=") {
@@ -626,12 +603,50 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
     pos += 1;
     skipHorizontalWhitespace();
 
-    recordDottedWorkspaceUsage(tableSegments, keySegments, inInlineTable);
-
-    if (isTargetVersionKey(tableSegments, keySegments)) {
-      if (foundVersion !== null) {
-        throw new Error("Duplicate version entry in Cargo.toml [workspace.package]");
+    let parent = targetTable;
+    for (let i = 0; i < keySegments.length - 1; i++) {
+      const seg = keySegments[i];
+      let child = parent.children.get(seg);
+      if (!child) {
+        child = createTableNode("dotted", targetScopeId);
+        parent.children.set(seg, child);
+      } else if (child.kind === "table") {
+        // Dotted keys may extend only unclosed dotted subtables created in the same scope.
+        if (child.origin !== "dotted" || child.closed || child.scopeId !== targetScopeId) {
+          throw new Error(
+            `Duplicate or reopened [${keySegments.slice(0, i + 1).join(".")}] table via dotted key in Cargo.toml`,
+          );
+        }
+      } else {
+        throw new Error(
+          `Dotted key "${keySegments.slice(0, i + 1).join(".")}" conflicts with existing ${child.kind} in Cargo.toml`,
+        );
       }
+      parent = child;
+    }
+
+    const leafKey = keySegments[keySegments.length - 1];
+    if (parent.children.has(leafKey)) {
+      const existing = parent.children.get(leafKey);
+      throw new Error(
+        `Duplicate or conflicting key "${leafKey}" (already defined as ${existing.kind}) in Cargo.toml`,
+      );
+    }
+
+    if (text[pos] === "{") {
+      if (isWorkspacePackageTable(parent) && leafKey === "version") {
+        throw new Error(
+          "Invalid version value in Cargo.toml [workspace.package]: version must be a TOML string",
+        );
+      }
+      const inlineScopeId = nextScopeId++;
+      const inlineNode = createTableNode("inline", inlineScopeId);
+      parent.children.set(leafKey, inlineNode);
+      parseInlineTable(inlineNode, inlineScopeId);
+      return;
+    }
+
+    if (isWorkspacePackageTable(parent) && leafKey === "version") {
       let value;
       try {
         value = readVersionStringValue();
@@ -643,70 +658,13 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
           cause: error,
         });
       }
-      foundVersion = value;
+      parent.children.set(leafKey, { kind: "scalar", value });
       return;
     }
 
-    if (tableSegments !== null) {
-      const fullPath = [...tableSegments, ...keySegments];
-      if (isTargetVersionSubkeyPath(fullPath)) {
-        throw new Error(
-          "Invalid Cargo.toml [workspace.package].version: dotted subkey collides with version string",
-        );
-      }
-      const inlineKey = getTrackedTableKey(fullPath);
-      if (text[pos] === "{" && inlineKey !== null) {
-        if (inlineKey === "workspace") {
-          if (
-            openedHeaderTables.has("workspace") ||
-            openedHeaderTables.has("workspace.package") ||
-            inlineDefinedTables.has("workspace") ||
-            dottedDefinedTables.has("workspace") ||
-            dottedDefinedTables.has("workspace.package") ||
-            implicitSuperTables.has("workspace")
-          ) {
-            throw new Error("Duplicate or reopened [workspace] table definition in Cargo.toml");
-          }
-          inlineDefinedTables.add("workspace");
-          parseInlineTable(fullPath);
-          return;
-        }
-        if (
-          (!inInlineTable && inlineDefinedTables.has("workspace")) ||
-          openedHeaderTables.has("workspace.package") ||
-          inlineDefinedTables.has("workspace.package") ||
-          dottedDefinedTables.has("workspace.package") ||
-          implicitSuperTables.has("workspace.package")
-        ) {
-          throw new Error(
-            "Duplicate or reopened [workspace.package] table definition in Cargo.toml",
-          );
-        }
-        inlineDefinedTables.add("workspace.package");
-        parseInlineTable(fullPath);
-        return;
-      }
-      if (inlineKey !== null) {
-        if (implicitSuperTables.has(inlineKey)) {
-          throw new Error(
-            `Cannot redefine implicit [${inlineKey}] super-table in Cargo.toml`,
-          );
-        }
-        inlineDefinedTables.add(inlineKey);
-      }
-    }
-
     skipTomlValue(inInlineTable);
+    parent.children.set(leafKey, { kind: "scalar", value: null });
   }
-
-  // `null` indicates we are inside an array-of-tables element rather than a
-  // root-anchored table hierarchy.
-  let currentTable = [];
-  let foundVersion = null;
-  const openedHeaderTables = new Set();
-  const inlineDefinedTables = new Set();
-  const dottedDefinedTables = new Set();
-  const implicitSuperTables = new Set();
 
   while (pos < text.length) {
     skipHorizontalWhitespace();
@@ -738,20 +696,21 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
       }
       pos += 2;
       consumeEndOfStatement();
-      if (isWorkspaceConflictArrayHeader(segments)) {
-        throw new Error(
-          `[[${segments.join(".")}]] array-of-tables conflicts with [workspace.package]`,
-        );
+      const headerLabel = `[[${segments.join(".")}]]`;
+      const parent = walkHeaderParent(segments, headerLabel);
+      const leafKey = segments[segments.length - 1];
+      const headerScopeId = nextScopeId++;
+      const elementNode = createTableNode("header", headerScopeId);
+      const leaf = parent.children.get(leafKey);
+      if (!leaf) {
+        parent.children.set(leafKey, { kind: "array", items: [elementNode] });
+      } else if (leaf.kind === "array") {
+        leaf.items.push(elementNode);
+      } else {
+        throw new Error(`${headerLabel} array-of-tables conflicts with existing ${leaf.kind} in Cargo.toml`);
       }
-      if (segments[0] === "workspace" && segments.length >= 2) {
-        if (inlineDefinedTables.has("workspace")) {
-          throw new Error(
-            `Cannot reopen inline-defined [workspace] table with [[${segments.join(".")}]] in Cargo.toml`,
-          );
-        }
-        implicitSuperTables.add("workspace");
-      }
-      currentTable = null;
+      currentTable = elementNode;
+      currentScopeId = headerScopeId;
       continue;
     }
 
@@ -765,60 +724,73 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
       }
       pos += 1;
       consumeEndOfStatement();
-      const tableKey = getTrackedTableKey(segments);
-      if (tableKey === "workspace") {
-        if (openedHeaderTables.has("workspace")) {
-          throw new Error("Duplicate [workspace] table header in Cargo.toml");
-        }
-        if (inlineDefinedTables.has("workspace") || dottedDefinedTables.has("workspace")) {
-          throw new Error("Duplicate or reopened [workspace] table header in Cargo.toml");
-        }
-        openedHeaderTables.add("workspace");
-      } else if (tableKey === "workspace.package") {
-        if (openedHeaderTables.has("workspace.package")) {
-          throw new Error("Duplicate [workspace.package] table header in Cargo.toml");
-        }
-        if (
-          inlineDefinedTables.has("workspace") ||
-          inlineDefinedTables.has("workspace.package") ||
-          dottedDefinedTables.has("workspace.package")
-        ) {
-          throw new Error("Duplicate or reopened [workspace.package] table header in Cargo.toml");
-        }
-        openedHeaderTables.add("workspace.package");
-      } else if (segments[0] === "workspace" && segments.length >= 2) {
-        if (inlineDefinedTables.has("workspace")) {
-          throw new Error(
-            `Cannot reopen inline-defined [workspace] table with [${segments.join(".")}] in Cargo.toml`,
-          );
-        }
-        implicitSuperTables.add("workspace");
-        if (segments[1] === "package" && segments.length >= 3) {
-          if (segments[2] === "version") {
-            throw new Error(
-              `[${segments.join(".")}] table collides with [workspace.package].version in Cargo.toml`,
-            );
-          }
-          if (inlineDefinedTables.has("workspace.package")) {
-            throw new Error(
-              `Cannot reopen inline-defined [workspace.package] table with [${segments.join(".")}] in Cargo.toml`,
-            );
-          }
-          implicitSuperTables.add("workspace.package");
-        }
+      const headerLabel = `[${segments.join(".")}]`;
+      const parent = walkHeaderParent(segments, headerLabel);
+      const leafKey = segments[segments.length - 1];
+      const headerScopeId = nextScopeId++;
+      let leaf = parent.children.get(leafKey);
+      if (!leaf) {
+        leaf = createTableNode("header", headerScopeId);
+        parent.children.set(leafKey, leaf);
+      } else if (leaf.kind === "table" && leaf.origin === "implicit" && !leaf.closed) {
+        leaf.origin = "header";
+        leaf.scopeId = headerScopeId;
+      } else if (leaf.kind === "table") {
+        throw new Error(`Duplicate or reopened ${headerLabel} table header in Cargo.toml`);
+      } else if (leaf.kind === "array") {
+        throw new Error(
+          `${headerLabel} table conflicts with [[${segments.join(".")}]] array-of-tables in Cargo.toml`,
+        );
+      } else {
+        throw new Error(`${headerLabel} table conflicts with existing scalar in Cargo.toml`);
       }
-      currentTable = segments;
+      currentTable = leaf;
+      currentScopeId = headerScopeId;
       continue;
     }
 
-    handleKeyValueAssignment(currentTable, false);
+    handleKeyValueAssignment(currentTable, currentScopeId, false);
     consumeEndOfStatement();
   }
 
-  if (foundVersion === null) {
+  const workspaceNode = root.children.get("workspace");
+  if (!workspaceNode) {
     throw new Error("Invalid Cargo.toml [workspace.package]: missing version");
   }
-  return foundVersion;
+  if (workspaceNode.kind === "array") {
+    throw new Error("[[workspace]] array-of-tables conflicts with [workspace.package]");
+  }
+  if (workspaceNode.kind !== "table") {
+    throw new Error("Invalid Cargo.toml [workspace]: expected table");
+  }
+  const packageNode = workspaceNode.children.get("package");
+  if (!packageNode) {
+    throw new Error("Invalid Cargo.toml [workspace.package]: missing version");
+  }
+  if (packageNode.kind === "array") {
+    throw new Error("[[workspace.package]] array-of-tables conflicts with [workspace.package]");
+  }
+  if (packageNode.kind !== "table") {
+    throw new Error("Invalid Cargo.toml [workspace.package]: expected table");
+  }
+  const versionNode = packageNode.children.get("version");
+  if (!versionNode) {
+    throw new Error("Invalid Cargo.toml [workspace.package]: missing version");
+  }
+  if (versionNode.kind === "array") {
+    throw new Error(
+      "[[workspace.package.version]] array-of-tables conflicts with [workspace.package].version",
+    );
+  }
+  if (versionNode.kind === "table") {
+    throw new Error("Invalid Cargo.toml [workspace.package].version: expected string, found table");
+  }
+  if (typeof versionNode.value !== "string") {
+    throw new Error(
+      "Invalid version value in Cargo.toml [workspace.package]: version must be a TOML string",
+    );
+  }
+  return versionNode.value;
 }
 
 export function verifyRepoManifests(expectedVersion, repoRoot = DEFAULT_REPO_ROOT) {
@@ -1310,12 +1282,12 @@ export function verifyTarGzRegularMember(archivePath, memberName, archiveLabel) 
   try {
     const stat = fstatSync(fd);
     if (stat.size < 2) {
-      return;
+      throw new Error(`Invalid tar.gz archive ${archiveLabel}: missing or invalid gzip header`);
     }
     const magicBuf = Buffer.allocUnsafe(2);
     readExactAt(fd, magicBuf, 0, `gzip header in ${archiveLabel}`);
     if (magicBuf[0] !== 0x1f || magicBuf[1] !== 0x8b) {
-      return;
+      throw new Error(`Invalid tar.gz archive ${archiveLabel}: missing or invalid gzip header`);
     }
 
     const chunks = [];
@@ -1351,6 +1323,7 @@ export function verifyTarGzRegularMember(archivePath, memberName, archiveLabel) 
   let matchCount = 0;
   let sawEof = false;
   let nextPaxPath = null;
+  let globalPaxPath = null;
   let nextGnuLongName = null;
 
   while (offset < tarBytes.length) {
@@ -1391,6 +1364,10 @@ export function verifyTarGzRegularMember(archivePath, memberName, archiveLabel) 
       continue;
     }
     if (typeflag === 0x67) {
+      const globalPath = parsePaxExtendedHeader(payload, archiveLabel);
+      if (globalPath !== null) {
+        globalPaxPath = globalPath;
+      }
       continue;
     }
     if (typeflag === 0x4c) {
@@ -1411,6 +1388,8 @@ export function verifyTarGzRegularMember(archivePath, memberName, archiveLabel) 
       effectiveName = paxPath;
     } else if (gnuLongName !== null) {
       effectiveName = gnuLongName;
+    } else if (globalPaxPath !== null) {
+      effectiveName = globalPaxPath;
     } else {
       const rawName = readNullTerminatedUtf8(header.subarray(0, 100));
       const ustarMagic = header.subarray(257, 263).toString("latin1");
@@ -1553,8 +1532,9 @@ function buildAllowlistedEnv(
 }
 
 function buildScrubbedHostEnv(sourceEnv = process.env, platform = process.platform) {
-  // Scrub parent secrets such as GH_TOKEN/NPM_TOKEN so executing the extracted
-  // release binary cannot read caller credentials.
+  // Release assets are verified against trusted .sha256 sidecars and run under
+  // the packaging user's OS permissions; scrubbing env, stdin, and cwd prevents
+  // accidental credential inheritance.
   return buildAllowlistedEnv(HOST_ENV_ALLOWLIST, HOST_WIN32_ENV_ALLOWLIST, sourceEnv, platform);
 }
 
@@ -1605,7 +1585,13 @@ function formatStderr(stderr) {
   } else if (Buffer.isBuffer(stderr)) {
     text = stderr.toString("utf8").trim();
   }
-  return text.length > STDERR_LIMIT ? text.slice(0, STDERR_LIMIT) : text;
+  if (text.length <= STDERR_LIMIT) {
+    return text;
+  }
+  const marker = "\n...[truncated]...\n";
+  const headLen = Math.floor((STDERR_LIMIT - marker.length) / 2);
+  const tailLen = STDERR_LIMIT - marker.length - headLen;
+  return `${text.slice(0, headLen)}${marker}${text.slice(text.length - tailLen)}`;
 }
 
 function formatSubprocessOutputSuffix(error) {
@@ -1822,189 +1808,222 @@ export function publishPackedTarballs(packDir, outputDir, expectedNames, fsOps =
 
   mkdir(resolvedOutput, { recursive: true });
 
-  const nonce = `${Date.now().toString(36)}-${randomBytes(6).toString("hex")}`;
-  const staged = [];
-
-  // Stage every tarball onto outputDir's filesystem before touching any live target.
+  const lockDir = join(resolvedOutput, ".orno-publish.lock");
+  let lockAcquired = false;
   try {
-    for (const name of expectedNames) {
-      const srcPath = join(resolvedPack, name);
-      const destPath = join(resolvedOutput, name);
-      const stagedDest = join(resolvedOutput, `.orno-stage-${process.pid}-${nonce}-${name}.tmp`);
-      const backupDest = join(resolvedOutput, `.orno-backup-${process.pid}-${nonce}-${name}.bak`);
-      const entry = { name, srcPath, destPath, stagedDest, backupDest, copiedFromSrc: false };
-      staged.push(entry);
-
-      try {
-        rename(srcPath, stagedDest);
-      } catch (error) {
-        if (error?.code !== "EXDEV") {
-          throw error;
-        }
-        entry.copiedFromSrc = true;
-        copyStagedFileChunked(srcPath, stagedDest, { open, read, write, fsync, close });
-      }
-    }
+    mkdir(lockDir);
+    lockAcquired = true;
   } catch (error) {
-    for (let i = staged.length - 1; i >= 0; i--) {
-      rollbackStagedEntry(staged[i], rename, rm);
+    if (error?.code === "EEXIST") {
+      throw new Error(
+        `Cannot publish tarballs to ${resolvedOutput}: concurrent publication lock already exists at ${lockDir}`,
+        { cause: error },
+      );
     }
     throw error;
   }
 
-  // Commit staged tarballs within outputDir, backing up existing files for rollback.
-  const committed = [];
-  const backedUp = [];
+  let primaryError = null;
   try {
-    for (const entry of staged) {
-      const record = {
-        entry,
-        destPath: entry.destPath,
-        backupRecord: null,
-        placed: false,
-      };
-      committed.push(record);
+    const txId = `${process.pid.toString(36)}-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`;
+    const staged = [];
 
-      let destExists = false;
-      try {
-        const destStat = lstat(entry.destPath);
-        if (!destStat.isFile()) {
-          throw new Error(
-            `Refusing to overwrite non-regular destination (${describeNonRegularFile(destStat)}): ${entry.destPath}`,
-          );
-        }
-        destExists = true;
-      } catch (error) {
-        if (error?.code !== "ENOENT") {
-          throw error;
+    // Stage every tarball onto outputDir's filesystem before touching any live target.
+    try {
+      for (let i = 0; i < expectedNames.length; i++) {
+        const name = expectedNames[i];
+        const srcPath = join(resolvedPack, name);
+        const destPath = join(resolvedOutput, name);
+        // Index-based names keep temp/backup basenames short even for 255-byte tarball names.
+        const stagedDest = join(resolvedOutput, `.orno-pub-${txId}-${i}.tmp`);
+        const backupDest = join(resolvedOutput, `.orno-pub-${txId}-${i}.bak`);
+        const entry = { name, srcPath, destPath, stagedDest, backupDest, copiedFromSrc: false };
+        staged.push(entry);
+
+        try {
+          rename(srcPath, stagedDest);
+        } catch (error) {
+          if (error?.code !== "EXDEV") {
+            throw error;
+          }
+          entry.copiedFromSrc = true;
+          copyStagedFileChunked(srcPath, stagedDest, { open, read, write, fsync, close });
         }
       }
+    } catch (error) {
+      for (let i = staged.length - 1; i >= 0; i--) {
+        rollbackStagedEntry(staged[i], rename, rm);
+      }
+      throw error;
+    }
 
-      if (destExists) {
+    // Commit staged tarballs within outputDir, backing up existing files for rollback.
+    const committed = [];
+    const backedUp = [];
+    try {
+      for (const entry of staged) {
+        const record = {
+          entry,
+          destPath: entry.destPath,
+          backupRecord: null,
+          placed: false,
+        };
+        committed.push(record);
+
+        let destExists = false;
         try {
-          rename(entry.destPath, entry.backupDest);
-          const backupRecord = {
-            destPath: entry.destPath,
-            backupDest: entry.backupDest,
-            restored: false,
-          };
-          backedUp.push(backupRecord);
-          record.backupRecord = backupRecord;
+          const destStat = lstat(entry.destPath);
+          if (!destStat.isFile()) {
+            throw new Error(
+              `Refusing to overwrite non-regular destination (${describeNonRegularFile(destStat)}): ${entry.destPath}`,
+            );
+          }
+          destExists = true;
         } catch (error) {
           if (error?.code !== "ENOENT") {
             throw error;
           }
         }
-      }
 
-      rename(entry.stagedDest, entry.destPath);
-      record.placed = true;
-    }
-  } catch (commitError) {
-    const retainedBackups = [];
-    const unremovedPlaced = [];
-    const placedEntries = new Set();
-    for (let i = committed.length - 1; i >= 0; i--) {
-      const { entry, destPath, backupRecord, placed } = committed[i];
-      if (placed) {
-        placedEntries.add(entry);
+        if (destExists) {
+          try {
+            rename(entry.destPath, entry.backupDest);
+            const backupRecord = {
+              destPath: entry.destPath,
+              backupDest: entry.backupDest,
+              restored: false,
+            };
+            backedUp.push(backupRecord);
+            record.backupRecord = backupRecord;
+          } catch (error) {
+            if (error?.code !== "ENOENT") {
+              throw error;
+            }
+          }
+        }
+
+        rename(entry.stagedDest, entry.destPath);
+        record.placed = true;
       }
-      let destVacated = false;
-      if (placed && !entry.copiedFromSrc) {
-        try {
-          rename(destPath, entry.srcPath);
-          destVacated = true;
-        } catch {
-          // Fall back to backup restoration or removal if moving back to packDir fails.
+    } catch (commitError) {
+      const retainedBackups = [];
+      const unremovedPlaced = [];
+      const placedEntries = new Set();
+      for (let i = committed.length - 1; i >= 0; i--) {
+        const { entry, destPath, backupRecord, placed } = committed[i];
+        if (placed) {
+          placedEntries.add(entry);
+        }
+        let destVacated = false;
+        if (placed && !entry.copiedFromSrc) {
+          try {
+            rename(destPath, entry.srcPath);
+            destVacated = true;
+          } catch {
+            // Fall back to backup restoration or removal if moving back to packDir fails.
+          }
+        }
+        let needRemovePlaced = placed && !destVacated;
+        if (backupRecord) {
+          try {
+            rename(backupRecord.backupDest, destPath);
+            backupRecord.restored = true;
+            needRemovePlaced = false;
+          } catch (restoreError) {
+            retainedBackups.push(
+              `${destPath} -> backup retained at ${backupRecord.backupDest} (${restoreError.message})`,
+            );
+          }
+        }
+        if (needRemovePlaced) {
+          try {
+            rm(destPath, { force: true });
+          } catch (removeError) {
+            unremovedPlaced.push(`${destPath} (${removeError.message})`);
+          }
         }
       }
-      let needRemovePlaced = placed && !destVacated;
-      if (backupRecord) {
-        try {
-          rename(backupRecord.backupDest, destPath);
-          backupRecord.restored = true;
-          needRemovePlaced = false;
-        } catch (restoreError) {
-          retainedBackups.push(
-            `${destPath} -> backup retained at ${backupRecord.backupDest} (${restoreError.message})`,
-          );
+      for (let i = staged.length - 1; i >= 0; i--) {
+        const entry = staged[i];
+        if (!placedEntries.has(entry)) {
+          rollbackStagedEntry(entry, rename, rm);
         }
       }
-      if (needRemovePlaced) {
-        try {
-          rm(destPath, { force: true });
-        } catch (removeError) {
-          unremovedPlaced.push(`${destPath} (${removeError.message})`);
+      for (const record of backedUp) {
+        if (record.restored) {
+          try {
+            rm(record.backupDest, { force: true });
+          } catch {
+            // Best-effort cleanup of restored backup files.
+          }
         }
       }
-    }
-    for (let i = staged.length - 1; i >= 0; i--) {
-      const entry = staged[i];
-      if (!placedEntries.has(entry)) {
-        rollbackStagedEntry(entry, rename, rm);
+      if (retainedBackups.length > 0 || unremovedPlaced.length > 0) {
+        const details = [];
+        if (retainedBackups.length > 0) {
+          details.push(`unrestored backups retained: ${retainedBackups.join("; ")}`);
+        }
+        if (unremovedPlaced.length > 0) {
+          details.push(`unremoved partial outputs left in destination: ${unremovedPlaced.join("; ")}`);
+        }
+        throw new Error(`Failed to publish tarballs (${commitError.message}); ${details.join("; ")}`, {
+          cause: commitError,
+        });
       }
+      throw commitError;
     }
+
+    let firstCleanupError;
+    const failedCleanups = [];
     for (const record of backedUp) {
-      if (record.restored) {
-        try {
-          rm(record.backupDest, { force: true });
-        } catch {
-          // Best-effort cleanup of restored backup files.
+      try {
+        rm(record.backupDest, { force: true });
+      } catch (error) {
+        firstCleanupError ??= error;
+        failedCleanups.push(`${record.backupDest} (${error?.message ?? String(error)})`);
+      }
+    }
+    for (const entry of staged) {
+      if (!entry.copiedFromSrc) {
+        continue;
+      }
+      try {
+        rm(entry.srcPath, { force: true });
+      } catch (error) {
+        const reason = error?.message ?? String(error);
+        if (typeof onSourceCleanupError === "function") {
+          onSourceCleanupError(
+            `Warning: failed to remove staged source tarball ${entry.srcPath} after publishing to ${resolvedOutput}: ${reason}`,
+            error,
+          );
+        } else {
+          firstCleanupError ??= error;
+          failedCleanups.push(`${entry.srcPath} (${reason})`);
         }
       }
     }
-    if (retainedBackups.length > 0 || unremovedPlaced.length > 0) {
-      const details = [];
-      if (retainedBackups.length > 0) {
-        details.push(`unrestored backups retained: ${retainedBackups.join("; ")}`);
-      }
-      if (unremovedPlaced.length > 0) {
-        details.push(`unremoved partial outputs left in destination: ${unremovedPlaced.join("; ")}`);
-      }
-      throw new Error(`Failed to publish tarballs (${commitError.message}); ${details.join("; ")}`, {
-        cause: commitError,
-      });
+    if (firstCleanupError !== undefined) {
+      throw Object.assign(
+        new Error(
+          `Published tarballs to ${resolvedOutput}, but failed to remove temporary files (${firstCleanupError.message}): ${failedCleanups.join("; ")}`,
+          { cause: firstCleanupError },
+        ),
+        firstCleanupError?.code ? { code: firstCleanupError.code } : {},
+      );
     }
-    throw commitError;
-  }
-
-  let firstCleanupError;
-  const failedCleanups = [];
-  for (const record of backedUp) {
-    try {
-      rm(record.backupDest, { force: true });
-    } catch (error) {
-      firstCleanupError ??= error;
-      failedCleanups.push(`${record.backupDest} (${error?.message ?? String(error)})`);
-    }
-  }
-  for (const entry of staged) {
-    if (!entry.copiedFromSrc) {
-      continue;
-    }
-    try {
-      rm(entry.srcPath, { force: true });
-    } catch (error) {
-      const reason = error?.message ?? String(error);
-      if (typeof onSourceCleanupError === "function") {
-        onSourceCleanupError(
-          `Warning: failed to remove staged source tarball ${entry.srcPath} after publishing to ${resolvedOutput}: ${reason}`,
-          error,
-        );
-      } else {
-        firstCleanupError ??= error;
-        failedCleanups.push(`${entry.srcPath} (${reason})`);
+  } catch (error) {
+    primaryError = error;
+    throw error;
+  } finally {
+    if (lockAcquired) {
+      try {
+        rm(lockDir, { recursive: true, force: true });
+      } catch (lockCleanupError) {
+        if (primaryError === null) {
+          throw lockCleanupError;
+        }
       }
     }
-  }
-  if (firstCleanupError !== undefined) {
-    throw Object.assign(
-      new Error(
-        `Published tarballs to ${resolvedOutput}, but failed to remove temporary files (${firstCleanupError.message}): ${failedCleanups.join("; ")}`,
-        { cause: firstCleanupError },
-      ),
-      firstCleanupError?.code ? { code: firstCleanupError.code } : {},
-    );
   }
 }
 
@@ -2177,20 +2196,28 @@ export function packageBinaries({
     const packEnv = buildNpmPackEnv(userNpmrc, globalNpmrc);
 
     for (const { stage } of stagedPackages) {
+      let packStdout;
       try {
-        execFileSync("npm", ["pack", stage, "--ignore-scripts", "--pack-destination", packDir], {
-          cwd: packDir,
-          env: packEnv,
-          stdio: ["ignore", "pipe", "pipe"],
-          timeout: SUBPROCESS_TIMEOUT_MS,
-          maxBuffer: SUBPROCESS_MAX_BUFFER_BYTES,
-          killSignal: "SIGKILL",
-        });
+        packStdout = execFileSync(
+          "npm",
+          ["pack", stage, "--ignore-scripts", "--pack-destination", packDir],
+          {
+            cwd: packDir,
+            env: packEnv,
+            stdio: ["ignore", "pipe", "pipe"],
+            timeout: SUBPROCESS_TIMEOUT_MS,
+            maxBuffer: SUBPROCESS_MAX_BUFFER_BYTES,
+            killSignal: "SIGKILL",
+          },
+        );
       } catch (error) {
         throw new Error(
           `npm pack for ${stage} ${formatSubprocessFailureDetail(error, SUBPROCESS_TIMEOUT_MS)}`,
           { cause: error },
         );
+      }
+      if (packStdout && packStdout.length > 0) {
+        process.stdout.write(packStdout);
       }
     }
 
