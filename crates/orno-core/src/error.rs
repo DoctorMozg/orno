@@ -4,40 +4,6 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-#[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum CoreError {
-    #[error(transparent)]
-    Pipeline(#[from] PipelineError),
-
-    #[error(transparent)]
-    Node(#[from] NodeError),
-
-    #[error(transparent)]
-    Agent(#[from] AgentError),
-
-    #[error(transparent)]
-    Llm(#[from] LlmError),
-
-    #[error(transparent)]
-    Tool(#[from] ToolError),
-
-    #[error(transparent)]
-    Mcp(#[from] McpError),
-
-    #[error(transparent)]
-    Script(#[from] ScriptError),
-
-    #[error(transparent)]
-    Tape(#[from] TapeError),
-
-    #[error(transparent)]
-    Sandbox(#[from] SandboxError),
-
-    #[error(transparent)]
-    Worktree(#[from] WorktreeError),
-}
-
 /// Why a pipeline spec cannot be used.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -189,12 +155,11 @@ pub enum TapeError {
     DuplicateCall { path: String, node_id: String },
 }
 
+/// Failures of the node execution dispatch path.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum NodeError {
-    #[error("node `{id}` is not implemented yet (skeleton stub)")]
-    NotImplemented { id: String },
-
+    /// The executor returned an error while running the node.
     #[error("node `{id}` failed")]
     Execution {
         id: String,
@@ -368,9 +333,11 @@ pub enum AgentError {
     Cancelled,
 }
 
+/// Errors surfaced from [`crate::llm::LlmTransport`] implementations.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum LlmError {
+    /// The transport refused the request before sending it to the provider.
     #[error("LLM request rejected: {0}")]
     Rejected(String),
 

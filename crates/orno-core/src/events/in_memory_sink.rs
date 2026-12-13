@@ -18,12 +18,14 @@ struct Inner {
     next_seq: u64,
 }
 
+/// In-memory [`EventSink`] that collects envelopes for tests and snapshots.
 #[derive(Default, Clone)]
 pub struct InMemorySink {
     inner: Arc<Mutex<Inner>>,
 }
 
 impl InMemorySink {
+    /// Create an empty in-memory event sink.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -44,6 +46,7 @@ impl InMemorySink {
 
 #[async_trait]
 impl EventSink for InMemorySink {
+    #[tracing::instrument(skip(self, event))]
     async fn record(&self, event: Event) {
         // See `snapshot` — poison recovery keeps the terminal events flowing
         // even after a mid-run panic on another task.

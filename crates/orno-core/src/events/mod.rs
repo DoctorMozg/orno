@@ -14,6 +14,7 @@
 
 pub mod event;
 pub mod failure;
+pub mod git_sink;
 pub mod in_memory_sink;
 pub mod redactor;
 pub mod sink;
@@ -25,6 +26,7 @@ use time::OffsetDateTime;
 
 pub use event::{CallMetadata, Event, MergeStatus, RunUsage};
 pub use failure::{BudgetKind, LlmFailure, NodeFailure, RunFailure, ToolDenialCode};
+pub use git_sink::GitEventSink;
 pub use in_memory_sink::InMemorySink;
 pub use redactor::{DeltaRedactor, Redactor};
 pub use sink::EventSink;
@@ -63,16 +65,41 @@ impl EventEnvelope {
             | Event::LlmRequestStarted { .. }
             | Event::LlmResponseReceived { .. }
             | Event::ToolCallRecorded { .. } => CURRENT_SCHEMA_VERSION,
-            Event::ToolDenied { .. }
-            | Event::NodeFinished {
-                failure: Some(NodeFailure::ToolDenied { .. }),
-                ..
-            } => 9,
-            Event::NodeFinished {
-                failure: Some(NodeFailure::PrivacyBlocked | NodeFailure::ContextOverflow { .. }),
-                ..
-            } => 8,
-            _ => 7,
+            Event::ToolDenied { .. } => 9,
+            Event::NodeFinished { failure, .. } => match failure {
+                Some(NodeFailure::ToolDenied { .. }) => 9,
+                Some(NodeFailure::PrivacyBlocked | NodeFailure::ContextOverflow { .. }) => 8,
+                None
+                | Some(
+                    NodeFailure::NoExecutorRegistered { .. }
+                    | NodeFailure::ExecutorError { .. }
+                    | NodeFailure::NodePayloadFailure { .. }
+                    | NodeFailure::IterationLimitExceeded { .. }
+                    | NodeFailure::BudgetExceeded { .. }
+                    | NodeFailure::OutputSchemaViolation { .. }
+                    | NodeFailure::TimedOut { .. }
+                    | NodeFailure::Cancelled { .. },
+                ) => 7,
+            },
+            Event::NodeStarted { .. }
+            | Event::AgentIterationStarted { .. }
+            | Event::LlmRequestFailed { .. }
+            | Event::WorktreeCreated { .. }
+            | Event::MergeStep { .. }
+            | Event::SubagentStarted { .. }
+            | Event::SubagentCompleted { .. }
+            | Event::SubagentFailed { .. }
+            | Event::SubagentDepthExceeded { .. }
+            | Event::NodeTimedOut { .. }
+            | Event::McpServerStarting { .. }
+            | Event::McpServerHandshaked { .. }
+            | Event::McpToolCallSent { .. }
+            | Event::McpToolCallCompleted { .. }
+            | Event::McpServerShuttingDown { .. }
+            | Event::McpServerExited { .. }
+            | Event::McpServerCrashed { .. }
+            | Event::NodeOutputTruncated { .. }
+            | Event::HistoryCompacted { .. } => 7,
         };
         Self {
             schema_version,
@@ -86,7 +113,7 @@ impl EventEnvelope {
 /// JSON Schema of the serialized [`EventEnvelope`], as `orno schema --events`
 /// prints it.
 #[must_use]
-pub fn json_schema() -> schemars::Schema {
+pub(crate) fn json_schema() -> schemars::Schema {
     schemars::generate::SchemaSettings::draft2020_12()
         .for_serialize()
         .into_generator()
@@ -131,10 +158,7 @@ pub(crate) fn truncate_excerpt(s: &str, max_bytes: usize) -> String {
         Some(budget) => (budget, TRUNCATION_MARKER),
         None => (max_bytes, ""),
     };
-    let mut end = budget;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = s.floor_char_boundary(budget);
     format!("{}{marker}", &s[..end])
 }
 
@@ -150,10 +174,7 @@ pub(crate) fn truncate_tail(s: &str, max_bytes: usize) -> String {
         Some(budget) => (budget, TRUNCATION_MARKER),
         None => (max_bytes, ""),
     };
-    let mut start = s.len() - budget;
-    while start < s.len() && !s.is_char_boundary(start) {
-        start += 1;
-    }
+    let start = s.ceil_char_boundary(s.len() - budget);
     format!("{marker}{}", &s[start..])
 }
 
