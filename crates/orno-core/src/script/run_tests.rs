@@ -2,6 +2,7 @@
 //! with a call is tested in `execution::script_run`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -9,6 +10,9 @@ use tempfile::TempDir;
 
 use super::{HostCall, HostKind, RunParams, ScriptEvent, ScriptLimits, ScriptRun, ScriptVm};
 use crate::error::ScriptError;
+use crate::events::Redactor;
+use crate::pipeline::PipelineSpec;
+use crate::util::trace_capture::{TRACE_CAPTURE_LOCK, capture_drain, install_global_capture};
 
 fn vm_for(run_body: &str) -> (TempDir, ScriptVm) {
     let dir = TempDir::new().expect("tempdir");
@@ -796,6 +800,347 @@ async fn caught_dynamic_import_rejection_does_not_leak_across_runs() {
     match finished_bounded(&mut run2, "run2 timeout")
         .await
         .expect_err("run2 must fail with Timeout")
+    {
+        ScriptError::Timeout {
+            phase,
+            limit: actual,
+        } => {
+            assert_eq!(phase, "run()");
+            assert_eq!(actual, limit);
+        },
+        other => panic!("expected Timeout, got {other:?}"),
+    }
+}
+
+struct DrainProbeOutcome {
+    run1_result: Result<Option<Value>, ScriptError>,
+    logs_after_run1: String,
+    run2_call_id: String,
+    run2_call_prompt: Value,
+    run2_result: Result<Option<Value>, ScriptError>,
+    logs_after_run2: String,
+}
+
+#[derive(Clone, Copy)]
+enum Run1Stop {
+    Timeout(Duration),
+    AbortOnGate,
+}
+
+fn load_admitted_drain_probe_vm(
+    mutate_map_clear: bool,
+    drain_marker: &str,
+    run2_marker: &str,
+) -> (TempDir, ScriptVm) {
+    let dir = TempDir::new().expect("tempdir");
+    std::fs::write(dir.path().join("note.txt"), "inside-note-data").expect("write note");
+    let mutation = if mutate_map_clear {
+        "Map.prototype.clear = () => { while (true) {} };"
+    } else {
+        ""
+    };
+    let source = format!(
+        "import {{ file }} from \"orno\";\n\
+         export const env = [\"E1\"];\n\
+         export function plan() {{\n\
+           return {{ budget: {{ max_agent_calls: 1, timeout_secs: 60 }} }};\n\
+         }}\n\
+         let drainFileErr = null;\n\
+         export async function run(ctx) {{\n\
+           if (ctx.run.id === \"run1\") {{\n\
+             {mutation}\n\
+             ctx.agent.triage(\"gate\");\n\
+             Promise.resolve().then(() => {{\n\
+               try {{\n\
+                 file(\"note.txt\");\n\
+                 drainFileErr = \"NO_ERROR\";\n\
+               }} catch (e) {{\n\
+                 drainFileErr = e && e.message ? e.message : String(e);\n\
+               }}\n\
+               console.warn(\"{drain_marker}\");\n\
+               console.log(\"{drain_marker}\");\n\
+             }});\n\
+             while (true) {{}}\n\
+           }}\n\
+           console.warn(\"{run2_marker}\");\n\
+           const run2File = file(\"note.txt\");\n\
+           const reply = await ctx.agent.triage(ctx.run.id);\n\
+           return {{ reply: reply.text, drainFileErr, run2File }};\n\
+         }}\n"
+    );
+    std::fs::write(dir.path().join("pipeline.js"), source).expect("write pipeline");
+    let vm = ScriptVm::load(&dir.path().join("pipeline.js"), &ScriptLimits::default())
+        .expect("module loads");
+    let plan = vm
+        .plan(BTreeMap::from([("E1".to_string(), "one".to_string())]))
+        .expect("plans");
+    let spec = PipelineSpec::from_plan_value(plan, &vm.declared().secrets).expect("valid spec");
+    let redactor = Arc::new(Redactor::new(&BTreeMap::new()));
+    vm.admit_console(&spec, &redactor);
+    (dir, vm)
+}
+
+fn execute_drain_probe(
+    mutate_map_clear: bool,
+    stop: Run1Stop,
+    drain_marker: &str,
+    run2_marker: &str,
+    buf: &Arc<std::sync::Mutex<Vec<u8>>>,
+) -> DrainProbeOutcome {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let (dir, vm) = load_admitted_drain_probe_vm(mutate_map_clear, drain_marker, run2_marker);
+    buf.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+
+    let outcome = rt.block_on(async {
+        let run1_result = match stop {
+            Run1Stop::Timeout(limit) => {
+                let mut run1 = vm.run(params_with_id("run1", limit)).expect("run1 starts");
+                let mut held_calls = Vec::new();
+                let res = loop {
+                    match run1.next().await.expect("run1 event") {
+                        ScriptEvent::Call(call) => held_calls.push(call),
+                        ScriptEvent::Finished(res) => break res,
+                    }
+                };
+                drop(held_calls);
+                res
+            },
+            Run1Stop::AbortOnGate => {
+                let mut run1 = vm
+                    .run(params_with_id("run1", Duration::from_secs(5)))
+                    .expect("run1 starts");
+                let gate = next_call_bounded(&mut run1, "run1 gate call").await;
+                assert_eq!(gate.node_id(), "triage#1");
+                run1.abort();
+                let res = finished(&mut run1).await;
+                drop(gate);
+                res
+            },
+        };
+        let logs_after_run1 = capture_drain(buf);
+
+        let mut run2 = vm
+            .run(params_with_id("run2", Duration::from_secs(2)))
+            .expect("run2 starts");
+        let call2 = next_call_bounded(&mut run2, "run2 call").await;
+        let run2_call_id = call2.node_id();
+        let run2_call_prompt = call2.payload["prompt"].clone();
+        call2.resolve(&json!({ "text": "run2-ok" }));
+        let run2_result = finished_bounded(&mut run2, "run2 finish").await;
+        let logs_after_run2 = capture_drain(buf);
+
+        DrainProbeOutcome {
+            run1_result,
+            logs_after_run1,
+            run2_call_id,
+            run2_call_prompt,
+            run2_result,
+            logs_after_run2,
+        }
+    });
+
+    drop(vm);
+    drop(dir);
+    outcome
+}
+
+fn run_drain_probe(
+    mutate_map_clear: bool,
+    stop: Run1Stop,
+    drain_marker: &str,
+    run2_marker: &str,
+) -> DrainProbeOutcome {
+    let _capture_lock = TRACE_CAPTURE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let buf = install_global_capture();
+    let buf_thread = Arc::clone(&buf);
+    let drain_marker_owned = drain_marker.to_string();
+    let run2_marker_owned = run2_marker.to_string();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let outcome = execute_drain_probe(
+            mutate_map_clear,
+            stop,
+            &drain_marker_owned,
+            &run2_marker_owned,
+            &buf_thread,
+        );
+        drop(tx.send(outcome));
+    });
+
+    match rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(outcome) => {
+            handle.join().expect("drain probe thread");
+            outcome
+        },
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            handle.join().expect("drain probe thread panicked");
+            unreachable!("drain probe thread exited without sending outcome");
+        },
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("run retirement hung past 3s wall-clock guard");
+        },
+    }
+}
+
+fn assert_clean_run2_recovery(outcome: &DrainProbeOutcome, drain_marker: &str, run2_marker: &str) {
+    assert!(
+        !outcome.logs_after_run1.contains(drain_marker),
+        "post-phase drain leaked log marker `{drain_marker}`: {}",
+        outcome.logs_after_run1
+    );
+    assert_eq!(outcome.run2_call_id, "triage#1");
+    assert_eq!(outcome.run2_call_prompt, json!("run2"));
+    let val2 = outcome
+        .run2_result
+        .as_ref()
+        .expect("run2 must succeed")
+        .as_ref()
+        .expect("run2 must return a value");
+    assert_eq!(val2["reply"], json!("run2-ok"));
+    assert_eq!(val2["run2File"], json!("inside-note-data"));
+    assert!(
+        val2["drainFileErr"].is_null() || val2["drainFileErr"] == json!("script phase has ended"),
+        "file() must not succeed during post-phase drain: {val2}"
+    );
+    assert!(
+        !outcome.logs_after_run2.contains(drain_marker),
+        "drain marker leaked into subsequent logs: {}",
+        outcome.logs_after_run2
+    );
+    assert!(
+        outcome.logs_after_run2.contains(run2_marker),
+        "run2 console output must resume after drain: {}",
+        outcome.logs_after_run2
+    );
+}
+
+#[test]
+fn prototype_mutation_timeout_retires_promptly_and_allows_clean_run2() {
+    let limit = Duration::from_millis(100);
+    let drain_marker = "DRAIN_MUTATED_TIMEOUT_LEAK";
+    let run2_marker = "RUN2_MUTATED_TIMEOUT_OK";
+    let outcome = run_drain_probe(true, Run1Stop::Timeout(limit), drain_marker, run2_marker);
+
+    assert!(
+        matches!(
+            outcome.run1_result,
+            Err(ScriptError::Timeout {
+                phase: "run()",
+                limit: actual,
+            }) if actual == limit
+        ),
+        "expected Timeout on run1, got: {:?}",
+        outcome.run1_result
+    );
+    assert_clean_run2_recovery(&outcome, drain_marker, run2_marker);
+}
+
+#[test]
+fn prototype_mutation_abort_retires_promptly_and_allows_clean_run2() {
+    let drain_marker = "DRAIN_MUTATED_ABORT_LEAK";
+    let run2_marker = "RUN2_MUTATED_ABORT_OK";
+    let outcome = run_drain_probe(true, Run1Stop::AbortOnGate, drain_marker, run2_marker);
+
+    assert!(
+        matches!(outcome.run1_result, Err(ScriptError::Cancelled)),
+        "expected Cancelled on run1, got: {:?}",
+        outcome.run1_result
+    );
+    assert_clean_run2_recovery(&outcome, drain_marker, run2_marker);
+}
+
+#[test]
+fn post_phase_drain_gates_file_and_console_without_leaking() {
+    let limit = Duration::from_millis(100);
+    let drain_marker = "DRAIN_NATIVE_GATE_LEAK";
+    let run2_marker = "RUN2_NATIVE_GATE_OK";
+    let outcome = run_drain_probe(false, Run1Stop::Timeout(limit), drain_marker, run2_marker);
+
+    assert!(
+        matches!(
+            outcome.run1_result,
+            Err(ScriptError::Timeout {
+                phase: "run()",
+                limit: actual,
+            }) if actual == limit
+        ),
+        "expected Timeout on run1, got: {:?}",
+        outcome.run1_result
+    );
+    assert_clean_run2_recovery(&outcome, drain_marker, run2_marker);
+}
+
+#[tokio::test]
+async fn unhandled_dynamic_orno_import_with_attributes_reports_module_rejected() {
+    let (_dir, vm) = vm_for("await import(\"orno\", { with: { type: \"json\" } });");
+    let mut run = start(&vm);
+
+    match finished_bounded(&mut run, "unhandled dynamic orno import with attributes")
+        .await
+        .expect_err("dynamic orno import with attributes must fail")
+    {
+        ScriptError::ModuleRejected { specifier, .. } => {
+            assert_eq!(specifier, "orno");
+        },
+        other => panic!("expected ModuleRejected, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn unhandled_dynamic_bare_import_reports_module_rejected() {
+    let (_dir, vm) = vm_for("await import(\"fs\");");
+    let mut run = start(&vm);
+
+    match finished_bounded(&mut run, "unhandled dynamic bare import")
+        .await
+        .expect_err("dynamic bare import must fail")
+    {
+        ScriptError::ModuleRejected { specifier, .. } => {
+            assert_eq!(specifier, "fs");
+        },
+        other => panic!("expected ModuleRejected, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn caught_dynamic_import_rejection_followed_by_throw_reports_exception() {
+    let (_dir, vm) = vm_for(
+        "await import(\"fs\").catch(() => \"handled\");\n\
+         throw new Error(\"boom\");",
+    );
+    let mut run = start(&vm);
+
+    match finished_bounded(&mut run, "caught dynamic import then throw")
+        .await
+        .expect_err("throw after caught dynamic import must fail")
+    {
+        ScriptError::Exception { message, .. } => {
+            assert!(message.contains("boom"), "expected `boom` in {message}");
+        },
+        other => panic!("expected Exception, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn caught_dynamic_import_rejection_followed_by_busy_loop_reports_timeout() {
+    let (_dir, vm) = vm_for(
+        "await import(\"fs\").catch(() => \"handled\");\n\
+         while (true) {}",
+    );
+    let limit = Duration::from_millis(50);
+    let mut run = vm.run(params(limit)).expect("starts");
+
+    match finished_bounded(&mut run, "caught dynamic import then busy loop")
+        .await
+        .expect_err("busy loop after caught dynamic import must time out")
     {
         ScriptError::Timeout {
             phase,

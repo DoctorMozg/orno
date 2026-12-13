@@ -1,6 +1,6 @@
 //! The functions the pipeline's JS prelude and the `orno` module call into.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -23,6 +23,9 @@ pub(crate) struct HostState {
     pub(crate) declared_secrets: RefCell<Option<Vec<String>>>,
     /// Set while `run()` executes; the only time a host call has somewhere to go.
     pub(crate) run: RefCell<Option<RunLink>>,
+    /// Set while draining leftover microtasks after a phase ends so native
+    /// callbacks cannot access host I/O, secrets, or console logging.
+    pub(crate) draining: Cell<bool>,
 }
 
 /// Build the privileged host surface kept private to `prelude.js`:
@@ -37,6 +40,9 @@ pub(crate) fn build_prelude_host<'js>(
     host.set(
         "log",
         Function::new(ctx.clone(), move |level: String, arguments: String| {
+            if console.draining.get() {
+                return;
+            }
             if let Some(policy) = console.console.borrow().as_ref() {
                 log_line(&level, &policy.render(&arguments));
             }
@@ -61,6 +67,9 @@ pub(crate) fn build_orno_host<'js>(
     host.set(
         "readFile",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, rel: String| {
+            if files.draining.get() {
+                return Err(Exception::throw_message(&ctx, "script phase has ended"));
+            }
             files
                 .jail
                 .read_text(&rel)
@@ -72,6 +81,9 @@ pub(crate) fn build_orno_host<'js>(
     host.set(
         "checkSecret",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| {
+            if secrets.draining.get() {
+                return Err(Exception::throw_message(&ctx, "script phase has ended"));
+            }
             let declared = secrets.declared_secrets.borrow();
             let Some(declared) = declared.as_ref() else {
                 return Err(Exception::throw_message(
@@ -115,6 +127,9 @@ fn dispatch_function<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Funct
               seq: u32,
               data: String,
               input_json: Option<String>| {
+            if calls.draining.get() {
+                return Err(Exception::throw_message(&ctx, "script phase has ended"));
+            }
             let link = calls.run.borrow();
             let Some(link) = link.as_ref() else {
                 return Err(Exception::throw_message(

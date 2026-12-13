@@ -1,7 +1,7 @@
 //! The VM thread: builds the sandboxed runtime, loads the pipeline module
 //! and serves requests until the owning `ScriptVm` is dropped.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -62,20 +62,50 @@ enum Phase {
 }
 
 impl Guards {
-    fn classify(&self, error: CaughtError<'_>, phase: Phase) -> ScriptError {
-        let rejection = self.rejected.borrow_mut().take();
-        if let Some(Rejection {
-            importer,
-            specifier,
-            reason,
-        }) = rejection
-        {
-            return ScriptError::ModuleRejected {
-                importer,
-                specifier,
-                reason,
-            };
+    fn take_matching_rejection(&self, error: &CaughtError<'_>) -> Option<Rejection> {
+        match error {
+            CaughtError::Error(rquickjs::Error::Resolving {
+                base,
+                name,
+                message,
+            }) => {
+                let mut rejected = self.rejected.borrow_mut();
+                let matched = rejected
+                    .iter()
+                    .rev()
+                    .find(|rej| {
+                        rej.importer == *base
+                            && rej.specifier == *name
+                            && message.as_ref().is_none_or(|msg| msg.contains(&rej.reason))
+                    })
+                    .cloned();
+                if matched.is_some() {
+                    rejected.clear();
+                }
+                matched
+            },
+            CaughtError::Exception(ex) => {
+                let message = ex.message().unwrap_or_default();
+                self.take_matching_rejection_for_message(&message)
+            },
+            CaughtError::Value(_) | CaughtError::Error(_) => None,
         }
+    }
+
+    fn take_matching_rejection_for_message(&self, message: &str) -> Option<Rejection> {
+        let mut rejected = self.rejected.borrow_mut();
+        let matched = rejected
+            .iter()
+            .rev()
+            .find(|rej| message.contains(&rej.specifier) && message.contains(&rej.reason))
+            .cloned();
+        if matched.is_some() {
+            rejected.clear();
+        }
+        matched
+    }
+
+    fn classify(&self, error: CaughtError<'_>, phase: Phase) -> ScriptError {
         if self.watchdog.cancelled() {
             return ScriptError::Cancelled;
         }
@@ -98,22 +128,36 @@ impl Guards {
         let memory_limit = || ScriptError::MemoryLimit {
             limit_bytes: self.limits.memory_bytes,
         };
+        match &error {
+            CaughtError::Error(rquickjs::Error::Allocation) => return memory_limit(),
+            CaughtError::Exception(ex)
+                if ex.message().unwrap_or_default().contains("out of memory") =>
+            {
+                return memory_limit();
+            },
+            _ => {},
+        }
+        if let Some(Rejection {
+            importer,
+            specifier,
+            reason,
+        }) = self.take_matching_rejection(&error)
+        {
+            return ScriptError::ModuleRejected {
+                importer,
+                specifier,
+                reason,
+            };
+        }
         match error {
-            CaughtError::Exception(ex) => {
-                let message = ex.message().unwrap_or_default();
-                if message.contains("out of memory") {
-                    return memory_limit();
-                }
-                ScriptError::Exception {
-                    message,
-                    stack: ex.stack().unwrap_or_default(),
-                }
+            CaughtError::Exception(ex) => ScriptError::Exception {
+                message: ex.message().unwrap_or_default(),
+                stack: ex.stack().unwrap_or_default(),
             },
             CaughtError::Value(value) => ScriptError::Exception {
                 message: describe_thrown(&value),
                 stack: String::new(),
             },
-            CaughtError::Error(rquickjs::Error::Allocation) => memory_limit(),
             CaughtError::Error(e) => ScriptError::Engine(e.to_string()),
         }
     }
@@ -145,7 +189,7 @@ pub(crate) fn run(
     let handler_watchdog = Rc::clone(&watchdog);
     runtime.set_interrupt_handler(Some(Box::new(move || handler_watchdog.should_interrupt())));
 
-    let rejected: RejectionSlot = Rc::new(RefCell::new(None));
+    let rejected: RejectionSlot = Rc::new(RefCell::new(Vec::new()));
     runtime.set_loader(
         JailResolver {
             jail: boot.jail.clone(),
@@ -211,6 +255,7 @@ fn serve(
         console: RefCell::new(None),
         declared_secrets: RefCell::new(None),
         run: RefCell::new(None),
+        draining: Cell::new(false),
     });
     // The import resolver can log details before the plan establishes policy.
     let unresolved = tracing::Dispatch::none();
@@ -295,7 +340,7 @@ fn bootstrap_orno<'js>(
     ctx.globals()
         .set("__orno_host", orno_host)
         .map_err(classify)?;
-    guards.rejected.borrow_mut().take();
+    guards.rejected.borrow_mut().clear();
     guards.watchdog.arm(deadline);
     let orno_namespace = evaluate_module(ctx, ORNO_SPECIFIER, ORNO_SOURCE.to_string());
     guards.watchdog.disarm();
@@ -306,12 +351,11 @@ fn bootstrap_orno<'js>(
     Ok(())
 }
 
-fn load<'js>(
+fn bootstrap_prelude<'js>(
     ctx: &Ctx<'js>,
-    boot: Boot,
     guards: &Guards,
     host_state: &Rc<HostState>,
-) -> Result<Loaded<'js>, ScriptError> {
+) -> Result<(Prelude<'js>, Function<'js>), ScriptError> {
     let classify =
         |e: rquickjs::Error| guards.classify(CaughtError::from_error(ctx, e), Phase::Load);
     let prelude_host = build_prelude_host(ctx, host_state).map_err(classify)?;
@@ -337,17 +381,47 @@ fn load<'js>(
         start_run: prelude_out.get("startRun").map_err(classify)?,
         take_outcome: prelude_out.get("takeOutcome").map_err(classify)?,
     };
+    Ok((prelude, fence))
+}
+
+fn load<'js>(
+    ctx: &Ctx<'js>,
+    boot: Boot,
+    guards: &Guards,
+    host_state: &Rc<HostState>,
+) -> Result<Loaded<'js>, ScriptError> {
+    let classify =
+        |e: rquickjs::Error| guards.classify(CaughtError::from_error(ctx, e), Phase::Load);
+    let (prelude, fence) = bootstrap_prelude(ctx, guards, host_state)?;
 
     // Pre-evaluate built-in `orno` with its own capability-scoped host before
     // any user entry or helper module runs, then remove the bootstrap global.
     bootstrap_orno(ctx, guards, host_state, fence, boot.limits.load_deadline)?;
 
-    let name = boot.main.to_string_lossy().into_owned();
-    guards.rejected.borrow_mut().take();
+    let name = boot
+        .main
+        .to_str()
+        .ok_or_else(|| ScriptError::Io {
+            path: boot.main.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "script path is not valid UTF-8",
+            ),
+        })?
+        .to_owned();
+    guards.rejected.borrow_mut().clear();
     guards.watchdog.arm(boot.limits.load_deadline);
     let namespace = evaluate_module(ctx, &name, boot.source);
+    let job_err = if namespace.is_ok() {
+        ctx.drain_jobs().err()
+    } else {
+        None
+    };
     guards.watchdog.disarm();
     let namespace = namespace.map_err(classify)?;
+    if let Some(job) = job_err {
+        return Err(classify_job(ctx, guards, &job, Phase::Load));
+    }
 
     let plan = namespace_function(&namespace, "plan").map_err(classify)??;
     let declared = Declared {
@@ -368,6 +442,7 @@ fn load<'js>(
         }
     }
     *host_state.declared_secrets.borrow_mut() = Some(declared.secrets.clone());
+    guards.rejected.borrow_mut().clear();
 
     Ok(Loaded {
         plan,
@@ -440,7 +515,7 @@ fn run_plan<'js>(
     guards: &Guards,
     env: &std::collections::BTreeMap<String, String>,
 ) -> Result<Json, ScriptError> {
-    guards.rejected.borrow_mut().take();
+    guards.rejected.borrow_mut().clear();
     guards.watchdog.arm(guards.limits.plan_deadline);
     let outcome = call_plan(ctx, loaded, env);
     guards.watchdog.disarm();
@@ -449,7 +524,7 @@ fn run_plan<'js>(
         Err(e) => Err(guards.classify(CaughtError::from_error(ctx, e), Phase::Plan)),
     };
     drain_leftover_jobs(ctx, loaded, guards);
-    guards.rejected.borrow_mut().take();
+    guards.rejected.borrow_mut().clear();
     result
 }
 
@@ -505,15 +580,39 @@ impl RunEnd {
 
 const MAX_DRAIN_JOB_ERRORS: usize = 1024;
 
+struct DrainGuard<'a> {
+    host_state: &'a HostState,
+    watchdog: &'a Watchdog,
+}
+
+impl<'a> DrainGuard<'a> {
+    fn enter(host_state: &'a HostState, watchdog: &'a Watchdog) -> Self {
+        host_state.draining.set(true);
+        watchdog.arm_drain_abort();
+        Self {
+            host_state,
+            watchdog,
+        }
+    }
+}
+
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        self.host_state.draining.set(false);
+        self.watchdog.disarm();
+    }
+}
+
 /// Drain any `QuickJS` microtasks left behind by an interrupted or finished phase
-/// while `host_state.run` is `None` and the active run token is retired. If the
-/// job queue cannot empty cleanly within the bound, permanently cancel the VM so
-/// a poisoned queue can never execute inside a later run.
+/// while `host_state.run` is `None`, native host capabilities are gated, and the
+/// active run token is retired. If the job queue cannot empty cleanly within the
+/// bound, permanently cancel the VM so a poisoned queue can never execute inside
+/// a later run.
 fn drain_leftover_jobs(ctx: &Ctx<'_>, loaded: &Loaded<'_>, guards: &Guards) {
+    let drain_guard = DrainGuard::enter(&loaded.host_state, &guards.watchdog);
     if loaded.prelude.retire_run.call::<_, ()>(()).is_err() {
         ctx.catch();
     }
-    guards.watchdog.arm_drain_abort();
     let mut drained = false;
     for _ in 0..MAX_DRAIN_JOB_ERRORS {
         match ctx.drain_jobs() {
@@ -524,7 +623,7 @@ fn drain_leftover_jobs(ctx: &Ctx<'_>, loaded: &Loaded<'_>, guards: &Guards) {
             Err(_job) => {},
         }
     }
-    guards.watchdog.disarm();
+    drop(drain_guard);
     if !drained {
         tracing::warn!("leftover JS job queue did not drain cleanly; cancelling VM");
         guards.watchdog.cancel_vm();
@@ -540,7 +639,7 @@ fn run_script<'js>(
     inbox: &Receiver<Request>,
     run: &RunRequest,
 ) -> bool {
-    guards.rejected.borrow_mut().take();
+    guards.rejected.borrow_mut().clear();
     guards
         .watchdog
         .arm_run(run.params.timeout, Arc::clone(&run.cancel));
@@ -551,7 +650,7 @@ fn run_script<'js>(
     if !end.shutdown {
         drain_leftover_jobs(ctx, loaded, guards);
     }
-    guards.rejected.borrow_mut().take();
+    guards.rejected.borrow_mut().clear();
     run.link.finish(end.result, end.thrown);
     !end.shutdown
 }
@@ -589,9 +688,9 @@ fn drive_run<'js>(
                 limit: params.timeout,
             }));
         }
-        match read_outcome(loaded) {
+        match read_outcome(loaded, guards) {
             Ok(Some(end)) => return end,
-            Ok(None) => {},
+            Ok(None) => guards.rejected.borrow_mut().clear(),
             Err(e) => return RunEnd::done(Err(caught(e))),
         }
 
@@ -744,7 +843,7 @@ fn start_run<'js>(
 
 /// `Some` once `run()` has settled: its JSON (`None` for `undefined` or
 /// `null`), or why it failed.
-fn read_outcome(loaded: &Loaded<'_>) -> rquickjs::Result<Option<RunEnd>> {
+fn read_outcome(loaded: &Loaded<'_>, guards: &Guards) -> rquickjs::Result<Option<RunEnd>> {
     let value: Value = loaded.prelude.take_outcome.call(())?;
     let Some(outcome) = value.as_object() else {
         return Ok(None);
@@ -767,10 +866,26 @@ fn read_outcome(loaded: &Loaded<'_>) -> rquickjs::Result<Option<RunEnd>> {
     }
     let message: String = outcome.get("message")?;
     let stack: String = outcome.get("stack")?;
+    let thrown_json: Option<String> = outcome.get("thrown_json")?;
+    let opaque_throw: Option<bool> = outcome.get("opaque_throw")?;
+    if thrown_json.is_none()
+        && opaque_throw != Some(true)
+        && let Some(Rejection {
+            importer,
+            specifier,
+            reason,
+        }) = guards.take_matching_rejection_for_message(&message)
+    {
+        return Ok(Some(RunEnd::done(Err(ScriptError::ModuleRejected {
+            importer,
+            specifier,
+            reason,
+        }))));
+    }
     let mut end = RunEnd::done(Err(ScriptError::Exception { message, stack }));
-    if let Some(json) = outcome.get::<_, Option<String>>("thrown_json")? {
+    if let Some(json) = thrown_json {
         end.thrown = Some(serde_json::from_str(&json).map_or(Thrown::Opaque, Thrown::Json));
-    } else if outcome.get::<_, Option<bool>>("opaque_throw")? == Some(true) {
+    } else if opaque_throw == Some(true) {
         end.thrown = Some(Thrown::Opaque);
     }
     Ok(Some(end))
