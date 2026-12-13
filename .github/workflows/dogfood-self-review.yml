@@ -51,7 +51,9 @@ jobs:
       - name: Checkout trusted master (pipeline + prompts)
         uses: actions/checkout@v7
         with:
-          ref: master
+          # Last master commit whose review policy the 2.3.0 binary below accepts.
+          # Move back to `master` together with the v3 binary pin.
+          ref: 7f4bbe0a736c6e3c4dab2f2f974d86c99eaf7bfb
           path: trusted-master
           persist-credentials: false
 
