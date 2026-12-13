@@ -7019,8 +7019,8 @@ test(
     );
     assert.deepEqual(stagedBeforeCleanup, archive.subarray(0, stagedBeforeCleanup.length));
     assert.ok(
-      sourceBytesRead <= 2 * limit,
-      `copy read ${sourceBytesRead} bytes, more than one capped read past the limit`,
+      sourceBytesRead <= limit + 1,
+      `copy read ${sourceBytesRead} bytes, maximum including overflow probe is ${limit + 1}`,
     );
     assert.deepEqual(readdirSync(fixture.stageRoot), [], "private staging was cleaned up");
     assert.equal(existsSync(fixture.outputDir), false, "publication never created the output directory");
