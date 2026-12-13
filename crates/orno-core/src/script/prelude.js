@@ -154,15 +154,25 @@
   const pending = new Map();
   const seqByName = new Map();
   let nextCall = 0;
+  let outcome;
+  let activeRun = 0;
 
   // The run phase pins the clock to the run start, seeds from the run id,
   // and clears per-run call tracking so consecutive runs stay isolated.
   const configure = (clockMs, seed) => {
+    activeRun += 1;
     frozenNow = clockMs;
     state = seed >>> 0;
     nextCall = 0;
     seqByName.clear();
     pending.clear();
+    outcome = undefined;
+  };
+
+  const retireRun = () => {
+    activeRun += 1;
+    pending.clear();
+    outcome = undefined;
   };
 
   const hex8 = () => Math.floor(rand() * 4294967296).toString(16).padStart(8, "0");
@@ -197,8 +207,10 @@
     }
   }
 
-  const known = (kind, names, make) => {
-    const table = Object.freeze(Object.fromEntries(names.map((n) => [n, make(n)])));
+  const staleContextError = () => new Error("orno: stale run context");
+
+  const known = (runToken, kind, names, make) => {
+    const table = Object.freeze(Object.fromEntries(names.map((n) => [n, make(runToken, n)])));
     return new Proxy(table, {
       get(target, key, receiver) {
         if (typeof key === "symbol" || key === "then" || key === "toJSON" || Object.hasOwn(target, key)) {
@@ -206,6 +218,7 @@
         }
         const declared = names.length ? names.join(", ") : "none";
         return async () => {
+          if (runToken !== activeRun) throw staleContextError();
           throw new TypeError(`unknown ${kind} \`${key}\`; declared: ${declared}`);
         };
       },
@@ -234,8 +247,11 @@
     return opts;
   };
 
-  const dispatch = (kind, name, payload, { phase, label }, inputJson) =>
-    new Promise((resolve, reject) => {
+  const dispatch = (runToken, kind, name, payload, { phase, label }, inputJson) => {
+    if (runToken !== activeRun) {
+      return Promise.reject(staleContextError());
+    }
+    return new Promise((resolve, reject) => {
       const seq = (seqByName.get(name) ?? 0) + 1;
       seqByName.set(name, seq);
       const id = ++nextCall;
@@ -247,6 +263,7 @@
         reject(e);
       }
     });
+  };
 
   const settle = (id, ok, json) => {
     const entry = pending.get(id);
@@ -277,7 +294,8 @@
     return history;
   };
 
-  const agentCall = (name) => async (prompt, opts) => {
+  const agentCall = (runToken, name) => async (prompt, opts) => {
+    if (runToken !== activeRun) throw staleContextError();
     const where = `ctx.agent.${name}`;
     if (typeof prompt !== "string") throw new TypeError(`${where}: prompt must be a string`);
     const o = checkOpts(where, opts, ["input", "timeout_secs", "workspace", "history"]);
@@ -298,10 +316,11 @@
     }
     // Input serialization can change an option before dispatch.
     const payload = { prompt: text, timeout_secs: o.timeout_secs, workspace, history };
-    return dispatch("agent", name, payload, o, inputJson);
+    return dispatch(runToken, "agent", name, payload, o, inputJson);
   };
 
-  const cmdCall = (name) => async (args, opts) => {
+  const cmdCall = (runToken, name) => async (args, opts) => {
+    if (runToken !== activeRun) throw staleContextError();
     const where = `ctx.cmd.${name}`;
     if (args !== undefined && !(Array.isArray(args) && args.every((a) => typeof a === "string"))) {
       throw new TypeError(`${where}: args must be an array of strings`);
@@ -315,7 +334,7 @@
       const ok = o.env !== null && typeof o.env === "object" && Object.values(o.env).every((v) => typeof v === "string");
       if (!ok) throw new TypeError(`${where}: env must be an object of strings`);
     }
-    return dispatch("cmd", name, {
+    return dispatch(runToken, "cmd", name, {
       args: args ?? [],
       stdin: o.stdin,
       env: o.env,
@@ -325,19 +344,21 @@
   };
 
   // `base` is resolved here so the same call hashes the same on every run.
-  const worktreeCreate = async (opts) => {
+  const worktreeCreate = (runToken) => async (opts) => {
+    if (runToken !== activeRun) throw staleContextError();
     const where = "ctx.worktree.create";
     const o = checkOpts(where, opts, ["name", "base"]);
     if (typeof o.name !== "string") throw new TypeError(`${where}: name must be a string`);
     if (o.base !== undefined && typeof o.base !== "string") {
       throw new TypeError(`${where}: base must be a string`);
     }
-    return dispatch("worktree", "worktree", { name: o.name, base: o.base ?? "HEAD" }, o);
+    return dispatch(runToken, "worktree", "worktree", { name: o.name, base: o.base ?? "HEAD" }, o);
   };
 
   // The queue keeps the worktree objects' name, path and base commit; the host
   // checks each against what this run created.
-  const mergeCall = async (opts) => {
+  const mergeCall = (runToken) => async (opts) => {
+    if (runToken !== activeRun) throw staleContextError();
     const where = "ctx.merge";
     const o = checkOpts(where, opts, ["into", "branches", "verify", "message"]);
     if (typeof o.into !== "string") throw new TypeError(`${where}: into must be a branch name string`);
@@ -354,20 +375,21 @@
       if (!ok) throw new TypeError(`${where}: branches must be the objects ctx.worktree.create returned`);
       return { name: b.name, path: b.path, base_sha: b.base_sha };
     });
-    return dispatch("merge", "merge", { into: o.into, branches, verify: o.verify, message: o.message }, o);
+    return dispatch(runToken, "merge", "merge", { into: o.into, branches, verify: o.verify, message: o.message }, o);
   };
 
   const makeRunCtx = (env, runId, agents, commands, worktrees) => {
+    const runToken = activeRun;
     const base = makeCtx(env, runId);
     const ctx = {
       env: base.env,
       run: base.run,
-      agent: known("agent", agents, agentCall),
-      cmd: known("cmd", commands, cmdCall),
+      agent: known(runToken, "agent", agents, agentCall),
+      cmd: known(runToken, "cmd", commands, cmdCall),
     };
     if (worktrees) {
-      ctx.worktree = Object.freeze({ create: worktreeCreate });
-      ctx.merge = mergeCall;
+      ctx.worktree = Object.freeze({ create: worktreeCreate(runToken) });
+      ctx.merge = mergeCall(runToken);
     }
     return Object.freeze(ctx);
   };
@@ -414,10 +436,8 @@
     }
   };
 
-  let outcome;
-  let activeRun = 0;
   const startRun = (runFn, ctx) => {
-    const token = ++activeRun;
+    const token = activeRun;
     outcome = undefined;
     Promise.resolve()
       .then(() => runFn(ctx))
@@ -428,5 +448,5 @@
   };
   const takeOutcome = () => outcome;
 
-  return { makeCtx, makeRunCtx, configure, flushConsole, settle, startRun, takeOutcome, fence };
+  return { makeCtx, makeRunCtx, configure, retireRun, flushConsole, settle, startRun, takeOutcome, fence };
 }

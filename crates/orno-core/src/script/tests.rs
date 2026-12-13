@@ -276,6 +276,16 @@ mod modules {
         assert!(reason.contains(".js"), "{reason}");
     }
 
+    #[test]
+    fn relative_import_with_non_empty_attributes_is_rejected() {
+        let dir = TempDir::new().expect("tempdir");
+        write(dir.path(), "helper.js", "export default { ok: true };");
+        let js = "import h from \"./helper.js\" with { type: \"json\" };\n\
+                  export function plan() { return { h }; }\n";
+        let (specifier, _reason) = rejection(&dir, js);
+        assert_eq!(specifier, "./helper.js");
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlink_leaving_the_directory_is_rejected() {
@@ -910,6 +920,46 @@ mod bootstrap_isolation {
     }
 
     #[test]
+    fn dynamic_orno_import_with_non_empty_attributes_is_rejected() {
+        let dir = TempDir::new().expect("tempdir");
+        let js = "await import(\"orno\", { with: { type: \"json\" } });\n\
+                  export function plan() { return {}; }\n";
+        match load_in(&dir, js) {
+            Err(ScriptError::ModuleRejected { specifier, .. }) => {
+                assert_eq!(specifier, ORNO_SPECIFIER);
+            },
+            Err(other) => {
+                panic!("expected ModuleRejected for dynamic `orno` import, got {other:?}");
+            },
+            Ok(_) => panic!("dynamic import of `orno` with attributes must be rejected"),
+        }
+    }
+
+    #[test]
+    fn orno_namespace_excludes_internal_dispatch_and_log() {
+        let js = "import * as orno from \"orno\";\n\
+                  export function plan() { return { keys: Object.keys(orno).sort() }; }\n";
+        let value = plan_json(js).expect("plans");
+        let keys: Vec<&str> = value["keys"]
+            .as_array()
+            .expect("keys array")
+            .iter()
+            .map(|v| v.as_str().expect("string key"))
+            .collect();
+        assert!(
+            !keys.contains(&"dispatch"),
+            "unexpected `dispatch`: {keys:?}"
+        );
+        assert!(!keys.contains(&"log"), "unexpected `log`: {keys:?}");
+        for expected in ["file", "secret", "fence"] {
+            assert!(
+                keys.contains(&expected),
+                "missing expected `{expected}` export in {keys:?}"
+            );
+        }
+    }
+
+    #[test]
     fn jail_loader_refuses_orno_redeclaration_on_cache_miss() {
         let dir = TempDir::new().expect("tempdir");
         write(dir.path(), "pipeline.js", "export function plan() {}");
@@ -1171,6 +1221,37 @@ mod jail_isolation {
                 "outside content must not leak in error: {message}"
             );
         }
+    }
+
+    #[test]
+    fn symlink_cycle_exceeding_hop_limit_is_rejected() {
+        let dir = TempDir::new().expect("tempdir");
+        write(
+            dir.path(),
+            "pipeline.js",
+            "export function plan() { return {}; }",
+        );
+        symlink("b.txt", dir.path().join("a.txt")).expect("symlink a -> b");
+        symlink("a.txt", dir.path().join("b.txt")).expect("symlink b -> a");
+
+        let (jail, main) = PipelineDir::of_file(&dir.path().join("pipeline.js")).expect("jail");
+        let from_dir = main.parent().expect("parent");
+
+        let read_err = jail
+            .read_text("a.txt")
+            .expect_err("symlink cycle must fail read_text");
+        assert!(
+            read_err.contains("too many levels of symbolic links"),
+            "{read_err}"
+        );
+
+        let resolve_err = jail
+            .resolve(from_dir, "a.txt")
+            .expect_err("symlink cycle must fail resolve");
+        assert!(
+            resolve_err.contains("too many levels of symbolic links"),
+            "{resolve_err}"
+        );
     }
 }
 

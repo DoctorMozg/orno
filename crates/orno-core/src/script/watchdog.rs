@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 pub(crate) struct Watchdog {
     deadline: Cell<Option<Instant>>,
     timed_out: Cell<bool>,
+    drain_abort: Cell<bool>,
     vm_cancel: Arc<AtomicBool>,
     run_cancel: RefCell<Option<Arc<AtomicBool>>>,
 }
@@ -19,6 +20,7 @@ impl Watchdog {
         Self {
             deadline: Cell::new(None),
             timed_out: Cell::new(false),
+            drain_abort: Cell::new(false),
             vm_cancel,
             run_cancel: RefCell::new(None),
         }
@@ -27,6 +29,7 @@ impl Watchdog {
     /// Start a fresh deadline `limit` from now with no per-run cancel token.
     pub(crate) fn arm(&self, limit: Duration) {
         self.timed_out.set(false);
+        self.drain_abort.set(false);
         self.deadline.set(Some(Instant::now() + limit));
         *self.run_cancel.borrow_mut() = None;
     }
@@ -35,13 +38,36 @@ impl Watchdog {
     /// that stays active only until [`Self::disarm`].
     pub(crate) fn arm_run(&self, limit: Duration, run_cancel: Arc<AtomicBool>) {
         self.timed_out.set(false);
+        self.drain_abort.set(false);
         self.deadline.set(Some(Instant::now() + limit));
         *self.run_cancel.borrow_mut() = Some(run_cancel);
     }
 
+    /// Interrupt any leftover JS execution during post-run job draining without
+    /// altering `timed_out` or `vm_cancel`.
+    pub(crate) fn arm_drain_abort(&self) {
+        self.drain_abort.set(true);
+    }
+
     pub(crate) fn disarm(&self) {
         self.deadline.set(None);
+        self.drain_abort.set(false);
         *self.run_cancel.borrow_mut() = None;
+    }
+
+    pub(crate) fn cancel_vm(&self) {
+        self.vm_cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn expired(&self) -> bool {
+        if self.timed_out() {
+            return true;
+        }
+        if self.deadline.get().is_some_and(|d| Instant::now() >= d) {
+            self.timed_out.set(true);
+            return true;
+        }
+        false
     }
 
     /// Remaining wall-clock time before the armed deadline expires, or `None`
@@ -60,7 +86,7 @@ impl Watchdog {
     /// The engine's interrupt callback: `true` aborts the running script
     /// with an exception it cannot catch.
     pub(crate) fn should_interrupt(&self) -> bool {
-        if self.cancelled() {
+        if self.drain_abort.get() || self.cancelled() {
             return true;
         }
         match self.deadline.get() {
