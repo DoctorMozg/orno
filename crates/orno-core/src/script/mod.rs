@@ -217,6 +217,11 @@ pub(crate) enum Request {
 }
 
 /// A loaded pipeline module and the VM thread that owns it.
+///
+/// Clean requests reuse the realm. After dirty cleanup, bounded recovery rebuilds from pinned
+/// startup inputs and attempts to replay and verify prior plan setup. When setup cannot be
+/// verified, a successful explicit [`plan()`](Self::plan) on a fresh realm restores run access.
+/// Recovery does not recreate arbitrary `JavaScript` state from the retired realm.
 pub struct ScriptVm {
     requests: Option<mpsc::Sender<Request>>,
     thread: Option<JoinHandle<()>>,
@@ -353,11 +358,9 @@ impl ScriptVm {
     /// gets its own run epoch and cancellation token so aborting one run does
     /// not poison the VM for a later run. Clean runs share the loaded JS realm.
     ///
-    /// Dirty recovery replays startup and accepted plan setup. Prior run and failed-plan
-    /// state belongs to the old realm.
-    ///
-    /// Errors: `ScriptError::VmUnavailable` when the VM thread is gone. The terminal
-    /// event reports an engine error if the accepted setup cannot be restored.
+    /// Errors: `ScriptError::VmUnavailable` when the VM thread is gone. If recovery
+    /// could not verify the prior plan setup, the terminal event reports an engine
+    /// error until a new [`plan()`](Self::plan) succeeds.
     pub fn run(&self, params: RunParams) -> Result<ScriptRun, ScriptError> {
         let requests = self.requests.as_ref().ok_or(ScriptError::VmUnavailable)?;
         let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed) + 1;

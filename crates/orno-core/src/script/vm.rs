@@ -620,10 +620,15 @@ impl ServeState {
         }
         let rebuilt = tracing::dispatcher::with_default(&self.unresolved, || self.rebuild_realm());
         match rebuilt {
-            Ok(fresh) => {
+            Ok((fresh, setup_failure)) => {
                 self.realm = Some(fresh);
-                self.rebuild_failure = None;
-                self.plans.unrecorded_work = false;
+                self.rebuild_failure = setup_failure;
+                if self.rebuild_failure.is_some() {
+                    self.plans = PlanHistory::default();
+                    tracing::debug!("rebuilt script VM realm requires a new plan");
+                } else {
+                    self.plans.unrecorded_work = false;
+                }
             },
             Err(ScriptError::Cancelled) => {},
             Err(err) => {
@@ -634,12 +639,32 @@ impl ServeState {
         }
     }
 
-    fn rebuild_realm(&self) -> Result<Realm, ScriptError> {
-        if self.plans.unavailable {
-            return Err(snapshot_error(
-                "accepted plan setup cannot be safely replayed",
-            ));
-        }
+    fn rebuild_realm(&self) -> Result<(Realm, Option<String>), ScriptError> {
+        let mut realm = self.build_pinned_realm()?;
+        let setup_failure = if let Some(failure) = &self.rebuild_failure {
+            Some(failure.clone())
+        } else if self.plans.unavailable {
+            let reason = "accepted plan setup cannot be safely replayed";
+            let error = snapshot_error(reason);
+            Some(format!("failed to rebuild JS realm: {error}"))
+        } else {
+            match self.plans.restore(&realm) {
+                Ok(()) => None,
+                Err(ScriptError::Cancelled) => return Err(ScriptError::Cancelled),
+                Err(err) => {
+                    // Replay may have mutated the candidate before a mismatch was detected.
+                    drop(realm);
+                    realm = self.build_pinned_realm()?;
+                    Some(format!("failed to rebuild JS realm: {err}"))
+                },
+            }
+        };
+        let loaded = realm.loaded.as_ref().expect("rebuilt realm loaded");
+        loaded.host_state.replaying.set(false);
+        Ok((realm, setup_failure))
+    }
+
+    fn build_pinned_realm(&self) -> Result<Realm, ScriptError> {
         let startup = Rc::new(StartupInputs::new(
             Rc::clone(&self.snapshot),
             StartupMode::Replay,
@@ -649,8 +674,6 @@ impl ServeState {
         if !declared_matches(&loaded.declared, &self.initial_declared) {
             return Err(snapshot_error("declared exports diverged"));
         }
-        self.plans.restore(&realm)?;
-        loaded.host_state.replaying.set(false);
         Ok(realm)
     }
 
@@ -663,6 +686,7 @@ impl ServeState {
         });
         if let Ok(spec) = &observed.result {
             self.plans.record(env, observed.inputs, spec);
+            self.rebuild_failure = None;
         } else {
             // A failed plan may have mutated the old realm before throwing.
             self.plans.unrecorded_work = true;
@@ -686,14 +710,17 @@ impl ServeState {
                 subscriber,
                 reply,
             } => {
-                let admitted =
-                    self.realm.is_some() && self.console.borrow_mut().admit(policy, &subscriber);
+                let admitted = self.realm.is_some()
+                    && self.rebuild_failure.is_none()
+                    && self.console.borrow_mut().admit(policy, &subscriber);
                 if reply.send(admitted).is_err() {
                     tracing::debug!("console admission caller stopped waiting");
                 }
             },
             Request::Run(run) => {
-                let (keep_serving, clean) = if let Some(active) = self.realm.as_ref() {
+                let (keep_serving, clean) = if let Some(active) = self.realm.as_ref()
+                    && self.rebuild_failure.is_none()
+                {
                     self.plans.unrecorded_work = true;
                     run_script(active, inbox, &run)
                 } else {
