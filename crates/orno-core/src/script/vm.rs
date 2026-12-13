@@ -625,6 +625,7 @@ impl ServeState {
                 self.rebuild_failure = setup_failure;
                 if self.rebuild_failure.is_some() {
                     self.plans = PlanHistory::default();
+                    self.console.borrow_mut().defer_until_admitted();
                     tracing::debug!("rebuilt script VM realm requires a new plan");
                 } else {
                     self.plans.unrecorded_work = false;
