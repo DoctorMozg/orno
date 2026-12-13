@@ -67,6 +67,9 @@ Upgrading from 2.x: [How to upgrade from 2.3 to 3.0](docs/how-to/upgrade-to-3.md
 - Completions and the models probe use the named Anthropic API-version constants `ANTHROPIC_API_VERSION` and `ANTHROPIC_MODELS_API_VERSION`. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - The default LLM retry budget is 3 requests in total (`retry.max_attempts: 3` counts the first try), and 2.x made up to 4 (1 + 3 retries). ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - SDK callback results must be plain JSON in both SDKs, and other values (`Date` or `toJSON` objects in npm, `NaN`, cycles) are reported as `tool_reported`. ([#67](https://github.com/DoctorMozg/orno/pull/67))
+- The GitHub Action installs the release its own ref carries when `version` is omitted, not the latest release. ([#73](https://github.com/DoctorMozg/orno/pull/73))
+- 3.x releases are not marked Latest on GitHub, so `install.sh` without `ORNO_VERSION` and 2.x action refs without `version` install 2.x. ([#73](https://github.com/DoctorMozg/orno/pull/73))
+- The GitHub release body is the version's changelog section. ([#73](https://github.com/DoctorMozg/orno/pull/73))
 - README banner and animated GIFs restyled to the SGON brand, with a new orno mark and a light and dark banner. ([#66](https://github.com/DoctorMozg/orno/pull/66))
 
 ### Fixes
