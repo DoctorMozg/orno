@@ -13,18 +13,19 @@ use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 
 use super::jail::PipelineDir;
+use super::modules::StartupInputs;
 use super::run::{AgentInput, CallRequest, HostKind, RunLink};
 
 /// State behind the host functions. `declared_secrets` is `None` until the
 /// module has loaded, because `export const secrets` cannot be read earlier.
 pub(crate) struct HostState {
     pub(crate) jail: PipelineDir,
+    pub(crate) startup: Rc<StartupInputs>,
     pub(crate) console: RefCell<Option<Box<ConsolePolicy>>>,
     pub(crate) declared_secrets: RefCell<Option<Vec<String>>>,
     /// Set while `run()` executes; the only time a host call has somewhere to go.
     pub(crate) run: RefCell<Option<RunLink>>,
-    /// Set while draining leftover microtasks after a phase ends so native
-    /// callbacks cannot access host I/O, secrets, or console logging.
+    /// Gates access to host I/O, secrets, and console logging during retirement.
     pub(crate) draining: Cell<bool>,
 }
 
@@ -76,10 +77,11 @@ pub(crate) fn build_orno_host<'js>(
             if files.draining.get() {
                 return Err(Exception::throw_message(&ctx, "script phase has ended"));
             }
-            files
-                .jail
-                .read_text(&rel)
-                .map_err(|reason| Exception::throw_message(&ctx, &reason))
+            let text = files
+                .startup
+                .read_file(&files.jail, &rel)
+                .map_err(|reason| Exception::throw_message(&ctx, &reason))?;
+            rquickjs::String::from_str(ctx, &text)
         })?,
     )?;
 

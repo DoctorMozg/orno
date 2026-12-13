@@ -343,6 +343,99 @@ async fn undefined_and_null_results_are_no_output() {
 }
 
 #[tokio::test]
+async fn fulfilled_async_result_sees_an_earlier_queued_update() {
+    let (_dir, vm) = vm_for(
+        "const result = { text: 'before' };\n\
+         queueMicrotask(() => { result.text = 'after'; });\n\
+         return result;",
+    );
+    let mut run = start(&vm);
+
+    assert_eq!(
+        finished_bounded(&mut run, "fulfilled result")
+            .await
+            .expect("run ok"),
+        Some(json!({ "text": "after" }))
+    );
+}
+
+#[tokio::test]
+async fn result_serialization_jobs_run_with_active_host_capabilities() {
+    let (_dir, vm) = vm_for(
+        "await ctx.agent.triage('reply');\n\
+         return { get value() {\n\
+           queueMicrotask(() => { ctx.agent.triage('from serialization'); });\n\
+           return 42;\n\
+         } };",
+    );
+    let mut run = start(&vm);
+    let reply = next_call_bounded(&mut run, "call before serialization").await;
+    reply.resolve(&json!({}));
+
+    let call = next_call_bounded(&mut run, "call queued by serialization").await;
+    assert_eq!(call.payload["prompt"], "from serialization");
+    call.resolve(&json!({}));
+    assert_eq!(
+        finished_bounded(&mut run, "serialized result")
+            .await
+            .expect("run ok"),
+        Some(json!({ "value": 42 }))
+    );
+}
+
+#[rstest::rstest]
+#[case::deadline(false)]
+#[case::abort(true)]
+#[tokio::test]
+async fn pending_result_serialization_obeys_run_watchdog(#[case] abort: bool) {
+    let (_dir, vm) = vm_for(
+        "await ctx.agent.triage('reply');\n\
+         return { get value() {\n\
+           ctx.agent.triage('serialization started');\n\
+           if (ctx.run.id === 'deadline') {\n\
+             queueMicrotask(() => { while (true) {} });\n\
+             return 42;\n\
+           }\n\
+           while (true) {}\n\
+         } };",
+    );
+    let limit = if abort {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_millis(300)
+    };
+    let id = if abort { "abort" } else { "deadline" };
+    let mut run = vm.run(params_with_id(id, limit)).expect("run starts");
+    let reply = next_call_bounded(&mut run, "call before serialization").await;
+    assert_eq!(reply.payload["prompt"], "reply");
+    reply.resolve(&json!({}));
+    let serializing = next_call_bounded(&mut run, "serialization has started").await;
+    assert_eq!(serializing.payload["prompt"], "serialization started");
+
+    if abort {
+        run.abort();
+    }
+
+    let error = finished_bounded(&mut run, "interrupted serialization")
+        .await
+        .expect_err("serialization must stop at the watchdog boundary");
+    match (abort, error) {
+        (true, ScriptError::Cancelled) => {},
+        (
+            false,
+            ScriptError::Timeout {
+                phase,
+                limit: actual,
+            },
+        ) => {
+            assert_eq!(phase, "run()");
+            assert_eq!(actual, limit);
+        },
+        (_, other) => panic!("unexpected serialization outcome: {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn a_busy_loop_is_interrupted_at_the_run_deadline() {
     let (_dir, vm) = vm_for("while (true) {}");
     let mut run = vm.run(params(Duration::from_millis(200))).expect("starts");
@@ -1979,6 +2072,40 @@ async fn cleanup_bound_exhaustion_preserves_vm_reuse() {
     );
 }
 
+#[tokio::test]
+async fn abandoned_microtask_backlog_rebuilds_before_the_next_run() {
+    let (_dir, vm) = vm_for(
+        "const state = globalThis.retiredState ??= { count: 0 };\n\
+         if (ctx.run.id === 'retired') {\n\
+           state.count = 1;\n\
+           for (let i = 0; i < 16_384; i++) {\n\
+             queueMicrotask(() => { state.count++; });\n\
+           }\n\
+           ctx.agent.triage('backlog queued');\n\
+           while (true) {}\n\
+         }\n\
+         return state.count;",
+    );
+    let mut retired = vm
+        .run(params_with_id("retired", Duration::from_secs(5)))
+        .expect("retiring run starts");
+    let gate = next_call_bounded(&mut retired, "backlog is queued").await;
+    assert_eq!(gate.payload["prompt"], "backlog queued");
+    retired.abort();
+    assert!(matches!(
+        finished_bounded(&mut retired, "retirement completes with a backlog").await,
+        Err(ScriptError::Cancelled)
+    ));
+
+    let mut next = start(&vm);
+    assert_eq!(
+        finished_bounded(&mut next, "run on the recovered realm")
+            .await
+            .expect("the VM recovers"),
+        Some(json!(0))
+    );
+}
+
 #[rstest::rstest]
 #[case::bogus_ctor("Promise.prototype.constructor = function BogusPromise() {};")]
 #[case::throwing_ctor_getter(
@@ -2235,6 +2362,164 @@ async fn dirty_realm_rebuild_replays_cached_helper_after_disk_overwrite() {
 #[tokio::test]
 async fn dirty_realm_rebuild_replays_cached_helper_after_disk_deletion() {
     assert_dirty_rebuild_replays_initial_helper(HelperDiskMutation::Delete).await;
+}
+
+#[test]
+fn startup_snapshot_rejects_aggregate_module_source_bytes() {
+    let dir = TempDir::new().expect("tempdir");
+    let source = format!("/*{}*/\nexport const tag = 1;", "x".repeat(768 * 1024));
+    for helper in ["a.js", "b.js"] {
+        std::fs::write(dir.path().join(helper), &source).expect("write helper");
+    }
+    let entry = dir.path().join("pipeline.js");
+    let limits = ScriptLimits {
+        memory_bytes: 1024 * 1024,
+        ..ScriptLimits::default()
+    };
+    let single = "import { tag } from './a.js'; export function plan() { return { tag }; }";
+    std::fs::write(&entry, single).expect("write single-helper pipeline");
+    let vm = ScriptVm::load(&entry, &limits).expect("one helper fits the startup snapshot");
+    assert_eq!(
+        vm.plan(BTreeMap::new()).expect("plan ok"),
+        json!({ "tag": 1 })
+    );
+    drop(vm);
+
+    std::fs::write(&entry, format!("import './b.js'; {single}")).expect("write both imports");
+    let error = ScriptVm::load(&entry, &limits)
+        .err()
+        .expect("both inputs together exceed the startup snapshot budget");
+    let message = error.to_string();
+    assert!(
+        message.contains("initialization snapshot") && message.contains("bytes"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn startup_snapshot_rejects_aggregate_file_read_keys() {
+    let dir = TempDir::new().expect("tempdir");
+    let entry = dir.path().join("pipeline.js");
+    for i in 0..4097 {
+        std::fs::write(dir.path().join(format!("input-{i}.txt")), "").expect("write input");
+    }
+    std::fs::write(
+        &entry,
+        "import { file } from 'orno';\n\
+         for (let i = 0; i < 4097; i++) file(`input-${i}.txt`);\n\
+         export function plan() { return {}; }",
+    )
+    .expect("write pipeline");
+
+    let error = ScriptVm::load(&entry, &ScriptLimits::default())
+        .err()
+        .expect("many distinct reads exceed the startup snapshot entry limit");
+    let message = error.to_string();
+    assert!(
+        message.contains("initialization snapshot") && message.contains("entries"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn dirty_realm_rebuild_replays_startup_file_reads_and_keeps_run_reads_live() {
+    let dir = TempDir::new().expect("tempdir");
+    let input = dir.path().join("input.txt");
+    let helper_input = dir.path().join("helper.json");
+    std::fs::write(&input, "original").expect("write initial input");
+    std::fs::write(&helper_input, r#"{"tag":"helper"}"#).expect("write helper input");
+    std::fs::write(
+        dir.path().join("helper.js"),
+        "import { file } from 'orno'; export const tag = file.json('helper.json').tag;",
+    )
+    .expect("write helper");
+    let entry = dir.path().join("pipeline.js");
+    std::fs::write(
+        &entry,
+        "import { file } from 'orno';\n\
+         import { tag } from './helper.js';\n\
+         const startup = file('input.txt');\n\
+         const retained = [];\n\
+         export function plan() { return { startup, tag, count: retained.length }; }\n\
+         export async function run(ctx) {\n\
+           if (ctx.run.id === 'exhaust') {\n\
+             while (true) retained.push(new ArrayBuffer(16 * 1024));\n\
+           }\n\
+           return { startup, live: file('input.txt') };\n\
+         }",
+    )
+    .expect("write pipeline");
+    let memory_bytes = 2 * 1024 * 1024;
+    let limits = ScriptLimits {
+        memory_bytes,
+        ..ScriptLimits::default()
+    };
+    let vm = ScriptVm::load(&entry, &limits).expect("module loads");
+    std::fs::write(&input, "updated").expect("change file after load");
+    std::fs::remove_file(&helper_input).expect("delete the helper's input after load");
+
+    let mut exhaust = vm
+        .run(params_with_id("exhaust", Duration::from_secs(5)))
+        .expect("exhaustion run starts");
+    assert!(matches!(
+        finished_bounded(&mut exhaust, "exhausted run").await,
+        Err(ScriptError::MemoryLimit { limit_bytes }) if limit_bytes == memory_bytes
+    ));
+
+    assert_eq!(
+        vm.plan(BTreeMap::new()).expect("plan on the rebuilt realm"),
+        json!({ "startup": "original", "tag": "helper", "count": 0 })
+    );
+    let mut next = start(&vm);
+    assert_eq!(
+        finished_bounded(&mut next, "live read after recovery")
+            .await
+            .expect("the VM recovers"),
+        Some(json!({ "startup": "original", "live": "updated" }))
+    );
+}
+
+#[tokio::test]
+async fn successful_near_limit_run_preserves_retained_module_state() {
+    let dir = TempDir::new().expect("tempdir");
+    let entry = dir.path().join("pipeline.js");
+    std::fs::write(
+        &entry,
+        "let retained;\n\
+         export function plan() { return { retained: retained?.byteLength }; }\n\
+         export async function run(ctx) {\n\
+           if (ctx.run.id === 'allocate') retained = new ArrayBuffer(1784 * 1024);\n\
+           return retained?.byteLength;\n\
+         }",
+    )
+    .expect("write pipeline");
+    let limits = ScriptLimits {
+        memory_bytes: 2 * 1024 * 1024,
+        ..ScriptLimits::default()
+    };
+    let vm = ScriptVm::load(&entry, &limits).expect("module loads");
+    let bytes = json!(1784 * 1024);
+
+    let mut allocate = vm
+        .run(params_with_id("allocate", Duration::from_secs(5)))
+        .expect("allocation run starts");
+    assert_eq!(
+        finished_bounded(&mut allocate, "valid near-limit run")
+            .await
+            .expect("allocation fits within budget"),
+        Some(bytes.clone())
+    );
+    assert_eq!(
+        vm.plan(BTreeMap::new()).expect("plan on the same realm"),
+        json!({ "retained": bytes })
+    );
+    let mut next = start(&vm);
+    assert_eq!(
+        finished_bounded(&mut next, "run with retained state")
+            .await
+            .expect("the VM remains usable"),
+        Some(bytes)
+    );
 }
 
 #[tokio::test]
