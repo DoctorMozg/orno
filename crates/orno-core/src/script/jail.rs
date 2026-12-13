@@ -29,23 +29,25 @@ pub(crate) const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 #[cfg(unix)]
 const MAX_SYMLINK_HOPS: usize = 40;
 
-/// Read up to 4 MiB from a regular file without following a final symlink or
-/// blocking on a writerless Unix FIFO.
+/// Read up to 4 MiB from a regular file without following a final symlink on
+/// Unix or blocking on a writerless Unix FIFO.
 pub fn read_bounded_regular_file(path: &Path) -> io::Result<Vec<u8>> {
     #[cfg(unix)]
     {
-        let (bytes, _stat) = read_bounded_regular_file_with_stat(path)?;
+        let (bytes, _stat, _file) = read_bounded_regular_file_with_stat(path)?;
         Ok(bytes)
     }
     #[cfg(not(unix))]
     {
         let file = std::fs::File::open(path)?;
-        read_bounded_regular_from_file(file)
+        read_bounded_regular_from_file(&file)
     }
 }
 
 #[cfg(unix)]
-pub(crate) fn read_bounded_regular_file_with_stat(path: &Path) -> io::Result<(Vec<u8>, Stat)> {
+pub(crate) fn read_bounded_regular_file_with_stat(
+    path: &Path,
+) -> io::Result<(Vec<u8>, Stat, std::fs::File)> {
     let fd = rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -53,11 +55,12 @@ pub(crate) fn read_bounded_regular_file_with_stat(path: &Path) -> io::Result<(Ve
     )
     .map_err(io::Error::from)?;
     let stat = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
-    let bytes = read_bounded_regular_from_file(std::fs::File::from(fd))?;
-    Ok((bytes, stat))
+    let file = std::fs::File::from(fd);
+    let bytes = read_bounded_regular_from_file(&file)?;
+    Ok((bytes, stat, file))
 }
 
-fn read_bounded_regular_from_file(file: std::fs::File) -> io::Result<Vec<u8>> {
+fn read_bounded_regular_from_file(file: &std::fs::File) -> io::Result<Vec<u8>> {
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Err(io::Error::new(
@@ -87,7 +90,7 @@ fn read_bounded_regular_from_file(file: std::fs::File) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn read_bounded_utf8_from_file(file: std::fs::File, display: &str) -> Result<String, String> {
+fn read_bounded_utf8_from_file(file: &std::fs::File, display: &str) -> Result<String, String> {
     let bytes = read_bounded_regular_from_file(file).map_err(|e| {
         if e.kind() == io::ErrorKind::InvalidInput {
             format!("`{display}` is not a regular file")
@@ -169,6 +172,22 @@ fn open_verified_root(
     }
 
     Ok(root_fd)
+}
+
+#[cfg(unix)]
+fn is_nofollow_symlink_errno(err: Errno) -> bool {
+    if err == Errno::LOOP {
+        return true;
+    }
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+    if err == Errno::MLINK {
+        return true;
+    }
+    #[cfg(target_os = "netbsd")]
+    if err == Errno::FTYPE {
+        return true;
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -288,7 +307,7 @@ impl<'a> Traversal<'a> {
                 self.dir_stack.push((name, fd));
                 Ok(())
             },
-            Err(err) if matches!(err, Errno::LOOP | Errno::NOTDIR) => {
+            Err(err) if is_nofollow_symlink_errno(err) || err == Errno::NOTDIR => {
                 if let Ok(target) = rustix::fs::readlinkat(self.current_dir(), &name, Vec::new()) {
                     self.follow_symlink(target)
                 } else {
@@ -374,7 +393,7 @@ impl<'a> Traversal<'a> {
                         }
                         return Ok(file);
                     },
-                    Err(Errno::LOOP) => {
+                    Err(err) if is_nofollow_symlink_errno(err) => {
                         let target = rustix::fs::readlinkat(self.current_dir(), &name, Vec::new())
                             .map_err(|e| {
                                 format!("cannot resolve `{}`: {}", self.display, io::Error::from(e))
@@ -431,7 +450,9 @@ impl PipelineDir {
                     "not a regular file",
                 )));
             }
-            Self::pin_for_entry_with_hook(file, &entry_stat, || {})
+            let pinned = Self::pin_for_entry_with_hook(file, &entry_stat, || {})?;
+            drop(fd);
+            Ok(pinned)
         }
         #[cfg(not(unix))]
         {
@@ -531,7 +552,7 @@ impl PipelineDir {
                 return Err(format!("`{display}` is outside the pipeline directory"));
             };
             let file = Traversal::new(self, &display).open_regular(rel)?;
-            read_bounded_utf8_from_file(file, &display)
+            read_bounded_utf8_from_file(&file, &display)
         }
         #[cfg(not(unix))]
         {
@@ -541,7 +562,7 @@ impl PipelineDir {
             }
             let file = std::fs::File::open(canonical)
                 .map_err(|e| format!("cannot read `{display}`: {e}"))?;
-            read_bounded_utf8_from_file(file, &display)
+            read_bounded_utf8_from_file(&file, &display)
         }
     }
 
@@ -553,14 +574,14 @@ impl PipelineDir {
         #[cfg(unix)]
         {
             let file = Traversal::new(self, rel).open_regular(Path::new(rel))?;
-            read_bounded_utf8_from_file(file, rel)
+            read_bounded_utf8_from_file(&file, rel)
         }
         #[cfg(not(unix))]
         {
             let path = self.resolve(&self.root, rel)?;
             let file =
                 std::fs::File::open(&path).map_err(|e| format!("cannot read `{rel}`: {e}"))?;
-            read_bounded_utf8_from_file(file, rel)
+            read_bounded_utf8_from_file(&file, rel)
         }
     }
 }

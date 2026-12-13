@@ -630,3 +630,180 @@ async fn vm_wide_cancel_remains_terminal_for_subsequent_runs() {
         Err(ScriptError::Cancelled)
     ));
 }
+
+fn echo_params(run_id: &str, timeout: Duration) -> RunParams {
+    let mut p = params_with_id(run_id, timeout);
+    p.commands = vec!["echo".to_string()];
+    p
+}
+
+fn retained_ctx_vm() -> (TempDir, ScriptVm) {
+    let dir = TempDir::new().expect("tempdir");
+    std::fs::write(
+        dir.path().join("pipeline.js"),
+        "export function plan() { return {}; }\n\
+         let savedCtx;\n\
+         export async function run(ctx) {\n\
+           if (ctx.run.id === \"run1\") {\n\
+             savedCtx = ctx;\n\
+             return await ctx.cmd.echo([\"run1\"]);\n\
+           }\n\
+           let staleError = null;\n\
+           try {\n\
+             await savedCtx.cmd.echo([\"stale\"]);\n\
+           } catch (e) {\n\
+             staleError = e instanceof Error ? e.message : String(e);\n\
+           }\n\
+           const fresh = await ctx.cmd.echo([\"run2\"]);\n\
+           return { staleError, fresh };\n\
+         }\n",
+    )
+    .expect("write fixture");
+    let vm = ScriptVm::load(&dir.path().join("pipeline.js"), &ScriptLimits::default())
+        .expect("module loads");
+    (dir, vm)
+}
+
+async fn assert_run2_rejects_retained_ctx(vm: &ScriptVm) {
+    let mut run2 = vm
+        .run(echo_params("run2", Duration::from_secs(5)))
+        .expect("run2 starts");
+    let call2 = next_call_bounded(&mut run2, "run2 call").await;
+    assert_eq!(call2.kind, HostKind::Cmd);
+    assert_eq!(call2.node_id(), "echo#1");
+    assert_eq!(call2.payload["args"], json!(["run2"]));
+    call2.resolve(&json!("r2"));
+
+    let result = finished_bounded(&mut run2, "run2 finish")
+        .await
+        .expect("run2 ok")
+        .expect("run2 value");
+    assert_eq!(result["fresh"], json!("r2"));
+    let stale_error = result["staleError"]
+        .as_str()
+        .expect("stale savedCtx.cmd.echo must reject with an error");
+    assert!(!stale_error.is_empty(), "{result}");
+}
+
+#[tokio::test]
+async fn leftover_microtask_after_run_abort_does_not_leak_into_next_run() {
+    let (_dir, vm) = vm_for(
+        "if (ctx.run.id === \"run1\") {\n\
+           Promise.resolve()\n\
+             .then(() => Promise.resolve())\n\
+             .then(() => ctx.cmd.echo([\"leaked-from-run1\"]));\n\
+           ctx.cmd.echo([\"gate\"]);\n\
+           while (true) {}\n\
+         }\n\
+         return await ctx.cmd.echo([\"from-run2\"]);",
+    );
+
+    let mut run1 = vm
+        .run(echo_params("run1", Duration::from_secs(5)))
+        .expect("run1 starts");
+    let gate = next_call_bounded(&mut run1, "run1 gate call").await;
+    assert_eq!(gate.kind, HostKind::Cmd);
+    assert_eq!(gate.node_id(), "echo#1");
+    assert_eq!(gate.payload["args"], json!(["gate"]));
+
+    run1.abort();
+    assert!(matches!(
+        finished_bounded(&mut run1, "run1 aborted").await,
+        Err(ScriptError::Cancelled)
+    ));
+    drop(gate);
+
+    let mut run2 = vm
+        .run(echo_params("run2", Duration::from_secs(5)))
+        .expect("run2 starts");
+    let call2 = next_call_bounded(&mut run2, "run2 call").await;
+    assert_eq!(call2.kind, HostKind::Cmd);
+    assert_eq!(call2.node_id(), "echo#1");
+    assert_eq!(call2.payload["args"], json!(["from-run2"]));
+    call2.resolve(&json!({ "reply": "run2-ok" }));
+
+    assert_eq!(
+        finished_bounded(&mut run2, "run2 finish")
+            .await
+            .expect("run2 must finish cleanly without leaked microtask calls"),
+        Some(json!({ "reply": "run2-ok" }))
+    );
+}
+
+#[tokio::test]
+async fn retained_module_scope_ctx_from_completed_run_rejects_in_next_run() {
+    let (_dir, vm) = retained_ctx_vm();
+
+    let mut run1 = vm
+        .run(echo_params("run1", Duration::from_secs(5)))
+        .expect("run1 starts");
+    let call1 = next_call_bounded(&mut run1, "run1 call").await;
+    assert_eq!(call1.node_id(), "echo#1");
+    assert_eq!(call1.payload["args"], json!(["run1"]));
+    call1.resolve(&json!("r1"));
+    assert_eq!(
+        finished_bounded(&mut run1, "run1 finish")
+            .await
+            .expect("run1 ok"),
+        Some(json!("r1"))
+    );
+
+    assert_run2_rejects_retained_ctx(&vm).await;
+}
+
+#[tokio::test]
+async fn retained_module_scope_ctx_from_aborted_run_rejects_in_next_run() {
+    let (_dir, vm) = retained_ctx_vm();
+
+    let mut run1 = vm
+        .run(echo_params("run1", Duration::from_secs(5)))
+        .expect("run1 starts");
+    let call1 = next_call_bounded(&mut run1, "run1 call").await;
+    assert_eq!(call1.node_id(), "echo#1");
+    assert_eq!(call1.payload["args"], json!(["run1"]));
+
+    run1.abort();
+    assert!(matches!(
+        finished_bounded(&mut run1, "run1 aborted").await,
+        Err(ScriptError::Cancelled)
+    ));
+    drop(call1);
+
+    assert_run2_rejects_retained_ctx(&vm).await;
+}
+
+#[tokio::test]
+async fn caught_dynamic_import_rejection_does_not_leak_across_runs() {
+    let (_dir, vm) = vm_for(
+        "if (ctx.run.id === \"run1\") {\n\
+           return await import(\"fs\").catch(() => \"caught\");\n\
+         }\n\
+         while (true) {}",
+    );
+
+    let mut run1 = vm
+        .run(params_with_id("run1", Duration::from_secs(5)))
+        .expect("run1 starts");
+    assert_eq!(
+        finished_bounded(&mut run1, "run1 finish")
+            .await
+            .expect("run1 ok"),
+        Some(json!("caught"))
+    );
+
+    let limit = Duration::from_millis(50);
+    let mut run2 = vm.run(params_with_id("run2", limit)).expect("run2 starts");
+    match finished_bounded(&mut run2, "run2 timeout")
+        .await
+        .expect_err("run2 must fail with Timeout")
+    {
+        ScriptError::Timeout {
+            phase,
+            limit: actual,
+        } => {
+            assert_eq!(phase, "run()");
+            assert_eq!(actual, limit);
+        },
+        other => panic!("expected Timeout, got {other:?}"),
+    }
+}

@@ -79,7 +79,7 @@ impl Guards {
         if self.watchdog.cancelled() {
             return ScriptError::Cancelled;
         }
-        if self.watchdog.timed_out() {
+        if self.watchdog.expired() {
             return match phase {
                 Phase::Load => ScriptError::Timeout {
                     phase: "module load",
@@ -184,6 +184,7 @@ struct Prelude<'js> {
     make_ctx: Function<'js>,
     make_run_ctx: Function<'js>,
     configure: Function<'js>,
+    retire_run: Function<'js>,
     flush_console: Function<'js>,
     settle: Function<'js>,
     start_run: Function<'js>,
@@ -195,6 +196,7 @@ struct Loaded<'js> {
     namespace: Object<'js>,
     prelude: Prelude<'js>,
     declared: Declared,
+    host_state: Rc<HostState>,
 }
 
 fn serve(
@@ -247,9 +249,7 @@ fn serve(
                 }
             },
             Request::Run(run) => {
-                *host_state.run.borrow_mut() = Some(run.link.clone());
                 let keep_serving = run_script(ctx, &loaded, guards, inbox, &run);
-                *host_state.run.borrow_mut() = None;
                 if !keep_serving {
                     break;
                 }
@@ -302,7 +302,7 @@ fn bootstrap_orno<'js>(
     if let Err(e) = ctx.globals().remove("__orno_host") {
         tracing::debug!(error = %e, "host handoff global already gone");
     }
-    let _orno_namespace = orno_namespace.map_err(classify)?;
+    orno_namespace.map_err(classify)?;
     Ok(())
 }
 
@@ -331,6 +331,7 @@ fn load<'js>(
         make_ctx: prelude_out.get("makeCtx").map_err(classify)?,
         make_run_ctx: prelude_out.get("makeRunCtx").map_err(classify)?,
         configure: prelude_out.get("configure").map_err(classify)?,
+        retire_run: prelude_out.get("retireRun").map_err(classify)?,
         flush_console: prelude_out.get("flushConsole").map_err(classify)?,
         settle: prelude_out.get("settle").map_err(classify)?,
         start_run: prelude_out.get("startRun").map_err(classify)?,
@@ -373,6 +374,7 @@ fn load<'js>(
         namespace,
         prelude,
         declared,
+        host_state: Rc::clone(host_state),
     })
 }
 
@@ -438,13 +440,17 @@ fn run_plan<'js>(
     guards: &Guards,
     env: &std::collections::BTreeMap<String, String>,
 ) -> Result<Json, ScriptError> {
+    guards.rejected.borrow_mut().take();
     guards.watchdog.arm(guards.limits.plan_deadline);
     let outcome = call_plan(ctx, loaded, env);
     guards.watchdog.disarm();
-    match outcome {
+    let result = match outcome {
         Ok(result) => result,
         Err(e) => Err(guards.classify(CaughtError::from_error(ctx, e), Phase::Plan)),
-    }
+    };
+    drain_leftover_jobs(ctx, loaded, guards);
+    guards.rejected.borrow_mut().take();
+    result
 }
 
 /// The outer `Result` is the engine's (a throw or a limit), the inner one is
@@ -497,6 +503,34 @@ impl RunEnd {
     }
 }
 
+const MAX_DRAIN_JOB_ERRORS: usize = 1024;
+
+/// Drain any `QuickJS` microtasks left behind by an interrupted or finished phase
+/// while `host_state.run` is `None` and the active run token is retired. If the
+/// job queue cannot empty cleanly within the bound, permanently cancel the VM so
+/// a poisoned queue can never execute inside a later run.
+fn drain_leftover_jobs(ctx: &Ctx<'_>, loaded: &Loaded<'_>, guards: &Guards) {
+    if loaded.prelude.retire_run.call::<_, ()>(()).is_err() {
+        ctx.catch();
+    }
+    guards.watchdog.arm_drain_abort();
+    let mut drained = false;
+    for _ in 0..MAX_DRAIN_JOB_ERRORS {
+        match ctx.drain_jobs() {
+            Ok(()) => {
+                drained = true;
+                break;
+            },
+            Err(_job) => {},
+        }
+    }
+    guards.watchdog.disarm();
+    if !drained {
+        tracing::warn!("leftover JS job queue did not drain cleanly; cancelling VM");
+        guards.watchdog.cancel_vm();
+    }
+}
+
 /// Run `run(ctx)` to completion and report it on the run's channel. Returns
 /// `false` when the VM has been told to shut down.
 fn run_script<'js>(
@@ -506,11 +540,18 @@ fn run_script<'js>(
     inbox: &Receiver<Request>,
     run: &RunRequest,
 ) -> bool {
+    guards.rejected.borrow_mut().take();
     guards
         .watchdog
         .arm_run(run.params.timeout, Arc::clone(&run.cancel));
+    *loaded.host_state.run.borrow_mut() = Some(run.link.clone());
     let end = drive_run(ctx, loaded, guards, inbox, run);
+    *loaded.host_state.run.borrow_mut() = None;
     guards.watchdog.disarm();
+    if !end.shutdown {
+        drain_leftover_jobs(ctx, loaded, guards);
+    }
+    guards.rejected.borrow_mut().take();
     run.link.finish(end.result, end.thrown);
     !end.shutdown
 }
@@ -541,6 +582,12 @@ fn drive_run<'js>(
         }
         if guards.watchdog.cancelled() {
             return RunEnd::done(Err(ScriptError::Cancelled));
+        }
+        if guards.watchdog.expired() {
+            return RunEnd::done(Err(ScriptError::Timeout {
+                phase: "run()",
+                limit: params.timeout,
+            }));
         }
         match read_outcome(loaded) {
             Ok(Some(end)) => return end,

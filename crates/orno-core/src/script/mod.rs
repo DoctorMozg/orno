@@ -127,7 +127,7 @@ impl ScriptEntry {
             path: file.display().to_string(),
             source,
         };
-        let (bytes, entry_stat) =
+        let (bytes, entry_stat, entry_file) =
             jail::read_bounded_regular_file_with_stat(file).map_err(io_err)?;
         let blake3 = blake3::hash(&bytes).to_hex().to_string();
         let source = String::from_utf8(bytes).map_err(|e| {
@@ -138,6 +138,7 @@ impl ScriptEntry {
         })?;
         let (jail, main) =
             PipelineDir::pin_for_entry_with_hook(file, &entry_stat, before_root_open)?;
+        drop(entry_file);
         Ok(Self {
             jail,
             main,

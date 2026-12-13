@@ -37,12 +37,10 @@ impl JailResolver {
         name: &str,
         has_attributes: bool,
     ) -> std::result::Result<String, String> {
+        if has_attributes {
+            return Err(format!("`{name}` does not accept import attributes"));
+        }
         if name == ORNO_SPECIFIER {
-            if has_attributes {
-                return Err(format!(
-                    "`{ORNO_SPECIFIER}` does not accept import attributes"
-                ));
-            }
             return Ok(name.to_string());
         }
         if !(name.starts_with("./") || name.starts_with("../")) {
