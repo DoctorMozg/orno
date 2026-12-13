@@ -315,6 +315,118 @@ mod modules {
         assert_eq!(value, json!({ "text": "hello", "n": 2 }));
     }
 
+    #[test]
+    fn bare_import_with_attributes_reports_path_policy_reason() {
+        let dir = TempDir::new().expect("tempdir");
+        let js = "import \"lodash\" with { type: \"json\" };\n\
+                  export function plan() { return {}; }\n";
+        let (specifier, reason) = rejection(&dir, js);
+        assert_eq!(specifier, "lodash");
+        assert!(
+            reason.contains("relative paths inside the pipeline directory"),
+            "{reason}"
+        );
+        assert!(!reason.contains("attributes"), "{reason}");
+    }
+
+    #[test]
+    fn relative_import_with_non_empty_attributes_is_rejected() {
+        let dir = TempDir::new().expect("tempdir");
+        write(dir.path(), "helper.js", "export const x = 1;");
+        let js = "import \"./helper.js\" with { type: \"json\" };\n\
+                  export function plan() { return {}; }\n";
+        let (specifier, reason) = rejection(&dir, js);
+        assert_eq!(specifier, "./helper.js");
+        assert!(reason.contains("attributes"), "{reason}");
+    }
+
+    fn deep_pipeline_dir(root: &Path) -> std::path::PathBuf {
+        let mut dir = root.to_path_buf();
+        for i in 0..10 {
+            dir = dir.join(format!("segment_{i:02}_padding_abcdefghij"));
+        }
+        std::fs::create_dir_all(&dir).expect("mkdir deep dir");
+        let canonical = dir.canonicalize().expect("canonicalize deep dir");
+        assert!(
+            canonical.to_string_lossy().len() > 260,
+            "expected canonical path > 260 bytes, got {}",
+            canonical.display()
+        );
+        canonical
+    }
+
+    #[test]
+    fn deep_path_parent_escape_import_is_rejected_as_module_rejected() {
+        let dir = TempDir::new().expect("tempdir");
+        let work = deep_pipeline_dir(dir.path());
+        let parent = work.parent().expect("deep parent");
+        write(parent, "outside.js", "export const x = 1;");
+        write(
+            &work,
+            "pipeline.js",
+            "import \"../outside.js\";\nexport function plan() { return {}; }\n",
+        );
+
+        let err = ScriptVm::load(&work.join("pipeline.js"), &short_limits())
+            .err()
+            .expect("parent escape import in deep directory must be rejected");
+        match err {
+            ScriptError::ModuleRejected {
+                importer,
+                specifier,
+                reason,
+            } => {
+                assert!(importer.ends_with("pipeline.js"), "{importer}");
+                assert!(importer.len() > 260, "{importer}");
+                assert_eq!(specifier, "../outside.js");
+                assert!(reason.contains("outside"), "{reason}");
+            },
+            other => panic!("expected ModuleRejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deep_path_builtin_orno_import_with_attributes_is_rejected_as_module_rejected() {
+        let dir = TempDir::new().expect("tempdir");
+        let work = deep_pipeline_dir(dir.path());
+        write(
+            &work,
+            "pipeline.js",
+            "import { file } from \"orno\" with { type: \"json\" };\n\
+             export function plan() { return { t: typeof file }; }\n",
+        );
+
+        let err = ScriptVm::load(&work.join("pipeline.js"), &short_limits())
+            .err()
+            .expect("orno import with attributes in deep directory must be rejected");
+        match err {
+            ScriptError::ModuleRejected {
+                importer,
+                specifier,
+                reason,
+            } => {
+                assert!(importer.ends_with("pipeline.js"), "{importer}");
+                assert!(importer.len() > 260, "{importer}");
+                assert_eq!(specifier, "orno");
+                assert!(reason.contains("attributes"), "{reason}");
+            },
+            other => panic!("expected ModuleRejected, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trailing_slash_on_regular_file_fails_in_file_helper() {
+        let dir = TempDir::new().expect("tempdir");
+        write(dir.path(), "note.txt", "secret-note");
+        let vm = load_in(&dir, &pipeline_js("return { v: file(\"note.txt/\") };")).expect("loads");
+        let Err(ScriptError::Exception { message, .. }) = vm.plan(env()) else {
+            panic!("file(\"note.txt/\") must throw instead of reading note.txt");
+        };
+        assert!(message.contains("note.txt/"), "{message}");
+        assert!(!message.contains("secret-note"), "{message}");
+    }
+
     #[rstest]
     #[case::parent("file(\"../x\")", "")]
     #[case::absolute("file(\"/etc/hostname\")", "relative")]
@@ -446,7 +558,76 @@ mod sandbox {
         let err = vm
             .plan(env())
             .expect_err("runaway microtask chain in plan() must fail");
-        assert!(matches!(err, ScriptError::Cancelled), "{err:?}");
+        assert!(
+            matches!(
+                err,
+                ScriptError::Timeout {
+                    phase: "plan()",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn plan_self_requeuing_microtask_chain_times_out_under_plan_deadline() {
+        let dir = TempDir::new().expect("tempdir");
+        let js = pipeline_js(&format!(
+            "Promise.resolve().then(function loop() {{\n\
+               return Promise.resolve().then(loop);\n\
+             }});\n\
+             return {{ {BUDGET} }};"
+        ));
+        write(dir.path(), "pipeline.js", &js);
+        let limit = Duration::from_millis(100);
+        let limits = ScriptLimits {
+            plan_deadline: limit,
+            ..short_limits()
+        };
+        let vm = ScriptVm::load(&dir.path().join("pipeline.js"), &limits).expect("loads");
+        let err = vm
+            .plan(env())
+            .expect_err("self-requeuing microtask chain in plan() must time out");
+        assert!(
+            matches!(
+                err,
+                ScriptError::Timeout {
+                    phase: "plan()",
+                    limit: actual,
+                } if actual == limit
+            ),
+            "expected plan() timeout, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn plan_microtask_oom_is_classified_as_memory_limit() {
+        let dir = TempDir::new().expect("tempdir");
+        let js = pipeline_js(&format!(
+            "Promise.resolve().then(() => {{\n\
+               const a = [];\n\
+               while (true) a.push(\"x\".repeat(65536));\n\
+             }});\n\
+             return {{ {BUDGET} }};"
+        ));
+        write(dir.path(), "pipeline.js", &js);
+        let memory_bytes = 4 * 1024 * 1024;
+        let limits = ScriptLimits {
+            memory_bytes,
+            ..short_limits()
+        };
+        let vm = ScriptVm::load(&dir.path().join("pipeline.js"), &limits).expect("loads");
+        let err = vm
+            .plan(env())
+            .expect_err("OOM in microtask queued by plan() must report MemoryLimit");
+        assert!(
+            matches!(
+                err,
+                ScriptError::MemoryLimit { limit_bytes } if limit_bytes == memory_bytes
+            ),
+            "expected MemoryLimit({memory_bytes}), got {err:?}"
+        );
     }
 
     #[test]
@@ -1125,6 +1306,69 @@ mod bootstrap_isolation {
             "console output must flush on admit_console: {captured_after}"
         );
     }
+
+    #[test]
+    fn leftover_microtask_console_log_after_plan_failure_is_not_admitted() {
+        let dir = TempDir::new().expect("tempdir");
+        let js = "\
+            export const env = [\"MODE\"];\n\
+            console.log(\"valid-load-log\");\n\
+            export function plan(ctx) {\n\
+              if (ctx.env.MODE === \"fail\") {\n\
+                console.log(\"valid-plan-before-throw\");\n\
+                Promise.resolve().then(() => {\n\
+                  console.log(\"post-plan-leak\");\n\
+                });\n\
+                throw new Error(\"plan failed\");\n\
+              }\n\
+              console.log(\"valid-plan-ok\");\n\
+              return { budget: { max_agent_calls: 1, timeout_secs: 60 } };\n\
+            }\n";
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(CaptureWriter(Arc::clone(&buf)))
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let redactor = Arc::new(Redactor::new(&BTreeMap::new()));
+
+        let captured_before = tracing::subscriber::with_default(subscriber, || {
+            let vm = load_in(&dir, js).expect("loads");
+            let err = vm
+                .plan(BTreeMap::from([("MODE".to_string(), "fail".to_string())]))
+                .expect_err("failing plan() must return error");
+            assert!(
+                matches!(err, ScriptError::Exception { ref message, .. } if message.contains("plan failed")),
+                "{err:?}"
+            );
+            let value = vm
+                .plan(BTreeMap::from([("MODE".to_string(), "ok".to_string())]))
+                .expect("subsequent valid plan() must succeed");
+            let spec =
+                PipelineSpec::from_plan_value(value, &vm.declared().secrets).expect("valid spec");
+            let before = String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8");
+            vm.admit_console(&spec, &redactor);
+            before
+        });
+
+        let captured_after = String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8");
+        assert!(
+            !captured_before.contains("valid-load-log")
+                && !captured_before.contains("valid-plan-before-throw")
+                && !captured_before.contains("valid-plan-ok")
+                && !captured_before.contains("post-plan-leak"),
+            "console output must stay deferred before admit_console: {captured_before}"
+        );
+        assert!(
+            captured_after.contains("valid-load-log")
+                && captured_after.contains("valid-plan-before-throw")
+                && captured_after.contains("valid-plan-ok"),
+            "valid load() and plan() logs must flush on admit_console: {captured_after}"
+        );
+        assert!(
+            !captured_after.contains("post-plan-leak"),
+            "leftover microtask console.log during drain must not be admitted: {captured_after}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -1439,6 +1683,30 @@ mod jail_isolation {
             .expect("canonical inside-jail absolute symlink must read through anchored root_fd");
         assert_ne!(canon_text, "OUTSIDE-SENTINEL");
         assert_eq!(canon_text, "target-bytes");
+    }
+
+    #[test]
+    fn trailing_slash_on_regular_file_and_symlink_target_is_rejected() {
+        let dir = TempDir::new().expect("tempdir");
+        write(
+            dir.path(),
+            "pipeline.js",
+            "export function plan() { return {}; }",
+        );
+        write(dir.path(), "note.txt", "regular-note");
+        symlink("note.txt/", dir.path().join("alias_slash.txt"))
+            .expect("symlink with trailing slash");
+
+        let (jail, _) = PipelineDir::of_file(&dir.path().join("pipeline.js")).expect("jail");
+
+        assert!(
+            jail.read_text("note.txt/").is_err(),
+            "read_text must reject trailing slash on a regular file"
+        );
+        assert!(
+            jail.read_text("alias_slash.txt").is_err(),
+            "read_text must reject a symlink whose target ends with `/` on a regular file"
+        );
     }
 }
 

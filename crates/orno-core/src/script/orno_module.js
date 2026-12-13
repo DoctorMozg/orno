@@ -17,8 +17,6 @@ const {
 const jsonParse = JSON.parse;
 const jsonStringify = JSON.stringify;
 const arrayIsArray = Array.isArray;
-const arrayFrom = Array.from;
-const BuiltinSet = Set;
 const BuiltinTypeError = TypeError;
 const BuiltinError = Error;
 
@@ -32,7 +30,7 @@ const readJson = objectFreeze((rel) => {
 
 export const file = objectFreeze(objectAssign((rel) => host.readFile(rel), { json: readJson }));
 
-export const secret = (name, options = {}) => {
+export const secret = objectFreeze((name, options = {}) => {
   host.checkSecret(name);
   const { prefix, ...rest } = options;
   const unknown = objectKeys(rest);
@@ -46,9 +44,9 @@ export const secret = (name, options = {}) => {
     throw new BuiltinTypeError(`secret(${jsonStringify(name)}): \`prefix\` must be a string`);
   }
   return objectFreeze({ $secret: name, prefix });
-};
+});
 
-export const fence = (text) => host.fence(text);
+export const fence = objectFreeze((text) => host.fence(text));
 
 const optionalField = Symbol("optionalField");
 
@@ -71,33 +69,38 @@ const requireFragment = (value, where) => {
 };
 
 export const schema = objectFreeze({
-  string: () => ({ type: "string" }),
-  number: () => ({ type: "number" }),
-  integer: () => ({ type: "integer" }),
-  boolean: () => ({ type: "boolean" }),
-  null: () => ({ type: "null" }),
-  enum(values) {
+  string: objectFreeze(() => ({ type: "string" })),
+  number: objectFreeze(() => ({ type: "number" })),
+  integer: objectFreeze(() => ({ type: "integer" })),
+  boolean: objectFreeze(() => ({ type: "boolean" })),
+  null: objectFreeze(() => ({ type: "null" })),
+  enum: objectFreeze((values) => {
     if (!arrayIsArray(values) || values.length === 0) {
       throw new BuiltinTypeError("schema.enum(): expected a non-empty array of strings");
     }
-    const choices = arrayFrom(values);
-    for (let i = 0; i < choices.length; i++) {
-      if (typeof choices[i] !== "string") {
+    const len = values.length;
+    const choices = [];
+    const seen = objectCreate(null);
+    for (let i = 0; i < len; i++) {
+      const value = values[i];
+      if (typeof value !== "string") {
         throw new BuiltinTypeError("schema.enum(): expected an array of strings");
       }
-    }
-    if (new BuiltinSet(choices).size !== choices.length) {
-      throw new BuiltinTypeError("schema.enum(): values must be unique");
+      if (objectHasOwn(seen, value)) {
+        throw new BuiltinTypeError("schema.enum(): values must be unique");
+      }
+      seen[value] = true;
+      choices[i] = value;
     }
     return { type: "string", enum: choices };
-  },
-  array(items) {
+  }),
+  array: objectFreeze((items) => {
     return { type: "array", items: requireFragment(items, "schema.array()") };
-  },
-  optional(field) {
+  }),
+  optional: objectFreeze((field) => {
     return objectFreeze({ [optionalField]: requireFragment(field, "schema.optional()") });
-  },
-  object(fields) {
+  }),
+  object: objectFreeze((fields) => {
     if (!isPlainObject(fields) || isOptional(fields)) {
       throw new BuiltinTypeError("schema.object(): expected an object of field schemas");
     }
@@ -116,5 +119,5 @@ export const schema = objectFreeze({
       }
     }
     return { type: "object", properties, required, additionalProperties: false };
-  },
+  }),
 });

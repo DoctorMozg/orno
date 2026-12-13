@@ -174,8 +174,15 @@ fn read_bounded_utf8_from_verified_file(
 
 #[cfg(unix)]
 enum Step {
+    CurDir,
     Parent,
     Normal(OsString),
+}
+
+#[cfg(unix)]
+fn path_requires_dir(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes == b"." || bytes.ends_with(b"/") || bytes.ends_with(b"/.")
 }
 
 #[cfg(unix)]
@@ -329,7 +336,7 @@ impl<'a> Traversal<'a> {
         resolved
     }
 
-    fn parse_relative_steps(&self, path: &Path) -> Result<Vec<Step>, String> {
+    fn parse_relative_steps(&self, path: &Path, require_dir: bool) -> Result<Vec<Step>, String> {
         let mut steps = Vec::new();
         for comp in path.components() {
             match comp {
@@ -344,11 +351,14 @@ impl<'a> Traversal<'a> {
                 },
             }
         }
+        if require_dir || path_requires_dir(path) {
+            steps.push(Step::CurDir);
+        }
         Ok(steps)
     }
 
     fn enqueue_relative(&mut self, path: &Path) -> Result<(), String> {
-        for step in self.parse_relative_steps(path)? {
+        for step in self.parse_relative_steps(path, false)? {
             self.remaining.push_back(step);
         }
         Ok(())
@@ -379,6 +389,7 @@ impl<'a> Traversal<'a> {
             ));
         }
         let target = PathBuf::from(OsString::from_vec(target_cstr.into_bytes()));
+        let force_dir = path_requires_dir(&target);
         let rel_target = if target.is_absolute() {
             let stripped = self.strip_absolute_jail_prefix(&target)?;
             self.dir_stack.clear();
@@ -386,7 +397,7 @@ impl<'a> Traversal<'a> {
         } else {
             target.as_path()
         };
-        let steps = self.parse_relative_steps(rel_target)?;
+        let steps = self.parse_relative_steps(rel_target, force_dir)?;
         for step in steps.into_iter().rev() {
             self.remaining.push_front(step);
         }
@@ -434,6 +445,7 @@ impl<'a> Traversal<'a> {
         self.enqueue_relative(base_rel)?;
         while let Some(step) = self.remaining.pop_front() {
             match step {
+                Step::CurDir => {},
                 Step::Parent => self.pop_parent()?,
                 Step::Normal(name) => self.step_into_dir(name)?,
             }
@@ -446,6 +458,7 @@ impl<'a> Traversal<'a> {
         self.enqueue_relative(rel)?;
         while let Some(step) = self.remaining.pop_front() {
             match step {
+                Step::CurDir => {},
                 Step::Parent => self.pop_parent()?,
                 Step::Normal(name) if !self.remaining.is_empty() => self.step_into_dir(name)?,
                 Step::Normal(name) => {
@@ -474,11 +487,15 @@ impl<'a> Traversal<'a> {
     fn open_resolved_regular_no_symlinks(
         mut self,
         rel_path: &Path,
+        require_dir: bool,
     ) -> Result<(std::fs::File, u64), String> {
-        let steps = self.parse_relative_steps(rel_path)?;
+        let steps = self.parse_relative_steps(rel_path, require_dir)?;
         let mut names = Vec::with_capacity(steps.len());
         for step in steps {
             match step {
+                Step::CurDir => {
+                    return Err(format!("`{}` is not a regular file", self.display));
+                },
                 Step::Parent => {
                     return Err(format!(
                         "`{}` resolves outside the pipeline directory",
@@ -515,6 +532,7 @@ impl<'a> Traversal<'a> {
         self.enqueue_relative(rel_path)?;
         while let Some(step) = self.remaining.pop_front() {
             match step {
+                Step::CurDir => {},
                 Step::Parent => self.pop_parent()?,
                 Step::Normal(name) if !self.remaining.is_empty() => self.step_into_dir(name)?,
                 Step::Normal(name) => match rustix::fs::openat(
@@ -666,11 +684,12 @@ impl PipelineDir {
         #[cfg(unix)]
         {
             let display = canonical.display().to_string();
+            let require_dir = path_requires_dir(canonical);
             let Ok(rel) = canonical.strip_prefix(&self.root) else {
                 return Err(format!("`{display}` is outside the pipeline directory"));
             };
-            let (file, len) =
-                Traversal::new(self, &display).open_resolved_regular_no_symlinks(rel)?;
+            let (file, len) = Traversal::new(self, &display)
+                .open_resolved_regular_no_symlinks(rel, require_dir)?;
             read_bounded_utf8_from_verified_file(&file, len, &display)
         }
         #[cfg(not(unix))]

@@ -10,11 +10,12 @@
   const reflectGet = Reflect.get;
   const builtinString = String;
   const isWellFormed = Function.call.bind(String.prototype.isWellFormed);
+  const numberToString = Function.call.bind(Number.prototype.toString);
+  const stringPadStart = Function.call.bind(String.prototype.padStart);
   const {
     create,
     entries: objectEntries,
     freeze: objectFreeze,
-    fromEntries: objectFromEntries,
     getOwnPropertyDescriptor,
     getOwnPropertyNames,
     getPrototypeOf,
@@ -45,12 +46,52 @@
   const BuiltinReferenceError = ReferenceError;
   const BuiltinPromise = Promise;
   const promisePrototype = Promise.prototype;
-  const promiseReject = Promise.reject.bind(Promise);
+  const BuiltinSymbol = Symbol;
+  const BuiltinWeakSet = WeakSet;
+  const weakSetAdd = Function.call.bind(WeakSet.prototype.add);
+  const weakSetHas = Function.call.bind(WeakSet.prototype.has);
   const arrayIncludes = Function.call.bind(Array.prototype.includes);
   const arrayEvery = Function.call.bind(Array.prototype.every);
-  const arrayMap = Function.call.bind(Array.prototype.map);
   const arrayJoin = Function.call.bind(Array.prototype.join);
-  const opaqueSnapshot = Symbol();
+  const opaqueSnapshot = BuiltinSymbol();
+
+  const rejectBuiltin = (error) => new BuiltinPromise((_, reject) => reject(error));
+
+  const defineData = (target, key, value, writable, enumerable, configurable) => {
+    const desc = create(null);
+    desc.value = value;
+    desc.writable = writable;
+    desc.enumerable = enumerable;
+    desc.configurable = configurable;
+    reflectDefineProperty(target, key, desc);
+  };
+
+  const rejectionSym = BuiltinSymbol("orno.module_rejection");
+  const trackedRejections = new BuiltinWeakSet();
+  // Format rejection errors in JS so long paths bypass QuickJS's 256-byte C error buffer.
+  const makeRejection = (importer, specifier, reason) => {
+    const err = new BuiltinReferenceError(
+      `Error resolving module '${specifier}' from '${importer}': ${reason}`,
+    );
+    const meta = setPrototypeOf({ importer, specifier, reason }, null);
+    objectFreeze(meta);
+    defineData(err, rejectionSym, meta, false, false, false);
+    weakSetAdd(trackedRejections, err);
+    return err;
+  };
+  const takeRejection = (value) => {
+    if (
+      value === null ||
+      (typeof value !== "object" && typeof value !== "function") ||
+      isProxy(value) ||
+      !weakSetHas(trackedRejections, value) ||
+      !hasOwn(value, rejectionSym)
+    ) {
+      return null;
+    }
+    const desc = getOwnPropertyDescriptor(value, rejectionSym);
+    return desc && hasOwn(desc, "value") ? desc.value : null;
+  };
 
   const isArrayIndex = (key) => `${key >>> 0}` === key && (key >>> 0) < 0xffffffff;
   const hasArrayIndex = (prototype) => {
@@ -129,7 +170,12 @@
 
   // Keep deferred snapshots in the VM heap so they count toward its memory limit.
   let pendingConsole = setPrototypeOf([], null);
+  let jsDraining = false;
+  const setDraining = (flag) => {
+    jsDraining = !!flag;
+  };
   const logger = (level) => (...args) => {
+    if (jsDraining) return;
     // The legacy map finishes rendering every argument before join coerces any result.
     const snapshots = setPrototypeOf([], null);
     for (let i = 0; i < args.length; i++) snapshots[i] = snapshot(args[i]);
@@ -165,6 +211,7 @@
   class FrozenDate extends Date {
     constructor(...args) {
       if (args.length === 0) super(frozenNow);
+      else if (args.length === 1) super(args[0]);
       else super(...args);
     }
     static now() {
@@ -210,7 +257,7 @@
     outcome = undefined;
   };
 
-  const hex8 = () => mathFloor(rand() * 4294967296).toString(16).padStart(8, "0");
+  const hex8 = () => stringPadStart(numberToString(mathFloor(rand() * 4294967296), 16), 8, "0");
   const fenceTag = () => `untrusted-${hex8()}${hex8()}`;
   const fenceWithTag = (text, tag) => `<${tag}>\n${text}\n</${tag}>`;
   const fence = (text) => {
@@ -248,16 +295,21 @@
   const staleContextError = () => new BuiltinError("orno: stale run context");
 
   const known = (runToken, kind, names, make) => {
-    const table = objectFreeze(objectFromEntries(arrayMap(names, (n) => [n, make(runToken, n)])));
+    const table = create(null);
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      defineData(table, name, make(runToken, name), false, true, false);
+    }
+    objectFreeze(table);
     return new BuiltinProxy(table, {
       get(target, key, receiver) {
         if (typeof key === "symbol" || key === "then" || key === "toJSON" || hasOwn(target, key)) {
           return reflectGet(target, key, receiver);
         }
         const declared = names.length ? arrayJoin(names, ", ") : "none";
-        return async () => {
-          if (runToken !== activeRun) throw staleContextError();
-          throw new BuiltinTypeError(`unknown ${kind} \`${key}\`; declared: ${declared}`);
+        return () => {
+          if (runToken !== activeRun) return rejectBuiltin(staleContextError());
+          return rejectBuiltin(new BuiltinTypeError(`unknown ${kind} \`${key}\`; declared: ${declared}`));
         };
       },
     });
@@ -290,7 +342,7 @@
 
   const dispatch = (runToken, kind, name, payload, { phase, label }, inputJson) => {
     if (runToken !== activeRun) {
-      return promiseReject(staleContextError());
+      return rejectBuiltin(staleContextError());
     }
     return new BuiltinPromise((resolve, reject) => {
       const seq = (mapGet(seqByName, name) ?? 0) + 1;
@@ -335,89 +387,108 @@
     return history;
   };
 
-  const agentCall = (runToken, name) => async (prompt, opts) => {
-    if (runToken !== activeRun) throw staleContextError();
-    const where = `ctx.agent.${name}`;
-    if (typeof prompt !== "string") throw new BuiltinTypeError(`${where}: prompt must be a string`);
-    const o = checkOpts(where, opts, ["input", "timeout_secs", "workspace", "history"]);
-    const workspace = checkWorkspace(where, o.workspace);
-    const history = checkHistory(where, o.history);
-    let inputJson;
-    let text = prompt;
-    if (o.input !== undefined) {
-      // Resolve the serializer before the second input read, like JSON.stringify(o.input).
-      const jsonObject = JSON;
-      const { json, inspectable } = jsonSnapshot(jsonObject, jsonObject.stringify, o.input);
-      if (json === undefined) throw new BuiltinTypeError(`${where}: input is not JSON-serializable`);
-      if (typeof json !== "string") throw new BuiltinTypeError("fence(text) needs a string");
-      const tag = fenceTag();
-      // Serialization hooks see the same fenced prompt as in the legacy payload.
-      text = `${prompt}\n\n${fenceWithTag(json, tag)}`;
-      inputJson = `{"json":${stringify(json)},"inspectable":${inspectable},"tag":${stringify(tag)},"prompt":${stringify(prompt)}}`;
+  const agentCall = (runToken, name) => (prompt, opts) => {
+    try {
+      if (runToken !== activeRun) throw staleContextError();
+      const where = `ctx.agent.${name}`;
+      if (typeof prompt !== "string") throw new BuiltinTypeError(`${where}: prompt must be a string`);
+      const o = checkOpts(where, opts, ["input", "timeout_secs", "workspace", "history"]);
+      const workspace = checkWorkspace(where, o.workspace);
+      const history = checkHistory(where, o.history);
+      let inputJson;
+      let text = prompt;
+      if (o.input !== undefined) {
+        // Resolve the serializer before the second input read, like JSON.stringify(o.input).
+        const jsonObject = JSON;
+        const { json, inspectable } = jsonSnapshot(jsonObject, jsonObject.stringify, o.input);
+        if (json === undefined) throw new BuiltinTypeError(`${where}: input is not JSON-serializable`);
+        if (typeof json !== "string") throw new BuiltinTypeError("fence(text) needs a string");
+        const tag = fenceTag();
+        // Serialization hooks see the same fenced prompt as in the legacy payload.
+        text = `${prompt}\n\n${fenceWithTag(json, tag)}`;
+        inputJson = `{"json":${stringify(json)},"inspectable":${inspectable},"tag":${stringify(tag)},"prompt":${stringify(prompt)}}`;
+      }
+      // Input serialization can change an option before dispatch.
+      const payload = { prompt: text, timeout_secs: o.timeout_secs, workspace, history };
+      return dispatch(runToken, "agent", name, payload, o, inputJson);
+    } catch (e) {
+      return rejectBuiltin(e);
     }
-    // Input serialization can change an option before dispatch.
-    const payload = { prompt: text, timeout_secs: o.timeout_secs, workspace, history };
-    return dispatch(runToken, "agent", name, payload, o, inputJson);
   };
 
-  const cmdCall = (runToken, name) => async (args, opts) => {
-    if (runToken !== activeRun) throw staleContextError();
-    const where = `ctx.cmd.${name}`;
-    if (args !== undefined && !(isArray(args) && arrayEvery(args, (a) => typeof a === "string"))) {
-      throw new BuiltinTypeError(`${where}: args must be an array of strings`);
+  const cmdCall = (runToken, name) => (args, opts) => {
+    try {
+      if (runToken !== activeRun) throw staleContextError();
+      const where = `ctx.cmd.${name}`;
+      if (args !== undefined && !(isArray(args) && arrayEvery(args, (a) => typeof a === "string"))) {
+        throw new BuiltinTypeError(`${where}: args must be an array of strings`);
+      }
+      const o = checkOpts(where, opts, ["stdin", "env", "timeout_secs", "workspace"]);
+      const workspace = checkWorkspace(where, o.workspace);
+      if (o.stdin !== undefined && typeof o.stdin !== "string") {
+        throw new BuiltinTypeError(`${where}: stdin must be a string`);
+      }
+      if (o.env !== undefined) {
+        const ok = o.env !== null && typeof o.env === "object" && arrayEvery(objectValues(o.env), (v) => typeof v === "string");
+        if (!ok) throw new BuiltinTypeError(`${where}: env must be an object of strings`);
+      }
+      return dispatch(runToken, "cmd", name, {
+        args: args ?? [],
+        stdin: o.stdin,
+        env: o.env,
+        timeout_secs: o.timeout_secs,
+        workspace,
+      }, o);
+    } catch (e) {
+      return rejectBuiltin(e);
     }
-    const o = checkOpts(where, opts, ["stdin", "env", "timeout_secs", "workspace"]);
-    const workspace = checkWorkspace(where, o.workspace);
-    if (o.stdin !== undefined && typeof o.stdin !== "string") {
-      throw new BuiltinTypeError(`${where}: stdin must be a string`);
-    }
-    if (o.env !== undefined) {
-      const ok = o.env !== null && typeof o.env === "object" && arrayEvery(objectValues(o.env), (v) => typeof v === "string");
-      if (!ok) throw new BuiltinTypeError(`${where}: env must be an object of strings`);
-    }
-    return dispatch(runToken, "cmd", name, {
-      args: args ?? [],
-      stdin: o.stdin,
-      env: o.env,
-      timeout_secs: o.timeout_secs,
-      workspace,
-    }, o);
   };
 
   // `base` is resolved here so the same call hashes the same on every run.
-  const worktreeCreate = (runToken) => async (opts) => {
-    if (runToken !== activeRun) throw staleContextError();
-    const where = "ctx.worktree.create";
-    const o = checkOpts(where, opts, ["name", "base"]);
-    if (typeof o.name !== "string") throw new BuiltinTypeError(`${where}: name must be a string`);
-    if (o.base !== undefined && typeof o.base !== "string") {
-      throw new BuiltinTypeError(`${where}: base must be a string`);
+  const worktreeCreate = (runToken) => (opts) => {
+    try {
+      if (runToken !== activeRun) throw staleContextError();
+      const where = "ctx.worktree.create";
+      const o = checkOpts(where, opts, ["name", "base"]);
+      if (typeof o.name !== "string") throw new BuiltinTypeError(`${where}: name must be a string`);
+      if (o.base !== undefined && typeof o.base !== "string") {
+        throw new BuiltinTypeError(`${where}: base must be a string`);
+      }
+      return dispatch(runToken, "worktree", "worktree", { name: o.name, base: o.base ?? "HEAD" }, o);
+    } catch (e) {
+      return rejectBuiltin(e);
     }
-    return dispatch(runToken, "worktree", "worktree", { name: o.name, base: o.base ?? "HEAD" }, o);
   };
 
   // The queue keeps the worktree objects' name, path and base commit; the host
   // checks each against what this run created.
-  const mergeCall = (runToken) => async (opts) => {
-    if (runToken !== activeRun) throw staleContextError();
-    const where = "ctx.merge";
-    const o = checkOpts(where, opts, ["into", "branches", "verify", "message"]);
-    if (typeof o.into !== "string") throw new BuiltinTypeError(`${where}: into must be a branch name string`);
-    if (!isArray(o.branches) || o.branches.length === 0) {
-      throw new BuiltinTypeError(`${where}: branches must be a non-empty array of worktrees`);
+  const mergeCall = (runToken) => (opts) => {
+    try {
+      if (runToken !== activeRun) throw staleContextError();
+      const where = "ctx.merge";
+      const o = checkOpts(where, opts, ["into", "branches", "verify", "message"]);
+      if (typeof o.into !== "string") throw new BuiltinTypeError(`${where}: into must be a branch name string`);
+      if (!isArray(o.branches) || o.branches.length === 0) {
+        throw new BuiltinTypeError(`${where}: branches must be a non-empty array of worktrees`);
+      }
+      if (o.verify !== undefined && typeof o.verify !== "string") {
+        throw new BuiltinTypeError(`${where}: verify must be a string`);
+      }
+      if (o.message !== undefined && typeof o.message !== "string") {
+        throw new BuiltinTypeError(`${where}: message must be a string`);
+      }
+      const branches = [];
+      for (let i = 0; i < o.branches.length; i++) {
+        const b = o.branches[i];
+        const ok = b !== null && typeof b === "object" &&
+          typeof b.name === "string" && typeof b.path === "string" && typeof b.base_sha === "string";
+        if (!ok) throw new BuiltinTypeError(`${where}: branches must be the objects ctx.worktree.create returned`);
+        defineData(branches, i, { name: b.name, path: b.path, base_sha: b.base_sha }, true, true, true);
+      }
+      return dispatch(runToken, "merge", "merge", { into: o.into, branches, verify: o.verify, message: o.message }, o);
+    } catch (e) {
+      return rejectBuiltin(e);
     }
-    if (o.verify !== undefined && typeof o.verify !== "string") {
-      throw new BuiltinTypeError(`${where}: verify must be a string`);
-    }
-    if (o.message !== undefined && typeof o.message !== "string") {
-      throw new BuiltinTypeError(`${where}: message must be a string`);
-    }
-    const branches = arrayMap(o.branches, (b) => {
-      const ok = b !== null && typeof b === "object" && arrayEvery(["name", "path", "base_sha"], (k) => typeof b[k] === "string");
-      if (!ok) throw new BuiltinTypeError(`${where}: branches must be the objects ctx.worktree.create returned`);
-      return { name: b.name, path: b.path, base_sha: b.base_sha };
-    });
-    return dispatch(runToken, "merge", "merge", { into: o.into, branches, verify: o.verify, message: o.message }, o);
   };
 
   const makeRunCtx = (env, runId, agents, commands, worktrees) => {
@@ -437,7 +508,9 @@
   };
 
   const describe = (error) => {
+    let rejected = null;
     try {
+      rejected = takeRejection(error);
       if (error instanceof BuiltinError) {
         const name = error.name;
         const label = name === "Error" ? name : error.name;
@@ -451,6 +524,7 @@
         return {
           message: detail,
           stack: stackText,
+          rejected,
           opaque_throw: asString !== builtinString || isProxy(error) || typeof name !== "string" || typeof label !== "string" ||
             typeof message !== "string" || (stack != null && typeof stack !== "string"),
         };
@@ -459,11 +533,12 @@
       return {
         message: `thrown non-error value: ${value}`,
         stack: "",
+        rejected,
         thrown_json: kind === "json" ? value : undefined,
         opaque_throw: kind === "opaque",
       };
     } catch {
-      return { message: "unprintable exception", stack: "", opaque_throw: true };
+      return { message: "unprintable exception", stack: "", rejected, opaque_throw: true };
     }
   };
 
@@ -496,12 +571,7 @@
         ) {
           const ctorDesc = getOwnPropertyDescriptor(promisePrototype, "constructor");
           if (!ctorDesc || !hasOwn(ctorDesc, "value") || ctorDesc.value !== BuiltinPromise) {
-            reflectDefineProperty(pendingResult, "constructor", {
-              value: BuiltinPromise,
-              writable: true,
-              enumerable: false,
-              configurable: true,
-            });
+            defineData(pendingResult, "constructor", BuiltinPromise, true, false, true);
           }
         }
         const value = await pendingResult;
@@ -513,5 +583,18 @@
   };
   const takeOutcome = () => outcome;
 
-  return { makeCtx, makeRunCtx, configure, retireRun, flushConsole, settle, startRun, takeOutcome, fence };
+  return {
+    makeCtx,
+    makeRunCtx,
+    configure,
+    retireRun,
+    setDraining,
+    flushConsole,
+    settle,
+    startRun,
+    takeOutcome,
+    fence,
+    makeRejection,
+    takeRejection,
+  };
 }

@@ -208,6 +208,8 @@ fn pre_root_open_symlink_swap_to_outside_is_rejected() {
 #[cfg(unix)]
 #[test]
 fn pre_root_open_distinct_directory_swap_is_rejected() {
+    use std::os::unix::fs::MetadataExt;
+
     let outer = TempDir::new().expect("outer");
     let root = outer.path().join("root");
     let impostor = outer.path().join("impostor");
@@ -215,8 +217,26 @@ fn pre_root_open_distinct_directory_swap_is_rejected() {
                export function plan() { return { text: file(\"sentinel.txt\") }; }\n";
     write_bytes(&root, "pipeline.js", js);
     write_bytes(&root, "sentinel.txt", b"inside");
-    write_bytes(&impostor, "pipeline.js", js);
+    std::fs::create_dir_all(&impostor).expect("mkdir impostor");
+    std::fs::hard_link(root.join("pipeline.js"), impostor.join("pipeline.js"))
+        .expect("hard-link pipeline.js into impostor");
     write_bytes(&impostor, "sentinel.txt", b"IMPOSTOR_SENTINEL");
+
+    let root_meta = std::fs::metadata(&root).expect("root metadata");
+    let impostor_meta = std::fs::metadata(&impostor).expect("impostor metadata");
+    assert_ne!(
+        (root_meta.dev(), root_meta.ino()),
+        (impostor_meta.dev(), impostor_meta.ino()),
+        "root and impostor must be distinct directories"
+    );
+    let root_entry_meta = std::fs::metadata(root.join("pipeline.js")).expect("root entry metadata");
+    let impostor_entry_meta =
+        std::fs::metadata(impostor.join("pipeline.js")).expect("impostor entry metadata");
+    assert_eq!(
+        (root_entry_meta.dev(), root_entry_meta.ino()),
+        (impostor_entry_meta.dev(), impostor_entry_meta.ino()),
+        "hard-linked entry must share (dev, ino) across both directories"
+    );
 
     let entry_path = root.join("pipeline.js");
     let root_moved = outer.path().join("root_moved");
@@ -224,9 +244,22 @@ fn pre_root_open_distinct_directory_swap_is_rejected() {
         std::fs::rename(&root, &root_moved).expect("rename root");
         std::fs::rename(&impostor, &root).expect("swap impostor directory into root");
     });
+    let err = result.expect_err(
+        "replacing root with distinct directory (different dev/ino) before root open must be rejected even with hard-linked entry",
+    );
+    match &err {
+        ScriptError::Io { source, .. } => {
+            assert_eq!(source.kind(), std::io::ErrorKind::InvalidData);
+            assert!(
+                source.to_string().contains("pipeline directory identity"),
+                "expected root directory identity rejection, got: {source}"
+            );
+        },
+        other => panic!("expected ScriptError::Io, got {other:?}"),
+    }
     assert!(
-        result.is_err(),
-        "replacing root with distinct directory (different dev/ino) before root open must be rejected"
+        !err.to_string().contains("IMPOSTOR_SENTINEL"),
+        "impostor sentinel must remain unread: {err}"
     );
 }
 

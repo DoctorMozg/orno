@@ -2,21 +2,20 @@
 //! pipeline directory, nothing else.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::path::Path;
 use std::rc::Rc;
 
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
-use rquickjs::{Ctx, Error, Module, Result};
+use rquickjs::{Ctx, Error, Function, Module, Persistent, Result, Value};
 
 use super::jail::PipelineDir;
 
 pub(crate) const ORNO_SPECIFIER: &str = "orno";
 pub(crate) const ORNO_SOURCE: &str = include_str!("orno_module.js");
 
-/// Why an import was refused. The engine reports it as a generic resolution
-/// failure; this keeps the reason typed for the caller.
+/// Why an import was refused. Carried on a non-enumerable symbol property so
+/// long module paths never truncate in `QuickJS`'s fixed C error buffer.
 #[derive(Debug, Clone)]
 pub(crate) struct Rejection {
     pub(crate) importer: String,
@@ -24,13 +23,15 @@ pub(crate) struct Rejection {
     pub(crate) reason: String,
 }
 
-const MAX_TRACKED_REJECTIONS: usize = 256;
-
-pub(crate) type RejectionSlot = Rc<RefCell<VecDeque<Rejection>>>;
+pub(crate) type MakeRejectionSlot = Rc<RefCell<Option<Persistent<Function<'static>>>>>;
 
 pub(crate) struct JailResolver {
     pub(crate) jail: PipelineDir,
-    pub(crate) rejected: RejectionSlot,
+    pub(crate) make_rejection: MakeRejectionSlot,
+}
+
+fn has_import_attributes(attributes: Option<ImportAttributes<'_>>) -> bool {
+    attributes.is_some_and(|attrs| attrs.keys().next().is_some())
 }
 
 impl JailResolver {
@@ -50,6 +51,9 @@ impl JailResolver {
             return Err(format!(
                 "only `{ORNO_SPECIFIER}` and relative paths inside the pipeline directory can be imported"
             ));
+        }
+        if has_attributes {
+            return Err(format!("`{name}` does not accept import attributes"));
         }
         let from_dir = Path::new(base)
             .parent()
@@ -71,25 +75,25 @@ impl JailResolver {
 impl Resolver for JailResolver {
     fn resolve<'js>(
         &mut self,
-        _ctx: &Ctx<'js>,
+        ctx: &Ctx<'js>,
         base: &str,
         name: &str,
         attributes: Option<ImportAttributes<'js>>,
     ) -> Result<String> {
-        let has_attributes = attributes.is_some_and(|attrs| attrs.keys().next().is_some());
+        let has_attributes = has_import_attributes(attributes);
         self.approve(base, name, has_attributes).map_err(|reason| {
             tracing::warn!(importer = base, specifier = name, %reason, "import rejected");
-            let mut rejected = self.rejected.borrow_mut();
-            rejected.retain(|r| !(r.importer == base && r.specifier == name && r.reason == reason));
-            if rejected.len() >= MAX_TRACKED_REJECTIONS {
-                rejected.pop_front();
+            let make_rejection = self.make_rejection.borrow().clone();
+            if let Some(make_rejection) = make_rejection {
+                match make_rejection.restore(ctx).and_then(|make_fn| {
+                    make_fn.call::<_, Value<'js>>((base, name, reason.as_str()))
+                }) {
+                    Ok(err_val) => ctx.throw(err_val),
+                    Err(err) => err,
+                }
+            } else {
+                Error::new_resolving_message(base, name, reason)
             }
-            rejected.push_back(Rejection {
-                importer: base.to_string(),
-                specifier: name.to_string(),
-                reason: reason.clone(),
-            });
-            Error::new_resolving_message(base, name, reason)
         })
     }
 }
@@ -103,12 +107,18 @@ impl Loader for JailLoader {
         &mut self,
         ctx: &Ctx<'js>,
         name: &str,
-        _attributes: Option<ImportAttributes<'js>>,
+        attributes: Option<ImportAttributes<'js>>,
     ) -> Result<Module<'js, Declared>> {
         if name == ORNO_SPECIFIER {
             return Err(Error::new_loading_message(
                 name,
                 format!("built-in `{ORNO_SPECIFIER}` module cannot be reloaded on cache miss"),
+            ));
+        }
+        if has_import_attributes(attributes) {
+            return Err(Error::new_loading_message(
+                name,
+                format!("`{name}` does not accept import attributes"),
             ));
         }
         let source = self
