@@ -156,9 +156,8 @@ fn writerless_fifo_fails_promptly_for_bounded_reader_and_entry_read() {
 fn non_script_extensions_return_not_a_script(#[case] name: &str) {
     let dir = TempDir::new().expect("tempdir");
     write_bytes(dir.path(), name, b"export function plan() { return {}; }");
-    let err = ScriptEntry::read(&dir.path().join(name))
-        .err()
-        .expect("non-script extension must fail");
+    let err =
+        ScriptEntry::read(&dir.path().join(name)).expect_err("non-script extension must fail");
     match err {
         ScriptError::NotAScript { path } => assert!(path.ends_with(name), "{path}"),
         other => panic!("expected NotAScript, got {other:?}"),
@@ -345,5 +344,42 @@ fn load_entry_evaluates_pre_read_bytes_after_disk_overwrite() {
     assert_eq!(
         vm.plan(BTreeMap::new()).expect("plans"),
         json!({ "version": "original" })
+    );
+}
+
+#[test]
+fn script_entry_implements_debug_with_digest_and_source_len() {
+    let dir = TempDir::new().expect("tempdir");
+    let script = dir.path().join("pipeline.js");
+    write_bytes(
+        dir.path(),
+        "pipeline.js",
+        b"export function plan() { return { ok: true }; }\n",
+    );
+    let entry = ScriptEntry::read(&script).expect("read valid script entry");
+    let debug_text = format!("{entry:?}");
+    assert!(
+        debug_text.contains("ScriptEntry"),
+        "expected type name in Debug output: {debug_text}"
+    );
+    assert!(
+        debug_text.contains(entry.blake3()),
+        "expected blake3 digest in Debug output: {debug_text}"
+    );
+    assert!(
+        debug_text.contains("source_len"),
+        "expected source_len field in Debug output: {debug_text}"
+    );
+
+    let non_script = dir.path().join("pipeline.txt");
+    write_bytes(
+        dir.path(),
+        "pipeline.txt",
+        b"export function plan() { return {}; }\n",
+    );
+    let err = ScriptEntry::read(&non_script).expect_err("non-script must fail");
+    assert!(
+        matches!(err, ScriptError::NotAScript { .. }),
+        "expected NotAScript, got {err:?}"
     );
 }

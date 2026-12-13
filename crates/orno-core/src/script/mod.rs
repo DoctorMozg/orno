@@ -80,6 +80,17 @@ pub struct ScriptEntry {
     blake3: String,
 }
 
+impl std::fmt::Debug for ScriptEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScriptEntry")
+            .field("file", &self.file)
+            .field("main", &self.main)
+            .field("blake3", &self.blake3)
+            .field("source_len", &self.source.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl ScriptEntry {
     /// Read a `.js` or `.mjs` entry script once as a bounded regular file,
     /// hash its exact raw bytes with BLAKE3, and pin its directory jail.
@@ -338,7 +349,9 @@ impl ScriptVm {
     ///
     /// The script executes on the VM thread; this returns at once. Each call
     /// gets its own run epoch and cancellation token so aborting one run does
-    /// not poison the VM for a later run.
+    /// not poison the VM for a later run. Consecutive runs on one [`ScriptVm`]
+    /// share the loaded JS module realm while isolating host call counters, run
+    /// cancellation and replies, and frozen `"orno"` built-in helpers.
     ///
     /// Errors: `ScriptError::VmUnavailable` when the VM thread is gone.
     pub fn run(&self, params: RunParams) -> Result<ScriptRun, ScriptError> {

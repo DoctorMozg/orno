@@ -24,7 +24,7 @@ pub(crate) struct Rejection {
     pub(crate) reason: String,
 }
 
-const MAX_TRACKED_REJECTIONS: usize = 16;
+const MAX_TRACKED_REJECTIONS: usize = 256;
 
 pub(crate) type RejectionSlot = Rc<RefCell<VecDeque<Rejection>>>;
 
@@ -40,10 +40,10 @@ impl JailResolver {
         name: &str,
         has_attributes: bool,
     ) -> std::result::Result<String, String> {
-        if has_attributes {
-            return Err(format!("`{name}` does not accept import attributes"));
-        }
         if name == ORNO_SPECIFIER {
+            if has_attributes {
+                return Err(format!("`{name}` does not accept import attributes"));
+            }
             return Ok(name.to_string());
         }
         if !(name.starts_with("./") || name.starts_with("../")) {
@@ -80,6 +80,7 @@ impl Resolver for JailResolver {
         self.approve(base, name, has_attributes).map_err(|reason| {
             tracing::warn!(importer = base, specifier = name, %reason, "import rejected");
             let mut rejected = self.rejected.borrow_mut();
+            rejected.retain(|r| !(r.importer == base && r.specifier == name && r.reason == reason));
             if rejected.len() >= MAX_TRACKED_REJECTIONS {
                 rejected.pop_front();
             }

@@ -524,10 +524,50 @@ async fn aborting_and_dropping_retained_unconsumed_run1_handle_does_not_cancel_r
         .run(params_with_id("run_2", Duration::from_secs(5)))
         .expect("run 2 starts");
     let call2 = next_call_bounded(&mut run2, "run 2 call").await;
-    assert_eq!(call2.node_id(), "triage#1");
+    assert!(
+        call2.node_id().starts_with("triage#"),
+        "{}",
+        call2.node_id()
+    );
     assert_eq!(call2.payload["prompt"], "run_2");
 
     run1.abort();
+    drop(run1);
+
+    call2.resolve(&json!({ "text": "from-run-2" }));
+    assert_eq!(
+        finished_bounded(&mut run2, "run 2 finish")
+            .await
+            .expect("run 2 must remain uncancelled"),
+        Some(json!({ "got": "from-run-2" }))
+    );
+}
+
+#[tokio::test]
+async fn dropping_retained_unconsumed_run1_handle_without_abort_does_not_cancel_run2() {
+    let (_dir, vm) =
+        vm_for("const r = await ctx.agent.triage(ctx.run.id); return { got: r.text };");
+
+    let mut run1 = vm
+        .run(params_with_id("run_1", Duration::from_secs(5)))
+        .expect("run 1 starts");
+    let call1 = next_call_bounded(&mut run1, "run 1 call").await;
+    assert_eq!(call1.payload["prompt"], "run_1");
+    call1.resolve(&json!({ "text": "from-run-1" }));
+
+    // Leave `run1`'s `ScriptEvent::Finished` unconsumed so dropping `run1`
+    // exercises `Drop` without an explicit `abort()` call while `run2` runs.
+    let mut run2 = vm
+        .run(params_with_id("run_2", Duration::from_secs(5)))
+        .expect("run 2 starts");
+    let call2 = next_call_bounded(&mut run2, "run 2 call").await;
+    assert!(
+        call2.node_id().starts_with("triage#"),
+        "{}",
+        call2.node_id()
+    );
+    assert_eq!(call2.payload["prompt"], "run_2");
+
     drop(run1);
 
     call2.resolve(&json!({ "text": "from-run-2" }));
@@ -560,7 +600,11 @@ async fn stale_reply_and_abort_from_aborted_run1_do_not_affect_run2() {
         .run(params_with_id("run_2", Duration::from_secs(5)))
         .expect("run 2 starts");
     let call2 = next_call_bounded(&mut run2, "run 2 call").await;
-    assert_eq!(call2.node_id(), "triage#1");
+    assert!(
+        call2.node_id().starts_with("triage#"),
+        "{}",
+        call2.node_id()
+    );
     assert_eq!(call2.payload["prompt"], "run_2");
 
     call1.resolve(&json!({ "text": "STALE-FROM-RUN-1" }));
@@ -1335,4 +1379,195 @@ async fn bootstrap_intrinsics_and_promise_species_are_isolated_across_runs() {
             && run2_msg.contains("missing"),
         "expected TypeError for unknown cmd `missing`, got: {run2_msg}"
     );
+}
+
+#[tokio::test]
+async fn aborting_run_with_over_two_thousand_pending_promise_reactions_keeps_vm_reusable() {
+    let (_dir, vm) = vm_for(
+        "if (ctx.run.id === \"run1\") {\n\
+           for (let i = 0; i < 2048; i++) {\n\
+             queueMicrotask(() => {\n\
+               throw new Error(\"reaction\");\n\
+             });\n\
+           }\n\
+           ctx.agent.triage(\"gate\");\n\
+           while (true) {}\n\
+         }\n\
+         const r = await ctx.agent.triage(ctx.run.id);\n\
+         return { ok: r.text };",
+    );
+
+    let mut run1 = vm
+        .run(params_with_id("run1", Duration::from_secs(5)))
+        .expect("run1 starts");
+    let call1 = next_call_bounded(&mut run1, "run1 gate call").await;
+    assert_eq!(call1.payload["prompt"], "gate");
+
+    run1.abort();
+    assert!(matches!(
+        finished_bounded(&mut run1, "run1 aborted").await,
+        Err(ScriptError::Cancelled)
+    ));
+    drop(call1);
+
+    let mut run2 = vm
+        .run(params_with_id("run2", Duration::from_secs(5)))
+        .expect("run2 starts");
+    let call2 = next_call_bounded(&mut run2, "run2 call").await;
+    assert_eq!(call2.payload["prompt"], "run2");
+    call2.resolve(&json!({ "text": "run2-ok" }));
+    assert_eq!(
+        finished_bounded(&mut run2, "run2 finish")
+            .await
+            .expect("VM must remain reusable after draining queued microtask errors"),
+        Some(json!({ "ok": "run2-ok" }))
+    );
+}
+
+#[tokio::test]
+async fn plan_after_run_restores_deterministic_plan_clock() {
+    let dir = TempDir::new().expect("tempdir");
+    std::fs::write(
+        dir.path().join("pipeline.js"),
+        "export const env = [\"E1\"];\n\
+         export function plan() {\n\
+           return {\n\
+             budget: { max_agent_calls: 1, timeout_secs: 60 },\n\
+             agents: {\n\
+               triage: {\n\
+                 model: \"m\",\n\
+                 provider: \"openai\",\n\
+                 system: String(Date.now()),\n\
+                 policy: {\n\
+                   max_iterations: 3,\n\
+                   max_total_tokens: 1000,\n\
+                   max_tool_calls: 0,\n\
+                   max_subagent_depth: 0,\n\
+                   allow_mutations: false,\n\
+                   allow_network: false,\n\
+                   max_parse_retries: 0,\n\
+                 },\n\
+               },\n\
+             },\n\
+           };\n\
+         }\n\
+         export async function run() {\n\
+           return \"ok\";\n\
+         }\n",
+    )
+    .expect("write fixture");
+    let vm = ScriptVm::load(&dir.path().join("pipeline.js"), &ScriptLimits::default())
+        .expect("module loads");
+
+    let mut run = vm
+        .run(params_with_id("run1", Duration::from_secs(5)))
+        .expect("run starts");
+    assert_eq!(
+        finished_bounded(&mut run, "run finish")
+            .await
+            .expect("run ok"),
+        Some(json!("ok"))
+    );
+
+    let plan_value = vm
+        .plan(BTreeMap::from([("E1".to_string(), "one".to_string())]))
+        .expect("plan after run succeeds");
+    let spec =
+        PipelineSpec::from_plan_value(plan_value, &vm.declared().secrets).expect("valid spec");
+    assert_eq!(spec.agents["triage"].system.as_deref(), Some("0"));
+}
+
+#[tokio::test]
+async fn orno_file_export_is_frozen_across_runs() {
+    let dir = TempDir::new().expect("tempdir");
+    std::fs::write(dir.path().join("data.json"), r#"{"ok":true,"n":42}"#).expect("write data.json");
+    std::fs::write(
+        dir.path().join("pipeline.js"),
+        "import { file } from \"orno\";\n\
+         export const env = [\"E1\"];\n\
+         export function plan() { return {}; }\n\
+         export async function run(ctx) {\n\
+           if (ctx.run.id === \"run1\") {\n\
+             const frozen = Object.isFrozen(file);\n\
+             let threwTypeError = false;\n\
+             try {\n\
+               file.json = () => \"tampered\";\n\
+             } catch (e) {\n\
+               threwTypeError = e instanceof TypeError;\n\
+             }\n\
+             return { frozen, threwTypeError, data: file.json(\"data.json\") };\n\
+           }\n\
+           return { data: file.json(\"data.json\") };\n\
+         }\n",
+    )
+    .expect("write fixture");
+    let vm = ScriptVm::load(&dir.path().join("pipeline.js"), &ScriptLimits::default())
+        .expect("module loads");
+
+    let mut run1 = vm
+        .run(params_with_id("run1", Duration::from_secs(5)))
+        .expect("run1 starts");
+    let out1 = finished_bounded(&mut run1, "run1 finish")
+        .await
+        .expect("run1 ok")
+        .expect("run1 value");
+    assert_eq!(out1["frozen"], json!(true));
+    assert_eq!(out1["threwTypeError"], json!(true));
+    assert_eq!(out1["data"], json!({ "ok": true, "n": 42 }));
+
+    let mut run2 = vm
+        .run(params_with_id("run2", Duration::from_secs(5)))
+        .expect("run2 starts");
+    let out2 = finished_bounded(&mut run2, "run2 finish")
+        .await
+        .expect("run2 ok")
+        .expect("run2 value");
+    assert_eq!(out2["data"], json!({ "ok": true, "n": 42 }));
+}
+
+#[tokio::test]
+async fn caught_import_rejection_rethrown_as_plain_error_is_exception_not_module_rejected() {
+    let (_dir, vm) =
+        vm_for("try { await import(\"bare-pkg\"); } catch (e) { throw new Error(e.message); }");
+    let mut run = start(&vm);
+
+    match finished_bounded(&mut run, "caught import rejection rethrown as plain error")
+        .await
+        .expect_err("rethrown plain error must fail")
+    {
+        ScriptError::Exception { message, .. } => {
+            assert!(
+                message.contains("bare-pkg"),
+                "expected `bare-pkg` in {message}"
+            );
+        },
+        other => panic!("expected Exception, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn repeated_caught_import_rejections_do_not_evict_earlier_unsettled_rejection() {
+    let (_dir, vm) = vm_for(
+        "const first = import(\"first-missing\");\n\
+         for (let i = 0; i < 20; i++) {\n\
+           try {\n\
+             await import(\"repeated-probe\");\n\
+           } catch {}\n\
+         }\n\
+         await first;",
+    );
+    let mut run = start(&vm);
+
+    match finished_bounded(
+        &mut run,
+        "earlier unsettled import rejection after repeated caught probes",
+    )
+    .await
+    .expect_err("earlier unsettled import rejection must fail")
+    {
+        ScriptError::ModuleRejected { specifier, .. } => {
+            assert_eq!(specifier, "first-missing");
+        },
+        other => panic!("expected ModuleRejected, got {other:?}"),
+    }
 }

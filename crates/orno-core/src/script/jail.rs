@@ -29,6 +29,51 @@ pub(crate) const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 #[cfg(unix)]
 const MAX_SYMLINK_HOPS: usize = 40;
 
+enum BoundedReadError {
+    NotRegularFile,
+    TooLarge(u64),
+    #[cfg(unix)]
+    NegativeSize,
+    Io(io::Error),
+}
+
+impl From<io::Error> for BoundedReadError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<BoundedReadError> for io::Error {
+    fn from(err: BoundedReadError) -> Self {
+        match err {
+            BoundedReadError::NotRegularFile => {
+                Self::new(io::ErrorKind::InvalidInput, "not a regular file")
+            },
+            BoundedReadError::TooLarge(len) => Self::new(
+                io::ErrorKind::InvalidData,
+                format!("file is {len} bytes, over the {MAX_FILE_BYTES}-byte limit"),
+            ),
+            #[cfg(unix)]
+            BoundedReadError::NegativeSize => {
+                Self::new(io::ErrorKind::InvalidInput, "negative file size")
+            },
+            BoundedReadError::Io(err) => err,
+        }
+    }
+}
+
+impl BoundedReadError {
+    fn into_pipeline_err(self, display: &str) -> String {
+        match self {
+            Self::NotRegularFile => format!("`{display}` is not a regular file"),
+            Self::TooLarge(_) => format!("`{display}` exceeds the {MAX_FILE_BYTES}-byte limit"),
+            #[cfg(unix)]
+            Self::NegativeSize => format!("cannot read `{display}`: negative file size"),
+            Self::Io(err) => format!("cannot read `{display}`: {err}"),
+        }
+    }
+}
+
 /// Read up to 4 MiB from a regular file without following a final symlink on
 /// Unix or blocking on a writerless Unix FIFO.
 pub fn read_bounded_regular_file(path: &Path) -> io::Result<Vec<u8>> {
@@ -40,7 +85,7 @@ pub fn read_bounded_regular_file(path: &Path) -> io::Result<Vec<u8>> {
     #[cfg(not(unix))]
     {
         let file = std::fs::File::open(path)?;
-        read_bounded_regular_from_file(&file)
+        read_bounded_regular_from_file(&file).map_err(io::Error::from)
     }
 }
 
@@ -54,70 +99,65 @@ fn clear_nonblock(fd: &OwnedFd) -> rustix::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn open_regular_with_stat(path: &Path) -> io::Result<(std::fs::File, Stat)> {
+fn verified_regular_fd(fd: OwnedFd) -> Result<(std::fs::File, Stat, u64), BoundedReadError> {
+    let stat = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(BoundedReadError::NotRegularFile);
+    }
+    clear_nonblock(&fd).map_err(io::Error::from)?;
+    let len = u64::try_from(stat.st_size).map_err(|_| BoundedReadError::NegativeSize)?;
+    Ok((std::fs::File::from(fd), stat, len))
+}
+
+#[cfg(unix)]
+fn open_regular_with_stat(path: &Path) -> Result<(std::fs::File, Stat, u64), BoundedReadError> {
     let fd = rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(io::Error::from)?;
-    let stat = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
-    clear_nonblock(&fd).map_err(io::Error::from)?;
-    Ok((std::fs::File::from(fd), stat))
+    verified_regular_fd(fd)
 }
 
 #[cfg(unix)]
 pub(crate) fn read_bounded_regular_file_with_stat(
     path: &Path,
 ) -> io::Result<(Vec<u8>, Stat, std::fs::File)> {
-    let (file, stat) = open_regular_with_stat(path)?;
-    let len = u64::try_from(stat.st_size)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative file size"))?;
+    let (file, stat, len) = open_regular_with_stat(path)?;
     let bytes = read_bounded_regular_from_verified_file(&file, len)?;
     Ok((bytes, stat, file))
 }
 
 #[cfg(not(unix))]
-fn read_bounded_regular_from_file(file: &std::fs::File) -> io::Result<Vec<u8>> {
+fn read_bounded_regular_from_file(file: &std::fs::File) -> Result<Vec<u8>, BoundedReadError> {
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
+        return Err(BoundedReadError::NotRegularFile);
     }
     read_bounded_regular_from_verified_file(file, meta.len())
 }
 
-fn read_bounded_regular_from_verified_file(file: &std::fs::File, len: u64) -> io::Result<Vec<u8>> {
+fn read_bounded_regular_from_verified_file(
+    file: &std::fs::File,
+    len: u64,
+) -> Result<Vec<u8>, BoundedReadError> {
     if len > MAX_FILE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file is {len} bytes, over the {MAX_FILE_BYTES}-byte limit"),
-        ));
+        return Err(BoundedReadError::TooLarge(len));
     }
     let cap = usize::try_from(len).unwrap_or(0);
     let mut buf = Vec::with_capacity(cap);
     let mut limited = file.take(MAX_FILE_BYTES + 1);
     limited.read_to_end(&mut buf)?;
     if buf.len() as u64 > MAX_FILE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds the {MAX_FILE_BYTES}-byte limit"),
-        ));
+        return Err(BoundedReadError::TooLarge(buf.len() as u64));
     }
     Ok(buf)
 }
 
 #[cfg(not(unix))]
 fn read_bounded_utf8_from_file(file: &std::fs::File, display: &str) -> Result<String, String> {
-    let bytes = read_bounded_regular_from_file(file).map_err(|e| map_read_err(&e, display))?;
+    let bytes = read_bounded_regular_from_file(file).map_err(|e| e.into_pipeline_err(display))?;
     String::from_utf8(bytes).map_err(|e| format!("cannot read `{display}`: invalid UTF-8: {e}"))
 }
 
@@ -128,18 +168,8 @@ fn read_bounded_utf8_from_verified_file(
     display: &str,
 ) -> Result<String, String> {
     let bytes = read_bounded_regular_from_verified_file(file, len)
-        .map_err(|e| map_read_err(&e, display))?;
+        .map_err(|e| e.into_pipeline_err(display))?;
     String::from_utf8(bytes).map_err(|e| format!("cannot read `{display}`: invalid UTF-8: {e}"))
-}
-
-fn map_read_err(err: &io::Error, display: &str) -> String {
-    if err.kind() == io::ErrorKind::InvalidInput {
-        format!("`{display}` is not a regular file")
-    } else if err.kind() == io::ErrorKind::InvalidData {
-        format!("`{display}` exceeds the {MAX_FILE_BYTES}-byte limit")
-    } else {
-        format!("cannot read `{display}`: {err}")
-    }
 }
 
 #[cfg(unix)]
@@ -176,16 +206,8 @@ fn verify_parent_identity(raw_parent: &Path, expected_root: &Stat) -> io::Result
 
 #[cfg(unix)]
 fn verified_regular_file(fd: OwnedFd, display: &str) -> Result<(std::fs::File, u64), String> {
-    let stat = rustix::fs::fstat(&fd)
-        .map_err(|err| format!("cannot read `{display}`: {}", io::Error::from(err)))?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-        return Err(format!("`{display}` is not a regular file"));
-    }
-    clear_nonblock(&fd)
-        .map_err(|err| format!("cannot read `{display}`: {}", io::Error::from(err)))?;
-    let len = u64::try_from(stat.st_size)
-        .map_err(|_| format!("cannot read `{display}`: negative file size"))?;
-    Ok((std::fs::File::from(fd), len))
+    let (file, _stat, len) = verified_regular_fd(fd).map_err(|e| e.into_pipeline_err(display))?;
+    Ok((file, len))
 }
 
 #[cfg(unix)]
@@ -270,15 +292,6 @@ fn is_nofollow_symlink_errno(err: Errno) -> bool {
 }
 
 #[cfg(unix)]
-fn matches_root_dir(path: &Path, root_st: &Stat) -> bool {
-    let Ok(st) = rustix::fs::stat(path) else {
-        return false;
-    };
-    FileType::from_raw_mode(st.st_mode) == FileType::Directory
-        && (st.st_dev, st.st_ino) == (root_st.st_dev, root_st.st_ino)
-}
-
-#[cfg(unix)]
 struct Traversal<'a> {
     jail: &'a PipelineDir,
     display: &'a str,
@@ -352,33 +365,9 @@ impl<'a> Traversal<'a> {
     }
 
     fn strip_absolute_jail_prefix<'p>(&self, target: &'p Path) -> Result<&'p Path, String> {
-        let root_st = rustix::fs::fstat(&self.jail.root_fd).map_err(|err| {
-            format!(
-                "cannot resolve `{}`: {}",
-                self.display,
-                io::Error::from(err)
-            )
-        })?;
-        if matches_root_dir(&self.jail.root, &root_st)
-            && let Ok(stripped) = target.strip_prefix(&self.jail.root)
-        {
-            return Ok(stripped);
-        }
-        let ancestors: Vec<&Path> = target.ancestors().collect();
-        for prefix in ancestors.into_iter().rev() {
-            if prefix == Path::new("/") && self.jail.root != Path::new("/") {
-                continue;
-            }
-            if matches_root_dir(prefix, &root_st)
-                && let Ok(stripped) = target.strip_prefix(prefix)
-            {
-                return Ok(stripped);
-            }
-        }
-        Err(format!(
-            "`{}` resolves outside the pipeline directory",
-            self.display
-        ))
+        target
+            .strip_prefix(&self.jail.root)
+            .map_err(|_| format!("`{}` resolves outside the pipeline directory", self.display))
     }
 
     fn follow_symlink(&mut self, target_cstr: CString) -> Result<(), String> {
@@ -576,7 +565,7 @@ impl PipelineDir {
                 file,
                 || {},
                 |path| {
-                    let (entry_file, stat) = open_regular_with_stat(path)?;
+                    let (entry_file, stat, _len) = open_regular_with_stat(path)?;
                     Ok(((), stat, entry_file))
                 },
                 || {},
@@ -591,10 +580,7 @@ impl PipelineDir {
             };
             let opened = std::fs::File::open(file).map_err(io_err)?;
             if !opened.metadata().map_err(io_err)?.file_type().is_file() {
-                return Err(io_err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "not a regular file",
-                )));
+                return Err(io_err(BoundedReadError::NotRegularFile.into()));
             }
             Self::from_verified_entry(file)
         }
