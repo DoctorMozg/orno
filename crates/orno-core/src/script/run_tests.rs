@@ -360,6 +360,23 @@ async fn fulfilled_async_result_sees_an_earlier_queued_update() {
 }
 
 #[tokio::test]
+async fn fulfilled_async_result_sees_a_second_level_queued_update() {
+    let (_dir, vm) = vm_for(
+        "const result = { text: 'before' };\n\
+         queueMicrotask(() => queueMicrotask(() => { result.text = 'after'; }));\n\
+         return result;",
+    );
+    let mut run = start(&vm);
+
+    assert_eq!(
+        finished_bounded(&mut run, "fulfilled result with nested microtasks")
+            .await
+            .expect("run ok"),
+        Some(json!({ "text": "after" }))
+    );
+}
+
+#[tokio::test]
 async fn result_serialization_jobs_run_with_active_host_capabilities() {
     let (_dir, vm) = vm_for(
         "await ctx.agent.triage('reply');\n\
@@ -2684,4 +2701,304 @@ async fn promise_subclass_then_works_before_tampered_prototype_isolation_on_same
         .expect("frozen plain promise must still settle after Promise.prototype tampering")
         .expect("frozen plain promise value");
     assert_eq!(frozen_out, json!({ "ok": true }));
+}
+
+#[rstest::rstest]
+#[case::own_then(
+    "const promise = Promise.resolve('native'); promise.then = settle; return promise;"
+)]
+#[case::subclass_then(
+    "class Result extends Promise { then(resolve) { settle(resolve); } }\n\
+     return new Result((resolve) => resolve('native'));"
+)]
+#[tokio::test]
+async fn independent_promise_settlement_survives_a_changed_base_prototype(
+    #[case] return_value: &str,
+) {
+    let (_dir, vm) = vm_for_custom_settlement(&format!(
+        "const settle = (resolve) => queueMicrotask(() => resolve('custom'));\n{return_value}"
+    ));
+    let mut run = start(&vm);
+
+    assert_eq!(
+        finished_bounded(&mut run, "custom settlement")
+            .await
+            .expect("custom then settles"),
+        Some(json!("custom"))
+    );
+}
+
+fn vm_for_custom_settlement(run_body: &str) -> (TempDir, ScriptVm) {
+    let dir = TempDir::new().expect("tempdir");
+    let entry = dir.path().join("pipeline.js");
+    let source = format!(
+        "export function plan() {{ return {{}}; }}\n\
+         export function run(ctx) {{\n\
+           Promise.prototype.constructor = function Replacement() {{}};\n\
+           Promise.prototype.then = () => {{ throw new Error('use independent settlement'); }};\n\
+           {run_body}\n\
+         }}"
+    );
+    std::fs::write(&entry, source).expect("write pipeline");
+    let vm = ScriptVm::load(&entry, &ScriptLimits::default()).expect("module loads");
+    (dir, vm)
+}
+
+#[tokio::test]
+async fn independent_promise_rejection_survives_a_changed_base_prototype() {
+    let (_dir, vm) = vm_for_custom_settlement(
+        r"const result = Promise.resolve('native');
+          result.then = (_, reject) => queueMicrotask(() => reject(new Error('custom rejection')));
+          return result;",
+    );
+    let mut run = start(&vm);
+    let outcome = finished_bounded(&mut run, "custom rejection").await;
+
+    assert!(
+        matches!(outcome, Err(ScriptError::Exception { ref message, .. }) if message.contains("custom rejection")),
+        "custom settlement should reject: {outcome:?}"
+    );
+}
+
+#[rstest::rstest]
+#[case::deadline(false)]
+#[case::abort(true)]
+#[tokio::test]
+async fn pending_custom_promise_settlement_obeys_run_watchdog(#[case] abort: bool) {
+    let (_dir, vm) = vm_for_custom_settlement(
+        r"const result = Promise.resolve('native');
+          result.then = () => { void ctx.agent.triage('custom settlement started'); };
+          return result;",
+    );
+    let limit = if abort {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_millis(500)
+    };
+    let mut run = vm.run(params(limit)).expect("run starts");
+    let gate = next_call_bounded(&mut run, "custom handler starts").await;
+    assert_eq!(gate.payload["prompt"], "custom settlement started");
+
+    if abort {
+        run.abort();
+    }
+
+    let outcome = finished_bounded(&mut run, "interrupted custom settlement").await;
+    if abort {
+        assert!(
+            matches!(outcome, Err(ScriptError::Cancelled)),
+            "{outcome:?}"
+        );
+    } else {
+        assert!(
+            matches!(outcome, Err(ScriptError::Timeout { phase: "run()", limit: elapsed }) if elapsed == limit),
+            "{outcome:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[rstest::rstest]
+#[case::healthy(false)]
+#[case::rebuilt(true)]
+#[tokio::test]
+async fn dynamic_import_resolves_the_current_in_root_alias(#[case] rebuild: bool) {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().expect("tempdir");
+    let entry = dir.path().join("pipeline.js");
+    let alias = dir.path().join("alias.js");
+    std::fs::write(dir.path().join("first.js"), "export const tag = 'first';")
+        .expect("write first helper");
+    std::fs::write(dir.path().join("second.js"), "export const tag = 'second';")
+        .expect("write second helper");
+    symlink("first.js", &alias).expect("link to first helper");
+    std::fs::write(
+        &entry,
+        r"import { tag as startup } from './alias.js';
+          const retained = [];
+          let completed = 0;
+          export function plan() { return { startup }; }
+          export async function run(ctx) {
+            if (ctx.run.id === 'exhaust') {
+              while (true) retained.push(new ArrayBuffer(16 * 1024));
+            }
+            const { tag: live } = await import('./alias.js');
+            return { startup, live, completed: ++completed };
+          }",
+    )
+    .expect("write pipeline");
+    let limits = ScriptLimits {
+        memory_bytes: 2 * 1024 * 1024,
+        ..ScriptLimits::default()
+    };
+    let vm = ScriptVm::load(&entry, &limits).expect("module loads");
+
+    let mut initial = start(&vm);
+    assert_eq!(
+        finished_bounded(&mut initial, "initial import")
+            .await
+            .expect("initial import succeeds"),
+        Some(json!({ "startup": "first", "live": "first", "completed": 1 }))
+    );
+    std::fs::remove_file(&alias).expect("unlink first helper");
+    symlink("second.js", &alias).expect("link to second helper");
+
+    if rebuild {
+        exhaust_realm(&vm, limits.memory_bytes).await;
+    }
+
+    let mut next = start(&vm);
+    let completed = if rebuild { 1 } else { 2 };
+    assert_eq!(
+        finished_bounded(&mut next, "import after retargeting")
+            .await
+            .expect("import after retargeting succeeds"),
+        Some(json!({ "startup": "first", "live": "second", "completed": completed }))
+    );
+}
+
+async fn exhaust_realm(vm: &ScriptVm, memory_bytes: usize) {
+    let mut exhaust = vm
+        .run(params_with_id("exhaust", Duration::from_secs(5)))
+        .expect("exhaustion run starts");
+    let outcome = finished_bounded(&mut exhaust, "heap exhaustion").await;
+    assert!(
+        matches!(outcome, Err(ScriptError::MemoryLimit { limit_bytes }) if limit_bytes == memory_bytes),
+        "expected a memory limit before recovery, got {outcome:?}"
+    );
+}
+
+#[rstest::rstest]
+#[case::user_error("throw new Error('provider says out of memory');", false)]
+#[case::module_resolution("await import('./out of memory.js');", true)]
+#[tokio::test]
+async fn ordinary_run_failure_preserves_healthy_state(
+    #[case] failure: &str,
+    #[case] module_resolution: bool,
+) {
+    let (_dir, vm) = vm_for(&format!(
+        "const count = globalThis.cleanRunCount = (globalThis.cleanRunCount ?? 0) + 1;\n\
+         if (ctx.run.id === 'failure') {{ {failure} }}\n\
+         return count;",
+    ));
+    let mut initial = start(&vm);
+    assert_eq!(
+        finished_bounded(&mut initial, "initial run")
+            .await
+            .expect("initial run succeeds"),
+        Some(json!(1))
+    );
+
+    let mut failure_run = vm
+        .run(params_with_id("failure", Duration::from_secs(5)))
+        .expect("failing run starts");
+    let error = finished_bounded(&mut failure_run, "ordinary run failure")
+        .await
+        .expect_err("run fails");
+    match error {
+        ScriptError::ModuleRejected { specifier, .. } if module_resolution => {
+            assert_eq!(specifier, "./out of memory.js");
+        },
+        ScriptError::Exception { message, .. } if !module_resolution => {
+            assert!(message.contains("provider says out of memory"), "{message}");
+        },
+        other => panic!("unexpected run error: {other:?}"),
+    }
+
+    let mut next = start(&vm);
+    assert_eq!(
+        finished_bounded(&mut next, "run after an ordinary error")
+            .await
+            .expect("healthy VM remains usable"),
+        Some(json!(3))
+    );
+}
+
+#[rstest::rstest]
+#[case::deterministic_setup("configured", true)]
+#[case::setup_depends_on_an_old_run("from-run", false)]
+#[case::replay_changes_valid_spec("changed-spec", false)]
+#[case::replay_changes_only_setup("same-spec", false)]
+#[tokio::test]
+async fn dirty_recovery_respects_admitted_plan_setup(
+    #[case] input: &str,
+    #[case] replayable: bool,
+) {
+    let limits = ScriptLimits {
+        memory_bytes: 2 * 1024 * 1024,
+        ..ScriptLimits::default()
+    };
+    let (_dir, vm) = vm_for_admitted_plan_recovery(&limits);
+    let clean_runs = if replayable {
+        [1, 2]
+    } else {
+        let mut warmup = start(&vm);
+        assert_eq!(
+            finished_bounded(&mut warmup, "warmup for dependent plan")
+                .await
+                .expect("warmup succeeds"),
+            Some(json!({ "mode": "unconfigured", "runs": 1 }))
+        );
+        [2, 3]
+    };
+    let plan_env = BTreeMap::from([("E1".to_owned(), input.to_owned())]);
+    let plan = vm.plan(plan_env).expect("plan succeeds");
+    assert_eq!(plan["budget"]["timeout_secs"], json!(60));
+    let spec = PipelineSpec::from_plan_value(plan, &vm.declared().secrets).expect("valid spec");
+    vm.admit_console(&spec, &Arc::new(Redactor::new(&BTreeMap::new())));
+
+    for runs in clean_runs {
+        let mut clean = start(&vm);
+        assert_eq!(
+            finished_bounded(&mut clean, "clean run")
+                .await
+                .expect("admitted setup is available"),
+            Some(json!({ "mode": input, "runs": runs }))
+        );
+    }
+
+    exhaust_realm(&vm, limits.memory_bytes).await;
+
+    let mut next = start(&vm);
+    let recovered = finished_bounded(&mut next, "first run after dirty retirement").await;
+    if replayable || (input == "same-spec" && recovered.is_ok()) {
+        assert_eq!(
+            recovered.expect("the original plan setup is restored"),
+            Some(json!({ "mode": input, "runs": 1 }))
+        );
+    } else {
+        assert!(
+            matches!(recovered, Err(ScriptError::Engine(ref message)) if message.contains("rebuild")),
+            "a plan that cannot restore its admitted setup must block recovery: {recovered:?}"
+        );
+    }
+}
+
+fn vm_for_admitted_plan_recovery(limits: &ScriptLimits) -> (TempDir, ScriptVm) {
+    let dir = TempDir::new().expect("tempdir");
+    let entry = dir.path().join("pipeline.js");
+    std::fs::write(
+        &entry,
+        r"export const env = ['E1'];
+          let mode = 'unconfigured';
+          let runs = 0;
+          const retained = [];
+          export function plan(ctx) {
+            if (ctx.env.E1 === 'from-run' && runs === 0) throw new Error('prior run required');
+            mode = ctx.env.E1;
+            if (mode === 'same-spec' && runs === 0) mode = 'lost-prior-setup';
+            const timeoutSecs = mode === 'changed-spec' && runs === 0 ? 120 : 60;
+            return { budget: { max_agent_calls: 1, timeout_secs: timeoutSecs } };
+          }
+          export async function run(ctx) {
+            if (ctx.run.id === 'exhaust') {
+              while (true) retained.push(new ArrayBuffer(16 * 1024));
+            }
+            return { mode, runs: ++runs };
+          }",
+    )
+    .expect("write pipeline");
+    let vm = ScriptVm::load(&entry, limits).expect("module loads");
+    (dir, vm)
 }

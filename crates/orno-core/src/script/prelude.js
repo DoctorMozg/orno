@@ -47,7 +47,9 @@
   const BuiltinPromise = Promise;
   const BuiltinPromisePrototype = BuiltinPromise.prototype;
   const builtinPromiseThen = BuiltinPromisePrototype.then;
+  const promiseThen = uncurryThis(builtinPromiseThen);
   const BuiltinSymbol = Symbol;
+  const promiseSpecies = getOwnPropertyDescriptor(BuiltinPromise, BuiltinSymbol.species).get;
   const BuiltinWeakMap = WeakMap;
   const weakMapSet = uncurryThis(BuiltinWeakMap.prototype.set);
   const weakMapGet = uncurryThis(BuiltinWeakMap.prototype.get);
@@ -56,6 +58,11 @@
   const arrayEvery = uncurryThis(Array.prototype.every);
   const arrayJoin = uncurryThis(Array.prototype.join);
   const opaqueSnapshot = BuiltinSymbol();
+  const nativeSettlement = BuiltinSymbol();
+
+  class RunPromise extends BuiltinPromise {
+    static get [BuiltinSymbol.species]() { return RunPromise; }
+  }
 
   const rejectBuiltin = (error) => new BuiltinPromise((_, reject) => reject(error));
 
@@ -162,8 +169,6 @@
     }
   };
 
-  // Keep deferred snapshots in the VM heap so they count toward its memory limit.
-  let pendingConsole = setPrototypeOf([], null);
   const logger = (level) => (...args) => {
     if (isDraining()) return;
     // The legacy map finishes rendering every argument before join coerces any result.
@@ -178,20 +183,7 @@
       record += isWellFormed(text) ? `{"${kind}":${stringify(text)}}` : '"invalid_utf16"';
     }
     record += "]";
-    if (pendingConsole) pendingConsole[pendingConsole.length] = [level, record];
-    else host.log(level, record);
-  };
-  const flushConsole = () => {
-    const records = pendingConsole;
-    pendingConsole = undefined;
-    for (let i = 0; i < records.length; i++) {
-      const record = records[i];
-      host.log(record[0], record[1]);
-    }
-  };
-  const deferredConsole = (replace) => {
-    if (replace) pendingConsole = setPrototypeOf([], null);
-    return pendingConsole;
+    host.log(level, record);
   };
   globalThis.console = objectFreeze({
     log: logger("log"),
@@ -534,6 +526,7 @@
           message: detail,
           stack: stackText,
           rejected,
+          allocationError: message === "out of memory" ? error : null,
           opaque_throw: asString !== builtinString || isProxy(error) || typeof name !== "string" || typeof label !== "string" ||
             typeof message !== "string" || (stack != null && typeof stack !== "string"),
         };
@@ -543,11 +536,12 @@
         message: `thrown non-error value: ${value}`,
         stack: "",
         rejected,
+        allocationError: null,
         thrown_json: kind === "json" ? value : undefined,
         opaque_throw: kind === "opaque",
       };
     } catch {
-      return { message: "unprintable exception", stack: "", rejected, opaque_throw: true };
+      return { message: "unprintable exception", stack: "", rejected, allocationError: null, opaque_throw: true };
     }
   };
 
@@ -572,6 +566,16 @@
     if (!ctorDesc || !hasOwn(ctorDesc, "value") || ctorDesc.value !== BuiltinPromise) {
       return true;
     }
+    return getOwnPropertyDescriptor(BuiltinPromise, BuiltinSymbol.species)?.get !== promiseSpecies;
+  };
+
+  const hasIndependentThen = (promise) => {
+    for (let owner = promise; owner !== null && owner !== BuiltinPromisePrototype;
+      owner = getPrototypeOf(owner)) {
+      if (isProxy(owner)) return true;
+      const then = getOwnPropertyDescriptor(owner, "then");
+      if (then) return !hasOwn(then, "value") || then.value !== builtinPromiseThen;
+    }
     return false;
   };
 
@@ -586,30 +590,27 @@
     outcome = undefined;
     pendingPromise = undefined;
     pendingToken = 0;
-    (async () => {
-      await undefined;
-      try {
-        let pendingResult = runFn(ctx);
-        if (isPromise(pendingResult)) {
-          const plain = getPrototypeOf(pendingResult) === BuiltinPromisePrototype &&
-            !hasOwn(pendingResult, "then");
-          // Await uses the internal reaction path, but consults the promise's constructor.
-          if (isPromiseProtoTampered() || (plain && hasOwn(pendingResult, "constructor"))) {
-            pendingPromise = pendingResult;
-            pendingToken = token;
-            return;
-          }
-          if (!plain) {
-            // Force resolution to assimilate a subclass or an own .then.
-            pendingResult = new BuiltinPromise((resolve) => resolve(pendingResult));
-          }
-        }
-        const value = await pendingResult;
-        if (token === activeRun) outcome = finish(value);
-      } catch (error) {
-        if (token === activeRun) outcome = { ok: false, ...describe(error) };
+    // The first reaction must adopt the result before the serialization reaction runs.
+    const turn = new RunPromise((resolve) => resolve());
+    const result = promiseThen(turn, () => {
+      if (token !== activeRun) return nativeSettlement;
+      const value = runFn(ctx);
+      if (isPromise(value) && (isPromiseProtoTampered() || hasOwn(value, "constructor")) &&
+        !hasIndependentThen(value)) {
+        pendingPromise = value;
+        pendingToken = token;
+        return nativeSettlement;
       }
-    })();
+      return value;
+    });
+    promiseThen(result,
+      (value) => {
+        if (token === activeRun && value !== nativeSettlement) outcome = finish(value);
+      },
+      (error) => {
+        if (token === activeRun) outcome = { ok: false, ...describe(error) };
+      },
+    );
   };
   const takeOutcome = () => {
     if (outcome !== undefined) return outcome;
@@ -630,8 +631,6 @@
     makeRunCtx,
     configure,
     retireRun,
-    flushConsole,
-    deferredConsole,
     settle,
     startRun,
     takeOutcome,

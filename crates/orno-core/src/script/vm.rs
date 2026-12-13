@@ -8,18 +8,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rquickjs::promise::PromiseState;
-use rquickjs::{
-    Array, Context, Ctx, Exception, Function, JobError, Object, Persistent, Runtime, Value,
-};
+use rquickjs::{Context, Ctx, Exception, Function, JobError, Object, Persistent, Runtime, Value};
 use serde_json::Value as Json;
 
 use crate::error::ScriptError;
 use crate::pipeline::spec::is_secret_name;
 
-use super::host::{ConsolePolicy, HostState, build_orno_host, build_prelude_host};
+use super::host::{HostState, ScriptConsole, build_orno_host, build_prelude_host};
 use super::jail::PipelineDir;
 use super::modules::{
     JailLoader, JailResolver, MakeRejectionSlot, ORNO_SOURCE, ORNO_SPECIFIER, Rejection,
@@ -136,6 +134,7 @@ struct Guards {
     make_rejection: MakeRejectionSlot,
     take_rejection: MakeRejectionSlot,
     limits: ScriptLimits,
+    allocation_failed: Cell<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -147,6 +146,26 @@ enum Phase {
 }
 
 impl Guards {
+    fn memory_error(&self) -> ScriptError {
+        ScriptError::MemoryLimit {
+            limit_bytes: self.limits.memory_bytes,
+        }
+    }
+
+    fn heap_requires_rebuild(&self) -> bool {
+        if self.allocation_failed.replace(false) {
+            return true;
+        }
+        let limit = self.limits.memory_bytes;
+        if limit == 0 {
+            return false;
+        }
+        // An allocation error can unwind away its allocations before the next request.
+        self.runtime.run_gc();
+        let used = usize::try_from(self.runtime.memory_usage().malloc_size).unwrap_or_default();
+        limit.saturating_sub(used) <= HEADROOM_BYTES.min(limit / 8)
+    }
+
     fn take_matching_rejection<'js>(
         &self,
         ctx: &Ctx<'js>,
@@ -209,13 +228,6 @@ impl Guards {
         } else {
             None
         };
-        if let Some(ex) = &ex
-            && ex.message().unwrap_or_default().contains("out of memory")
-        {
-            return ScriptError::MemoryLimit {
-                limit_bytes: self.limits.memory_bytes,
-            };
-        }
         if self.watchdog.cancelled() {
             return ScriptError::Cancelled;
         }
@@ -235,9 +247,14 @@ impl Guards {
             };
         }
         let err = if let Some(ex) = ex {
-            ScriptError::Exception {
-                message: ex.message().unwrap_or_default(),
-                stack: ex.stack().unwrap_or_default(),
+            let message = ex.message().unwrap_or_default();
+            if value.is_uncatchable_error() && message == "out of memory" {
+                self.memory_error()
+            } else {
+                ScriptError::Exception {
+                    message,
+                    stack: ex.stack().unwrap_or_default(),
+                }
             }
         } else {
             ScriptError::Exception {
@@ -265,9 +282,8 @@ impl Guards {
         }
         let (value, is_exception) = match failure {
             SavedFailure::Error(rquickjs::Error::Allocation) => {
-                return ScriptError::MemoryLimit {
-                    limit_bytes: self.limits.memory_bytes,
-                };
+                self.allocation_failed.set(true);
+                return self.memory_error();
             },
             SavedFailure::Error(rquickjs::Error::Resolving {
                 base,
@@ -322,7 +338,8 @@ impl Realm {
     fn build(
         boot: &Boot,
         startup: &Rc<StartupInputs>,
-        console_policy: Option<&ConsolePolicy>,
+        console: &Rc<RefCell<ScriptConsole>>,
+        replaying: bool,
     ) -> Result<Self, ScriptError> {
         if boot.cancel.load(Ordering::Relaxed) {
             return Err(ScriptError::Cancelled);
@@ -351,6 +368,7 @@ impl Realm {
             make_rejection,
             take_rejection,
             limits: boot.limits.clone(),
+            allocation_failed: Cell::new(false),
         };
         let mut realm = Self {
             loaded: None,
@@ -361,7 +379,8 @@ impl Realm {
         let host_state = Rc::new(HostState {
             jail: boot.jail.clone(),
             startup: Rc::clone(startup),
-            console: RefCell::new(None),
+            console: Rc::clone(console),
+            replaying: Cell::new(replaying),
             declared_secrets: RefCell::new(None),
             run: RefCell::new(None),
             draining: Cell::new(false),
@@ -380,9 +399,6 @@ impl Realm {
         }
         startup.go_live();
 
-        if let Some(policy) = console_policy {
-            let _ = release_console(&realm, policy, &unresolved);
-        }
         Ok(realm)
     }
 }
@@ -422,7 +438,8 @@ pub(crate) fn run(
         Rc::clone(&snapshot),
         StartupMode::Record,
     ));
-    let realm = match Realm::build(&boot, &startup, None) {
+    let console = Rc::new(RefCell::new(ScriptConsole::new(boot.limits.memory_bytes)));
+    let realm = match Realm::build(&boot, &startup, &console, false) {
         Ok(realm) => realm,
         Err(e) => {
             report_load_failure(ready, e);
@@ -440,7 +457,21 @@ pub(crate) fn run(
     if ready.send(Ok(declared)).is_err() {
         return;
     }
-    serve(boot, snapshot, initial_declared, Some(realm), inbox);
+    let mut state = ServeState {
+        boot,
+        snapshot,
+        initial_declared,
+        realm: Some(realm),
+        console,
+        plans: PlanHistory::default(),
+        rebuild_failure: None,
+        unresolved: tracing::Dispatch::none(),
+    };
+    while let Ok(request) = inbox.recv() {
+        if !state.handle_request(inbox, request) {
+            break;
+        }
+    }
 }
 
 fn snapshot_error(reason: &str) -> ScriptError {
@@ -468,8 +499,6 @@ struct Prelude {
     make_run_ctx: Persistent<Function<'static>>,
     configure: Persistent<Function<'static>>,
     retire_run: Persistent<Function<'static>>,
-    flush_console: Persistent<Function<'static>>,
-    deferred_console: Persistent<Function<'static>>,
     settle: Persistent<Function<'static>>,
     start_run: Persistent<Function<'static>>,
     take_outcome: Persistent<Function<'static>>,
@@ -487,12 +516,88 @@ fn declared_matches(a: &Declared, b: &Declared) -> bool {
     a.env == b.env && a.secrets == b.secrets && a.exports_run == b.exports_run
 }
 
+const MAX_REPLAY_PLANS: usize = 64;
+const MAX_REPLAY_ENV_BYTES: usize = 1024 * 1024;
+
+struct AcceptedPlan {
+    env: BTreeMap<String, String>,
+    inputs: blake3::Hash,
+    spec: blake3::Hash,
+}
+
+#[derive(Default)]
+struct PlanHistory {
+    accepted: Vec<AcceptedPlan>,
+    retained_bytes: usize,
+    unrecorded_work: bool,
+    unavailable: bool,
+}
+
+impl PlanHistory {
+    fn record(&mut self, env: BTreeMap<String, String>, inputs: blake3::Hash, spec: &Json) {
+        if self.unavailable {
+            return;
+        }
+        let bytes = env.iter().fold(self.retained_bytes, |bytes, (key, value)| {
+            bytes
+                .saturating_add(size_of::<(String, String)>())
+                .saturating_add(key.capacity())
+                .saturating_add(value.capacity())
+        });
+        if self.unrecorded_work
+            || self.accepted.len() >= MAX_REPLAY_PLANS
+            || bytes > MAX_REPLAY_ENV_BYTES
+        {
+            self.unavailable = true;
+            self.accepted.clear();
+            return;
+        }
+        self.retained_bytes = bytes;
+        self.accepted.push(AcceptedPlan {
+            env,
+            inputs,
+            spec: spec_digest(spec),
+        });
+    }
+
+    fn restore(&self, realm: &Realm) -> Result<(), ScriptError> {
+        let start = Instant::now();
+        for accepted in &self.accepted {
+            let limit = realm
+                .guards
+                .limits
+                .plan_deadline
+                .saturating_sub(start.elapsed());
+            let observation = observe_plan(realm, &accepted.env, limit);
+            match observation.result {
+                Ok(spec)
+                    if observation.inputs == accepted.inputs
+                        && spec_digest(&spec) == accepted.spec => {},
+                Err(ScriptError::Cancelled) => return Err(ScriptError::Cancelled),
+                _ => {
+                    return Err(snapshot_error(
+                        "could not reproduce the accepted plan setup",
+                    ));
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+fn spec_digest(spec: &Json) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    serde_json::to_writer(&mut hasher, spec).expect("JSON value serialization cannot fail here");
+    hasher.finalize()
+}
+
 struct ServeState {
     boot: Boot,
     snapshot: Rc<RefCell<StartupSnapshot>>,
     initial_declared: Declared,
     realm: Option<Realm>,
-    console_policy: Option<Box<ConsolePolicy>>,
+    console: Rc<RefCell<ScriptConsole>>,
+    plans: PlanHistory,
     rebuild_failure: Option<String>,
     unresolved: tracing::Dispatch,
 }
@@ -509,42 +614,16 @@ impl ServeState {
     }
 
     fn rebuild(&mut self) {
-        let old = self.realm.take();
+        drop(self.realm.take());
         if self.boot.cancel.load(Ordering::Relaxed) {
             return;
         }
-        let deferred_console = match (&old, &self.console_policy) {
-            (Some(realm), None) => capture_deferred_console(realm).map(Some),
-            _ => Ok(None),
-        };
-        drop(old);
-        let startup = Rc::new(StartupInputs::new(
-            Rc::clone(&self.snapshot),
-            StartupMode::Replay,
-        ));
-        let rebuilt = tracing::dispatcher::with_default(&self.unresolved, || {
-            let deferred_console = deferred_console?;
-            let fresh = Realm::build(&self.boot, &startup, self.console_policy.as_deref())?;
-            if let Some(records) = deferred_console {
-                restore_deferred_console(&fresh, records)?;
-            }
-            Ok(fresh)
-        });
+        let rebuilt = tracing::dispatcher::with_default(&self.unresolved, || self.rebuild_realm());
         match rebuilt {
             Ok(fresh) => {
-                let matches = fresh.loaded.as_ref().is_some_and(|loaded| {
-                    declared_matches(&loaded.declared, &self.initial_declared)
-                });
-                if matches {
-                    self.realm = Some(fresh);
-                    self.rebuild_failure = None;
-                } else {
-                    drop(fresh);
-                    // Avoid emitting raw ScriptError details through the ambient tracing subscriber.
-                    tracing::warn!("failed to rebuild script VM realm after dirty cleanup");
-                    self.rebuild_failure =
-                        Some("failed to rebuild JS realm: declared exports diverged".to_owned());
-                }
+                self.realm = Some(fresh);
+                self.rebuild_failure = None;
+                self.plans.unrecorded_work = false;
             },
             Err(ScriptError::Cancelled) => {},
             Err(err) => {
@@ -555,14 +634,46 @@ impl ServeState {
         }
     }
 
+    fn rebuild_realm(&self) -> Result<Realm, ScriptError> {
+        if self.plans.unavailable {
+            return Err(snapshot_error(
+                "accepted plan setup cannot be safely replayed",
+            ));
+        }
+        let startup = Rc::new(StartupInputs::new(
+            Rc::clone(&self.snapshot),
+            StartupMode::Replay,
+        ));
+        let realm = Realm::build(&self.boot, &startup, &self.console, true)?;
+        let loaded = realm.loaded.as_ref().expect("rebuilt realm loaded");
+        if !declared_matches(&loaded.declared, &self.initial_declared) {
+            return Err(snapshot_error("declared exports diverged"));
+        }
+        self.plans.restore(&realm)?;
+        loaded.host_state.replaying.set(false);
+        Ok(realm)
+    }
+
+    fn plan(&mut self, env: BTreeMap<String, String>) -> (Result<Json, ScriptError>, bool) {
+        let Some(active) = &self.realm else {
+            return (Err(self.unavailable_error()), true);
+        };
+        let observed = tracing::dispatcher::with_default(&self.unresolved, || {
+            observe_plan(active, &env, active.guards.limits.plan_deadline)
+        });
+        if let Ok(spec) = &observed.result {
+            self.plans.record(env, observed.inputs, spec);
+        } else {
+            // A failed plan may have mutated the old realm before throwing.
+            self.plans.unrecorded_work = true;
+        }
+        (observed.result, observed.clean)
+    }
+
     fn handle_request(&mut self, inbox: &Receiver<Request>, request: Request) -> bool {
         match request {
             Request::Plan { env, reply } => {
-                let (result, clean) = if let Some(active) = self.realm.as_ref() {
-                    tracing::dispatcher::with_default(&self.unresolved, || run_plan(active, &env))
-                } else {
-                    (Err(self.unavailable_error()), true)
-                };
+                let (result, clean) = self.plan(env);
                 if reply.send(result).is_err() {
                     tracing::debug!("plan() caller stopped waiting");
                 }
@@ -575,23 +686,15 @@ impl ServeState {
                 subscriber,
                 reply,
             } => {
-                let admitted = if self.console_policy.is_some() {
-                    false
-                } else if let Some(active) = self.realm.as_ref() {
-                    let ok = release_console(active, &policy, &subscriber);
-                    if ok {
-                        self.console_policy = Some(policy);
-                    }
-                    ok
-                } else {
-                    false
-                };
+                let admitted =
+                    self.realm.is_some() && self.console.borrow_mut().admit(policy, &subscriber);
                 if reply.send(admitted).is_err() {
                     tracing::debug!("console admission caller stopped waiting");
                 }
             },
             Request::Run(run) => {
                 let (keep_serving, clean) = if let Some(active) = self.realm.as_ref() {
+                    self.plans.unrecorded_work = true;
                     run_script(active, inbox, &run)
                 } else {
                     run.link.finish(Err(self.unavailable_error()), None);
@@ -611,119 +714,6 @@ impl ServeState {
         }
         true
     }
-}
-
-fn serve(
-    boot: Boot,
-    snapshot: Rc<RefCell<StartupSnapshot>>,
-    initial_declared: Declared,
-    realm: Option<Realm>,
-    inbox: &Receiver<Request>,
-) {
-    let mut state = ServeState {
-        boot,
-        snapshot,
-        initial_declared,
-        realm,
-        console_policy: None,
-        rebuild_failure: None,
-        unresolved: tracing::Dispatch::none(),
-    };
-    while let Ok(request) = inbox.recv() {
-        if !state.handle_request(inbox, request) {
-            break;
-        }
-    }
-}
-
-fn release_console(realm: &Realm, policy: &ConsolePolicy, subscriber: &tracing::Dispatch) -> bool {
-    realm.context().with(|ctx| {
-        let Some(loaded) = realm.loaded.as_ref() else {
-            return false;
-        };
-        if loaded.host_state.console.borrow().is_some() {
-            return false;
-        }
-        *loaded.host_state.console.borrow_mut() = Some(Box::new(policy.clone()));
-        tracing::dispatcher::with_default(subscriber, || {
-            if let Ok(flush_console) = loaded.prelude.flush_console.clone().restore(&ctx)
-                && flush_console.call::<_, ()>(()).is_err()
-            {
-                ctx.catch();
-                tracing::warn!("failed to release pending JS console records");
-            }
-        });
-        true
-    })
-}
-
-struct DeferredConsoleRecord {
-    level: String,
-    arguments: String,
-}
-
-fn deferred_console_buffer<'js>(
-    ctx: &Ctx<'js>,
-    realm: &Realm,
-    replace: bool,
-) -> rquickjs::Result<Array<'js>> {
-    let loaded = realm.loaded.as_ref().expect("rebuilding a loaded realm");
-    loaded
-        .prelude
-        .deferred_console
-        .clone()
-        .restore(ctx)?
-        .call((replace,))
-}
-
-fn capture_deferred_console(realm: &Realm) -> Result<Vec<DeferredConsoleRecord>, ScriptError> {
-    let _headroom = MemoryHeadroomGuard::enter(realm.runtime(), realm.guards.limits.memory_bytes);
-    realm.context().with(|ctx| {
-        let capture = || {
-            let buffer = deferred_console_buffer(&ctx, realm, false)?;
-            buffer
-                .iter::<Object>()
-                .map(|record| {
-                    let record = record?;
-                    Ok(DeferredConsoleRecord {
-                        level: record.get("0")?,
-                        arguments: record.get("1")?,
-                    })
-                })
-                .collect::<rquickjs::Result<Vec<_>>>()
-        };
-        capture().map_err(|_| {
-            if ctx.has_exception() {
-                drop(ctx.catch());
-            }
-            ScriptError::Engine("could not preserve deferred JS console records".into())
-        })
-    })
-}
-
-fn restore_deferred_console(
-    realm: &Realm,
-    records: Vec<DeferredConsoleRecord>,
-) -> Result<(), ScriptError> {
-    realm.context().with(|ctx| {
-        let restore = || {
-            // Startup ran again in the new realm. Keep the original history once.
-            let buffer = deferred_console_buffer(&ctx, realm, true)?;
-            for (index, record) in records.into_iter().enumerate() {
-                let entry = Object::new_proto(ctx.clone(), None)?;
-                entry.set("0", record.level)?;
-                entry.set("1", record.arguments)?;
-                buffer.set(index, entry)?;
-            }
-            Ok::<_, rquickjs::Error>(())
-        };
-        restore().map_err(|_| {
-            if ctx.has_exception() {
-                drop(ctx.catch());
-            }
-            ScriptError::Engine("could not restore deferred JS console records".into())
-        })
-    })
 }
 
 fn inspect_promise_state<'js>(ctx: Ctx<'js>, value: &Value<'js>) -> rquickjs::Result<Value<'js>> {
@@ -850,8 +840,6 @@ fn bootstrap_prelude_ctx<'js>(
         make_run_ctx: save_fn("makeRunCtx")?,
         configure: save_fn("configure")?,
         retire_run: save_fn("retireRun")?,
-        flush_console: save_fn("flushConsole")?,
-        deferred_console: save_fn("deferredConsole")?,
         settle: save_fn("settle")?,
         start_run: save_fn("startRun")?,
         take_outcome: save_fn("takeOutcome")?,
@@ -1106,14 +1094,34 @@ enum PlanTurn {
     Failure(SavedFailure),
 }
 
-fn run_plan(realm: &Realm, env: &BTreeMap<String, String>) -> (Result<Json, ScriptError>, bool) {
+struct PlanObservation {
+    result: Result<Json, ScriptError>,
+    inputs: blake3::Hash,
+    clean: bool,
+}
+
+fn observe_plan(realm: &Realm, env: &BTreeMap<String, String>, limit: Duration) -> PlanObservation {
+    let loaded = realm.loaded.as_ref().expect("planning with a loaded realm");
+    let startup = &loaded.host_state.startup;
+    startup.begin_plan();
+    let (result, clean) = run_plan(realm, loaded, env, limit);
+    PlanObservation {
+        result,
+        inputs: startup.end_plan(),
+        clean,
+    }
+}
+
+fn run_plan(
+    realm: &Realm,
+    loaded: &Loaded,
+    env: &BTreeMap<String, String>,
+    limit: Duration,
+) -> (Result<Json, ScriptError>, bool) {
     if realm.guards.watchdog.cancelled() {
         return (Err(ScriptError::Cancelled), true);
     }
-    let Some(loaded) = realm.loaded.as_ref() else {
-        return (Err(ScriptError::Cancelled), false);
-    };
-    realm.guards.watchdog.arm(realm.guards.limits.plan_deadline);
+    realm.guards.watchdog.arm(limit);
     let turn = realm
         .context()
         .with(|ctx| match call_plan(&ctx, loaded, env) {
@@ -1125,7 +1133,7 @@ fn run_plan(realm: &Realm, env: &BTreeMap<String, String>) -> (Result<Json, Scri
                 } else if realm.guards.watchdog.timed_out() || realm.guards.watchdog.expired() {
                     PlanTurn::Invalid(ScriptError::Timeout {
                         phase: "plan()",
-                        limit: realm.guards.limits.plan_deadline,
+                        limit,
                     })
                 } else {
                     PlanTurn::Ok(spec)
@@ -1137,7 +1145,7 @@ fn run_plan(realm: &Realm, env: &BTreeMap<String, String>) -> (Result<Json, Scri
                 } else if realm.guards.watchdog.expired() {
                     PlanTurn::Invalid(ScriptError::Timeout {
                         phase: "plan()",
-                        limit: realm.guards.limits.plan_deadline,
+                        limit,
                     })
                 } else {
                     PlanTurn::Invalid(err)
@@ -1154,7 +1162,7 @@ fn run_plan(realm: &Realm, env: &BTreeMap<String, String>) -> (Result<Json, Scri
     };
     realm.guards.watchdog.disarm();
     let clean = match &result {
-        Err(ScriptError::MemoryLimit { .. }) => false,
+        Err(ScriptError::MemoryLimit { .. }) if realm.guards.heap_requires_rebuild() => false,
         Err(_) => retire_phase(realm, loaded),
         Ok(_) => true,
     };
@@ -1264,7 +1272,7 @@ fn run_script(realm: &Realm, inbox: &Receiver<Request>, run: &RunRequest) -> (bo
         .arm_run(run.params.timeout, Arc::clone(&run.cancel));
     *loaded.host_state.run.borrow_mut() = Some(run.link.clone());
     let mut end = drive_run(realm, loaded, inbox, run);
-    let exhausted = matches!(&end.result, Err(ScriptError::MemoryLimit { .. }));
+    let memory_failure = matches!(&end.result, Err(ScriptError::MemoryLimit { .. }));
     // Accept the outcome only after active jobs and error inspection are finished.
     let watchdog = &realm.guards.watchdog;
     let interruption = if watchdog.cancelled() {
@@ -1280,6 +1288,7 @@ fn run_script(realm: &Realm, inbox: &Receiver<Request>, run: &RunRequest) -> (bo
     }
     *loaded.host_state.run.borrow_mut() = None;
     realm.guards.watchdog.disarm();
+    let exhausted = memory_failure && realm.guards.heap_requires_rebuild();
     let clean = end.shutdown || (!exhausted && retire_phase(realm, loaded));
     run.link.finish(end.result, end.thrown);
     (!end.shutdown, clean)
@@ -1309,7 +1318,7 @@ fn poll_run_turn(realm: &Realm, loaded: &Loaded, phase: Phase) -> Option<RunEnd>
         if watchdog.cancelled() || watchdog.expired() {
             return PollTurn::Pending;
         }
-        match read_outcome(&ctx, loaded) {
+        match read_outcome(&ctx, loaded, &realm.guards) {
             Ok(Some(end)) => {
                 // The slot fallback can run finalization outside the first drain.
                 if !watchdog.cancelled()
@@ -1530,7 +1539,11 @@ fn start_run(
 
 /// `Some` once `run()` has settled: its JSON (`None` for `undefined` or
 /// `null`), or why it failed.
-fn read_outcome(ctx: &Ctx<'_>, loaded: &Loaded) -> rquickjs::Result<Option<RunEnd>> {
+fn read_outcome(
+    ctx: &Ctx<'_>,
+    loaded: &Loaded,
+    guards: &Guards,
+) -> rquickjs::Result<Option<RunEnd>> {
     let value: Value = loaded.prelude.take_outcome.clone().restore(ctx)?.call(())?;
     let Some(outcome) = value.as_object() else {
         return Ok(None);
@@ -1560,6 +1573,12 @@ fn read_outcome(ctx: &Ctx<'_>, loaded: &Loaded) -> rquickjs::Result<Option<RunEn
             specifier,
             reason,
         }))));
+    }
+    if outcome
+        .get::<_, Value>("allocationError")?
+        .is_uncatchable_error()
+    {
+        return Ok(Some(RunEnd::done(Err(guards.memory_error()))));
     }
     let message: String = outcome.get("message")?;
     let stack: String = outcome.get("stack")?;

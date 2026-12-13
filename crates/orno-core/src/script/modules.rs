@@ -48,9 +48,42 @@ impl StartupKey {
             Self::Module(name) | Self::File(name) => Some(name.capacity()),
         }
     }
+
+    fn hash_input(&self, hasher: &mut blake3::Hasher, input: &StartupInput) {
+        match self {
+            Self::Resolution { base, specifier } => {
+                hasher.update(b"resolution");
+                hash_text(hasher, base);
+                hash_text(hasher, specifier);
+            },
+            Self::Module(name) => {
+                hasher.update(b"module");
+                hash_text(hasher, name);
+            },
+            Self::File(name) => {
+                hasher.update(b"file");
+                hash_text(hasher, name);
+            },
+        }
+        match input {
+            Ok(data) => {
+                hasher.update(b"ok");
+                hash_text(hasher, data);
+            },
+            Err(reason) => {
+                hasher.update(b"error");
+                hash_text(hasher, reason);
+            },
+        }
+    }
 }
 
 type StartupInput = std::result::Result<Rc<String>, String>;
+
+fn hash_text(hasher: &mut blake3::Hasher, text: &str) {
+    hasher.update(&text.len().to_le_bytes());
+    hasher.update(text.as_bytes());
+}
 
 /// Native storage retained so a fresh realm can replay initial I/O.
 pub(crate) struct StartupSnapshot {
@@ -117,6 +150,7 @@ pub(crate) struct StartupInputs {
     snapshot: Rc<RefCell<StartupSnapshot>>,
     mode: Cell<StartupMode>,
     failure: Cell<Option<&'static str>>,
+    plan_inputs: RefCell<Option<blake3::Hasher>>,
 }
 
 impl StartupInputs {
@@ -125,6 +159,7 @@ impl StartupInputs {
             snapshot,
             mode: Cell::new(mode),
             failure: Cell::new(None),
+            plan_inputs: RefCell::new(None),
         }
     }
 
@@ -136,10 +171,19 @@ impl StartupInputs {
         self.mode.set(StartupMode::Live);
     }
 
+    pub(crate) fn begin_plan(&self) {
+        *self.plan_inputs.borrow_mut() = Some(blake3::Hasher::new());
+    }
+
+    pub(crate) fn end_plan(&self) -> blake3::Hash {
+        self.plan_inputs
+            .borrow_mut()
+            .take()
+            .expect("plan capture started")
+            .finalize()
+    }
+
     pub(crate) fn read_file(&self, jail: &PipelineDir, rel: &str) -> StartupInput {
-        if self.mode.get() == StartupMode::Live {
-            return jail.read_text(rel).map(Rc::new);
-        }
         self.input(StartupKey::File(rel.to_owned()), || jail.read_text(rel))
     }
 
@@ -152,9 +196,14 @@ impl StartupInputs {
             return Err(reason.to_owned());
         }
         let mode = self.mode.get();
-        if let Some(input) = self.snapshot.borrow().inputs.get(&key)
-            && (mode != StartupMode::Live || input.is_ok())
-        {
+        if mode == StartupMode::Live {
+            let input = read().map(Rc::new);
+            if let Some(hasher) = self.plan_inputs.borrow_mut().as_mut() {
+                key.hash_input(hasher, &input);
+            }
+            return input;
+        }
+        if let Some(input) = self.snapshot.borrow().inputs.get(&key) {
             return input.clone();
         }
         if mode == StartupMode::Replay {
