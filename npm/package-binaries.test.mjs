@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
+import fs, {
   accessSync,
   chmodSync,
   closeSync,
@@ -22,6 +22,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { test } from "node:test";
@@ -6899,6 +6900,270 @@ function createTarBuffer(entries, options = {}) {
 function createTarGzBuffer(entries, options = {}) {
   return gzipSync(createTarBuffer(entries, options));
 }
+
+function createArchiveLimitFixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), "orno-npm-tar-limit-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const version = readRepoVersion();
+  const tag = `v${version}`;
+  const { repoDir, scriptPath } = createTempRepoFixture(dir, {
+    cargoVersion: version,
+    sdkVersion: version,
+  });
+  const { releaseDir, assets } = createReleaseAssets(dir, tag);
+  const outputDir = join(dir, "packages");
+  const stageRoot = join(dir, "stage");
+  mkdirSync(stageRoot);
+  return { dir, version, tag, repoDir, scriptPath, releaseDir, assets, outputDir, stageRoot };
+}
+
+function setFixtureTarLimit(scriptPath, maxBytes) {
+  const source = readFileSync(scriptPath, "utf8");
+  const releaseLimit = "256 * 1024 * 1024";
+  assert.ok(source.includes(releaseLimit), "expected a 256 MiB release TAR limit in the fixture");
+  // Scale only the copied script so the same release workflow runs on small archives.
+  writeFileSync(scriptPath, source.replaceAll(releaseLimit, String(maxBytes)));
+}
+
+function writeFixtureTarArchive(releaseDir, asset, archive) {
+  writeFileSync(asset.archivePath, archive);
+  const digest = sha256File(asset.archivePath);
+  writeFileSync(join(releaseDir, `${asset.archiveBase}.sha256`), `${digest}  ${asset.archiveName}\n`);
+}
+
+test(
+  "packageBinaries bounds the actual private TAR copy when a release archive grows during staging",
+  { skip: POSIX_SKIP },
+  async (t) => {
+    const fixture = createArchiveLimitFixture(t);
+    const asset = fixture.assets.get(RELEASE_TARGETS[0].target);
+    const limit = 96 * 1024;
+    setFixtureTarLimit(fixture.scriptPath, limit);
+
+    const archive = createTarGzBuffer([
+      { name: "orno", data: asset.payload, mode: 0o755 },
+      { name: "release-notes.dat", data: deterministicIncompressibleBuffer(256 * 1024) },
+    ]);
+    writeFixtureTarArchive(fixture.releaseDir, asset, archive);
+    const originalLength = 80 * 1024;
+    assert.ok(originalLength < limit && archive.length > 2 * limit);
+    writeFileSync(asset.archivePath, archive.subarray(0, originalLength));
+    const source = statSync(asset.archivePath);
+    const { packageBinaries } = await import(pathToFileURL(fixture.scriptPath).href);
+
+    let sourceBytesRead = 0;
+    let stagedPath;
+    let stagedFd;
+    let stagedBeforeGrowth;
+    let stagedBeforeCleanup;
+    const { readSync, writeSync: write, closeSync: close } = fs;
+    t.mock.method(fs, "readSync", (fd, ...args) => {
+      const count = readSync(fd, ...args);
+      const opened = fs.fstatSync(fd);
+      if (opened.dev === source.dev && opened.ino === source.ino) sourceBytesRead += count;
+      return count;
+    });
+    t.mock.method(fs, "writeSync", (fd, ...args) => {
+      const count = write(fd, ...args);
+      if (!stagedBeforeGrowth && count > 0) {
+        const [privateStage] = readdirSync(fixture.stageRoot);
+        if (!privateStage) return count;
+        const candidate = join(fixture.stageRoot, privateStage, "archives", asset.archiveName);
+        if (!existsSync(candidate)) return count;
+        const opened = fs.fstatSync(fd);
+        const staged = statSync(candidate);
+        if (opened.dev === staged.dev && opened.ino === staged.ino) {
+          stagedPath = candidate;
+          stagedFd = fd;
+          stagedBeforeGrowth = readFileSync(stagedPath);
+          assert.equal(statSync(asset.archivePath).size, originalLength);
+          fs.appendFileSync(asset.archivePath, archive.subarray(originalLength));
+        }
+      }
+      return count;
+    });
+    t.mock.method(fs, "closeSync", (fd) => {
+      if (fd === stagedFd) {
+        stagedBeforeCleanup = readFileSync(stagedPath);
+        stagedFd = undefined;
+      }
+      close(fd);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.throws(
+        () => packageBinaries({
+          tag: fixture.tag,
+          releaseDir: fixture.releaseDir,
+          outputDir: fixture.outputDir,
+          repoRoot: fixture.repoDir,
+          stageRoot: fixture.stageRoot,
+        }),
+        /exceeds maximum allowed size/i,
+      );
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+
+    assert.equal(statSync(asset.archivePath).size, archive.length, "source grew to the full archive");
+    assert.ok(stagedBeforeGrowth, "copy wrote real staged bytes before the source grew");
+    assert.ok(stagedBeforeGrowth.length > 0 && stagedBeforeGrowth.length <= originalLength);
+    assert.deepEqual(stagedBeforeGrowth, archive.subarray(0, stagedBeforeGrowth.length));
+    assert.ok(stagedBeforeCleanup, "read the real staged archive before its cleanup");
+    assert.ok(stagedBeforeCleanup.length >= stagedBeforeGrowth.length);
+    assert.ok(
+      stagedBeforeCleanup.length <= limit,
+      `staged ${stagedBeforeCleanup.length} bytes, limit is ${limit}`,
+    );
+    assert.deepEqual(stagedBeforeCleanup, archive.subarray(0, stagedBeforeCleanup.length));
+    assert.ok(
+      sourceBytesRead <= 2 * limit,
+      `copy read ${sourceBytesRead} bytes, more than one capped read past the limit`,
+    );
+    assert.deepEqual(readdirSync(fixture.stageRoot), [], "private staging was cleaned up");
+    assert.equal(existsSync(fixture.outputDir), false, "publication never created the output directory");
+  },
+);
+
+test(
+  "packageBinaries extracts PAX and GNU LongLink releases with a TAR at the compressed size limit",
+  { skip: POSIX_SKIP },
+  (t) => {
+    const fixture = createArchiveLimitFixture(t);
+    const paxAsset = fixture.assets.get(RELEASE_TARGETS[0].target);
+    const gnuAsset = fixture.assets.get(RELEASE_TARGETS[1].target);
+    const paxArchive = gzipSync(
+      createTarBuffer([
+        { name: "release-notes.dat", data: Buffer.alloc(100 * 1024) },
+        { name: "placeholder", data: paxAsset.payload, mode: 0o755, paxRecords: { path: "orno" } },
+      ]),
+      { level: 0 },
+    );
+    const gnuArchive = createTarGzBuffer([
+      { name: "placeholder", data: gnuAsset.payload, mode: 0o755, gnuLongName: "orno" },
+    ]);
+    setFixtureTarLimit(fixture.scriptPath, paxArchive.length);
+    writeFixtureTarArchive(fixture.releaseDir, paxAsset, paxArchive);
+    writeFixtureTarArchive(fixture.releaseDir, gnuAsset, gnuArchive);
+
+    const result = runPackager(fixture.scriptPath, fixture.tag, fixture.releaseDir, fixture.outputDir, {
+      ...process.env,
+      ORNO_PACK_STAGE_DIR: fixture.stageRoot,
+    });
+    assert.equal(result.status, 0, `expected TAR and ZIP packaging to succeed:\n${result.stderr}`);
+    assertPackedPackagesValid(
+      fixture.outputDir,
+      fixture.version,
+      fixture.assets,
+      join(fixture.dir, "extracted-host"),
+    );
+  },
+);
+
+test(
+  "packageBinaries bounds compressed TAR memory before decompression",
+  { skip: POSIX_SKIP },
+  (t) => {
+    const fixture = createArchiveLimitFixture(t);
+    const asset = fixture.assets.get(RELEASE_TARGETS[0].target);
+    const archive = gzipSync(
+      createTarBuffer([
+        { name: "orno", data: asset.payload, mode: 0o755 },
+        { name: "release-notes.dat", data: Buffer.alloc(1024 * 1024) },
+      ]),
+      { level: 0 },
+    );
+    writeFixtureTarArchive(fixture.releaseDir, asset, archive);
+
+    const reportPath = join(fixture.dir, "preflight-memory.json");
+    const packageOptions = {
+      tag: fixture.tag,
+      releaseDir: fixture.releaseDir,
+      outputDir: fixture.outputDir,
+      repoRoot: fixture.repoDir,
+      stageRoot: realpathSync(fixture.stageRoot),
+    };
+    const probe = `
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      import { basename, sep } from "node:path";
+      import zlib from "node:zlib";
+
+      const options = ${JSON.stringify(packageOptions)};
+      const { openSync, constants } = fs;
+      const { gunzipSync } = zlib;
+      let beforeRead;
+      let preflightBytes;
+      fs.openSync = (path, flags, ...args) => {
+        if (beforeRead === undefined && typeof path === "string" &&
+            path.startsWith(options.stageRoot + sep) &&
+            basename(path) === ${JSON.stringify(asset.archiveName)} &&
+            (flags === "r" || (typeof flags === "number" &&
+              (flags & (constants.O_WRONLY | constants.O_RDWR)) === 0))) {
+          // Collect staging buffers before counting storage used by TAR preflight.
+          globalThis.gc();
+          beforeRead = process.memoryUsage().arrayBuffers;
+        }
+        return openSync(path, flags, ...args);
+      };
+      zlib.gunzipSync = (...args) => {
+        if (beforeRead !== undefined && preflightBytes === undefined) {
+          preflightBytes = process.memoryUsage().arrayBuffers - beforeRead;
+        }
+        return gunzipSync(...args);
+      };
+      syncBuiltinESMExports();
+
+      const { packageBinaries } = await import(${JSON.stringify(pathToFileURL(fixture.scriptPath).href)});
+      packageBinaries(options);
+      fs.writeFileSync(${JSON.stringify(reportPath)}, JSON.stringify({ preflightBytes }));
+    `;
+    // Finish sweeping staging buffers before the first sample on all tested Node versions.
+    const result = spawnSync(
+      process.execPath,
+      ["--expose-gc", "--no-concurrent-array-buffer-sweeping", "--input-type=module", "-e", probe],
+      { encoding: "utf8" },
+    );
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, `expected packaging to succeed:\n${result.stderr}`);
+    const { preflightBytes } = JSON.parse(readFileSync(reportPath, "utf8"));
+    assert.ok(Number.isInteger(preflightBytes), "measured staged TAR preflight before decompression");
+    // Leave room for scratch buffers while excluding a second archive-sized allocation.
+    const budget = Math.floor(archive.length * 1.5);
+    assert.ok(
+      preflightBytes <= budget,
+      `preflight allocated ${preflightBytes} ArrayBuffer bytes for a ${archive.length}-byte TAR; budget is ${budget}`,
+    );
+  },
+);
+
+test(
+  "packageBinaries rejects a gzip within the compressed limit when the expanded TAR exceeds its limit",
+  { skip: POSIX_SKIP },
+  (t) => {
+    const fixture = createArchiveLimitFixture(t);
+    const asset = fixture.assets.get(RELEASE_TARGETS[0].target);
+    const limit = 96 * 1024;
+    setFixtureTarLimit(fixture.scriptPath, limit);
+    const tar = createTarBuffer([
+      { name: "orno", data: asset.payload },
+      { name: "release-notes.dat", data: Buffer.alloc(2 * limit) },
+    ]);
+    const archive = gzipSync(tar);
+    assert.ok(archive.length < limit && tar.length > limit);
+    writeFixtureTarArchive(fixture.releaseDir, asset, archive);
+
+    const probe = createExtractorProbe(fixture.dir);
+    const result = runPackager(fixture.scriptPath, fixture.tag, fixture.releaseDir, fixture.outputDir, {
+      ...probe.env,
+      ORNO_PACK_STAGE_DIR: fixture.stageRoot,
+    });
+    assertRejectedBeforeExtraction(result, probe, fixture.outputDir);
+    assert.match(result.stderr, /(?:decompress|expanded|uncompressed).*?(?:larger|limit|exceeds)/i);
+  },
+);
 
 function forceWritableTree(rootPath) {
   if (!existsSync(rootPath)) return;

@@ -35,6 +35,7 @@ const SUBPROCESS_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const STDERR_LIMIT = 8192;
 const IO_CHUNK_BYTES = 64 * 1024;
 const MAX_SIDECAR_BYTES = 1024 * 1024;
+const MAX_TARGZ_COMPRESSED_BYTES = 256 * 1024 * 1024;
 const MAX_TARGZ_UNCOMPRESSED_BYTES = 256 * 1024 * 1024;
 const MAX_ZIP_CD_BYTES = 16 * 1024 * 1024;
 const ZIP_EOCD_SIGNATURE = 0x06054b50;
@@ -936,7 +937,7 @@ function readRegularTextFile(filePath, label) {
   }
 }
 
-function copyVerifiedRegularFile(srcPath, destPath, label, mode) {
+function copyVerifiedRegularFile(srcPath, destPath, label, { mode, maxBytes }) {
   const srcFd = openVerifiedRegularFile(srcPath, label);
   const hash = createHash("sha256");
   let destFd;
@@ -944,10 +945,17 @@ function copyVerifiedRegularFile(srcPath, destPath, label, mode) {
   try {
     destFd = openSync(destPath, "w", mode);
     const buf = Buffer.allocUnsafe(IO_CHUNK_BYTES);
+    let totalBytes = 0;
     while (true) {
-      const bytesRead = readSync(srcFd, buf, 0, buf.length, null);
+      // Read at most one extra byte to distinguish an exact fit from overflow.
+      const readLength = Math.min(buf.length, maxBytes - totalBytes + 1);
+      const bytesRead = readSync(srcFd, buf, 0, readLength, null);
       if (bytesRead === 0) {
         break;
+      }
+      totalBytes += bytesRead;
+      if (totalBytes > maxBytes) {
+        throw new Error(`${label} exceeds maximum allowed size (${maxBytes} bytes)`);
       }
       hash.update(buf.subarray(0, bytesRead));
       let offset = 0;
@@ -1283,6 +1291,11 @@ export function verifyTarGzRegularMember(archivePath, memberName, archiveLabel) 
   let tarBytes;
   try {
     const stat = fstatSync(fd);
+    if (stat.size > MAX_TARGZ_COMPRESSED_BYTES) {
+      throw new Error(
+        `tar.gz archive ${archiveLabel} compressed stream exceeds maximum allowed size (${MAX_TARGZ_COMPRESSED_BYTES} bytes)`,
+      );
+    }
     if (stat.size < 2) {
       throw new Error(`Invalid tar.gz archive ${archiveLabel}: missing or invalid gzip header`);
     }
@@ -1292,23 +1305,15 @@ export function verifyTarGzRegularMember(archivePath, memberName, archiveLabel) 
       throw new Error(`Invalid tar.gz archive ${archiveLabel}: missing or invalid gzip header`);
     }
 
-    const chunks = [];
-    const chunkBuf = Buffer.allocUnsafe(IO_CHUNK_BYTES);
-    let fileOffset = 0;
-    while (true) {
-      const bytesRead = readSync(fd, chunkBuf, 0, chunkBuf.length, fileOffset);
-      if (bytesRead === 0) {
-        break;
-      }
-      fileOffset += bytesRead;
-      if (fileOffset > MAX_TARGZ_UNCOMPRESSED_BYTES) {
-        throw new Error(
-          `tar.gz archive ${archiveLabel} compressed stream exceeds maximum allowed size (${MAX_TARGZ_UNCOMPRESSED_BYTES} bytes)`,
-        );
-      }
-      chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+    const compressed = Buffer.allocUnsafe(stat.size);
+    magicBuf.copy(compressed);
+    for (let offset = magicBuf.length; offset < compressed.length; offset += IO_CHUNK_BYTES) {
+      const chunk = compressed.subarray(offset, offset + IO_CHUNK_BYTES);
+      readExactAt(fd, chunk, offset, `gzip stream in ${archiveLabel}`);
     }
-    const compressed = Buffer.concat(chunks, fileOffset);
+    if (readSync(fd, magicBuf, 0, 1, stat.size) !== 0) {
+      throw new Error(`Invalid tar.gz archive ${archiveLabel}: gzip stream grew during preflight`);
+    }
     try {
       tarBytes = gunzipSync(compressed, { maxOutputLength: MAX_TARGZ_UNCOMPRESSED_BYTES });
     } catch (error) {
@@ -1464,7 +1469,7 @@ function stageAndVerifyArchives(tag, releaseDir, archiveStageDir) {
       join(releaseDir, archiveName),
       stagedArchive,
       `release archive ${archiveName}`,
-      0o600,
+      { mode: 0o600, maxBytes: windows ? Infinity : MAX_TARGZ_COMPRESSED_BYTES },
     );
 
     const actualDigest = Buffer.from(actualHex, "hex");
