@@ -767,3 +767,679 @@ mod exports {
         );
     }
 }
+
+mod bootstrap_isolation {
+    use std::sync::{Arc, Mutex};
+
+    use rquickjs::loader::Loader;
+    use rquickjs::{Context, Runtime};
+
+    use super::*;
+    use crate::events::Redactor;
+    use crate::script::jail::PipelineDir;
+    use crate::script::modules::{JailLoader, ORNO_SPECIFIER};
+
+    #[derive(Clone)]
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    struct CaptureGuard(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CaptureGuard {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("capture lock").write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
+        type Writer = CaptureGuard;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            CaptureGuard(Arc::clone(&self.0))
+        }
+    }
+
+    #[test]
+    fn host_handoff_is_absent_during_top_level_of_entry_without_orno_import() {
+        let js = "\
+            const hostType = typeof globalThis.__orno_host;\n\
+            const hasHost = Object.hasOwn(globalThis, \"__orno_host\");\n\
+            export function plan() { return { hostType, hasHost }; }\n";
+        let value = plan_json(js).expect("plans");
+        assert_eq!(value, json!({ "hostType": "undefined", "hasHost": false }));
+    }
+
+    #[test]
+    fn host_handoff_is_absent_in_helper_imported_before_orno() {
+        let dir = TempDir::new().expect("tempdir");
+        write(dir.path(), "note.txt", "hello");
+        write(
+            dir.path(),
+            "probe.js",
+            "export const probeHostType = typeof globalThis.__orno_host;\n\
+             export const probeHasHost = Object.hasOwn(globalThis, \"__orno_host\");\n",
+        );
+        let js = "\
+            import { probeHostType, probeHasHost } from \"./probe.js\";\n\
+            import { file, fence } from \"orno\";\n\
+            const entryHostType = typeof globalThis.__orno_host;\n\
+            export function plan() {\n\
+              return {\n\
+                probeHostType,\n\
+                probeHasHost,\n\
+                entryHostType,\n\
+                text: file(\"note.txt\"),\n\
+                fenced: fence(\"ok\"),\n\
+              };\n\
+            }\n";
+        let value = load_in(&dir, js)
+            .expect("loads")
+            .plan(BTreeMap::new())
+            .expect("plans");
+        assert_eq!(value["probeHostType"], "undefined");
+        assert_eq!(value["probeHasHost"], false);
+        assert_eq!(value["entryHostType"], "undefined");
+        assert_eq!(value["text"], "hello");
+        let fenced = value["fenced"].as_str().expect("fenced string");
+        assert!(fenced.starts_with("<untrusted-"), "{fenced}");
+    }
+
+    #[test]
+    fn builtin_orno_can_be_imported_by_both_entry_and_helper() {
+        let dir = TempDir::new().expect("tempdir");
+        write(dir.path(), "data.txt", "shared-data");
+        write(
+            dir.path(),
+            "helper.js",
+            "import { file, fence, secret } from \"orno\";\n\
+             export function helperRead() {\n\
+               return {\n\
+                 text: file(\"data.txt\"),\n\
+                 fenced: fence(\"from-helper\"),\n\
+                 tok: secret(\"TOKEN\"),\n\
+               };\n\
+             }\n",
+        );
+        let js = "\
+            import { file, fence, secret } from \"orno\";\n\
+            import { helperRead } from \"./helper.js\";\n\
+            export const secrets = [\"TOKEN\"];\n\
+            export function plan() {\n\
+              return {\n\
+                entry: { text: file(\"data.txt\"), fenced: fence(\"from-entry\"), tok: secret(\"TOKEN\") },\n\
+                helper: helperRead(),\n\
+              };\n\
+            }\n";
+        let value = load_in(&dir, js)
+            .expect("loads")
+            .plan(BTreeMap::new())
+            .expect("plans");
+        assert_eq!(value["entry"]["text"], "shared-data");
+        assert_eq!(value["helper"]["text"], "shared-data");
+        assert_eq!(value["entry"]["tok"], json!({ "$secret": "TOKEN" }));
+        assert_eq!(value["helper"]["tok"], json!({ "$secret": "TOKEN" }));
+        assert!(
+            value["entry"]["fenced"]
+                .as_str()
+                .expect("entry fence")
+                .starts_with("<untrusted-")
+        );
+        assert!(
+            value["helper"]["fenced"]
+                .as_str()
+                .expect("helper fence")
+                .starts_with("<untrusted-")
+        );
+    }
+
+    #[test]
+    fn orno_import_with_non_empty_attributes_is_rejected() {
+        let dir = TempDir::new().expect("tempdir");
+        let js = "import { file } from \"orno\" with { type: \"json\" };\n\
+                  export function plan() { return { t: typeof file }; }\n";
+        match load_in(&dir, js) {
+            Err(ScriptError::ModuleRejected { specifier, .. }) => {
+                assert_eq!(specifier, ORNO_SPECIFIER);
+            },
+            Err(other) => panic!("expected ModuleRejected for `orno`, got {other:?}"),
+            Ok(_) => panic!("non-empty import attributes on `orno` must be rejected"),
+        }
+    }
+
+    #[test]
+    fn jail_loader_refuses_orno_redeclaration_on_cache_miss() {
+        let dir = TempDir::new().expect("tempdir");
+        write(dir.path(), "pipeline.js", "export function plan() {}");
+        let (jail, _) = PipelineDir::of_file(&dir.path().join("pipeline.js")).expect("jail");
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        let err = context.with(|ctx| {
+            let mut loader = JailLoader { jail };
+            match loader.load(&ctx, ORNO_SPECIFIER, None) {
+                Ok(_) => panic!("JailLoader::load must refuse `{ORNO_SPECIFIER}` on cache miss"),
+                Err(err) => err.to_string(),
+            }
+        });
+        assert!(
+            err.contains(ORNO_SPECIFIER),
+            "expected `{ORNO_SPECIFIER}` in loader error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn deferred_console_flushes_only_after_admit_console() {
+        let dir = TempDir::new().expect("tempdir");
+        write(dir.path(), "arg.txt", "ok");
+        let js = format!(
+            "import {{ file }} from \"orno\";\n\
+             console.warn(\"deferred-top-level-sentinel\");\n\
+             export function plan() {{\n\
+               console.warn(\"deferred-plan-sentinel\");\n\
+               return {{ {BUDGET}, commands: {{ c: {{ argv: [file(\"arg.txt\")] }} }} }};\n\
+             }}\n"
+        );
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(CaptureWriter(Arc::clone(&buf)))
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let redactor = Arc::new(Redactor::new(&BTreeMap::new()));
+
+        let captured_before = tracing::subscriber::with_default(subscriber, || {
+            let vm = load_in(&dir, &js).expect("loads");
+            let value = vm.plan(BTreeMap::new()).expect("plans");
+            let spec =
+                PipelineSpec::from_plan_value(value, &vm.declared().secrets).expect("valid spec");
+            let before = String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8");
+            vm.admit_console(&spec, &redactor);
+            before
+        });
+
+        let captured_after = String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8");
+        assert!(
+            !captured_before.contains("deferred-top-level-sentinel")
+                && !captured_before.contains("deferred-plan-sentinel"),
+            "console output must stay deferred before admit_console: {captured_before}"
+        );
+        assert!(
+            captured_after.contains("deferred-top-level-sentinel")
+                && captured_after.contains("deferred-plan-sentinel"),
+            "console output must flush on admit_console: {captured_after}"
+        );
+    }
+}
+
+#[cfg(unix)]
+mod jail_isolation {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+    use crate::script::jail::PipelineDir;
+
+    #[test]
+    fn parent_swap_between_resolve_and_read_module_is_rejected() {
+        let outer = TempDir::new().expect("outer");
+        let root = outer.path().join("root");
+        let outside = outer.path().join("outside");
+        write(
+            &root,
+            "pipeline.js",
+            "export function plan() { return {}; }",
+        );
+        write(&root, "sub/helper.js", "export const v = \"inside\";");
+        write(
+            &outside,
+            "helper.js",
+            "export const v = \"OUTSIDE_SENTINEL\";",
+        );
+
+        let (jail, main) = PipelineDir::of_file(&root.join("pipeline.js")).expect("jail");
+        let from_dir = main.parent().expect("parent");
+        let resolved = jail
+            .resolve(from_dir, "./sub/helper.js")
+            .expect("resolve inside");
+
+        std::fs::rename(root.join("sub"), outer.path().join("sub_old")).expect("rename sub");
+        symlink(&outside, root.join("sub")).expect("symlink sub to outside");
+
+        let result = jail.read_module(&resolved);
+        assert!(
+            result.is_err(),
+            "parent swap between resolve and read_module must be rejected, got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn root_symlink_swap_after_of_file_stays_anchored_to_original_dir() {
+        let outer = TempDir::new().expect("outer");
+        let base = outer.path().canonicalize().expect("canon outer");
+        let root = base.join("root");
+        let outside = base.join("outside");
+        write(
+            &root,
+            "pipeline.js",
+            "export function plan() { return {}; }",
+        );
+        write(&root, "inside.txt", "inside-only");
+        write(&root, "helper.js", "export const v = \"inside\";");
+        write(&outside, "sentinel.txt", "OUTSIDE_SENTINEL");
+        write(
+            &outside,
+            "helper.js",
+            "export const v = \"OUTSIDE_SENTINEL\";",
+        );
+
+        let (jail, main) = PipelineDir::of_file(&root.join("pipeline.js")).expect("jail");
+        let helper_path = main.parent().expect("parent").join("helper.js");
+
+        std::fs::rename(&root, base.join("root_old")).expect("rename root");
+        symlink(&outside, &root).expect("symlink root to outside");
+
+        let sentinel = jail.read_text("sentinel.txt");
+        assert!(
+            sentinel.is_err(),
+            "swapped root symlink must not expose outside sentinel: {sentinel:?}"
+        );
+        assert_eq!(
+            jail.read_text("inside.txt")
+                .expect("anchored root read_text"),
+            "inside-only"
+        );
+        let module = jail
+            .read_module(&helper_path)
+            .expect("anchored root read_module");
+        assert!(!module.contains("OUTSIDE_SENTINEL"), "{module}");
+        assert_eq!(module, "export const v = \"inside\";");
+    }
+
+    #[test]
+    fn root_directory_swap_after_of_file_stays_anchored_to_original_dir() {
+        let outer = TempDir::new().expect("outer");
+        let base = outer.path().canonicalize().expect("canon outer");
+        let root = base.join("root");
+        let outside = base.join("outside");
+        write(
+            &root,
+            "pipeline.js",
+            "export function plan() { return {}; }",
+        );
+        write(&root, "inside.txt", "inside-only");
+        write(&root, "helper.js", "export const v = \"inside\";");
+        write(&outside, "sentinel.txt", "OUTSIDE_SENTINEL");
+        write(
+            &outside,
+            "helper.js",
+            "export const v = \"OUTSIDE_SENTINEL\";",
+        );
+
+        let (jail, main) = PipelineDir::of_file(&root.join("pipeline.js")).expect("jail");
+        let helper_path = main.parent().expect("parent").join("helper.js");
+
+        std::fs::rename(&root, base.join("root_old")).expect("rename root");
+        std::fs::rename(&outside, &root).expect("replace root with distinct directory");
+
+        let sentinel = jail.read_text("sentinel.txt");
+        assert!(
+            sentinel.is_err(),
+            "swapped root directory must not expose outside sentinel: {sentinel:?}"
+        );
+        assert_eq!(
+            jail.read_text("inside.txt")
+                .expect("anchored root read_text"),
+            "inside-only"
+        );
+        let module = jail
+            .read_module(&helper_path)
+            .expect("anchored root read_module");
+        assert!(!module.contains("OUTSIDE_SENTINEL"), "{module}");
+        assert_eq!(module, "export const v = \"inside\";");
+    }
+
+    #[test]
+    fn inside_root_symlink_aliases_work_for_imports_and_file() {
+        let dir = TempDir::new().expect("tempdir");
+        let canon_root = dir.path().canonicalize().expect("canon");
+        write(
+            dir.path(),
+            "sub/helper.js",
+            "export const greeting = \"from-sub\";",
+        );
+        write(dir.path(), "sub/data.txt", "inside-data");
+        symlink("sub/helper.js", dir.path().join("alias.js")).expect("rel js symlink");
+        symlink("sub/data.txt", dir.path().join("alias.txt")).expect("rel txt symlink");
+        symlink(
+            canon_root.join("sub/helper.js"),
+            dir.path().join("abs_alias.js"),
+        )
+        .expect("abs js symlink");
+        symlink(
+            canon_root.join("sub/data.txt"),
+            dir.path().join("abs_alias.txt"),
+        )
+        .expect("abs txt symlink");
+
+        let js = "\
+            import { file } from \"orno\";\n\
+            import { greeting as relGreeting } from \"./alias.js\";\n\
+            import { greeting as absGreeting } from \"./abs_alias.js\";\n\
+            export function plan() {\n\
+              return {\n\
+                relGreeting,\n\
+                absGreeting,\n\
+                relText: file(\"alias.txt\"),\n\
+                absText: file(\"abs_alias.txt\"),\n\
+              };\n\
+            }\n";
+        let value = load_in(&dir, js)
+            .expect("loads")
+            .plan(BTreeMap::new())
+            .expect("plans");
+        assert_eq!(
+            value,
+            json!({
+                "relGreeting": "from-sub",
+                "absGreeting": "from-sub",
+                "relText": "inside-data",
+                "absText": "inside-data",
+            })
+        );
+    }
+
+    #[test]
+    fn static_outside_symlink_is_rejected_for_file() {
+        let dir = TempDir::new().expect("tempdir");
+        let outside = TempDir::new().expect("outside");
+        write(outside.path(), "secret.txt", "OUTSIDE_SECRET");
+        symlink(
+            outside.path().join("secret.txt"),
+            dir.path().join("link.txt"),
+        )
+        .expect("file symlink");
+        symlink(outside.path(), dir.path().join("link_dir")).expect("dir symlink");
+
+        for call in ["file(\"link.txt\")", "file(\"link_dir/secret.txt\")"] {
+            let vm =
+                load_in(&dir, &pipeline_js(&format!("return {{ v: {call} }};"))).expect("loads");
+            let Err(ScriptError::Exception { message, .. }) = vm.plan(env()) else {
+                panic!("{call} must throw a JS exception");
+            };
+            assert!(
+                !message.contains("OUTSIDE_SECRET"),
+                "outside content must not leak in error: {message}"
+            );
+        }
+    }
+}
+
+mod bounded_reads {
+    use super::*;
+
+    const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+    fn padded_js(prefix: &str, total_bytes: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(total_bytes);
+        bytes.extend_from_slice(prefix.as_bytes());
+        assert!(bytes.len() <= total_bytes);
+        bytes.resize(total_bytes, b'a');
+        bytes
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed for {}", path.display());
+    }
+
+    #[cfg(unix)]
+    fn run_bounded_on_fifo<T, F>(fifo_path: &Path, op: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let result = op();
+            drop(tx.send(result));
+        });
+        if let Ok(result) = rx.recv_timeout(Duration::from_secs(1)) {
+            handle.join().expect("fifo test thread panicked");
+            result
+        } else {
+            let path = fifo_path.to_path_buf();
+            let unblocker = std::thread::spawn(move || {
+                drop(std::fs::OpenOptions::new().write(true).open(&path));
+            });
+            drop(rx.recv_timeout(Duration::from_millis(500)));
+            drop(unblocker.join());
+            drop(handle.join());
+            panic!(
+                "reading writerless FIFO `{}` blocked past 1s deadline",
+                fifo_path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn exact_max_file_bytes_succeeds_for_load_import_and_file() {
+        let entry_dir = TempDir::new().expect("entry tempdir");
+        let entry_path = entry_dir.path().join("pipeline.js");
+        std::fs::write(
+            &entry_path,
+            padded_js(
+                "export function plan() { return { ok: true }; }\n// ",
+                MAX_FILE_BYTES,
+            ),
+        )
+        .expect("write exact entry");
+        let vm = ScriptVm::load(&entry_path, &ScriptLimits::default()).expect("4 MiB entry loads");
+        assert_eq!(
+            vm.plan(BTreeMap::new()).expect("plans"),
+            json!({ "ok": true })
+        );
+
+        let import_dir = TempDir::new().expect("import tempdir");
+        std::fs::write(
+            import_dir.path().join("exact_helper.js"),
+            padded_js("export const tag = \"exact\";\n// ", MAX_FILE_BYTES),
+        )
+        .expect("write exact helper");
+        std::fs::write(
+            import_dir.path().join("exact.txt"),
+            vec![b'x'; MAX_FILE_BYTES],
+        )
+        .expect("write exact txt");
+        write(
+            import_dir.path(),
+            "pipeline.js",
+            "import { file } from \"orno\";\n\
+             import { tag } from \"./exact_helper.js\";\n\
+             export function plan() { return { tag, len: file(\"exact.txt\").length }; }\n",
+        );
+        let vm = ScriptVm::load(
+            &import_dir.path().join("pipeline.js"),
+            &ScriptLimits::default(),
+        )
+        .expect("4 MiB import loads");
+        assert_eq!(
+            vm.plan(BTreeMap::new()).expect("plans"),
+            json!({ "tag": "exact", "len": MAX_FILE_BYTES })
+        );
+    }
+
+    #[test]
+    fn over_max_file_bytes_fails_for_entry_load() {
+        let dir = TempDir::new().expect("tempdir");
+        let entry_path = dir.path().join("pipeline.js");
+        std::fs::write(
+            &entry_path,
+            padded_js(
+                "export function plan() { return { ok: true }; }\n// ",
+                MAX_FILE_BYTES + 1,
+            ),
+        )
+        .expect("write oversize entry");
+        assert!(
+            ScriptVm::load(&entry_path, &ScriptLimits::default()).is_err(),
+            "entry file larger than MAX_FILE_BYTES must fail"
+        );
+    }
+
+    #[test]
+    fn over_max_file_bytes_fails_for_relative_import() {
+        let dir = TempDir::new().expect("tempdir");
+        std::fs::write(
+            dir.path().join("oversize.js"),
+            padded_js("export const x = 1;\n// ", MAX_FILE_BYTES + 1),
+        )
+        .expect("write oversize helper");
+        write(
+            dir.path(),
+            "pipeline.js",
+            "import { x } from \"./oversize.js\";\nexport function plan() { return { x }; }\n",
+        );
+        assert!(
+            ScriptVm::load(&dir.path().join("pipeline.js"), &ScriptLimits::default()).is_err(),
+            "imported module larger than MAX_FILE_BYTES must fail"
+        );
+    }
+
+    #[test]
+    fn over_max_file_bytes_fails_for_file_helper() {
+        let dir = TempDir::new().expect("tempdir");
+        let big = std::fs::File::create(dir.path().join("oversize.txt")).expect("create");
+        big.set_len((MAX_FILE_BYTES + 1) as u64).expect("set_len");
+        let vm =
+            load_in(&dir, &pipeline_js("return { s: file(\"oversize.txt\") };")).expect("loads");
+        assert!(matches!(vm.plan(env()), Err(ScriptError::Exception { .. })));
+    }
+
+    #[test]
+    fn directories_fail_for_load_import_and_file() {
+        let dir = TempDir::new().expect("tempdir");
+        let dir_js = dir.path().join("dir.js");
+        std::fs::create_dir(&dir_js).expect("mkdir dir.js");
+        assert!(
+            ScriptVm::load(&dir_js, &short_limits()).is_err(),
+            "loading a directory named dir.js must fail"
+        );
+
+        let import_err = load_in(
+            &dir,
+            "import \"./dir.js\";\nexport function plan() { return {}; }\n",
+        )
+        .err();
+        assert!(
+            import_err.is_some(),
+            "importing a directory named dir.js must fail"
+        );
+
+        let vm = load_in(&dir, &pipeline_js("return { s: file(\"dir.js\") };")).expect("loads");
+        assert!(matches!(vm.plan(env()), Err(ScriptError::Exception { .. })));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writerless_fifo_fails_promptly_for_entry_load() {
+        let dir = TempDir::new().expect("tempdir");
+        let fifo = dir.path().join("fifo.js");
+        make_fifo(&fifo);
+        let fifo_arg = fifo.clone();
+        let outcome = run_bounded_on_fifo(&fifo, move || {
+            ScriptVm::load(&fifo_arg, &short_limits()).is_err()
+        });
+        assert!(outcome, "loading a writerless FIFO must fail promptly");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writerless_fifo_fails_promptly_for_relative_import() {
+        let dir = TempDir::new().expect("tempdir");
+        let fifo = dir.path().join("fifo.js");
+        make_fifo(&fifo);
+        write(
+            dir.path(),
+            "pipeline.js",
+            "import \"./fifo.js\";\nexport function plan() { return {}; }\n",
+        );
+        let entry = dir.path().join("pipeline.js");
+        let outcome = run_bounded_on_fifo(&fifo, move || {
+            ScriptVm::load(&entry, &short_limits()).is_err()
+        });
+        assert!(outcome, "importing a writerless FIFO must fail promptly");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writerless_fifo_fails_promptly_for_file_helper() {
+        let dir = TempDir::new().expect("tempdir");
+        let fifo = dir.path().join("fifo.txt");
+        make_fifo(&fifo);
+        let vm = load_in(&dir, &pipeline_js("return { s: file(\"fifo.txt\") };")).expect("loads");
+        let outcome = run_bounded_on_fifo(&fifo, move || {
+            matches!(vm.plan(env()), Err(ScriptError::Exception { .. }))
+        });
+        assert!(
+            outcome,
+            "file() on a writerless FIFO must fail promptly with a JS exception"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_fails_for_load_import_and_file() {
+        let dir = TempDir::new().expect("tempdir");
+        let bad_bytes = [0xff, 0xfe, b'x'];
+
+        let bad_entry = dir.path().join("bad_entry.js");
+        std::fs::write(&bad_entry, bad_bytes).expect("write bad entry");
+        let entry_err = ScriptVm::load(&bad_entry, &short_limits())
+            .err()
+            .expect("invalid UTF-8 entry must fail")
+            .to_string()
+            .to_lowercase();
+        assert!(
+            entry_err.contains("utf-8")
+                || entry_err.contains("utf8")
+                || entry_err.contains("read")
+                || entry_err.contains("invalid"),
+            "{entry_err}"
+        );
+
+        std::fs::write(dir.path().join("bad_mod.js"), bad_bytes).expect("write bad mod");
+        let mod_err = load_in(
+            &dir,
+            "import \"./bad_mod.js\";\nexport function plan() { return {}; }\n",
+        )
+        .err()
+        .expect("invalid UTF-8 import must fail")
+        .to_string()
+        .to_lowercase();
+        assert!(
+            mod_err.contains("utf-8")
+                || mod_err.contains("utf8")
+                || mod_err.contains("read")
+                || mod_err.contains("invalid")
+                || mod_err.contains("loading"),
+            "{mod_err}"
+        );
+
+        std::fs::write(dir.path().join("bad.txt"), bad_bytes).expect("write bad txt");
+        let vm = load_in(&dir, &pipeline_js("return { s: file(\"bad.txt\") };")).expect("loads");
+        let Err(ScriptError::Exception { message, .. }) = vm.plan(env()) else {
+            panic!("invalid UTF-8 in file() must throw a JS exception");
+        };
+        let lower = message.to_lowercase();
+        assert!(
+            lower.contains("utf-8")
+                || lower.contains("utf8")
+                || lower.contains("read")
+                || lower.contains("invalid"),
+            "{message}"
+        );
+    }
+}

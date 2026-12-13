@@ -88,6 +88,7 @@ impl AgentInput {
 #[derive(Debug)]
 enum Replier {
     Vm {
+        epoch: u64,
         id: u32,
         requests: mpsc::Sender<Request>,
     },
@@ -396,8 +397,11 @@ impl Replier {
     fn send(self, ok: bool, value: &Value) {
         let id = self.id();
         let sent = match self {
-            Self::Vm { requests, .. } => requests
+            Self::Vm {
+                epoch, requests, ..
+            } => requests
                 .send(Request::Reply(Reply {
+                    epoch,
                     id,
                     ok,
                     json: value.to_string(),
@@ -448,6 +452,7 @@ fn prepare_external_input(payload: &mut Value) -> Result<Option<AgentInput>, Scr
 /// An answer on its way to the VM thread.
 #[derive(Debug)]
 pub(crate) struct Reply {
+    pub(crate) epoch: u64,
     pub(crate) id: u32,
     pub(crate) ok: bool,
     pub(crate) json: String,
@@ -492,13 +497,16 @@ pub struct RunParams {
 }
 
 pub(crate) struct RunRequest {
+    pub(crate) epoch: u64,
     pub(crate) params: RunParams,
     pub(crate) link: RunLink,
+    pub(crate) cancel: Arc<AtomicBool>,
 }
 
 /// The VM thread's ends of a run's channels.
 #[derive(Clone)]
 pub(crate) struct RunLink {
+    pub(crate) epoch: u64,
     pub(crate) events: UnboundedSender<RunEvent>,
     pub(crate) requests: mpsc::Sender<Request>,
 }
@@ -518,6 +526,7 @@ impl RunLink {
             request,
             agent_input,
             Replier::Vm {
+                epoch: self.epoch,
                 id,
                 requests: self.requests.clone(),
             },
@@ -554,6 +563,7 @@ pub struct ScriptRun {
 
 enum RunSource {
     Vm {
+        epoch: u64,
         events: UnboundedReceiver<RunEvent>,
         requests: mpsc::Sender<Request>,
         cancel: Arc<AtomicBool>,
@@ -563,12 +573,14 @@ enum RunSource {
 
 impl ScriptRun {
     pub(crate) const fn vm(
+        epoch: u64,
         events: UnboundedReceiver<RunEvent>,
         requests: mpsc::Sender<Request>,
         cancel: Arc<AtomicBool>,
     ) -> Self {
         Self {
             source: RunSource::Vm {
+                epoch,
                 events,
                 requests,
                 cancel,
@@ -610,11 +622,14 @@ impl ScriptRun {
     /// waiting for a call. `Finished(Err(Cancelled))` follows.
     pub fn abort(&self) {
         if let RunSource::Vm {
-            requests, cancel, ..
+            epoch,
+            requests,
+            cancel,
+            ..
         } = &self.source
         {
             cancel.store(true, Ordering::Relaxed);
-            if requests.send(Request::Abort).is_err() {
+            if requests.send(Request::Abort { epoch: *epoch }).is_err() {
                 tracing::debug!("the VM is already gone; nothing to abort");
             }
         }

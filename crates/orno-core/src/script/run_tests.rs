@@ -396,3 +396,237 @@ async fn a_pipeline_without_run_fails_the_run_not_the_load() {
         Err(ScriptError::MissingExport { name: "run" })
     ));
 }
+
+const WAIT_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn params_with_id(run_id: &str, timeout: Duration) -> RunParams {
+    let mut p = params(timeout);
+    p.run_id = run_id.to_string();
+    p
+}
+
+async fn next_call_bounded(run: &mut ScriptRun, context: &str) -> HostCall {
+    if let Ok(call) = tokio::time::timeout(WAIT_TIMEOUT, next_call(run)).await {
+        call
+    } else {
+        run.abort();
+        panic!("{context}: timed out waiting for host call");
+    }
+}
+
+async fn finished_bounded(
+    run: &mut ScriptRun,
+    context: &str,
+) -> Result<Option<Value>, ScriptError> {
+    if let Ok(result) = tokio::time::timeout(WAIT_TIMEOUT, finished(run)).await {
+        result
+    } else {
+        run.abort();
+        panic!("{context}: timed out waiting for run completion");
+    }
+}
+
+#[tokio::test]
+async fn idle_pending_promise_times_out_at_run_deadline() {
+    let (_dir, vm) = vm_for("await new Promise(() => {});");
+    let limit = Duration::from_millis(150);
+    let mut run = vm.run(params(limit)).expect("starts");
+
+    match finished_bounded(&mut run, "idle promise timeout")
+        .await
+        .expect_err("idle promise must time out")
+    {
+        ScriptError::Timeout {
+            phase,
+            limit: actual,
+        } => {
+            assert_eq!(phase, "run()");
+            assert_eq!(actual, limit);
+        },
+        other => panic!("expected Timeout, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn unanswered_host_call_times_out_at_run_deadline() {
+    let (_dir, vm) = vm_for("await ctx.agent.triage(\"x\");");
+    let limit = Duration::from_millis(150);
+    let mut run = vm.run(params(limit)).expect("starts");
+    let pending = next_call_bounded(&mut run, "unanswered host call dispatch").await;
+
+    match finished_bounded(&mut run, "unanswered host call timeout")
+        .await
+        .expect_err("unanswered host call must time out")
+    {
+        ScriptError::Timeout {
+            phase,
+            limit: actual,
+        } => {
+            assert_eq!(phase, "run()");
+            assert_eq!(actual, limit);
+        },
+        other => panic!("expected Timeout, got {other:?}"),
+    }
+    drop(pending);
+}
+
+#[tokio::test]
+async fn sequential_runs_reset_per_name_node_ids_to_one() {
+    let (_dir, vm) =
+        vm_for("const r = await ctx.agent.triage(ctx.run.id); return { got: r.text };");
+
+    let mut run1 = vm
+        .run(params_with_id("run_1", Duration::from_secs(5)))
+        .expect("run 1 starts");
+    let call1 = next_call_bounded(&mut run1, "run 1 call").await;
+    assert_eq!(call1.node_id(), "triage#1");
+    call1.resolve(&json!({ "text": "first" }));
+    assert_eq!(
+        finished_bounded(&mut run1, "run 1 finish")
+            .await
+            .expect("run 1 ok"),
+        Some(json!({ "got": "first" }))
+    );
+
+    let mut run2 = vm
+        .run(params_with_id("run_2", Duration::from_secs(5)))
+        .expect("run 2 starts");
+    let call2 = next_call_bounded(&mut run2, "run 2 call").await;
+    assert_eq!(call2.node_id(), "triage#1");
+    call2.resolve(&json!({ "text": "second" }));
+    assert_eq!(
+        finished_bounded(&mut run2, "run 2 finish")
+            .await
+            .expect("run 2 ok"),
+        Some(json!({ "got": "second" }))
+    );
+}
+
+#[tokio::test]
+async fn aborting_and_dropping_retained_unconsumed_run1_handle_does_not_cancel_run2() {
+    let (_dir, vm) =
+        vm_for("const r = await ctx.agent.triage(ctx.run.id); return { got: r.text };");
+
+    let mut run1 = vm
+        .run(params_with_id("run_1", Duration::from_secs(5)))
+        .expect("run 1 starts");
+    let call1 = next_call_bounded(&mut run1, "run 1 call").await;
+    assert_eq!(call1.node_id(), "triage#1");
+    call1.resolve(&json!({ "text": "from-run-1" }));
+
+    // Intentionally leave `run1`'s `ScriptEvent::Finished` unconsumed so
+    // `run1.finished` remains `false` when we start run 2.
+    let mut run2 = vm
+        .run(params_with_id("run_2", Duration::from_secs(5)))
+        .expect("run 2 starts");
+    let call2 = next_call_bounded(&mut run2, "run 2 call").await;
+    assert_eq!(call2.node_id(), "triage#1");
+    assert_eq!(call2.payload["prompt"], "run_2");
+
+    run1.abort();
+    drop(run1);
+
+    call2.resolve(&json!({ "text": "from-run-2" }));
+    assert_eq!(
+        finished_bounded(&mut run2, "run 2 finish")
+            .await
+            .expect("run 2 must remain uncancelled"),
+        Some(json!({ "got": "from-run-2" }))
+    );
+}
+
+#[tokio::test]
+async fn stale_reply_and_abort_from_aborted_run1_do_not_affect_run2() {
+    let (_dir, vm) =
+        vm_for("const r = await ctx.agent.triage(ctx.run.id); return { got: r.text };");
+
+    let mut run1 = vm
+        .run(params_with_id("run_1", Duration::from_secs(5)))
+        .expect("run 1 starts");
+    let call1 = next_call_bounded(&mut run1, "run 1 call").await;
+    assert_eq!(call1.node_id(), "triage#1");
+
+    run1.abort();
+    assert!(matches!(
+        finished_bounded(&mut run1, "run 1 aborted").await,
+        Err(ScriptError::Cancelled)
+    ));
+
+    let mut run2 = vm
+        .run(params_with_id("run_2", Duration::from_secs(5)))
+        .expect("run 2 starts");
+    let call2 = next_call_bounded(&mut run2, "run 2 call").await;
+    assert_eq!(call2.node_id(), "triage#1");
+    assert_eq!(call2.payload["prompt"], "run_2");
+
+    call1.resolve(&json!({ "text": "STALE-FROM-RUN-1" }));
+    run1.abort();
+    drop(run1);
+
+    call2.resolve(&json!({ "text": "FRESH-FROM-RUN-2" }));
+    assert_eq!(
+        finished_bounded(&mut run2, "run 2 finish")
+            .await
+            .expect("run 2 must ignore stale run 1 reply and abort"),
+        Some(json!({ "got": "FRESH-FROM-RUN-2" }))
+    );
+}
+
+#[tokio::test]
+async fn active_run_abort_interrupts_busy_loop_and_leaves_vm_reusable() {
+    let (_dir, vm) = vm_for(
+        "if (ctx.run.id === \"busy\") { while (true) {} }\n\
+         const r = await ctx.agent.triage(ctx.run.id);\n\
+         return { ok: r.text };",
+    );
+
+    let mut run1 = vm
+        .run(params_with_id("busy", Duration::from_secs(5)))
+        .expect("busy run starts");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    run1.abort();
+    assert!(matches!(
+        finished_bounded(&mut run1, "busy run aborted").await,
+        Err(ScriptError::Cancelled)
+    ));
+
+    let mut run2 = vm
+        .run(params_with_id("reuse", Duration::from_secs(5)))
+        .expect("reuse run starts");
+    let call2 = next_call_bounded(&mut run2, "reuse run call").await;
+    assert_eq!(call2.node_id(), "triage#1");
+    assert_eq!(call2.payload["prompt"], "reuse");
+    call2.resolve(&json!({ "text": "reuse-ok" }));
+    assert_eq!(
+        finished_bounded(&mut run2, "reuse run finish")
+            .await
+            .expect("VM must remain reusable after active run.abort()"),
+        Some(json!({ "ok": "reuse-ok" }))
+    );
+}
+
+#[tokio::test]
+async fn vm_wide_cancel_remains_terminal_for_subsequent_runs() {
+    let (_dir, vm) = vm_for(
+        "if (ctx.run.id === \"first\") { while (true) {} }\n\
+         return { ok: true };",
+    );
+
+    let mut run1 = vm
+        .run(params_with_id("first", Duration::from_secs(5)))
+        .expect("first run starts");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    vm.cancel();
+    assert!(matches!(
+        finished_bounded(&mut run1, "first run vm-cancelled").await,
+        Err(ScriptError::Cancelled)
+    ));
+
+    let mut run2 = vm
+        .run(params_with_id("second", Duration::from_secs(5)))
+        .expect("second run starts");
+    assert!(matches!(
+        finished_bounded(&mut run2, "second run after vm.cancel()").await,
+        Err(ScriptError::Cancelled)
+    ));
+}

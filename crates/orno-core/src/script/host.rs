@@ -25,9 +25,12 @@ pub(crate) struct HostState {
     pub(crate) run: RefCell<Option<RunLink>>,
 }
 
-/// Build the object handed to the prelude and, through a one-shot global,
-/// to the `orno` module.
-pub(crate) fn build_host<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Object<'js>> {
+/// Build the privileged host surface kept private to `prelude.js`:
+/// console logging and run-phase host-call dispatch.
+pub(crate) fn build_prelude_host<'js>(
+    ctx: &Ctx<'js>,
+    state: &Rc<HostState>,
+) -> Result<Object<'js>> {
     let host = Object::new(ctx.clone())?;
 
     let console = Rc::clone(state);
@@ -39,6 +42,20 @@ pub(crate) fn build_host<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<O
             }
         })?,
     )?;
+
+    host.set("dispatch", dispatch_function(ctx, state)?)?;
+
+    Ok(host)
+}
+
+/// Build the capability-scoped host surface handed solely to the pre-evaluated
+/// `orno` built-in module: `readFile`, `checkSecret`, and `fence`.
+pub(crate) fn build_orno_host<'js>(
+    ctx: &Ctx<'js>,
+    state: &Rc<HostState>,
+    fence: Function<'js>,
+) -> Result<Object<'js>> {
+    let host = Object::new(ctx.clone())?;
 
     let files = Rc::clone(state);
     host.set(
@@ -73,7 +90,7 @@ pub(crate) fn build_host<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<O
         })?,
     )?;
 
-    host.set("dispatch", dispatch_function(ctx, state)?)?;
+    host.set("fence", fence)?;
 
     Ok(host)
 }

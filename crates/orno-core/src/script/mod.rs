@@ -14,7 +14,7 @@ mod watchdog;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -27,6 +27,7 @@ use crate::pipeline::PipelineSpec;
 
 use host::ConsolePolicy;
 use jail::PipelineDir;
+pub use jail::read_bounded_regular_file;
 pub(crate) use run::Thrown;
 pub use run::{
     CallRequest, ExternalReply, ExternalSettlement, HostCall, HostKind, RunParams, ScriptEvent,
@@ -69,6 +70,102 @@ pub struct Declared {
     pub exports_run: bool,
 }
 
+/// A pre-read pipeline entry script bound to its raw-byte BLAKE3 digest and
+/// root-anchored directory jail.
+pub struct ScriptEntry {
+    jail: PipelineDir,
+    main: PathBuf,
+    file: PathBuf,
+    source: String,
+    blake3: String,
+}
+
+impl ScriptEntry {
+    /// Read a `.js` or `.mjs` entry script once as a bounded regular file,
+    /// hash its exact raw bytes with BLAKE3, and pin its directory jail.
+    pub fn read(file: &Path) -> Result<Self, ScriptError> {
+        #[cfg(unix)]
+        {
+            Self::read_with_pre_root_open_hook(file, || {})
+        }
+        #[cfg(not(unix))]
+        {
+            ensure_script_extension(file)?;
+            let io_err = |source| ScriptError::Io {
+                path: file.display().to_string(),
+                source,
+            };
+            let bytes = read_bounded_regular_file(file).map_err(io_err)?;
+            let blake3 = blake3::hash(&bytes).to_hex().to_string();
+            let source = String::from_utf8(bytes).map_err(|e| {
+                io_err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid UTF-8: {e}"),
+                ))
+            })?;
+            let (jail, main) = PipelineDir::of_file(file)?;
+            Ok(Self {
+                jail,
+                main,
+                file: file.to_path_buf(),
+                source,
+                blake3,
+            })
+        }
+    }
+
+    /// Read and anchor an entry script, running `before_root_open` immediately
+    /// before opening the jail root directory descriptor.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn read_with_pre_root_open_hook(
+        file: &Path,
+        before_root_open: impl FnOnce(),
+    ) -> Result<Self, ScriptError> {
+        ensure_script_extension(file)?;
+        let io_err = |source| ScriptError::Io {
+            path: file.display().to_string(),
+            source,
+        };
+        let (bytes, entry_stat) =
+            jail::read_bounded_regular_file_with_stat(file).map_err(io_err)?;
+        let blake3 = blake3::hash(&bytes).to_hex().to_string();
+        let source = String::from_utf8(bytes).map_err(|e| {
+            io_err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid UTF-8: {e}"),
+            ))
+        })?;
+        let (jail, main) =
+            PipelineDir::pin_for_entry_with_hook(file, &entry_stat, before_root_open)?;
+        Ok(Self {
+            jail,
+            main,
+            file: file.to_path_buf(),
+            source,
+            blake3,
+        })
+    }
+
+    /// Lowercase hex BLAKE3 digest of the exact raw bytes read from disk.
+    #[must_use]
+    pub fn blake3(&self) -> &str {
+        &self.blake3
+    }
+}
+
+fn ensure_script_extension(file: &Path) -> Result<(), ScriptError> {
+    let is_script = file
+        .extension()
+        .is_some_and(|ext| ext == "js" || ext == "mjs");
+    if !is_script {
+        return Err(ScriptError::NotAScript {
+            path: file.display().to_string(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) enum Request {
     Plan {
         env: BTreeMap<String, String>,
@@ -82,8 +179,12 @@ pub(crate) enum Request {
     Run(Box<RunRequest>),
     /// An answer to a host call of the running `run()`.
     Reply(Reply),
-    /// Stop the running `run()`.
-    Abort,
+    /// Stop the specific `run()` identified by `epoch`.
+    Abort {
+        epoch: u64,
+    },
+    /// Wake a parked `run()` after a VM-wide [`ScriptVm::cancel`].
+    CancelVm,
     /// Leave the request loop; sent when the owning `ScriptVm` drops.
     Shutdown,
 }
@@ -93,8 +194,10 @@ pub struct ScriptVm {
     requests: Option<mpsc::Sender<Request>>,
     thread: Option<JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
+    next_epoch: AtomicU64,
     declared: Declared,
     file: PathBuf,
+    entry_blake3: String,
 }
 
 impl ScriptVm {
@@ -106,28 +209,27 @@ impl ScriptVm {
     /// `Timeout` / `MemoryLimit` for a limit, `MissingExport` when `plan` is
     /// absent, `InvalidExport` for a malformed `env` or `secrets`.
     pub fn load(file: &Path, limits: &ScriptLimits) -> Result<Self, ScriptError> {
-        let is_script = file
-            .extension()
-            .is_some_and(|ext| ext == "js" || ext == "mjs");
-        if !is_script {
-            return Err(ScriptError::NotAScript {
-                path: file.display().to_string(),
-            });
-        }
-        let (jail, main) = PipelineDir::of_file(file)?;
+        let entry = ScriptEntry::read(file)?;
+        Self::load_entry(entry, limits)
+    }
+
+    /// Evaluate a pre-read [`ScriptEntry`] under its already-pinned directory
+    /// jail without reopening the entry file on disk.
+    pub fn load_entry(entry: ScriptEntry, limits: &ScriptLimits) -> Result<Self, ScriptError> {
         let cancel = Arc::new(AtomicBool::new(false));
         let (requests, inbox) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let boot = vm::Boot {
-            jail,
-            main,
+            jail: entry.jail,
+            main: entry.main,
+            source: entry.source,
             limits: limits.clone(),
             cancel: Arc::clone(&cancel),
         };
         let thread = std::thread::Builder::new()
             .name("orno-js".to_string())
             .stack_size(vm::THREAD_STACK_BYTES)
-            .spawn(move || vm::run(&boot, &ready_tx, &inbox))
+            .spawn(move || vm::run(boot, &ready_tx, &inbox))
             .map_err(|e| ScriptError::Engine(format!("cannot start the VM thread: {e}")))?;
 
         let declared = match ready_rx.recv() {
@@ -145,9 +247,17 @@ impl ScriptVm {
             requests: Some(requests),
             thread: Some(thread),
             cancel,
+            next_epoch: AtomicU64::new(0),
             declared,
-            file: file.to_path_buf(),
+            file: entry.file,
+            entry_blake3: entry.blake3,
         })
+    }
+
+    /// Lowercase hex BLAKE3 digest of the loaded entry script's raw bytes.
+    #[must_use]
+    pub fn entry_blake3(&self) -> &str {
+        &self.entry_blake3
     }
 
     /// Release console snapshots only after the caller has accepted the plan
@@ -189,6 +299,7 @@ impl ScriptVm {
         }
     }
 
+    /// Declared `env` / `secrets` exports and whether the module exports `run`.
     pub fn declared(&self) -> &Declared {
         &self.declared
     }
@@ -210,36 +321,46 @@ impl ScriptVm {
 
     /// Start `run(ctx)` and return the channel its host calls arrive on.
     ///
-    /// The script executes on the VM thread; this returns at once. A VM runs
-    /// one `run()`, so a second call after an abort or a limit breach fails
-    /// with the same error the first one ended on.
+    /// The script executes on the VM thread; this returns at once. Each call
+    /// gets its own run epoch and cancellation token so aborting one run does
+    /// not poison the VM for a later run.
     ///
     /// Errors: `ScriptError::VmUnavailable` when the VM thread is gone.
     pub fn run(&self, params: RunParams) -> Result<ScriptRun, ScriptError> {
         let requests = self.requests.as_ref().ok_or(ScriptError::VmUnavailable)?;
+        let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        let run_cancel = Arc::new(AtomicBool::new(false));
         let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
         let link = RunLink {
+            epoch,
             events,
             requests: requests.clone(),
         };
         requests
-            .send(Request::Run(Box::new(RunRequest { params, link })))
+            .send(Request::Run(Box::new(RunRequest {
+                epoch,
+                params,
+                link,
+                cancel: Arc::clone(&run_cancel),
+            })))
             .map_err(|_| ScriptError::VmUnavailable)?;
-        Ok(ScriptRun::vm(
-            receiver,
-            requests.clone(),
-            Arc::clone(&self.cancel),
-        ))
+        Ok(ScriptRun::vm(epoch, receiver, requests.clone(), run_cancel))
     }
 
-    /// Ask the running script to stop at its next interrupt check.
+    /// Permanently cancel this VM, interrupting any active or subsequent run.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(requests) = &self.requests
+            && requests.send(Request::CancelVm).is_err()
+        {
+            tracing::debug!("the VM thread had already stopped");
+        }
     }
 
-    /// The flag behind [`ScriptVm::cancel`], for a thread that cannot hold
+    /// The flag behind [`ScriptVm::cancel`], for a test thread that cannot hold
     /// the VM while a call is in flight.
-    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+    #[cfg(test)]
+    pub(crate) fn cancel_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancel)
     }
 }
