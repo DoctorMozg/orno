@@ -490,36 +490,16 @@ function installSubprocessExitShim(binDir, toolName, options = {}) {
 
 async function runNpmPackProbeShim() {
   const { realpathSync, statSync, writeFileSync } = await import("node:fs");
-  const probeReport = process.env.ORNO_NPM_PACK_PROBE_REPORT;
-  let stdin = "";
-  let stdinClosed = false;
-  let finished = false;
-  const finish = () => {
-    if (finished) return;
-    finished = true;
-    clearTimeout(timer);
-    writeFileSync(
-      probeReport,
-      JSON.stringify({
-        cwd: realpathSync(process.cwd()),
-        cwdMode: statSync(process.cwd()).mode & 0o777,
-        stdin: stdinClosed ? stdin : "<stdin-open>",
-      }),
-    );
-    process.stderr.write("simulated npm pack failure diagnostic\n", () => {
-      process.exit(1);
-    });
-  };
-  process.stdin.setEncoding("utf8");
-  process.stdin.on("data", (chunk) => {
-    stdin += chunk;
-  });
-  process.stdin.on("end", () => {
-    stdinClosed = true;
-    finish();
-  });
-  const timer = setTimeout(finish, 150);
-  process.stdin.resume();
+  writeFileSync(
+    process.env.ORNO_NPM_PACK_PROBE_REPORT,
+    JSON.stringify({
+      cwd: realpathSync(process.cwd()),
+      cwdMode: statSync(process.cwd()).mode & 0o777,
+    }),
+  );
+  process.stdout.write("simulated npm pack stdout diagnostic\n");
+  process.stderr.write("simulated npm pack failure diagnostic\n");
+  process.exitCode = 1;
 }
 
 async function runNpmEnvProbeShim() {
@@ -957,6 +937,71 @@ test(
   assertPackedPackagesValid(outputDir, version, assets, join(dir, "extracted-host"));
 });
 
+test("CLI passes all three caller streams to real npm pack", { skip: POSIX_SKIP }, (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "orno-npm-pack-streams-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const version = readRepoVersion();
+  const tag = `v${version}`;
+  const { releaseDir, assets } = createReleaseAssets(dir, tag);
+  const outputDir = join(dir, "packages");
+  const realNpm = resolve(findExecutableInPath("npm"));
+  const binDir = join(dir, "bin");
+  mkdirSync(binDir);
+  const report = join(dir, "npm-descriptors.jsonl");
+  const recordDescriptors = `
+    const { appendFileSync, fstatSync } = require("node:fs");
+    const descriptors = [0, 1, 2].map((fd) => {
+      const { dev, ino } = fstatSync(fd);
+      return { dev, ino };
+    });
+    appendFileSync(process.argv[1], JSON.stringify(descriptors) + "\\n");
+  `;
+  writeFileSync(
+    join(binDir, "npm"),
+    [
+      "#!/bin/sh",
+      `${shellSingleQuote(process.execPath)} -e ${shellSingleQuote(recordDescriptors)} ${shellSingleQuote(report)} || exit $?`,
+      `exec ${shellSingleQuote(realNpm)} "$@"`,
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+
+  const streamPaths = ["stdin", "stdout", "stderr"].map((name) => join(dir, name));
+  writeFileSync(streamPaths[0], "npm pack caller input\n");
+  const stdio = [];
+  let result;
+  try {
+    for (const [index, path] of streamPaths.entries()) {
+      stdio.push(openSync(path, index === 0 ? "r" : "w"));
+    }
+    result = runPackager(
+      REAL_SCRIPT,
+      tag,
+      releaseDir,
+      outputDir,
+      { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}` },
+      { stdio },
+    );
+  } finally {
+    for (const fd of stdio) closeSync(fd);
+  }
+
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, readFileSync(streamPaths[2], "utf8"));
+  const expectedDescriptors = streamPaths.map((path) => {
+    const { dev, ino } = statSync(path);
+    return { dev, ino };
+  });
+  const calls = readFileSync(report, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(calls.length, RELEASE_TARGETS.length);
+  for (const descriptors of calls) {
+    assert.deepEqual(descriptors, expectedDescriptors, "npm must inherit stdin, stdout, and stderr");
+  }
+  assertPackedPackagesValid(outputDir, version, assets, join(dir, "extracted-host"));
+});
+
 test(
   "packs prerelease tag with binary-mode sha256 sidecars in a matching repo fixture",
   { skip: POSIX_SKIP },
@@ -1348,9 +1393,16 @@ test(
   const tag = `v${version}`;
   const { releaseDir, assets } = createReleaseAssets(dir, tag);
   const outputDir = join(dir, "packages");
-  const probe = createExtractorProbe(dir, { destroyReleaseDir: releaseDir });
+  const defaultStageRoot = join(dir, "default-stage-root");
+  mkdirSync(defaultStageRoot);
+  const probe = createExtractorProbe(dir, {
+    destroyReleaseDir: releaseDir,
+    stageRoot: defaultStageRoot,
+  });
+  const env = { ...probe.env, TMPDIR: defaultStageRoot };
+  delete env.ORNO_PACK_STAGE_DIR;
 
-  const result = runPackager(REAL_SCRIPT, tag, releaseDir, outputDir, probe.env);
+  const result = runPackager(REAL_SCRIPT, tag, releaseDir, outputDir, env);
   assert.equal(
     result.status,
     0,
@@ -1363,6 +1415,7 @@ test(
   assert.equal(invocations.filter((call) => call.tool === "unzip").length, 1);
 
   const resolvedReleaseDir = realpathSync(releaseDir);
+  const resolvedDefaultStageRoot = realpathSync(defaultStageRoot);
   const expectedDigests = new Set([...assets.values()].map((asset) => asset.digest));
   const seenDigests = new Set();
 
@@ -1373,10 +1426,14 @@ test(
       rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel),
       `extractor received external archive inside releaseDir: ${call.resolvedArchive}`,
     );
+    assert.ok(
+      isPathInside(call.resolvedArchive, resolvedDefaultStageRoot),
+      `expected ${call.resolvedArchive} under fixture TMPDIR ${resolvedDefaultStageRoot}`,
+    );
     const privateStagingDir = call.ancestorModes.find((entry) => entry.mode === 0o700);
     assert.ok(
       privateStagingDir,
-      `expected an enclosing staging directory strictly beneath tmpdir() with mode 0o700 for ${call.resolvedArchive}, got ${JSON.stringify(call.ancestorModes.map((entry) => ({ dir: entry.dir, mode: `0o${entry.mode.toString(8)}` })))}`,
+      `expected a mode 0o700 staging directory inside fixture TMPDIR for ${call.resolvedArchive}`,
     );
     assert.ok(
       !existsSync(call.parentDir),
@@ -1861,6 +1918,95 @@ test("readCargoWorkspaceVersion parses real Cargo.toml via string, URL, and Buff
   assert.equal(mod.readCargoWorkspaceVersion(Buffer.from(REAL_CARGO_TOML)), expected);
 });
 
+test("readCargoWorkspaceVersion accepts dotted version after an implicit workspace.package parent", async (t) => {
+  const mod = await import("./package-binaries.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "orno-npm-toml-implicit-parent-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const version = "3.2.1";
+  const { repoDir } = createTempRepoFixture(dir, {
+    cargoVersion: version,
+    sdkVersion: version,
+    copyScript: false,
+    cargoTomlContent: [
+      "[workspace.package.metadata]",
+      'version = "9.9.9"',
+      "",
+      "[workspace]",
+      "members = []",
+      `package.version = "${version}"`,
+      "",
+    ].join("\n"),
+  });
+
+  assert.equal(mod.readCargoWorkspaceVersion(join(repoDir, "Cargo.toml")), version);
+  mod.verifyRepoManifests(version, repoDir);
+});
+
+test("readCargoWorkspaceVersion reports specific dotted version errors after an implicit workspace.package parent", async (t) => {
+  const mod = await import("./package-binaries.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "orno-npm-toml-implicit-diagnostics-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const manifestPrefix = '[workspace.package.metadata]\nversion = "9.9.9"\n[workspace]\n';
+
+  await t.test("reports the repeated version as a duplicate key", () => {
+    assertCargoTomlRejected(mod, dir, [
+      [
+        "duplicate-after-implicit-parent",
+        manifestPrefix + 'package.version = "3.2.1"\npackage."version" = "3.2.1"\n',
+        /duplicate[^\n]*key\s+["']?version\b/i,
+      ],
+    ]);
+  });
+
+  await t.test("reports the numeric version as an invalid version value", () => {
+    assertCargoTomlRejected(mod, dir, [
+      [
+        "numeric-after-implicit-parent",
+        manifestPrefix + "package.version = 321\n",
+        /invalid version value[^\n]*version must be a (?:TOML )?string/i,
+      ],
+    ]);
+  });
+
+  await t.test("reports the later explicit workspace.package header as a reopened table", () => {
+    assertCargoTomlRejected(mod, dir, [
+      [
+        "header-after-implicit-parent-and-dotted-version",
+        manifestPrefix + 'package.version = "3.2.1"\n[workspace.package]\nedition = "2024"\n',
+        /(?:duplicate|reopened)[^\n]*\[workspace\.package\][^\n]*table header/i,
+      ],
+    ]);
+  });
+});
+
+test("readCargoWorkspaceVersion rejects explicit redefinition, missing, duplicate, and invalid dotted versions", async (t) => {
+  const mod = await import("./package-binaries.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "orno-npm-toml-parent-controls-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assertCargoTomlRejected(mod, dir, [
+    [
+      "explicit-parent-even-without-version",
+      '[workspace.package]\nedition = "2024"\n[workspace]\npackage.version = "3.2.1"\n',
+      /reopen|already defined|redefin|conflict/i,
+    ],
+    [
+      "missing-version-despite-descendant",
+      '[workspace.package.metadata]\nversion = "9.9.9"\n[workspace]\nmembers = []\n',
+      /missing version/i,
+    ],
+    [
+      "duplicate-dotted-version",
+      '[workspace]\npackage.version = "3.2.1"\npackage."version" = "3.2.1"\n',
+      /duplicate|already defined|redefin/i,
+    ],
+    [
+      "non-string-dotted-version",
+      "[workspace]\npackage.version = 321\n",
+      /must be a (?:TOML )?string/i,
+    ],
+  ]);
+});
+
 test("readCargoWorkspaceVersion supports quoted keys, quoted headers, multiline strings, comments, and multiline arrays", async (t) => {
   const mod = await import("./package-binaries.mjs");
   const dir = mkdtempSync(join(tmpdir(), "orno-npm-toml-valid-"));
@@ -2257,9 +2403,9 @@ test(
 );
 
 test(
-  "packageBinaries runs npm pack in private packDir with closed stdin and propagates stderr diagnostics",
+  "packageBinaries runs npm pack in a private directory and exposes failure diagnostics on both streams",
   { skip: POSIX_SKIP },
-  async (t) => {
+  (t) => {
     const dir = mkdtempSync(join(tmpdir(), "orno-npm-isolated-pack-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -2268,7 +2414,7 @@ test(
     const { releaseDir } = createReleaseAssets(dir, tag);
     const outputDir = join(dir, "packages");
     const customStageRoot = join(dir, "custom-stage-root");
-    const callerCwd = realpathSync(process.cwd());
+    const callerCwd = realpathSync(dir);
     const binDir = join(dir, "npm-fail-bin");
     mkdirSync(binDir, { recursive: true });
     const probeReport = join(dir, "npm-pack-probe.json");
@@ -2292,32 +2438,37 @@ test(
     );
     chmodSync(shimNpm, 0o755);
 
-    const mod = await import("./package-binaries.mjs");
-    const prevPath = process.env.PATH;
-    process.env.PATH = `${binDir}${delimiter}${process.env.PATH ?? ""}`;
-    try {
-      assert.throws(
-        () =>
-          mod.packageBinaries({
-            tag,
-            releaseDir,
-            outputDir,
-            stageRoot: customStageRoot,
-            hostPlatform: "freebsd",
-            hostArch: "x64",
-            warn: () => {},
-          }),
-        (error) => {
-          assert.ok(error instanceof Error);
-          assert.match(error.message, /simulated npm pack failure diagnostic/);
-          assert.ok(error.cause instanceof Error, "expected npm pack failure to preserve cause");
-          return true;
-        },
-      );
-    } finally {
-      if (prevPath === undefined) delete process.env.PATH;
-      else process.env.PATH = prevPath;
-    }
+    const options = {
+      tag,
+      releaseDir,
+      outputDir,
+      stageRoot: customStageRoot,
+      hostPlatform: "freebsd",
+      hostArch: "x64",
+    };
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import assert from "node:assert/strict";
+         const mod = await import(${JSON.stringify(pathToFileURL(REAL_SCRIPT).href)});
+         assert.throws(() => mod.packageBinaries({ ...${JSON.stringify(options)}, warn: () => {} }), (error) => {
+           assert.ok(error instanceof Error);
+           assert.match(error.message, /exited with status 1/);
+           assert.ok(error.cause instanceof Error, "expected npm pack failure to preserve cause");
+           assert.equal(error.cause.status, 1);
+           return true;
+         });`,
+      ],
+      {
+        cwd: callerCwd,
+        env: { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}` },
+        encoding: "utf8",
+      },
+    );
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
 
     const resolvedStageRoot = realpathSync(customStageRoot);
     const report = JSON.parse(readFileSync(probeReport, "utf8"));
@@ -2327,8 +2478,14 @@ test(
       `npm pack cwd (${report.cwd}) must be strictly inside staging root (${resolvedStageRoot})`,
     );
     assert.equal(report.cwdMode, 0o700, "npm pack working directory must be mode 0o700");
-    assert.equal(report.stdin, "", "npm pack stdin must be closed/EOF");
     assert.deepEqual(listTgzFiles(outputDir), [], "no .tgz packages may be written on failure");
+    assert.deepEqual(
+      { stdout: result.stdout, stderr: result.stderr },
+      {
+        stdout: "simulated npm pack stdout diagnostic\n",
+        stderr: "simulated npm pack failure diagnostic\n",
+      },
+    );
   },
 );
 
@@ -5848,7 +6005,7 @@ test(
 );
 
 test(
-  "packageBinaries reports structured exit status, stdout fallback, and ENOENT diagnostics for tar, unzip, and npm pack",
+  "packageBinaries reports structured subprocess failures and includes captured extractor diagnostics",
   { skip: POSIX_SKIP },
   async (t) => {
     const mod = await import("./package-binaries.mjs");
@@ -5897,9 +6054,8 @@ test(
       assert.equal(error.cause.status, 42);
     });
 
-    // Non-empty stdout fallback with empty stderr across npm pack, tar, and unzip.
+    // Extractors capture stdout as a diagnostic when stderr is empty.
     for (const [toolName, exitCode] of [
-      ["npm", 17],
       ["tar", 23],
       ["unzip", 19],
     ]) {
@@ -5918,25 +6074,14 @@ test(
       );
     }
 
-    // Explicit non-empty stderr formatting for tar and npm pack.
-    for (const [toolName, exitCode] of [
-      ["tar", 29],
-      ["npm", 31],
-    ]) {
-      const marker = `simulated ${toolName} stderr diagnostic`;
-      runShimmedFailureCase(
-        toolName,
-        { stdout: "", stderr: `${marker}\n`, exitCode },
-        (error) => {
-          assert.ok(error instanceof Error);
-          assert.match(error.message, new RegExp(`exited with status ${exitCode}`));
-          assert.match(error.message, new RegExp(`\\(stderr:\\s*${marker}\\)`));
-          assert.doesNotMatch(error.message, /\(stdout:/);
-          assert.ok(error.cause instanceof Error, "expected error to preserve cause");
-          assert.equal(error.cause.status, exitCode);
-        },
-      );
-    }
+    runShimmedFailureCase("tar", { stderr: "simulated tar stderr diagnostic\n", exitCode: 29 }, (error) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /exited with status 29/);
+      assert.match(error.message, /\(stderr:\s*simulated tar stderr diagnostic\)/);
+      assert.doesNotMatch(error.message, /\(stdout:/);
+      assert.ok(error.cause instanceof Error, "expected error to preserve cause");
+      assert.equal(error.cause.status, 29);
+    });
 
     // Signal termination with empty stderr and empty stdout for tar, unzip, and npm pack.
     for (const toolName of ["tar", "unzip", "npm"]) {

@@ -611,8 +611,10 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
         child = createTableNode("dotted", targetScopeId);
         parent.children.set(seg, child);
       } else if (child.kind === "table") {
-        // Dotted keys may extend only unclosed dotted subtables created in the same scope.
-        if (child.origin !== "dotted" || child.closed || child.scopeId !== targetScopeId) {
+        if (child.origin === "implicit" && !child.closed) {
+          child.origin = "dotted";
+          child.scopeId = targetScopeId;
+        } else if (child.origin !== "dotted" || child.closed || child.scopeId !== targetScopeId) {
           throw new Error(
             `Duplicate or reopened [${keySegments.slice(0, i + 1).join(".")}] table via dotted key in Cargo.toml`,
           );
@@ -2196,17 +2198,15 @@ export function packageBinaries({
     const packEnv = buildNpmPackEnv(userNpmrc, globalNpmrc);
 
     for (const { stage } of stagedPackages) {
-      let packStdout;
       try {
-        packStdout = execFileSync(
+        execFileSync(
           "npm",
           ["pack", stage, "--ignore-scripts", "--pack-destination", packDir],
           {
             cwd: packDir,
             env: packEnv,
-            stdio: ["ignore", "pipe", "pipe"],
+            stdio: "inherit",
             timeout: SUBPROCESS_TIMEOUT_MS,
-            maxBuffer: SUBPROCESS_MAX_BUFFER_BYTES,
             killSignal: "SIGKILL",
           },
         );
@@ -2215,9 +2215,6 @@ export function packageBinaries({
           `npm pack for ${stage} ${formatSubprocessFailureDetail(error, SUBPROCESS_TIMEOUT_MS)}`,
           { cause: error },
         );
-      }
-      if (packStdout && packStdout.length > 0) {
-        process.stdout.write(packStdout);
       }
     }
 
