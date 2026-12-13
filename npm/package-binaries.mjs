@@ -48,8 +48,17 @@ const ZIP_MADE_BY_UNIX = 3;
 const ZIP_MADE_BY_OSX = 19;
 const ZIP_UNIX_TYPE_MASK = 0o170000;
 const ZIP_UNIX_REGULAR_FILE = 0o100000;
+const ZIP_INFOZIP_UNICODE_PATH_TAG = 0x7075;
 const HOST_ENV_ALLOWLIST = ["PATH", "LANG", "LC_ALL", "TZ"];
 const HOST_WIN32_ENV_ALLOWLIST = ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"];
+const NPM_PACK_SCRUBBED_ENV_KEYS = new Set([
+  "gh_token",
+  "github_token",
+  "npm_token",
+  "node_auth_token",
+  "npm_config_workspaces",
+  "npm_config_dry_run",
+]);
 
 // Linux binaries are static musl builds, so they carry no libc selector.
 export const releaseTargets = [
@@ -437,16 +446,24 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
   }
 
   function readVersionStringValue() {
-    if (text.startsWith('"""', pos) || text.startsWith("'''", pos)) {
-      throw new Error("version must be a single-line TOML string");
+    let value;
+    if (text.startsWith('"""', pos)) {
+      value = readMultilineBasicString();
+    } else if (text.startsWith("'''", pos)) {
+      value = readMultilineLiteralString();
+    } else if (text[pos] === '"') {
+      value = readBasicString();
+    } else if (text[pos] === "'") {
+      value = readLiteralString();
+    } else {
+      throw new Error("version must be a TOML string");
     }
-    if (text[pos] === '"') {
-      return readBasicString();
+    if (value.trim().length === 0 || /[\r\n]/.test(value)) {
+      throw new Error(
+        "Invalid Cargo.toml [workspace.package].version: version must be a non-empty single-line string",
+      );
     }
-    if (text[pos] === "'") {
-      return readLiteralString();
-    }
-    throw new Error("version must be a single-line TOML string");
+    return value;
   }
 
   function isWorkspaceConflictArrayHeader(segments) {
@@ -456,11 +473,14 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
     );
   }
 
-  function isWorkspaceOrPackagePath(segments) {
-    if (segments.length === 1) {
-      return segments[0] === "workspace";
+  function getTrackedTableKey(segments) {
+    if (segments.length === 1 && segments[0] === "workspace") {
+      return "workspace";
     }
-    return segments.length === 2 && segments[0] === "workspace" && segments[1] === "package";
+    if (segments.length === 2 && segments[0] === "workspace" && segments[1] === "package") {
+      return "workspace.package";
+    }
+    return null;
   }
 
   function isTargetVersionKey(tableSegments, keySegments) {
@@ -524,6 +544,52 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
     throw new Error("Unclosed inline table in Cargo.toml");
   }
 
+  function recordDottedWorkspaceUsage(tableSegments, keySegments, inInlineTable) {
+    if (tableSegments === null) {
+      return;
+    }
+    if (tableSegments.length === 0 && keySegments[0] === "workspace" && keySegments.length >= 2) {
+      if (!inInlineTable && inlineDefinedTables.has("workspace")) {
+        throw new Error(
+          "Duplicate or reopened inline-defined [workspace] table via dotted key in Cargo.toml",
+        );
+      }
+      dottedDefinedTables.add("workspace");
+      if (keySegments.length >= 3 && keySegments[1] === "package") {
+        if (inlineDefinedTables.has("workspace.package")) {
+          throw new Error(
+            "Duplicate or reopened inline-defined [workspace.package] table via dotted key in Cargo.toml",
+          );
+        }
+        if (openedHeaderTables.has("workspace.package")) {
+          throw new Error(
+            "Duplicate or reopened [workspace.package] table via dotted key in Cargo.toml",
+          );
+        }
+        dottedDefinedTables.add("workspace.package");
+      }
+      return;
+    }
+    if (
+      tableSegments.length === 1 &&
+      tableSegments[0] === "workspace" &&
+      keySegments[0] === "package" &&
+      keySegments.length >= 2
+    ) {
+      if (inlineDefinedTables.has("workspace.package")) {
+        throw new Error(
+          "Duplicate or reopened inline-defined [workspace.package] table via dotted key in Cargo.toml",
+        );
+      }
+      if (openedHeaderTables.has("workspace.package")) {
+        throw new Error(
+          "Duplicate or reopened [workspace.package] table via dotted key in Cargo.toml",
+        );
+      }
+      dottedDefinedTables.add("workspace.package");
+    }
+  }
+
   function handleKeyValueAssignment(tableSegments, inInlineTable) {
     const keySegments = parseDottedKey();
     skipHorizontalWhitespace();
@@ -533,6 +599,8 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
     pos += 1;
     skipHorizontalWhitespace();
 
+    recordDottedWorkspaceUsage(tableSegments, keySegments, inInlineTable);
+
     if (isTargetVersionKey(tableSegments, keySegments)) {
       if (foundVersion !== null) {
         throw new Error("Duplicate version entry in Cargo.toml [workspace.package]");
@@ -541,22 +609,51 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
       try {
         value = readVersionStringValue();
       } catch (error) {
+        if (error.message.startsWith("Invalid Cargo.toml ")) {
+          throw error;
+        }
         throw new Error(`Invalid version value in Cargo.toml [workspace.package]: ${error.message}`, {
           cause: error,
         });
-      }
-      if (value.trim().length === 0) {
-        throw new Error("Invalid version value in Cargo.toml [workspace.package]");
       }
       foundVersion = value;
       return;
     }
 
-    if (tableSegments !== null && text[pos] === "{") {
+    if (tableSegments !== null) {
       const fullPath = [...tableSegments, ...keySegments];
-      if (isWorkspaceOrPackagePath(fullPath)) {
+      const inlineKey = getTrackedTableKey(fullPath);
+      if (text[pos] === "{" && inlineKey !== null) {
+        if (inlineKey === "workspace") {
+          if (
+            openedHeaderTables.has("workspace") ||
+            openedHeaderTables.has("workspace.package") ||
+            inlineDefinedTables.has("workspace") ||
+            dottedDefinedTables.has("workspace") ||
+            dottedDefinedTables.has("workspace.package")
+          ) {
+            throw new Error("Duplicate or reopened [workspace] table definition in Cargo.toml");
+          }
+          inlineDefinedTables.add("workspace");
+          parseInlineTable(fullPath);
+          return;
+        }
+        if (
+          (!inInlineTable && inlineDefinedTables.has("workspace")) ||
+          openedHeaderTables.has("workspace.package") ||
+          inlineDefinedTables.has("workspace.package") ||
+          dottedDefinedTables.has("workspace.package")
+        ) {
+          throw new Error(
+            "Duplicate or reopened [workspace.package] table definition in Cargo.toml",
+          );
+        }
+        inlineDefinedTables.add("workspace.package");
         parseInlineTable(fullPath);
         return;
+      }
+      if (inlineKey !== null) {
+        inlineDefinedTables.add(inlineKey);
       }
     }
 
@@ -567,6 +664,9 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
   // root-anchored table hierarchy.
   let currentTable = [];
   let foundVersion = null;
+  const openedHeaderTables = new Set();
+  const inlineDefinedTables = new Set();
+  const dottedDefinedTables = new Set();
 
   while (pos < text.length) {
     skipHorizontalWhitespace();
@@ -617,6 +717,28 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
       }
       pos += 1;
       consumeEndOfStatement();
+      const tableKey = getTrackedTableKey(segments);
+      if (tableKey === "workspace") {
+        if (openedHeaderTables.has("workspace")) {
+          throw new Error("Duplicate [workspace] table header in Cargo.toml");
+        }
+        if (inlineDefinedTables.has("workspace") || dottedDefinedTables.has("workspace")) {
+          throw new Error("Duplicate or reopened [workspace] table header in Cargo.toml");
+        }
+        openedHeaderTables.add("workspace");
+      } else if (tableKey === "workspace.package") {
+        if (openedHeaderTables.has("workspace.package")) {
+          throw new Error("Duplicate [workspace.package] table header in Cargo.toml");
+        }
+        if (
+          inlineDefinedTables.has("workspace") ||
+          inlineDefinedTables.has("workspace.package") ||
+          dottedDefinedTables.has("workspace.package")
+        ) {
+          throw new Error("Duplicate or reopened [workspace.package] table header in Cargo.toml");
+        }
+        openedHeaderTables.add("workspace.package");
+      }
       currentTable = segments;
       continue;
     }
@@ -832,6 +954,29 @@ function readExactAt(fd, buf, offset, label) {
   }
 }
 
+function validateZipExtraFields(buf, offset, length, archiveLabel) {
+  let pos = offset;
+  const end = offset + length;
+  while (pos < end) {
+    if (pos + 4 > end) {
+      throw new Error(`Invalid ZIP archive ${archiveLabel}: truncated extra field header`);
+    }
+    const tag = buf.readUInt16LE(pos);
+    const dataSize = buf.readUInt16LE(pos + 2);
+    if (pos + 4 + dataSize > end) {
+      throw new Error(
+        `Invalid ZIP archive ${archiveLabel}: truncated extra field data for tag 0x${tag.toString(16).padStart(4, "0")}`,
+      );
+    }
+    if (tag === ZIP_INFOZIP_UNICODE_PATH_TAG) {
+      throw new Error(
+        `ZIP archive ${archiveLabel} contains forbidden 0x7075 Info-ZIP Unicode Path extra field`,
+      );
+    }
+    pos += 4 + dataSize;
+  }
+}
+
 // Inspect the ZIP central directory and local file header before running unzip
 // because Info-ZIP silently recreates symlinks or ignores duplicate entries under -n.
 function verifyZipRegularMember(archivePath, memberName, archiveLabel) {
@@ -911,8 +1056,11 @@ function verifyZipRegularMember(archivePath, memberName, archiveLabel) {
         );
       }
 
+      const extraStart = entryPos + ZIP_CDFH_FIXED_BYTES + nameLen;
+      validateZipExtraFields(cdBuf, extraStart, extraLen, archiveLabel);
+
       const entryName = cdBuf
-        .subarray(entryPos + ZIP_CDFH_FIXED_BYTES, entryPos + ZIP_CDFH_FIXED_BYTES + nameLen)
+        .subarray(entryPos + ZIP_CDFH_FIXED_BYTES, extraStart)
         .toString("utf8");
       pos = headerEnd;
 
@@ -988,6 +1136,16 @@ function verifyZipRegularMember(archivePath, memberName, archiveLabel) {
           throw new Error(
             `Invalid ZIP archive ${archiveLabel}: Local File Header filename mismatch for ${memberName}`,
           );
+        }
+        if (lfhExtraLen > 0) {
+          const lfhExtra = Buffer.allocUnsafe(lfhExtraLen);
+          readExactAt(
+            fd,
+            lfhExtra,
+            localHeaderOffset + ZIP_LFH_FIXED_BYTES + lfhNameLen,
+            `ZIP Local File Header extra fields for ${memberName} in ${archiveLabel}`,
+          );
+          validateZipExtraFields(lfhExtra, 0, lfhExtraLen, archiveLabel);
         }
       }
     }
@@ -1084,15 +1242,16 @@ function buildScrubbedHostEnv() {
 function buildNpmPackEnv() {
   const packEnv = { ...process.env };
   for (const key of Object.keys(packEnv)) {
-    if (key.toLowerCase() === "npm_config_dry_run") {
+    if (NPM_PACK_SCRUBBED_ENV_KEYS.has(key.toLowerCase())) {
       delete packEnv[key];
     }
   }
+  packEnv.npm_config_dry_run = "false";
   return packEnv;
 }
 
 function resolveHostVersionTimeoutMs(timeoutMs) {
-  const resolved = timeoutMs === undefined ? DEFAULT_HOST_VERSION_TIMEOUT_MS : timeoutMs;
+  const resolved = timeoutMs ?? DEFAULT_HOST_VERSION_TIMEOUT_MS;
   if (typeof resolved !== "number" || !Number.isInteger(resolved) || resolved <= 0) {
     throw new RangeError(`Invalid hostVersionTimeoutMs: ${resolved}`);
   }
@@ -1107,6 +1266,37 @@ function formatStderr(stderr) {
     text = stderr.toString("utf8").trim();
   }
   return text.length > STDERR_LIMIT ? text.slice(0, STDERR_LIMIT) : text;
+}
+
+function formatSubprocessOutputSuffix(error) {
+  const stderrText = formatStderr(error?.stderr);
+  if (stderrText) {
+    return ` (stderr: ${stderrText})`;
+  }
+  const stdoutText = formatStderr(error?.stdout);
+  if (stdoutText) {
+    return ` (stdout: ${stdoutText})`;
+  }
+  return "";
+}
+
+function formatSubprocessFailureDetail(error, timeoutMs) {
+  const outputSuffix = formatSubprocessOutputSuffix(error);
+  if (error?.code === "ETIMEDOUT") {
+    return `timed out after ${timeoutMs}ms${outputSuffix}`;
+  }
+  // Check !error?.code because Node also populates signal: "SIGKILL" on ENOBUFS.
+  if (!error?.code && error?.signal) {
+    return `terminated by signal ${error.signal}${outputSuffix}`;
+  }
+  if (typeof error?.status === "number") {
+    return `exited with status ${error.status}${outputSuffix}`;
+  }
+  if (typeof error?.code === "string" && error.code.length > 0) {
+    return `failed (${error.code})${outputSuffix}`;
+  }
+  const reason = formatStderr(error?.message ?? String(error)) || "unknown error";
+  return `failed: ${reason}${outputSuffix}`;
 }
 
 export function verifyHostBinaryVersion(executable, expectedVersion, options = {}) {
@@ -1127,45 +1317,26 @@ export function verifyHostBinaryVersion(executable, expectedVersion, options = {
       env: buildScrubbedHostEnv(),
     });
   } catch (error) {
-    const stderrText = formatStderr(error?.stderr);
-    const stderrSuffix = stderrText ? ` (stderr: ${stderrText})` : "";
     if (error?.code === "EACCES" || error?.code === "EPERM") {
       const guidance =
         process.platform === "win32"
           ? "execution may be blocked by Windows execute policy or permissions. Set ORNO_PACK_STAGE_DIR to an allowed staging directory."
           : "the staging directory may be mounted noexec or lack execute permission. Set ORNO_PACK_STAGE_DIR (or TMPDIR) to a directory on an executable filesystem.";
       throw new Error(
-        `Cannot execute host binary ${resolvedExecutable} (${error.code}): ${guidance}${stderrSuffix}`,
+        `Cannot execute host binary ${resolvedExecutable} (${error.code}): ${guidance}${formatSubprocessOutputSuffix(error)}`,
         { cause: error },
       );
     }
-    if (error?.code === "ETIMEDOUT") {
+    const detail = formatSubprocessFailureDetail(error, timeoutMs);
+    if (detail.startsWith("failed")) {
       throw new Error(
-        `Host binary --version check timed out after ${timeoutMs}ms for ${resolvedExecutable}${stderrSuffix}`,
+        `Host binary --version check failed for ${resolvedExecutable}${detail.slice("failed".length)}`,
         { cause: error },
       );
     }
-    // Check !error?.code because Node also populates signal: "SIGKILL" on ENOBUFS.
-    if (!error?.code && error?.signal) {
-      throw new Error(
-        `Host binary --version check terminated by signal ${error.signal} for ${resolvedExecutable}${stderrSuffix}`,
-        { cause: error },
-      );
-    }
-    if (typeof error?.status === "number") {
-      throw new Error(
-        `Host binary --version check exited with status ${error.status} for ${resolvedExecutable}${stderrSuffix}`,
-        { cause: error },
-      );
-    }
-    const reason =
-      typeof error?.code === "string" && error.code.length > 0
-        ? error.code
-        : formatStderr(error?.message ?? String(error)) || "unknown error";
-    throw new Error(
-      `Host binary --version check failed for ${resolvedExecutable}: ${reason}${stderrSuffix}`,
-      { cause: error },
-    );
+    throw new Error(`Host binary --version check for ${resolvedExecutable} ${detail}`, {
+      cause: error,
+    });
   }
   const actual = stdout.replace(/\r?\n$/, "");
   const expected = `orno ${expectedVersion}`;
@@ -1261,7 +1432,10 @@ export function publishPackedTarballs(packDir, outputDir, expectedNames, fsOps =
 
   const resolvedPack = resolvePathArg(packDir, "packDir");
   const resolvedOutput = resolvePathArg(outputDir, "outputDir");
-  if (resolvedPack === resolvedOutput) {
+  if (
+    resolvedPack === resolvedOutput ||
+    canonicalPathOrResolve(resolvedPack) === canonicalPathOrResolve(resolvedOutput)
+  ) {
     throw new Error(`packDir and outputDir must not resolve to the same directory: ${resolvedOutput}`);
   }
   if (!Array.isArray(expectedNames)) {
@@ -1313,8 +1487,8 @@ export function publishPackedTarballs(packDir, outputDir, expectedNames, fsOps =
     for (const name of expectedNames) {
       const srcPath = join(resolvedPack, name);
       const destPath = join(resolvedOutput, name);
-      const stagedDest = join(resolvedOutput, `.orno-stage-${process.pid}-${nonce}-${name}`);
-      const backupDest = join(resolvedOutput, `.orno-backup-${process.pid}-${nonce}-${name}`);
+      const stagedDest = join(resolvedOutput, `.orno-stage-${process.pid}-${nonce}-${name}.tmp`);
+      const backupDest = join(resolvedOutput, `.orno-backup-${process.pid}-${nonce}-${name}.bak`);
       const entry = { name, srcPath, destPath, stagedDest, backupDest, copiedFromSrc: false };
       staged.push(entry);
 
@@ -1449,11 +1623,13 @@ export function publishPackedTarballs(packDir, outputDir, expectedNames, fsOps =
   }
 
   let firstCleanupError;
+  const failedCleanups = [];
   for (const record of backedUp) {
     try {
       rm(record.backupDest, { force: true });
     } catch (error) {
       firstCleanupError ??= error;
+      failedCleanups.push(`${record.backupDest} (${error?.message ?? String(error)})`);
     }
   }
   for (const entry of staged) {
@@ -1464,10 +1640,17 @@ export function publishPackedTarballs(packDir, outputDir, expectedNames, fsOps =
       rm(entry.srcPath, { force: true });
     } catch (error) {
       firstCleanupError ??= error;
+      failedCleanups.push(`${entry.srcPath} (${error?.message ?? String(error)})`);
     }
   }
   if (firstCleanupError !== undefined) {
-    throw firstCleanupError;
+    throw Object.assign(
+      new Error(
+        `Published tarballs to ${resolvedOutput}, but failed to remove temporary files (${firstCleanupError.message}): ${failedCleanups.join("; ")}`,
+        { cause: firstCleanupError },
+      ),
+      firstCleanupError?.code ? { code: firstCleanupError.code } : {},
+    );
   }
 }
 
@@ -1541,10 +1724,8 @@ export function packageBinaries({
           killSignal: "SIGKILL",
         });
       } catch (error) {
-        const stderrText = formatStderr(error?.stderr) || formatStderr(error?.stdout);
-        const stderrSuffix = stderrText ? ` (stderr: ${stderrText})` : "";
         throw new Error(
-          `Failed to extract ${binary} from ${archiveName} for target ${target} (${name})${stderrSuffix}`,
+          `Failed to extract ${binary} from ${archiveName} for target ${target} (${name}): ${formatSubprocessFailureDetail(error, SUBPROCESS_TIMEOUT_MS)}`,
           { cause: error },
         );
       }
@@ -1615,9 +1796,10 @@ export function packageBinaries({
           killSignal: "SIGKILL",
         });
       } catch (error) {
-        const stderrText = formatStderr(error?.stderr) || formatStderr(error?.stdout);
-        const stderrSuffix = stderrText ? ` (stderr: ${stderrText})` : "";
-        throw new Error(`npm pack failed for ${stage}${stderrSuffix}`, { cause: error });
+        throw new Error(
+          `npm pack for ${stage} ${formatSubprocessFailureDetail(error, SUBPROCESS_TIMEOUT_MS)}`,
+          { cause: error },
+        );
       }
     }
 
@@ -1659,12 +1841,16 @@ function canonicalPathOrResolve(pathStr) {
 }
 
 function isCliEntrypoint() {
+  const selfUrl = new URL(import.meta.url);
+  if (selfUrl.search || selfUrl.hash) {
+    return false;
+  }
   if (!process.argv[1]) {
     return false;
   }
   return (
     canonicalPathOrResolve(process.argv[1]) ===
-    canonicalPathOrResolve(fileURLToPath(import.meta.url))
+    canonicalPathOrResolve(fileURLToPath(selfUrl))
   );
 }
 
