@@ -19,7 +19,7 @@ This page is the operator-facing checklist for cutting an orno release. The rele
    git push origin v<X.Y.Z>
    ```
    Pre-release? Use `v<X.Y.Z>-rc.1` (or similar `-` suffix). The release workflow auto-detects pre-releases via `contains(github.ref, '-')`.
-   Match the tag to `workspace.package.version` in the root `Cargo.toml`. Use that same version in `Cargo.lock` (run `cargo update --workspace`), `npm/orno/package.json`, its four optional dependencies, and the npm lockfile. Give the top `CHANGELOG.md` heading the release date (`## X.Y.Z - YYYY-MM-DD`); the release and PyPI jobs fail without it, and the heading must match the tag's version without the leading `v`. Prerelease tags such as `vX.Y.Z-rc.1` skip this check. Also bump the pinned version to the new tag in the README (install command, `uses: DoctorMozg/orno@v<X.Y.Z>` examples and prose) and in the `cargo install` and `ORNO_VERSION` examples in `docs/install.md`.
+   Match the tag to `workspace.package.version` in the root `Cargo.toml`. Use that same version in `Cargo.lock` (run `cargo update --workspace`), `npm/orno/package.json`, its four optional dependencies, and the npm lockfile. Give the top `CHANGELOG.md` heading the release date (`## X.Y.Z - YYYY-MM-DD`); the release and PyPI jobs fail without it, and the heading must match the tag's version without the leading `v`. Prerelease tags such as `vX.Y.Z-rc.1` skip this check. Also bump the pinned version to the new tag in the README (install command, `uses: DoctorMozg/orno@v<X.Y.Z>` examples and prose) and in the `cargo install` and `ORNO_VERSION` examples in `docs/install.md`. The dated heading's section becomes the GitHub release body, so finish it before tagging.
 3. **Wait for the draft release.** The `release` workflow creates the GitHub Release as a **draft** first, then runs the `upload-assets` matrix. If any platform build fails, `fail-fast: true` aborts the rest and the draft stays in place for you to triage. **Do not retry by re-tagging** — fix the source, delete the draft, retag.
 4. **Verify all assets attached.** On the draft release page, confirm:
    - `orno-v<X.Y.Z>-x86_64-unknown-linux-gnu.tar.gz` (+ `.sha256`)
@@ -28,7 +28,7 @@ This page is the operator-facing checklist for cutting an orno release. The rele
    - `orno-v<X.Y.Z>-aarch64-apple-darwin.tar.gz` (+ `.sha256`)
    - `orno-v<X.Y.Z>-x86_64-pc-windows-msvc.zip` (+ `.sha256`)
    Ten files total. The glibc tarball stays for older `install.sh` pins; npm, PyPI, and the current `install.sh` use the static musl builds. Anything missing means the matrix didn't complete — investigate before continuing.
-5. **Approve publication.** The `publish-release` job flips `draft: false` automatically once `upload-assets` reports green. There's no manual checkbox today, but the draft window is your verification step. If you spot a problem, delete the draft before the un-draft step lands.
+5. **Approve publication.** The `publish-release` job flips `draft: false` automatically once `upload-assets` reports green. Only a `v2.*` release may become GitHub's **Latest**: 2.x action refs install whatever Latest points at when `version` is omitted, so do not mark a 3.x release Latest by hand either. There's no manual checkbox today, but the draft window is your verification step. If you spot a problem, delete the draft before the un-draft step lands.
 6. **Check the registries.** Once the release is live, `publish-npm`, `publish-pypi` and `publish-crates` run on their own, unless the matching `*_PUBLISH_ENABLED` variable is not `true`; then that job is skipped and you publish by hand (see the sections below). Confirm each registry shows the new version.
 
 ## Publish to npm
@@ -81,7 +81,7 @@ To publish by hand, for example when the variable is off, run `cargo publish --p
 
 ## Move the major tag (`@v0`, `@v1`, …)
 
-The `update-major-tag` job re-points `v<MAJOR>` at the new release, so consumers using `uses: DoctorMozg/orno@v0` follow forward. This runs only after `publish-release` and only on stable tags (the `if: !contains(github.ref, '-')` guard skips pre-releases). The job is serialized via a `concurrency:` group on `github.ref` — two overlapping releases cannot race on the force-push.
+The `update-major-tag` job re-points `v<MAJOR>` at the new release, so consumers using `uses: DoctorMozg/orno@v0` follow forward. Without a `version` input, the action installs the release named in the `Cargo.toml` of the ref the caller uses, so `@v<major>` follows this tag. This runs only after `publish-release` and only on stable tags (the `if: !contains(github.ref, '-')` guard skips pre-releases). The job is serialized via a `concurrency:` group on `github.ref` — two overlapping releases cannot race on the force-push.
 
 If you are cutting a **major bump** (`v1.0.0`), be aware: the workflow will create `v1` automatically. Existing consumers pinned to `@v0` keep getting v0.x patches; they need to opt into v1 explicitly.
 

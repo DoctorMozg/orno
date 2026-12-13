@@ -7,11 +7,13 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ## 3.0.0 - 2026-12-10
 
+Upgrading from 2.x: [How to upgrade from 2.3 to 3.0](docs/how-to/upgrade-to-3.md).
+
 ### Features
 
 - Agent `history` and `transcript`: a call continues an earlier conversation from `AgentRequest.history` and returns the messages it added in `AgentRun.transcript`. JS agent calls take a `history` option and resolve with `transcript`. See [Carry history across calls](docs/how-to/embed-orno-core.md#carry-history-across-calls). ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - `LoopHooks` on `LoopAgent` (`before_llm_call`, `before_dispatch`, `after_result`), awaited for the root agent and every subagent. A subagent's `HookAbort` takes effect when root dispatch receives it. See [Gate the loop with hooks](docs/how-to/embed-orno-core.md#gate-the-loop-with-hooks). ([#67](https://github.com/DoctorMozg/orno/pull/67))
-- SDK loop hooks gate model calls, tool dispatch and tool results through Python `hooks=` and npm `hooks`. Hook aborts normally return `executor_error` and can return `privacy_blocked` under settlement privacy rules.
+- SDK loop hooks gate model calls, tool dispatch and tool results through Python `hooks=` and npm `hooks`. Hook aborts normally return `executor_error` and can return `privacy_blocked` under settlement privacy rules. ([#71](https://github.com/DoctorMozg/orno/pull/71))
 - Embedder cancellation through `cancel_pair`, `CancelHandle` and `AgentRequest.cancel`. A cancelled call closes its open tool calls with `INTERRUPTED_TOOL_RESULT`, so `history` plus `transcript` resumes it. See [Cancel and resume](docs/how-to/embed-orno-core.md#cancel-and-resume). ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - `orno-core` cargo features `script`, `mcp`, `mcp-auth` and `sandbox`, all on by default. See [Pick cargo features](docs/how-to/embed-orno-core.md#pick-cargo-features). ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - `LlmTransport::stream` and `StreamObserver`: model text deltas reach the observer set on `AgentRequest.stream`. The default `stream` calls `complete`. See [Stream text deltas](docs/how-to/embed-orno-core.md#stream-text-deltas). ([#67](https://github.com/DoctorMozg/orno/pull/67))
@@ -20,9 +22,9 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - `prompt_cache` with the `anthropic` provider marks explicit cache breakpoints after the tool definitions and after the system prompt. See [Prompt caching](docs/reference/middleware.md#prompt-caching). ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - SDK types for `history` and `transcript` (Python `ChatMessage`), and the `examples/multi-turn` pipeline. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - SDK transcript types declare `raw` (`RawBlock`) on assistant and tool_calls messages (Python `RawBlock`, npm `RawBlock`). ([#68](https://github.com/DoctorMozg/orno/pull/68))
-- Per-call cancellation controls for SDK agents through Python task cancellation and the npm `signal` option.
-- Streamed text deltas on SDK agent calls via Python `on_delta` and npm `onDelta`, with secret redaction across chunk boundaries.
-- SDK worker `ready` frame lists `capabilities`. npm rejects a live per-call `signal` with `OrnoError` kind `protocol` if the worker lacks `cancel`.
+- Per-call cancellation controls for SDK agents through Python task cancellation and the npm `signal` option. ([#69](https://github.com/DoctorMozg/orno/pull/69))
+- Streamed text deltas on SDK agent calls via Python `on_delta` and npm `onDelta`, with secret redaction across chunk boundaries. ([#70](https://github.com/DoctorMozg/orno/pull/70))
+- SDK worker `ready` frame lists `capabilities`. npm rejects a live per-call `signal` with `OrnoError` kind `protocol` if the worker lacks `cancel`. ([#69](https://github.com/DoctorMozg/orno/pull/69))
 - `price.cache_write_usd_per_mtok` and `price.cache_write_1h_usd_per_mtok` price cache writes. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - `run_finished.usage` carries the run's token and cost totals. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - SDK `RunResult.usage`, and `spend` in the error details of a failed run. ([#67](https://github.com/DoctorMozg/orno/pull/67))
@@ -61,20 +63,29 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 
 ### Changes
 
-- `AgentRequest.cancel` interrupts a pending root `LoopHooks` callback. A ready hook answer takes precedence, and cancellation prevents further tool dispatch or `Respond` acceptance.
+- `AgentRequest.cancel` interrupts a pending root `LoopHooks` callback. A ready hook answer takes precedence, and cancellation prevents further tool dispatch or `Respond` acceptance. ([#71](https://github.com/DoctorMozg/orno/pull/71))
 - Completions and the models probe use the named Anthropic API-version constants `ANTHROPIC_API_VERSION` and `ANTHROPIC_MODELS_API_VERSION`. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - The default LLM retry budget is 3 requests in total (`retry.max_attempts: 3` counts the first try), and 2.x made up to 4 (1 + 3 retries). ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - SDK callback results must be plain JSON in both SDKs, and other values (`Date` or `toJSON` objects in npm, `NaN`, cycles) are reported as `tool_reported`. ([#67](https://github.com/DoctorMozg/orno/pull/67))
+- The GitHub Action installs the release its own ref carries when `version` is omitted, not the latest release. ([#73](https://github.com/DoctorMozg/orno/pull/73))
+- 3.x releases are not marked Latest on GitHub, so `install.sh` without `ORNO_VERSION` and 2.x action refs without `version` install 2.x. ([#73](https://github.com/DoctorMozg/orno/pull/73))
+- The GitHub release body is the version's changelog section. ([#73](https://github.com/DoctorMozg/orno/pull/73))
 - README banner and animated GIFs restyled to the SGON brand, with a new orno mark and a light and dark banner. ([#66](https://github.com/DoctorMozg/orno/pull/66))
 
 ### Fixes
 
 - HTTP 529 and other 5xx responses were not retried. ([#67](https://github.com/DoctorMozg/orno/pull/67))
-- `WebFetch` connect-time DNS refusals are reported as `executor_error` instead of `tool_denied`. ([#67](https://github.com/DoctorMozg/orno/pull/67))
+- `WebFetch` connect-time DNS refusals are reported as `tool_denied` with `blocked_address` instead of `executor_error`. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - Secrets-map values are redacted from provider error bodies in `LlmError` and `AgentError` text. ([#67](https://github.com/DoctorMozg/orno/pull/67))
+- `serde`, `serde_core` and `serde_derive` 1.0.230 replace the yanked 1.0.229. ([#72](https://github.com/DoctorMozg/orno/pull/72))
 
 ### Breaking changes
 
+- Minimum supported Rust version is 1.98.1, up from 1.95. ([#69](https://github.com/DoctorMozg/orno/pull/69))
+- SDK `secrets` takes a name-to-value map instead of a list of names, in Python and npm. ([#67](https://github.com/DoctorMozg/orno/pull/67))
+- Python `AgentEffort` and the `orno.d.ts` type of the same name are renamed to `Effort`. ([#67](https://github.com/DoctorMozg/orno/pull/67))
+- `AgentNodeRequest` gained `history`, `deadline`, `workspace` and `controls`. ([#67](https://github.com/DoctorMozg/orno/pull/67))
+- `AgentPolicy.roots` holds `Root` values instead of paths. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - `Agent::run` returns `AgentRun { transcript, result }` instead of a `Result`. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - `AgentRequest` has new fields, including `history`, `cancel` and `stream`. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - `OrnoChatMessage::User` and `OrnoChatMessage::ToolResult` gained `images`, and `OrnoChatMessage::Assistant` and `OrnoChatMessage::ToolCalls` gained `raw`. ([#67](https://github.com/DoctorMozg/orno/pull/67))
@@ -89,7 +100,7 @@ The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 - `schema_version` 10 on `run_started`, `run_finished`, `llm_request_started`, `llm_response_received` and `tool_call_recorded`. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - MCP OAuth (`oauth_client_secret`, `oauth_private_key_jwt`) needs the `orno-core` feature `mcp-auth`, and `--no-default-features --features mcp` builds refuse such servers. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - 2.x readers cannot read 3.0 recordings and event streams: the usage fields are renamed, and `run_started.orno_version` and `run_finished.usage` are required. ([#67](https://github.com/DoctorMozg/orno/pull/67))
-- Sandboxed `Bash` binds the agent's `rw` roots writable even when `sandbox.rw` omits them (2.x bound none); to keep a root read-only, declare it `mode: "ro"` in `policy.roots` or list its path under `sandbox.ro`. See [Bubblewrap sandbox](docs/security.md#bubblewrap-sandbox). ([#67](https://github.com/DoctorMozg/orno/pull/67))
+- Sandboxed `Bash` binds an agent's `rw` root writable when it neither contains nor sits inside a `sandbox.ro` or `sandbox.rw` path (2.x bound no roots); to keep a root read-only, declare it `mode: "ro"` in `policy.roots` or list its path under `sandbox.ro`. See [Bubblewrap sandbox](docs/security.md#bubblewrap-sandbox). ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - A failing `on_event` callback is logged and no longer aborts the run; set `on_event_error="raise"` (Python) or `onEventError: "raise"` (npm) to abort it as in 2.x. ([#67](https://github.com/DoctorMozg/orno/pull/67))
 - `on_parse_error` is replaced by `max_parse_retries` (default 0): `"fail"` is `0`, `"retry_once"` is `1`. Agent request hashes change, so recordings made before 3.0.0 do not replay and need re-recording. ([#64](https://github.com/DoctorMozg/orno/pull/64))
 
