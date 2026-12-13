@@ -338,6 +338,10 @@ async fn non_json_results_are_reported_not_swallowed() {
     "return { toJSON() { throw Symbol('result serialization failed'); } };",
     "Symbol(result serialization failed)"
 )]
+#[case::symbol_with_unpaired_surrogate(
+    r"return { toJSON() { throw Symbol('\uD800'); } };",
+    "Symbol(\u{fffd})"
+)]
 #[case::throwing_message_getter(
     "return { toJSON() { throw { get message() { throw new Error(); } }; } };",
     "unprintable exception"

@@ -11,6 +11,7 @@
   const builtinString = String;
   const uncurryThis = (fn) => Function.call.bind(fn);
   const isWellFormed = uncurryThis(String.prototype.isWellFormed);
+  const toWellFormed = uncurryThis(String.prototype.toWellFormed);
   const numberToString = uncurryThis(Number.prototype.toString);
   const stringPadStart = uncurryThis(String.prototype.padStart);
   const {
@@ -554,7 +555,7 @@
     } catch (error) {
       let detail;
       try {
-        detail = builtinString(error?.message ?? error);
+        detail = toWellFormed(builtinString(error?.message ?? error));
       } catch {
         detail = "unprintable exception";
       }
