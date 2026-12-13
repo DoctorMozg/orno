@@ -24,8 +24,10 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
 
-const DEFAULT_REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
+const SELF_FILE_PATH = canonicalPathOrResolve(fileURLToPath(import.meta.url));
+const DEFAULT_REPO_ROOT = resolve(dirname(SELF_FILE_PATH), "..");
 const DEFAULT_HOST_VERSION_TIMEOUT_MS = 10_000;
 const HOST_VERSION_MAX_BUFFER_BYTES = 1024 * 1024;
 const SUBPROCESS_TIMEOUT_MS = 120_000;
@@ -33,6 +35,7 @@ const SUBPROCESS_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const STDERR_LIMIT = 8192;
 const IO_CHUNK_BYTES = 64 * 1024;
 const MAX_SIDECAR_BYTES = 1024 * 1024;
+const MAX_TARGZ_UNCOMPRESSED_BYTES = 256 * 1024 * 1024;
 const MAX_ZIP_CD_BYTES = 16 * 1024 * 1024;
 const ZIP_EOCD_SIGNATURE = 0x06054b50;
 const ZIP_CDFH_SIGNATURE = 0x02014b50;
@@ -50,15 +53,18 @@ const ZIP_UNIX_TYPE_MASK = 0o170000;
 const ZIP_UNIX_REGULAR_FILE = 0o100000;
 const ZIP_INFOZIP_UNICODE_PATH_TAG = 0x7075;
 const HOST_ENV_ALLOWLIST = ["PATH", "LANG", "LC_ALL", "TZ"];
+const EXTRACTOR_ENV_ALLOWLIST = [...HOST_ENV_ALLOWLIST, "TMPDIR", "TEMP", "TMP"];
+const NPM_PACK_ENV_ALLOWLIST = [
+  ...HOST_ENV_ALLOWLIST,
+  "HOME",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+];
 const HOST_WIN32_ENV_ALLOWLIST = ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"];
-const NPM_PACK_SCRUBBED_ENV_KEYS = new Set([
-  "gh_token",
-  "github_token",
-  "npm_token",
-  "node_auth_token",
-  "npm_config_workspaces",
-  "npm_config_dry_run",
-]);
 
 // Linux binaries are static musl builds, so they carry no libc selector.
 export const releaseTargets = [
@@ -177,6 +183,8 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
         return "\\";
       case "b":
         return "\b";
+      case "e":
+        return "\u001b";
       case "f":
         return "\f";
       case "n":
@@ -185,6 +193,8 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
         return "\r";
       case "t":
         return "\t";
+      case "x":
+        return readUnicodeEscape(2);
       case "u":
         return readUnicodeEscape(4);
       case "U":
@@ -463,6 +473,14 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
         "Invalid Cargo.toml [workspace.package].version: version must be a non-empty single-line string",
       );
     }
+    for (let i = 0; i < value.length; i++) {
+      const code = value.charCodeAt(i);
+      if (code <= 0x1f || code === 0x7f) {
+        throw new Error(
+          "Invalid Cargo.toml [workspace.package].version: version must not contain control characters",
+        );
+      }
+    }
     return value;
   }
 
@@ -470,6 +488,15 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
     return (
       segments[0] === "workspace" &&
       (segments.length === 1 || segments[1] === "package")
+    );
+  }
+
+  function isTargetVersionSubkeyPath(fullPath) {
+    return (
+      fullPath.length >= 4 &&
+      fullPath[0] === "workspace" &&
+      fullPath[1] === "package" &&
+      fullPath[2] === "version"
     );
   }
 
@@ -622,6 +649,11 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
 
     if (tableSegments !== null) {
       const fullPath = [...tableSegments, ...keySegments];
+      if (isTargetVersionSubkeyPath(fullPath)) {
+        throw new Error(
+          "Invalid Cargo.toml [workspace.package].version: dotted subkey collides with version string",
+        );
+      }
       const inlineKey = getTrackedTableKey(fullPath);
       if (text[pos] === "{" && inlineKey !== null) {
         if (inlineKey === "workspace") {
@@ -630,7 +662,8 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
             openedHeaderTables.has("workspace.package") ||
             inlineDefinedTables.has("workspace") ||
             dottedDefinedTables.has("workspace") ||
-            dottedDefinedTables.has("workspace.package")
+            dottedDefinedTables.has("workspace.package") ||
+            implicitSuperTables.has("workspace")
           ) {
             throw new Error("Duplicate or reopened [workspace] table definition in Cargo.toml");
           }
@@ -642,7 +675,8 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
           (!inInlineTable && inlineDefinedTables.has("workspace")) ||
           openedHeaderTables.has("workspace.package") ||
           inlineDefinedTables.has("workspace.package") ||
-          dottedDefinedTables.has("workspace.package")
+          dottedDefinedTables.has("workspace.package") ||
+          implicitSuperTables.has("workspace.package")
         ) {
           throw new Error(
             "Duplicate or reopened [workspace.package] table definition in Cargo.toml",
@@ -653,6 +687,11 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
         return;
       }
       if (inlineKey !== null) {
+        if (implicitSuperTables.has(inlineKey)) {
+          throw new Error(
+            `Cannot redefine implicit [${inlineKey}] super-table in Cargo.toml`,
+          );
+        }
         inlineDefinedTables.add(inlineKey);
       }
     }
@@ -667,6 +706,7 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
   const openedHeaderTables = new Set();
   const inlineDefinedTables = new Set();
   const dottedDefinedTables = new Set();
+  const implicitSuperTables = new Set();
 
   while (pos < text.length) {
     skipHorizontalWhitespace();
@@ -703,6 +743,14 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
           `[[${segments.join(".")}]] array-of-tables conflicts with [workspace.package]`,
         );
       }
+      if (segments[0] === "workspace" && segments.length >= 2) {
+        if (inlineDefinedTables.has("workspace")) {
+          throw new Error(
+            `Cannot reopen inline-defined [workspace] table with [[${segments.join(".")}]] in Cargo.toml`,
+          );
+        }
+        implicitSuperTables.add("workspace");
+      }
       currentTable = null;
       continue;
     }
@@ -738,6 +786,26 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
           throw new Error("Duplicate or reopened [workspace.package] table header in Cargo.toml");
         }
         openedHeaderTables.add("workspace.package");
+      } else if (segments[0] === "workspace" && segments.length >= 2) {
+        if (inlineDefinedTables.has("workspace")) {
+          throw new Error(
+            `Cannot reopen inline-defined [workspace] table with [${segments.join(".")}] in Cargo.toml`,
+          );
+        }
+        implicitSuperTables.add("workspace");
+        if (segments[1] === "package" && segments.length >= 3) {
+          if (segments[2] === "version") {
+            throw new Error(
+              `[${segments.join(".")}] table collides with [workspace.package].version in Cargo.toml`,
+            );
+          }
+          if (inlineDefinedTables.has("workspace.package")) {
+            throw new Error(
+              `Cannot reopen inline-defined [workspace.package] table with [${segments.join(".")}] in Cargo.toml`,
+            );
+          }
+          implicitSuperTables.add("workspace.package");
+        }
       }
       currentTable = segments;
       continue;
@@ -748,7 +816,7 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
   }
 
   if (foundVersion === null) {
-    throw new Error("Missing version in Cargo.toml [workspace.package]");
+    throw new Error("Invalid Cargo.toml [workspace.package]: missing version");
   }
   return foundVersion;
 }
@@ -979,7 +1047,7 @@ function validateZipExtraFields(buf, offset, length, archiveLabel) {
 
 // Inspect the ZIP central directory and local file header before running unzip
 // because Info-ZIP silently recreates symlinks or ignores duplicate entries under -n.
-function verifyZipRegularMember(archivePath, memberName, archiveLabel) {
+export function verifyZipRegularMember(archivePath, memberName, archiveLabel) {
   const fd = openVerifiedRegularFile(archivePath, `staged ZIP archive ${archiveLabel}`);
   try {
     const stat = fstatSync(fd);
@@ -1162,6 +1230,228 @@ function verifyZipRegularMember(archivePath, memberName, archiveLabel) {
   }
 }
 
+function readNullTerminatedUtf8(buf) {
+  const nulIdx = buf.indexOf(0);
+  return (nulIdx === -1 ? buf : buf.subarray(0, nulIdx)).toString("utf8");
+}
+
+function isZeroTarBlock(block) {
+  for (let i = 0; i < 512; i++) {
+    if (block[i] !== 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function parseTarOctal(field, fieldName, archiveLabel) {
+  const str = field.toString("latin1");
+  const match = /^[ \0]*([0-7]+)[ \0]*$/.exec(str);
+  if (!match) {
+    throw new Error(`Invalid tar.gz archive ${archiveLabel}: invalid octal ${fieldName} field`);
+  }
+  const value = Number.parseInt(match[1], 8);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`Invalid tar.gz archive ${archiveLabel}: out-of-range octal ${fieldName} field`);
+  }
+  return value;
+}
+
+function parsePaxExtendedHeader(payload, archiveLabel) {
+  let pos = 0;
+  let paxPath = null;
+  while (pos < payload.length) {
+    const spaceIdx = payload.indexOf(0x20, pos);
+    if (spaceIdx === -1) {
+      throw new Error(`Invalid tar.gz archive ${archiveLabel}: malformed PAX extended header record`);
+    }
+    const lenStr = payload.subarray(pos, spaceIdx).toString("ascii");
+    if (!/^\d+$/.test(lenStr)) {
+      throw new Error(`Invalid tar.gz archive ${archiveLabel}: invalid PAX record length`);
+    }
+    const recordLen = Number.parseInt(lenStr, 10);
+    if (recordLen <= spaceIdx - pos + 1 || pos + recordLen > payload.length) {
+      throw new Error(`Invalid tar.gz archive ${archiveLabel}: truncated PAX extended header record`);
+    }
+    if (payload[pos + recordLen - 1] !== 0x0a) {
+      throw new Error(`Invalid tar.gz archive ${archiveLabel}: PAX record missing trailing newline`);
+    }
+    const body = payload.subarray(spaceIdx + 1, pos + recordLen - 1).toString("utf8");
+    const eqIdx = body.indexOf("=");
+    if (eqIdx === -1) {
+      throw new Error(`Invalid tar.gz archive ${archiveLabel}: PAX record missing '='`);
+    }
+    const keyword = body.slice(0, eqIdx);
+    const value = body.slice(eqIdx + 1);
+    if (keyword === "path") {
+      paxPath = value;
+    }
+    pos += recordLen;
+  }
+  return paxPath;
+}
+
+function describeTarEntryType(typeflag) {
+  if (typeflag === 0x31) return "hardlink";
+  if (typeflag === 0x32) return "symlink";
+  if (typeflag === 0x33) return "character device";
+  if (typeflag === 0x34) return "block device";
+  if (typeflag === 0x35) return "directory";
+  if (typeflag === 0x36) return "FIFO";
+  return `non-regular type '${String.fromCharCode(typeflag)}'`;
+}
+
+// Walk the tar stream directly before invoking tar so BSD/macOS tar and GNU tar
+// reject duplicate, non-regular, empty, or conflicting members identically without
+// spawning an extra subprocess.
+export function verifyTarGzRegularMember(archivePath, memberName, archiveLabel) {
+  const fd = openVerifiedRegularFile(archivePath, `staged tar.gz archive ${archiveLabel}`);
+  let tarBytes;
+  try {
+    const stat = fstatSync(fd);
+    if (stat.size < 2) {
+      return;
+    }
+    const magicBuf = Buffer.allocUnsafe(2);
+    readExactAt(fd, magicBuf, 0, `gzip header in ${archiveLabel}`);
+    if (magicBuf[0] !== 0x1f || magicBuf[1] !== 0x8b) {
+      return;
+    }
+
+    const chunks = [];
+    const chunkBuf = Buffer.allocUnsafe(IO_CHUNK_BYTES);
+    let fileOffset = 0;
+    while (true) {
+      const bytesRead = readSync(fd, chunkBuf, 0, chunkBuf.length, fileOffset);
+      if (bytesRead === 0) {
+        break;
+      }
+      fileOffset += bytesRead;
+      if (fileOffset > MAX_TARGZ_UNCOMPRESSED_BYTES) {
+        throw new Error(
+          `tar.gz archive ${archiveLabel} compressed stream exceeds maximum allowed size (${MAX_TARGZ_UNCOMPRESSED_BYTES} bytes)`,
+        );
+      }
+      chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+    }
+    const compressed = Buffer.concat(chunks, fileOffset);
+    try {
+      tarBytes = gunzipSync(compressed, { maxOutputLength: MAX_TARGZ_UNCOMPRESSED_BYTES });
+    } catch (error) {
+      throw new Error(
+        `Invalid tar.gz archive ${archiveLabel}: failed to decompress gzip stream (${error.message})`,
+        { cause: error },
+      );
+    }
+  } finally {
+    closeSync(fd);
+  }
+
+  let offset = 0;
+  let matchCount = 0;
+  let sawEof = false;
+  let nextPaxPath = null;
+  let nextGnuLongName = null;
+
+  while (offset < tarBytes.length) {
+    if (offset + 512 > tarBytes.length) {
+      throw new Error(`Invalid tar.gz archive ${archiveLabel}: truncated tar header`);
+    }
+    const header = tarBytes.subarray(offset, offset + 512);
+    offset += 512;
+
+    if (isZeroTarBlock(header)) {
+      if (offset + 512 > tarBytes.length) {
+        throw new Error(`Invalid tar.gz archive ${archiveLabel}: truncated tar EOF block`);
+      }
+      const secondEof = tarBytes.subarray(offset, offset + 512);
+      if (!isZeroTarBlock(secondEof)) {
+        throw new Error(
+          `Invalid tar.gz archive ${archiveLabel}: invalid tar EOF (expected two consecutive zero blocks)`,
+        );
+      }
+      sawEof = true;
+      break;
+    }
+
+    const size = parseTarOctal(header.subarray(124, 136), "size", archiveLabel);
+    const paddedSize = Math.ceil(size / 512) * 512;
+    if (offset + paddedSize > tarBytes.length) {
+      throw new Error(`Invalid tar.gz archive ${archiveLabel}: truncated tar member payload`);
+    }
+    const payload = tarBytes.subarray(offset, offset + size);
+    offset += paddedSize;
+
+    const typeflag = header[156];
+    if (typeflag === 0x78) {
+      const paxPath = parsePaxExtendedHeader(payload, archiveLabel);
+      if (paxPath !== null) {
+        nextPaxPath = paxPath;
+      }
+      continue;
+    }
+    if (typeflag === 0x67) {
+      continue;
+    }
+    if (typeflag === 0x4c) {
+      nextGnuLongName = readNullTerminatedUtf8(payload);
+      continue;
+    }
+    if (typeflag === 0x4b) {
+      continue;
+    }
+
+    const paxPath = nextPaxPath;
+    const gnuLongName = nextGnuLongName;
+    nextPaxPath = null;
+    nextGnuLongName = null;
+
+    let effectiveName;
+    if (paxPath !== null) {
+      effectiveName = paxPath;
+    } else if (gnuLongName !== null) {
+      effectiveName = gnuLongName;
+    } else {
+      const rawName = readNullTerminatedUtf8(header.subarray(0, 100));
+      const ustarMagic = header.subarray(257, 263).toString("latin1");
+      if (ustarMagic.startsWith("ustar")) {
+        const rawPrefix = readNullTerminatedUtf8(header.subarray(345, 500));
+        effectiveName = rawPrefix.length > 0 ? `${rawPrefix}/${rawName}` : rawName;
+      } else {
+        effectiveName = rawName;
+      }
+    }
+
+    const normalizedName = effectiveName.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+    if (normalizedName.startsWith(`${memberName}/`)) {
+      throw new Error(
+        `Invalid tar.gz archive ${archiveLabel}: nested member path "${normalizedName}" conflicts with ${memberName}`,
+      );
+    }
+    if (normalizedName === memberName) {
+      if (typeflag !== 0x30 && typeflag !== 0x00) {
+        throw new Error(
+          `tar.gz archive ${archiveLabel} member ${memberName} is not a regular file (${describeTarEntryType(typeflag)})`,
+        );
+      }
+      if (size <= 0) {
+        throw new Error(`tar.gz archive ${archiveLabel} member ${memberName} is empty (0 bytes)`);
+      }
+      matchCount += 1;
+      if (matchCount > 1) {
+        throw new Error(`Duplicate member ${memberName} in ${archiveLabel}`);
+      }
+    }
+  }
+
+  if (!sawEof) {
+    throw new Error(`Invalid tar.gz archive ${archiveLabel}: missing tar EOF blocks`);
+  }
+  if (matchCount === 0) {
+    throw new Error(`Missing member ${memberName} in ${archiveLabel}`);
+  }
+}
+
 function stageAndVerifyArchives(tag, releaseDir, archiveStageDir) {
   // Stage every archive into the private temp dir and verify its SHA-256 before
   // extracting anything so bad inputs fail early and extraction never reopens
@@ -1223,30 +1513,80 @@ function stageAndVerifyArchives(tag, releaseDir, archiveStageDir) {
   return verified;
 }
 
-function buildScrubbedHostEnv() {
-  // Scrub parent secrets such as GH_TOKEN/NPM_TOKEN so executing the extracted
-  // release binary cannot read caller credentials.
-  const keys =
-    process.platform === "win32"
-      ? [...HOST_ENV_ALLOWLIST, ...HOST_WIN32_ENV_ALLOWLIST]
-      : HOST_ENV_ALLOWLIST;
+function buildAllowlistedEnv(
+  allowlist,
+  win32Allowlist,
+  sourceEnv = process.env,
+  platform = process.platform,
+) {
   const env = {};
+  const src = sourceEnv ?? {};
+  const keys = platform === "win32" ? [...allowlist, ...win32Allowlist] : allowlist;
+  if (platform !== "win32") {
+    for (const key of keys) {
+      if (Object.hasOwn(src, key) && src[key] !== undefined) {
+        env[key] = src[key];
+      }
+    }
+    return env;
+  }
+  const lowerToEntry = new Map();
+  for (const [key, value] of Object.entries(src)) {
+    if (value !== undefined) {
+      const lower = key.toLowerCase();
+      if (!lowerToEntry.has(lower)) {
+        lowerToEntry.set(lower, [key, value]);
+      }
+    }
+  }
   for (const key of keys) {
-    if (process.env[key] !== undefined) {
-      env[key] = process.env[key];
+    if (Object.hasOwn(src, key) && src[key] !== undefined) {
+      env[key] = src[key];
+      continue;
+    }
+    const matched = lowerToEntry.get(key.toLowerCase());
+    if (matched !== undefined) {
+      env[matched[0]] = matched[1];
     }
   }
   return env;
 }
 
-function buildNpmPackEnv() {
-  const packEnv = { ...process.env };
-  for (const key of Object.keys(packEnv)) {
-    if (NPM_PACK_SCRUBBED_ENV_KEYS.has(key.toLowerCase())) {
-      delete packEnv[key];
+function buildScrubbedHostEnv(sourceEnv = process.env, platform = process.platform) {
+  // Scrub parent secrets such as GH_TOKEN/NPM_TOKEN so executing the extracted
+  // release binary cannot read caller credentials.
+  return buildAllowlistedEnv(HOST_ENV_ALLOWLIST, HOST_WIN32_ENV_ALLOWLIST, sourceEnv, platform);
+}
+
+function buildScrubbedExtractorEnv(sourceEnv = process.env, platform = process.platform) {
+  return buildAllowlistedEnv(EXTRACTOR_ENV_ALLOWLIST, HOST_WIN32_ENV_ALLOWLIST, sourceEnv, platform);
+}
+
+function buildNpmPackEnv(
+  userNpmrc,
+  globalNpmrc,
+  sourceEnv = process.env,
+  platform = process.platform,
+) {
+  const src = sourceEnv ?? {};
+  const packEnv = buildAllowlistedEnv(NPM_PACK_ENV_ALLOWLIST, HOST_WIN32_ENV_ALLOWLIST, src, platform);
+  let cacheValue;
+  if (Object.hasOwn(src, "npm_config_cache") && typeof src.npm_config_cache === "string") {
+    cacheValue = src.npm_config_cache;
+  } else {
+    for (const [key, value] of Object.entries(src)) {
+      if (key.toLowerCase() === "npm_config_cache" && typeof value === "string") {
+        cacheValue = value;
+        break;
+      }
     }
   }
+  if (typeof cacheValue === "string" && cacheValue.trim().length > 0) {
+    packEnv.npm_config_cache = cacheValue;
+  }
   packEnv.npm_config_dry_run = "false";
+  packEnv.npm_config_userconfig = userNpmrc;
+  packEnv.npm_config_globalconfig = globalNpmrc;
   return packEnv;
 }
 
@@ -1303,6 +1643,8 @@ export function verifyHostBinaryVersion(executable, expectedVersion, options = {
   const timeoutMs = resolveHostVersionTimeoutMs(options?.timeoutMs);
   const resolvedExecutable = resolvePathArg(executable, "executable");
   const runExecFile = options?.execFile ?? execFileSync;
+  const platform = options?.platform ?? process.platform;
+  const sourceEnv = options?.env ?? process.env;
 
   let stdout;
   try {
@@ -1314,12 +1656,12 @@ export function verifyHostBinaryVersion(executable, expectedVersion, options = {
       killSignal: "SIGKILL",
       stdio: ["ignore", "pipe", "pipe"],
       cwd: dirname(resolvedExecutable),
-      env: buildScrubbedHostEnv(),
+      env: buildScrubbedHostEnv(sourceEnv, platform),
     });
   } catch (error) {
     if (error?.code === "EACCES" || error?.code === "EPERM") {
       const guidance =
-        process.platform === "win32"
+        platform === "win32"
           ? "execution may be blocked by Windows execute policy or permissions. Set ORNO_PACK_STAGE_DIR to an allowed staging directory."
           : "the staging directory may be mounted noexec or lack execute permission. Set ORNO_PACK_STAGE_DIR (or TMPDIR) to a directory on an executable filesystem.";
       throw new Error(
@@ -1428,6 +1770,7 @@ export function publishPackedTarballs(packDir, outputDir, expectedNames, fsOps =
     closeSync: close = closeSync,
     rmSync: rm = rmSync,
     lstatSync: lstat = lstatSync,
+    onSourceCleanupError,
   } = fsOps ?? {};
 
   const resolvedPack = resolvePathArg(packDir, "packDir");
@@ -1575,16 +1918,19 @@ export function publishPackedTarballs(packDir, outputDir, expectedNames, fsOps =
           // Fall back to backup restoration or removal if moving back to packDir fails.
         }
       }
+      let needRemovePlaced = placed && !destVacated;
       if (backupRecord) {
         try {
           rename(backupRecord.backupDest, destPath);
           backupRecord.restored = true;
+          needRemovePlaced = false;
         } catch (restoreError) {
           retainedBackups.push(
             `${destPath} -> backup retained at ${backupRecord.backupDest} (${restoreError.message})`,
           );
         }
-      } else if (placed && !destVacated) {
+      }
+      if (needRemovePlaced) {
         try {
           rm(destPath, { force: true });
         } catch (removeError) {
@@ -1639,8 +1985,16 @@ export function publishPackedTarballs(packDir, outputDir, expectedNames, fsOps =
     try {
       rm(entry.srcPath, { force: true });
     } catch (error) {
-      firstCleanupError ??= error;
-      failedCleanups.push(`${entry.srcPath} (${error?.message ?? String(error)})`);
+      const reason = error?.message ?? String(error);
+      if (typeof onSourceCleanupError === "function") {
+        onSourceCleanupError(
+          `Warning: failed to remove staged source tarball ${entry.srcPath} after publishing to ${resolvedOutput}: ${reason}`,
+          error,
+        );
+      } else {
+        firstCleanupError ??= error;
+        failedCleanups.push(`${entry.srcPath} (${reason})`);
+      }
     }
   }
   if (firstCleanupError !== undefined) {
@@ -1651,6 +2005,32 @@ export function publishPackedTarballs(packDir, outputDir, expectedNames, fsOps =
       ),
       firstCleanupError?.code ? { code: firstCleanupError.code } : {},
     );
+  }
+}
+
+function makeDirectoriesWritable(rootPath) {
+  let stat;
+  try {
+    stat = lstatSync(rootPath);
+  } catch {
+    return;
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    return;
+  }
+  try {
+    chmodSync(rootPath, 0o700);
+  } catch {
+    // Best-effort chmod before recursive temp cleanup retry.
+  }
+  let entries;
+  try {
+    entries = readdirSync(rootPath);
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    makeDirectoriesWritable(join(rootPath, entry));
   }
 }
 
@@ -1687,6 +2067,7 @@ export function packageBinaries({
 
   const resolvedStageRoot = resolveStageRoot(stageRoot);
   const temp = mkdtempSync(join(resolvedStageRoot, "orno-platform-pack-"));
+  let primaryError = null;
   try {
     // Re-apply explicit modes after directory creation so process umask cannot
     // weaken private staging isolation.
@@ -1710,6 +2091,8 @@ export function packageBinaries({
 
       if (windows) {
         verifyZipRegularMember(stagedArchive, binary, archiveName);
+      } else {
+        verifyTarGzRegularMember(stagedArchive, binary, archiveName);
       }
 
       const command = windows ? "unzip" : "tar";
@@ -1718,6 +2101,8 @@ export function packageBinaries({
         : ["-kxzf", stagedArchive, "-C", extractDir, "--", binary];
       try {
         execFileSync(command, args, {
+          cwd: extractDir,
+          env: buildScrubbedExtractorEnv(),
           stdio: ["ignore", "pipe", "pipe"],
           timeout: SUBPROCESS_TIMEOUT_MS,
           maxBuffer: SUBPROCESS_MAX_BUFFER_BYTES,
@@ -1783,7 +2168,13 @@ export function packageBinaries({
     const packDir = join(temp, "packed");
     mkdirSync(packDir, { mode: 0o700 });
     chmodSync(packDir, 0o700);
-    const packEnv = buildNpmPackEnv();
+    const userNpmrc = join(temp, "user.npmrc");
+    const globalNpmrc = join(temp, "global.npmrc");
+    writeFileSync(userNpmrc, "", { mode: 0o600 });
+    chmodSync(userNpmrc, 0o600);
+    writeFileSync(globalNpmrc, "", { mode: 0o600 });
+    chmodSync(globalNpmrc, 0o600);
+    const packEnv = buildNpmPackEnv(userNpmrc, globalNpmrc);
 
     for (const { stage } of stagedPackages) {
       try {
@@ -1825,9 +2216,29 @@ export function packageBinaries({
       }
     }
 
-    publishPackedTarballs(packDir, output, expectedTarballs);
+    publishPackedTarballs(packDir, output, expectedTarballs, {
+      onSourceCleanupError: (msg) => warn(msg),
+    });
+  } catch (error) {
+    primaryError = error;
+    throw error;
   } finally {
-    rmSync(temp, { recursive: true, force: true });
+    try {
+      rmSync(temp, { recursive: true, force: true });
+    } catch (cleanupError) {
+      if (cleanupError?.code === "EACCES" || cleanupError?.code === "EPERM") {
+        makeDirectoriesWritable(temp);
+        try {
+          rmSync(temp, { recursive: true, force: true });
+        } catch (retryError) {
+          if (primaryError === null) {
+            throw retryError;
+          }
+        }
+      } else if (primaryError === null) {
+        throw cleanupError;
+      }
+    }
   }
 }
 
