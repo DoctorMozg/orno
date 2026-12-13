@@ -103,7 +103,7 @@ impl ScriptEntry {
                     format!("invalid UTF-8: {e}"),
                 ))
             })?;
-            let (jail, main) = PipelineDir::of_file(file)?;
+            let (jail, main) = PipelineDir::from_verified_entry(file)?;
             Ok(Self {
                 jail,
                 main,
@@ -114,6 +114,43 @@ impl ScriptEntry {
         }
     }
 
+    /// Read and anchor an entry script, running `after_parent_inspect` after
+    /// capturing the expected parent directory identity and `before_root_open`
+    /// immediately before opening the jail root directory descriptor.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn read_with_acquisition_hooks(
+        file: &Path,
+        after_parent_inspect: impl FnOnce(),
+        before_root_open: impl FnOnce(),
+    ) -> Result<Self, ScriptError> {
+        ensure_script_extension(file)?;
+        let io_err = |source| ScriptError::Io {
+            path: file.display().to_string(),
+            source,
+        };
+        let (jail, main, bytes) = PipelineDir::acquire_entry_with_hooks(
+            file,
+            after_parent_inspect,
+            jail::read_bounded_regular_file_with_stat,
+            before_root_open,
+        )?;
+        let blake3 = blake3::hash(&bytes).to_hex().to_string();
+        let source = String::from_utf8(bytes).map_err(|e| {
+            io_err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid UTF-8: {e}"),
+            ))
+        })?;
+        Ok(Self {
+            jail,
+            main,
+            file: file.to_path_buf(),
+            source,
+            blake3,
+        })
+    }
+
     /// Read and anchor an entry script, running `before_root_open` immediately
     /// before opening the jail root directory descriptor.
     #[cfg(unix)]
@@ -122,30 +159,7 @@ impl ScriptEntry {
         file: &Path,
         before_root_open: impl FnOnce(),
     ) -> Result<Self, ScriptError> {
-        ensure_script_extension(file)?;
-        let io_err = |source| ScriptError::Io {
-            path: file.display().to_string(),
-            source,
-        };
-        let (bytes, entry_stat, entry_file) =
-            jail::read_bounded_regular_file_with_stat(file).map_err(io_err)?;
-        let blake3 = blake3::hash(&bytes).to_hex().to_string();
-        let source = String::from_utf8(bytes).map_err(|e| {
-            io_err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("invalid UTF-8: {e}"),
-            ))
-        })?;
-        let (jail, main) =
-            PipelineDir::pin_for_entry_with_hook(file, &entry_stat, before_root_open)?;
-        drop(entry_file);
-        Ok(Self {
-            jail,
-            main,
-            file: file.to_path_buf(),
-            source,
-            blake3,
-        })
+        Self::read_with_acquisition_hooks(file, || {}, before_root_open)
     }
 
     /// Lowercase hex BLAKE3 digest of the exact raw bytes read from disk.

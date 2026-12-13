@@ -53,7 +53,12 @@ where
     } else {
         let path = fifo_path.to_path_buf();
         let unblocker = std::thread::spawn(move || {
-            drop(std::fs::OpenOptions::new().write(true).open(&path));
+            drop(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path),
+            );
         });
         drop(rx.recv_timeout(std::time::Duration::from_millis(500)));
         drop(unblocker.join());
@@ -223,6 +228,39 @@ fn pre_root_open_distinct_directory_swap_is_rejected() {
     assert!(
         result.is_err(),
         "replacing root with distinct directory (different dev/ino) before root open must be rejected"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn parent_swap_between_parent_inspect_and_entry_open_is_rejected() {
+    let outer = TempDir::new().expect("outer");
+    let dir_a = outer.path().join("dir_a");
+    let dir_b = outer.path().join("dir_b");
+    let raw_parent = outer.path().join("raw_parent");
+    let js = b"import { file } from \"orno\";\n\
+               export function plan() { return { text: file(\"sentinel.txt\") }; }\n";
+    write_bytes(&dir_a, "pipeline.js", js);
+    write_bytes(&dir_a, "sentinel.txt", b"from-a");
+    std::fs::create_dir_all(&dir_b).expect("mkdir dir_b");
+    std::os::unix::fs::symlink(&dir_a, &raw_parent).expect("initial parent symlink");
+
+    let entry_path = raw_parent.join("pipeline.js");
+    let tmp_link = outer.path().join("swap_link");
+    let result = ScriptEntry::read_with_acquisition_hooks(
+        &entry_path,
+        || {
+            std::fs::hard_link(dir_a.join("pipeline.js"), dir_b.join("pipeline.js"))
+                .expect("hardlink pipeline.js to dir_b");
+            write_bytes(&dir_b, "sentinel.txt", b"FROM_B");
+            std::os::unix::fs::symlink(&dir_b, &tmp_link).expect("temp symlink to dir_b");
+            std::fs::rename(&tmp_link, &raw_parent).expect("atomically swap raw_parent");
+        },
+        || {},
+    );
+    assert!(
+        result.is_err(),
+        "swapping parent symlink between parent inspection and entry open must be rejected"
     );
 }
 

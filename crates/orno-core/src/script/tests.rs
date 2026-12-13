@@ -1063,6 +1063,41 @@ mod jail_isolation {
     }
 
     #[test]
+    fn post_resolve_leaf_symlink_swap_is_rejected_by_read_module_while_read_text_allows_alias() {
+        let dir = TempDir::new().expect("tempdir");
+        write(
+            dir.path(),
+            "pipeline.js",
+            "export function plan() { return {}; }",
+        );
+        write(dir.path(), "sub/helper.js", "export const v = \"module\";");
+        write(dir.path(), "sub/not_a_module.txt", "NON_MODULE_TEXT");
+        symlink("sub/not_a_module.txt", dir.path().join("alias.txt")).expect("alias symlink");
+
+        let (jail, main) = PipelineDir::of_file(&dir.path().join("pipeline.js")).expect("jail");
+        let from_dir = main.parent().expect("parent");
+        let resolved = jail
+            .resolve(from_dir, "./sub/helper.js")
+            .expect("resolve helper inside root");
+
+        let tmp_link = dir.path().join("sub/helper.tmp");
+        symlink("not_a_module.txt", &tmp_link).expect("create inside-root symlink");
+        std::fs::rename(&tmp_link, dir.path().join("sub/helper.js"))
+            .expect("replace helper with inside-root symlink");
+
+        let module_result = jail.read_module(&resolved);
+        assert!(
+            module_result.is_err(),
+            "read_module must not follow post-resolution symlink: {module_result:?}"
+        );
+        assert_eq!(
+            jail.read_text("alias.txt")
+                .expect("read_text must still follow inside-root symlink"),
+            "NON_MODULE_TEXT"
+        );
+    }
+
+    #[test]
     fn root_symlink_swap_after_of_file_stays_anchored_to_original_dir() {
         let outer = TempDir::new().expect("outer");
         let base = outer.path().canonicalize().expect("canon outer");
@@ -1294,7 +1329,12 @@ mod bounded_reads {
         } else {
             let path = fifo_path.to_path_buf();
             let unblocker = std::thread::spawn(move || {
-                drop(std::fs::OpenOptions::new().write(true).open(&path));
+                drop(
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&path),
+                );
             });
             drop(rx.recv_timeout(Duration::from_millis(500)));
             drop(unblocker.join());

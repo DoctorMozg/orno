@@ -23,7 +23,7 @@ pub(crate) struct Rejection {
     pub(crate) reason: String,
 }
 
-pub(crate) type RejectionSlot = Rc<RefCell<Option<Rejection>>>;
+pub(crate) type RejectionSlot = Rc<RefCell<Vec<Rejection>>>;
 
 pub(crate) struct JailResolver {
     pub(crate) jail: PipelineDir,
@@ -58,7 +58,10 @@ impl JailResolver {
         ) {
             return Err("only `.js` and `.mjs` modules can be imported".to_string());
         }
-        Ok(resolved.to_string_lossy().into_owned())
+        resolved
+            .to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "resolved module path is not valid UTF-8".to_string())
     }
 }
 
@@ -73,7 +76,7 @@ impl Resolver for JailResolver {
         let has_attributes = attributes.is_some_and(|attrs| attrs.keys().next().is_some());
         self.approve(base, name, has_attributes).map_err(|reason| {
             tracing::warn!(importer = base, specifier = name, %reason, "import rejected");
-            *self.rejected.borrow_mut() = Some(Rejection {
+            self.rejected.borrow_mut().push(Rejection {
                 importer: base.to_string(),
                 specifier: name.to_string(),
                 reason: reason.clone(),

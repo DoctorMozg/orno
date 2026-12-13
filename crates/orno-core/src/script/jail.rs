@@ -45,9 +45,7 @@ pub fn read_bounded_regular_file(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(unix)]
-pub(crate) fn read_bounded_regular_file_with_stat(
-    path: &Path,
-) -> io::Result<(Vec<u8>, Stat, std::fs::File)> {
+fn open_regular_with_stat(path: &Path) -> io::Result<(std::fs::File, Stat)> {
     let fd = rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -55,11 +53,27 @@ pub(crate) fn read_bounded_regular_file_with_stat(
     )
     .map_err(io::Error::from)?;
     let stat = rustix::fs::fstat(&fd).map_err(io::Error::from)?;
-    let file = std::fs::File::from(fd);
-    let bytes = read_bounded_regular_from_file(&file)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok((std::fs::File::from(fd), stat))
+}
+
+#[cfg(unix)]
+pub(crate) fn read_bounded_regular_file_with_stat(
+    path: &Path,
+) -> io::Result<(Vec<u8>, Stat, std::fs::File)> {
+    let (file, stat) = open_regular_with_stat(path)?;
+    let len = u64::try_from(stat.st_size)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative file size"))?;
+    let bytes = read_bounded_regular_from_verified_file(&file, len)?;
     Ok((bytes, stat, file))
 }
 
+#[cfg(not(unix))]
 fn read_bounded_regular_from_file(file: &std::fs::File) -> io::Result<Vec<u8>> {
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
@@ -68,16 +82,17 @@ fn read_bounded_regular_from_file(file: &std::fs::File) -> io::Result<Vec<u8>> {
             "not a regular file",
         ));
     }
-    if meta.len() > MAX_FILE_BYTES {
+    read_bounded_regular_from_verified_file(file, meta.len())
+}
+
+fn read_bounded_regular_from_verified_file(file: &std::fs::File, len: u64) -> io::Result<Vec<u8>> {
+    if len > MAX_FILE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "file is {} bytes, over the {MAX_FILE_BYTES}-byte limit",
-                meta.len()
-            ),
+            format!("file is {len} bytes, over the {MAX_FILE_BYTES}-byte limit"),
         ));
     }
-    let cap = usize::try_from(meta.len()).unwrap_or(0);
+    let cap = usize::try_from(len).unwrap_or(0);
     let mut buf = Vec::with_capacity(cap);
     let mut limited = file.take(MAX_FILE_BYTES + 1);
     limited.read_to_end(&mut buf)?;
@@ -90,23 +105,75 @@ fn read_bounded_regular_from_file(file: &std::fs::File) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+#[cfg(not(unix))]
 fn read_bounded_utf8_from_file(file: &std::fs::File, display: &str) -> Result<String, String> {
-    let bytes = read_bounded_regular_from_file(file).map_err(|e| {
-        if e.kind() == io::ErrorKind::InvalidInput {
-            format!("`{display}` is not a regular file")
-        } else if e.kind() == io::ErrorKind::InvalidData {
-            format!("`{display}` exceeds the {MAX_FILE_BYTES}-byte limit")
-        } else {
-            format!("cannot read `{display}`: {e}")
-        }
-    })?;
+    let bytes = read_bounded_regular_from_file(file).map_err(|e| map_read_err(&e, display))?;
     String::from_utf8(bytes).map_err(|e| format!("cannot read `{display}`: invalid UTF-8: {e}"))
+}
+
+#[cfg(unix)]
+fn read_bounded_utf8_from_verified_file(
+    file: &std::fs::File,
+    len: u64,
+    display: &str,
+) -> Result<String, String> {
+    let bytes = read_bounded_regular_from_verified_file(file, len)
+        .map_err(|e| map_read_err(&e, display))?;
+    String::from_utf8(bytes).map_err(|e| format!("cannot read `{display}`: invalid UTF-8: {e}"))
+}
+
+fn map_read_err(err: &io::Error, display: &str) -> String {
+    if err.kind() == io::ErrorKind::InvalidInput {
+        format!("`{display}` is not a regular file")
+    } else if err.kind() == io::ErrorKind::InvalidData {
+        format!("`{display}` exceeds the {MAX_FILE_BYTES}-byte limit")
+    } else {
+        format!("cannot read `{display}`: {err}")
+    }
 }
 
 #[cfg(unix)]
 enum Step {
     Parent,
     Normal(OsString),
+}
+
+#[cfg(unix)]
+fn extract_parent_and_name(file: &Path) -> io::Result<(&Path, &OsStr)> {
+    let entry_basename = file.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "script path has no file name")
+    })?;
+    let raw_parent = match file.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    Ok((raw_parent, entry_basename))
+}
+
+#[cfg(unix)]
+fn verify_parent_identity(raw_parent: &Path, expected_root: &Stat) -> io::Result<()> {
+    let parent_st = rustix::fs::stat(raw_parent).map_err(io::Error::from)?;
+    if FileType::from_raw_mode(parent_st.st_mode) != FileType::Directory
+        || (parent_st.st_dev, parent_st.st_ino) != (expected_root.st_dev, expected_root.st_ino)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pipeline directory identity changed before anchoring",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verified_regular_file(fd: OwnedFd, display: &str) -> Result<(std::fs::File, u64), String> {
+    let stat = rustix::fs::fstat(&fd)
+        .map_err(|err| format!("cannot read `{display}`: {}", io::Error::from(err)))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(format!("`{display}` is not a regular file"));
+    }
+    let len = u64::try_from(stat.st_size)
+        .map_err(|_| format!("cannot read `{display}`: negative file size"))?;
+    Ok((std::fs::File::from(fd), len))
 }
 
 #[cfg(unix)]
@@ -228,14 +295,13 @@ impl<'a> Traversal<'a> {
         resolved
     }
 
-    fn enqueue_relative(&mut self, path: &Path) -> Result<(), String> {
+    fn parse_relative_steps(&self, path: &Path) -> Result<Vec<Step>, String> {
+        let mut steps = Vec::new();
         for comp in path.components() {
             match comp {
                 Component::CurDir => {},
-                Component::ParentDir => self.remaining.push_back(Step::Parent),
-                Component::Normal(name) => {
-                    self.remaining.push_back(Step::Normal(name.to_os_string()));
-                },
+                Component::ParentDir => steps.push(Step::Parent),
+                Component::Normal(name) => steps.push(Step::Normal(name.to_os_string())),
                 Component::RootDir | Component::Prefix(_) => {
                     return Err(format!(
                         "`{}` resolves outside the pipeline directory",
@@ -243,6 +309,13 @@ impl<'a> Traversal<'a> {
                     ));
                 },
             }
+        }
+        Ok(steps)
+    }
+
+    fn enqueue_relative(&mut self, path: &Path) -> Result<(), String> {
+        for step in self.parse_relative_steps(path)? {
+            self.remaining.push_back(step);
         }
         Ok(())
     }
@@ -275,20 +348,7 @@ impl<'a> Traversal<'a> {
         } else {
             target.as_path()
         };
-        let mut steps = Vec::new();
-        for comp in rel_target.components() {
-            match comp {
-                Component::CurDir => {},
-                Component::ParentDir => steps.push(Step::Parent),
-                Component::Normal(name) => steps.push(Step::Normal(name.to_os_string())),
-                Component::RootDir | Component::Prefix(_) => {
-                    return Err(format!(
-                        "`{}` resolves outside the pipeline directory",
-                        self.display
-                    ));
-                },
-            }
-        }
+        let steps = self.parse_relative_steps(rel_target)?;
         for step in steps.into_iter().rev() {
             self.remaining.push_front(step);
         }
@@ -371,7 +431,49 @@ impl<'a> Traversal<'a> {
         Ok(self.current_path(None))
     }
 
-    fn open_regular(mut self, rel_path: &Path) -> Result<std::fs::File, String> {
+    /// Open an already-resolved module path under the root descriptor without
+    /// following symlinks on any directory or leaf component.
+    fn open_resolved_regular_no_symlinks(
+        mut self,
+        rel_path: &Path,
+    ) -> Result<(std::fs::File, u64), String> {
+        let steps = self.parse_relative_steps(rel_path)?;
+        let mut names = Vec::with_capacity(steps.len());
+        for step in steps {
+            match step {
+                Step::Parent => {
+                    return Err(format!(
+                        "`{}` resolves outside the pipeline directory",
+                        self.display
+                    ));
+                },
+                Step::Normal(name) => names.push(name),
+            }
+        }
+        let Some(leaf) = names.pop() else {
+            return Err(format!("`{}` is not a regular file", self.display));
+        };
+        for name in names {
+            let fd = rustix::fs::openat(
+                self.current_dir(),
+                &name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| format!("cannot read `{}`: {}", self.display, io::Error::from(err)))?;
+            self.dir_stack.push((name, fd));
+        }
+        let fd = rustix::fs::openat(
+            self.current_dir(),
+            &leaf,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| format!("cannot read `{}`: {}", self.display, io::Error::from(err)))?;
+        verified_regular_file(fd, self.display)
+    }
+
+    fn open_regular(mut self, rel_path: &Path) -> Result<(std::fs::File, u64), String> {
         self.enqueue_relative(rel_path)?;
         while let Some(step) = self.remaining.pop_front() {
             match step {
@@ -383,16 +485,7 @@ impl<'a> Traversal<'a> {
                     OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                     Mode::empty(),
                 ) {
-                    Ok(fd) => {
-                        let file = std::fs::File::from(fd);
-                        let meta = file
-                            .metadata()
-                            .map_err(|e| format!("cannot read `{}`: {e}", self.display))?;
-                        if !meta.file_type().is_file() {
-                            return Err(format!("`{}` is not a regular file", self.display));
-                        }
-                        return Ok(file);
-                    },
+                    Ok(fd) => return verified_regular_file(fd, self.display),
                     Err(err) if is_nofollow_symlink_errno(err) => {
                         let target = rustix::fs::readlinkat(self.current_dir(), &name, Vec::new())
                             .map_err(|e| {
@@ -430,29 +523,16 @@ impl PipelineDir {
     pub(crate) fn of_file(file: &Path) -> Result<(Self, PathBuf), ScriptError> {
         #[cfg(unix)]
         {
-            let io_err = |source| ScriptError::Io {
-                path: file.display().to_string(),
-                source,
-            };
-            let fd = rustix::fs::open(
+            let (jail, main, ()) = Self::acquire_entry_with_hooks(
                 file,
-                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(io::Error::from)
-            .map_err(io_err)?;
-            let entry_stat = rustix::fs::fstat(&fd)
-                .map_err(io::Error::from)
-                .map_err(io_err)?;
-            if FileType::from_raw_mode(entry_stat.st_mode) != FileType::RegularFile {
-                return Err(io_err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "not a regular file",
-                )));
-            }
-            let pinned = Self::pin_for_entry_with_hook(file, &entry_stat, || {})?;
-            drop(fd);
-            Ok(pinned)
+                || {},
+                |path| {
+                    let (entry_file, stat) = open_regular_with_stat(path)?;
+                    Ok(((), stat, entry_file))
+                },
+                || {},
+            )?;
+            Ok((jail, main))
         }
         #[cfg(not(unix))]
         {
@@ -467,48 +547,50 @@ impl PipelineDir {
                     "not a regular file",
                 )));
             }
-            let canonical = file.canonicalize().map_err(io_err)?;
-            let root = canonical
-                .parent()
-                .ok_or_else(|| {
-                    ScriptError::Engine(format!(
-                        "`{}` has no parent directory",
-                        canonical.display()
-                    ))
-                })?
-                .to_path_buf();
-            Ok((Self { root }, canonical))
+            Self::from_verified_entry(file)
         }
     }
 
-    /// Pin and verify the jail root directory descriptor against the expected
-    /// parent `(dev, ino)` and opened entry `(dev, ino)`.
-    #[cfg(unix)]
-    pub(crate) fn pin_for_entry_with_hook(
-        file: &Path,
-        expected_entry_stat: &Stat,
-        before_root_open: impl FnOnce(),
-    ) -> Result<(Self, PathBuf), ScriptError> {
+    /// Establish the jail from an entry path already verified as a regular file.
+    #[cfg(not(unix))]
+    pub(crate) fn from_verified_entry(file: &Path) -> Result<(Self, PathBuf), ScriptError> {
         let io_err = |source| ScriptError::Io {
             path: file.display().to_string(),
             source,
         };
-        let entry_basename = file.file_name().ok_or_else(|| {
-            io_err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "script path has no file name",
-            ))
-        })?;
-        let raw_parent = match file.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
+        let canonical = file.canonicalize().map_err(io_err)?;
+        let root = canonical
+            .parent()
+            .ok_or_else(|| {
+                ScriptError::Engine(format!("`{}` has no parent directory", canonical.display()))
+            })?
+            .to_path_buf();
+        Ok((Self { root }, canonical))
+    }
 
+    /// Inspect the entry parent directory first, run `open_entry` while keeping
+    /// the opened descriptor alive, re-verify the parent directory identity, and
+    /// open and verify the jail root directory descriptor.
+    #[cfg(unix)]
+    pub(crate) fn acquire_entry_with_hooks<T>(
+        file: &Path,
+        after_parent_inspect: impl FnOnce(),
+        open_entry: impl FnOnce(&Path) -> io::Result<(T, Stat, std::fs::File)>,
+        before_root_open: impl FnOnce(),
+    ) -> Result<(Self, PathBuf, T), ScriptError> {
+        let io_err = |source| ScriptError::Io {
+            path: file.display().to_string(),
+            source,
+        };
+        let (raw_parent, entry_basename) = extract_parent_and_name(file).map_err(io_err)?;
         let (root, expected_root) = inspect_expected_root(raw_parent).map_err(io_err)?;
+        after_parent_inspect();
+        let (entry_data, entry_stat, entry_file) = open_entry(file).map_err(io_err)?;
+        verify_parent_identity(raw_parent, &expected_root).map_err(io_err)?;
         before_root_open();
-        let root_fd =
-            open_verified_root(&root, entry_basename, &expected_root, expected_entry_stat)
-                .map_err(io_err)?;
+        let root_fd = open_verified_root(&root, entry_basename, &expected_root, &entry_stat)
+            .map_err(io_err)?;
+        drop(entry_file);
         let main = root.join(entry_basename);
         Ok((
             Self {
@@ -516,6 +598,7 @@ impl PipelineDir {
                 root_fd: Arc::new(root_fd),
             },
             main,
+            entry_data,
         ))
     }
 
@@ -551,8 +634,9 @@ impl PipelineDir {
             let Ok(rel) = canonical.strip_prefix(&self.root) else {
                 return Err(format!("`{display}` is outside the pipeline directory"));
             };
-            let file = Traversal::new(self, &display).open_regular(rel)?;
-            read_bounded_utf8_from_file(&file, &display)
+            let (file, len) =
+                Traversal::new(self, &display).open_resolved_regular_no_symlinks(rel)?;
+            read_bounded_utf8_from_verified_file(&file, len, &display)
         }
         #[cfg(not(unix))]
         {
@@ -573,8 +657,8 @@ impl PipelineDir {
         }
         #[cfg(unix)]
         {
-            let file = Traversal::new(self, rel).open_regular(Path::new(rel))?;
-            read_bounded_utf8_from_file(&file, rel)
+            let (file, len) = Traversal::new(self, rel).open_regular(Path::new(rel))?;
+            read_bounded_utf8_from_verified_file(&file, len, rel)
         }
         #[cfg(not(unix))]
         {
