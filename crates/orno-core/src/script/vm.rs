@@ -2,12 +2,13 @@
 //! and serves requests until the owning `ScriptVm` is dropped.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rquickjs::{
     CaughtError, Context, Ctx, Exception, Function, JobError, Module, Object, Runtime, Value,
@@ -70,19 +71,12 @@ impl Guards {
                 message,
             }) => {
                 let mut rejected = self.rejected.borrow_mut();
-                let matched = rejected
-                    .iter()
-                    .rev()
-                    .find(|rej| {
-                        rej.importer == *base
-                            && rej.specifier == *name
-                            && message.as_ref().is_none_or(|msg| msg.contains(&rej.reason))
-                    })
-                    .cloned();
-                if matched.is_some() {
-                    rejected.clear();
-                }
-                matched
+                let idx = rejected.iter().rposition(|rej| {
+                    rej.importer == *base
+                        && rej.specifier == *name
+                        && message.as_ref().is_none_or(|msg| msg == &rej.reason)
+                });
+                idx.and_then(|i| rejected.remove(i))
             },
             CaughtError::Exception(ex) => {
                 let message = ex.message().unwrap_or_default();
@@ -93,16 +87,17 @@ impl Guards {
     }
 
     fn take_matching_rejection_for_message(&self, message: &str) -> Option<Rejection> {
+        let trimmed = message.trim();
         let mut rejected = self.rejected.borrow_mut();
-        let matched = rejected
-            .iter()
-            .rev()
-            .find(|rej| message.contains(&rej.specifier) && message.contains(&rej.reason))
-            .cloned();
-        if matched.is_some() {
-            rejected.clear();
-        }
-        matched
+        let idx = rejected.iter().rposition(|rej| {
+            let core_msg = format!(
+                "Error resolving module '{}' from '{}': {}",
+                rej.specifier, rej.importer, rej.reason
+            );
+            let stripped = trimmed.strip_prefix("ReferenceError: ").unwrap_or(trimmed);
+            stripped == core_msg
+        });
+        idx.and_then(|i| rejected.remove(i))
     }
 
     fn classify(&self, error: CaughtError<'_>, phase: Phase) -> ScriptError {
@@ -189,7 +184,7 @@ pub(crate) fn run(
     let handler_watchdog = Rc::clone(&watchdog);
     runtime.set_interrupt_handler(Some(Box::new(move || handler_watchdog.should_interrupt())));
 
-    let rejected: RejectionSlot = Rc::new(RefCell::new(Vec::new()));
+    let rejected: RejectionSlot = Rc::new(RefCell::new(VecDeque::new()));
     runtime.set_loader(
         JailResolver {
             jail: boot.jail.clone(),
@@ -343,11 +338,23 @@ fn bootstrap_orno<'js>(
     guards.rejected.borrow_mut().clear();
     guards.watchdog.arm(deadline);
     let orno_namespace = evaluate_module(ctx, ORNO_SPECIFIER, ORNO_SOURCE.to_string());
+    let orno_result = orno_namespace.map_err(classify);
+    let cancelled = guards.watchdog.cancelled();
+    let expired = guards.watchdog.expired();
     guards.watchdog.disarm();
     if let Err(e) = ctx.globals().remove("__orno_host") {
         tracing::debug!(error = %e, "host handoff global already gone");
     }
-    orno_namespace.map_err(classify)?;
+    orno_result?;
+    if cancelled {
+        return Err(ScriptError::Cancelled);
+    }
+    if expired {
+        return Err(ScriptError::Timeout {
+            phase: "module load",
+            limit: deadline,
+        });
+    }
     Ok(())
 }
 
@@ -384,14 +391,77 @@ fn bootstrap_prelude<'js>(
     Ok((prelude, fence))
 }
 
+fn check_load_guards(guards: &Guards) -> Result<(), ScriptError> {
+    if guards.watchdog.cancelled() {
+        return Err(ScriptError::Cancelled);
+    }
+    if guards.watchdog.expired() {
+        return Err(ScriptError::Timeout {
+            phase: "module load",
+            limit: guards.limits.load_deadline,
+        });
+    }
+    Ok(())
+}
+
+fn evaluate_and_extract_exports<'js>(
+    ctx: &Ctx<'js>,
+    name: &str,
+    source: String,
+    guards: &Guards,
+) -> Result<(Object<'js>, Function<'js>, Declared), ScriptError> {
+    let classify =
+        |e: rquickjs::Error| guards.classify(CaughtError::from_error(ctx, e), Phase::Load);
+    let namespace = evaluate_module(ctx, name, source).map_err(classify)?;
+    if let Err(job) = ctx.drain_jobs() {
+        return Err(classify_job(ctx, guards, &job, Phase::Load));
+    }
+    check_load_guards(guards)?;
+
+    let plan_res = namespace_function(&namespace, "plan").map_err(classify)?;
+    check_load_guards(guards)?;
+    let plan = plan_res?;
+
+    let env_res = declared_names(&namespace, "env").map_err(classify)?;
+    check_load_guards(guards)?;
+    let env = env_res?;
+
+    let secrets_res = declared_names(&namespace, "secrets").map_err(classify)?;
+    check_load_guards(guards)?;
+    let secrets = secrets_res?;
+
+    let exports_run = namespace_function(&namespace, "run")
+        .map_err(classify)?
+        .is_ok();
+    check_load_guards(guards)?;
+
+    let declared = Declared {
+        env,
+        secrets,
+        exports_run,
+    };
+    for name in &declared.env {
+        if declared.secrets.contains(name) {
+            return Err(ScriptError::InvalidExport {
+                name: "secrets",
+                reason: format!(
+                    "`{name}` is also in `env`; keep it in `secrets` so it stays redacted"
+                ),
+            });
+        }
+    }
+    Ok((namespace, plan, declared))
+}
+
 fn load<'js>(
     ctx: &Ctx<'js>,
     boot: Boot,
     guards: &Guards,
     host_state: &Rc<HostState>,
 ) -> Result<Loaded<'js>, ScriptError> {
-    let classify =
-        |e: rquickjs::Error| guards.classify(CaughtError::from_error(ctx, e), Phase::Load);
+    if guards.watchdog.cancelled() {
+        return Err(ScriptError::Cancelled);
+    }
     let (prelude, fence) = bootstrap_prelude(ctx, guards, host_state)?;
 
     // Pre-evaluate built-in `orno` with its own capability-scoped host before
@@ -411,36 +481,9 @@ fn load<'js>(
         .to_owned();
     guards.rejected.borrow_mut().clear();
     guards.watchdog.arm(boot.limits.load_deadline);
-    let namespace = evaluate_module(ctx, &name, boot.source);
-    let job_err = if namespace.is_ok() {
-        ctx.drain_jobs().err()
-    } else {
-        None
-    };
+    let load_result = evaluate_and_extract_exports(ctx, &name, boot.source, guards);
     guards.watchdog.disarm();
-    let namespace = namespace.map_err(classify)?;
-    if let Some(job) = job_err {
-        return Err(classify_job(ctx, guards, &job, Phase::Load));
-    }
-
-    let plan = namespace_function(&namespace, "plan").map_err(classify)??;
-    let declared = Declared {
-        env: declared_names(&namespace, "env").map_err(classify)??,
-        secrets: declared_names(&namespace, "secrets").map_err(classify)??,
-        exports_run: namespace_function(&namespace, "run")
-            .map_err(classify)?
-            .is_ok(),
-    };
-    for name in &declared.env {
-        if declared.secrets.contains(name) {
-            return Err(ScriptError::InvalidExport {
-                name: "secrets",
-                reason: format!(
-                    "`{name}` is also in `env`; keep it in `secrets` so it stays redacted"
-                ),
-            });
-        }
-    }
+    let (namespace, plan, declared) = load_result?;
     *host_state.declared_secrets.borrow_mut() = Some(declared.secrets.clone());
     guards.rejected.borrow_mut().clear();
 
@@ -515,14 +558,28 @@ fn run_plan<'js>(
     guards: &Guards,
     env: &std::collections::BTreeMap<String, String>,
 ) -> Result<Json, ScriptError> {
+    if guards.watchdog.cancelled() {
+        return Err(ScriptError::Cancelled);
+    }
     guards.rejected.borrow_mut().clear();
     guards.watchdog.arm(guards.limits.plan_deadline);
     let outcome = call_plan(ctx, loaded, env);
-    guards.watchdog.disarm();
     let result = match outcome {
-        Ok(result) => result,
+        Ok(inner) => {
+            if guards.watchdog.cancelled() {
+                Err(ScriptError::Cancelled)
+            } else if guards.watchdog.expired() {
+                Err(ScriptError::Timeout {
+                    phase: "plan()",
+                    limit: guards.limits.plan_deadline,
+                })
+            } else {
+                inner
+            }
+        },
         Err(e) => Err(guards.classify(CaughtError::from_error(ctx, e), Phase::Plan)),
     };
+    guards.watchdog.disarm();
     drain_leftover_jobs(ctx, loaded, guards);
     guards.rejected.borrow_mut().clear();
     result
@@ -579,6 +636,7 @@ impl RunEnd {
 }
 
 const MAX_DRAIN_JOB_ERRORS: usize = 1024;
+const DRAIN_DEADLINE: Duration = Duration::from_millis(250);
 
 struct DrainGuard<'a> {
     host_state: &'a HostState,
@@ -588,7 +646,6 @@ struct DrainGuard<'a> {
 impl<'a> DrainGuard<'a> {
     fn enter(host_state: &'a HostState, watchdog: &'a Watchdog) -> Self {
         host_state.draining.set(true);
-        watchdog.arm_drain_abort();
         Self {
             host_state,
             watchdog,
@@ -613,6 +670,8 @@ fn drain_leftover_jobs(ctx: &Ctx<'_>, loaded: &Loaded<'_>, guards: &Guards) {
     if loaded.prelude.retire_run.call::<_, ()>(()).is_err() {
         ctx.catch();
     }
+    guards.watchdog.arm_drain_abort();
+    let drain_deadline = Instant::now().checked_add(DRAIN_DEADLINE);
     let mut drained = false;
     for _ in 0..MAX_DRAIN_JOB_ERRORS {
         match ctx.drain_jobs() {
@@ -620,7 +679,11 @@ fn drain_leftover_jobs(ctx: &Ctx<'_>, loaded: &Loaded<'_>, guards: &Guards) {
                 drained = true;
                 break;
             },
-            Err(_job) => {},
+            Err(_job) => {
+                if drain_deadline.is_some_and(|d| Instant::now() >= d) {
+                    break;
+                }
+            },
         }
     }
     drop(drain_guard);
@@ -682,7 +745,7 @@ fn drive_run<'js>(
         if guards.watchdog.cancelled() {
             return RunEnd::done(Err(ScriptError::Cancelled));
         }
-        if guards.watchdog.expired() {
+        if guards.watchdog.timed_out() {
             return RunEnd::done(Err(ScriptError::Timeout {
                 phase: "run()",
                 limit: params.timeout,
@@ -690,8 +753,14 @@ fn drive_run<'js>(
         }
         match read_outcome(loaded, guards) {
             Ok(Some(end)) => return end,
-            Ok(None) => guards.rejected.borrow_mut().clear(),
+            Ok(None) => {},
             Err(e) => return RunEnd::done(Err(caught(e))),
+        }
+        if guards.watchdog.expired() {
+            return RunEnd::done(Err(ScriptError::Timeout {
+                phase: "run()",
+                limit: params.timeout,
+            }));
         }
 
         let request = match recv_run_request(guards, inbox, params.timeout) {

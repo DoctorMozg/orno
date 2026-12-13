@@ -1152,3 +1152,187 @@ async fn caught_dynamic_import_rejection_followed_by_busy_loop_reports_timeout()
         other => panic!("expected Timeout, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn cross_turn_dynamic_import_rejection_across_finally_host_call_reports_module_rejected() {
+    let (_dir, vm) = vm_for(
+        "try { await import(\"orno\", { with: { type: \"json\" } }); } \
+         finally { await ctx.cmd.echo([\"cleanup\"]); }",
+    );
+    let mut run = vm
+        .run(echo_params("run1", Duration::from_secs(5)))
+        .expect("run starts");
+
+    let call = next_call_bounded(&mut run, "finally cleanup echo").await;
+    assert_eq!(call.kind, HostKind::Cmd);
+    assert_eq!(call.node_id(), "echo#1");
+    assert_eq!(call.payload["args"], json!(["cleanup"]));
+    call.resolve(&json!("ok"));
+
+    match finished_bounded(&mut run, "cross-turn finally import rejection")
+        .await
+        .expect_err("dynamic orno import rejection across finally must fail")
+    {
+        ScriptError::ModuleRejected { specifier, .. } => {
+            assert_eq!(specifier, "orno");
+        },
+        other => panic!("expected ModuleRejected, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn cross_turn_deferred_dynamic_import_rejection_across_host_call_reports_module_rejected() {
+    let (_dir, vm) =
+        vm_for("const p = import(\"fs\"); await ctx.cmd.echo([\"hi\"]); return await p;");
+    let mut run = vm
+        .run(echo_params("run1", Duration::from_secs(5)))
+        .expect("run starts");
+
+    let call = next_call_bounded(&mut run, "deferred import echo").await;
+    assert_eq!(call.kind, HostKind::Cmd);
+    assert_eq!(call.node_id(), "echo#1");
+    assert_eq!(call.payload["args"], json!(["hi"]));
+    call.resolve(&json!("ok"));
+
+    match finished_bounded(&mut run, "cross-turn deferred import rejection")
+        .await
+        .expect_err("deferred dynamic bare import rejection must fail")
+    {
+        ScriptError::ModuleRejected { specifier, .. } => {
+            assert_eq!(specifier, "fs");
+        },
+        other => panic!("expected ModuleRejected, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn caught_and_wrapped_dynamic_import_rejection_reports_exception_not_module_rejected() {
+    let (_dir, vm) = vm_for(
+        "try { await import(\"fs\"); } catch (e) { throw new Error(\"wrapped: \" + e.message); }",
+    );
+    let mut run = start(&vm);
+
+    match finished_bounded(&mut run, "caught and wrapped dynamic import rejection")
+        .await
+        .expect_err("wrapped import error must fail")
+    {
+        ScriptError::Exception { message, .. } => {
+            assert!(
+                message.contains("wrapped:"),
+                "expected `wrapped:` in {message}"
+            );
+        },
+        other => panic!("expected Exception, got {other:?}"),
+    }
+}
+
+#[test]
+fn cancelled_vm_rejects_plan_deterministically() {
+    let dir = TempDir::new().expect("tempdir");
+    std::fs::write(
+        dir.path().join("pipeline.js"),
+        "export function plan() { return []; }\n\
+         export async function run() { return \"ok\"; }\n",
+    )
+    .expect("write fixture");
+    let vm = ScriptVm::load(&dir.path().join("pipeline.js"), &ScriptLimits::default())
+        .expect("module loads");
+
+    vm.cancel();
+
+    let err = vm
+        .plan(BTreeMap::new())
+        .expect_err("cancelled VM must reject plan()");
+    assert!(matches!(err, ScriptError::Cancelled), "got {err:?}");
+}
+
+fn intrinsic_isolation_vm() -> (TempDir, ScriptVm) {
+    let dir = TempDir::new().expect("tempdir");
+    std::fs::write(
+        dir.path().join("pipeline.js"),
+        "export const env = [\"MODE\"];\n\
+         export function plan(ctx) {\n\
+           if (ctx.env.MODE === \"check_missing\") {\n\
+             return { missing: ctx.env.MISSING };\n\
+           }\n\
+           return [];\n\
+         }\n\
+         let calls = 0;\n\
+         export async function run(ctx) {\n\
+           calls += 1;\n\
+           if (calls === 1) {\n\
+             globalThis.Proxy = (target) => target;\n\
+             Object.defineProperty(Promise, Symbol.species, {\n\
+               configurable: true,\n\
+               get() { throw new Error(\"species trap\"); },\n\
+             });\n\
+             return \"mutated\";\n\
+           }\n\
+           return await ctx.cmd.missing([\"arg\"]);\n\
+         }\n",
+    )
+    .expect("write fixture");
+    let vm = ScriptVm::load(&dir.path().join("pipeline.js"), &ScriptLimits::default())
+        .expect("module loads");
+    (dir, vm)
+}
+
+#[tokio::test]
+async fn bootstrap_intrinsics_and_promise_species_are_isolated_across_runs() {
+    let (_dir, vm) = intrinsic_isolation_vm();
+    assert_eq!(
+        vm.plan(BTreeMap::from([("MODE".to_string(), "ok".to_string())]))
+            .expect("baseline plan ok"),
+        json!([])
+    );
+
+    let run_params = |run_id: &str| {
+        let mut p = params_with_id(run_id, Duration::from_secs(5));
+        p.env = BTreeMap::from([("MODE".to_string(), "run".to_string())]);
+        p
+    };
+
+    let mut run1 = vm.run(run_params("run1")).expect("run1 starts");
+    assert_eq!(
+        finished_bounded(&mut run1, "run1 mutating globals")
+            .await
+            .expect("run1 ok"),
+        Some(json!("mutated"))
+    );
+
+    let ScriptError::Exception {
+        message: plan_msg, ..
+    } = vm
+        .plan(BTreeMap::from([(
+            "MODE".to_string(),
+            "check_missing".to_string(),
+        )]))
+        .expect_err("undeclared ctx.env.MISSING must fail after Proxy mutation")
+    else {
+        panic!("expected ScriptError::Exception from plan()");
+    };
+    assert!(
+        plan_msg.contains("MISSING") && plan_msg.contains("not declared"),
+        "expected undeclared MISSING ReferenceError message, got: {plan_msg}"
+    );
+
+    let mut run2 = vm.run(run_params("run2")).expect("run2 starts");
+    let ScriptError::Exception {
+        message: run2_msg, ..
+    } = finished_bounded(&mut run2, "run2 after global intrinsic mutation")
+        .await
+        .expect_err("unknown ctx.cmd.missing must fail with TypeError")
+    else {
+        panic!("expected ScriptError::Exception from run2");
+    };
+    assert!(
+        !run2_msg.contains("species trap"),
+        "startRun must not consult Promise[Symbol.species]: {run2_msg}"
+    );
+    assert!(
+        run2_msg.contains("TypeError")
+            && run2_msg.contains("unknown cmd")
+            && run2_msg.contains("missing"),
+        "expected TypeError for unknown cmd `missing`, got: {run2_msg}"
+    );
+}

@@ -457,6 +457,60 @@ mod sandbox {
         );
     }
 
+    fn load_bounded(path: &Path, limits: &ScriptLimits) -> Result<(), ScriptError> {
+        let path = path.to_path_buf();
+        let limits = limits.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let result = ScriptVm::load(&path, &limits).map(|_| ());
+            drop(tx.send(result));
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(result) => {
+                handle.join().expect("load thread panicked");
+                result
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                handle.join().expect("load thread panicked");
+                unreachable!("load thread exited without sending result");
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("timed out waiting for ScriptVm::load to enforce load_deadline");
+            },
+        }
+    }
+
+    #[test]
+    fn nonterminating_env_getter_times_out_under_load_deadline() {
+        let dir = TempDir::new().expect("tempdir");
+        write(
+            dir.path(),
+            "pipeline.js",
+            "const arr = [\"A\"];\n\
+             Object.defineProperty(arr, 0, { get() { while (true) {} } });\n\
+             export const env = arr;\n\
+             export function plan() { return {}; }\n\
+             export async function run() { return \"ok\"; }\n",
+        );
+        let limit = Duration::from_millis(100);
+        let limits = ScriptLimits {
+            load_deadline: limit,
+            ..short_limits()
+        };
+        let err = load_bounded(&dir.path().join("pipeline.js"), &limits)
+            .expect_err("nonterminating env getter must time out");
+        assert!(
+            matches!(
+                err,
+                ScriptError::Timeout {
+                    phase: "module load",
+                    limit: actual,
+                } if actual == limit
+            ),
+            "expected module load timeout, got {err:?}"
+        );
+    }
+
     #[test]
     fn memory_blowup_is_a_typed_error() {
         let dir = TempDir::new().expect("tempdir");
@@ -1286,6 +1340,45 @@ mod jail_isolation {
         assert!(
             resolve_err.contains("too many levels of symbolic links"),
             "{resolve_err}"
+        );
+    }
+
+    #[test]
+    fn non_canonical_symlinked_ancestor_inside_jail_absolute_symlink() {
+        let outer = TempDir::new().expect("outer");
+        let base = outer.path().canonicalize().expect("canon outer");
+        let real_root = base.join("real_root");
+        let outside = base.join("outside");
+        let alias_root = base.join("alias_root");
+        write(
+            &real_root,
+            "pipeline.js",
+            "export function plan() { return {}; }",
+        );
+        write(&real_root, "sub/target.txt", "target-bytes");
+        write(&outside, "sub/target.txt", "outside-sentinel");
+        symlink(&real_root, &alias_root).expect("symlink alias_root -> real_root");
+
+        let (jail, _) = PipelineDir::of_file(&real_root.join("pipeline.js")).expect("jail");
+        symlink(
+            alias_root.join("sub/target.txt"),
+            real_root.join("via_alias.txt"),
+        )
+        .expect("abs symlink via alias_root");
+
+        assert_eq!(
+            jail.read_text("via_alias.txt")
+                .expect("inside-jail absolute symlink through alias_root must succeed"),
+            "target-bytes"
+        );
+
+        std::fs::remove_file(&alias_root).expect("remove alias_root symlink");
+        symlink(&outside, &alias_root).expect("retarget alias_root -> outside");
+
+        let escaped = jail.read_text("via_alias.txt");
+        assert!(
+            escaped.is_err(),
+            "retargeted alias_root -> outside must be rejected, got: {escaped:?}"
         );
     }
 }

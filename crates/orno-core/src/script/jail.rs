@@ -45,6 +45,15 @@ pub fn read_bounded_regular_file(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(unix)]
+fn clear_nonblock(fd: &OwnedFd) -> rustix::io::Result<()> {
+    let flags = rustix::fs::fcntl_getfl(fd)?;
+    if flags.contains(OFlags::NONBLOCK) {
+        rustix::fs::fcntl_setfl(fd, flags.difference(OFlags::NONBLOCK))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn open_regular_with_stat(path: &Path) -> io::Result<(std::fs::File, Stat)> {
     let fd = rustix::fs::open(
         path,
@@ -59,6 +68,7 @@ fn open_regular_with_stat(path: &Path) -> io::Result<(std::fs::File, Stat)> {
             "not a regular file",
         ));
     }
+    clear_nonblock(&fd).map_err(io::Error::from)?;
     Ok((std::fs::File::from(fd), stat))
 }
 
@@ -171,6 +181,8 @@ fn verified_regular_file(fd: OwnedFd, display: &str) -> Result<(std::fs::File, u
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         return Err(format!("`{display}` is not a regular file"));
     }
+    clear_nonblock(&fd)
+        .map_err(|err| format!("cannot read `{display}`: {}", io::Error::from(err)))?;
     let len = u64::try_from(stat.st_size)
         .map_err(|_| format!("cannot read `{display}`: negative file size"))?;
     Ok((std::fs::File::from(fd), len))
@@ -258,6 +270,15 @@ fn is_nofollow_symlink_errno(err: Errno) -> bool {
 }
 
 #[cfg(unix)]
+fn matches_root_dir(path: &Path, root_st: &Stat) -> bool {
+    let Ok(st) = rustix::fs::stat(path) else {
+        return false;
+    };
+    FileType::from_raw_mode(st.st_mode) == FileType::Directory
+        && (st.st_dev, st.st_ino) == (root_st.st_dev, root_st.st_ino)
+}
+
+#[cfg(unix)]
 struct Traversal<'a> {
     jail: &'a PipelineDir,
     display: &'a str,
@@ -330,6 +351,36 @@ impl<'a> Traversal<'a> {
         Ok(())
     }
 
+    fn strip_absolute_jail_prefix<'p>(&self, target: &'p Path) -> Result<&'p Path, String> {
+        let root_st = rustix::fs::fstat(&self.jail.root_fd).map_err(|err| {
+            format!(
+                "cannot resolve `{}`: {}",
+                self.display,
+                io::Error::from(err)
+            )
+        })?;
+        if matches_root_dir(&self.jail.root, &root_st)
+            && let Ok(stripped) = target.strip_prefix(&self.jail.root)
+        {
+            return Ok(stripped);
+        }
+        let ancestors: Vec<&Path> = target.ancestors().collect();
+        for prefix in ancestors.into_iter().rev() {
+            if prefix == Path::new("/") && self.jail.root != Path::new("/") {
+                continue;
+            }
+            if matches_root_dir(prefix, &root_st)
+                && let Ok(stripped) = target.strip_prefix(prefix)
+            {
+                return Ok(stripped);
+            }
+        }
+        Err(format!(
+            "`{}` resolves outside the pipeline directory",
+            self.display
+        ))
+    }
+
     fn follow_symlink(&mut self, target_cstr: CString) -> Result<(), String> {
         self.hops += 1;
         if self.hops > MAX_SYMLINK_HOPS {
@@ -340,9 +391,7 @@ impl<'a> Traversal<'a> {
         }
         let target = PathBuf::from(OsString::from_vec(target_cstr.into_bytes()));
         let rel_target = if target.is_absolute() {
-            let stripped = target.strip_prefix(&self.jail.root).map_err(|_| {
-                format!("`{}` resolves outside the pipeline directory", self.display)
-            })?;
+            let stripped = self.strip_absolute_jail_prefix(&target)?;
             self.dir_stack.clear();
             stripped
         } else {
@@ -519,7 +568,7 @@ pub(crate) struct PipelineDir {
 
 impl PipelineDir {
     /// The jail of `file` plus the file's own canonical path.
-    #[cfg(any(test, not(unix)))]
+    #[cfg(test)]
     pub(crate) fn of_file(file: &Path) -> Result<(Self, PathBuf), ScriptError> {
         #[cfg(unix)]
         {

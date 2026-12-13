@@ -2,6 +2,7 @@
 //! pipeline directory, nothing else.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -23,7 +24,9 @@ pub(crate) struct Rejection {
     pub(crate) reason: String,
 }
 
-pub(crate) type RejectionSlot = Rc<RefCell<Vec<Rejection>>>;
+const MAX_TRACKED_REJECTIONS: usize = 16;
+
+pub(crate) type RejectionSlot = Rc<RefCell<VecDeque<Rejection>>>;
 
 pub(crate) struct JailResolver {
     pub(crate) jail: PipelineDir,
@@ -76,7 +79,11 @@ impl Resolver for JailResolver {
         let has_attributes = attributes.is_some_and(|attrs| attrs.keys().next().is_some());
         self.approve(base, name, has_attributes).map_err(|reason| {
             tracing::warn!(importer = base, specifier = name, %reason, "import rejected");
-            self.rejected.borrow_mut().push(Rejection {
+            let mut rejected = self.rejected.borrow_mut();
+            if rejected.len() >= MAX_TRACKED_REJECTIONS {
+                rejected.pop_front();
+            }
+            rejected.push_back(Rejection {
                 importer: base.to_string(),
                 specifier: name.to_string(),
                 reason: reason.clone(),

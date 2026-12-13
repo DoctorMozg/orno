@@ -30,7 +30,7 @@ impl Watchdog {
     pub(crate) fn arm(&self, limit: Duration) {
         self.timed_out.set(false);
         self.drain_abort.set(false);
-        self.deadline.set(Some(Instant::now() + limit));
+        self.deadline.set(Instant::now().checked_add(limit));
         *self.run_cancel.borrow_mut() = None;
     }
 
@@ -39,7 +39,7 @@ impl Watchdog {
     pub(crate) fn arm_run(&self, limit: Duration, run_cancel: Arc<AtomicBool>) {
         self.timed_out.set(false);
         self.drain_abort.set(false);
-        self.deadline.set(Some(Instant::now() + limit));
+        self.deadline.set(Instant::now().checked_add(limit));
         *self.run_cancel.borrow_mut() = Some(run_cancel);
     }
 
