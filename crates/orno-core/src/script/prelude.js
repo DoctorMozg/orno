@@ -2,7 +2,7 @@
 // timers, fs or process, so this pins the sources of nondeterminism, wires
 // console to the host log, and builds the ctx the pipeline's plan() and run()
 // receive.
-(host, cfg, isProxy, promiseState) => {
+(host, cfg, isProxy, isPromise, promiseState) => {
   const stringify = JSON.stringify;
   const parseJson = JSON.parse;
   const apply = Reflect.apply;
@@ -188,6 +188,10 @@
       const record = records[i];
       host.log(record[0], record[1]);
     }
+  };
+  const deferredConsole = (replace) => {
+    if (replace) pendingConsole = setPrototypeOf([], null);
+    return pendingConsole;
   };
   globalThis.console = objectFreeze({
     log: logger("log"),
@@ -571,13 +575,6 @@
     return false;
   };
 
-  // Inspect internal slots directly when Promise.prototype was tampered or when
-  // a plain Promise has no custom .then; otherwise assimilate via Promise
-  // resolution so subclass or own .then transformations still execute.
-  const canInspectPromiseDirectly = (value) =>
-    isPromiseProtoTampered() ||
-    (getPrototypeOf(value) === BuiltinPromisePrototype && !hasOwn(value, "then"));
-
   const applyPromiseResult = (ps, token) => {
     if (token !== activeRun) return;
     if (ps.state === 1) outcome = finish(ps.value);
@@ -593,24 +590,22 @@
       await undefined;
       try {
         let pendingResult = runFn(ctx);
-        let ps = promiseState(pendingResult);
-        if (ps === null) {
-          const value = await pendingResult;
-          if (token === activeRun) outcome = finish(value);
-          return;
-        }
-        if (!canInspectPromiseDirectly(pendingResult)) {
-          pendingResult = new BuiltinPromise((resolve) => resolve(pendingResult));
-          ps = promiseState(pendingResult);
-        }
-        if (ps === 0) {
-          if (token === activeRun) {
+        if (isPromise(pendingResult)) {
+          const plain = getPrototypeOf(pendingResult) === BuiltinPromisePrototype &&
+            !hasOwn(pendingResult, "then");
+          // Await uses the internal reaction path, but consults the promise's constructor.
+          if (isPromiseProtoTampered() || (plain && hasOwn(pendingResult, "constructor"))) {
             pendingPromise = pendingResult;
             pendingToken = token;
+            return;
           }
-        } else {
-          applyPromiseResult(ps, token);
+          if (!plain) {
+            // Force resolution to assimilate a subclass or an own .then.
+            pendingResult = new BuiltinPromise((resolve) => resolve(pendingResult));
+          }
         }
+        const value = await pendingResult;
+        if (token === activeRun) outcome = finish(value);
       } catch (error) {
         if (token === activeRun) outcome = { ok: false, ...describe(error) };
       }
@@ -636,6 +631,7 @@
     configure,
     retireRun,
     flushConsole,
+    deferredConsole,
     settle,
     startRun,
     takeOutcome,

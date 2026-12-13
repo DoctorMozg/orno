@@ -8,11 +8,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rquickjs::promise::PromiseState;
 use rquickjs::{
-    Context, Ctx, Exception, Function, JobError, Module, Object, Persistent, Runtime, Value,
+    Array, Context, Ctx, Exception, Function, JobError, Object, Persistent, Runtime, Value,
 };
 use serde_json::Value as Json;
 
@@ -22,8 +22,8 @@ use crate::pipeline::spec::is_secret_name;
 use super::host::{ConsolePolicy, HostState, build_orno_host, build_prelude_host};
 use super::jail::PipelineDir;
 use super::modules::{
-    JailLoader, JailResolver, MakeRejectionSlot, ModuleCache, ORNO_SOURCE, ORNO_SPECIFIER,
-    Rejection,
+    JailLoader, JailResolver, MakeRejectionSlot, ORNO_SOURCE, ORNO_SPECIFIER, Rejection,
+    StartupInputs, StartupMode, StartupSnapshot, declare_source,
 };
 use super::run::{RunParams, RunRequest, Thrown};
 use super::watchdog::Watchdog;
@@ -321,7 +321,7 @@ impl Realm {
 
     fn build(
         boot: &Boot,
-        module_cache: &Rc<RefCell<ModuleCache>>,
+        startup: &Rc<StartupInputs>,
         console_policy: Option<&ConsolePolicy>,
     ) -> Result<Self, ScriptError> {
         if boot.cancel.load(Ordering::Relaxed) {
@@ -338,12 +338,12 @@ impl Realm {
             JailResolver {
                 jail: boot.jail.clone(),
                 make_rejection: Rc::clone(&make_rejection),
-                cache: Some(Rc::clone(module_cache)),
+                startup: Rc::clone(startup),
             },
             JailLoader {
                 jail: boot.jail.clone(),
             }
-            .with_cache(Rc::clone(module_cache)),
+            .with_startup(Rc::clone(startup)),
         );
         let guards = Guards {
             watchdog,
@@ -360,6 +360,7 @@ impl Realm {
 
         let host_state = Rc::new(HostState {
             jail: boot.jail.clone(),
+            startup: Rc::clone(startup),
             console: RefCell::new(None),
             declared_secrets: RefCell::new(None),
             run: RefCell::new(None),
@@ -369,8 +370,15 @@ impl Realm {
         let unresolved = tracing::Dispatch::none();
         let loaded = tracing::dispatcher::with_default(&unresolved, || {
             load(realm.context(), &realm.guards, boot, &host_state)
-        })?;
-        realm.loaded = Some(loaded);
+        });
+        realm.loaded = Some(loaded.map_err(|error| match error {
+            ScriptError::Cancelled | ScriptError::Timeout { .. } => error,
+            _ => startup.failure().map_or(error, snapshot_error),
+        })?);
+        if let Some(reason) = startup.failure() {
+            return Err(snapshot_error(reason));
+        }
+        startup.go_live();
 
         if let Some(policy) = console_policy {
             let _ = release_console(&realm, policy, &unresolved);
@@ -399,15 +407,28 @@ pub(crate) fn run(
     ready: &SyncSender<Result<Declared, ScriptError>>,
     inbox: &Receiver<Request>,
 ) {
-    let module_cache = Rc::new(RefCell::new(ModuleCache::recording()));
-    let realm = match Realm::build(&boot, &module_cache, None) {
+    let snapshot = match StartupSnapshot::new(
+        boot.limits.memory_bytes,
+        boot.main.capacity(),
+        boot.source.capacity(),
+    ) {
+        Ok(snapshot) => Rc::new(RefCell::new(snapshot)),
+        Err(reason) => {
+            report_load_failure(ready, snapshot_error(reason));
+            return;
+        },
+    };
+    let startup = Rc::new(StartupInputs::new(
+        Rc::clone(&snapshot),
+        StartupMode::Record,
+    ));
+    let realm = match Realm::build(&boot, &startup, None) {
         Ok(realm) => realm,
         Err(e) => {
             report_load_failure(ready, e);
             return;
         },
     };
-    module_cache.borrow_mut().recording = false;
     let Some(declared) = realm.loaded.as_ref().map(|l| l.declared.clone()) else {
         report_load_failure(
             ready,
@@ -419,7 +440,11 @@ pub(crate) fn run(
     if ready.send(Ok(declared)).is_err() {
         return;
     }
-    serve(boot, module_cache, initial_declared, Some(realm), inbox);
+    serve(boot, snapshot, initial_declared, Some(realm), inbox);
+}
+
+fn snapshot_error(reason: &str) -> ScriptError {
+    ScriptError::Engine(reason.to_owned())
 }
 
 fn report_load_failure(ready: &SyncSender<Result<Declared, ScriptError>>, error: ScriptError) {
@@ -444,6 +469,7 @@ struct Prelude {
     configure: Persistent<Function<'static>>,
     retire_run: Persistent<Function<'static>>,
     flush_console: Persistent<Function<'static>>,
+    deferred_console: Persistent<Function<'static>>,
     settle: Persistent<Function<'static>>,
     start_run: Persistent<Function<'static>>,
     take_outcome: Persistent<Function<'static>>,
@@ -463,7 +489,7 @@ fn declared_matches(a: &Declared, b: &Declared) -> bool {
 
 struct ServeState {
     boot: Boot,
-    module_cache: Rc<RefCell<ModuleCache>>,
+    snapshot: Rc<RefCell<StartupSnapshot>>,
     initial_declared: Declared,
     realm: Option<Realm>,
     console_policy: Option<Box<ConsolePolicy>>,
@@ -483,16 +509,26 @@ impl ServeState {
     }
 
     fn rebuild(&mut self) {
-        drop(self.realm.take());
+        let old = self.realm.take();
         if self.boot.cancel.load(Ordering::Relaxed) {
             return;
         }
+        let deferred_console = match (&old, &self.console_policy) {
+            (Some(realm), None) => capture_deferred_console(realm).map(Some),
+            _ => Ok(None),
+        };
+        drop(old);
+        let startup = Rc::new(StartupInputs::new(
+            Rc::clone(&self.snapshot),
+            StartupMode::Replay,
+        ));
         let rebuilt = tracing::dispatcher::with_default(&self.unresolved, || {
-            Realm::build(
-                &self.boot,
-                &self.module_cache,
-                self.console_policy.as_deref(),
-            )
+            let deferred_console = deferred_console?;
+            let fresh = Realm::build(&self.boot, &startup, self.console_policy.as_deref())?;
+            if let Some(records) = deferred_console {
+                restore_deferred_console(&fresh, records)?;
+            }
+            Ok(fresh)
         });
         match rebuilt {
             Ok(fresh) => {
@@ -579,14 +615,14 @@ impl ServeState {
 
 fn serve(
     boot: Boot,
-    module_cache: Rc<RefCell<ModuleCache>>,
+    snapshot: Rc<RefCell<StartupSnapshot>>,
     initial_declared: Declared,
     realm: Option<Realm>,
     inbox: &Receiver<Request>,
 ) {
     let mut state = ServeState {
         boot,
-        module_cache,
+        snapshot,
         initial_declared,
         realm,
         console_policy: None,
@@ -618,6 +654,75 @@ fn release_console(realm: &Realm, policy: &ConsolePolicy, subscriber: &tracing::
             }
         });
         true
+    })
+}
+
+struct DeferredConsoleRecord {
+    level: String,
+    arguments: String,
+}
+
+fn deferred_console_buffer<'js>(
+    ctx: &Ctx<'js>,
+    realm: &Realm,
+    replace: bool,
+) -> rquickjs::Result<Array<'js>> {
+    let loaded = realm.loaded.as_ref().expect("rebuilding a loaded realm");
+    loaded
+        .prelude
+        .deferred_console
+        .clone()
+        .restore(ctx)?
+        .call((replace,))
+}
+
+fn capture_deferred_console(realm: &Realm) -> Result<Vec<DeferredConsoleRecord>, ScriptError> {
+    let _headroom = MemoryHeadroomGuard::enter(realm.runtime(), realm.guards.limits.memory_bytes);
+    realm.context().with(|ctx| {
+        let capture = || {
+            let buffer = deferred_console_buffer(&ctx, realm, false)?;
+            buffer
+                .iter::<Object>()
+                .map(|record| {
+                    let record = record?;
+                    Ok(DeferredConsoleRecord {
+                        level: record.get("0")?,
+                        arguments: record.get("1")?,
+                    })
+                })
+                .collect::<rquickjs::Result<Vec<_>>>()
+        };
+        capture().map_err(|_| {
+            if ctx.has_exception() {
+                drop(ctx.catch());
+            }
+            ScriptError::Engine("could not preserve deferred JS console records".into())
+        })
+    })
+}
+
+fn restore_deferred_console(
+    realm: &Realm,
+    records: Vec<DeferredConsoleRecord>,
+) -> Result<(), ScriptError> {
+    realm.context().with(|ctx| {
+        let restore = || {
+            // Startup ran again in the new realm. Keep the original history once.
+            let buffer = deferred_console_buffer(&ctx, realm, true)?;
+            for (index, record) in records.into_iter().enumerate() {
+                let entry = Object::new_proto(ctx.clone(), None)?;
+                entry.set("0", record.level)?;
+                entry.set("1", record.arguments)?;
+                buffer.set(index, entry)?;
+            }
+            Ok::<_, rquickjs::Error>(())
+        };
+        restore().map_err(|_| {
+            if ctx.has_exception() {
+                drop(ctx.catch());
+            }
+            ScriptError::Engine("could not restore deferred JS console records".into())
+        })
     })
 }
 
@@ -670,7 +775,7 @@ fn bootstrap_orno(
             .set("__orno_host", orno_host)
             .map_err(|e| SavedFailure::from_error(&ctx, e))?;
         guards.watchdog.arm(deadline);
-        let orno_namespace = evaluate_module(&ctx, ORNO_SPECIFIER, ORNO_SOURCE.to_string())
+        let orno_namespace = evaluate_module(&ctx, ORNO_SPECIFIER, ORNO_SOURCE)
             .map_err(|e| SavedFailure::from_error(&ctx, e));
         let cancelled = guards.watchdog.cancelled();
         let expired = guards.watchdog.expired();
@@ -725,10 +830,12 @@ fn bootstrap_prelude_ctx<'js>(
     cfg.set("rng_seed", PLAN_RNG_SEED)?;
     // Keep the class check private to the prelude. JS_IsProxy never runs traps.
     let is_proxy = Function::new(ctx.clone(), |value: Value<'js>| value.is_proxy())?;
+    let is_promise = Function::new(ctx.clone(), |value: Value<'js>| value.is_promise())?;
     let promise_state = Function::new(ctx.clone(), |ctx: Ctx<'js>, value: Value<'js>| {
         inspect_promise_state(ctx, &value)
     })?;
-    let prelude_out: Object = prelude_fn.call((prelude_host, cfg, is_proxy, promise_state))?;
+    let prelude_out: Object =
+        prelude_fn.call((prelude_host, cfg, is_proxy, is_promise, promise_state))?;
     let fence: Function = prelude_out.get("fence")?;
     let make_rejection: Function = prelude_out.get("makeRejection")?;
     let take_rejection: Function = prelude_out.get("takeRejection")?;
@@ -744,6 +851,7 @@ fn bootstrap_prelude_ctx<'js>(
         configure: save_fn("configure")?,
         retire_run: save_fn("retireRun")?,
         flush_console: save_fn("flushConsole")?,
+        deferred_console: save_fn("deferredConsole")?,
         settle: save_fn("settle")?,
         start_run: save_fn("startRun")?,
         take_outcome: save_fn("takeOutcome")?,
@@ -827,7 +935,7 @@ fn build_declared(
 fn evaluate_and_extract_exports(
     ctx: &Ctx<'_>,
     name: &str,
-    source: String,
+    source: &str,
     guards: &Guards,
 ) -> ExportOutcome {
     let wrap = |e: rquickjs::Error| ExportOutcome::Failure(SavedFailure::from_error(ctx, e));
@@ -921,7 +1029,7 @@ fn load(
         .to_owned();
     guards.watchdog.arm(boot.limits.load_deadline);
     let outcome =
-        context.with(|ctx| evaluate_and_extract_exports(&ctx, &name, boot.source.clone(), guards));
+        context.with(|ctx| evaluate_and_extract_exports(&ctx, &name, &boot.source, guards));
     let classified = match outcome {
         ExportOutcome::Ok(namespace, plan, declared) => Ok((namespace, plan, declared)),
         ExportOutcome::Invalid(err) => Err(err),
@@ -940,12 +1048,8 @@ fn load(
     })
 }
 
-fn evaluate_module<'js>(
-    ctx: &Ctx<'js>,
-    name: &str,
-    source: String,
-) -> rquickjs::Result<Object<'js>> {
-    let module = Module::declare(ctx.clone(), name, source)?;
+fn evaluate_module<'js>(ctx: &Ctx<'js>, name: &str, source: &str) -> rquickjs::Result<Object<'js>> {
+    let module = declare_source(ctx, name, source)?;
     let (module, promise) = module.eval()?;
     promise.finish::<()>()?;
     module.namespace()
@@ -1049,10 +1153,10 @@ fn run_plan(realm: &Realm, env: &BTreeMap<String, String>) -> (Result<Json, Scri
         },
     };
     realm.guards.watchdog.disarm();
-    let clean = if result.is_err() {
-        drain_leftover_jobs(realm)
-    } else {
-        true
+    let clean = match &result {
+        Err(ScriptError::MemoryLimit { .. }) => false,
+        Err(_) => retire_phase(realm, loaded),
+        Ok(_) => true,
     };
     (result, clean)
 }
@@ -1109,33 +1213,9 @@ impl RunEnd {
     }
 }
 
-const MAX_DRAIN_JOB_ERRORS: usize = 262_144;
-const DRAIN_DEADLINE: Duration = Duration::from_millis(250);
-
-struct DrainGuard<'a> {
-    host_state: &'a HostState,
-    watchdog: &'a Watchdog,
-}
-
-impl<'a> DrainGuard<'a> {
-    fn enter(host_state: &'a HostState, watchdog: &'a Watchdog) -> Self {
-        host_state.draining.set(true);
-        Self {
-            host_state,
-            watchdog,
-        }
-    }
-}
-
-impl Drop for DrainGuard<'_> {
-    fn drop(&mut self) {
-        self.host_state.draining.set(false);
-        self.watchdog.disarm();
-    }
-}
-
 fn retire_active_run(realm: &Realm, loaded: &Loaded) -> bool {
     let _headroom = MemoryHeadroomGuard::enter(realm.runtime(), realm.guards.limits.memory_bytes);
+    let _suspend = realm.guards.watchdog.suspend();
     realm.context().with(
         |ctx| match loaded.prelude.retire_run.clone().restore(&ctx) {
             Ok(retire_run) => {
@@ -1153,67 +1233,20 @@ fn retire_active_run(realm: &Realm, loaded: &Loaded) -> bool {
     )
 }
 
-fn drain_queued_jobs(ctx: &Ctx<'_>) -> bool {
-    let drain_deadline = Instant::now().checked_add(DRAIN_DEADLINE);
-    let mut popped_errors: usize = 0;
-    while popped_errors < MAX_DRAIN_JOB_ERRORS {
-        match ctx.drain_jobs() {
-            Ok(()) => return true,
-            Err(_job) => {
-                popped_errors += 1;
-                if popped_errors.is_multiple_of(64)
-                    && drain_deadline.is_some_and(|d| Instant::now() >= d)
-                {
-                    break;
-                }
-            },
-        }
-    }
-    ctx.drain_jobs().is_ok()
-}
-
-fn post_gc_memory_clean(realm: &Realm) -> bool {
-    let limit = realm.guards.limits.memory_bytes;
-    if limit == 0 {
-        return true;
-    }
-    let usage = realm.runtime().memory_usage();
-    let live_bytes = usize::try_from(usage.malloc_size.max(0)).unwrap_or(usize::MAX);
-    let max_clean_bytes = if limit >= 256 * 1024 {
-        limit - 64 * 1024
-    } else {
-        limit.saturating_sub(limit / 4)
-    };
-    live_bytes <= max_clean_bytes
-}
-
-/// Drain any `QuickJS` microtasks left behind by an interrupted or finished phase
-/// while `host_state.run` is `None`, native host capabilities and console
-/// buffering are gated, and the active run token is retired. Returns `false`
-/// when retirement fails, the job queue cannot empty cleanly within the
-/// bound, or post-GC live heap usage stays too close to `limits.memory_bytes`,
-/// so the caller can rebuild a clean realm without poisoning the whole VM.
-fn drain_leftover_jobs(realm: &Realm) -> bool {
-    let Some(loaded) = realm.loaded.as_ref() else {
-        return false;
-    };
-    let drain_guard = DrainGuard::enter(&loaded.host_state, &realm.guards.watchdog);
-    // Grant headroom only while retiring the active run handle; drop it before
-    // draining leftover user microtasks so queued jobs stay within limits.
-    let retired_ok = retire_active_run(realm, loaded);
-    realm.guards.watchdog.arm_drain_abort();
-    let drained = realm.context().with(|ctx| drain_queued_jobs(&ctx));
-    drop(drain_guard);
-    realm.runtime().run_gc();
-    let memory_clean = post_gc_memory_clean(realm);
-    if !retired_ok {
+fn retire_phase(realm: &Realm, loaded: &Loaded) -> bool {
+    loaded.host_state.draining.set(true);
+    let retired = retire_active_run(realm, loaded);
+    loaded.host_state.draining.set(false);
+    if !retired {
         tracing::warn!("failed to retire JS run cleanly; rebuilding realm");
-    } else if !drained {
-        tracing::warn!("leftover JS job queue did not drain cleanly; rebuilding realm");
-    } else if !memory_clean {
-        tracing::warn!("post-GC JS heap stayed near memory limit; rebuilding realm");
+        return false;
     }
-    retired_ok && drained && memory_clean
+    // Bulk draining can run arbitrary jobs. Dropping a dirty runtime discards them.
+    if realm.runtime().is_job_pending() {
+        tracing::warn!("leftover JS jobs require a realm rebuild");
+        return false;
+    }
+    true
 }
 
 /// Run `run(ctx)` to completion and report it on the run's channel. Returns
@@ -1230,14 +1263,24 @@ fn run_script(realm: &Realm, inbox: &Receiver<Request>, run: &RunRequest) -> (bo
         .watchdog
         .arm_run(run.params.timeout, Arc::clone(&run.cancel));
     *loaded.host_state.run.borrow_mut() = Some(run.link.clone());
-    let end = drive_run(realm, loaded, inbox, run);
+    let mut end = drive_run(realm, loaded, inbox, run);
+    let exhausted = matches!(&end.result, Err(ScriptError::MemoryLimit { .. }));
+    // Accept the outcome only after active jobs and error inspection are finished.
+    let watchdog = &realm.guards.watchdog;
+    let interruption = if watchdog.cancelled() {
+        Some(ScriptError::Cancelled)
+    } else if watchdog.expired() {
+        Some(realm.guards.timeout_error(Phase::Run(run.params.timeout)))
+    } else {
+        None
+    };
+    if let Some(error) = interruption {
+        end.result = Err(error);
+        end.thrown = None;
+    }
     *loaded.host_state.run.borrow_mut() = None;
     realm.guards.watchdog.disarm();
-    let clean = if end.shutdown {
-        true
-    } else {
-        drain_leftover_jobs(realm)
-    };
+    let clean = end.shutdown || (!exhausted && retire_phase(realm, loaded));
     run.link.finish(end.result, end.thrown);
     (!end.shutdown, clean)
 }
@@ -1254,49 +1297,42 @@ enum PollTurn {
     Failure(SavedFailure),
 }
 
-fn poll_run_turn(
-    realm: &Realm,
-    loaded: &Loaded,
-    phase: Phase,
-    timeout: Duration,
-) -> Option<RunEnd> {
+fn poll_run_turn(realm: &Realm, loaded: &Loaded, phase: Phase) -> Option<RunEnd> {
     let poll = realm.context().with(|ctx| {
+        let watchdog = &realm.guards.watchdog;
+        if watchdog.cancelled() || watchdog.expired() {
+            return PollTurn::Pending;
+        }
         if let Err(job) = ctx.drain_jobs() {
             return PollTurn::Failure(SavedFailure::from_job(&ctx, &job));
         }
-        if realm.guards.watchdog.cancelled()
-            || realm.guards.watchdog.timed_out()
-            || realm.guards.watchdog.expired()
-        {
+        if watchdog.cancelled() || watchdog.expired() {
             return PollTurn::Pending;
         }
         match read_outcome(&ctx, loaded) {
-            Ok(Some(end)) => PollTurn::End(end),
+            Ok(Some(end)) => {
+                // The slot fallback can run finalization outside the first drain.
+                if !watchdog.cancelled()
+                    && !watchdog.expired()
+                    && let Err(job) = ctx.drain_jobs()
+                {
+                    return PollTurn::Failure(SavedFailure::from_job(&ctx, &job));
+                }
+                PollTurn::End(end)
+            },
             Ok(None) => PollTurn::Pending,
             Err(e) => PollTurn::Failure(SavedFailure::from_error(&ctx, e)),
         }
     });
     match poll {
-        PollTurn::Failure(failure) => {
-            return Some(RunEnd::done(Err(realm.guards.classify(
-                realm.context(),
-                failure,
-                phase,
-            ))));
-        },
-        PollTurn::End(end) => return Some(end),
-        PollTurn::Pending => {},
+        PollTurn::Failure(failure) => Some(RunEnd::done(Err(realm.guards.classify(
+            realm.context(),
+            failure,
+            phase,
+        )))),
+        PollTurn::End(end) => Some(end),
+        PollTurn::Pending => None,
     }
-    if realm.guards.watchdog.cancelled() {
-        return Some(RunEnd::done(Err(ScriptError::Cancelled)));
-    }
-    if realm.guards.watchdog.timed_out() || realm.guards.watchdog.expired() {
-        return Some(RunEnd::done(Err(ScriptError::Timeout {
-            phase: "run()",
-            limit: timeout,
-        })));
-    }
-    None
 }
 
 fn drive_run(
@@ -1327,7 +1363,7 @@ fn drive_run(
     }
 
     loop {
-        if let Some(end) = poll_run_turn(realm, loaded, phase, params.timeout) {
+        if let Some(end) = poll_run_turn(realm, loaded, phase) {
             return end;
         }
 
@@ -1347,6 +1383,9 @@ enum NextEvent {
 }
 
 fn recv_run_request(guards: &Guards, inbox: &Receiver<Request>, timeout: Duration) -> NextEvent {
+    if guards.watchdog.cancelled() {
+        return NextEvent::End(RunEnd::done(Err(ScriptError::Cancelled)));
+    }
     let shutdown = || {
         NextEvent::End(RunEnd {
             result: Err(ScriptError::Cancelled),

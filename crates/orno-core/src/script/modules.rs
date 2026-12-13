@@ -1,7 +1,7 @@
 //! Module resolution: `orno` and relative imports that stay inside the
 //! pipeline directory, nothing else.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
@@ -10,6 +10,7 @@ use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{Ctx, Error, Function, Module, Persistent, Result, Value};
 
+use super::ScriptLimits;
 use super::jail::PipelineDir;
 
 pub(crate) const ORNO_SPECIFIER: &str = "orno";
@@ -26,30 +27,155 @@ pub(crate) struct Rejection {
 
 pub(crate) type MakeRejectionSlot = Rc<RefCell<Option<Persistent<Function<'static>>>>>;
 
-/// Snapshot of relative module resolutions and sources loaded during initial
-/// VM startup so dirty-realm rebuilds replay the original pipeline graph even
-/// if helper files change on disk afterward.
-#[derive(Debug, Default)]
-pub(crate) struct ModuleCache {
-    pub(crate) recording: bool,
-    pub(crate) resolved: HashMap<(String, String), String>,
-    pub(crate) sources: HashMap<String, String>,
+const SNAPSHOT_MAX_ENTRIES: usize = 4096;
+const SNAPSHOT_ENTRIES: &str = "initialization snapshot exceeds its limit of 4096 entries";
+const SNAPSHOT_BYTES: &str = "initialization snapshot exceeds its retained bytes limit";
+const SNAPSHOT_MISS: &str = "initialization snapshot is missing a dependency during replay";
+
+#[derive(Eq, Hash, PartialEq)]
+enum StartupKey {
+    Resolution { base: String, specifier: String },
+    Module(String),
+    File(String),
 }
 
-impl ModuleCache {
-    pub(crate) fn recording() -> Self {
-        Self {
-            recording: true,
-            resolved: HashMap::new(),
-            sources: HashMap::new(),
+impl StartupKey {
+    fn retained_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Resolution { base, specifier } => {
+                base.capacity().checked_add(specifier.capacity())
+            },
+            Self::Module(name) | Self::File(name) => Some(name.capacity()),
         }
+    }
+}
+
+type StartupInput = std::result::Result<Rc<String>, String>;
+
+/// Native storage retained so a fresh realm can replay initial I/O.
+pub(crate) struct StartupSnapshot {
+    inputs: HashMap<StartupKey, StartupInput>,
+    retained_bytes: usize,
+    byte_limit: usize,
+}
+
+impl StartupSnapshot {
+    pub(crate) fn new(
+        heap_limit: usize,
+        entry_path_bytes: usize,
+        entry_source_bytes: usize,
+    ) -> std::result::Result<Self, &'static str> {
+        let default_limit = ScriptLimits::default().memory_bytes;
+        let byte_limit = if heap_limit == 0 {
+            default_limit
+        } else {
+            heap_limit.min(default_limit)
+        };
+        let retained_bytes = entry_path_bytes
+            .checked_add(entry_source_bytes)
+            .filter(|bytes| *bytes <= byte_limit)
+            .ok_or(SNAPSHOT_BYTES)?;
+        Ok(Self {
+            inputs: HashMap::new(),
+            retained_bytes,
+            byte_limit,
+        })
+    }
+
+    fn insert(
+        &mut self,
+        key: StartupKey,
+        input: StartupInput,
+    ) -> std::result::Result<(), &'static str> {
+        // The pre-read entry also counts toward the aggregate key limit.
+        if self.inputs.len() >= SNAPSHOT_MAX_ENTRIES - 1 {
+            return Err(SNAPSHOT_ENTRIES);
+        }
+        let value_bytes = match &input {
+            Ok(data) => data.capacity(),
+            Err(reason) => reason.capacity(),
+        };
+        self.retained_bytes = key
+            .retained_bytes()
+            .and_then(|bytes| bytes.checked_add(value_bytes))
+            .and_then(|bytes| self.retained_bytes.checked_add(bytes))
+            .filter(|bytes| *bytes <= self.byte_limit)
+            .ok_or(SNAPSHOT_BYTES)?;
+        self.inputs.insert(key, input);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupMode {
+    Record,
+    Replay,
+    Live,
+}
+
+pub(crate) struct StartupInputs {
+    snapshot: Rc<RefCell<StartupSnapshot>>,
+    mode: Cell<StartupMode>,
+    failure: Cell<Option<&'static str>>,
+}
+
+impl StartupInputs {
+    pub(crate) fn new(snapshot: Rc<RefCell<StartupSnapshot>>, mode: StartupMode) -> Self {
+        Self {
+            snapshot,
+            mode: Cell::new(mode),
+            failure: Cell::new(None),
+        }
+    }
+
+    pub(crate) fn failure(&self) -> Option<&'static str> {
+        self.failure.get()
+    }
+
+    pub(crate) fn go_live(&self) {
+        self.mode.set(StartupMode::Live);
+    }
+
+    pub(crate) fn read_file(&self, jail: &PipelineDir, rel: &str) -> StartupInput {
+        if self.mode.get() == StartupMode::Live {
+            return jail.read_text(rel).map(Rc::new);
+        }
+        self.input(StartupKey::File(rel.to_owned()), || jail.read_text(rel))
+    }
+
+    fn input(
+        &self,
+        key: StartupKey,
+        read: impl FnOnce() -> std::result::Result<String, String>,
+    ) -> StartupInput {
+        if let Some(reason) = self.failure.get() {
+            return Err(reason.to_owned());
+        }
+        let mode = self.mode.get();
+        if let Some(input) = self.snapshot.borrow().inputs.get(&key)
+            && (mode != StartupMode::Live || input.is_ok())
+        {
+            return input.clone();
+        }
+        if mode == StartupMode::Replay {
+            self.failure.set(Some(SNAPSHOT_MISS));
+            return Err(SNAPSHOT_MISS.to_owned());
+        }
+        let input = read().map(Rc::new);
+        if mode == StartupMode::Record
+            && let Err(reason) = self.snapshot.borrow_mut().insert(key, input.clone())
+        {
+            self.failure.set(Some(reason));
+            return Err(reason.to_owned());
+        }
+        input
     }
 }
 
 pub(crate) struct JailResolver {
     pub(crate) jail: PipelineDir,
     pub(crate) make_rejection: MakeRejectionSlot,
-    pub(crate) cache: Option<Rc<RefCell<ModuleCache>>>,
+    pub(crate) startup: Rc<StartupInputs>,
 }
 
 fn has_import_attributes(attributes: Option<ImportAttributes<'_>>) -> bool {
@@ -74,15 +200,17 @@ impl JailResolver {
                 "only `{ORNO_SPECIFIER}` and relative paths inside the pipeline directory can be imported"
             ));
         }
-        if let Some(cache) = &self.cache
-            && let Some(cached) = cache
-                .borrow()
-                .resolved
-                .get(&(base.to_owned(), name.to_owned()))
-                .cloned()
-        {
-            return Ok(cached);
-        }
+        let key = StartupKey::Resolution {
+            base: base.to_owned(),
+            specifier: name.to_owned(),
+        };
+        let resolved = self
+            .startup
+            .input(key, || self.resolve_relative(base, name))?;
+        Ok(Rc::unwrap_or_clone(resolved))
+    }
+
+    fn resolve_relative(&self, base: &str, name: &str) -> std::result::Result<String, String> {
         let from_dir = Path::new(base)
             .parent()
             .ok_or_else(|| format!("importer `{base}` has no directory"))?;
@@ -93,19 +221,10 @@ impl JailResolver {
         ) {
             return Err("only `.js` and `.mjs` modules can be imported".to_string());
         }
-        let resolved_path = resolved
+        resolved
             .to_str()
             .map(str::to_owned)
-            .ok_or_else(|| "resolved module path is not valid UTF-8".to_string())?;
-        if let Some(cache) = &self.cache {
-            let mut cache = cache.borrow_mut();
-            if cache.recording {
-                cache
-                    .resolved
-                    .insert((base.to_owned(), name.to_owned()), resolved_path.clone());
-            }
-        }
-        Ok(resolved_path)
+            .ok_or_else(|| "resolved module path is not valid UTF-8".to_string())
     }
 }
 
@@ -140,22 +259,22 @@ pub(crate) struct JailLoader {
 }
 
 impl JailLoader {
-    pub(crate) fn with_cache(self, cache: Rc<RefCell<ModuleCache>>) -> CachedJailLoader {
+    pub(crate) fn with_startup(self, startup: Rc<StartupInputs>) -> CachedJailLoader {
         CachedJailLoader {
             jail: self.jail,
-            cache,
+            startup,
         }
     }
 }
 
 pub(crate) struct CachedJailLoader {
     jail: PipelineDir,
-    cache: Rc<RefCell<ModuleCache>>,
+    startup: Rc<StartupInputs>,
 }
 
 fn load_from_jail<'js>(
     jail: &PipelineDir,
-    cache: Option<&Rc<RefCell<ModuleCache>>>,
+    startup: Option<&StartupInputs>,
     ctx: &Ctx<'js>,
     name: &str,
 ) -> Result<Module<'js, Declared>> {
@@ -165,21 +284,26 @@ fn load_from_jail<'js>(
             format!("built-in `{ORNO_SPECIFIER}` module cannot be reloaded on cache miss"),
         ));
     }
-    if let Some(cache) = cache
-        && let Some(source) = cache.borrow().sources.get(name).cloned()
-    {
-        return Module::declare(ctx.clone(), name, source);
+    let read = || jail.read_module(Path::new(name));
+    if let Some(startup) = startup {
+        let source = startup
+            .input(StartupKey::Module(name.to_owned()), read)
+            .map_err(|reason| Error::new_loading_message(name, reason))?;
+        return declare_source(ctx, name, &source);
     }
-    let source = jail
-        .read_module(Path::new(name))
-        .map_err(|reason| Error::new_loading_message(name, reason))?;
-    if let Some(cache) = cache {
-        let mut cache = cache.borrow_mut();
-        if cache.recording {
-            cache.sources.insert(name.to_owned(), source.clone());
-        }
-    }
+    let source = read().map_err(|reason| Error::new_loading_message(name, reason))?;
     Module::declare(ctx.clone(), name, source)
+}
+
+pub(crate) fn declare_source<'js>(
+    ctx: &Ctx<'js>,
+    name: &str,
+    source: &str,
+) -> Result<Module<'js, Declared>> {
+    // The binding appends a NUL to its owned compile buffer.
+    let mut input = Vec::with_capacity(source.len() + 1);
+    input.extend_from_slice(source.as_bytes());
+    Module::declare(ctx.clone(), name, input)
 }
 
 impl Loader for JailLoader {
@@ -200,6 +324,6 @@ impl Loader for CachedJailLoader {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> Result<Module<'js, Declared>> {
-        load_from_jail(&self.jail, Some(&self.cache), ctx, name)
+        load_from_jail(&self.jail, Some(&self.startup), ctx, name)
     }
 }
