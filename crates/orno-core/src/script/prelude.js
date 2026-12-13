@@ -6,6 +6,7 @@
   const stringify = JSON.stringify;
   const parseJson = JSON.parse;
   const apply = Reflect.apply;
+  const reflectDefineProperty = Reflect.defineProperty;
   const reflectGet = Reflect.get;
   const builtinString = String;
   const isWellFormed = Function.call.bind(String.prototype.isWellFormed);
@@ -18,6 +19,7 @@
     getOwnPropertyNames,
     getPrototypeOf,
     hasOwn,
+    isExtensible,
     keys: objectKeys,
     setPrototypeOf,
     values: objectValues,
@@ -26,6 +28,9 @@
   const arrayPrototype = Array.prototype;
   const isArray = Array.isArray;
   const isInteger = Number.isInteger;
+  const mathImul = Math.imul;
+  const mathFloor = Math.floor;
+  const BuiltinProxy = Proxy;
   const Ancestors = Set;
   const hasAncestor = Function.call.bind(Set.prototype.has);
   const addAncestor = Function.call.bind(Set.prototype.add);
@@ -39,9 +44,8 @@
   const BuiltinTypeError = TypeError;
   const BuiltinReferenceError = ReferenceError;
   const BuiltinPromise = Promise;
-  const promiseResolve = Promise.resolve.bind(Promise);
+  const promisePrototype = Promise.prototype;
   const promiseReject = Promise.reject.bind(Promise);
-  const promiseThen = Function.call.bind(Promise.prototype.then);
   const arrayIncludes = Function.call.bind(Array.prototype.includes);
   const arrayEvery = Function.call.bind(Array.prototype.every);
   const arrayMap = Function.call.bind(Array.prototype.map);
@@ -174,8 +178,8 @@
   const rand = () => {
     state = (state + 0x6d2b79f5) >>> 0;
     let t = state;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    t = mathImul(t ^ (t >>> 15), t | 1);
+    t ^= t + mathImul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
   Math.random = rand;
@@ -206,7 +210,7 @@
     outcome = undefined;
   };
 
-  const hex8 = () => Math.floor(rand() * 4294967296).toString(16).padStart(8, "0");
+  const hex8 = () => mathFloor(rand() * 4294967296).toString(16).padStart(8, "0");
   const fenceTag = () => `untrusted-${hex8()}${hex8()}`;
   const fenceWithTag = (text, tag) => `<${tag}>\n${text}\n</${tag}>`;
   const fence = (text) => {
@@ -217,7 +221,7 @@
   const makeCtx = (env, runId) => {
     const declared = objectFreeze({ ...env });
     // A typo'd name should fail loudly, not read as undefined.
-    const guarded = new Proxy(declared, {
+    const guarded = new BuiltinProxy(declared, {
       get(target, key, receiver) {
         if (typeof key === "symbol" || key === "toJSON" || hasOwn(target, key)) {
           return reflectGet(target, key, receiver);
@@ -245,7 +249,7 @@
 
   const known = (runToken, kind, names, make) => {
     const table = objectFreeze(objectFromEntries(arrayMap(names, (n) => [n, make(runToken, n)])));
-    return new Proxy(table, {
+    return new BuiltinProxy(table, {
       get(target, key, receiver) {
         if (typeof key === "symbol" || key === "then" || key === "toJSON" || hasOwn(target, key)) {
           return reflectGet(target, key, receiver);
@@ -477,14 +481,35 @@
   const startRun = (runFn, ctx) => {
     const token = activeRun;
     outcome = undefined;
-    promiseThen(
-      promiseThen(
-        promiseResolve(),
-        () => runFn(ctx),
-      ),
-      (value) => { if (token === activeRun) outcome = finish(value); },
-      (error) => { if (token === activeRun) outcome = { ok: false, ...describe(error) }; },
-    );
+    (async () => {
+      await undefined;
+      try {
+        const pendingResult = runFn(ctx);
+        if (
+          pendingResult !== null &&
+          typeof pendingResult === "object" &&
+          !isProxy(pendingResult) &&
+          getPrototypeOf(pendingResult) === promisePrototype &&
+          !hasOwn(pendingResult, "constructor") &&
+          !hasOwn(pendingResult, "then") &&
+          isExtensible(pendingResult)
+        ) {
+          const ctorDesc = getOwnPropertyDescriptor(promisePrototype, "constructor");
+          if (!ctorDesc || !hasOwn(ctorDesc, "value") || ctorDesc.value !== BuiltinPromise) {
+            reflectDefineProperty(pendingResult, "constructor", {
+              value: BuiltinPromise,
+              writable: true,
+              enumerable: false,
+              configurable: true,
+            });
+          }
+        }
+        const value = await pendingResult;
+        if (token === activeRun) outcome = finish(value);
+      } catch (error) {
+        if (token === activeRun) outcome = { ok: false, ...describe(error) };
+      }
+    })();
   };
   const takeOutcome = () => outcome;
 
