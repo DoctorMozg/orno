@@ -44,7 +44,8 @@ pub struct ScriptLimits {
     pub load_deadline: Duration,
     /// One `plan()` call.
     pub plan_deadline: Duration,
-    /// Heap limit of the VM.
+    /// VM heap limit. Deferred console storage is capped independently at this amount or 64 MiB,
+    /// whichever is lower. An unlimited VM heap still has a 64 MiB deferred console cap.
     pub memory_bytes: usize,
     /// Stack limit of the VM.
     pub stack_bytes: usize,
@@ -288,6 +289,7 @@ impl ScriptVm {
 
     /// Release console snapshots only after the caller has accepted the plan
     /// and any recording preflight. The policy applies to subsequent logs too.
+    /// If the deferred buffer fills, admission reports the number of later records omitted.
     pub fn admit_console(&self, spec: &PipelineSpec, redactor: &Arc<Redactor>) {
         let middleware = spec.middleware.resolve(None);
         let metadata_only = middleware.pii.is_none()
@@ -349,11 +351,13 @@ impl ScriptVm {
     ///
     /// The script executes on the VM thread; this returns at once. Each call
     /// gets its own run epoch and cancellation token so aborting one run does
-    /// not poison the VM for a later run. Consecutive runs on one [`ScriptVm`]
-    /// share the loaded JS module realm while isolating host call counters, run
-    /// cancellation and replies, and frozen `"orno"` built-in helpers.
+    /// not poison the VM for a later run. Clean runs share the loaded JS realm.
     ///
-    /// Errors: `ScriptError::VmUnavailable` when the VM thread is gone.
+    /// Dirty recovery replays startup and accepted plan setup. Prior run and failed-plan
+    /// state belongs to the old realm.
+    ///
+    /// Errors: `ScriptError::VmUnavailable` when the VM thread is gone. The terminal
+    /// event reports an engine error if the accepted setup cannot be restored.
     pub fn run(&self, params: RunParams) -> Result<ScriptRun, ScriptError> {
         let requests = self.requests.as_ref().ok_or(ScriptError::VmUnavailable)?;
         let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed) + 1;

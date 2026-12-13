@@ -803,6 +803,36 @@ mod context {
     use super::*;
 
     #[test]
+    fn ordinary_plan_exception_with_memory_error_text_preserves_healthy_state() {
+        let dir = TempDir::new().expect("tempdir");
+        let vm = load_in(
+            &dir,
+            r"export const env = ['E1'];
+              let count = 0;
+              export function plan(ctx) {
+                count++;
+                if (ctx.env.E1 === 'fail') throw new Error('provider says out of memory');
+                return { count };
+              }",
+        )
+        .expect("pipeline loads");
+        assert_eq!(
+            vm.plan(env()).expect("first plan ok"),
+            json!({ "count": 1 })
+        );
+
+        let error = vm
+            .plan(BTreeMap::from([("E1".to_owned(), "fail".to_owned())]))
+            .expect_err("pipeline throws");
+        let after = vm.plan(env()).expect("plan after ordinary exception");
+        assert!(
+            matches!(error, ScriptError::Exception { ref message, .. } if message.contains("provider says out of memory"))
+                && after == json!({ "count": 3 }),
+            "expected a JS exception and retained plan state, got {error:?} and {after}"
+        );
+    }
+
+    #[test]
     fn declared_env_reaches_ctx_and_run_id_is_fixed() {
         let value = plan_json(&pipeline_js(
             "return { e1: ctx.env.E1, keys: Object.keys(ctx.env), run: ctx.run.id, \
@@ -1082,6 +1112,7 @@ mod bootstrap_isolation {
     use crate::events::Redactor;
     use crate::script::jail::PipelineDir;
     use crate::script::modules::{JailLoader, ORNO_SPECIFIER};
+    use crate::util::trace_capture::{TRACE_CAPTURE_LOCK, capture_drain, install_global_capture};
 
     #[derive(Clone)]
     struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
@@ -1313,6 +1344,105 @@ mod bootstrap_isolation {
                 && captured_after.contains("deferred-plan-sentinel"),
             "console output must flush on admit_console: {captured_after}"
         );
+    }
+
+    #[test]
+    fn dirty_recovery_preserves_deferred_console_beyond_the_new_realms_headroom() {
+        let dir = TempDir::new().expect("tempdir");
+        let entry = dir.path().join("pipeline.js");
+        write_console_recovery_pipeline(&entry);
+        let limits = ScriptLimits {
+            memory_bytes: 2 * 1024 * 1024,
+            ..ScriptLimits::default()
+        };
+        let redactor = Arc::new(Redactor::new(&BTreeMap::from([(
+            "TEST_VALUE".to_owned(),
+            "fixture-private-value".to_owned(),
+        )])));
+        let _capture_lock = TRACE_CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let buffer = install_global_capture();
+        let vm = ScriptVm::load(&entry, &limits).expect("startup allocation fits");
+        let error = vm
+            .plan(BTreeMap::from([("E1".to_owned(), "fail".to_owned())]))
+            .expect_err("plan fails after logging");
+        assert!(
+            matches!(error, ScriptError::Exception { ref message, .. } if message.contains("retry plan failed")),
+            "{error:?}"
+        );
+        let value = vm.plan(env()).expect("rebuilt realm can plan");
+        assert_eq!(value["budget"]["timeout_secs"], json!(1784));
+        let spec =
+            PipelineSpec::from_plan_value(value, &vm.declared().secrets).expect("valid spec");
+        let ambient = capture_drain(&buffer);
+        assert!(
+            !ambient.contains("retry-") && !ambient.contains("fixture-private-value"),
+            "script diagnostics reached the ambient subscriber before admission"
+        );
+
+        vm.admit_console(&spec, &redactor);
+        let captured = capture_drain(&buffer);
+        assert!(!captured.contains("fixture-private-value"));
+        let admitted = console_recovery_messages(&captured);
+        assert_recovered_console_history(&admitted);
+
+        vm.admit_console(&spec, &redactor);
+        assert!(
+            console_recovery_messages(&capture_drain(&buffer)) == admitted,
+            "a second admission emitted more records"
+        );
+    }
+
+    fn write_console_recovery_pipeline(entry: &Path) {
+        std::fs::write(
+            entry,
+            r"export const env = ['E1'];
+              let startup = new ArrayBuffer(1784 * 1024);
+              console.warn('retry-startup fixture-private-value');
+              export function plan(ctx) {
+                if (ctx.env.E1 === 'fail') {
+                  startup = null;
+                  for (let i = 0; i < 16; i++) {
+                    console.warn('retry-history-' + i + ': ' + 'x'.repeat(32 * 1024));
+                  }
+                  queueMicrotask(() => console.warn('retry-abandoned'));
+                  throw new Error('retry plan failed');
+                }
+                console.warn('retry-plan-ready');
+                return { budget: { max_agent_calls: 1, timeout_secs: startup.byteLength / 1024 } };
+              }",
+        )
+        .expect("write pipeline");
+    }
+
+    fn console_recovery_messages(captured: &str) -> Vec<String> {
+        captured
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("tracing JSON"))
+            .filter(|event| event["fields"]["js.level"] == "warn")
+            .filter_map(|event| {
+                let message = event["fields"]["message"].as_str()?;
+                message.starts_with("retry-").then(|| message.to_owned())
+            })
+            .collect()
+    }
+
+    fn assert_recovered_console_history(records: &[String]) {
+        assert_eq!(
+            records.len(),
+            18,
+            "startup, 16 original records, and the next plan"
+        );
+        assert_eq!(records[0], "retry-startup ***");
+        let body = "x".repeat(32 * 1024);
+        for (i, record) in records[1..17].iter().enumerate() {
+            assert!(
+                record == &format!("retry-history-{i}: {body}"),
+                "deferred record {i} was changed or out of order"
+            );
+        }
+        assert_eq!(records[17], "retry-plan-ready");
     }
 
     #[test]

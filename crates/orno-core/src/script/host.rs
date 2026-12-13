@@ -12,6 +12,7 @@ use crate::events::{CallMetadata, Redactor};
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
 
+use super::ScriptLimits;
 use super::jail::PipelineDir;
 use super::modules::StartupInputs;
 use super::run::{AgentInput, CallRequest, HostKind, RunLink};
@@ -21,7 +22,8 @@ use super::run::{AgentInput, CallRequest, HostKind, RunLink};
 pub(crate) struct HostState {
     pub(crate) jail: PipelineDir,
     pub(crate) startup: Rc<StartupInputs>,
-    pub(crate) console: RefCell<Option<Box<ConsolePolicy>>>,
+    pub(crate) console: Rc<RefCell<ScriptConsole>>,
+    pub(crate) replaying: Cell<bool>,
     pub(crate) declared_secrets: RefCell<Option<Vec<String>>>,
     /// Set while `run()` executes; the only time a host call has somewhere to go.
     pub(crate) run: RefCell<Option<RunLink>>,
@@ -41,12 +43,10 @@ pub(crate) fn build_prelude_host<'js>(
     host.set(
         "log",
         Function::new(ctx.clone(), move |level: String, arguments: String| {
-            if console.draining.get() {
+            if console.draining.get() || console.replaying.get() {
                 return;
             }
-            if let Some(policy) = console.console.borrow().as_ref() {
-                log_line(&level, &policy.render(&arguments));
-            }
+            console.console.borrow_mut().record(level, arguments);
         })?,
     )?;
 
@@ -190,12 +190,88 @@ fn dispatch_function<'js>(ctx: &Ctx<'js>, state: &Rc<HostState>) -> Result<Funct
 
 const OMITTED_ARGUMENT: &str = "[console argument omitted by privacy policy]";
 
-#[derive(Clone)]
 pub(crate) struct ConsolePolicy {
     pub(crate) middleware: ResolvedMiddleware,
     pub(crate) redactor: Arc<Redactor>,
     /// There is agent-only privacy and no single policy for a shared log.
     pub(crate) metadata_only: bool,
+}
+
+struct DeferredConsoleRecord {
+    level: String,
+    arguments: String,
+}
+
+/// Deferred records and the eventual admission policy are owned by the VM, not a realm.
+pub(crate) struct ScriptConsole {
+    policy: Option<Box<ConsolePolicy>>,
+    deferred: Vec<DeferredConsoleRecord>,
+    retained_bytes: usize,
+    byte_limit: usize,
+    omitted: usize,
+}
+
+impl ScriptConsole {
+    pub(crate) fn new(heap_limit: usize) -> Self {
+        let default_limit = ScriptLimits::default().memory_bytes;
+        let byte_limit = if heap_limit == 0 {
+            default_limit
+        } else {
+            heap_limit.min(default_limit)
+        };
+        Self {
+            policy: None,
+            deferred: Vec::new(),
+            retained_bytes: 0,
+            byte_limit,
+            omitted: 0,
+        }
+    }
+
+    fn record(&mut self, level: String, arguments: String) {
+        if let Some(policy) = &self.policy {
+            log_line(&level, &policy.render(&arguments));
+            return;
+        }
+        let bytes = self
+            .retained_bytes
+            .saturating_add(size_of::<DeferredConsoleRecord>())
+            .saturating_add(level.capacity())
+            .saturating_add(arguments.capacity());
+        if self.omitted > 0 || bytes > self.byte_limit {
+            self.omitted = self.omitted.saturating_add(1);
+            return;
+        }
+        self.retained_bytes = bytes;
+        self.deferred
+            .push(DeferredConsoleRecord { level, arguments });
+    }
+
+    pub(crate) fn admit(
+        &mut self,
+        policy: Box<ConsolePolicy>,
+        subscriber: &tracing::Dispatch,
+    ) -> bool {
+        if self.policy.is_some() {
+            return false;
+        }
+        let deferred = std::mem::take(&mut self.deferred);
+        self.retained_bytes = 0;
+        tracing::dispatcher::with_default(subscriber, || {
+            for record in deferred {
+                log_line(&record.level, &policy.render(&record.arguments));
+            }
+            let omitted = std::mem::take(&mut self.omitted);
+            if omitted != 0 {
+                tracing::warn!(
+                    omitted,
+                    "deferred JS console records exceeded their retained bytes limit"
+                );
+            }
+        });
+        self.policy = Some(policy);
+        true
+    }
 }
 
 #[derive(Deserialize)]
