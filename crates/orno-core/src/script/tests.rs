@@ -277,13 +277,13 @@ mod modules {
     }
 
     #[test]
-    fn relative_import_with_non_empty_attributes_is_rejected() {
+    fn builtin_orno_import_with_non_empty_attributes_is_rejected() {
         let dir = TempDir::new().expect("tempdir");
-        write(dir.path(), "helper.js", "export default { ok: true };");
-        let js = "import h from \"./helper.js\" with { type: \"json\" };\n\
-                  export function plan() { return { h }; }\n";
-        let (specifier, _reason) = rejection(&dir, js);
-        assert_eq!(specifier, "./helper.js");
+        let js = "import \"orno\" with { type: \"json\" };\n\
+                  export function plan() { return {}; }\n";
+        let (specifier, reason) = rejection(&dir, js);
+        assert_eq!(specifier, "orno");
+        assert!(reason.contains("attributes"), "{reason}");
     }
 
     #[cfg(unix)]
@@ -429,6 +429,27 @@ mod sandbox {
     }
 
     #[test]
+    fn plan_runaway_microtask_chain_fails_instead_of_returning_spec() {
+        let dir = TempDir::new().expect("tempdir");
+        let js = pipeline_js(&format!(
+            "const resolved = Promise.resolve();\n\
+             let step = 0;\n\
+             function spin() {{\n\
+               step += 1;\n\
+               resolved.then(spin);\n\
+               if (step % 2000 === 0) resolved.then(spin);\n\
+             }}\n\
+             for (let i = 0; i < 10; i++) spin();\n\
+             return {{ {BUDGET} }};"
+        ));
+        let vm = load_in(&dir, &js).expect("loads");
+        let err = vm
+            .plan(env())
+            .expect_err("runaway microtask chain in plan() must fail");
+        assert!(matches!(err, ScriptError::Cancelled), "{err:?}");
+    }
+
+    #[test]
     fn a_script_cannot_catch_its_way_out_of_the_deadline() {
         let dir = TempDir::new().expect("tempdir");
         let vm = load_in(
@@ -509,6 +530,36 @@ mod sandbox {
             ),
             "expected module load timeout, got {err:?}"
         );
+    }
+
+    #[test]
+    fn env_export_getter_rejecting_microtask_fails_load() {
+        let dir = TempDir::new().expect("tempdir");
+        write(
+            dir.path(),
+            "pipeline.js",
+            "const arr = [\"A\"];\n\
+             Object.defineProperty(arr, 0, {\n\
+               get() {\n\
+                 queueMicrotask(() => {\n\
+                   throw new Error(\"getter microtask boom\");\n\
+                 });\n\
+                 return \"A\";\n\
+               },\n\
+             });\n\
+             export const env = arr;\n\
+             export function plan() { return {}; }\n\
+             export async function run() { return \"ok\"; }\n",
+        );
+        let err = ScriptVm::load(&dir.path().join("pipeline.js"), &short_limits())
+            .err()
+            .expect("microtask failure queued by env getter must fail load");
+        match err {
+            ScriptError::Exception { message, .. } => {
+                assert!(message.contains("getter microtask boom"), "{message}");
+            },
+            other => panic!("expected ScriptError::Exception, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1343,11 +1394,13 @@ mod jail_isolation {
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn non_canonical_symlinked_ancestor_inside_jail_absolute_symlink() {
+    fn canonical_inside_jail_absolute_symlink_survives_root_rename_and_rejects_alias_prefix() {
         let outer = TempDir::new().expect("outer");
         let base = outer.path().canonicalize().expect("canon outer");
         let real_root = base.join("real_root");
+        let moved_root = base.join("moved_root");
         let outside = base.join("outside");
         let alias_root = base.join("alias_root");
         write(
@@ -1356,30 +1409,36 @@ mod jail_isolation {
             "export function plan() { return {}; }",
         );
         write(&real_root, "sub/target.txt", "target-bytes");
-        write(&outside, "sub/target.txt", "outside-sentinel");
-        symlink(&real_root, &alias_root).expect("symlink alias_root -> real_root");
+        write(&outside, "sub/target.txt", "OUTSIDE-SENTINEL");
 
-        let (jail, _) = PipelineDir::of_file(&real_root.join("pipeline.js")).expect("jail");
+        let canon_root = real_root.canonicalize().expect("canon real_root");
+        symlink(
+            canon_root.join("sub/target.txt"),
+            real_root.join("canon_link.txt"),
+        )
+        .expect("abs canon symlink");
+        symlink(&real_root, &alias_root).expect("symlink alias_root -> real_root");
         symlink(
             alias_root.join("sub/target.txt"),
-            real_root.join("via_alias.txt"),
+            real_root.join("alias_link.txt"),
         )
-        .expect("abs symlink via alias_root");
+        .expect("abs alias symlink");
 
-        assert_eq!(
-            jail.read_text("via_alias.txt")
-                .expect("inside-jail absolute symlink through alias_root must succeed"),
-            "target-bytes"
-        );
+        let (dir, _) = PipelineDir::of_file(&real_root.join("pipeline.js")).expect("jail");
 
-        std::fs::remove_file(&alias_root).expect("remove alias_root symlink");
-        symlink(&outside, &alias_root).expect("retarget alias_root -> outside");
+        let alias_err = dir
+            .read_text("alias_link.txt")
+            .expect_err("non-canonical external alias prefix must be refused");
+        assert!(alias_err.contains("outside"), "{alias_err}");
 
-        let escaped = jail.read_text("via_alias.txt");
-        assert!(
-            escaped.is_err(),
-            "retargeted alias_root -> outside must be rejected, got: {escaped:?}"
-        );
+        std::fs::rename(&real_root, &moved_root).expect("rename real_root");
+        symlink(&outside, &real_root).expect("symlink real_root -> outside");
+
+        let canon_text = dir
+            .read_text("canon_link.txt")
+            .expect("canonical inside-jail absolute symlink must read through anchored root_fd");
+        assert_ne!(canon_text, "OUTSIDE-SENTINEL");
+        assert_eq!(canon_text, "target-bytes");
     }
 }
 
