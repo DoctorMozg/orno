@@ -333,6 +333,31 @@ async fn non_json_results_are_reported_not_swallowed() {
     }
 }
 
+#[rstest::rstest]
+#[case::symbol(
+    "return { toJSON() { throw Symbol('result serialization failed'); } };",
+    "Symbol(result serialization failed)"
+)]
+#[case::throwing_message_getter(
+    "return { toJSON() { throw { get message() { throw new Error(); } }; } };",
+    "unprintable exception"
+)]
+#[tokio::test]
+async fn serialization_exceptions_report_a_run_result_error(
+    #[case] body: &str,
+    #[case] diagnostic: &str,
+) {
+    let (_dir, vm) = vm_for(body);
+    let mut run = start(&vm);
+
+    match finished_bounded(&mut run, "serialization exception").await {
+        Err(ScriptError::RunResult { reason }) => {
+            assert!(reason.contains(diagnostic), "{body}: {reason}");
+        },
+        other => panic!("{body}: expected RunResult, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn undefined_and_null_results_are_no_output() {
     for body in ["return;", "return null;", ""] {
@@ -370,6 +395,41 @@ async fn fulfilled_async_result_sees_a_second_level_queued_update() {
 
     assert_eq!(
         finished_bounded(&mut run, "fulfilled result with nested microtasks")
+            .await
+            .expect("run ok"),
+        Some(json!({ "text": "after" }))
+    );
+}
+
+#[rstest::rstest]
+#[case::native(false)]
+#[case::own_builtin_constructor(true)]
+#[tokio::test]
+async fn fulfilled_promise_sees_a_second_level_queued_update(#[case] own_constructor: bool) {
+    let dir = TempDir::new().expect("tempdir");
+    let entry = dir.path().join("pipeline.js");
+    std::fs::write(
+        &entry,
+        format!(
+            r"export function plan() {{ return {{}}; }}
+          export function run() {{
+            const result = {{ text: 'before' }};
+            const promise = Promise.resolve(result);
+            if ({own_constructor}) promise.constructor = Promise;
+            queueMicrotask(() => queueMicrotask(() => {{
+              result.text = 'after';
+              queueMicrotask(() => queueMicrotask(() => {{ result.text = 'too late'; }}));
+            }}));
+            return promise;
+          }}",
+        ),
+    )
+    .expect("write fixture");
+    let vm = ScriptVm::load(&entry, &ScriptLimits::default()).expect("module loads");
+    let mut run = start(&vm);
+
+    assert_eq!(
+        finished_bounded(&mut run, "fulfilled promise with nested microtasks")
             .await
             .expect("run ok"),
         Some(json!({ "text": "after" }))

@@ -551,8 +551,14 @@
         throw new BuiltinTypeError(`run() returned a ${typeof value}`);
       }
       return { ok: true, json: value === undefined ? undefined : stringify(value) };
-    } catch (e) {
-      return { ok: false, invalid: `not JSON-serializable (${e?.message ?? e})` };
+    } catch (error) {
+      let detail;
+      try {
+        detail = builtinString(error?.message ?? error);
+      } catch {
+        detail = "unprintable exception";
+      }
+      return { ok: false, invalid: `not JSON-serializable (${detail})` };
     }
   };
 
@@ -566,7 +572,13 @@
     if (!ctorDesc || !hasOwn(ctorDesc, "value") || ctorDesc.value !== BuiltinPromise) {
       return true;
     }
-    return getOwnPropertyDescriptor(BuiltinPromise, BuiltinSymbol.species)?.get !== promiseSpecies;
+    const speciesDesc = getOwnPropertyDescriptor(BuiltinPromise, BuiltinSymbol.species);
+    return !speciesDesc || !hasOwn(speciesDesc, "get") || speciesDesc.get !== promiseSpecies;
+  };
+
+  const hasCustomOwnConstructor = (promise) => {
+    const ctorDesc = getOwnPropertyDescriptor(promise, "constructor");
+    return ctorDesc !== undefined && (!hasOwn(ctorDesc, "value") || ctorDesc.value !== BuiltinPromise);
   };
 
   const hasIndependentThen = (promise) => {
@@ -595,7 +607,7 @@
     const result = promiseThen(turn, () => {
       if (token !== activeRun) return nativeSettlement;
       const value = runFn(ctx);
-      if (isPromise(value) && (isPromiseProtoTampered() || hasOwn(value, "constructor")) &&
+      if (isPromise(value) && (isPromiseProtoTampered() || hasCustomOwnConstructor(value)) &&
         !hasIndependentThen(value)) {
         pendingPromise = value;
         pendingToken = token;
