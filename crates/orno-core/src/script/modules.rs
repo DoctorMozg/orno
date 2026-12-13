@@ -12,7 +12,7 @@ use rquickjs::{Ctx, Error, Module, Result};
 use super::jail::PipelineDir;
 
 pub(crate) const ORNO_SPECIFIER: &str = "orno";
-const ORNO_SOURCE: &str = include_str!("orno_module.js");
+pub(crate) const ORNO_SOURCE: &str = include_str!("orno_module.js");
 
 /// Why an import was refused. The engine reports it as a generic resolution
 /// failure; this keeps the reason typed for the caller.
@@ -31,8 +31,18 @@ pub(crate) struct JailResolver {
 }
 
 impl JailResolver {
-    fn approve(&self, base: &str, name: &str) -> std::result::Result<String, String> {
+    fn approve(
+        &self,
+        base: &str,
+        name: &str,
+        has_attributes: bool,
+    ) -> std::result::Result<String, String> {
         if name == ORNO_SPECIFIER {
+            if has_attributes {
+                return Err(format!(
+                    "`{ORNO_SPECIFIER}` does not accept import attributes"
+                ));
+            }
             return Ok(name.to_string());
         }
         if !(name.starts_with("./") || name.starts_with("../")) {
@@ -60,9 +70,10 @@ impl Resolver for JailResolver {
         _ctx: &Ctx<'js>,
         base: &str,
         name: &str,
-        _attributes: Option<ImportAttributes<'js>>,
+        attributes: Option<ImportAttributes<'js>>,
     ) -> Result<String> {
-        self.approve(base, name).map_err(|reason| {
+        let has_attributes = attributes.is_some_and(|attrs| attrs.keys().next().is_some());
+        self.approve(base, name, has_attributes).map_err(|reason| {
             tracing::warn!(importer = base, specifier = name, %reason, "import rejected");
             *self.rejected.borrow_mut() = Some(Rejection {
                 importer: base.to_string(),
@@ -86,7 +97,10 @@ impl Loader for JailLoader {
         _attributes: Option<ImportAttributes<'js>>,
     ) -> Result<Module<'js, Declared>> {
         if name == ORNO_SPECIFIER {
-            return Module::declare(ctx.clone(), name, ORNO_SOURCE);
+            return Err(Error::new_loading_message(
+                name,
+                format!("built-in `{ORNO_SPECIFIER}` module cannot be reloaded on cache miss"),
+            ));
         }
         let source = self
             .jail

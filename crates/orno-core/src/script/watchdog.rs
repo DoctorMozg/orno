@@ -1,41 +1,66 @@
 //! The interrupt handler's state: a deadline the VM thread arms around each
 //! entry into script code, and a cancel flag any thread may set.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Lives on the VM thread; only `cancel` is shared with other threads.
+/// Lives on the VM thread; only the cancel flags are shared with other threads.
 pub(crate) struct Watchdog {
     deadline: Cell<Option<Instant>>,
     timed_out: Cell<bool>,
-    cancel: Arc<AtomicBool>,
+    vm_cancel: Arc<AtomicBool>,
+    run_cancel: RefCell<Option<Arc<AtomicBool>>>,
 }
 
 impl Watchdog {
-    pub(crate) fn new(cancel: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(vm_cancel: Arc<AtomicBool>) -> Self {
         Self {
             deadline: Cell::new(None),
             timed_out: Cell::new(false),
-            cancel,
+            vm_cancel,
+            run_cancel: RefCell::new(None),
         }
     }
 
-    /// Start a fresh deadline `limit` from now.
+    /// Start a fresh deadline `limit` from now with no per-run cancel token.
     pub(crate) fn arm(&self, limit: Duration) {
         self.timed_out.set(false);
         self.deadline.set(Some(Instant::now() + limit));
+        *self.run_cancel.borrow_mut() = None;
+    }
+
+    /// Start a fresh deadline `limit` from now and bind a per-run cancel token
+    /// that stays active only until [`Self::disarm`].
+    pub(crate) fn arm_run(&self, limit: Duration, run_cancel: Arc<AtomicBool>) {
+        self.timed_out.set(false);
+        self.deadline.set(Some(Instant::now() + limit));
+        *self.run_cancel.borrow_mut() = Some(run_cancel);
     }
 
     pub(crate) fn disarm(&self) {
         self.deadline.set(None);
+        *self.run_cancel.borrow_mut() = None;
+    }
+
+    /// Remaining wall-clock time before the armed deadline expires, or `None`
+    /// when disarmed. Marks `timed_out` when the deadline has already passed.
+    pub(crate) fn remaining(&self) -> Option<Duration> {
+        let deadline = self.deadline.get()?;
+        let now = Instant::now();
+        if now >= deadline {
+            self.timed_out.set(true);
+            Some(Duration::ZERO)
+        } else {
+            Some(deadline.saturating_duration_since(now))
+        }
     }
 
     /// The engine's interrupt callback: `true` aborts the running script
     /// with an exception it cannot catch.
     pub(crate) fn should_interrupt(&self) -> bool {
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.cancelled() {
             return true;
         }
         match self.deadline.get() {
@@ -52,6 +77,11 @@ impl Watchdog {
     }
 
     pub(crate) fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
+        self.vm_cancel.load(Ordering::Relaxed)
+            || self
+                .run_cancel
+                .borrow()
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 }

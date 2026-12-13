@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::time::Duration;
 
 use rquickjs::{
     CaughtError, Context, Ctx, Exception, Function, JobError, Module, Object, Runtime, Value,
@@ -16,9 +17,11 @@ use serde_json::Value as Json;
 use crate::error::ScriptError;
 use crate::pipeline::spec::is_secret_name;
 
-use super::host::{ConsolePolicy, HostState, build_host};
+use super::host::{ConsolePolicy, HostState, build_orno_host, build_prelude_host};
 use super::jail::PipelineDir;
-use super::modules::{JailLoader, JailResolver, Rejection, RejectionSlot};
+use super::modules::{
+    JailLoader, JailResolver, ORNO_SOURCE, ORNO_SPECIFIER, Rejection, RejectionSlot,
+};
 use super::run::{RunParams, RunRequest, Thrown};
 use super::watchdog::Watchdog;
 use super::{Declared, Request, ScriptLimits};
@@ -38,6 +41,7 @@ const PRELUDE: &str = include_str!("prelude.js");
 pub(crate) struct Boot {
     pub(crate) jail: PipelineDir,
     pub(crate) main: PathBuf,
+    pub(crate) source: String,
     pub(crate) limits: ScriptLimits,
     pub(crate) cancel: Arc<AtomicBool>,
 }
@@ -54,7 +58,7 @@ enum Phase {
     Load,
     Plan,
     /// Carries the run's wall-clock limit for the error message.
-    Run(std::time::Duration),
+    Run(Duration),
 }
 
 impl Guards {
@@ -126,11 +130,11 @@ fn describe_thrown(value: &Value<'_>) -> String {
 }
 
 pub(crate) fn run(
-    boot: &Boot,
+    boot: Boot,
     ready: &SyncSender<Result<Declared, ScriptError>>,
     inbox: &Receiver<Request>,
 ) {
-    let (runtime, context) = match build_runtime(boot) {
+    let (runtime, context) = match build_runtime(&boot) {
         Ok(pair) => pair,
         Err(e) => {
             report_load_failure(ready, e);
@@ -195,7 +199,7 @@ struct Loaded<'js> {
 
 fn serve(
     ctx: &Ctx<'_>,
-    boot: &Boot,
+    boot: Boot,
     guards: &Guards,
     ready: &SyncSender<Result<Declared, ScriptError>>,
     inbox: &Receiver<Request>,
@@ -251,7 +255,7 @@ fn serve(
                 }
             },
             Request::Shutdown => break,
-            Request::Reply(_) | Request::Abort => {
+            Request::Reply(_) | Request::Abort { .. } | Request::CancelVm => {
                 tracing::debug!("ignoring a run message while no run is active");
             },
         }
@@ -278,15 +282,39 @@ fn release_console(
     true
 }
 
+fn bootstrap_orno<'js>(
+    ctx: &Ctx<'js>,
+    guards: &Guards,
+    host_state: &Rc<HostState>,
+    fence: Function<'js>,
+    deadline: Duration,
+) -> Result<(), ScriptError> {
+    let classify =
+        |e: rquickjs::Error| guards.classify(CaughtError::from_error(ctx, e), Phase::Load);
+    let orno_host = build_orno_host(ctx, host_state, fence).map_err(classify)?;
+    ctx.globals()
+        .set("__orno_host", orno_host)
+        .map_err(classify)?;
+    guards.rejected.borrow_mut().take();
+    guards.watchdog.arm(deadline);
+    let orno_namespace = evaluate_module(ctx, ORNO_SPECIFIER, ORNO_SOURCE.to_string());
+    guards.watchdog.disarm();
+    if let Err(e) = ctx.globals().remove("__orno_host") {
+        tracing::debug!(error = %e, "host handoff global already gone");
+    }
+    let _orno_namespace = orno_namespace.map_err(classify)?;
+    Ok(())
+}
+
 fn load<'js>(
     ctx: &Ctx<'js>,
-    boot: &Boot,
+    boot: Boot,
     guards: &Guards,
     host_state: &Rc<HostState>,
 ) -> Result<Loaded<'js>, ScriptError> {
     let classify =
         |e: rquickjs::Error| guards.classify(CaughtError::from_error(ctx, e), Phase::Load);
-    let host = build_host(ctx, host_state).map_err(classify)?;
+    let prelude_host = build_prelude_host(ctx, host_state).map_err(classify)?;
 
     let prelude: Function = ctx.eval(PRELUDE).map_err(classify)?;
     let cfg = Object::new(ctx.clone()).map_err(classify)?;
@@ -296,8 +324,9 @@ fn load<'js>(
     let is_proxy =
         Function::new(ctx.clone(), |value: Value<'js>| value.is_proxy()).map_err(classify)?;
     let prelude_out: Object = prelude
-        .call((host.clone(), cfg, is_proxy))
+        .call((prelude_host, cfg, is_proxy))
         .map_err(classify)?;
+    let fence: Function = prelude_out.get("fence").map_err(classify)?;
     let prelude = Prelude {
         make_ctx: prelude_out.get("makeCtx").map_err(classify)?,
         make_run_ctx: prelude_out.get("makeRunCtx").map_err(classify)?,
@@ -308,20 +337,15 @@ fn load<'js>(
         take_outcome: prelude_out.get("takeOutcome").map_err(classify)?,
     };
 
-    let source = boot
-        .jail
-        .read_module(&boot.main)
-        .map_err(ScriptError::Engine)?;
-    let name = boot.main.to_string_lossy().into_owned();
+    // Pre-evaluate built-in `orno` with its own capability-scoped host before
+    // any user entry or helper module runs, then remove the bootstrap global.
+    bootstrap_orno(ctx, guards, host_state, fence, boot.limits.load_deadline)?;
 
-    ctx.globals().set("__orno_host", host).map_err(classify)?;
+    let name = boot.main.to_string_lossy().into_owned();
     guards.rejected.borrow_mut().take();
     guards.watchdog.arm(boot.limits.load_deadline);
-    let namespace = evaluate_module(ctx, &name, source);
+    let namespace = evaluate_module(ctx, &name, boot.source);
     guards.watchdog.disarm();
-    if let Err(e) = ctx.globals().remove("__orno_host") {
-        tracing::debug!(error = %e, "host handoff global already gone");
-    }
     let namespace = namespace.map_err(classify)?;
 
     let plan = namespace_function(&namespace, "plan").map_err(classify)??;
@@ -482,8 +506,10 @@ fn run_script<'js>(
     inbox: &Receiver<Request>,
     run: &RunRequest,
 ) -> bool {
-    guards.watchdog.arm(run.params.timeout);
-    let end = drive_run(ctx, loaded, guards, inbox, &run.params);
+    guards
+        .watchdog
+        .arm_run(run.params.timeout, Arc::clone(&run.cancel));
+    let end = drive_run(ctx, loaded, guards, inbox, run);
     guards.watchdog.disarm();
     run.link.finish(end.result, end.thrown);
     !end.shutdown
@@ -494,10 +520,15 @@ fn drive_run<'js>(
     loaded: &Loaded<'js>,
     guards: &Guards,
     inbox: &Receiver<Request>,
-    params: &RunParams,
+    run: &RunRequest,
 ) -> RunEnd {
+    let params = &run.params;
     let phase = Phase::Run(params.timeout);
     let caught = |e: rquickjs::Error| guards.classify(CaughtError::from_error(ctx, e), phase);
+
+    if guards.watchdog.cancelled() {
+        return RunEnd::done(Err(ScriptError::Cancelled));
+    }
     match start_run(ctx, loaded, params) {
         Ok(Ok(())) => {},
         Ok(Err(e)) => return RunEnd::done(Err(e)),
@@ -508,50 +539,121 @@ fn drive_run<'js>(
         if let Err(job) = ctx.drain_jobs() {
             return RunEnd::done(Err(classify_job(ctx, guards, &job, phase)));
         }
+        if guards.watchdog.cancelled() {
+            return RunEnd::done(Err(ScriptError::Cancelled));
+        }
         match read_outcome(loaded) {
             Ok(Some(end)) => return end,
             Ok(None) => {},
             Err(e) => return RunEnd::done(Err(caught(e))),
         }
-        if guards.watchdog.cancelled() {
-            return RunEnd::done(Err(ScriptError::Cancelled));
-        }
 
-        // Nothing left to run until a host call is answered.
-        match inbox.recv() {
-            Ok(Request::Reply(reply)) => {
-                let settled = loaded
-                    .prelude
-                    .settle
-                    .call::<_, ()>((reply.id, reply.ok, reply.json));
-                if let Err(e) = settled {
-                    return RunEnd::done(Err(caught(e)));
-                }
-            },
-            Ok(Request::Abort) => return RunEnd::done(Err(ScriptError::Cancelled)),
-            Ok(Request::Shutdown) | Err(_) => {
-                return RunEnd {
-                    result: Err(ScriptError::Cancelled),
-                    thrown: None,
-                    shutdown: true,
-                };
-            },
-            Ok(Request::Plan { reply, .. }) => {
-                let busy = ScriptError::Engine("run() is executing; plan() must come first".into());
-                if reply.send(Err(busy)).is_err() {
-                    tracing::debug!("plan() caller stopped waiting");
-                }
-            },
-            Ok(Request::Run(other)) => {
-                let busy = ScriptError::Engine("a run is already executing".into());
-                other.link.finish(Err(busy), None);
-            },
-            Ok(Request::AdmitConsole { reply, .. }) => {
-                if reply.send(false).is_err() {
-                    tracing::debug!("console admission caller stopped waiting");
-                }
-            },
+        let request = match recv_run_request(guards, inbox, params.timeout) {
+            NextEvent::Request(request) => request,
+            NextEvent::End(end) => return end,
+        };
+        if let Some(end) = handle_run_request(ctx, loaded, guards, run, request) {
+            return end;
         }
+    }
+}
+
+enum NextEvent {
+    Request(Request),
+    End(RunEnd),
+}
+
+fn recv_run_request(guards: &Guards, inbox: &Receiver<Request>, timeout: Duration) -> NextEvent {
+    let shutdown = || {
+        NextEvent::End(RunEnd {
+            result: Err(ScriptError::Cancelled),
+            thrown: None,
+            shutdown: true,
+        })
+    };
+    let timed_out = || {
+        let err = if guards.watchdog.cancelled() {
+            ScriptError::Cancelled
+        } else {
+            ScriptError::Timeout {
+                phase: "run()",
+                limit: timeout,
+            }
+        };
+        NextEvent::End(RunEnd::done(Err(err)))
+    };
+    match guards.watchdog.remaining() {
+        Some(Duration::ZERO) => timed_out(),
+        Some(remaining) => match inbox.recv_timeout(remaining) {
+            Ok(request) => NextEvent::Request(request),
+            Err(RecvTimeoutError::Timeout) => timed_out(),
+            Err(RecvTimeoutError::Disconnected) => shutdown(),
+        },
+        None => inbox.recv().map_or_else(|_| shutdown(), NextEvent::Request),
+    }
+}
+
+fn handle_run_request<'js>(
+    ctx: &Ctx<'js>,
+    loaded: &Loaded<'js>,
+    guards: &Guards,
+    run: &RunRequest,
+    request: Request,
+) -> Option<RunEnd> {
+    let phase = Phase::Run(run.params.timeout);
+    match request {
+        Request::Reply(reply) if reply.epoch != run.epoch => {
+            tracing::debug!(
+                stale.epoch = reply.epoch,
+                active.epoch = run.epoch,
+                call.id = reply.id,
+                "ignoring stale host-call reply from an earlier run"
+            );
+            None
+        },
+        Request::Reply(reply) => {
+            let settled = loaded
+                .prelude
+                .settle
+                .call::<_, ()>((reply.id, reply.ok, reply.json));
+            settled
+                .err()
+                .map(|e| RunEnd::done(Err(guards.classify(CaughtError::from_error(ctx, e), phase))))
+        },
+        Request::Abort { epoch } if epoch != run.epoch => {
+            tracing::debug!(
+                stale.epoch = epoch,
+                active.epoch = run.epoch,
+                "ignoring stale abort from an earlier run"
+            );
+            None
+        },
+        Request::Abort { .. } | Request::CancelVm => {
+            Some(RunEnd::done(Err(ScriptError::Cancelled)))
+        },
+        Request::Shutdown => Some(RunEnd {
+            result: Err(ScriptError::Cancelled),
+            thrown: None,
+            shutdown: true,
+        }),
+        Request::Plan { reply, .. } => {
+            let busy = ScriptError::Engine("run() is executing; plan() must come first".into());
+            if reply.send(Err(busy)).is_err() {
+                tracing::debug!("plan() caller stopped waiting");
+            }
+            None
+        },
+        Request::Run(other) => {
+            let busy = ScriptError::Engine("a run is already executing".into());
+            other.link.finish(Err(busy), None);
+            None
+        },
+        Request::AdmitConsole { reply, .. } => {
+            if reply.send(false).is_err() {
+                tracing::debug!("console admission caller stopped waiting");
+            }
+            None
+        },
     }
 }
 

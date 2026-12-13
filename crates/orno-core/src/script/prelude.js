@@ -149,16 +149,26 @@
   };
   Math.random = rand;
 
-  // The run phase pins the clock to the run start and seeds from the run id.
+  // One id space per run. The node id `<name>#<n>` counts per name in call
+  // order, which only this single thread decides, so it is deterministic.
+  const pending = new Map();
+  const seqByName = new Map();
+  let nextCall = 0;
+
+  // The run phase pins the clock to the run start, seeds from the run id,
+  // and clears per-run call tracking so consecutive runs stay isolated.
   const configure = (clockMs, seed) => {
     frozenNow = clockMs;
     state = seed >>> 0;
+    nextCall = 0;
+    seqByName.clear();
+    pending.clear();
   };
 
   const hex8 = () => Math.floor(rand() * 4294967296).toString(16).padStart(8, "0");
   const fenceTag = () => `untrusted-${hex8()}${hex8()}`;
   const fenceWithTag = (text, tag) => `<${tag}>\n${text}\n</${tag}>`;
-  host.fence = (text) => {
+  const fence = (text) => {
     if (typeof text !== "string") throw new TypeError("fence(text) needs a string");
     return fenceWithTag(text, fenceTag());
   };
@@ -224,11 +234,6 @@
     return opts;
   };
 
-  // One id space per run. The node id `<name>#<n>` counts per name in call
-  // order, which only this single thread decides, so it is deterministic.
-  const pending = new Map();
-  const seqByName = new Map();
-  let nextCall = 0;
   const dispatch = (kind, name, payload, { phase, label }, inputJson) =>
     new Promise((resolve, reject) => {
       const seq = (seqByName.get(name) ?? 0) + 1;
@@ -410,16 +415,18 @@
   };
 
   let outcome;
+  let activeRun = 0;
   const startRun = (runFn, ctx) => {
+    const token = ++activeRun;
     outcome = undefined;
     Promise.resolve()
       .then(() => runFn(ctx))
       .then(
-        (value) => { outcome = finish(value); },
-        (error) => { outcome = { ok: false, ...describe(error) }; },
+        (value) => { if (token === activeRun) outcome = finish(value); },
+        (error) => { if (token === activeRun) outcome = { ok: false, ...describe(error) }; },
       );
   };
   const takeOutcome = () => outcome;
 
-  return { makeCtx, makeRunCtx, configure, flushConsole, settle, startRun, takeOutcome };
+  return { makeCtx, makeRunCtx, configure, flushConsole, settle, startRun, takeOutcome, fence };
 }
