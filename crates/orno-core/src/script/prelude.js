@@ -2,16 +2,17 @@
 // timers, fs or process, so this pins the sources of nondeterminism, wires
 // console to the host log, and builds the ctx the pipeline's plan() and run()
 // receive.
-(host, cfg, isProxy) => {
+(host, cfg, isProxy, promiseState) => {
   const stringify = JSON.stringify;
   const parseJson = JSON.parse;
   const apply = Reflect.apply;
   const reflectDefineProperty = Reflect.defineProperty;
   const reflectGet = Reflect.get;
   const builtinString = String;
-  const isWellFormed = Function.call.bind(String.prototype.isWellFormed);
-  const numberToString = Function.call.bind(Number.prototype.toString);
-  const stringPadStart = Function.call.bind(String.prototype.padStart);
+  const uncurryThis = (fn) => Function.call.bind(fn);
+  const isWellFormed = uncurryThis(String.prototype.isWellFormed);
+  const numberToString = uncurryThis(Number.prototype.toString);
+  const stringPadStart = uncurryThis(String.prototype.padStart);
   const {
     create,
     entries: objectEntries,
@@ -20,7 +21,6 @@
     getOwnPropertyNames,
     getPrototypeOf,
     hasOwn,
-    isExtensible,
     keys: objectKeys,
     setPrototypeOf,
     values: objectValues,
@@ -33,26 +33,26 @@
   const mathFloor = Math.floor;
   const BuiltinProxy = Proxy;
   const Ancestors = Set;
-  const hasAncestor = Function.call.bind(Set.prototype.has);
-  const addAncestor = Function.call.bind(Set.prototype.add);
-  const deleteAncestor = Function.call.bind(Set.prototype.delete);
+  const hasAncestor = uncurryThis(Set.prototype.has);
+  const addAncestor = uncurryThis(Set.prototype.add);
+  const deleteAncestor = uncurryThis(Set.prototype.delete);
   const BuiltinMap = Map;
-  const mapGet = Function.call.bind(Map.prototype.get);
-  const mapSet = Function.call.bind(Map.prototype.set);
-  const mapDelete = Function.call.bind(Map.prototype.delete);
-  const mapClear = Function.call.bind(Map.prototype.clear);
+  const mapGet = uncurryThis(Map.prototype.get);
+  const mapSet = uncurryThis(Map.prototype.set);
+  const mapDelete = uncurryThis(Map.prototype.delete);
+  const mapClear = uncurryThis(Map.prototype.clear);
   const BuiltinError = Error;
   const BuiltinTypeError = TypeError;
   const BuiltinReferenceError = ReferenceError;
   const BuiltinPromise = Promise;
-  const promisePrototype = Promise.prototype;
   const BuiltinSymbol = Symbol;
-  const BuiltinWeakSet = WeakSet;
-  const weakSetAdd = Function.call.bind(WeakSet.prototype.add);
-  const weakSetHas = Function.call.bind(WeakSet.prototype.has);
-  const arrayIncludes = Function.call.bind(Array.prototype.includes);
-  const arrayEvery = Function.call.bind(Array.prototype.every);
-  const arrayJoin = Function.call.bind(Array.prototype.join);
+  const BuiltinWeakMap = WeakMap;
+  const weakMapSet = uncurryThis(BuiltinWeakMap.prototype.set);
+  const weakMapGet = uncurryThis(BuiltinWeakMap.prototype.get);
+  const isDraining = host.isDraining;
+  const arrayIncludes = uncurryThis(Array.prototype.includes);
+  const arrayEvery = uncurryThis(Array.prototype.every);
+  const arrayJoin = uncurryThis(Array.prototype.join);
   const opaqueSnapshot = BuiltinSymbol();
 
   const rejectBuiltin = (error) => new BuiltinPromise((_, reject) => reject(error));
@@ -66,32 +66,24 @@
     reflectDefineProperty(target, key, desc);
   };
 
-  const rejectionSym = BuiltinSymbol("orno.module_rejection");
-  const trackedRejections = new BuiltinWeakSet();
+  const rejections = new BuiltinWeakMap();
   // Format rejection errors in JS so long paths bypass QuickJS's 256-byte C error buffer.
   const makeRejection = (importer, specifier, reason) => {
     const err = new BuiltinReferenceError(
       `Error resolving module '${specifier}' from '${importer}': ${reason}`,
     );
-    const meta = setPrototypeOf({ importer, specifier, reason }, null);
+    const meta = create(null);
+    meta.importer = importer;
+    meta.specifier = specifier;
+    meta.reason = reason;
     objectFreeze(meta);
-    defineData(err, rejectionSym, meta, false, false, false);
-    weakSetAdd(trackedRejections, err);
+    weakMapSet(rejections, err, meta);
     return err;
   };
-  const takeRejection = (value) => {
-    if (
-      value === null ||
-      (typeof value !== "object" && typeof value !== "function") ||
-      isProxy(value) ||
-      !weakSetHas(trackedRejections, value) ||
-      !hasOwn(value, rejectionSym)
-    ) {
-      return null;
-    }
-    const desc = getOwnPropertyDescriptor(value, rejectionSym);
-    return desc && hasOwn(desc, "value") ? desc.value : null;
-  };
+  const takeRejection = (val) =>
+    val !== null && (typeof val === "object" || typeof val === "function")
+      ? weakMapGet(rejections, val)
+      : undefined;
 
   const isArrayIndex = (key) => `${key >>> 0}` === key && (key >>> 0) < 0xffffffff;
   const hasArrayIndex = (prototype) => {
@@ -170,12 +162,8 @@
 
   // Keep deferred snapshots in the VM heap so they count toward its memory limit.
   let pendingConsole = setPrototypeOf([], null);
-  let jsDraining = false;
-  const setDraining = (flag) => {
-    jsDraining = !!flag;
-  };
   const logger = (level) => (...args) => {
-    if (jsDraining) return;
+    if (isDraining()) return;
     // The legacy map finishes rendering every argument before join coerces any result.
     const snapshots = setPrototypeOf([], null);
     for (let i = 0; i < args.length; i++) snapshots[i] = snapshot(args[i]);
@@ -207,24 +195,31 @@
     debug: logger("debug"),
   });
 
-  let frozenNow = cfg.clock_ms;
+  const planClockMs = cfg.clock_ms;
+  let planState = cfg.rng_seed >>> 0;
+  let inRun = false;
+  let runClockMs = 0;
+  let runState = 0;
+  const currentClockMs = () => (inRun ? runClockMs : planClockMs);
+
   class FrozenDate extends Date {
     constructor(...args) {
-      if (args.length === 0) super(frozenNow);
+      if (args.length === 0) super(currentClockMs());
       else if (args.length === 1) super(args[0]);
       else super(...args);
     }
     static now() {
-      return frozenNow;
+      return currentClockMs();
     }
   }
   globalThis.Date = FrozenDate;
 
   // mulberry32: tiny, seedable, and the same sequence on every platform.
-  let state = cfg.rng_seed >>> 0;
   const rand = () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = state;
+    const next = ((inRun ? runState : planState) + 0x6d2b79f5) >>> 0;
+    if (inRun) runState = next;
+    else planState = next;
+    let t = next;
     t = mathImul(t ^ (t >>> 15), t | 1);
     t ^= t + mathImul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
@@ -237,23 +232,31 @@
   const seqByName = new BuiltinMap();
   let nextCall = 0;
   let outcome;
+  let pendingPromise;
+  let pendingToken = 0;
   let activeRun = 0;
 
   // The run phase pins the clock to the run start, seeds from the run id,
   // and clears per-run call tracking so consecutive runs stay isolated.
   const configure = (clockMs, seed) => {
     activeRun += 1;
-    frozenNow = clockMs;
-    state = seed >>> 0;
+    inRun = true;
+    runClockMs = clockMs;
+    runState = seed >>> 0;
     nextCall = 0;
     mapClear(seqByName);
     mapClear(pending);
+    pendingPromise = undefined;
+    pendingToken = 0;
     outcome = undefined;
   };
 
   const retireRun = () => {
     activeRun += 1;
+    inRun = false;
     mapClear(pending);
+    pendingPromise = undefined;
+    pendingToken = 0;
     outcome = undefined;
   };
 
@@ -553,42 +556,57 @@
     }
   };
 
+  const applyPromiseResult = (ps, token) => {
+    if (token !== activeRun) return;
+    if (ps.state === 1) outcome = finish(ps.value);
+    else outcome = { ok: false, ...describe(ps.reason) };
+  };
+
   const startRun = (runFn, ctx) => {
     const token = activeRun;
     outcome = undefined;
+    pendingPromise = undefined;
+    pendingToken = 0;
     (async () => {
       await undefined;
       try {
         const pendingResult = runFn(ctx);
-        if (
-          pendingResult !== null &&
-          typeof pendingResult === "object" &&
-          !isProxy(pendingResult) &&
-          getPrototypeOf(pendingResult) === promisePrototype &&
-          !hasOwn(pendingResult, "constructor") &&
-          !hasOwn(pendingResult, "then") &&
-          isExtensible(pendingResult)
-        ) {
-          const ctorDesc = getOwnPropertyDescriptor(promisePrototype, "constructor");
-          if (!ctorDesc || !hasOwn(ctorDesc, "value") || ctorDesc.value !== BuiltinPromise) {
-            defineData(pendingResult, "constructor", BuiltinPromise, true, false, true);
+        const ps = promiseState(pendingResult);
+        if (ps === null) {
+          const value = await pendingResult;
+          if (token === activeRun) outcome = finish(value);
+        } else if (ps === 0) {
+          if (token === activeRun) {
+            pendingPromise = pendingResult;
+            pendingToken = token;
           }
+        } else {
+          applyPromiseResult(ps, token);
         }
-        const value = await pendingResult;
-        if (token === activeRun) outcome = finish(value);
       } catch (error) {
         if (token === activeRun) outcome = { ok: false, ...describe(error) };
       }
     })();
   };
-  const takeOutcome = () => outcome;
+  const takeOutcome = () => {
+    if (outcome !== undefined) return outcome;
+    if (pendingPromise !== undefined && pendingToken === activeRun) {
+      const ps = promiseState(pendingPromise);
+      if (ps !== null && ps !== 0) {
+        const token = pendingToken;
+        pendingPromise = undefined;
+        pendingToken = 0;
+        applyPromiseResult(ps, token);
+      }
+    }
+    return outcome;
+  };
 
   return {
     makeCtx,
     makeRunCtx,
     configure,
     retireRun,
-    setDraining,
     flushConsole,
     settle,
     startRun,

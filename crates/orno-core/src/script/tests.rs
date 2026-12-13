@@ -330,13 +330,21 @@ mod modules {
     }
 
     #[test]
-    fn relative_import_with_non_empty_attributes_is_rejected() {
+    fn relative_import_with_attributes_loads_while_orno_with_attributes_is_rejected() {
         let dir = TempDir::new().expect("tempdir");
-        write(dir.path(), "helper.js", "export const x = 1;");
-        let js = "import \"./helper.js\" with { type: \"json\" };\n\
-                  export function plan() { return {}; }\n";
-        let (specifier, reason) = rejection(&dir, js);
-        assert_eq!(specifier, "./helper.js");
+        write(dir.path(), "helper.js", "export const x = 42;");
+        let rel_js = "import { x } from \"./helper.js\" with { type: \"js\" };\n\
+                      export function plan() { return { x }; }\n";
+        let value = load_in(&dir, rel_js)
+            .expect("relative .js import with attributes must load")
+            .plan(BTreeMap::new())
+            .expect("plans");
+        assert_eq!(value, json!({ "x": 42 }));
+
+        let orno_js = "import { file } from \"orno\" with { type: \"json\" };\n\
+                       export function plan() { return { t: typeof file }; }\n";
+        let (specifier, reason) = rejection(&dir, orno_js);
+        assert_eq!(specifier, "orno");
         assert!(reason.contains("attributes"), "{reason}");
     }
 

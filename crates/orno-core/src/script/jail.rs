@@ -485,7 +485,7 @@ impl<'a> Traversal<'a> {
     /// Open an already-resolved module path under the root descriptor without
     /// following symlinks on any directory or leaf component.
     fn open_resolved_regular_no_symlinks(
-        mut self,
+        self,
         rel_path: &Path,
         require_dir: bool,
     ) -> Result<(std::fs::File, u64), String> {
@@ -508,18 +508,25 @@ impl<'a> Traversal<'a> {
         let Some(leaf) = names.pop() else {
             return Err(format!("`{}` is not a regular file", self.display));
         };
+        let mut parent: Option<OwnedFd> = None;
         for name in names {
+            let dir = parent
+                .as_ref()
+                .map_or_else(|| self.jail.root_fd.as_fd(), OwnedFd::as_fd);
             let fd = rustix::fs::openat(
-                self.current_dir(),
+                dir,
                 &name,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::empty(),
             )
             .map_err(|err| format!("cannot read `{}`: {}", self.display, io::Error::from(err)))?;
-            self.dir_stack.push((name, fd));
+            parent = Some(fd);
         }
+        let dir = parent
+            .as_ref()
+            .map_or_else(|| self.jail.root_fd.as_fd(), OwnedFd::as_fd);
         let fd = rustix::fs::openat(
-            self.current_dir(),
+            dir,
             &leaf,
             OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
@@ -575,7 +582,10 @@ pub(crate) struct PipelineDir {
 
 impl PipelineDir {
     /// The jail of `file` plus the file's own canonical path.
-    #[cfg(test)]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "kept available in non-test builds")
+    )]
     pub(crate) fn of_file(file: &Path) -> Result<(Self, PathBuf), ScriptError> {
         #[cfg(unix)]
         {

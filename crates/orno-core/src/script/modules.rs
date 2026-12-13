@@ -14,8 +14,8 @@ use super::jail::PipelineDir;
 pub(crate) const ORNO_SPECIFIER: &str = "orno";
 pub(crate) const ORNO_SOURCE: &str = include_str!("orno_module.js");
 
-/// Why an import was refused. Carried on a non-enumerable symbol property so
-/// long module paths never truncate in `QuickJS`'s fixed C error buffer.
+/// Why an import was refused. Carried in a `WeakMap` keyed by the thrown error
+/// object so long module paths never truncate in `QuickJS`'s fixed C error buffer.
 #[derive(Debug, Clone)]
 pub(crate) struct Rejection {
     pub(crate) importer: String,
@@ -51,9 +51,6 @@ impl JailResolver {
             return Err(format!(
                 "only `{ORNO_SPECIFIER}` and relative paths inside the pipeline directory can be imported"
             ));
-        }
-        if has_attributes {
-            return Err(format!("`{name}` does not accept import attributes"));
         }
         let from_dir = Path::new(base)
             .parent()
@@ -107,18 +104,12 @@ impl Loader for JailLoader {
         &mut self,
         ctx: &Ctx<'js>,
         name: &str,
-        attributes: Option<ImportAttributes<'js>>,
+        _attributes: Option<ImportAttributes<'js>>,
     ) -> Result<Module<'js, Declared>> {
         if name == ORNO_SPECIFIER {
             return Err(Error::new_loading_message(
                 name,
                 format!("built-in `{ORNO_SPECIFIER}` module cannot be reloaded on cache miss"),
-            ));
-        }
-        if has_import_attributes(attributes) {
-            return Err(Error::new_loading_message(
-                name,
-                format!("`{name}` does not accept import attributes"),
             ));
         }
         let source = self
