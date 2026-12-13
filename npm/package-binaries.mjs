@@ -17,19 +17,30 @@ import {
   realpathSync,
   renameSync,
   rmSync,
-  statSync,
   unlinkSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 const DEFAULT_REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const DEFAULT_HOST_VERSION_TIMEOUT_MS = 10_000;
+const HOST_VERSION_MAX_BUFFER_BYTES = 1024 * 1024;
+const STDERR_LIMIT = 8192;
 const IO_CHUNK_BYTES = 64 * 1024;
 const MAX_SIDECAR_BYTES = 1024 * 1024;
+const MAX_ZIP_CD_BYTES = 16 * 1024 * 1024;
+const ZIP_EOCD_SIGNATURE = 0x06054b50;
+const ZIP_CDFH_SIGNATURE = 0x02014b50;
+const ZIP_EOCD_MIN_BYTES = 22;
+const ZIP_MAX_COMMENT_BYTES = 65535;
+const ZIP_CDFH_FIXED_BYTES = 46;
+const ZIP_DOS_DIR_ATTR = 0x10;
+const ZIP_MADE_BY_UNIX = 3;
+const ZIP_UNIX_TYPE_MASK = 0o170000;
+const ZIP_UNIX_REGULAR_FILE = 0o100000;
 const HOST_ENV_ALLOWLIST = ["PATH", "LANG", "LC_ALL", "TZ"];
 const HOST_WIN32_ENV_ALLOWLIST = ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"];
 
@@ -376,8 +387,14 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
     throw new Error("Unclosed array or inline table in Cargo.toml");
   }
 
-  function skipTomlValue() {
-    if (pos >= text.length || text[pos] === "#" || text[pos] === "\n" || text[pos] === "\r") {
+  function skipTomlValue(inInlineTable = false) {
+    if (
+      pos >= text.length ||
+      text[pos] === "#" ||
+      text[pos] === "\n" ||
+      text[pos] === "\r" ||
+      (inInlineTable && (text[pos] === "," || text[pos] === "}"))
+    ) {
       throw new Error("Expected value after '=' in Cargo.toml");
     }
     if (text.startsWith('"""', pos)) {
@@ -401,7 +418,13 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
       skipNestedStructure();
       return;
     }
-    while (pos < text.length && text[pos] !== "#" && text[pos] !== "\n" && text[pos] !== "\r") {
+    while (
+      pos < text.length &&
+      text[pos] !== "#" &&
+      text[pos] !== "\n" &&
+      text[pos] !== "\r" &&
+      (!inInlineTable || (text[pos] !== "," && text[pos] !== "}"))
+    ) {
       pos++;
     }
   }
@@ -419,7 +442,17 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
     throw new Error("version must be a single-line TOML string");
   }
 
-  function isWorkspacePackageHeader(segments) {
+  function isWorkspaceConflictArrayHeader(segments) {
+    return (
+      segments[0] === "workspace" &&
+      (segments.length === 1 || segments[1] === "package")
+    );
+  }
+
+  function isWorkspaceOrPackagePath(segments) {
+    if (segments.length === 1) {
+      return segments[0] === "workspace";
+    }
     return segments.length === 2 && segments[0] === "workspace" && segments[1] === "package";
   }
 
@@ -433,6 +466,75 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
       fullPath[1] === "package" &&
       fullPath[2] === "version"
     );
+  }
+
+  function parseInlineTable(tableSegments) {
+    pos += 1;
+    skipHorizontalWhitespace();
+    if (pos < text.length && text[pos] === "}") {
+      pos += 1;
+      return;
+    }
+
+    while (pos < text.length) {
+      handleKeyValueAssignment(tableSegments, true);
+      skipHorizontalWhitespace();
+      if (pos >= text.length) {
+        break;
+      }
+      if (text[pos] === ",") {
+        pos += 1;
+        skipHorizontalWhitespace();
+        continue;
+      }
+      if (text[pos] === "}") {
+        pos += 1;
+        return;
+      }
+      throw new Error(
+        `Expected ',' or '}' in Cargo.toml inline table, got ${JSON.stringify(text[pos])}`,
+      );
+    }
+    throw new Error("Unclosed inline table in Cargo.toml");
+  }
+
+  function handleKeyValueAssignment(tableSegments, inInlineTable) {
+    const keySegments = parseDottedKey();
+    skipHorizontalWhitespace();
+    if (text[pos] !== "=") {
+      throw new Error("Expected '=' after key in Cargo.toml");
+    }
+    pos += 1;
+    skipHorizontalWhitespace();
+
+    if (isTargetVersionKey(tableSegments, keySegments)) {
+      if (foundVersion !== null) {
+        throw new Error("Duplicate version entry in Cargo.toml [workspace.package]");
+      }
+      let value;
+      try {
+        value = readVersionStringValue();
+      } catch (error) {
+        throw new Error(`Invalid version value in Cargo.toml [workspace.package]: ${error.message}`, {
+          cause: error,
+        });
+      }
+      if (value.trim().length === 0) {
+        throw new Error("Invalid version value in Cargo.toml [workspace.package]");
+      }
+      foundVersion = value;
+      return;
+    }
+
+    if (tableSegments !== null && text[pos] === "{") {
+      const fullPath = [...tableSegments, ...keySegments];
+      if (isWorkspaceOrPackagePath(fullPath)) {
+        parseInlineTable(fullPath);
+        return;
+      }
+    }
+
+    skipTomlValue(inInlineTable);
   }
 
   // `null` indicates we are inside an array-of-tables element rather than a
@@ -470,8 +572,10 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
       }
       pos += 2;
       consumeEndOfStatement();
-      if (isWorkspacePackageHeader(segments)) {
-        throw new Error("[[workspace.package]] array-of-tables conflicts with [workspace.package]");
+      if (isWorkspaceConflictArrayHeader(segments)) {
+        throw new Error(
+          `[[${segments.join(".")}]] array-of-tables conflicts with [workspace.package]`,
+        );
       }
       currentTable = null;
       continue;
@@ -491,35 +595,7 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
       continue;
     }
 
-    const keySegments = parseDottedKey();
-    skipHorizontalWhitespace();
-    if (text[pos] !== "=") {
-      throw new Error("Expected '=' after key in Cargo.toml");
-    }
-    pos += 1;
-    skipHorizontalWhitespace();
-
-    if (isTargetVersionKey(currentTable, keySegments)) {
-      if (foundVersion !== null) {
-        throw new Error("Duplicate version entry in Cargo.toml [workspace.package]");
-      }
-      let value;
-      try {
-        value = readVersionStringValue();
-        consumeEndOfStatement();
-      } catch (error) {
-        throw new Error(`Invalid version value in Cargo.toml [workspace.package]: ${error.message}`, {
-          cause: error,
-        });
-      }
-      if (value.trim().length === 0) {
-        throw new Error("Invalid version value in Cargo.toml [workspace.package]");
-      }
-      foundVersion = value;
-      continue;
-    }
-
-    skipTomlValue();
+    handleKeyValueAssignment(currentTable, false);
     consumeEndOfStatement();
   }
 
@@ -672,7 +748,9 @@ function readRegularTextFile(filePath, label) {
 
 function copyVerifiedRegularFile(srcPath, destPath, label, mode) {
   const srcFd = openVerifiedRegularFile(srcPath, label);
+  const hash = createHash("sha256");
   let destFd;
+  let copied = false;
   try {
     destFd = openSync(destPath, "w", mode);
     const buf = Buffer.allocUnsafe(IO_CHUNK_BYTES);
@@ -681,11 +759,13 @@ function copyVerifiedRegularFile(srcPath, destPath, label, mode) {
       if (bytesRead === 0) {
         break;
       }
+      hash.update(buf.subarray(0, bytesRead));
       let offset = 0;
       while (offset < bytesRead) {
         offset += writeSync(destFd, buf, offset, bytesRead - offset);
       }
     }
+    copied = true;
   } finally {
     try {
       if (destFd !== undefined) {
@@ -694,26 +774,155 @@ function copyVerifiedRegularFile(srcPath, destPath, label, mode) {
     } finally {
       closeSync(srcFd);
     }
+    if (!copied && destFd !== undefined) {
+      try {
+        unlinkSync(destPath);
+      } catch {
+        // Best-effort cleanup of partial staged copy.
+      }
+    }
   }
-  chmodSync(destPath, mode);
+  try {
+    chmodSync(destPath, mode);
+  } catch (error) {
+    try {
+      unlinkSync(destPath);
+    } catch {
+      // Best-effort cleanup of staged copy on chmod failure.
+    }
+    throw error;
+  }
+  return hash.digest("hex");
 }
 
-function sha256FileDigest(filePath) {
-  const hash = createHash("sha256");
-  const buf = Buffer.allocUnsafe(IO_CHUNK_BYTES);
-  const fd = openSync(filePath, "r");
+function readExactAt(fd, buf, offset, label) {
+  let total = 0;
+  while (total < buf.length) {
+    const bytesRead = readSync(fd, buf, total, buf.length - total, offset + total);
+    if (bytesRead === 0) {
+      throw new Error(`Unexpected EOF while reading ${label}`);
+    }
+    total += bytesRead;
+  }
+}
+
+// Inspect the ZIP central directory before running unzip because Info-ZIP
+// silently recreates Unix symlinks or ignores duplicate entries under -n.
+function verifyZipRegularMember(archivePath, memberName, archiveLabel) {
+  const fd = openVerifiedRegularFile(archivePath, `staged ZIP archive ${archiveLabel}`);
   try {
-    while (true) {
-      const bytesRead = readSync(fd, buf, 0, buf.length, null);
-      if (bytesRead === 0) {
-        break;
+    const stat = fstatSync(fd);
+    if (stat.size < ZIP_EOCD_MIN_BYTES) {
+      throw new Error(`Invalid ZIP archive ${archiveLabel}: truncated End of Central Directory`);
+    }
+
+    const tailLen = Math.min(stat.size, ZIP_EOCD_MIN_BYTES + ZIP_MAX_COMMENT_BYTES);
+    const tailStart = stat.size - tailLen;
+    const tailBuf = Buffer.allocUnsafe(tailLen);
+    readExactAt(fd, tailBuf, tailStart, `ZIP End of Central Directory in ${archiveLabel}`);
+
+    let eocdPos = -1;
+    for (let i = tailBuf.length - ZIP_EOCD_MIN_BYTES; i >= 0; i--) {
+      if (tailBuf.readUInt32LE(i) === ZIP_EOCD_SIGNATURE) {
+        const commentLen = tailBuf.readUInt16LE(i + 20);
+        if (i + ZIP_EOCD_MIN_BYTES + commentLen === tailBuf.length) {
+          eocdPos = i;
+          break;
+        }
       }
-      hash.update(buf.subarray(0, bytesRead));
+    }
+    if (eocdPos === -1) {
+      throw new Error(`Invalid ZIP archive ${archiveLabel}: missing End of Central Directory`);
+    }
+
+    const diskNum = tailBuf.readUInt16LE(eocdPos + 4);
+    const cdDisk = tailBuf.readUInt16LE(eocdPos + 6);
+    const diskEntries = tailBuf.readUInt16LE(eocdPos + 8);
+    const totalEntries = tailBuf.readUInt16LE(eocdPos + 10);
+    const cdSize = tailBuf.readUInt32LE(eocdPos + 12);
+    const cdOffset = tailBuf.readUInt32LE(eocdPos + 16);
+    const eocdFileOffset = tailStart + eocdPos;
+
+    if (diskNum !== 0 || cdDisk !== 0 || diskEntries !== totalEntries) {
+      throw new Error(`Unsupported multi-disk ZIP archive ${archiveLabel}`);
+    }
+    if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+      throw new Error(`Unsupported ZIP64 archive ${archiveLabel}`);
+    }
+    if (cdSize > MAX_ZIP_CD_BYTES) {
+      throw new Error(`ZIP archive ${archiveLabel} Central Directory exceeds size limit`);
+    }
+    if (cdOffset + cdSize > eocdFileOffset) {
+      throw new Error(`Invalid ZIP archive ${archiveLabel}: Central Directory out of bounds`);
+    }
+
+    const cdBuf = Buffer.allocUnsafe(cdSize);
+    readExactAt(fd, cdBuf, cdOffset, `ZIP Central Directory in ${archiveLabel}`);
+
+    let pos = 0;
+    let matchCount = 0;
+    for (let entryIndex = 0; entryIndex < totalEntries; entryIndex++) {
+      if (pos + ZIP_CDFH_FIXED_BYTES > cdBuf.length) {
+        throw new Error(`Invalid ZIP archive ${archiveLabel}: truncated Central Directory entry`);
+      }
+      if (cdBuf.readUInt32LE(pos) !== ZIP_CDFH_SIGNATURE) {
+        throw new Error(`Invalid ZIP archive ${archiveLabel}: bad Central Directory signature`);
+      }
+
+      const versionMadeBy = cdBuf.readUInt16LE(pos + 4);
+      const flags = cdBuf.readUInt16LE(pos + 8);
+      const nameLen = cdBuf.readUInt16LE(pos + 28);
+      const extraLen = cdBuf.readUInt16LE(pos + 30);
+      const commentLen = cdBuf.readUInt16LE(pos + 32);
+      const externalAttr = cdBuf.readUInt32LE(pos + 38);
+
+      const headerEnd = pos + ZIP_CDFH_FIXED_BYTES + nameLen + extraLen + commentLen;
+      if (headerEnd > cdBuf.length) {
+        throw new Error(
+          `Invalid ZIP archive ${archiveLabel}: Central Directory entry overflows buffer`,
+        );
+      }
+
+      const entryName = cdBuf
+        .subarray(pos + ZIP_CDFH_FIXED_BYTES, pos + ZIP_CDFH_FIXED_BYTES + nameLen)
+        .toString("utf8");
+      pos = headerEnd;
+
+      if (entryName === `${memberName}/` || entryName === `${memberName}\\`) {
+        throw new Error(`ZIP archive ${archiveLabel} contains directory entry for ${memberName}`);
+      }
+      if (entryName === memberName) {
+        if ((flags & 0x0001) !== 0) {
+          throw new Error(`ZIP archive ${archiveLabel} member ${memberName} is encrypted`);
+        }
+        matchCount += 1;
+        if (matchCount > 1) {
+          throw new Error(
+            `ZIP archive ${archiveLabel} contains duplicate central directory entries for ${memberName}`,
+          );
+        }
+        if ((externalAttr & ZIP_DOS_DIR_ATTR) !== 0) {
+          throw new Error(
+            `ZIP archive ${archiveLabel} member ${memberName} has DOS directory attribute`,
+          );
+        }
+        if ((versionMadeBy >>> 8) === ZIP_MADE_BY_UNIX) {
+          const unixMode = (externalAttr >>> 16) & 0o177777;
+          if ((unixMode & ZIP_UNIX_TYPE_MASK) !== ZIP_UNIX_REGULAR_FILE) {
+            throw new Error(
+              `ZIP archive ${archiveLabel} member ${memberName} is not a regular file (mode 0o${unixMode.toString(8)})`,
+            );
+          }
+        }
+      }
+    }
+
+    if (matchCount !== 1) {
+      throw new Error(`ZIP archive ${archiveLabel} is missing regular member ${memberName}`);
     }
   } finally {
     closeSync(fd);
   }
-  return hash.digest();
 }
 
 function stageAndVerifyArchives(tag, releaseDir, archiveStageDir) {
@@ -743,18 +952,23 @@ function stageAndVerifyArchives(tag, releaseDir, archiveStageDir) {
     const expectedHex = parseSha256Sidecar(sidecarContent, archiveName, sidecarName);
 
     const stagedArchive = join(archiveStageDir, archiveName);
-    copyVerifiedRegularFile(
+    const actualHex = copyVerifiedRegularFile(
       join(releaseDir, archiveName),
       stagedArchive,
       `release archive ${archiveName}`,
       0o600,
     );
 
-    const actualDigest = sha256FileDigest(stagedArchive);
+    const actualDigest = Buffer.from(actualHex, "hex");
     const expectedDigest = Buffer.from(expectedHex, "hex");
     if (!timingSafeEqual(actualDigest, expectedDigest)) {
+      try {
+        unlinkSync(stagedArchive);
+      } catch {
+        // Best-effort cleanup of unverified archive before temp dir removal.
+      }
       throw new Error(
-        `SHA-256 mismatch for ${archiveName}: expected ${expectedHex.toLowerCase()}, got ${actualDigest.toString("hex")}`,
+        `SHA-256 mismatch for ${archiveName}: expected ${expectedHex.toLowerCase()}, got ${actualHex}`,
       );
     }
 
@@ -764,6 +978,7 @@ function stageAndVerifyArchives(tag, releaseDir, archiveStageDir) {
       cpu,
       windows,
       binary,
+      archiveName,
       name: `orno-${os}-${cpu}`,
       stagedArchive,
     });
@@ -788,30 +1003,34 @@ function buildScrubbedHostEnv() {
 }
 
 function formatStderr(stderr) {
+  let text = "";
   if (typeof stderr === "string") {
-    return stderr.trim();
+    text = stderr.trim();
+  } else if (Buffer.isBuffer(stderr)) {
+    text = stderr.toString("utf8").trim();
   }
-  if (Buffer.isBuffer(stderr)) {
-    return stderr.toString("utf8").trim();
-  }
-  return "";
+  return text.length > STDERR_LIMIT ? text.slice(0, STDERR_LIMIT) : text;
 }
 
 export function verifyHostBinaryVersion(executable, expectedVersion, options = {}) {
   const timeoutMs =
     options?.timeoutMs === undefined ? DEFAULT_HOST_VERSION_TIMEOUT_MS : options.timeoutMs;
-  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+  if (typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs <= 0) {
     throw new RangeError(`Invalid hostVersionTimeoutMs: ${timeoutMs}`);
   }
+  const resolvedExecutable = resolvePathArg(executable, "executable");
+  const runExecFile = options?.execFile ?? execFileSync;
+
   let stdout;
   try {
-    stdout = execFileSync(executable, ["--version"], {
+    stdout = runExecFile(resolvedExecutable, ["--version"], {
       encoding: "utf8",
       timeout: timeoutMs,
+      maxBuffer: HOST_VERSION_MAX_BUFFER_BYTES,
       // SIGKILL prevents binaries that trap/ignore SIGTERM from hanging past timeoutMs.
       killSignal: "SIGKILL",
       stdio: ["ignore", "pipe", "pipe"],
-      cwd: dirname(executable),
+      cwd: dirname(resolvedExecutable),
       env: buildScrubbedHostEnv(),
     });
   } catch (error) {
@@ -823,24 +1042,25 @@ export function verifyHostBinaryVersion(executable, expectedVersion, options = {
           ? "execution may be blocked by Windows execute policy or permissions. Set ORNO_PACK_STAGE_DIR to an allowed staging directory."
           : "the staging directory may be mounted noexec or lack execute permission. Set ORNO_PACK_STAGE_DIR (or TMPDIR) to a directory on an executable filesystem.";
       throw new Error(
-        `Cannot execute host binary ${executable} (${error.code}): ${guidance}${stderrSuffix}`,
+        `Cannot execute host binary ${resolvedExecutable} (${error.code}): ${guidance}${stderrSuffix}`,
         { cause: error },
       );
     }
     if (error?.code === "ETIMEDOUT") {
       throw new Error(
-        `Host binary --version check timed out after ${timeoutMs}ms for ${executable}${stderrSuffix}`,
+        `Host binary --version check timed out after ${timeoutMs}ms for ${resolvedExecutable}${stderrSuffix}`,
         { cause: error },
       );
     }
-    if (error?.signal) {
+    // Check !error?.code because Node also populates signal: "SIGKILL" on ENOBUFS.
+    if (!error?.code && error?.signal) {
       throw new Error(
-        `Host binary --version check terminated by signal ${error.signal} for ${executable}${stderrSuffix}`,
+        `Host binary --version check terminated by signal ${error.signal} for ${resolvedExecutable}${stderrSuffix}`,
         { cause: error },
       );
     }
     throw new Error(
-      `Host binary --version check failed for ${executable}: ${error?.message ?? String(error)}${stderrSuffix}`,
+      `Host binary --version check failed for ${resolvedExecutable}: ${error?.message ?? String(error)}${stderrSuffix}`,
       { cause: error },
     );
   }
@@ -857,13 +1077,13 @@ function resolveStageRoot(stageRoot) {
     mkdirSync(resolved, { recursive: true });
     return resolved;
   }
-  const envStageDir = process.env.ORNO_PACK_STAGE_DIR;
-  if (envStageDir) {
-    const resolved = resolve(envStageDir);
+  const envDir = process.env.ORNO_PACK_STAGE_DIR?.trim();
+  if (envDir) {
+    const resolved = resolve(envDir);
     mkdirSync(resolved, { recursive: true });
     return resolved;
   }
-  return tmpdir();
+  return resolve(tmpdir());
 }
 
 function copyStagedFileChunked(srcPath, destPath, { open, read, write, fsync, close }) {
@@ -910,12 +1130,30 @@ export function publishPackedTarballs(packDir, outputDir, expectedNames, fsOps =
     writeSync: write = writeSync,
     fsyncSync: fsync = fsyncSync,
     closeSync: close = closeSync,
-    unlinkSync: unlink = unlinkSync,
     rmSync: rm = rmSync,
     lstatSync: lstat = lstatSync,
   } = fsOps ?? {};
 
-  mkdir(outputDir, { recursive: true });
+  const resolvedOutput = resolve(outputDir);
+  for (const name of expectedNames) {
+    const destPath = join(resolvedOutput, name);
+    let stat;
+    try {
+      stat = lstat(destPath);
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        continue;
+      }
+      throw error;
+    }
+    if (!stat.isFile()) {
+      throw new Error(
+        `Refusing to overwrite non-regular destination (${describeNonRegularFile(stat)}): ${destPath}`,
+      );
+    }
+  }
+
+  mkdir(resolvedOutput, { recursive: true });
 
   const nonce = `${Date.now().toString(36)}-${randomBytes(6).toString("hex")}`;
   const staged = [];
@@ -924,9 +1162,9 @@ export function publishPackedTarballs(packDir, outputDir, expectedNames, fsOps =
   try {
     for (const name of expectedNames) {
       const srcPath = join(packDir, name);
-      const destPath = join(outputDir, name);
-      const stagedDest = join(outputDir, `.orno-stage-${process.pid}-${nonce}-${name}`);
-      const backupDest = join(outputDir, `.orno-backup-${process.pid}-${nonce}-${name}`);
+      const destPath = join(resolvedOutput, name);
+      const stagedDest = join(resolvedOutput, `.orno-stage-${process.pid}-${nonce}-${name}`);
+      const backupDest = join(resolvedOutput, `.orno-backup-${process.pid}-${nonce}-${name}`);
       const entry = { name, srcPath, destPath, stagedDest, backupDest, copiedFromSrc: false };
       staged.push(entry);
 
@@ -953,19 +1191,24 @@ export function publishPackedTarballs(packDir, outputDir, expectedNames, fsOps =
 
   // Commit staged tarballs within outputDir, backing up existing files for rollback.
   const committed = [];
+  const backedUp = [];
   try {
     for (const entry of staged) {
       const record = {
         destPath: entry.destPath,
-        backupDest: entry.backupDest,
-        backedUp: false,
+        backupRecord: null,
         placed: false,
       };
       committed.push(record);
 
       let destExists = false;
       try {
-        lstat(entry.destPath);
+        const destStat = lstat(entry.destPath);
+        if (!destStat.isFile()) {
+          throw new Error(
+            `Refusing to overwrite non-regular destination (${describeNonRegularFile(destStat)}): ${entry.destPath}`,
+          );
+        }
         destExists = true;
       } catch (error) {
         if (error?.code !== "ENOENT") {
@@ -976,7 +1219,13 @@ export function publishPackedTarballs(packDir, outputDir, expectedNames, fsOps =
       if (destExists) {
         try {
           rename(entry.destPath, entry.backupDest);
-          record.backedUp = true;
+          const backupRecord = {
+            destPath: entry.destPath,
+            backupDest: entry.backupDest,
+            restored: false,
+          };
+          backedUp.push(backupRecord);
+          record.backupRecord = backupRecord;
         } catch (error) {
           if (error?.code !== "ENOENT") {
             throw error;
@@ -987,44 +1236,72 @@ export function publishPackedTarballs(packDir, outputDir, expectedNames, fsOps =
       rename(entry.stagedDest, entry.destPath);
       record.placed = true;
     }
-  } catch (error) {
+  } catch (commitError) {
+    const retainedBackups = [];
     for (let i = committed.length - 1; i >= 0; i--) {
-      const { destPath, backupDest, backedUp, placed } = committed[i];
-      if (backedUp) {
+      const { destPath, backupRecord, placed } = committed[i];
+      if (backupRecord) {
         try {
-          rename(backupDest, destPath);
-        } catch {
-          // Best-effort rollback; preserve original commit error.
+          rename(backupRecord.backupDest, destPath);
+          backupRecord.restored = true;
+        } catch (restoreError) {
+          retainedBackups.push(
+            `${destPath} -> backup retained at ${backupRecord.backupDest} (${restoreError.message})`,
+          );
         }
       } else if (placed) {
         try {
           rm(destPath, { force: true });
         } catch {
-          // Best-effort rollback; preserve original commit error.
+          // Best-effort rollback of newly placed file; preserve commit error.
         }
       }
     }
     for (const entry of staged) {
-      for (const tempPath of [entry.stagedDest, entry.backupDest]) {
+      try {
+        rm(entry.stagedDest, { force: true });
+      } catch {
+        // Best-effort cleanup of staging files.
+      }
+    }
+    for (const record of backedUp) {
+      if (record.restored) {
         try {
-          rm(tempPath, { force: true });
+          rm(record.backupDest, { force: true });
         } catch {
-          // Best-effort cleanup of staging/backup files.
+          // Best-effort cleanup of restored backup files.
         }
       }
     }
-    throw error;
+    if (retainedBackups.length > 0) {
+      throw new Error(
+        `Failed to publish tarballs (${commitError.message}); unrestored backups retained: ${retainedBackups.join("; ")}`,
+        { cause: commitError },
+      );
+    }
+    throw commitError;
   }
 
-  for (const record of committed) {
-    if (record.backedUp) {
+  let firstCleanupError;
+  for (const record of backedUp) {
+    try {
       rm(record.backupDest, { force: true });
+    } catch (error) {
+      firstCleanupError ??= error;
     }
   }
   for (const entry of staged) {
-    if (entry.copiedFromSrc) {
-      unlink(entry.srcPath);
+    if (!entry.copiedFromSrc) {
+      continue;
     }
+    try {
+      rm(entry.srcPath, { force: true });
+    } catch (error) {
+      firstCleanupError ??= error;
+    }
+  }
+  if (firstCleanupError !== undefined) {
+    throw firstCleanupError;
   }
 }
 
@@ -1062,26 +1339,52 @@ export function packageBinaries({
     const stagedPackages = [];
     let verifiedHostBinary = false;
 
-    for (const { target, os, cpu, windows, binary, name, stagedArchive } of verifiedTargets) {
+    for (const { target, os, cpu, windows, binary, archiveName, name, stagedArchive } of verifiedTargets) {
       const stage = join(temp, name);
       mkdirSync(stage, { mode: 0o700 });
       chmodSync(stage, 0o700);
-      const executable = join(stage, binary);
-      const fd = openSync(executable, "w");
-      try {
-        const command = windows ? "unzip" : "tar";
-        const args = [windows ? "-p" : "-xOzf", stagedArchive, binary];
-        execFileSync(command, args, { stdio: ["ignore", fd, "inherit"] });
-      } finally {
-        closeSync(fd);
+
+      const extractDir = join(temp, `extract-${name}`);
+      mkdirSync(extractDir, { mode: 0o700 });
+      chmodSync(extractDir, 0o700);
+
+      if (windows) {
+        verifyZipRegularMember(stagedArchive, binary, archiveName);
       }
 
-      const extractedStat = statSync(executable);
-      if (!extractedStat.isFile() || extractedStat.size <= 0) {
+      const command = windows ? "unzip" : "tar";
+      const args = windows
+        ? ["-q", "-n", stagedArchive, binary, "-d", extractDir]
+        : ["-kxzf", stagedArchive, "-C", extractDir, "--", binary];
+      try {
+        execFileSync(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+      } catch (error) {
+        const stderrText = formatStderr(error?.stderr) || formatStderr(error?.stdout);
+        const stderrSuffix = stderrText ? ` (stderr: ${stderrText})` : "";
         throw new Error(
-          `Extracted binary for target ${target} (${name}) is missing, non-regular, or empty: ${executable}`,
+          `Failed to extract ${binary} from ${archiveName} for target ${target} (${name})${stderrSuffix}`,
+          { cause: error },
         );
       }
+
+      const extractedPath = join(extractDir, binary);
+      let extractedStat;
+      try {
+        extractedStat = lstatSync(extractedPath);
+      } catch (error) {
+        throw new Error(
+          `Extracted binary for target ${target} (${name}) is missing, non-regular, or empty: ${extractedPath}`,
+          { cause: error },
+        );
+      }
+      if (!extractedStat.isFile() || extractedStat.size <= 0) {
+        throw new Error(
+          `Extracted binary for target ${target} (${name}) is missing, non-regular, or empty: ${extractedPath}`,
+        );
+      }
+
+      const executable = join(stage, binary);
+      renameSync(extractedPath, executable);
       chmodSync(executable, 0o755);
 
       if (os === hostPlatform && cpu === hostArch) {
@@ -1119,9 +1422,16 @@ export function packageBinaries({
     chmodSync(packDir, 0o700);
 
     for (const { stage } of stagedPackages) {
-      execFileSync("npm", ["pack", stage, "--ignore-scripts", "--pack-destination", packDir], {
-        stdio: "inherit",
-      });
+      try {
+        execFileSync("npm", ["pack", stage, "--ignore-scripts", "--pack-destination", packDir], {
+          cwd: packDir,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (error) {
+        const stderrText = formatStderr(error?.stderr) || formatStderr(error?.stdout);
+        const stderrSuffix = stderrText ? ` (stderr: ${stderrText})` : "";
+        throw new Error(`npm pack failed for ${stage}${stderrSuffix}`, { cause: error });
+      }
     }
 
     const expectedTarballs = stagedPackages.map(({ name }) => `doctormozg-${name}-${version}.tgz`);
@@ -1152,18 +1462,23 @@ export function packageBinaries({
   }
 }
 
+function canonicalPathOrResolve(pathStr) {
+  const resolved = resolve(pathStr);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 function isCliEntrypoint() {
   if (!process.argv[1]) {
     return false;
   }
-  const resolvedArgv1 = resolve(process.argv[1]);
-  let entryPath;
-  try {
-    entryPath = realpathSync(resolvedArgv1);
-  } catch {
-    entryPath = resolvedArgv1;
-  }
-  return pathToFileURL(entryPath).href === import.meta.url;
+  return (
+    canonicalPathOrResolve(process.argv[1]) ===
+    canonicalPathOrResolve(fileURLToPath(import.meta.url))
+  );
 }
 
 if (isCliEntrypoint()) {
