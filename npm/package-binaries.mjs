@@ -3,19 +3,37 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
   closeSync,
+  constants,
   copyFileSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
+  readSync,
+  realpathSync,
+  renameSync,
   rmSync,
+  statSync,
+  unlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const DEFAULT_REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
+const DEFAULT_HOST_VERSION_TIMEOUT_MS = 10_000;
+const IO_CHUNK_BYTES = 64 * 1024;
+const MAX_SIDECAR_BYTES = 1024 * 1024;
+const HOST_ENV_ALLOWLIST = ["PATH", "LANG", "LC_ALL", "TZ"];
+const HOST_WIN32_ENV_ALLOWLIST = ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"];
 
 // Linux binaries are static musl builds, so they carry no libc selector.
-const releaseTargets = [
+export const releaseTargets = [
   { target: "x86_64-unknown-linux-musl", os: "linux", cpu: "x64" },
   { target: "aarch64-unknown-linux-musl", os: "linux", cpu: "arm64" },
   { target: "aarch64-apple-darwin", os: "darwin", cpu: "arm64" },
@@ -37,55 +55,465 @@ Orno runs strict agentic loops in CI. Documentation and releases are in the [rep
 `;
 }
 
-function stripTomlComment(line) {
-  let inDouble = false;
-  let inSingle = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (ch === "\\" && inDouble) {
-      i++;
-      continue;
-    }
-    if (ch === '"' && !inSingle) inDouble = !inDouble;
-    else if (ch === "'" && !inDouble) inSingle = !inSingle;
-    else if (ch === "#" && !inDouble && !inSingle) return line.slice(0, i);
+function resolvePathArg(pathLike, name) {
+  if (pathLike instanceof URL) {
+    return fileURLToPath(pathLike);
   }
-  return line;
+  if (typeof pathLike === "string" && pathLike.trim().length > 0) {
+    return resolve(pathLike);
+  }
+  throw new TypeError(`${name} must be a non-empty path string or file URL`);
 }
 
-function readCargoWorkspaceVersion(cargoTomlUrl) {
-  const text = readFileSync(cargoTomlUrl, "utf8");
+function isBareKeyChar(code) {
+  return (
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x5f ||
+    code === 0x2d
+  );
+}
+
+/**
+ * Parses `[workspace.package].version` from a Cargo.toml file using a stateful
+ * TOML scanner so multiline strings, multiline arrays, inline tables, comments,
+ * and quoted keys/table segments are tracked accurately across line boundaries.
+ */
+export function readCargoWorkspaceVersion(cargoTomlPath) {
+  let text = readFileSync(cargoTomlPath, "utf8");
+  if (text.startsWith("\uFEFF")) {
+    text = text.slice(1);
+  }
+
+  let pos = 0;
+
+  function skipHorizontalWhitespace() {
+    while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) {
+      pos++;
+    }
+  }
+
+  function skipComment() {
+    while (pos < text.length && text[pos] !== "\n" && text[pos] !== "\r") {
+      pos++;
+    }
+  }
+
+  function consumeEndOfStatement() {
+    skipHorizontalWhitespace();
+    if (pos < text.length && text[pos] === "#") {
+      skipComment();
+    }
+    if (pos >= text.length) {
+      return;
+    }
+    if (text[pos] === "\r" && text[pos + 1] === "\n") {
+      pos += 2;
+      return;
+    }
+    if (text[pos] === "\n") {
+      pos += 1;
+      return;
+    }
+    throw new Error(`Unexpected trailing token in Cargo.toml: ${JSON.stringify(text[pos])}`);
+  }
+
+  function readUnicodeEscape(digits) {
+    if (pos + digits > text.length) {
+      throw new Error("Incomplete Unicode escape sequence in TOML basic string");
+    }
+    const hex = text.slice(pos, pos + digits);
+    if (!/^[0-9a-fA-F]+$/.test(hex)) {
+      throw new Error(`Invalid Unicode escape sequence in TOML basic string: ${hex}`);
+    }
+    pos += digits;
+    const codePoint = Number.parseInt(hex, 16);
+    if (codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) {
+      throw new Error(`Invalid Unicode scalar value in TOML basic string: ${hex}`);
+    }
+    return String.fromCodePoint(codePoint);
+  }
+
+  function readBasicEscape() {
+    pos++;
+    if (pos >= text.length) {
+      throw new Error("Unterminated escape sequence in TOML basic string");
+    }
+    const esc = text[pos++];
+    switch (esc) {
+      case '"':
+        return '"';
+      case "\\":
+        return "\\";
+      case "b":
+        return "\b";
+      case "f":
+        return "\f";
+      case "n":
+        return "\n";
+      case "r":
+        return "\r";
+      case "t":
+        return "\t";
+      case "u":
+        return readUnicodeEscape(4);
+      case "U":
+        return readUnicodeEscape(8);
+      default:
+        throw new Error(`Invalid escape sequence \\${esc} in TOML basic string`);
+    }
+  }
+
+  function readBasicString() {
+    pos++;
+    let out = "";
+    while (pos < text.length) {
+      const ch = text[pos];
+      if (ch === '"') {
+        pos++;
+        return out;
+      }
+      if (ch === "\n" || ch === "\r") {
+        throw new Error("Unclosed TOML basic string");
+      }
+      if (ch === "\\") {
+        out += readBasicEscape();
+        continue;
+      }
+      out += ch;
+      pos++;
+    }
+    throw new Error("Unclosed TOML basic string");
+  }
+
+  function readMultilineBasicString() {
+    pos += 3;
+    // TOML trims one immediate newline after the opening delimiter.
+    if (text.startsWith("\r\n", pos)) {
+      pos += 2;
+    } else if (text[pos] === "\n") {
+      pos += 1;
+    }
+
+    let out = "";
+    while (pos < text.length) {
+      const ch = text[pos];
+      if (ch === '"') {
+        let run = 0;
+        while (text[pos + run] === '"') {
+          run++;
+        }
+        if (run >= 3) {
+          if (run > 5) {
+            throw new Error("Invalid closing quotes in TOML multiline basic string");
+          }
+          out += '"'.repeat(run - 3);
+          pos += run;
+          return out;
+        }
+        out += '"'.repeat(run);
+        pos += run;
+        continue;
+      }
+      if (ch === "\\") {
+        let look = pos + 1;
+        while (text[look] === " " || text[look] === "\t") {
+          look++;
+        }
+        if (text[look] === "\n" || (text[look] === "\r" && text[look + 1] === "\n")) {
+          pos = look;
+          while (
+            pos < text.length &&
+            (text[pos] === " " || text[pos] === "\t" || text[pos] === "\r" || text[pos] === "\n")
+          ) {
+            pos++;
+          }
+          continue;
+        }
+        out += readBasicEscape();
+        continue;
+      }
+      out += ch;
+      pos++;
+    }
+    throw new Error("Unclosed TOML multiline basic string");
+  }
+
+  function readLiteralString() {
+    pos++;
+    let out = "";
+    while (pos < text.length) {
+      const ch = text[pos];
+      if (ch === "'") {
+        pos++;
+        return out;
+      }
+      if (ch === "\n" || ch === "\r") {
+        throw new Error("Unclosed TOML literal string");
+      }
+      out += ch;
+      pos++;
+    }
+    throw new Error("Unclosed TOML literal string");
+  }
+
+  function readMultilineLiteralString() {
+    pos += 3;
+    if (text.startsWith("\r\n", pos)) {
+      pos += 2;
+    } else if (text[pos] === "\n") {
+      pos += 1;
+    }
+
+    let out = "";
+    while (pos < text.length) {
+      if (text[pos] === "'") {
+        let run = 0;
+        while (text[pos + run] === "'") {
+          run++;
+        }
+        if (run >= 3) {
+          if (run > 5) {
+            throw new Error("Invalid closing quotes in TOML multiline literal string");
+          }
+          out += "'".repeat(run - 3);
+          pos += run;
+          return out;
+        }
+        out += "'".repeat(run);
+        pos += run;
+        continue;
+      }
+      out += text[pos++];
+    }
+    throw new Error("Unclosed TOML multiline literal string");
+  }
+
+  function readKeySegment() {
+    if (text.startsWith('"""', pos) || text.startsWith("'''", pos)) {
+      throw new Error("Multiline strings cannot be used as TOML keys");
+    }
+    if (text[pos] === '"') {
+      return readBasicString();
+    }
+    if (text[pos] === "'") {
+      return readLiteralString();
+    }
+    const start = pos;
+    while (pos < text.length && isBareKeyChar(text.charCodeAt(pos))) {
+      pos++;
+    }
+    if (pos === start) {
+      throw new Error("Expected TOML key segment");
+    }
+    return text.slice(start, pos);
+  }
+
+  function parseDottedKey() {
+    const segments = [readKeySegment()];
+    while (true) {
+      skipHorizontalWhitespace();
+      if (text[pos] !== ".") {
+        break;
+      }
+      pos++;
+      skipHorizontalWhitespace();
+      segments.push(readKeySegment());
+    }
+    return segments;
+  }
+
+  function skipNestedStructure() {
+    const stack = [];
+    while (pos < text.length) {
+      if (text.startsWith('"""', pos)) {
+        readMultilineBasicString();
+        continue;
+      }
+      if (text.startsWith("'''", pos)) {
+        readMultilineLiteralString();
+        continue;
+      }
+      const ch = text[pos];
+      if (ch === '"') {
+        readBasicString();
+        continue;
+      }
+      if (ch === "'") {
+        readLiteralString();
+        continue;
+      }
+      if (ch === "#") {
+        skipComment();
+        continue;
+      }
+      if (ch === "[") {
+        stack.push("]");
+        pos++;
+        continue;
+      }
+      if (ch === "{") {
+        stack.push("}");
+        pos++;
+        continue;
+      }
+      if (ch === "]" || ch === "}") {
+        if (stack.length === 0 || stack[stack.length - 1] !== ch) {
+          throw new Error(`Mismatched delimiter ${ch} in Cargo.toml`);
+        }
+        stack.pop();
+        pos++;
+        if (stack.length === 0) {
+          return;
+        }
+        continue;
+      }
+      pos++;
+    }
+    throw new Error("Unclosed array or inline table in Cargo.toml");
+  }
+
+  function skipTomlValue() {
+    if (pos >= text.length || text[pos] === "#" || text[pos] === "\n" || text[pos] === "\r") {
+      throw new Error("Expected value after '=' in Cargo.toml");
+    }
+    if (text.startsWith('"""', pos)) {
+      readMultilineBasicString();
+      return;
+    }
+    if (text.startsWith("'''", pos)) {
+      readMultilineLiteralString();
+      return;
+    }
+    const ch = text[pos];
+    if (ch === '"') {
+      readBasicString();
+      return;
+    }
+    if (ch === "'") {
+      readLiteralString();
+      return;
+    }
+    if (ch === "[" || ch === "{") {
+      skipNestedStructure();
+      return;
+    }
+    while (pos < text.length && text[pos] !== "#" && text[pos] !== "\n" && text[pos] !== "\r") {
+      pos++;
+    }
+  }
+
+  function readVersionStringValue() {
+    if (text.startsWith('"""', pos)) {
+      return readMultilineBasicString();
+    }
+    if (text.startsWith("'''", pos)) {
+      return readMultilineLiteralString();
+    }
+    if (text[pos] === '"') {
+      return readBasicString();
+    }
+    if (text[pos] === "'") {
+      return readLiteralString();
+    }
+    throw new Error("version must be a TOML string");
+  }
+
   let inWorkspacePackage = false;
   let foundVersion = null;
-  for (const rawLine of text.split(/\r?\n/)) {
-    const trimmed = stripTomlComment(rawLine).trim();
-    if (!trimmed) continue;
-    if (trimmed.startsWith("[")) {
-      const header = /^\[\s*([^\[\]]+?)\s*\]$/.exec(trimmed);
-      inWorkspacePackage =
-        header !== null && header[1].replace(/\s*\.\s*/g, ".") === "workspace.package";
+
+  while (pos < text.length) {
+    skipHorizontalWhitespace();
+    if (pos >= text.length) {
+      break;
+    }
+    if (text[pos] === "#") {
+      skipComment();
+    }
+    if (pos >= text.length) {
+      break;
+    }
+    if (text[pos] === "\r" && text[pos + 1] === "\n") {
+      pos += 2;
       continue;
     }
-    if (!inWorkspacePackage) continue;
-    const keyMatch = /^version\s*=\s*(.+)$/.exec(trimmed);
-    if (!keyMatch) continue;
-    if (foundVersion !== null) {
-      throw new Error("Duplicate version entry in Cargo.toml [workspace.package]");
+    if (text[pos] === "\n") {
+      pos += 1;
+      continue;
     }
-    const valueMatch = /^(?:"([^"\\]+)"|'([^']+)')$/.exec(keyMatch[1].trim());
-    if (!valueMatch) {
-      throw new Error("Invalid version value in Cargo.toml [workspace.package]");
+
+    if (text.startsWith("[[", pos)) {
+      pos += 2;
+      skipHorizontalWhitespace();
+      parseDottedKey();
+      skipHorizontalWhitespace();
+      if (!text.startsWith("]]", pos)) {
+        throw new Error("Malformed TOML array-of-tables header in Cargo.toml");
+      }
+      pos += 2;
+      consumeEndOfStatement();
+      // Array-of-tables headers are never the [workspace.package] table.
+      inWorkspacePackage = false;
+      continue;
     }
-    foundVersion = valueMatch[1] ?? valueMatch[2];
+
+    if (text[pos] === "[") {
+      pos += 1;
+      skipHorizontalWhitespace();
+      const segments = parseDottedKey();
+      skipHorizontalWhitespace();
+      if (text[pos] !== "]") {
+        throw new Error("Malformed TOML table header in Cargo.toml");
+      }
+      pos += 1;
+      consumeEndOfStatement();
+      inWorkspacePackage =
+        segments.length === 2 && segments[0] === "workspace" && segments[1] === "package";
+      continue;
+    }
+
+    const keySegments = parseDottedKey();
+    skipHorizontalWhitespace();
+    if (text[pos] !== "=") {
+      throw new Error("Expected '=' after key in Cargo.toml");
+    }
+    pos += 1;
+    skipHorizontalWhitespace();
+
+    if (inWorkspacePackage && keySegments.length === 1 && keySegments[0] === "version") {
+      if (foundVersion !== null) {
+        throw new Error("Duplicate version entry in Cargo.toml [workspace.package]");
+      }
+      let value;
+      try {
+        value = readVersionStringValue();
+        consumeEndOfStatement();
+      } catch (error) {
+        throw new Error(`Invalid version value in Cargo.toml [workspace.package]: ${error.message}`, {
+          cause: error,
+        });
+      }
+      if (value.trim().length === 0) {
+        throw new Error("Invalid version value in Cargo.toml [workspace.package]");
+      }
+      foundVersion = value;
+      continue;
+    }
+
+    skipTomlValue();
+    consumeEndOfStatement();
   }
+
   if (foundVersion === null) {
     throw new Error("Missing version in Cargo.toml [workspace.package]");
   }
   return foundVersion;
 }
 
-function verifyRepoManifests(expectedVersion) {
-  const cargoVersion = readCargoWorkspaceVersion(new URL("../Cargo.toml", import.meta.url));
+export function verifyRepoManifests(expectedVersion, repoRoot = DEFAULT_REPO_ROOT) {
+  const resolvedRepoRoot = resolvePathArg(repoRoot, "repoRoot");
+  const cargoVersion = readCargoWorkspaceVersion(join(resolvedRepoRoot, "Cargo.toml"));
   if (cargoVersion !== expectedVersion) {
     throw new Error(
       `Release tag version ${expectedVersion} does not match Cargo.toml [workspace.package].version (${cargoVersion})`,
@@ -93,7 +521,7 @@ function verifyRepoManifests(expectedVersion) {
   }
 
   const sdkManifest = JSON.parse(
-    readFileSync(new URL("./orno/package.json", import.meta.url), "utf8"),
+    readFileSync(join(resolvedRepoRoot, "npm", "orno", "package.json"), "utf8"),
   );
   if (sdkManifest.version !== expectedVersion) {
     throw new Error(
@@ -126,7 +554,7 @@ function verifyRepoManifests(expectedVersion) {
   }
 }
 
-function parseSha256Sidecar(content, expectedArchiveName, sidecarName) {
+export function parseSha256Sidecar(content, expectedArchiveName, sidecarName) {
   const lines = content.split(/\r?\n/);
   while (lines.length > 0 && lines[lines.length - 1] === "") {
     lines.pop();
@@ -149,6 +577,126 @@ function parseSha256Sidecar(content, expectedArchiveName, sidecarName) {
   return digestHex;
 }
 
+function describeNonRegularFile(stat) {
+  if (stat.isSymbolicLink()) return "symlink";
+  if (stat.isDirectory()) return "directory";
+  if (stat.isFIFO()) return "FIFO";
+  if (stat.isSocket()) return "socket";
+  if (stat.isCharacterDevice() || stat.isBlockDevice()) return "device";
+  return "non-regular file";
+}
+
+// Reject symlinks and special files before reading external release inputs, and
+// reopen with O_NOFOLLOW + fstatSync on POSIX to eliminate symlink swap races.
+function openVerifiedRegularFile(filePath, label) {
+  let lstat;
+  try {
+    lstat = lstatSync(filePath);
+  } catch (error) {
+    throw new Error(`Failed to inspect ${label}: ${error.message}`, { cause: error });
+  }
+  if (!lstat.isFile()) {
+    throw new Error(
+      `Refusing ${describeNonRegularFile(lstat)} for ${label}: ${filePath} (expected a regular file)`,
+    );
+  }
+
+  const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+  let fd;
+  try {
+    fd = openSync(filePath, openFlags);
+  } catch (error) {
+    if (error?.code === "ELOOP") {
+      throw new Error(`Refusing symlink for ${label}: ${filePath} (expected a regular file)`, {
+        cause: error,
+      });
+    }
+    throw new Error(`Failed to open ${label}: ${error.message}`, { cause: error });
+  }
+
+  try {
+    const fstat = fstatSync(fd);
+    if (!fstat.isFile()) {
+      throw new Error(
+        `Refusing non-regular file for ${label}: ${filePath} (expected a regular file)`,
+      );
+    }
+    return fd;
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+function readRegularTextFile(filePath, label) {
+  const fd = openVerifiedRegularFile(filePath, label);
+  try {
+    const chunks = [];
+    const buf = Buffer.allocUnsafe(IO_CHUNK_BYTES);
+    let totalBytes = 0;
+    while (true) {
+      const bytesRead = readSync(fd, buf, 0, buf.length, null);
+      if (bytesRead === 0) {
+        break;
+      }
+      totalBytes += bytesRead;
+      if (totalBytes > MAX_SIDECAR_BYTES) {
+        throw new Error(`${label} exceeds maximum allowed size (${MAX_SIDECAR_BYTES} bytes)`);
+      }
+      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, totalBytes).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function copyVerifiedRegularFile(srcPath, destPath, label, mode) {
+  const srcFd = openVerifiedRegularFile(srcPath, label);
+  let destFd;
+  try {
+    destFd = openSync(destPath, "w", mode);
+    const buf = Buffer.allocUnsafe(IO_CHUNK_BYTES);
+    while (true) {
+      const bytesRead = readSync(srcFd, buf, 0, buf.length, null);
+      if (bytesRead === 0) {
+        break;
+      }
+      let offset = 0;
+      while (offset < bytesRead) {
+        offset += writeSync(destFd, buf, offset, bytesRead - offset);
+      }
+    }
+  } finally {
+    try {
+      if (destFd !== undefined) {
+        closeSync(destFd);
+      }
+    } finally {
+      closeSync(srcFd);
+    }
+  }
+  chmodSync(destPath, mode);
+}
+
+function sha256FileDigest(filePath) {
+  const hash = createHash("sha256");
+  const buf = Buffer.allocUnsafe(IO_CHUNK_BYTES);
+  const fd = openSync(filePath, "r");
+  try {
+    while (true) {
+      const bytesRead = readSync(fd, buf, 0, buf.length, null);
+      if (bytesRead === 0) {
+        break;
+      }
+      hash.update(buf.subarray(0, bytesRead));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest();
+}
+
 function stageAndVerifyArchives(tag, releaseDir, archiveStageDir) {
   // Stage every archive into the private temp dir and verify its SHA-256 before
   // extracting anything so bad inputs fail early and extraction never reopens
@@ -161,10 +709,14 @@ function stageAndVerifyArchives(tag, releaseDir, archiveStageDir) {
     const archiveName = `${base}.${windows ? "zip" : "tar.gz"}`;
     const sidecarName = `${base}.sha256`;
 
+    const sidecarPath = join(releaseDir, sidecarName);
     let sidecarContent;
     try {
-      sidecarContent = readFileSync(join(releaseDir, sidecarName), "utf8");
+      sidecarContent = readRegularTextFile(sidecarPath, `SHA-256 sidecar ${sidecarName}`);
     } catch (error) {
+      if (error.message.startsWith("Refusing ") || error.message.startsWith("Failed to ")) {
+        throw error;
+      }
       throw new Error(`Failed to read SHA-256 sidecar ${sidecarName}: ${error.message}`, {
         cause: error,
       });
@@ -172,10 +724,14 @@ function stageAndVerifyArchives(tag, releaseDir, archiveStageDir) {
     const expectedHex = parseSha256Sidecar(sidecarContent, archiveName, sidecarName);
 
     const stagedArchive = join(archiveStageDir, archiveName);
-    copyFileSync(join(releaseDir, archiveName), stagedArchive);
-    chmodSync(stagedArchive, 0o600);
+    copyVerifiedRegularFile(
+      join(releaseDir, archiveName),
+      stagedArchive,
+      `release archive ${archiveName}`,
+      0o600,
+    );
 
-    const actualDigest = createHash("sha256").update(readFileSync(stagedArchive)).digest();
+    const actualDigest = sha256FileDigest(stagedArchive);
     const expectedDigest = Buffer.from(expectedHex, "hex");
     if (!timingSafeEqual(actualDigest, expectedDigest)) {
       throw new Error(
@@ -184,6 +740,7 @@ function stageAndVerifyArchives(tag, releaseDir, archiveStageDir) {
     }
 
     verified.push({
+      target,
       os,
       cpu,
       windows,
@@ -195,14 +752,62 @@ function stageAndVerifyArchives(tag, releaseDir, archiveStageDir) {
   return verified;
 }
 
-function verifyHostBinaryVersion(executable, expectedVersion) {
+function buildScrubbedHostEnv() {
+  // Scrub parent secrets such as GH_TOKEN/NPM_TOKEN so executing the extracted
+  // release binary cannot read caller credentials.
+  const keys =
+    process.platform === "win32"
+      ? [...HOST_ENV_ALLOWLIST, ...HOST_WIN32_ENV_ALLOWLIST]
+      : HOST_ENV_ALLOWLIST;
+  const env = {};
+  for (const key of keys) {
+    if (process.env[key] !== undefined) {
+      env[key] = process.env[key];
+    }
+  }
+  return env;
+}
+
+function formatStderr(stderr) {
+  if (typeof stderr === "string") {
+    return stderr.trim();
+  }
+  if (Buffer.isBuffer(stderr)) {
+    return stderr.toString("utf8").trim();
+  }
+  return "";
+}
+
+export function verifyHostBinaryVersion(executable, expectedVersion, options = {}) {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_HOST_VERSION_TIMEOUT_MS;
   let stdout;
   try {
-    stdout = execFileSync(executable, ["--version"], { encoding: "utf8" });
-  } catch (error) {
-    throw new Error(`Host binary --version check failed for ${executable}: ${error.message}`, {
-      cause: error,
+    stdout = execFileSync(executable, ["--version"], {
+      encoding: "utf8",
+      timeout: timeoutMs,
+      stdio: ["ignore", "pipe", "pipe"],
+      cwd: dirname(executable),
+      env: buildScrubbedHostEnv(),
     });
+  } catch (error) {
+    if (error?.code === "EACCES" || error?.code === "EPERM") {
+      throw new Error(
+        `Cannot execute host binary ${executable} (${error.code}): the staging directory may be mounted noexec or lack execute permission. Set ORNO_PACK_STAGE_DIR (or TMPDIR) to a directory on an executable filesystem.`,
+        { cause: error },
+      );
+    }
+    const stderrText = formatStderr(error?.stderr);
+    const stderrSuffix = stderrText ? ` (stderr: ${stderrText})` : "";
+    if (error?.code === "ETIMEDOUT" || error?.killed) {
+      throw new Error(
+        `Host binary --version check timed out after ${timeoutMs}ms for ${executable}${stderrSuffix}`,
+        { cause: error },
+      );
+    }
+    throw new Error(
+      `Host binary --version check failed for ${executable}: ${error?.message ?? String(error)}${stderrSuffix}`,
+      { cause: error },
+    );
   }
   const actual = stdout.replace(/\r?\n$/, "");
   const expected = `orno ${expectedVersion}`;
@@ -211,66 +816,201 @@ function verifyHostBinaryVersion(executable, expectedVersion) {
   }
 }
 
-const [tag, releaseDir, outputDir] = process.argv.slice(2);
-if (!/^v\d+\.\d+\.\d+(?:-[\da-zA-Z.-]+)?$/.test(tag ?? "") || !releaseDir || !outputDir) {
-  throw new Error("Usage: node npm/package-binaries.mjs <release tag> <release archives> <output>");
+function resolveStageRoot(stageRoot) {
+  if (stageRoot !== undefined) {
+    const resolved = resolvePathArg(stageRoot, "stageRoot");
+    mkdirSync(resolved, { recursive: true });
+    return resolved;
+  }
+  const envStageDir = process.env.ORNO_PACK_STAGE_DIR;
+  if (envStageDir) {
+    const resolved = resolve(envStageDir);
+    mkdirSync(resolved, { recursive: true });
+    return resolved;
+  }
+  return tmpdir();
 }
 
-const version = tag.slice(1);
-verifyRepoManifests(version);
+function moveTarballIntoOutput(srcPath, destPath) {
+  try {
+    renameSync(srcPath, destPath);
+    return;
+  } catch (error) {
+    if (error?.code !== "EXDEV") {
+      throw error;
+    }
+  }
+  const tempDest = join(
+    dirname(destPath),
+    `.${basename(destPath)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+  );
+  let destCreated = false;
+  try {
+    copyFileSync(srcPath, tempDest);
+    renameSync(tempDest, destPath);
+    destCreated = true;
+    unlinkSync(srcPath);
+  } catch (error) {
+    rmSync(tempDest, { force: true });
+    if (destCreated) {
+      rmSync(destPath, { force: true });
+    }
+    throw error;
+  }
+}
 
-const output = resolve(outputDir);
-const temp = mkdtempSync(join(tmpdir(), "orno-platform-pack-"));
-try {
-  chmodSync(temp, 0o700);
-  const archiveStageDir = join(temp, "archives");
-  mkdirSync(archiveStageDir, { mode: 0o700 });
-  chmodSync(archiveStageDir, 0o700);
+export function packageBinaries({
+  tag,
+  releaseDir,
+  outputDir,
+  repoRoot = DEFAULT_REPO_ROOT,
+  stageRoot,
+  hostVersionTimeoutMs,
+  warn = console.warn,
+  hostPlatform = process.platform,
+  hostArch = process.arch,
+} = {}) {
+  if (!/^v\d+\.\d+\.\d+(?:-[\da-zA-Z.-]+)?$/.test(tag ?? "") || !releaseDir || !outputDir) {
+    throw new Error("Usage: node npm/package-binaries.mjs <release tag> <release archives> <output>");
+  }
 
-  const verifiedTargets = stageAndVerifyArchives(tag, releaseDir, archiveStageDir);
-  const stagedPackages = [];
+  const resolvedRepoRoot = resolvePathArg(repoRoot, "repoRoot");
+  const version = tag.slice(1);
+  verifyRepoManifests(version, resolvedRepoRoot);
 
-  for (const { os, cpu, windows, binary, name, stagedArchive } of verifiedTargets) {
-    const stage = join(temp, name);
-    mkdirSync(stage, { mode: 0o700 });
-    const executable = join(stage, binary);
-    const fd = openSync(executable, "w");
+  const output = resolve(outputDir);
+  const resolvedStageRoot = resolveStageRoot(stageRoot);
+  const temp = mkdtempSync(join(resolvedStageRoot, "orno-platform-pack-"));
+  try {
+    // Re-apply explicit modes after directory creation so process umask cannot
+    // weaken private staging isolation.
+    chmodSync(temp, 0o700);
+    const archiveStageDir = join(temp, "archives");
+    mkdirSync(archiveStageDir, { mode: 0o700 });
+    chmodSync(archiveStageDir, 0o700);
+
+    const verifiedTargets = stageAndVerifyArchives(tag, releaseDir, archiveStageDir);
+    const stagedPackages = [];
+    let verifiedHostBinary = false;
+
+    for (const { target, os, cpu, windows, binary, name, stagedArchive } of verifiedTargets) {
+      const stage = join(temp, name);
+      mkdirSync(stage, { mode: 0o700 });
+      chmodSync(stage, 0o700);
+      const executable = join(stage, binary);
+      const fd = openSync(executable, "w");
+      try {
+        const command = windows ? "unzip" : "tar";
+        const args = [windows ? "-p" : "-xOzf", stagedArchive, binary];
+        execFileSync(command, args, { stdio: ["ignore", fd, "inherit"] });
+      } finally {
+        closeSync(fd);
+      }
+
+      const extractedStat = statSync(executable);
+      if (!extractedStat.isFile() || extractedStat.size <= 0) {
+        throw new Error(
+          `Extracted binary for target ${target} (${name}) is missing, non-regular, or empty: ${executable}`,
+        );
+      }
+      chmodSync(executable, 0o755);
+
+      if (os === hostPlatform && cpu === hostArch) {
+        verifyHostBinaryVersion(executable, version, { timeoutMs: hostVersionTimeoutMs });
+        verifiedHostBinary = true;
+      }
+
+      copyFileSync(join(resolvedRepoRoot, "LICENSE"), join(stage, "LICENSE"));
+      writeFileSync(join(stage, "README.md"), platformReadme(`@doctormozg/${name}`, os, cpu));
+      const manifest = {
+        name: `@doctormozg/${name}`,
+        version,
+        description: `Orno executable for ${os} ${cpu}`,
+        license: "AGPL-3.0-only",
+        repository: { type: "git", url: "git+https://github.com/DoctorMozg/orno.git" },
+        os: [os],
+        cpu: [cpu],
+        files: [binary],
+        publishConfig: { access: "public" },
+      };
+      writeFileSync(join(stage, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+      stagedPackages.push({ name, stage });
+    }
+
+    if (!verifiedHostBinary) {
+      warn(
+        `Warning: skipping host binary --version check because no release target matches ${hostPlatform}/${hostArch}`,
+      );
+    }
+
+    // Pack all targets inside a private staging directory before touching
+    // outputDir so a failure on any package never leaves partial tarballs behind.
+    const packDir = join(temp, "packed");
+    mkdirSync(packDir, { mode: 0o700 });
+    chmodSync(packDir, 0o700);
+
+    for (const { stage } of stagedPackages) {
+      execFileSync("npm", ["pack", stage, "--ignore-scripts", "--pack-destination", packDir], {
+        stdio: "inherit",
+      });
+    }
+
+    const expectedTarballs = stagedPackages.map(({ name }) => `doctormozg-${name}-${version}.tgz`);
+    const expectedSet = new Set(expectedTarballs);
+    for (const entryName of readdirSync(packDir)) {
+      if (!expectedSet.has(entryName)) {
+        throw new Error(`Unexpected packed artifact in staging directory: ${entryName}`);
+      }
+    }
+    for (const tarballName of expectedTarballs) {
+      const packedPath = join(packDir, tarballName);
+      let packedStat;
+      try {
+        packedStat = lstatSync(packedPath);
+      } catch (error) {
+        throw new Error(`Expected packed tarball missing from staging directory: ${tarballName}`, {
+          cause: error,
+        });
+      }
+      if (!packedStat.isFile() || packedStat.size <= 0) {
+        throw new Error(`Packed tarball is not a non-empty regular file: ${tarballName}`);
+      }
+    }
+
+    mkdirSync(output, { recursive: true });
+    const movedDestinations = [];
     try {
-      const command = windows ? "unzip" : "tar";
-      const args = [windows ? "-p" : "-xOzf", stagedArchive, binary];
-      execFileSync(command, args, { stdio: ["ignore", fd, "inherit"] });
-    } finally {
-      closeSync(fd);
+      for (const tarballName of expectedTarballs) {
+        const destPath = join(output, tarballName);
+        moveTarballIntoOutput(join(packDir, tarballName), destPath);
+        movedDestinations.push(destPath);
+      }
+    } catch (error) {
+      for (const destPath of movedDestinations) {
+        rmSync(destPath, { force: true });
+      }
+      throw error;
     }
-    chmodSync(executable, 0o755);
-
-    if (os === process.platform && cpu === process.arch) {
-      verifyHostBinaryVersion(executable, version);
-    }
-
-    copyFileSync(new URL("../LICENSE", import.meta.url), join(stage, "LICENSE"));
-    writeFileSync(join(stage, "README.md"), platformReadme(`@doctormozg/${name}`, os, cpu));
-    const manifest = {
-      name: `@doctormozg/${name}`,
-      version,
-      description: `Orno executable for ${os} ${cpu}`,
-      license: "AGPL-3.0-only",
-      repository: { type: "git", url: "git+https://github.com/DoctorMozg/orno.git" },
-      os: [os],
-      cpu: [cpu],
-      files: [binary],
-      publishConfig: { access: "public" },
-    };
-    writeFileSync(join(stage, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
-    stagedPackages.push(stage);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
   }
+}
 
-  mkdirSync(output, { recursive: true });
-  for (const stage of stagedPackages) {
-    execFileSync("npm", ["pack", stage, "--ignore-scripts", "--pack-destination", output], {
-      stdio: "inherit",
-    });
+function isCliEntrypoint() {
+  if (!process.argv[1]) {
+    return false;
   }
-} finally {
-  rmSync(temp, { recursive: true, force: true });
+  const resolvedArgv1 = resolve(process.argv[1]);
+  let entryPath;
+  try {
+    entryPath = realpathSync(resolvedArgv1);
+  } catch {
+    entryPath = resolvedArgv1;
+  }
+  return pathToFileURL(entryPath).href === import.meta.url;
+}
+
+if (isCliEntrypoint()) {
+  const [tag, releaseDir, outputDir] = process.argv.slice(2);
+  packageBinaries({ tag, releaseDir, outputDir });
 }
