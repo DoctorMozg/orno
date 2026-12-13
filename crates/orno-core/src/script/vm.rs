@@ -22,7 +22,8 @@ use crate::pipeline::spec::is_secret_name;
 use super::host::{ConsolePolicy, HostState, build_orno_host, build_prelude_host};
 use super::jail::PipelineDir;
 use super::modules::{
-    JailLoader, JailResolver, MakeRejectionSlot, ORNO_SOURCE, ORNO_SPECIFIER, Rejection,
+    JailLoader, JailResolver, MakeRejectionSlot, ModuleCache, ORNO_SOURCE, ORNO_SPECIFIER,
+    Rejection,
 };
 use super::run::{RunParams, RunRequest, Thrown};
 use super::watchdog::Watchdog;
@@ -318,7 +319,11 @@ impl Realm {
         &self.guards.runtime
     }
 
-    fn build(boot: &Boot, console_policy: Option<&ConsolePolicy>) -> Result<Self, ScriptError> {
+    fn build(
+        boot: &Boot,
+        module_cache: &Rc<RefCell<ModuleCache>>,
+        console_policy: Option<&ConsolePolicy>,
+    ) -> Result<Self, ScriptError> {
         if boot.cancel.load(Ordering::Relaxed) {
             return Err(ScriptError::Cancelled);
         }
@@ -333,10 +338,12 @@ impl Realm {
             JailResolver {
                 jail: boot.jail.clone(),
                 make_rejection: Rc::clone(&make_rejection),
+                cache: Some(Rc::clone(module_cache)),
             },
             JailLoader {
                 jail: boot.jail.clone(),
-            },
+            }
+            .with_cache(Rc::clone(module_cache)),
         );
         let guards = Guards {
             watchdog,
@@ -392,13 +399,15 @@ pub(crate) fn run(
     ready: &SyncSender<Result<Declared, ScriptError>>,
     inbox: &Receiver<Request>,
 ) {
-    let realm = match Realm::build(&boot, None) {
+    let module_cache = Rc::new(RefCell::new(ModuleCache::recording()));
+    let realm = match Realm::build(&boot, &module_cache, None) {
         Ok(realm) => realm,
         Err(e) => {
             report_load_failure(ready, e);
             return;
         },
     };
+    module_cache.borrow_mut().recording = false;
     let Some(declared) = realm.loaded.as_ref().map(|l| l.declared.clone()) else {
         report_load_failure(
             ready,
@@ -406,10 +415,11 @@ pub(crate) fn run(
         );
         return;
     };
+    let initial_declared = declared.clone();
     if ready.send(Ok(declared)).is_err() {
         return;
     }
-    serve(boot, Some(realm), inbox);
+    serve(boot, module_cache, initial_declared, Some(realm), inbox);
 }
 
 fn report_load_failure(ready: &SyncSender<Result<Declared, ScriptError>>, error: ScriptError) {
@@ -447,8 +457,14 @@ struct Loaded {
     host_state: Rc<HostState>,
 }
 
+fn declared_matches(a: &Declared, b: &Declared) -> bool {
+    a.env == b.env && a.secrets == b.secrets && a.exports_run == b.exports_run
+}
+
 struct ServeState {
     boot: Boot,
+    module_cache: Rc<RefCell<ModuleCache>>,
+    initial_declared: Declared,
     realm: Option<Realm>,
     console_policy: Option<Box<ConsolePolicy>>,
     rebuild_failure: Option<String>,
@@ -471,14 +487,33 @@ impl ServeState {
         if self.boot.cancel.load(Ordering::Relaxed) {
             return;
         }
-        match Realm::build(&self.boot, self.console_policy.as_deref()) {
+        let rebuilt = tracing::dispatcher::with_default(&self.unresolved, || {
+            Realm::build(
+                &self.boot,
+                &self.module_cache,
+                self.console_policy.as_deref(),
+            )
+        });
+        match rebuilt {
             Ok(fresh) => {
-                self.realm = Some(fresh);
-                self.rebuild_failure = None;
+                let matches = fresh.loaded.as_ref().is_some_and(|loaded| {
+                    declared_matches(&loaded.declared, &self.initial_declared)
+                });
+                if matches {
+                    self.realm = Some(fresh);
+                    self.rebuild_failure = None;
+                } else {
+                    drop(fresh);
+                    // Avoid emitting raw ScriptError details through the ambient tracing subscriber.
+                    tracing::warn!("failed to rebuild script VM realm after dirty cleanup");
+                    self.rebuild_failure =
+                        Some("failed to rebuild JS realm: declared exports diverged".to_owned());
+                }
             },
             Err(ScriptError::Cancelled) => {},
             Err(err) => {
-                tracing::warn!(error = ?err, "failed to rebuild JS realm after drain exhaustion");
+                // Keep tracing output static so unredacted paths or script messages never leak.
+                tracing::warn!("failed to rebuild script VM realm after dirty cleanup");
                 self.rebuild_failure = Some(format!("failed to rebuild JS realm: {err}"));
             },
         }
@@ -542,9 +577,17 @@ impl ServeState {
     }
 }
 
-fn serve(boot: Boot, realm: Option<Realm>, inbox: &Receiver<Request>) {
+fn serve(
+    boot: Boot,
+    module_cache: Rc<RefCell<ModuleCache>>,
+    initial_declared: Declared,
+    realm: Option<Realm>,
+    inbox: &Receiver<Request>,
+) {
     let mut state = ServeState {
         boot,
+        module_cache,
+        initial_declared,
         realm,
         console_policy: None,
         rebuild_failure: None,
@@ -1091,19 +1134,10 @@ impl Drop for DrainGuard<'_> {
     }
 }
 
-/// Drain any `QuickJS` microtasks left behind by an interrupted or finished phase
-/// while `host_state.run` is `None`, native host capabilities and console
-/// buffering are gated, and the active run token is retired. Returns `false`
-/// when retirement fails or the job queue cannot empty cleanly within the
-/// bound, so the caller can rebuild a clean realm without poisoning the whole VM.
-fn drain_leftover_jobs(realm: &Realm) -> bool {
+fn retire_active_run(realm: &Realm, loaded: &Loaded) -> bool {
     let _headroom = MemoryHeadroomGuard::enter(realm.runtime(), realm.guards.limits.memory_bytes);
-    let clean = realm.context().with(|ctx| {
-        let Some(loaded) = realm.loaded.as_ref() else {
-            return false;
-        };
-        let drain_guard = DrainGuard::enter(&loaded.host_state, &realm.guards.watchdog);
-        let retired_ok = match loaded.prelude.retire_run.clone().restore(&ctx) {
+    realm.context().with(
+        |ctx| match loaded.prelude.retire_run.clone().restore(&ctx) {
             Ok(retire_run) => {
                 if retire_run.call::<_, ()>(()).is_ok() {
                     true
@@ -1115,40 +1149,71 @@ fn drain_leftover_jobs(realm: &Realm) -> bool {
                 }
             },
             Err(_) => false,
-        };
-        realm.guards.watchdog.arm_drain_abort();
-        let drain_deadline = Instant::now().checked_add(DRAIN_DEADLINE);
-        let mut drained = false;
-        let mut popped_errors: usize = 0;
-        while popped_errors < MAX_DRAIN_JOB_ERRORS {
-            match ctx.drain_jobs() {
-                Ok(()) => {
-                    drained = true;
+        },
+    )
+}
+
+fn drain_queued_jobs(ctx: &Ctx<'_>) -> bool {
+    let drain_deadline = Instant::now().checked_add(DRAIN_DEADLINE);
+    let mut popped_errors: usize = 0;
+    while popped_errors < MAX_DRAIN_JOB_ERRORS {
+        match ctx.drain_jobs() {
+            Ok(()) => return true,
+            Err(_job) => {
+                popped_errors += 1;
+                if popped_errors.is_multiple_of(64)
+                    && drain_deadline.is_some_and(|d| Instant::now() >= d)
+                {
                     break;
-                },
-                Err(_job) => {
-                    popped_errors += 1;
-                    if popped_errors.is_multiple_of(64)
-                        && drain_deadline.is_some_and(|d| Instant::now() >= d)
-                    {
-                        break;
-                    }
-                },
-            }
+                }
+            },
         }
-        if !drained && ctx.drain_jobs().is_ok() {
-            drained = true;
-        }
-        drop(drain_guard);
-        if !retired_ok {
-            tracing::warn!("failed to retire JS run cleanly; rebuilding realm");
-        } else if !drained {
-            tracing::warn!("leftover JS job queue did not drain cleanly; rebuilding realm");
-        }
-        retired_ok && drained
-    });
+    }
+    ctx.drain_jobs().is_ok()
+}
+
+fn post_gc_memory_clean(realm: &Realm) -> bool {
+    let limit = realm.guards.limits.memory_bytes;
+    if limit == 0 {
+        return true;
+    }
+    let usage = realm.runtime().memory_usage();
+    let live_bytes = usize::try_from(usage.malloc_size.max(0)).unwrap_or(usize::MAX);
+    let max_clean_bytes = if limit >= 256 * 1024 {
+        limit - 64 * 1024
+    } else {
+        limit.saturating_sub(limit / 4)
+    };
+    live_bytes <= max_clean_bytes
+}
+
+/// Drain any `QuickJS` microtasks left behind by an interrupted or finished phase
+/// while `host_state.run` is `None`, native host capabilities and console
+/// buffering are gated, and the active run token is retired. Returns `false`
+/// when retirement fails, the job queue cannot empty cleanly within the
+/// bound, or post-GC live heap usage stays too close to `limits.memory_bytes`,
+/// so the caller can rebuild a clean realm without poisoning the whole VM.
+fn drain_leftover_jobs(realm: &Realm) -> bool {
+    let Some(loaded) = realm.loaded.as_ref() else {
+        return false;
+    };
+    let drain_guard = DrainGuard::enter(&loaded.host_state, &realm.guards.watchdog);
+    // Grant headroom only while retiring the active run handle; drop it before
+    // draining leftover user microtasks so queued jobs stay within limits.
+    let retired_ok = retire_active_run(realm, loaded);
+    realm.guards.watchdog.arm_drain_abort();
+    let drained = realm.context().with(|ctx| drain_queued_jobs(&ctx));
+    drop(drain_guard);
     realm.runtime().run_gc();
-    clean
+    let memory_clean = post_gc_memory_clean(realm);
+    if !retired_ok {
+        tracing::warn!("failed to retire JS run cleanly; rebuilding realm");
+    } else if !drained {
+        tracing::warn!("leftover JS job queue did not drain cleanly; rebuilding realm");
+    } else if !memory_clean {
+        tracing::warn!("post-GC JS heap stayed near memory limit; rebuilding realm");
+    }
+    retired_ok && drained && memory_clean
 }
 
 /// Run `run(ctx)` to completion and report it on the run's channel. Returns

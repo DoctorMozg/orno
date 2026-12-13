@@ -2131,3 +2131,272 @@ async fn module_rejection_error_exposes_no_own_symbols_and_preserves_classificat
         other => panic!("expected ModuleRejected, got {other:?}"),
     }
 }
+
+enum HelperDiskMutation {
+    Overwrite,
+    Delete,
+}
+
+fn setup_cached_helper_vm() -> (TempDir, std::path::PathBuf, ScriptVm) {
+    let dir = TempDir::new().expect("tempdir");
+    let helper_path = dir.path().join("helper.js");
+    std::fs::write(&helper_path, "export const tag = \"v1\";\n").expect("write helper");
+    std::fs::write(
+        dir.path().join("pipeline.js"),
+        "import { tag } from \"./helper.js\";\n\
+         export const env = [\"E1\"];\n\
+         export function plan() { return { tag }; }\n\
+         export async function run(ctx) {\n\
+           if (ctx.run.id === \"run1\") {\n\
+             const h = {};\n\
+             const p = new Proxy(() => {}, h);\n\
+             h.apply = queueMicrotask.bind(null, p);\n\
+             for (let i = 0; i < 16384; i++) {\n\
+               queueMicrotask(p);\n\
+             }\n\
+             await ctx.agent.triage(\"gate\");\n\
+             return \"unreachable\";\n\
+           }\n\
+           const r = await ctx.agent.triage(ctx.run.id);\n\
+           return { tag, ok: r.text };\n\
+         }\n",
+    )
+    .expect("write pipeline");
+
+    let vm = ScriptVm::load(&dir.path().join("pipeline.js"), &ScriptLimits::default())
+        .expect("module loads");
+    (dir, helper_path, vm)
+}
+
+async fn abort_run1_at_gate(vm: &ScriptVm) {
+    let mut run1 = vm
+        .run(params_with_id("run1", Duration::from_secs(5)))
+        .expect("run1 starts");
+    let call1 = next_call_bounded(&mut run1, "run1 gate call").await;
+    assert_eq!(call1.kind, HostKind::Agent);
+    assert_eq!(call1.node_id(), "triage#1");
+    assert_eq!(call1.payload["prompt"], "gate");
+
+    run1.abort();
+    assert!(matches!(
+        finished_bounded(&mut run1, "run1 aborted").await,
+        Err(ScriptError::Cancelled)
+    ));
+    drop(call1);
+}
+
+async fn assert_dirty_rebuild_replays_initial_helper(mutation: HelperDiskMutation) {
+    let (_dir, helper_path, vm) = setup_cached_helper_vm();
+    let plan_env = BTreeMap::from([("E1".to_string(), "one".to_string())]);
+    assert_eq!(
+        vm.plan(plan_env.clone()).expect("initial plan ok"),
+        json!({ "tag": "v1" })
+    );
+
+    match mutation {
+        HelperDiskMutation::Overwrite => {
+            std::fs::write(&helper_path, "export const tag = \"tampered\";\n")
+                .expect("overwrite helper");
+        },
+        HelperDiskMutation::Delete => {
+            std::fs::remove_file(&helper_path).expect("delete helper");
+        },
+    }
+
+    abort_run1_at_gate(&vm).await;
+
+    let mut run2 = vm
+        .run(params_with_id("run2", Duration::from_secs(5)))
+        .expect("run2 starts");
+    let call2 = next_call_bounded(&mut run2, "run2 call after rebuild").await;
+    assert_eq!(call2.kind, HostKind::Agent);
+    assert_eq!(call2.node_id(), "triage#1");
+    assert_eq!(call2.payload["prompt"], "run2");
+    call2.resolve(&json!({ "text": "run2-ok" }));
+
+    let out2 = finished_bounded(&mut run2, "run2 finish after rebuild")
+        .await
+        .expect("run2 must succeed with cached initial helper")
+        .expect("run2 value");
+    assert_eq!(out2["tag"], json!("v1"));
+    assert_eq!(out2["ok"], json!("run2-ok"));
+    assert_eq!(
+        vm.plan(plan_env)
+            .expect("plan() after rebuild must replay initial helper"),
+        json!({ "tag": "v1" })
+    );
+}
+
+#[tokio::test]
+async fn dirty_realm_rebuild_replays_cached_helper_after_disk_overwrite() {
+    assert_dirty_rebuild_replays_initial_helper(HelperDiskMutation::Overwrite).await;
+}
+
+#[tokio::test]
+async fn dirty_realm_rebuild_replays_cached_helper_after_disk_deletion() {
+    assert_dirty_rebuild_replays_initial_helper(HelperDiskMutation::Delete).await;
+}
+
+#[tokio::test]
+async fn module_scope_oom_retention_triggers_dirty_realm_rebuild_and_clean_reuse() {
+    let dir = TempDir::new().expect("tempdir");
+    std::fs::write(
+        dir.path().join("pipeline.js"),
+        "const retained = [];\n\
+         export function plan() {\n\
+           return { ok: true, retainedLen: retained.length };\n\
+         }\n\
+         export async function run(ctx) {\n\
+           if (ctx.run.id === \"run1\") {\n\
+             while (true) {\n\
+               retained.push(\"x\".repeat(16 * 1024));\n\
+             }\n\
+           }\n\
+           const r = await ctx.agent.triage(ctx.run.id);\n\
+           return { ok: true, retainedLen: retained.length, reply: r.text };\n\
+         }\n",
+    )
+    .expect("write pipeline");
+
+    let memory_bytes = 2 * 1024 * 1024;
+    let limits = ScriptLimits {
+        memory_bytes,
+        ..ScriptLimits::default()
+    };
+    let vm = ScriptVm::load(&dir.path().join("pipeline.js"), &limits).expect("module loads");
+
+    let mut run1 = vm
+        .run(params_with_id("run1", Duration::from_secs(5)))
+        .expect("run1 starts");
+    match finished_bounded(&mut run1, "run1 module-scope OOM")
+        .await
+        .expect_err("run1 must fail with MemoryLimit")
+    {
+        ScriptError::MemoryLimit { limit_bytes } => {
+            assert_eq!(limit_bytes, memory_bytes);
+        },
+        other => panic!("expected MemoryLimit({memory_bytes}), got {other:?}"),
+    }
+
+    let plan_val = vm
+        .plan(BTreeMap::new())
+        .expect("plan() must succeed cleanly after OOM realm rebuild");
+    assert_eq!(plan_val, json!({ "ok": true, "retainedLen": 0 }));
+
+    let mut run2 = vm
+        .run(params_with_id("run2", Duration::from_secs(5)))
+        .expect("run2 starts");
+    let call2 = next_call_bounded(&mut run2, "run2 call after OOM rebuild").await;
+    assert_eq!(call2.kind, HostKind::Agent);
+    assert_eq!(call2.node_id(), "triage#1");
+    assert_eq!(call2.payload["prompt"], "run2");
+    call2.resolve(&json!({ "text": "reuse-ok" }));
+
+    let out2 = finished_bounded(&mut run2, "run2 finish after OOM rebuild")
+        .await
+        .expect("run2 must succeed cleanly after OOM realm rebuild")
+        .expect("run2 value");
+    assert_eq!(
+        out2,
+        json!({ "ok": true, "retainedLen": 0, "reply": "reuse-ok" })
+    );
+}
+
+const SUB_PROMISE_SCRIPT: &str = "\
+class SubPromise extends Promise {\n\
+  then(onFulfilled, onRejected) {\n\
+    return super.then(\n\
+      onFulfilled ? (v) => onFulfilled({ ...v, viaSubThen: true }) : undefined,\n\
+      onRejected,\n\
+    );\n\
+  }\n\
+}\n\
+export const env = [\"E1\"];\n\
+export function plan() { return {}; }\n\
+export function run(ctx) {\n\
+  if (ctx.run.id === \"sync\") {\n\
+    return new SubPromise((resolve) => resolve({ ok: true }));\n\
+  }\n\
+  if (ctx.run.id === \"pending\") {\n\
+    return new SubPromise((resolve, reject) => {\n\
+      ctx.agent.triage(\"check\").then((r) => resolve({ ok: true, reply: r.text }), reject);\n\
+    });\n\
+  }\n\
+  if (ctx.run.id === \"tamper\") {\n\
+    Promise.prototype.then = () => { throw new Error(\"tampered then\"); };\n\
+    Promise.prototype.constructor = function BogusPromise() {};\n\
+    return \"poisoned\";\n\
+  }\n\
+  return Object.freeze(Promise.resolve({ ok: true }));\n\
+}\n";
+
+#[tokio::test]
+async fn promise_subclass_custom_then_is_preserved_when_prototype_is_untampered() {
+    let dir = TempDir::new().expect("tempdir");
+    std::fs::write(dir.path().join("pipeline.js"), SUB_PROMISE_SCRIPT).expect("write fixture");
+    let vm = ScriptVm::load(&dir.path().join("pipeline.js"), &ScriptLimits::default())
+        .expect("module loads");
+
+    let mut sync_run = vm
+        .run(params_with_id("sync", Duration::from_secs(5)))
+        .expect("sync run starts");
+    let sync_out = finished_bounded(&mut sync_run, "sync SubPromise finish")
+        .await
+        .expect("sync SubPromise run must succeed")
+        .expect("sync SubPromise value");
+    assert_eq!(sync_out, json!({ "ok": true, "viaSubThen": true }));
+
+    let mut pending_run = vm
+        .run(params_with_id("pending", Duration::from_secs(5)))
+        .expect("pending run starts");
+    let call = next_call_bounded(&mut pending_run, "pending SubPromise host call").await;
+    assert_eq!(call.kind, HostKind::Agent);
+    assert_eq!(call.node_id(), "triage#1");
+    assert_eq!(call.payload["prompt"], "check");
+    call.resolve(&json!({ "text": "host-ok" }));
+
+    let pending_out = finished_bounded(&mut pending_run, "pending SubPromise finish")
+        .await
+        .expect("pending SubPromise run must succeed")
+        .expect("pending SubPromise value");
+    assert_eq!(
+        pending_out,
+        json!({ "ok": true, "reply": "host-ok", "viaSubThen": true })
+    );
+}
+
+#[tokio::test]
+async fn promise_subclass_then_works_before_tampered_prototype_isolation_on_same_vm() {
+    let dir = TempDir::new().expect("tempdir");
+    std::fs::write(dir.path().join("pipeline.js"), SUB_PROMISE_SCRIPT).expect("write fixture");
+    let vm = ScriptVm::load(&dir.path().join("pipeline.js"), &ScriptLimits::default())
+        .expect("module loads");
+
+    let mut sub_run = vm
+        .run(params_with_id("sync", Duration::from_secs(5)))
+        .expect("sub run starts");
+    let sub_out = finished_bounded(&mut sub_run, "SubPromise finish before tampering")
+        .await
+        .expect("SubPromise run must succeed")
+        .expect("SubPromise value");
+    assert_eq!(sub_out, json!({ "ok": true, "viaSubThen": true }));
+
+    let mut tamper_run = vm
+        .run(params_with_id("tamper", Duration::from_secs(5)))
+        .expect("tamper run starts");
+    assert_eq!(
+        finished_bounded(&mut tamper_run, "tamper finish")
+            .await
+            .expect("tamper run ok"),
+        Some(json!("poisoned"))
+    );
+
+    let mut frozen_run = vm
+        .run(params_with_id("frozen", Duration::from_secs(5)))
+        .expect("frozen run starts");
+    let frozen_out = finished_bounded(&mut frozen_run, "frozen plain promise finish")
+        .await
+        .expect("frozen plain promise must still settle after Promise.prototype tampering")
+        .expect("frozen plain promise value");
+    assert_eq!(frozen_out, json!({ "ok": true }));
+}

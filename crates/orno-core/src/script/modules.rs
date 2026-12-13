@@ -2,6 +2,7 @@
 //! pipeline directory, nothing else.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -25,9 +26,30 @@ pub(crate) struct Rejection {
 
 pub(crate) type MakeRejectionSlot = Rc<RefCell<Option<Persistent<Function<'static>>>>>;
 
+/// Snapshot of relative module resolutions and sources loaded during initial
+/// VM startup so dirty-realm rebuilds replay the original pipeline graph even
+/// if helper files change on disk afterward.
+#[derive(Debug, Default)]
+pub(crate) struct ModuleCache {
+    pub(crate) recording: bool,
+    pub(crate) resolved: HashMap<(String, String), String>,
+    pub(crate) sources: HashMap<String, String>,
+}
+
+impl ModuleCache {
+    pub(crate) fn recording() -> Self {
+        Self {
+            recording: true,
+            resolved: HashMap::new(),
+            sources: HashMap::new(),
+        }
+    }
+}
+
 pub(crate) struct JailResolver {
     pub(crate) jail: PipelineDir,
     pub(crate) make_rejection: MakeRejectionSlot,
+    pub(crate) cache: Option<Rc<RefCell<ModuleCache>>>,
 }
 
 fn has_import_attributes(attributes: Option<ImportAttributes<'_>>) -> bool {
@@ -52,6 +74,15 @@ impl JailResolver {
                 "only `{ORNO_SPECIFIER}` and relative paths inside the pipeline directory can be imported"
             ));
         }
+        if let Some(cache) = &self.cache
+            && let Some(cached) = cache
+                .borrow()
+                .resolved
+                .get(&(base.to_owned(), name.to_owned()))
+                .cloned()
+        {
+            return Ok(cached);
+        }
         let from_dir = Path::new(base)
             .parent()
             .ok_or_else(|| format!("importer `{base}` has no directory"))?;
@@ -62,10 +93,19 @@ impl JailResolver {
         ) {
             return Err("only `.js` and `.mjs` modules can be imported".to_string());
         }
-        resolved
+        let resolved_path = resolved
             .to_str()
             .map(str::to_owned)
-            .ok_or_else(|| "resolved module path is not valid UTF-8".to_string())
+            .ok_or_else(|| "resolved module path is not valid UTF-8".to_string())?;
+        if let Some(cache) = &self.cache {
+            let mut cache = cache.borrow_mut();
+            if cache.recording {
+                cache
+                    .resolved
+                    .insert((base.to_owned(), name.to_owned()), resolved_path.clone());
+            }
+        }
+        Ok(resolved_path)
     }
 }
 
@@ -99,6 +139,49 @@ pub(crate) struct JailLoader {
     pub(crate) jail: PipelineDir,
 }
 
+impl JailLoader {
+    pub(crate) fn with_cache(self, cache: Rc<RefCell<ModuleCache>>) -> CachedJailLoader {
+        CachedJailLoader {
+            jail: self.jail,
+            cache,
+        }
+    }
+}
+
+pub(crate) struct CachedJailLoader {
+    jail: PipelineDir,
+    cache: Rc<RefCell<ModuleCache>>,
+}
+
+fn load_from_jail<'js>(
+    jail: &PipelineDir,
+    cache: Option<&Rc<RefCell<ModuleCache>>>,
+    ctx: &Ctx<'js>,
+    name: &str,
+) -> Result<Module<'js, Declared>> {
+    if name == ORNO_SPECIFIER {
+        return Err(Error::new_loading_message(
+            name,
+            format!("built-in `{ORNO_SPECIFIER}` module cannot be reloaded on cache miss"),
+        ));
+    }
+    if let Some(cache) = cache
+        && let Some(source) = cache.borrow().sources.get(name).cloned()
+    {
+        return Module::declare(ctx.clone(), name, source);
+    }
+    let source = jail
+        .read_module(Path::new(name))
+        .map_err(|reason| Error::new_loading_message(name, reason))?;
+    if let Some(cache) = cache {
+        let mut cache = cache.borrow_mut();
+        if cache.recording {
+            cache.sources.insert(name.to_owned(), source.clone());
+        }
+    }
+    Module::declare(ctx.clone(), name, source)
+}
+
 impl Loader for JailLoader {
     fn load<'js>(
         &mut self,
@@ -106,16 +189,17 @@ impl Loader for JailLoader {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> Result<Module<'js, Declared>> {
-        if name == ORNO_SPECIFIER {
-            return Err(Error::new_loading_message(
-                name,
-                format!("built-in `{ORNO_SPECIFIER}` module cannot be reloaded on cache miss"),
-            ));
-        }
-        let source = self
-            .jail
-            .read_module(Path::new(name))
-            .map_err(|reason| Error::new_loading_message(name, reason))?;
-        Module::declare(ctx.clone(), name, source)
+        load_from_jail(&self.jail, None, ctx, name)
+    }
+}
+
+impl Loader for CachedJailLoader {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> Result<Module<'js, Declared>> {
+        load_from_jail(&self.jail, Some(&self.cache), ctx, name)
     }
 }

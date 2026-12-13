@@ -1751,26 +1751,32 @@ mod bounded_reads {
             let result = op();
             drop(tx.send(result));
         });
-        if let Ok(result) = rx.recv_timeout(Duration::from_secs(1)) {
-            handle.join().expect("fifo test thread panicked");
-            result
-        } else {
-            let path = fifo_path.to_path_buf();
-            let unblocker = std::thread::spawn(move || {
-                drop(
-                    std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(&path),
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(result) => {
+                handle.join().expect("fifo test thread panicked");
+                result
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                handle.join().expect("fifo test thread panicked");
+                unreachable!("fifo test thread exited without sending result");
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let path = fifo_path.to_path_buf();
+                std::thread::spawn(move || {
+                    // Best-effort non-blocking open for write on a detached thread so a
+                    // stuck reader can unwind without blocking the failing test on join().
+                    drop(
+                        std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(&path),
+                    );
+                });
+                panic!(
+                    "reading writerless FIFO `{}` blocked past 1s deadline",
+                    fifo_path.display()
                 );
-            });
-            drop(rx.recv_timeout(Duration::from_millis(500)));
-            drop(unblocker.join());
-            drop(handle.join());
-            panic!(
-                "reading writerless FIFO `{}` blocked past 1s deadline",
-                fifo_path.display()
-            );
+            },
         }
     }
 
