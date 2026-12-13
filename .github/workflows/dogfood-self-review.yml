@@ -19,13 +19,12 @@ name: dogfood-self-review
 #   4. Every agent is read-only: lenses and question agents can Read, Grep and
 #      Glob inside the PR-head checkout, blind reviewers get no tools at all.
 #      Mutations and network are denied at the policy level.
-#   5. Provider keys go into orno through `--secrets-file`. The runner temp
+#   5. The Anthropic key goes into orno through `--secrets-file`. The runner temp
 #      directory is outside the reviewed checkout. A separate step uses
 #      `GH_TOKEN` to post the report.
 #   6. The PR description reaches the pipeline as a file written from an env
 #      var, never interpolated into a shell line.
-#   7. The diff, changed-file text, and PR description can reach
-#      openrouter.ai or api.anthropic.com, according to the selected mode.
+#   7. The diff, changed-file text, and PR description reach api.anthropic.com.
 #      Blind reviewers receive only the diff.
 
 on:
@@ -99,11 +98,9 @@ jobs:
           fi
 
       - name: Write secrets and description files
-        id: setup
         if: steps.bootstrap.outputs.skip != 'true' && steps.empty.outputs.skip != 'true'
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set +x
@@ -111,40 +108,11 @@ jobs:
           # umask 077 ensures the files are created with mode 600 — the
           # secrets file is process-private to orno on this runner.
           umask 077
-          # The trusted checkout must advertise provider routing before it can
-          # receive an Anthropic key. Older master only accepts OpenRouter.
-          if [[ -n "$ANTHROPIC_API_KEY" ]] &&
-            grep -Fxq '// orno-self-review-capability: anthropic-routing-v1' trusted-master/examples/branch-review/pipeline.js; then
-            if [[ -n "$OPENROUTER_API_KEY" ]]; then
-              mode=mixed
-            else
-              mode=anthropic
-            fi
-          elif [[ -n "$OPENROUTER_API_KEY" ]]; then
-            mode=openrouter
-          else
-            echo "::error::Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY for self-review. The legacy pipeline on master requires OPENROUTER_API_KEY."
+          if [[ -z "$ANTHROPIC_API_KEY" || "$ANTHROPIC_API_KEY" == *[$'\r\n']* ]]; then
+            echo "::error::Set ANTHROPIC_API_KEY to a single-line value for self-review."
             exit 1
           fi
-          printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
-          echo "Self-review mode: $mode"
-          write_key() {
-            case "$2" in
-              *$'\r'*|*$'\n'*)
-                echo "::error::$1 must contain a single line." >&2
-                return 1
-                ;;
-            esac
-            printf '%s=%s\n' "$1" "$2"
-          }
-          {
-            if [[ "$mode" != openrouter ]]; then
-              write_key ANTHROPIC_API_KEY "$ANTHROPIC_API_KEY"
-            fi
-            if [[ "$mode" != anthropic ]]; then
-              write_key OPENROUTER_API_KEY "$OPENROUTER_API_KEY"
-            fi
-          } > "${RUNNER_TEMP}/orno-secrets.env"
+          printf 'ANTHROPIC_API_KEY=%s\n' "$ANTHROPIC_API_KEY" > "${RUNNER_TEMP}/orno-secrets.env"
           printf '%s\n' "$PR_BODY" > "${RUNNER_TEMP}/pr-body.md"
 
       - name: Run branch review
@@ -161,14 +129,14 @@ jobs:
           # reviews the PR's own change rather than the live master tip.
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_BODY_FILE: ${{ runner.temp }}/pr-body.md
-          REVIEW_MODE: ${{ steps.setup.outputs.mode }}
+          REVIEW_MODE: anthropic
           ANTHROPIC_REVIEW_MAX_COST_USD: ${{ vars.ANTHROPIC_REVIEW_MAX_COST_USD || '5' }}
         with:
           version: v2.3.0
           pipeline: trusted-master/examples/branch-review/pipeline.js
           secrets-file: ${{ runner.temp }}/orno-secrets.env
-          # Up to 16 calls start together when OpenRouter covers the blind wave.
-          args: --max-parallel 16
+          # Lenses, blind reviewers and the questioner start together: 10 calls.
+          args: --max-parallel 10
 
       - name: Cleanup secrets file
         # The remaining steps read the saved report in pr-head.

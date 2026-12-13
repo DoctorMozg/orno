@@ -24,7 +24,6 @@ import { renderReport } from "./lib/report.js";
 export const env = ["PR_REPO", "PR_BASE_SHA", "PR_BODY_FILE", "REVIEW_MODE", "ANTHROPIC_REVIEW_MAX_COST_USD"];
 export const secrets = ["ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"];
 
-// orno-self-review-capability: anthropic-routing-v1
 // Direct Anthropic and OpenRouter list prices on 2026-12-08
 // in USD per million tokens: input, output, and cache reads where set.
 const MODELS = {

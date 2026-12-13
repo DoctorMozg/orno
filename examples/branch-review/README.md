@@ -190,14 +190,14 @@ For that workload the middleware was a guardrail, not a large saver: it bounds h
 
 `.github/workflows/dogfood-self-review.yml` runs this pipeline on every non-fork pull request. The job id stays `self-review` so branch protection still matches it.
 
-- **Trusted checkout.** The pipeline, `lib/` and prompts come from a `master` checkout. The PR head is checked out separately and is only `PR_REPO`, so a PR cannot rewrite reviewer policy.
+- **Trusted checkout.** The pipeline, `lib/` and prompts come from a `master` commit, pinned to the last one the pinned binary accepts. The PR head is checked out separately and is only `PR_REPO`, so a PR cannot rewrite reviewer policy.
 - **Pinned binary.** `DoctorMozg/orno@v2.3.0` installs orno, and it is never built from the PR commit. Core fixes reach CI only when the pin moves, so a new orno release needs a pin bump here.
-- **Parallelism.** `--max-parallel 16`, matching the busiest mode.
+- **Parallelism.** `--max-parallel 10`, matching Anthropic mode.
 - **PR body via env, then file.** The description goes through an env var into `${RUNNER_TEMP}/pr-body.md` and reaches the pipeline as `PR_BODY_FILE`. It is never interpolated into a shell line.
-- **Provider selection.** With both GitHub secrets, CI selects mixed mode. With only `ANTHROPIC_API_KEY` it selects Anthropic mode, and with only `OPENROUTER_API_KEY` it selects OpenRouter mode. With neither, setup fails.
-- **Data sent to providers.** Setting `ANTHROPIC_API_KEY` enables direct requests to `api.anthropic.com`. Context-aware reviewers can receive the diff, changed-file text, PR description and repository snippets. Blind reviewers receive only the diff. OpenRouter requests go to `openrouter.ai`.
-- **Secrets.** The setup step writes the selected credentials to a mode-600 file in the runner temp directory. Orno gets the file through `--secrets-file` and the workflow removes it immediately after the run. The workflow passes the mode as a non-secret env value. A separate step uses `GH_TOKEN` to post the saved report. This setup assumes people allowed to modify and run workflows in the repository are trusted with access to repository Actions secrets.
-- **Claude cost cap.** Set the GitHub repository variable `ANTHROPIC_REVIEW_MAX_COST_USD` to change the $5 default for Anthropic and mixed runs.
+- **Provider.** CI always runs Anthropic mode, so only `ANTHROPIC_API_KEY` is needed. Without it, setup fails.
+- **Data sent to providers.** Requests go to `api.anthropic.com`. Context-aware reviewers can receive the diff, changed-file text, PR description and repository snippets. Blind reviewers receive only the diff.
+- **Secrets.** The setup step writes the key to a mode-600 file in the runner temp directory. Orno gets the file through `--secrets-file` and the workflow removes it immediately after the run. A separate step uses `GH_TOKEN` to post the saved report. This setup assumes people allowed to modify and run workflows in the repository are trusted with access to repository Actions secrets.
+- **Claude cost cap.** Set the GitHub repository variable `ANTHROPIC_REVIEW_MAX_COST_USD` to change the $5 default.
 - **Verdict gate.** A final step reads the report's last line. `PASS` passes. `FAIL`, `INCOMPLETE` and a malformed line fail the check. Re-run the job on `INCOMPLETE`.
 - **Skips.** The job skips with a notice when the pipeline is not on `master` yet (the bootstrap PR that introduces it), and when the PR has no diff against its base.
 
