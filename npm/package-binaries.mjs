@@ -1,11 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
   closeSync,
   constants,
   copyFileSync,
   fstatSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -22,7 +23,7 @@ import {
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const DEFAULT_REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -76,9 +77,10 @@ function isBareKeyChar(code) {
 }
 
 /**
- * Parses `[workspace.package].version` from a Cargo.toml file using a stateful
- * TOML scanner so multiline strings, multiline arrays, inline tables, comments,
- * and quoted keys/table segments are tracked accurately across line boundaries.
+ * Parses `[workspace.package].version` (or `[workspace]` `package.version`)
+ * from a Cargo.toml file using a stateful TOML scanner so multiline strings,
+ * multiline arrays, inline tables, comments, and quoted keys/table segments
+ * are tracked accurately across line boundaries.
  */
 export function readCargoWorkspaceVersion(cargoTomlPath) {
   let text = readFileSync(cargoTomlPath, "utf8");
@@ -405,11 +407,8 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
   }
 
   function readVersionStringValue() {
-    if (text.startsWith('"""', pos)) {
-      return readMultilineBasicString();
-    }
-    if (text.startsWith("'''", pos)) {
-      return readMultilineLiteralString();
+    if (text.startsWith('"""', pos) || text.startsWith("'''", pos)) {
+      throw new Error("version must be a single-line TOML string");
     }
     if (text[pos] === '"') {
       return readBasicString();
@@ -417,10 +416,28 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
     if (text[pos] === "'") {
       return readLiteralString();
     }
-    throw new Error("version must be a TOML string");
+    throw new Error("version must be a single-line TOML string");
   }
 
-  let inWorkspacePackage = false;
+  function isWorkspacePackageHeader(segments) {
+    return segments.length === 2 && segments[0] === "workspace" && segments[1] === "package";
+  }
+
+  function isTargetVersionKey(tableSegments, keySegments) {
+    if (tableSegments === null || tableSegments.length + keySegments.length !== 3) {
+      return false;
+    }
+    const fullPath = [...tableSegments, ...keySegments];
+    return (
+      fullPath[0] === "workspace" &&
+      fullPath[1] === "package" &&
+      fullPath[2] === "version"
+    );
+  }
+
+  // `null` indicates we are inside an array-of-tables element rather than a
+  // root-anchored table hierarchy.
+  let currentTable = [];
   let foundVersion = null;
 
   while (pos < text.length) {
@@ -446,15 +463,17 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
     if (text.startsWith("[[", pos)) {
       pos += 2;
       skipHorizontalWhitespace();
-      parseDottedKey();
+      const segments = parseDottedKey();
       skipHorizontalWhitespace();
       if (!text.startsWith("]]", pos)) {
         throw new Error("Malformed TOML array-of-tables header in Cargo.toml");
       }
       pos += 2;
       consumeEndOfStatement();
-      // Array-of-tables headers are never the [workspace.package] table.
-      inWorkspacePackage = false;
+      if (isWorkspacePackageHeader(segments)) {
+        throw new Error("[[workspace.package]] array-of-tables conflicts with [workspace.package]");
+      }
+      currentTable = null;
       continue;
     }
 
@@ -468,8 +487,7 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
       }
       pos += 1;
       consumeEndOfStatement();
-      inWorkspacePackage =
-        segments.length === 2 && segments[0] === "workspace" && segments[1] === "package";
+      currentTable = segments;
       continue;
     }
 
@@ -481,7 +499,7 @@ export function readCargoWorkspaceVersion(cargoTomlPath) {
     pos += 1;
     skipHorizontalWhitespace();
 
-    if (inWorkspacePackage && keySegments.length === 1 && keySegments[0] === "version") {
+    if (isTargetVersionKey(currentTable, keySegments)) {
       if (foundVersion !== null) {
         throw new Error("Duplicate version entry in Cargo.toml [workspace.package]");
       }
@@ -586,8 +604,9 @@ function describeNonRegularFile(stat) {
   return "non-regular file";
 }
 
-// Reject symlinks and special files before reading external release inputs, and
-// reopen with O_NOFOLLOW + fstatSync on POSIX to eliminate symlink swap races.
+// Reject symlinks and special files before reading external release inputs. On
+// POSIX, combine O_NOFOLLOW and O_NONBLOCK with fstatSync so neither a symlink
+// nor a swapped FIFO can race or hang openSync.
 function openVerifiedRegularFile(filePath, label) {
   let lstat;
   try {
@@ -601,7 +620,7 @@ function openVerifiedRegularFile(filePath, label) {
     );
   }
 
-  const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+  const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
   let fd;
   try {
     fd = openSync(filePath, openFlags);
@@ -779,28 +798,44 @@ function formatStderr(stderr) {
 }
 
 export function verifyHostBinaryVersion(executable, expectedVersion, options = {}) {
-  const timeoutMs = options?.timeoutMs ?? DEFAULT_HOST_VERSION_TIMEOUT_MS;
+  const timeoutMs =
+    options?.timeoutMs === undefined ? DEFAULT_HOST_VERSION_TIMEOUT_MS : options.timeoutMs;
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new RangeError(`Invalid hostVersionTimeoutMs: ${timeoutMs}`);
+  }
   let stdout;
   try {
     stdout = execFileSync(executable, ["--version"], {
       encoding: "utf8",
       timeout: timeoutMs,
+      // SIGKILL prevents binaries that trap/ignore SIGTERM from hanging past timeoutMs.
+      killSignal: "SIGKILL",
       stdio: ["ignore", "pipe", "pipe"],
       cwd: dirname(executable),
       env: buildScrubbedHostEnv(),
     });
   } catch (error) {
+    const stderrText = formatStderr(error?.stderr);
+    const stderrSuffix = stderrText ? ` (stderr: ${stderrText})` : "";
     if (error?.code === "EACCES" || error?.code === "EPERM") {
+      const guidance =
+        process.platform === "win32"
+          ? "execution may be blocked by Windows execute policy or permissions. Set ORNO_PACK_STAGE_DIR to an allowed staging directory."
+          : "the staging directory may be mounted noexec or lack execute permission. Set ORNO_PACK_STAGE_DIR (or TMPDIR) to a directory on an executable filesystem.";
       throw new Error(
-        `Cannot execute host binary ${executable} (${error.code}): the staging directory may be mounted noexec or lack execute permission. Set ORNO_PACK_STAGE_DIR (or TMPDIR) to a directory on an executable filesystem.`,
+        `Cannot execute host binary ${executable} (${error.code}): ${guidance}${stderrSuffix}`,
         { cause: error },
       );
     }
-    const stderrText = formatStderr(error?.stderr);
-    const stderrSuffix = stderrText ? ` (stderr: ${stderrText})` : "";
-    if (error?.code === "ETIMEDOUT" || error?.killed) {
+    if (error?.code === "ETIMEDOUT") {
       throw new Error(
         `Host binary --version check timed out after ${timeoutMs}ms for ${executable}${stderrSuffix}`,
+        { cause: error },
+      );
+    }
+    if (error?.signal) {
+      throw new Error(
+        `Host binary --version check terminated by signal ${error.signal} for ${executable}${stderrSuffix}`,
         { cause: error },
       );
     }
@@ -817,7 +852,7 @@ export function verifyHostBinaryVersion(executable, expectedVersion, options = {
 }
 
 function resolveStageRoot(stageRoot) {
-  if (stageRoot !== undefined) {
+  if (stageRoot !== undefined && stageRoot !== null) {
     const resolved = resolvePathArg(stageRoot, "stageRoot");
     mkdirSync(resolved, { recursive: true });
     return resolved;
@@ -831,31 +866,165 @@ function resolveStageRoot(stageRoot) {
   return tmpdir();
 }
 
-function moveTarballIntoOutput(srcPath, destPath) {
+function copyStagedFileChunked(srcPath, destPath, { open, read, write, fsync, close }) {
+  let srcFd;
+  let destFd;
   try {
-    renameSync(srcPath, destPath);
-    return;
-  } catch (error) {
-    if (error?.code !== "EXDEV") {
-      throw error;
+    srcFd = open(srcPath, "r");
+    destFd = open(destPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o644);
+    const buf = Buffer.allocUnsafe(IO_CHUNK_BYTES);
+    while (true) {
+      const bytesRead = read(srcFd, buf, 0, buf.length, null);
+      if (bytesRead === 0) {
+        break;
+      }
+      let offset = 0;
+      while (offset < bytesRead) {
+        offset += write(destFd, buf, offset, bytesRead - offset);
+      }
+    }
+    fsync(destFd);
+  } finally {
+    try {
+      if (destFd !== undefined) {
+        close(destFd);
+      }
+    } finally {
+      if (srcFd !== undefined) {
+        close(srcFd);
+      }
     }
   }
-  const tempDest = join(
-    dirname(destPath),
-    `.${basename(destPath)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`,
-  );
-  let destCreated = false;
+}
+
+/**
+ * Publishes expected tarballs from `packDir` into `outputDir` using staging
+ * and backup-restore commit so failures leave pre-existing files intact.
+ */
+export function publishPackedTarballs(packDir, outputDir, expectedNames, fsOps = {}) {
+  const {
+    mkdirSync: mkdir = mkdirSync,
+    renameSync: rename = renameSync,
+    openSync: open = openSync,
+    readSync: read = readSync,
+    writeSync: write = writeSync,
+    fsyncSync: fsync = fsyncSync,
+    closeSync: close = closeSync,
+    unlinkSync: unlink = unlinkSync,
+    rmSync: rm = rmSync,
+    lstatSync: lstat = lstatSync,
+  } = fsOps ?? {};
+
+  mkdir(outputDir, { recursive: true });
+
+  const nonce = `${Date.now().toString(36)}-${randomBytes(6).toString("hex")}`;
+  const staged = [];
+
+  // Stage every tarball onto outputDir's filesystem before touching any live target.
   try {
-    copyFileSync(srcPath, tempDest);
-    renameSync(tempDest, destPath);
-    destCreated = true;
-    unlinkSync(srcPath);
+    for (const name of expectedNames) {
+      const srcPath = join(packDir, name);
+      const destPath = join(outputDir, name);
+      const stagedDest = join(outputDir, `.orno-stage-${process.pid}-${nonce}-${name}`);
+      const backupDest = join(outputDir, `.orno-backup-${process.pid}-${nonce}-${name}`);
+      const entry = { name, srcPath, destPath, stagedDest, backupDest, copiedFromSrc: false };
+      staged.push(entry);
+
+      try {
+        rename(srcPath, stagedDest);
+      } catch (error) {
+        if (error?.code !== "EXDEV") {
+          throw error;
+        }
+        entry.copiedFromSrc = true;
+        copyStagedFileChunked(srcPath, stagedDest, { open, read, write, fsync, close });
+      }
+    }
   } catch (error) {
-    rmSync(tempDest, { force: true });
-    if (destCreated) {
-      rmSync(destPath, { force: true });
+    for (const entry of staged) {
+      try {
+        rm(entry.stagedDest, { force: true });
+      } catch {
+        // Best-effort cleanup of staged temps; preserve original error.
+      }
     }
     throw error;
+  }
+
+  // Commit staged tarballs within outputDir, backing up existing files for rollback.
+  const committed = [];
+  try {
+    for (const entry of staged) {
+      const record = {
+        destPath: entry.destPath,
+        backupDest: entry.backupDest,
+        backedUp: false,
+        placed: false,
+      };
+      committed.push(record);
+
+      let destExists = false;
+      try {
+        lstat(entry.destPath);
+        destExists = true;
+      } catch (error) {
+        if (error?.code !== "ENOENT") {
+          throw error;
+        }
+      }
+
+      if (destExists) {
+        try {
+          rename(entry.destPath, entry.backupDest);
+          record.backedUp = true;
+        } catch (error) {
+          if (error?.code !== "ENOENT") {
+            throw error;
+          }
+        }
+      }
+
+      rename(entry.stagedDest, entry.destPath);
+      record.placed = true;
+    }
+  } catch (error) {
+    for (let i = committed.length - 1; i >= 0; i--) {
+      const { destPath, backupDest, backedUp, placed } = committed[i];
+      if (backedUp) {
+        try {
+          rename(backupDest, destPath);
+        } catch {
+          // Best-effort rollback; preserve original commit error.
+        }
+      } else if (placed) {
+        try {
+          rm(destPath, { force: true });
+        } catch {
+          // Best-effort rollback; preserve original commit error.
+        }
+      }
+    }
+    for (const entry of staged) {
+      for (const tempPath of [entry.stagedDest, entry.backupDest]) {
+        try {
+          rm(tempPath, { force: true });
+        } catch {
+          // Best-effort cleanup of staging/backup files.
+        }
+      }
+    }
+    throw error;
+  }
+
+  for (const record of committed) {
+    if (record.backedUp) {
+      rm(record.backupDest, { force: true });
+    }
+  }
+  for (const entry of staged) {
+    if (entry.copiedFromSrc) {
+      unlink(entry.srcPath);
+    }
   }
 }
 
@@ -977,20 +1146,7 @@ export function packageBinaries({
       }
     }
 
-    mkdirSync(output, { recursive: true });
-    const movedDestinations = [];
-    try {
-      for (const tarballName of expectedTarballs) {
-        const destPath = join(output, tarballName);
-        moveTarballIntoOutput(join(packDir, tarballName), destPath);
-        movedDestinations.push(destPath);
-      }
-    } catch (error) {
-      for (const destPath of movedDestinations) {
-        rmSync(destPath, { force: true });
-      }
-      throw error;
-    }
+    publishPackedTarballs(packDir, output, expectedTarballs);
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
