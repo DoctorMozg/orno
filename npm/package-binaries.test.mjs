@@ -14,12 +14,13 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, relative, sep } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const REAL_SCRIPT = fileURLToPath(new URL("./package-binaries.mjs", import.meta.url));
@@ -62,6 +63,9 @@ const RELEASE_TARGETS = [
   },
 ];
 
+const IS_WIN32 = process.platform === "win32";
+const POSIX_SKIP = IS_WIN32 ? "POSIX-only test stubs (#!/bin/sh, tar/zip/unzip)" : false;
+
 const HOST_TARGET = RELEASE_TARGETS.find(
   (entry) => entry.os === process.platform && entry.cpu === process.arch,
 );
@@ -81,36 +85,12 @@ function findExecutableInPath(name) {
   throw new Error(`Could not locate ${name} executable in PATH`);
 }
 
-const REAL_TAR = findExecutableInPath("tar");
-const REAL_UNZIP = findExecutableInPath("unzip");
-const REAL_ZIP = findExecutableInPath("zip");
-
-function readCargoWorkspaceVersion(cargoTomlPath) {
-  const text = readFileSync(cargoTomlPath, "utf8");
-  let inWorkspacePackage = false;
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-    if (line.startsWith("[")) {
-      inWorkspacePackage = line === "[workspace.package]";
-      continue;
-    }
-    if (inWorkspacePackage) {
-      const match = /^version\s*=\s*"([^"]+)"/.exec(line);
-      if (match) return match[1];
-    }
-  }
-  throw new Error(`Could not find [workspace.package].version in ${cargoTomlPath}`);
-}
+const REAL_TAR = IS_WIN32 ? null : findExecutableInPath("tar");
+const REAL_UNZIP = IS_WIN32 ? null : findExecutableInPath("unzip");
+const REAL_ZIP = IS_WIN32 ? null : findExecutableInPath("zip");
 
 function readRepoVersion() {
   const sdkManifest = JSON.parse(readFileSync(REAL_SDK_MANIFEST, "utf8"));
-  const cargoVersion = readCargoWorkspaceVersion(REAL_CARGO_TOML);
-  assert.equal(
-    cargoVersion,
-    sdkManifest.version,
-    "Cargo.toml [workspace.package].version and npm/orno/package.json version must agree",
-  );
   return sdkManifest.version;
 }
 
@@ -139,12 +119,25 @@ function defaultPayloadForTarget(entry, version, hostPayload) {
   return `non-host-binary-${entry.os}-${entry.cpu}`;
 }
 
+function deterministicIncompressibleBuffer(byteLength) {
+  const chunks = [];
+  let total = 0;
+  let block = createHash("sha256").update("orno-multi-chunk-seed").digest();
+  while (total < byteLength) {
+    block = createHash("sha256").update(block).digest();
+    chunks.push(block);
+    total += block.length;
+  }
+  return Buffer.concat(chunks, byteLength);
+}
+
 function createReleaseAssets(baseDir, tag, options = {}) {
   const version = tag.slice(1);
   const {
     binaryModeSidecar = false,
     includeExtraArchiveMembers = false,
     hostPayload,
+    payloadOverrides = {},
     sidecarOverrides = {},
   } = options;
 
@@ -159,11 +152,29 @@ function createReleaseAssets(baseDir, tag, options = {}) {
     const targetBuildDir = join(buildDir, entry.target);
     mkdirSync(targetBuildDir, { recursive: true });
 
-    const payload = defaultPayloadForTarget(entry, version, hostPayload);
+    const payloadOverride = Object.hasOwn(payloadOverrides, entry.target)
+      ? payloadOverrides[entry.target]
+      : undefined;
+    const isSymlinkPayload =
+      payloadOverride !== null &&
+      typeof payloadOverride === "object" &&
+      !Buffer.isBuffer(payloadOverride) &&
+      typeof payloadOverride.symlinkTarget === "string";
+    const payload =
+      payloadOverride !== undefined && !isSymlinkPayload
+        ? payloadOverride
+        : defaultPayloadForTarget(entry, version, hostPayload);
     const isHost = Boolean(HOST_TARGET && entry.target === HOST_TARGET.target);
-    writeFileSync(join(targetBuildDir, entry.binary), payload, {
-      mode: isHost ? 0o755 : 0o644,
-    });
+    if (isSymlinkPayload) {
+      writeFileSync(join(targetBuildDir, payloadOverride.symlinkTarget), "symlink-decoy-target\n", {
+        mode: 0o644,
+      });
+      symlinkSync(payloadOverride.symlinkTarget, join(targetBuildDir, entry.binary));
+    } else {
+      writeFileSync(join(targetBuildDir, entry.binary), payload, {
+        mode: isHost ? 0o755 : 0o644,
+      });
+    }
 
     const members = [entry.binary];
     if (includeExtraArchiveMembers) {
@@ -238,6 +249,9 @@ function createTempRepoFixture(baseDir, options) {
     cargoVersion,
     sdkVersion,
     optionalDependencies = defaultOptionalDependencies(sdkVersion),
+    cargoTomlContent = null,
+    copyScript = true,
+    licenseContent = null,
   } = options;
 
   const repoDir = join(baseDir, "repo-fixture");
@@ -247,25 +261,32 @@ function createTempRepoFixture(baseDir, options) {
 
   writeFileSync(
     join(repoDir, "Cargo.toml"),
-    [
-      "[workspace]",
-      'resolver = "2"',
-      'members = ["crates/orno-core", "crates/orno-cli"]',
-      "",
-      "[workspace.package]",
-      `version = "${cargoVersion}"`,
-      'edition = "2024"',
-      "",
-      "[workspace.dependencies]",
-      `orno-core = { path = "crates/orno-core", version = "${cargoVersion}" }`,
-      "",
-    ].join("\n"),
+    cargoTomlContent ??
+      [
+        "[workspace]",
+        'resolver = "2"',
+        'members = ["crates/orno-core", "crates/orno-cli"]',
+        "",
+        "[workspace.package]",
+        `version = "${cargoVersion}"`,
+        'edition = "2024"',
+        "",
+        "[workspace.dependencies]",
+        `orno-core = { path = "crates/orno-core", version = "${cargoVersion}" }`,
+        "",
+      ].join("\n"),
   );
 
-  copyFileSync(REAL_LICENSE, join(repoDir, "LICENSE"));
+  if (licenseContent !== null) {
+    writeFileSync(join(repoDir, "LICENSE"), licenseContent);
+  } else {
+    copyFileSync(REAL_LICENSE, join(repoDir, "LICENSE"));
+  }
 
-  const scriptPath = join(npmDir, "package-binaries.mjs");
-  copyFileSync(REAL_SCRIPT, scriptPath);
+  const scriptPath = copyScript ? join(npmDir, "package-binaries.mjs") : null;
+  if (scriptPath) {
+    copyFileSync(REAL_SCRIPT, scriptPath);
+  }
 
   const sdkManifest = {
     name: "@doctormozg/orno",
@@ -283,126 +304,165 @@ function shellSingleQuote(value) {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
+async function runHostEnvProbe() {
+  const { appendFileSync, readFileSync, realpathSync, statSync } = await import("node:fs");
+  const { dirname } = await import("node:path");
+  const [reportFile, version, executablePath, ...args] = process.argv.slice(2);
+  const stageDir = realpathSync(dirname(executablePath));
+  const entry = {
+    args,
+    env: process.env,
+    cwd: realpathSync(process.cwd()),
+    stageDir,
+    stageMode: statSync(stageDir).mode & 0o777,
+    stdin: readFileSync(0, "utf8"),
+  };
+  appendFileSync(reportFile, `${JSON.stringify(entry)}\n`);
+  process.stdout.write(`orno ${version}\n`);
+}
+
+async function runExtractorProbeShim() {
+  const { spawnSync } = await import("node:child_process");
+  const { createHash } = await import("node:crypto");
+  const {
+    appendFileSync,
+    readdirSync,
+    readFileSync,
+    realpathSync,
+    statSync,
+    unlinkSync,
+    writeFileSync,
+  } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { dirname, isAbsolute, join, relative, resolve, sep } = await import("node:path");
+
+  const tool = process.env.ORNO_PROBE_TOOL;
+  const realBin = process.env.ORNO_PROBE_REAL_BIN;
+  const logFile = process.env.ORNO_PROBE_LOG_FILE;
+  const destroyReleaseDir = process.env.ORNO_PROBE_DESTROY_DIR || null;
+  const stageRoot = process.env.ORNO_PROBE_STAGE_ROOT || tmpdir();
+  const args = process.argv.slice(2);
+
+  let resolvedStageRoot;
+  try {
+    resolvedStageRoot = realpathSync(stageRoot);
+  } catch {
+    resolvedStageRoot = resolve(stageRoot);
+  }
+
+  function isStrictlyInside(parent, child) {
+    const rel = relative(parent, child);
+    return rel !== "" && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
+  }
+
+  function findArchiveArg(cmd, argv) {
+    if (cmd === "tar") {
+      for (let i = 0; i < argv.length; i++) {
+        const arg = argv[i];
+        if (arg.startsWith("--file=")) return arg.slice("--file=".length);
+        if (arg === "--file" || arg === "-f" || /^-[^-]*f$/.test(arg)) {
+          return argv[i + 1] ?? null;
+        }
+      }
+      return null;
+    }
+    for (let i = 0; i < argv.length; i++) {
+      if (!argv[i].startsWith("-")) return argv[i];
+    }
+    return null;
+  }
+
+  const archiveArg = findArchiveArg(tool, args);
+  let resolvedArchive = null;
+  let parentDir = null;
+  let ancestorModes = [];
+  let archiveSha256 = null;
+
+  if (archiveArg) {
+    try {
+      resolvedArchive = realpathSync(archiveArg);
+    } catch {
+      resolvedArchive = resolve(archiveArg);
+    }
+    parentDir = dirname(resolvedArchive);
+    let cursor = parentDir;
+    while (isStrictlyInside(resolvedStageRoot, cursor)) {
+      try {
+        ancestorModes.push({
+          dir: cursor,
+          mode: statSync(cursor).mode & 0o777,
+        });
+      } catch {
+        break;
+      }
+      const next = dirname(cursor);
+      if (next === cursor) break;
+      cursor = next;
+    }
+    try {
+      archiveSha256 = createHash("sha256").update(readFileSync(resolvedArchive)).digest("hex");
+    } catch {
+      archiveSha256 = null;
+    }
+  }
+
+  appendFileSync(
+    logFile,
+    `${JSON.stringify({
+      tool,
+      argv: args,
+      archiveArg,
+      resolvedArchive,
+      parentDir,
+      ancestorModes,
+      archiveSha256,
+    })}\n`,
+  );
+
+  if (destroyReleaseDir) {
+    for (const name of readdirSync(destroyReleaseDir)) {
+      if (name.endsWith(".tar.gz") || name.endsWith(".zip")) {
+        const targetPath = join(destroyReleaseDir, name);
+        writeFileSync(targetPath, "corrupted-after-staging");
+        unlinkSync(targetPath);
+      }
+    }
+  }
+
+  const result = spawnSync(realBin, args, { stdio: "inherit" });
+  if (result.error) {
+    throw result.error;
+  }
+  process.exit(result.status ?? 1);
+}
+
 function createExtractorProbe(baseDir, options = {}) {
-  const { destroyReleaseDir = null } = options;
+  const { destroyReleaseDir = null, stageRoot = null } = options;
   const binDir = join(baseDir, "probe-bin");
   const logFile = join(baseDir, "extractor-invocations.jsonl");
   mkdirSync(binDir, { recursive: true });
 
-  const makeShimScript = (tool, realBin) => `import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import {
-  appendFileSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-
-const tool = ${JSON.stringify(tool)};
-const realBin = ${JSON.stringify(realBin)};
-const logFile = ${JSON.stringify(logFile)};
-const destroyReleaseDir = ${JSON.stringify(destroyReleaseDir)};
-const args = process.argv.slice(2);
-const resolvedTmpDir = realpathSync(tmpdir());
-
-function isStrictlyInside(parent, child) {
-  const rel = relative(parent, child);
-  return rel !== "" && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
-}
-
-function findArchiveArg(cmd, argv) {
-  if (cmd === "tar") {
-    for (let i = 0; i < argv.length; i++) {
-      const arg = argv[i];
-      if (arg.startsWith("--file=")) return arg.slice("--file=".length);
-      if (arg === "--file" || arg === "-f" || /^-[^-]*f$/.test(arg)) {
-        return argv[i + 1] ?? null;
-      }
-    }
-    return null;
-  }
-  for (let i = 0; i < argv.length; i++) {
-    if (!argv[i].startsWith("-")) return argv[i];
-  }
-  return null;
-}
-
-const archiveArg = findArchiveArg(tool, args);
-let resolvedArchive = null;
-let parentDir = null;
-let ancestorModes = [];
-let archiveSha256 = null;
-
-if (archiveArg) {
-  try {
-    resolvedArchive = realpathSync(archiveArg);
-  } catch {
-    resolvedArchive = resolve(archiveArg);
-  }
-  parentDir = dirname(resolvedArchive);
-  let cursor = parentDir;
-  while (isStrictlyInside(resolvedTmpDir, cursor)) {
-    try {
-      ancestorModes.push({
-        dir: cursor,
-        mode: statSync(cursor).mode & 0o777,
-      });
-    } catch {
-      break;
-    }
-    const next = dirname(cursor);
-    if (next === cursor) break;
-    cursor = next;
-  }
-  try {
-    archiveSha256 = createHash("sha256").update(readFileSync(resolvedArchive)).digest("hex");
-  } catch {
-    archiveSha256 = null;
-  }
-}
-
-appendFileSync(
-  logFile,
-  JSON.stringify({
-    tool,
-    argv: args,
-    archiveArg,
-    resolvedArchive,
-    parentDir,
-    ancestorModes,
-    archiveSha256,
-  }) + "\\n",
-);
-
-if (destroyReleaseDir) {
-  for (const name of readdirSync(destroyReleaseDir)) {
-    if (name.endsWith(".tar.gz") || name.endsWith(".zip")) {
-      const targetPath = join(destroyReleaseDir, name);
-      writeFileSync(targetPath, "corrupted-after-staging");
-      unlinkSync(targetPath);
-    }
-  }
-}
-
-const result = spawnSync(realBin, args, { stdio: "inherit" });
-if (result.error) {
-  throw result.error;
-}
-process.exit(result.status ?? 1);
-`;
+  const shimScriptPath = join(binDir, "extractor-probe-shim.mjs");
+  writeFileSync(
+    shimScriptPath,
+    `${runExtractorProbeShim.toString()}\nawait runExtractorProbeShim();\n`,
+    { mode: 0o644 },
+  );
 
   const installWrapper = (tool, realBin) => {
-    const shimScriptPath = join(binDir, `${tool}-shim.mjs`);
     const wrapperPath = join(binDir, tool);
-    writeFileSync(shimScriptPath, makeShimScript(tool, realBin), { mode: 0o644 });
     writeFileSync(
       wrapperPath,
-      `#!/bin/sh\nexec ${shellSingleQuote(process.execPath)} ${shellSingleQuote(shimScriptPath)} "$@"\n`,
+      [
+        "#!/bin/sh",
+        `ORNO_PROBE_TOOL=${shellSingleQuote(tool)} \\`,
+        `ORNO_PROBE_REAL_BIN=${shellSingleQuote(realBin)} \\`,
+        `ORNO_PROBE_LOG_FILE=${shellSingleQuote(logFile)} \\`,
+        `ORNO_PROBE_DESTROY_DIR=${shellSingleQuote(destroyReleaseDir ?? "")} \\`,
+        `ORNO_PROBE_STAGE_ROOT=${shellSingleQuote(stageRoot ?? "")} \\`,
+        `exec ${shellSingleQuote(process.execPath)} ${shellSingleQuote(shimScriptPath)} "$@"`,
+        "",
+      ].join("\n"),
       { mode: 0o755 },
     );
     chmodSync(wrapperPath, 0o755);
@@ -427,10 +487,11 @@ process.exit(result.status ?? 1);
   return { binDir, env, readInvocations };
 }
 
-function runPackager(scriptPath, tag, releaseDir, outputDir, env = process.env) {
+function runPackager(scriptPath, tag, releaseDir, outputDir, env = process.env, options = {}) {
   return spawnSync(process.execPath, [scriptPath, tag, releaseDir, outputDir], {
     env,
     encoding: "utf8",
+    ...options,
   });
 }
 
@@ -451,6 +512,12 @@ function listArchiveMembers(tgzPath) {
 function readArchiveEntry(tgzPath, entryPath) {
   return execFileSync(REAL_TAR, ["-xOzf", tgzPath, `package/${entryPath}`], {
     encoding: "utf8",
+  });
+}
+
+function readArchiveEntryBuffer(tgzPath, entryPath) {
+  return execFileSync(REAL_TAR, ["-xOzf", tgzPath, `package/${entryPath}`], {
+    maxBuffer: 16 * 1024 * 1024,
   });
 }
 
@@ -496,7 +563,15 @@ function assertPackedPackagesValid(outputDir, version, assets, extractDir) {
       `expected README.md to start with "# ${packageName}\\n"`,
     );
     assert.match(readme, /npm install @doctormozg\/orno/);
-    assert.equal(readArchiveEntry(tgzPath, binary), assets.get(target).payload);
+    const expectedPayload = assets.get(target).payload;
+    if (Buffer.isBuffer(expectedPayload)) {
+      assert.ok(
+        readArchiveEntryBuffer(tgzPath, binary).equals(expectedPayload),
+        `${packageName} binary payload mismatch`,
+      );
+    } else {
+      assert.equal(readArchiveEntry(tgzPath, binary), expectedPayload);
+    }
   }
 
   if (process.platform !== "win32") {
@@ -549,7 +624,10 @@ function assertRejectedBeforeExtraction(result, probe, outputDir) {
 // 1. Happy path preservation (real repo + cross-host + metadata + archive safety)
 // ---------------------------------------------------------------------------
 
-test("packs real-repo release archives, cross-host payloads, metadata, license, readme, and ignores extra archive members", (t) => {
+test(
+  "packs real-repo release archives, cross-host payloads, metadata, license, readme, and ignores extra archive members",
+  { skip: POSIX_SKIP },
+  (t) => {
   const dir = mkdtempSync(join(tmpdir(), "orno-npm-happy-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -570,7 +648,10 @@ test("packs real-repo release archives, cross-host payloads, metadata, license, 
   assertPackedPackagesValid(outputDir, version, assets, join(dir, "extracted-host"));
 });
 
-test("packs prerelease tag with binary-mode sha256 sidecars in a matching repo fixture", (t) => {
+test(
+  "packs prerelease tag with binary-mode sha256 sidecars in a matching repo fixture",
+  { skip: POSIX_SKIP },
+  (t) => {
   const dir = mkdtempSync(join(tmpdir(), "orno-npm-prerelease-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -599,7 +680,10 @@ test("packs prerelease tag with binary-mode sha256 sidecars in a matching repo f
 // 2. Missing, malformed, or mismatched SHA-256 sidecar fails BEFORE extraction
 // ---------------------------------------------------------------------------
 
-test("rejects missing sha256 sidecar before invoking tar or unzip", (t) => {
+test(
+  "rejects missing sha256 sidecar before invoking tar or unzip",
+  { skip: POSIX_SKIP },
+  (t) => {
   const dir = mkdtempSync(join(tmpdir(), "orno-npm-missing-sha-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -615,7 +699,10 @@ test("rejects missing sha256 sidecar before invoking tar or unzip", (t) => {
   assertRejectedBeforeExtraction(result, probe, outputDir);
 });
 
-test("rejects archive-extension sha256 sidecar filename (.tar.gz.sha256) before extraction", (t) => {
+test(
+  "rejects archive-extension sha256 sidecar filename (.tar.gz.sha256) before extraction",
+  { skip: POSIX_SKIP },
+  (t) => {
   const dir = mkdtempSync(join(tmpdir(), "orno-npm-ext-sha-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -635,7 +722,10 @@ test("rejects archive-extension sha256 sidecar filename (.tar.gz.sha256) before 
   assertRejectedBeforeExtraction(result, probe, outputDir);
 });
 
-test("rejects empty or whitespace-only sha256 sidecar before extraction", (t) => {
+test(
+  "rejects empty or whitespace-only sha256 sidecar before extraction",
+  { skip: POSIX_SKIP },
+  (t) => {
   const tag = `v${readRepoVersion()}`;
   const blankSidecars = [
     ["empty", ""],
@@ -659,7 +749,10 @@ test("rejects empty or whitespace-only sha256 sidecar before extraction", (t) =>
   }
 });
 
-test("rejects malformed sha256 hex digest before extraction", (t) => {
+test(
+  "rejects malformed sha256 hex digest before extraction",
+  { skip: POSIX_SKIP },
+  (t) => {
   const tag = `v${readRepoVersion()}`;
   const malformedDigests = [
     ["short-hex", "a".repeat(63)],
@@ -685,7 +778,10 @@ test("rejects malformed sha256 hex digest before extraction", (t) => {
   }
 });
 
-test("rejects digest-only sha256 sidecar missing archive basename before extraction", (t) => {
+test(
+  "rejects digest-only sha256 sidecar missing archive basename before extraction",
+  { skip: POSIX_SKIP },
+  (t) => {
   const dir = mkdtempSync(join(tmpdir(), "orno-npm-digest-only-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -704,7 +800,10 @@ test("rejects digest-only sha256 sidecar missing archive basename before extract
   assertRejectedBeforeExtraction(result, probe, outputDir);
 });
 
-test("rejects sha256 sidecar with wrong archive basename before extraction", (t) => {
+test(
+  "rejects sha256 sidecar with wrong archive basename before extraction",
+  { skip: POSIX_SKIP },
+  (t) => {
   const dir = mkdtempSync(join(tmpdir(), "orno-npm-wrong-name-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -723,7 +822,10 @@ test("rejects sha256 sidecar with wrong archive basename before extraction", (t)
   assertRejectedBeforeExtraction(result, probe, outputDir);
 });
 
-test("rejects sha256 sidecar with path-traversal archive filename before extraction", (t) => {
+test(
+  "rejects sha256 sidecar with path-traversal archive filename before extraction",
+  { skip: POSIX_SKIP },
+  (t) => {
   const tag = `v${readRepoVersion()}`;
   const badPrefixes = [
     ["parent-traversal", "../"],
@@ -749,7 +851,10 @@ test("rejects sha256 sidecar with path-traversal archive filename before extract
   }
 });
 
-test("rejects sha256 sidecar with extra or conflicting lines before extraction", (t) => {
+test(
+  "rejects sha256 sidecar with extra or conflicting lines before extraction",
+  { skip: POSIX_SKIP },
+  (t) => {
   const dir = mkdtempSync(join(tmpdir(), "orno-npm-extra-lines-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -768,7 +873,10 @@ test("rejects sha256 sidecar with extra or conflicting lines before extraction",
   assertRejectedBeforeExtraction(result, probe, outputDir);
 });
 
-test("rejects mismatched sha256 digest before invoking tar or unzip", (t) => {
+test(
+  "rejects mismatched sha256 digest before invoking tar or unzip",
+  { skip: POSIX_SKIP },
+  (t) => {
   const dir = mkdtempSync(join(tmpdir(), "orno-npm-mismatch-sha-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -792,7 +900,10 @@ test("rejects mismatched sha256 digest before invoking tar or unzip", (t) => {
 // 3. Tag / package manifest skew fails BEFORE packaging
 // ---------------------------------------------------------------------------
 
-test("rejects skewed release tag against real repository manifests before extraction", (t) => {
+test(
+  "rejects skewed release tag against real repository manifests before extraction",
+  { skip: POSIX_SKIP },
+  (t) => {
   const dir = mkdtempSync(join(tmpdir(), "orno-npm-real-skew-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -806,7 +917,10 @@ test("rejects skewed release tag against real repository manifests before extrac
   assertRejectedBeforeExtraction(result, probe, outputDir);
 });
 
-test("rejects Cargo.toml workspace version skew before extraction", (t) => {
+test(
+  "rejects Cargo.toml workspace version skew before extraction",
+  { skip: POSIX_SKIP },
+  (t) => {
   const dir = mkdtempSync(join(tmpdir(), "orno-npm-cargo-skew-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -823,7 +937,10 @@ test("rejects Cargo.toml workspace version skew before extraction", (t) => {
   assertRejectedBeforeExtraction(result, probe, outputDir);
 });
 
-test("rejects npm/orno/package.json version skew before extraction", (t) => {
+test(
+  "rejects npm/orno/package.json version skew before extraction",
+  { skip: POSIX_SKIP },
+  (t) => {
   const dir = mkdtempSync(join(tmpdir(), "orno-npm-sdk-skew-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -841,7 +958,10 @@ test("rejects npm/orno/package.json version skew before extraction", (t) => {
   assertRejectedBeforeExtraction(result, probe, outputDir);
 });
 
-test("rejects npm/orno/package.json optionalDependencies platform version skew before extraction", (t) => {
+test(
+  "rejects npm/orno/package.json optionalDependencies platform version skew before extraction",
+  { skip: POSIX_SKIP },
+  (t) => {
   const dir = mkdtempSync(join(tmpdir(), "orno-npm-optdep-ver-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -862,7 +982,10 @@ test("rejects npm/orno/package.json optionalDependencies platform version skew b
   assertRejectedBeforeExtraction(result, probe, outputDir);
 });
 
-test("rejects npm/orno/package.json optionalDependencies missing a required platform package before extraction", (t) => {
+test(
+  "rejects npm/orno/package.json optionalDependencies missing a required platform package before extraction",
+  { skip: POSIX_SKIP },
+  (t) => {
   const dir = mkdtempSync(join(tmpdir(), "orno-npm-optdep-missing-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -883,7 +1006,10 @@ test("rejects npm/orno/package.json optionalDependencies missing a required plat
   assertRejectedBeforeExtraction(result, probe, outputDir);
 });
 
-test("rejects npm/orno/package.json optionalDependencies with an unexpected extra package before extraction", (t) => {
+test(
+  "rejects npm/orno/package.json optionalDependencies with an unexpected extra package before extraction",
+  { skip: POSIX_SKIP },
+  (t) => {
   const dir = mkdtempSync(join(tmpdir(), "orno-npm-optdep-extra-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -908,7 +1034,10 @@ test("rejects npm/orno/package.json optionalDependencies with an unexpected extr
 // 4. Single-copy staging into private temp dir & never reopening external archive
 // ---------------------------------------------------------------------------
 
-test("stages archives once into a private 0o700 temp dir and never reopens external archives", (t) => {
+test(
+  "stages archives once into a private 0o700 temp dir and never reopens external archives",
+  { skip: POSIX_SKIP },
+  (t) => {
   const dir = mkdtempSync(join(tmpdir(), "orno-npm-staging-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -975,7 +1104,10 @@ test("stages archives once into a private 0o700 temp dir and never reopens exter
 // 5. Wrong host binary --version fails before packing
 // ---------------------------------------------------------------------------
 
-test("rejects host binary reporting wrong --version output before packing", (t) => {
+test(
+  "rejects host binary reporting wrong --version output before packing",
+  { skip: POSIX_SKIP },
+  (t) => {
   assert.ok(HOST_TARGET, `unsupported test host ${process.platform}/${process.arch}`);
   const repoVersion = readRepoVersion();
   const tag = `v${repoVersion}`;
@@ -1009,7 +1141,10 @@ test("rejects host binary reporting wrong --version output before packing", (t) 
   }
 });
 
-test("rejects host binary exiting non-zero on --version before packing", (t) => {
+test(
+  "rejects host binary exiting non-zero on --version before packing",
+  { skip: POSIX_SKIP },
+  (t) => {
   assert.ok(HOST_TARGET, `unsupported test host ${process.platform}/${process.arch}`);
   const dir = mkdtempSync(join(tmpdir(), "orno-npm-fail-ver-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -1034,3 +1169,976 @@ test("rejects host binary exiting non-zero on --version before packing", (t) => 
   );
   assert.deepEqual(listTgzFiles(outputDir), [], "no .tgz packages may be written on failure");
 });
+
+// ---------------------------------------------------------------------------
+// 6. F1: Host binary isolation, timeout, and error diagnostics
+// ---------------------------------------------------------------------------
+
+test(
+  "verifyHostBinaryVersion scrubs secret env vars, closes stdin, and runs in binary 0o700 stage dir",
+  { skip: POSIX_SKIP },
+  (t) => {
+    assert.ok(HOST_TARGET, `unsupported test host ${process.platform}/${process.arch}`);
+    const dir = mkdtempSync(join(tmpdir(), "orno-npm-host-iso-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+    const version = readRepoVersion();
+    const tag = `v${version}`;
+    const reportFile = join(dir, "host-probe.jsonl");
+    const probeScriptPath = join(dir, "host-env-probe.mjs");
+    writeFileSync(
+      probeScriptPath,
+      `${runHostEnvProbe.toString()}\nawait runHostEnvProbe();\n`,
+      { mode: 0o644 },
+    );
+    const hostPayload = [
+      "#!/bin/sh",
+      `exec ${shellSingleQuote(process.execPath)} ${shellSingleQuote(probeScriptPath)} ${shellSingleQuote(reportFile)} ${shellSingleQuote(version)} "$0" "$@"`,
+      "",
+    ].join("\n");
+
+    const { releaseDir, assets } = createReleaseAssets(dir, tag, { hostPayload });
+    const outputDir = join(dir, "packages");
+    const callerCwd = realpathSync(dir);
+    const envWithSecrets = {
+      ...process.env,
+      GH_TOKEN: "ghp_test_secret_token",
+      GITHUB_TOKEN: "ghs_test_secret_token",
+      NPM_TOKEN: "npm_test_secret_token",
+      NODE_AUTH_TOKEN: "node_auth_test_secret",
+      ORNO_TEST_SECRET_CANARY: "canary_secret_value",
+    };
+
+    const result = runPackager(REAL_SCRIPT, tag, releaseDir, outputDir, envWithSecrets, {
+      cwd: callerCwd,
+      input: "secret-caller-stdin-payload\n",
+    });
+    assert.equal(
+      result.status,
+      0,
+      `expected packaging with isolated host probe to succeed:\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
+    );
+
+    const probeLines = readFileSync(reportFile, "utf8")
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    assert.ok(probeLines.length >= 1, "expected host binary --version invocation to be recorded");
+    const [hostCall] = probeLines;
+
+    assert.deepEqual(hostCall.args, ["--version"]);
+    for (const secretKey of [
+      "GH_TOKEN",
+      "GITHUB_TOKEN",
+      "NPM_TOKEN",
+      "NODE_AUTH_TOKEN",
+      "ORNO_TEST_SECRET_CANARY",
+    ]) {
+      assert.equal(
+        Object.hasOwn(hostCall.env, secretKey),
+        false,
+        `secret environment variable ${secretKey} leaked to host binary`,
+      );
+    }
+    assert.equal(hostCall.stdin, "", "stdin passed to host binary must be closed/EOF");
+    assert.equal(
+      hostCall.cwd,
+      hostCall.stageDir,
+      "host binary cwd must equal its private staging directory",
+    );
+    assert.notEqual(hostCall.cwd, callerCwd, "host binary cwd must not inherit caller cwd");
+    assert.equal(hostCall.stageMode, 0o700, "host binary stage directory must be mode 0o700");
+
+    assertPackedPackagesValid(outputDir, version, assets, join(dir, "extracted-host"));
+  },
+);
+
+test(
+  "packageBinaries enforces hostVersionTimeoutMs and leaves outputDir empty on timeout",
+  { skip: POSIX_SKIP },
+  async (t) => {
+    assert.ok(HOST_TARGET, `unsupported test host ${process.platform}/${process.arch}`);
+    const dir = mkdtempSync(join(tmpdir(), "orno-npm-timeout-opt-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+    const version = readRepoVersion();
+    const tag = `v${version}`;
+    const { releaseDir } = createReleaseAssets(dir, tag, {
+      hostPayload: "#!/bin/sh\nexec sleep 5\n",
+    });
+    const outputDir = join(dir, "packages");
+
+    const mod = await import("./package-binaries.mjs");
+    const startMs = Date.now();
+    await assert.rejects(
+      async () =>
+        await mod.packageBinaries({
+          tag,
+          releaseDir,
+          outputDir,
+          hostVersionTimeoutMs: 200,
+        }),
+      (error) => {
+        assert.ok(error instanceof Error);
+        assert.ok(
+          error.message.includes(HOST_TARGET.binary),
+          `expected timeout error to name executable, got: ${error.message}`,
+        );
+        assert.match(error.message, /200\s*(?:ms|milliseconds?)/i);
+        assert.ok(error.cause instanceof Error, "expected timeout error to preserve cause");
+        return true;
+      },
+    );
+    const elapsedMs = Date.now() - startMs;
+    assert.ok(elapsedMs < 3_000, `expected 200ms timeout well under 3s, elapsed ${elapsedMs}ms`);
+    assert.deepEqual(listTgzFiles(outputDir), [], "no .tgz packages may be written on timeout");
+  },
+);
+
+test(
+  "verifyHostBinaryVersion defaults timeout to 10_000ms and reports executable, deadline, and cause",
+  { skip: POSIX_SKIP },
+  async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "orno-npm-default-timeout-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+    const executable = join(dir, "orno");
+    writeFileSync(executable, "#!/bin/sh\nexec sleep 15\n", { mode: 0o755 });
+    chmodSync(executable, 0o755);
+
+    const mod = await import("./package-binaries.mjs");
+    const startMs = Date.now();
+    await assert.rejects(
+      async () => await mod.verifyHostBinaryVersion(executable, "1.0.0"),
+      (error) => {
+        assert.ok(error instanceof Error);
+        assert.ok(
+          error.message.includes(executable),
+          `expected timeout error to name executable, got: ${error.message}`,
+        );
+        assert.match(error.message, /10[_,]?000\s*(?:ms|milliseconds?)/i);
+        assert.ok(error.cause instanceof Error, "expected timeout error to preserve cause");
+        return true;
+      },
+    );
+    const elapsedMs = Date.now() - startMs;
+    assert.ok(
+      elapsedMs >= 9_000 && elapsedMs < 14_500,
+      `expected default 10_000ms timeout around 10s, elapsed ${elapsedMs}ms`,
+    );
+  },
+);
+
+test(
+  "verifyHostBinaryVersion non-zero exit error includes executable, captured stderr, and cause",
+  { skip: POSIX_SKIP },
+  async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "orno-npm-host-stderr-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+    const executable = join(dir, "orno");
+    writeFileSync(
+      executable,
+      '#!/bin/sh\necho "custom host stderr diagnostic" >&2\nexit 7\n',
+      { mode: 0o755 },
+    );
+    chmodSync(executable, 0o755);
+
+    const mod = await import("./package-binaries.mjs");
+    await assert.rejects(
+      async () => await mod.verifyHostBinaryVersion(executable, "1.0.0"),
+      (error) => {
+        assert.ok(error instanceof Error);
+        assert.ok(
+          error.message.includes(executable),
+          `expected error to name executable, got: ${error.message}`,
+        );
+        assert.ok(
+          error.message.includes("custom host stderr diagnostic"),
+          `expected error to include captured stderr, got: ${error.message}`,
+        );
+        assert.ok(error.cause instanceof Error, "expected error to preserve cause");
+        return true;
+      },
+    );
+  },
+);
+
+// ---------------------------------------------------------------------------
+// 7. F2: Entrypoint guard, exported API, TOML parser, and repoRoot isolation
+// ---------------------------------------------------------------------------
+
+test("importing package-binaries.mjs does not execute CLI packaging and exports expected API", async () => {
+  const mod = await import("./package-binaries.mjs");
+
+  assert.equal(typeof mod.readCargoWorkspaceVersion, "function");
+  assert.equal(typeof mod.parseSha256Sidecar, "function");
+  assert.equal(typeof mod.verifyRepoManifests, "function");
+  assert.equal(typeof mod.verifyHostBinaryVersion, "function");
+  assert.equal(typeof mod.packageBinaries, "function");
+  assert.deepEqual(
+    mod.releaseTargets,
+    RELEASE_TARGETS.map(({ target, os, cpu }) => ({ target, os, cpu })),
+  );
+
+  // Also verify entrypoint guard when process.argv[1] is absent, and when argv.slice(2)
+  // contains CLI-like arguments while process.argv[1] does not match package-binaries.mjs.
+  const scriptUrl = pathToFileURL(REAL_SCRIPT).href;
+  const noArgv1 = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `await import(${JSON.stringify(scriptUrl)}); console.log("imported-ok");`,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    noArgv1.status,
+    0,
+    `expected importing module with missing process.argv[1] to succeed:\nstdout: ${noArgv1.stdout}\nstderr: ${noArgv1.stderr}`,
+  );
+  assert.equal(noArgv1.stdout.trim(), "imported-ok");
+
+  const withCliArgs = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `await import(${JSON.stringify(scriptUrl)}); console.log("imported-ok");`,
+      "nonexistent-entrypoint-arg",
+      "v9.9.9",
+      "nonexistent-release-dir",
+      "nonexistent-output-dir",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    withCliArgs.status,
+    0,
+    `expected importing module with CLI-like argv to skip CLI execution:\nstdout: ${withCliArgs.stdout}\nstderr: ${withCliArgs.stderr}`,
+  );
+  assert.equal(withCliArgs.stdout.trim(), "imported-ok");
+});
+
+test(
+  "CLI entrypoint guard still executes when invoked through a symlink",
+  { skip: POSIX_SKIP },
+  (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "orno-npm-symlink-entry-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+    const linkPath = join(dir, "package-binaries-link.mjs");
+    symlinkSync(REAL_SCRIPT, linkPath);
+
+    const result = spawnSync(process.execPath, [linkPath], { encoding: "utf8" });
+    assert.notEqual(result.status, 0);
+    assert.match(`${result.stderr}${result.stdout}`, /Usage:/);
+  },
+);
+
+test("readCargoWorkspaceVersion parses real Cargo.toml via string, URL, and Buffer and matches repo version", async () => {
+  const mod = await import("./package-binaries.mjs");
+  const expected = readRepoVersion();
+
+  assert.equal(mod.readCargoWorkspaceVersion(REAL_CARGO_TOML), expected);
+  assert.equal(mod.readCargoWorkspaceVersion(pathToFileURL(REAL_CARGO_TOML)), expected);
+  assert.equal(mod.readCargoWorkspaceVersion(Buffer.from(REAL_CARGO_TOML)), expected);
+});
+
+test("readCargoWorkspaceVersion supports quoted keys, quoted headers, multiline strings, comments, and multiline arrays", async (t) => {
+  const mod = await import("./package-binaries.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "orno-npm-toml-valid-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const cases = [
+    [
+      "double-quoted-table-segments",
+      [
+        '["workspace"."package"]',
+        'version = "1.2.3"',
+        "",
+      ].join("\n"),
+      "1.2.3",
+    ],
+    [
+      "spaced-mixed-quoted-header-and-single-quoted-key",
+      [
+        "[ workspace . 'package' ]",
+        "'version' = '2.4.6-beta.1'",
+        "",
+      ].join("\n"),
+      "2.4.6-beta.1",
+    ],
+    [
+      "double-quoted-key-with-inline-comment",
+      [
+        '[workspace."package"]',
+        '"version" = "3.1.4" # release version',
+        "",
+      ].join("\n"),
+      "3.1.4",
+    ],
+    [
+      "multiline-string-and-array-decoys-before-and-inside-workspace-package",
+      [
+        "[workspace]",
+        "# [workspace.package]",
+        'description = """',
+        "[workspace.package]",
+        'version = "0.0.0"',
+        '"""',
+        "notes = '''",
+        "[workspace.package]",
+        "version = '0.0.1'",
+        "'''",
+        "members = [",
+        '  "crates/orno-core", # [workspace.package]',
+        '  "[workspace.package]",',
+        '  "version = \\"0.0.2\\"",',
+        '  ["nested", "[workspace.package]"],',
+        "]",
+        "",
+        '["workspace" . \'package\']',
+        "# version = '0.0.3'",
+        'summary = """',
+        "[other.table]",
+        'escaped = \\"quoted\\"',
+        'version = "0.0.4"',
+        '"""',
+        "maintainers = '''",
+        "[other.table]",
+        "version = '0.0.5'",
+        "'''",
+        "authors = [",
+        '  "Author One", # [other.table]',
+        '  "[other.table]",',
+        "]",
+        'version = "4.5.6" # real version',
+        "",
+        "[other.table]",
+        'version = "9.9.9"',
+        "",
+      ].join("\n"),
+      "4.5.6",
+    ],
+    [
+      "multiline-basic-version-with-leading-newline-and-line-ending-backslash",
+      [
+        "[workspace.package]",
+        'version = """',
+        "5.6.\\",
+        '   7"""',
+        "",
+      ].join("\n"),
+      "5.6.7",
+    ],
+    [
+      "multiline-literal-version-with-leading-newline",
+      [
+        "[workspace.package]",
+        "version = '''",
+        "6.7.8'''",
+        "",
+      ].join("\n"),
+      "6.7.8",
+    ],
+    [
+      "crlf-multiline-strings-and-following-array-of-tables",
+      [
+        "[workspace.package]",
+        'version = """',
+        "7.8.\\",
+        '  9"""',
+        "[[other]]",
+        'version = "9.9.9"',
+        "",
+      ].join("\r\n"),
+      "7.8.9",
+    ],
+  ];
+
+  for (const [label, toml, expected] of cases) {
+    const filePath = join(dir, `${label}.toml`);
+    writeFileSync(filePath, toml);
+    assert.equal(
+      mod.readCargoWorkspaceVersion(filePath),
+      expected,
+      `failed TOML case ${label}`,
+    );
+  }
+});
+
+test("readCargoWorkspaceVersion rejects array-of-tables, duplicate, missing, and invalid version entries", async (t) => {
+  const mod = await import("./package-binaries.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "orno-npm-toml-invalid-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const invalidCases = [
+    ["array-of-tables", '[[workspace.package]]\nversion = "1.2.3"\n'],
+    ["missing-table", '[package]\nversion = "1.2.3"\n'],
+    ["missing-version", '[workspace.package]\nedition = "2024"\n'],
+    [
+      "duplicate-bare-and-quoted-version",
+      '[workspace.package]\nversion = "1.0.0"\nedition = "2024"\n"version" = "2.0.0"\n',
+    ],
+    ["integer-version", "[workspace.package]\nversion = 123\n"],
+    ["boolean-version", "[workspace.package]\nversion = true\n"],
+    ["array-version", '[workspace.package]\nversion = ["1.2.3"]\n'],
+    ["empty-basic-version", '[workspace.package]\nversion = ""\n'],
+    ["empty-literal-version", "[workspace.package]\nversion = ''\n"],
+    ["empty-multiline-version", '[workspace.package]\nversion = """\n"""\n'],
+    ["unclosed-version-string", '[workspace.package]\nversion = "1.2.3\n'],
+    ["trailing-tokens", '[workspace.package]\nversion = "1.2.3" extra\n'],
+  ];
+
+  for (const [label, toml] of invalidCases) {
+    const filePath = join(dir, `${label}.toml`);
+    writeFileSync(filePath, toml);
+    assert.throws(
+      () => mod.readCargoWorkspaceVersion(filePath),
+      Error,
+      `expected readCargoWorkspaceVersion to reject ${label}`,
+    );
+  }
+});
+
+test("parseSha256Sidecar and verifyRepoManifests validate formats and repoRoot variants", async (t) => {
+  const mod = await import("./package-binaries.mjs");
+  const digest = "a".repeat(64);
+  const archiveName = "orno-v1.0.0-x86_64-unknown-linux-musl.tar.gz";
+  const sidecarName = "orno-v1.0.0-x86_64-unknown-linux-musl.sha256";
+
+  assert.equal(mod.parseSha256Sidecar(`${digest}  ${archiveName}\n`, archiveName, sidecarName), digest);
+  assert.equal(mod.parseSha256Sidecar(`${digest} *${archiveName}\n`, archiveName, sidecarName), digest);
+  assert.throws(() => mod.parseSha256Sidecar("", archiveName, sidecarName), Error);
+  assert.throws(() => mod.parseSha256Sidecar(`${digest}  other.tar.gz\n`, archiveName, sidecarName), Error);
+  assert.throws(() => mod.parseSha256Sidecar(`xyz  ${archiveName}\n`, archiveName, sidecarName), Error);
+
+  mod.verifyRepoManifests(readRepoVersion());
+
+  const dir = mkdtempSync(join(tmpdir(), "orno-npm-manifests-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { repoDir } = createTempRepoFixture(dir, {
+    cargoVersion: "7.8.9",
+    sdkVersion: "7.8.9",
+    copyScript: false,
+  });
+
+  mod.verifyRepoManifests("7.8.9", repoDir);
+  mod.verifyRepoManifests("7.8.9", pathToFileURL(repoDir));
+  assert.throws(() => mod.verifyRepoManifests("7.8.0", repoDir), Error);
+});
+
+test(
+  "CLI packages repo fixture using quoted Cargo.toml keys and multiline string/array decoys",
+  { skip: POSIX_SKIP },
+  (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "orno-npm-cli-toml-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+    const version = "2.3.4";
+    const tag = `v${version}`;
+    const { scriptPath } = createTempRepoFixture(dir, {
+      cargoVersion: version,
+      sdkVersion: version,
+      cargoTomlContent: [
+        "[workspace]",
+        'description = """',
+        "[workspace.package]",
+        'version = "0.0.0"',
+        '"""',
+        "members = [",
+        '  "[workspace.package]",',
+        '  "crates/orno-core",',
+        "]",
+        "",
+        '["workspace" . \'package\']',
+        'notes = """',
+        "[other.table]",
+        'version = "0.0.0"',
+        '"""',
+        `'version' = "${version}"`,
+        "",
+        "[other.table]",
+        'version = "9.9.9"',
+        "",
+      ].join("\n"),
+    });
+    const { releaseDir, assets } = createReleaseAssets(dir, tag);
+    const outputDir = join(dir, "packages");
+
+    const result = runPackager(scriptPath, tag, releaseDir, outputDir);
+    assert.equal(
+      result.status,
+      0,
+      `expected packaging with quoted/multiline Cargo.toml to succeed:\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
+    );
+
+    assertPackedPackagesValid(outputDir, version, assets, join(dir, "extracted-host"));
+  },
+);
+
+test(
+  "packageBinaries resolves Cargo.toml, sdk manifest, and LICENSE from repoRoot without copying script",
+  { skip: POSIX_SKIP },
+  async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "orno-npm-reporoot-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+    const version = "5.4.3";
+    const tag = `v${version}`;
+    const customLicense = `${readFileSync(REAL_LICENSE, "utf8")}\nFixture-License-Marker: ${version}\n`;
+    const { repoDir, scriptPath } = createTempRepoFixture(dir, {
+      cargoVersion: version,
+      sdkVersion: version,
+      copyScript: false,
+      licenseContent: customLicense,
+    });
+    assert.equal(scriptPath, null);
+    assert.equal(existsSync(join(repoDir, "npm", "package-binaries.mjs")), false);
+
+    const { releaseDir, assets } = createReleaseAssets(dir, tag);
+    const outputDir = join(dir, "packages");
+
+    const mod = await import("./package-binaries.mjs");
+    await mod.packageBinaries({
+      tag,
+      releaseDir,
+      outputDir,
+      repoRoot: repoDir,
+    });
+
+    assertPackedPackagesValid(outputDir, version, assets, join(dir, "extracted-host"));
+    for (const entry of RELEASE_TARGETS) {
+      const tgzPath = join(outputDir, `doctormozg-orno-${entry.os}-${entry.cpu}-${version}.tgz`);
+      assert.match(
+        readArchiveEntry(tgzPath, "LICENSE"),
+        new RegExp(`Fixture-License-Marker: ${version.replace(/\./g, "\\.")}`),
+      );
+    }
+
+    const urlOutputDir = join(dir, "packages-url");
+    await mod.packageBinaries({
+      tag,
+      releaseDir,
+      outputDir: urlOutputDir,
+      repoRoot: pathToFileURL(repoDir),
+    });
+    assertPackedPackagesValid(urlOutputDir, version, assets, join(dir, "extracted-host-url"));
+  },
+);
+
+// ---------------------------------------------------------------------------
+// 8. F3: Atomic temp/packed staging prevents partial .tgz output on failure
+// ---------------------------------------------------------------------------
+
+test(
+  "leaves outputDir free of partial .tgz packages when 3rd npm pack fails",
+  { skip: POSIX_SKIP },
+  (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "orno-npm-atomic-pack-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+    const version = readRepoVersion();
+    const tag = `v${version}`;
+    const { releaseDir } = createReleaseAssets(dir, tag);
+    const outputDir = join(dir, "packages");
+    const realNpm = findExecutableInPath("npm");
+
+    const binDir = join(dir, "npm-shim-bin");
+    mkdirSync(binDir, { recursive: true });
+    const countFile = join(dir, "npm-pack-count.txt");
+    const shimNpm = join(binDir, "npm");
+    writeFileSync(
+      shimNpm,
+      [
+        "#!/bin/sh",
+        "set -eu",
+        `count_file=${shellSingleQuote(countFile)}`,
+        'count=$(cat "$count_file" 2>/dev/null || printf "0")',
+        "count=$((count + 1))",
+        'printf "%s" "$count" > "$count_file"',
+        'if [ "$count" -eq 3 ]; then',
+        '  printf "simulated npm pack failure on target 3\\n" >&2',
+        "  exit 1",
+        "fi",
+        `exec ${shellSingleQuote(realNpm)} "$@"`,
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    chmodSync(shimNpm, 0o755);
+
+    const result = runPackager(REAL_SCRIPT, tag, releaseDir, outputDir, {
+      ...process.env,
+      PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
+    });
+    assert.notEqual(result.status, 0, "expected packaging to fail when 3rd npm pack fails");
+    assert.match(`${result.stderr}${result.stdout}`, /simulated npm pack failure on target 3/);
+    assert.equal(readFileSync(countFile, "utf8").trim(), "3");
+    assert.deepEqual(
+      listTgzFiles(outputDir),
+      [],
+      "partial .tgz packages must not leak into outputDir when a later npm pack fails",
+    );
+  },
+);
+
+// ---------------------------------------------------------------------------
+// 9. F4: Regular-file checks and multi-chunk SHA-256 hashing
+// ---------------------------------------------------------------------------
+
+test(
+  "rejects symlinked sha256 sidecar and symlinked archive in releaseDir before extraction",
+  { skip: POSIX_SKIP },
+  (t) => {
+    const tag = `v${readRepoVersion()}`;
+    const targetEntry = RELEASE_TARGETS[2]; // aarch64-apple-darwin
+
+    for (const mode of ["symlinked-sidecar", "symlinked-archive"]) {
+      const dir = mkdtempSync(join(tmpdir(), `orno-npm-${mode}-`));
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+      const { releaseDir, assets } = createReleaseAssets(dir, tag);
+      const asset = assets.get(targetEntry.target);
+      const externalDir = join(dir, "external-targets");
+      mkdirSync(externalDir, { recursive: true });
+
+      if (mode === "symlinked-sidecar") {
+        const sidecarPath = join(releaseDir, `${asset.archiveBase}.sha256`);
+        const movedSidecar = join(externalDir, `${asset.archiveBase}.sha256`);
+        writeFileSync(movedSidecar, readFileSync(sidecarPath));
+        rmSync(sidecarPath);
+        symlinkSync(movedSidecar, sidecarPath);
+      } else {
+        const movedArchive = join(externalDir, asset.archiveName);
+        copyFileSync(asset.archivePath, movedArchive);
+        rmSync(asset.archivePath);
+        symlinkSync(movedArchive, asset.archivePath);
+      }
+
+      const outputDir = join(dir, "packages");
+      const probe = createExtractorProbe(dir);
+      const result = runPackager(REAL_SCRIPT, tag, releaseDir, outputDir, probe.env);
+      assertRejectedBeforeExtraction(result, probe, outputDir);
+    }
+  },
+);
+
+test(
+  "rejects directory-as-sidecar and directory-as-archive in releaseDir before extraction",
+  { skip: POSIX_SKIP },
+  (t) => {
+    const tag = `v${readRepoVersion()}`;
+    const targetEntry = RELEASE_TARGETS[2]; // aarch64-apple-darwin
+
+    for (const mode of ["directory-sidecar", "directory-archive"]) {
+      const dir = mkdtempSync(join(tmpdir(), `orno-npm-${mode}-`));
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+      const { releaseDir, assets } = createReleaseAssets(dir, tag);
+      const asset = assets.get(targetEntry.target);
+
+      if (mode === "directory-sidecar") {
+        const sidecarPath = join(releaseDir, `${asset.archiveBase}.sha256`);
+        rmSync(sidecarPath);
+        mkdirSync(sidecarPath);
+      } else {
+        rmSync(asset.archivePath);
+        mkdirSync(asset.archivePath);
+      }
+
+      const outputDir = join(dir, "packages");
+      const probe = createExtractorProbe(dir);
+      const result = runPackager(REAL_SCRIPT, tag, releaseDir, outputDir, probe.env);
+      assertRejectedBeforeExtraction(result, probe, outputDir);
+    }
+  },
+);
+
+test(
+  "verifies multi-chunk archive (> 150 KiB) on valid digest and rejects single-byte tamper past 64 KiB before extraction",
+  { skip: POSIX_SKIP },
+  (t) => {
+    const nonHostTarget = RELEASE_TARGETS.find(
+      (entry) => !HOST_TARGET || entry.target !== HOST_TARGET.target,
+    );
+    assert.ok(nonHostTarget, "expected at least one non-host target");
+
+    const version = readRepoVersion();
+    const tag = `v${version}`;
+    const largePayload = deterministicIncompressibleBuffer(200 * 1024);
+
+    // Valid multi-chunk archive (> 150 KiB spanning multiple 64 KiB chunks).
+    {
+      const dir = mkdtempSync(join(tmpdir(), "orno-npm-multichunk-ok-"));
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+      const { releaseDir, assets } = createReleaseAssets(dir, tag, {
+        payloadOverrides: { [nonHostTarget.target]: largePayload },
+      });
+      const archivePath = assets.get(nonHostTarget.target).archivePath;
+      assert.ok(
+        statSync(archivePath).size > 150 * 1024,
+        `expected multi-chunk archive > 150 KiB, got ${statSync(archivePath).size}`,
+      );
+
+      const outputDir = join(dir, "packages");
+      const result = runPackager(REAL_SCRIPT, tag, releaseDir, outputDir);
+      assert.equal(
+        result.status,
+        0,
+        `expected multi-chunk packaging to succeed:\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
+      );
+      assertPackedPackagesValid(outputDir, version, assets, join(dir, "extracted-host"));
+    }
+
+    // Tamper 1 byte past 64 KiB (at offset 100 KiB) while preserving sidecar digest.
+    {
+      const dir = mkdtempSync(join(tmpdir(), "orno-npm-multichunk-tamper-"));
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+      const { releaseDir, assets } = createReleaseAssets(dir, tag, {
+        payloadOverrides: { [nonHostTarget.target]: largePayload },
+      });
+      const archivePath = assets.get(nonHostTarget.target).archivePath;
+      const bytes = readFileSync(archivePath);
+      assert.ok(bytes.length > 150 * 1024);
+      bytes[100 * 1024] ^= 0xff;
+      writeFileSync(archivePath, bytes);
+
+      const outputDir = join(dir, "packages");
+      const probe = createExtractorProbe(dir);
+      const result = runPackager(REAL_SCRIPT, tag, releaseDir, outputDir, probe.env);
+      assertRejectedBeforeExtraction(result, probe, outputDir);
+    }
+  },
+);
+
+// ---------------------------------------------------------------------------
+// 10. F5: Non-empty binary check, unmatched host warning, stageRoot, noexec
+// ---------------------------------------------------------------------------
+
+test(
+  "rejects archive whose non-host orno binary member is 0 bytes before packing",
+  { skip: POSIX_SKIP },
+  (t) => {
+    const nonHostUnix = RELEASE_TARGETS.find(
+      (entry) => entry.binary === "orno" && (!HOST_TARGET || entry.target !== HOST_TARGET.target),
+    );
+    assert.ok(nonHostUnix, "expected a non-host unix target");
+
+    const dir = mkdtempSync(join(tmpdir(), "orno-npm-empty-bin-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+    const tag = `v${readRepoVersion()}`;
+    const { releaseDir } = createReleaseAssets(dir, tag, {
+      payloadOverrides: { [nonHostUnix.target]: "" },
+    });
+    const outputDir = join(dir, "packages");
+
+    const result = runPackager(REAL_SCRIPT, tag, releaseDir, outputDir);
+    assert.notEqual(result.status, 0, "expected 0-byte non-host binary to be rejected");
+    const combinedOutput = `${result.stderr}${result.stdout}`;
+    assert.match(
+      combinedOutput,
+      new RegExp(`${nonHostUnix.os}-${nonHostUnix.cpu}|${nonHostUnix.target}`),
+      `expected diagnostic naming target, got: ${combinedOutput}`,
+    );
+    assert.deepEqual(listTgzFiles(outputDir), [], "no .tgz packages may be written on failure");
+  },
+);
+
+test(
+  "rejects archive whose non-host orno binary member is a symlink before packing",
+  { skip: POSIX_SKIP },
+  (t) => {
+    const nonHostUnix = RELEASE_TARGETS.find(
+      (entry) => entry.binary === "orno" && (!HOST_TARGET || entry.target !== HOST_TARGET.target),
+    );
+    assert.ok(nonHostUnix, "expected a non-host unix target");
+
+    const dir = mkdtempSync(join(tmpdir(), "orno-npm-symlink-bin-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+    const tag = `v${readRepoVersion()}`;
+    const { releaseDir } = createReleaseAssets(dir, tag, {
+      payloadOverrides: { [nonHostUnix.target]: { symlinkTarget: "decoy-target" } },
+    });
+    const outputDir = join(dir, "packages");
+
+    const result = runPackager(REAL_SCRIPT, tag, releaseDir, outputDir);
+    assert.notEqual(result.status, 0, "expected symlink non-host binary member to be rejected");
+    assert.ok(
+      `${result.stderr}${result.stdout}`.trim().length > 0,
+      "expected diagnostic output when extracted binary is invalid",
+    );
+    assert.deepEqual(listTgzFiles(outputDir), [], "no .tgz packages may be written on failure");
+  },
+);
+
+test(
+  "packageBinaries warns when no target matches hostPlatform/hostArch and still packs all targets",
+  { skip: POSIX_SKIP },
+  async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "orno-npm-unmatched-host-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+    const version = readRepoVersion();
+    const tag = `v${version}`;
+    const markerFile = join(dir, "host-version-ran.txt");
+    const hostPayload = [
+      "#!/bin/sh",
+      `printf "ran\\n" >> ${shellSingleQuote(markerFile)}`,
+      `if [ "$1" = "--version" ]; then printf 'orno ${version}\\n'; else exit 2; fi`,
+      "",
+    ].join("\n");
+
+    const { releaseDir, assets } = createReleaseAssets(dir, tag, { hostPayload });
+    const outputDir = join(dir, "packages");
+    const warnings = [];
+
+    const mod = await import("./package-binaries.mjs");
+    await mod.packageBinaries({
+      tag,
+      releaseDir,
+      outputDir,
+      hostPlatform: "freebsd",
+      hostArch: "x64",
+      warn: (message) => warnings.push(String(message)),
+    });
+
+    assert.equal(
+      existsSync(markerFile),
+      false,
+      "host --version check must be skipped when no target matches hostPlatform/hostArch",
+    );
+    assert.ok(
+      warnings.some((msg) => /skip/i.test(msg) && /--version/i.test(msg) && msg.includes("freebsd/x64")),
+      `expected skip warning naming freebsd/x64 and --version, got: ${JSON.stringify(warnings)}`,
+    );
+    assertPackedPackagesValid(outputDir, version, assets, join(dir, "extracted-host"));
+  },
+);
+
+test(
+  "routes 0o700 staging strictly beneath ORNO_PACK_STAGE_DIR via CLI and cleans up",
+  { skip: POSIX_SKIP },
+  (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "orno-npm-cli-stage-dir-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+    const version = readRepoVersion();
+    const tag = `v${version}`;
+    const { releaseDir, assets } = createReleaseAssets(dir, tag);
+    const outputDir = join(dir, "packages");
+    const customStageRoot = join(dir, "custom-cli-stage", "nested");
+
+    const probe = createExtractorProbe(dir, { stageRoot: customStageRoot });
+    const result = runPackager(REAL_SCRIPT, tag, releaseDir, outputDir, {
+      ...probe.env,
+      ORNO_PACK_STAGE_DIR: customStageRoot,
+    });
+    assert.equal(
+      result.status,
+      0,
+      `expected packaging with ORNO_PACK_STAGE_DIR to succeed:\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
+    );
+
+    const invocations = probe.readInvocations();
+    assert.equal(invocations.length, RELEASE_TARGETS.length);
+    for (const call of invocations) {
+      const privateStagingDir = call.ancestorModes.find((entry) => entry.mode === 0o700);
+      assert.ok(
+        privateStagingDir,
+        `expected 0o700 staging dir strictly inside ${customStageRoot}, got ${JSON.stringify(call)}`,
+      );
+      assert.equal(existsSync(call.parentDir), false, "archive stage dir must be cleaned up");
+      assert.equal(existsSync(privateStagingDir.dir), false, "staging root temp dir must be cleaned up");
+    }
+    assert.deepEqual(readdirSync(customStageRoot), []);
+    assertPackedPackagesValid(outputDir, version, assets, join(dir, "extracted-host"));
+  },
+);
+
+test(
+  "packageBinaries routes 0o700 staging strictly beneath stageRoot option (overriding ORNO_PACK_STAGE_DIR) and cleans up",
+  { skip: POSIX_SKIP },
+  async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "orno-npm-api-stage-dir-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+    const version = readRepoVersion();
+    const tag = `v${version}`;
+    const { releaseDir, assets } = createReleaseAssets(dir, tag);
+    const outputDir = join(dir, "packages");
+    const customStageRoot = join(dir, "custom-api-stage", "nested");
+    const decoyEnvStageRoot = join(dir, "decoy-env-stage-dir");
+
+    const probe = createExtractorProbe(dir, { stageRoot: customStageRoot });
+    const mod = await import("./package-binaries.mjs");
+
+    const prevPath = process.env.PATH;
+    const prevStageEnv = process.env.ORNO_PACK_STAGE_DIR;
+    process.env.PATH = probe.env.PATH;
+    process.env.ORNO_PACK_STAGE_DIR = decoyEnvStageRoot;
+    try {
+      await mod.packageBinaries({
+        tag,
+        releaseDir,
+        outputDir,
+        stageRoot: customStageRoot,
+      });
+    } finally {
+      process.env.PATH = prevPath;
+      if (prevStageEnv === undefined) delete process.env.ORNO_PACK_STAGE_DIR;
+      else process.env.ORNO_PACK_STAGE_DIR = prevStageEnv;
+    }
+
+    assert.equal(
+      existsSync(decoyEnvStageRoot),
+      false,
+      "stageRoot option must take precedence over ORNO_PACK_STAGE_DIR",
+    );
+    const invocations = probe.readInvocations();
+    assert.equal(invocations.length, RELEASE_TARGETS.length);
+    for (const call of invocations) {
+      const privateStagingDir = call.ancestorModes.find((entry) => entry.mode === 0o700);
+      assert.ok(
+        privateStagingDir,
+        `expected 0o700 staging dir strictly inside ${customStageRoot}, got ${JSON.stringify(call)}`,
+      );
+      assert.equal(existsSync(call.parentDir), false, "archive stage dir must be cleaned up");
+      assert.equal(existsSync(privateStagingDir.dir), false, "staging root temp dir must be cleaned up");
+    }
+    assert.deepEqual(readdirSync(customStageRoot), []);
+    assertPackedPackagesValid(outputDir, version, assets, join(dir, "extracted-host"));
+  },
+);
+
+test(
+  "verifyHostBinaryVersion reports actionable noexec and ORNO_PACK_STAGE_DIR error on EACCES",
+  { skip: POSIX_SKIP },
+  async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "orno-npm-noexec-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+    const executable = join(dir, "orno");
+    writeFileSync(executable, "#!/bin/sh\nprintf 'orno 1.0.0\\n'\n", { mode: 0o644 });
+    chmodSync(executable, 0o644);
+
+    const mod = await import("./package-binaries.mjs");
+    await assert.rejects(
+      async () => await mod.verifyHostBinaryVersion(executable, "1.0.0"),
+      (error) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /noexec/i);
+        assert.match(error.message, /ORNO_PACK_STAGE_DIR/);
+        assert.ok(error.cause instanceof Error, "expected error to preserve cause");
+        assert.match(String(error.cause.code), /^EACCES|EPERM$/);
+        return true;
+      },
+    );
+  },
+);
