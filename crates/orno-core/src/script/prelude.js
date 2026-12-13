@@ -45,6 +45,8 @@
   const BuiltinTypeError = TypeError;
   const BuiltinReferenceError = ReferenceError;
   const BuiltinPromise = Promise;
+  const BuiltinPromisePrototype = BuiltinPromise.prototype;
+  const builtinPromiseThen = BuiltinPromisePrototype.then;
   const BuiltinSymbol = Symbol;
   const BuiltinWeakMap = WeakMap;
   const weakMapSet = uncurryThis(BuiltinWeakMap.prototype.set);
@@ -556,6 +558,26 @@
     }
   };
 
+  const isPromiseProtoTampered = () => {
+    if (getPrototypeOf(BuiltinPromisePrototype) !== objectPrototype) return true;
+    const thenDesc = getOwnPropertyDescriptor(BuiltinPromisePrototype, "then");
+    if (!thenDesc || !hasOwn(thenDesc, "value") || thenDesc.value !== builtinPromiseThen) {
+      return true;
+    }
+    const ctorDesc = getOwnPropertyDescriptor(BuiltinPromisePrototype, "constructor");
+    if (!ctorDesc || !hasOwn(ctorDesc, "value") || ctorDesc.value !== BuiltinPromise) {
+      return true;
+    }
+    return false;
+  };
+
+  // Inspect internal slots directly when Promise.prototype was tampered or when
+  // a plain Promise has no custom .then; otherwise assimilate via Promise
+  // resolution so subclass or own .then transformations still execute.
+  const canInspectPromiseDirectly = (value) =>
+    isPromiseProtoTampered() ||
+    (getPrototypeOf(value) === BuiltinPromisePrototype && !hasOwn(value, "then"));
+
   const applyPromiseResult = (ps, token) => {
     if (token !== activeRun) return;
     if (ps.state === 1) outcome = finish(ps.value);
@@ -570,12 +592,18 @@
     (async () => {
       await undefined;
       try {
-        const pendingResult = runFn(ctx);
-        const ps = promiseState(pendingResult);
+        let pendingResult = runFn(ctx);
+        let ps = promiseState(pendingResult);
         if (ps === null) {
           const value = await pendingResult;
           if (token === activeRun) outcome = finish(value);
-        } else if (ps === 0) {
+          return;
+        }
+        if (!canInspectPromiseDirectly(pendingResult)) {
+          pendingResult = new BuiltinPromise((resolve) => resolve(pendingResult));
+          ps = promiseState(pendingResult);
+        }
+        if (ps === 0) {
           if (token === activeRun) {
             pendingPromise = pendingResult;
             pendingToken = token;
