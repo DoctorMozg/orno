@@ -352,12 +352,13 @@ impl LlmFailure {
     /// Classify an `LlmError` into the wire-format `LlmFailure` for
     /// `Event::LlmRequestFailed`. Lives here next to the type so the
     /// classifier evolves with the variant set rather than drifting in
-    /// a sibling module. `body_excerpt_max_bytes` bounds the body
-    /// captured into `ApiError` and the `Transport` error text — pass
-    /// the run's `RunnerConfig.max_output_bytes` so the truncation
-    /// policy matches shell stderr tails. Every free-text field passes
-    /// through `redactor` first: provider bodies and transport errors
-    /// can echo request headers.
+    /// a sibling module. `body_excerpt_max_bytes` bounds every free-text
+    /// diagnostic field (`ApiError`, `Transport`, `ConfigError`,
+    /// `ParseError`, `Other`) — pass the run's
+    /// `RunnerConfig.max_output_bytes` so the truncation policy matches
+    /// shell stderr tails. Every free-text field passes through `redactor`
+    /// before bounding: provider bodies and transport errors can echo
+    /// request headers.
     #[must_use]
     pub fn from_llm_error(
         err: &crate::error::LlmError,
@@ -365,33 +366,29 @@ impl LlmFailure {
         body_excerpt_max_bytes: usize,
     ) -> Self {
         use crate::error::LlmError;
-        let clean = |s: &str| redactor.redact(s).into_owned();
+        let bound = |s: &str| redactor.redact_bounded(s, body_excerpt_max_bytes, Keep::Head);
         match err {
             LlmError::AuthFailed { .. } => Self::AuthFailed,
             LlmError::RateLimited { .. } => Self::RateLimited,
             LlmError::ModelNotFound { .. } => Self::ModelNotFound,
             LlmError::ApiError { status, body, .. } => Self::ApiError {
                 status: *status,
-                body_excerpt: redactor.redact_bounded(body, body_excerpt_max_bytes, Keep::Head),
+                body_excerpt: bound(body),
             },
             LlmError::Transport(source) => Self::Transport {
-                error: redactor.redact_bounded(
-                    &format!("{source:#}"),
-                    body_excerpt_max_bytes,
-                    Keep::Head,
-                ),
+                error: bound(&crate::execution::render_error_chain(source.as_ref())),
             },
             LlmError::ConfigError(message) => Self::ConfigError {
-                message: clean(message),
+                message: bound(message),
             },
             LlmError::ParseError(message) => Self::ParseError {
-                message: clean(message),
+                message: bound(message),
             },
-            // `Rejected`, `NotImplemented`, and any future non-exhaustive
-            // additions land here. Render the full chain so the cause is
-            // preserved even without a typed variant yet.
+            // `Rejected` and any future non-exhaustive additions land here.
+            // Render the full chain so the cause is preserved even without a
+            // typed variant yet.
             other => Self::Other {
-                message: clean(&format!("{other:#}")),
+                message: bound(&crate::execution::render_error_chain(other)),
             },
         }
     }

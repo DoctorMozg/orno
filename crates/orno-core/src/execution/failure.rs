@@ -14,9 +14,7 @@ pub(crate) fn typed_agent_failure(
 ) -> Option<NodeFailure> {
     // `AgentError::Llm` is transparent, so a direct downcast is enough;
     // walking `source()` would only reach the inner `LlmError`.
-    let NodeError::Execution { source, .. } = err else {
-        return None;
-    };
+    let NodeError::Execution { source, .. } = err;
     match source.downcast_ref::<AgentError>()? {
         AgentError::IterationLimitExceeded {
             max: max_iterations,
@@ -95,11 +93,9 @@ mod tests {
 
     #[test]
     fn render_error_chain_handles_terminal_error() {
-        let err = NodeError::NotImplemented {
-            id: "stub".to_string(),
-        };
+        let err = AgentError::Cancelled;
         let rendered = render_error_chain(&err);
-        assert!(rendered.contains("not implemented"));
+        assert!(rendered.contains("cancelled by the embedder"), "{rendered}");
         assert!(!rendered.ends_with(": "), "{rendered}");
     }
 

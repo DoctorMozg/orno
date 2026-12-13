@@ -4,23 +4,6 @@ orno's error surface is a fixed set of `thiserror` enums in `orno-core::error`. 
 
 Most failures never reach a caller as these types. A call's failure is flattened to a typed [`NodeFailure`](events.md#nodefailure) on the event stream and to an [`OrnoError`](pipeline-js.md#ornoerror) in the script. A run's failure is a [`RunFailure`](events.md#runfailure) on `run_finished`. The CLI prints anything that stops a run before it starts as `error: <context>: <cause>` on stderr and exits `1`.
 
-## `CoreError`
-
-The umbrella enum. Wraps each subsystem error so a caller can match on the category.
-
-| Variant    | Carries         | Source                                           |
-| ---------- | --------------- | ------------------------------------------------ |
-| `Pipeline` | `PipelineError` | The spec `plan()` returned is invalid.           |
-| `Node`     | `NodeError`     | Call dispatch failure.                           |
-| `Agent`    | `AgentError`    | Agent-loop strictness breach.                    |
-| `Llm`      | `LlmError`      | LLM transport failure.                           |
-| `Tool`     | `ToolError`     | Tool-handler failure.                            |
-| `Mcp`      | `McpError`      | MCP client failure.                              |
-| `Script`   | `ScriptError`   | JS VM failure.                                   |
-| `Tape`     | `TapeError`     | Recording read or write failure.                 |
-| `Sandbox`  | `SandboxError`  | Sandbox setup or wrapping failure.               |
-| `Worktree` | `WorktreeError` | A git worktree call failed.                      |
-
 ## `PipelineError`
 
 | Variant            | Fields         | Cause                                                                                                                                       |
@@ -66,7 +49,6 @@ Failures of the call dispatch path. They surface as `NodeFailure::ExecutorError`
 
 | Variant          | Fields                                                 | Cause                                                                                     |
 | ---------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
-| `NotImplemented` | `id: String`                                           | A call reached a stub executor.                                                           |
 | `Execution`      | `id: String`, `#[source] Box<dyn Error + Send + Sync>` | The executor returned `Err`: spawn failure, agent-loop error, transport error.            |
 
 ## `WorktreeError`
