@@ -7,8 +7,8 @@ use super::script;
 
 /// Evaluates `plan()` and runs the full semantic validation in `orno-core`,
 /// so every command that loads a pipeline rejects the same inputs.
-pub fn run(path: &Path, flags: &RunFlags) -> Result<()> {
-    let spec = script::load_spec(path, flags)?;
+pub async fn run(path: &Path, flags: &RunFlags) -> Result<()> {
+    let spec = script::load_spec(path, flags).await?;
     super::run::js::refuse_callback_tools(&spec)?;
     for w in spec.warnings() {
         eprintln!("warning: {w}");

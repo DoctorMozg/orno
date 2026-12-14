@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use rquickjs::promise::PromiseState;
@@ -25,7 +25,7 @@ use super::modules::{
 };
 use super::run::{RunParams, RunRequest, Thrown};
 use super::watchdog::Watchdog;
-use super::{Declared, Request, ScriptLimits};
+use super::{Declared, Request, Response, ScriptLimits};
 
 /// The native stack of the VM thread. The engine is capped at 1 MiB, but
 /// native callbacks and the regexp engine need room beyond that.
@@ -420,7 +420,7 @@ impl Drop for Realm {
 
 pub(crate) fn run(
     boot: Boot,
-    ready: &SyncSender<Result<Declared, ScriptError>>,
+    ready: Response<Result<Declared, ScriptError>>,
     inbox: &Receiver<Request>,
 ) {
     let snapshot = match StartupSnapshot::new(
@@ -478,7 +478,7 @@ fn snapshot_error(reason: &str) -> ScriptError {
     ScriptError::Engine(reason.to_owned())
 }
 
-fn report_load_failure(ready: &SyncSender<Result<Declared, ScriptError>>, error: ScriptError) {
+fn report_load_failure(ready: Response<Result<Declared, ScriptError>>, error: ScriptError) {
     if ready.send(Err(error)).is_err() {
         tracing::debug!("loader stopped waiting before the load failed");
     }

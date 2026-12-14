@@ -15,8 +15,8 @@ use super::run::secrets::provider_key_values;
 use super::script;
 
 /// Prints the validated plan inspection as sorted, pretty JSON.
-pub fn run(path: &Path, flags: &RunFlags) -> Result<()> {
-    let loaded = script::load_script(path, flags)?;
+pub async fn run(path: &Path, flags: &RunFlags) -> Result<()> {
+    let loaded = script::load_script(path, flags).await?;
     let mut value = loaded
         .spec
         .to_plan_display_value()

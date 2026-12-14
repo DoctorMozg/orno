@@ -67,8 +67,7 @@ pub(crate) fn refuse_callback_tools(spec: &PipelineSpec) -> Result<()> {
 
 pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
     let signals = ShutdownSignals::install();
-    // Loading and plan() block on the VM thread; signals queue meanwhile.
-    let loaded = tokio::task::block_in_place(|| load_script_deferred(path, &flags))?;
+    let loaded = load_script_deferred(path, &flags).await?;
     refuse_callback_tools(&loaded.spec)?;
     let spec = loaded
         .spec
@@ -95,6 +94,7 @@ pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
         Runtime::File {
             path,
             vm: &loaded.vm,
+            entry_blake3: &loaded.entry_blake3,
         },
         prepared,
         flags,
@@ -161,7 +161,11 @@ struct Prepared {
 }
 
 enum Runtime<'a> {
-    File { path: &'a Path, vm: &'a ScriptVm },
+    File {
+        path: &'a Path,
+        vm: &'a ScriptVm,
+        entry_blake3: &'a str,
+    },
     Sdk(sdk::Session),
 }
 
@@ -185,7 +189,14 @@ async fn run_prepared(
         hooks,
     } = prepared;
     let (path, vm) = match &runtime {
-        Runtime::File { path, vm } => (Some(*path), Some(*vm)),
+        Runtime::File {
+            path,
+            vm,
+            entry_blake3,
+        } => {
+            debug_assert_eq!(*entry_blake3, vm.entry_blake3());
+            (Some(*path), Some(*vm))
+        },
         Runtime::Sdk(_) => (None, None),
     };
     let runner_config = runner_config(&flags);
@@ -258,7 +269,7 @@ async fn run_prepared(
         None
     };
     if let Some(vm) = vm {
-        vm.admit_console(&plan, &redactor);
+        vm.admit_console_async(&plan, &redactor).await;
     }
     let sink: Arc<dyn EventSink> = match &recorder {
         Some(recorder) => recorder.clone(),

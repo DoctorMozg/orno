@@ -103,10 +103,10 @@ async fn dispatch(args: Cli) -> Result<()> {
             progress,
         } => commands::replay::run(&recording, script.as_deref(), progress).await,
         Command::Validate { pipeline, env } => {
-            commands::validate::run(&pipeline, &commands::run::RunFlags::from(env))
+            commands::validate::run(&pipeline, &commands::run::RunFlags::from(env)).await
         },
         Command::Plan { pipeline, env } => {
-            commands::plan::run(&pipeline, &commands::run::RunFlags::from(env))
+            commands::plan::run(&pipeline, &commands::run::RunFlags::from(env)).await
         },
         Command::Draft {
             goal,

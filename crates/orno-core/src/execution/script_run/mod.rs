@@ -116,7 +116,7 @@ impl ScriptRunner {
     /// or a VM fault is a failed run, not an `Err`. Dropping the future
     /// aborts the script and every call in flight.
     pub async fn run(&self, vm: &ScriptVm, inputs: ScriptRunInputs) -> ScriptRunOutcome {
-        vm.admit_console(&inputs.spec, &self.redactor);
+        vm.admit_console_async(&inputs.spec, &self.redactor).await;
         self.run_with(inputs, |params| vm.run(params)).await
     }
 

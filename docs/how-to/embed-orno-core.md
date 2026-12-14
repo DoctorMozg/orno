@@ -120,6 +120,14 @@ A loop with host-owned MCP servers over stdio pipes needs only `mcp`:
 orno-core = { version = "3", default-features = false, features = ["mcp"] }
 ```
 
+## Load a JS pipeline from Tokio
+
+With the `script` feature enabled, use `ScriptVm::load_async` to read the entry and await module evaluation. If you need to verify the entry's BLAKE3 digest before evaluating it, use `ScriptEntry::read_async`, check `entry.blake3()`, then pass the same entry to `ScriptVm::load_entry_async`. The VM evaluates the bytes you checked.
+
+Call `vm.plan_async(env).await` to evaluate the plan. Once you have accepted the resulting spec and prepared its redactor, `vm.admit_console_async(&spec, &redactor).await` waits for the deferred console records to flush. `ScriptRunner::run` also handles console admission. Dropping a VM inside a Tokio runtime signals shutdown and joins the VM thread on the blocking pool.
+
+Synchronous callers can continue using `ScriptEntry::read`, `ScriptVm::load`, `ScriptVm::load_entry`, `vm.plan`, and `vm.admit_console`.
+
 ## Build the transport
 
 `GenAiTransport::from_providers_with_options` builds one client per provider you name. Name every provider your requests use: a request for a provider you did not register fails with `LlmError::ConfigError`, also when it carries a `base_url` override.
