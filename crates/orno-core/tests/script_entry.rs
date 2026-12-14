@@ -457,6 +457,10 @@ mod async_lifecycle {
 
     impl SchedulerHeartbeat {
         fn start() -> Self {
+            Self::start_with_blocking_probe(false)
+        }
+
+        fn start_with_blocking_probe(probe_blocking_pool: bool) -> Self {
             let mut last_tick = Instant::now();
             let (done, mut finished) = oneshot::channel();
             let monitor = tokio::spawn(async move {
@@ -471,7 +475,14 @@ mod async_lifecycle {
                             });
                             return (final_gap, ticks);
                         }
-                        () = tokio::time::sleep(SCHEDULER_TICK) => {
+                        () = async {
+                            tokio::time::sleep(SCHEDULER_TICK).await;
+                            if probe_blocking_pool {
+                                tokio::task::spawn_blocking(|| ())
+                                    .await
+                                    .expect("blocking probe finished");
+                            }
+                        } => {
                             let now = Instant::now();
                             max_gap = max_gap.max(now.duration_since(last_tick));
                             last_tick = now;
@@ -519,6 +530,29 @@ mod async_lifecycle {
         tokio::time::timeout(FIXTURE_TIMEOUT, operation)
             .await
             .expect("fixture made no progress before its deadline")
+    }
+
+    fn assert_watchdog_window(phase: &str, elapsed: Duration, deadline: Duration) {
+        let minimum = deadline
+            .checked_sub(Duration::from_millis(50))
+            .expect("watchdog deadline exceeds its early tolerance");
+        let maximum = deadline + WATCHDOG_COMPLETION_TOLERANCE;
+        assert!(
+            (minimum..=maximum).contains(&elapsed),
+            "{phase} timeout arrived after {elapsed:?}, expected {minimum:?} to {maximum:?}"
+        );
+    }
+
+    async fn load_async(
+        path: &Path,
+        entry: Option<ScriptEntry>,
+        limits: &ScriptLimits,
+    ) -> Result<ScriptVm, ScriptError> {
+        if let Some(entry) = entry {
+            ScriptVm::load_entry_async(entry, limits).await
+        } else {
+            ScriptVm::load_async(path, limits).await
+        }
     }
 
     fn single_blocking_slot_runtime() -> tokio::runtime::Runtime {
@@ -577,13 +611,7 @@ mod async_lifecycle {
         single_blocking_slot_runtime().block_on(async {
             let limits = ScriptLimits::default();
             let (release, blocker) = occupy_blocking_slot().await;
-            let load = async {
-                if let Some(entry) = entry {
-                    ScriptVm::load_entry_async(entry, &limits).await
-                } else {
-                    ScriptVm::load_async(&path, &limits).await
-                }
-            };
+            let load = load_async(&path, entry, &limits);
             tokio::pin!(load);
             let heartbeat = SchedulerHeartbeat::start();
             observe_scheduler_progress(load.as_mut()).await;
@@ -625,60 +653,16 @@ mod async_lifecycle {
         };
         let runtime = single_blocking_slot_runtime();
         runtime.block_on(async {
-            let load = async {
-                if let Some(entry) = entry {
-                    ScriptVm::load_entry_async(entry, &limits).await
-                } else {
-                    ScriptVm::load_async(&path, &limits).await
-                }
-            };
-            tokio::pin!(load);
             let heartbeat = SchedulerHeartbeat::start();
+            // The sole blocking worker should be free while the VM thread bootstraps.
+            let blocking_pool_heartbeat = SchedulerHeartbeat::start_with_blocking_probe(true);
             let started = Instant::now();
-            let mut last_probe = started;
-            let mut max_blocking_gap = Duration::ZERO;
-            let mut blocking_probes = 0u32;
-            let result = bounded(async {
-                loop {
-                    tokio::select! {
-                        biased;
-                        result = load.as_mut() => break result,
-                        () = async {
-                            tokio::time::sleep(SCHEDULER_TICK).await;
-                            tokio::task::spawn_blocking(|| ())
-                                .await
-                                .expect("blocking probe finished");
-                        } => {
-                            let now = Instant::now();
-                            max_blocking_gap = max_blocking_gap.max(now.duration_since(last_probe));
-                            last_probe = now;
-                            blocking_probes += 1;
-                        }
-                    }
-                }
-            })
-            .await;
+            let result = bounded(load_async(&path, entry, &limits)).await;
             let elapsed = started.elapsed();
-            max_blocking_gap = max_blocking_gap.max(last_probe.elapsed());
             heartbeat.assert_responsive_with_ticks(5).await;
+            blocking_pool_heartbeat.assert_responsive_with_ticks(5).await;
 
-            let minimum_elapsed = limits
-                .load_deadline
-                .checked_sub(Duration::from_millis(50))
-                .expect("module watchdog limit exceeds its early tolerance");
-            let maximum_elapsed = limits.load_deadline + WATCHDOG_COMPLETION_TOLERANCE;
-            assert!(
-                (minimum_elapsed..=maximum_elapsed).contains(&elapsed),
-                "module timeout arrived after {elapsed:?}, expected {minimum_elapsed:?} to {maximum_elapsed:?}"
-            );
-            assert!(
-                blocking_probes >= 5,
-                "only {blocking_probes} blocking probes completed during module evaluation"
-            );
-            assert!(
-                max_blocking_gap < limits.load_deadline / 2,
-                "blocking worker stayed occupied for {max_blocking_gap:?} during module evaluation"
-            );
+            assert_watchdog_window("module", elapsed, limits.load_deadline);
             let error = result.err().expect("module watchdog interrupts the arithmetic loop");
             assert!(
                 matches!(error, ScriptError::Timeout { phase: "module load", limit } if limit == limits.load_deadline),
@@ -786,15 +770,7 @@ mod async_lifecycle {
         let result = bounded(plan).await;
         let elapsed = started.elapsed();
 
-        let minimum_elapsed = limits
-            .plan_deadline
-            .checked_sub(Duration::from_millis(50))
-            .expect("plan watchdog limit exceeds its early tolerance");
-        let maximum_elapsed = limits.plan_deadline + WATCHDOG_COMPLETION_TOLERANCE;
-        assert!(
-            (minimum_elapsed..=maximum_elapsed).contains(&elapsed),
-            "plan timeout arrived after {elapsed:?}, expected {minimum_elapsed:?} to {maximum_elapsed:?}"
-        );
+        assert_watchdog_window("plan", elapsed, limits.plan_deadline);
         let error = result.expect_err("plan watchdog interrupts the arithmetic loop");
         assert!(
             matches!(error, ScriptError::Timeout { phase: "plan()", limit } if limit == limits.plan_deadline),
@@ -1038,39 +1014,21 @@ mod async_lifecycle {
         assert!(!diagnostic.contains("credential-value"), "{diagnostic}");
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn dropping_vm_leaves_tokio_responsive_while_console_is_still_flushing() {
-        const CHILD_DIR: &str = "ORNO_TEST_VM_SHUTDOWN_DIR";
-        if let Some(dir) = std::env::var_os(CHILD_DIR) {
-            let dir = Path::new(&dir);
-            assert_responsive_vm_shutdown(dir).await;
-            write_bytes(dir, "completed", b"VM exited");
-            return;
-        }
-
-        // The parent clock keeps advancing if Drop blocks the child's scheduler.
-        let dir = TempDir::new().expect("tempdir");
-        let thread = std::thread::current();
-        let mut child =
-            tokio::process::Command::new(std::env::current_exe().expect("current test binary"));
-        child
-            .args(["--exact", thread.name().expect("test name"), "--nocapture"])
-            .env(CHILD_DIR, dir.path())
-            .kill_on_drop(true);
-        let output = tokio::time::timeout(4 * FIXTURE_TIMEOUT, child.output())
-            .await
-            .expect("VM shutdown fixture exceeded its wall-clock deadline")
-            .expect("run VM shutdown test in isolation");
-        assert!(
-            output.status.success(),
-            "isolated VM shutdown test failed: {}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    #[test]
+    fn dropping_vm_leaves_tokio_responsive_while_console_is_still_flushing() {
+        let (running, stopped) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let _running = running;
+            let dir = TempDir::new().expect("tempdir");
+            single_blocking_slot_runtime().block_on(assert_responsive_vm_shutdown(dir.path()));
+        });
+        // The wall-clock deadline keeps advancing even if Drop stalls Tokio.
         assert_eq!(
-            std::fs::read(dir.path().join("completed")).expect("shutdown test ran to completion"),
-            b"VM exited"
+            stopped.recv_timeout(4 * FIXTURE_TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "VM shutdown fixture exceeded its wall-clock deadline"
         );
+        worker.join().expect("VM shutdown fixture failed");
     }
 
     async fn assert_responsive_vm_shutdown(dir: &Path) {
