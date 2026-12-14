@@ -839,6 +839,7 @@ mod async_lifecycle {
     enum ConsoleGatePoint {
         FirstRecord,
         FinalPlanRecord,
+        AdmissionDiagnostic,
     }
 
     struct GatedConsoleWriter {
@@ -855,7 +856,16 @@ mod async_lifecycle {
                 && bytes
                     .windows(b"plan fixture".len())
                     .any(|part| part == b"plan fixture");
-            if matches!(self.pause_at, ConsoleGatePoint::FirstRecord) || plan_record {
+            let pause = match self.pause_at {
+                ConsoleGatePoint::FirstRecord => true,
+                ConsoleGatePoint::FinalPlanRecord => plan_record,
+                ConsoleGatePoint::AdmissionDiagnostic => {
+                    let message = b"pipeline module loaded";
+                    bytes.ends_with(b"\n")
+                        && bytes.windows(message.len()).any(|part| part == message)
+                },
+            };
+            if pause {
                 let gate = self.gate.lock().expect("gate lock").take();
                 if let Some(gate) = gate {
                     if let Some(exit) = gate.vm_exit {
@@ -898,9 +908,14 @@ mod async_lifecycle {
         })));
         let plan_written = Arc::new(Notify::new());
         let output = Arc::new(Mutex::new(Vec::new()));
+        let level = if matches!(pause_at, ConsoleGatePoint::AdmissionDiagnostic) {
+            tracing::Level::DEBUG
+        } else {
+            tracing::Level::WARN
+        };
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
+            .with_max_level(level)
             .with_writer({
                 let plan_written = Arc::clone(&plan_written);
                 let output = Arc::clone(&output);
@@ -988,6 +1003,39 @@ mod async_lifecycle {
             assert!(startup < plan, "{logs}");
         }
         heartbeat.assert_responsive_with_ticks(2).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn admit_console_async_leaves_tokio_responsive_during_admission_diagnostic() {
+        let dir = TempDir::new().expect("tempdir");
+        let (dispatch, mut gate) = gated_console(ConsoleGatePoint::AdmissionDiagnostic, None);
+        let (vm, spec, redactor) = planned_console_vm(&dir.path().join("credential-value.js"))
+            .with_subscriber(dispatch.clone())
+            .await;
+
+        let admit = vm
+            .admit_console_async(&spec, &redactor)
+            .with_subscriber(dispatch);
+        tokio::pin!(admit);
+        tokio::select! {
+            biased;
+            () = admit.as_mut() => panic!("admission returned before writing its diagnostic"),
+            result = bounded(&mut gate.started) => result.expect("admission reached its diagnostic"),
+        }
+        bounded(gate.plan_written.notified()).await;
+        observe_scheduler_progress(admit.as_mut()).await;
+        gate.release.send(()).expect("diagnostic still waiting");
+        bounded(admit).await;
+
+        let bytes = gate.output.lock().expect("output lock");
+        let logs = std::str::from_utf8(&bytes).expect("UTF-8 console output");
+        let mut diagnostics = logs
+            .lines()
+            .filter(|line| line.contains("pipeline module loaded"));
+        let diagnostic = diagnostics.next().expect("admission diagnostic written");
+        assert!(diagnostics.next().is_none(), "{logs}");
+        assert!(diagnostic.contains("***.js"), "{diagnostic}");
+        assert!(!diagnostic.contains("credential-value"), "{diagnostic}");
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -120,6 +120,29 @@ impl ScriptRunner {
         self.run_with(inputs, |params| vm.run(params)).await
     }
 
+    /// Run a VM whose console policy is already admitted.
+    /// An interrupted run has published its start. The caller publishes its terminal event.
+    #[instrument(skip_all, fields(pipeline.run_id = %inputs.run_id))]
+    pub async fn run_admitted_with_interrupt<T>(
+        &self,
+        vm: &ScriptVm,
+        inputs: ScriptRunInputs,
+        interrupt: impl Future<Output = T>,
+    ) -> Result<ScriptRunOutcome, T> {
+        // Cancelling record while it flushes can leave RunStarted on the wire without an ack.
+        self.record_run_started(&inputs.run_id).await;
+        let mut driver = Driver::new(self, &inputs);
+        let (outcome, usage) = tokio::select! {
+            biased;
+            interrupted = interrupt => return Err(interrupted),
+            result = self.drive_started(&mut driver, &inputs, |params| vm.run(params)) => result,
+        };
+        // Once the terminal write starts, the interrupt path no longer owns the stream.
+        self.record_run_finished(&inputs.run_id, &outcome, usage)
+            .await;
+        Ok(outcome)
+    }
+
     /// Drive an external callback with the same execution and privacy policies as the VM.
     #[instrument(skip(self, inputs, start), fields(pipeline.run_id = %inputs.run_id))]
     pub async fn run_with(
@@ -161,13 +184,28 @@ impl ScriptRunner {
         inputs: &ScriptRunInputs,
         start: impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
     ) -> ScriptRunOutcome {
+        self.record_run_started(&inputs.run_id).await;
+        let (outcome, usage) = self.drive_started(driver, inputs, start).await;
+        self.record_run_finished(&inputs.run_id, &outcome, usage)
+            .await;
+        outcome
+    }
+
+    async fn record_run_started(&self, run_id: &str) {
         self.sink
             .record(Event::RunStarted {
-                run_id: inputs.run_id.clone(),
+                run_id: run_id.to_string(),
                 orno_version: ORNO_VERSION.to_string(),
             })
             .await;
+    }
 
+    async fn drive_started(
+        &self,
+        driver: &mut Driver<'_>,
+        inputs: &ScriptRunInputs,
+        start: impl FnOnce(RunParams) -> Result<ScriptRun, ScriptError>,
+    ) -> (ScriptRunOutcome, RunUsage) {
         let end = driver.drive(start, inputs).await;
         driver.cancel_in_flight(&end.reason()).await;
         if let Some(unused) = driver.replay.as_ref().map(ReplayTape::unused)
@@ -207,9 +245,13 @@ impl ScriptRunner {
             kept_worktrees = outcome.kept_worktrees.len(),
             "run finished"
         );
+        (outcome, usage)
+    }
+
+    async fn record_run_finished(&self, run_id: &str, outcome: &ScriptRunOutcome, usage: RunUsage) {
         self.sink
             .record(Event::RunFinished {
-                run_id: inputs.run_id.clone(),
+                run_id: run_id.to_string(),
                 ok: outcome.ok,
                 failed_nodes: outcome.failed_nodes.clone(),
                 output: outcome.output.clone(),
@@ -218,7 +260,6 @@ impl ScriptRunner {
                 usage,
             })
             .await;
-        outcome
     }
 
     async fn finish_worktrees(

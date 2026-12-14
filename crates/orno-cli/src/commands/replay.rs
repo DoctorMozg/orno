@@ -6,7 +6,6 @@
 //! servers are never spawned, and their recorded lifecycle events are
 //! re-emitted around the run.
 
-use std::cell::Cell;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -22,9 +21,9 @@ use orno_core::pipeline::PipelineSpec;
 use orno_core::script::ScriptEntry;
 use serde_json::Value;
 
-use super::progress::with_progress;
 use super::run::js::finish_script_run;
 use super::script::{LoadedScript, load_script_recorded};
+use super::{Interrupted, emit_interrupted, progress::with_progress};
 
 /// Everything a replay needs from the recording and the script it names.
 struct Prepared {
@@ -32,11 +31,10 @@ struct Prepared {
     loaded: LoadedScript,
     plan_value: Value,
     spec: PipelineSpec,
+    redactor: Arc<Redactor>,
 }
 
-async fn prepare(recording: &Path, script: Option<&Path>) -> Result<Prepared> {
-    let tape = ReplayTape::load(recording, OnMiss::Fail)
-        .with_context(|| format!("loading recording `{}`", recording.display()))?;
+async fn prepare(tape: ReplayTape, recording: &Path, script: Option<&Path>) -> Result<Prepared> {
     let header = tape.header();
     let path = script.map_or_else(|| header.script.resolve(recording), Path::to_path_buf);
     let entry = ScriptEntry::read_async(&path).await?;
@@ -63,28 +61,39 @@ async fn prepare(recording: &Path, script: Option<&Path>) -> Result<Prepared> {
         .spec
         .resolve_secrets(&loaded.secrets)
         .with_context(|| format!("resolving secrets of `{}`", path.display()))?;
+    let redactor = Arc::new(Redactor::new(&loaded.spec.literal_credentials()));
+    loaded.vm.admit_console_async(&loaded.spec, &redactor).await;
     Ok(Prepared {
         tape,
         loaded,
         plan_value,
         spec,
+        redactor,
     })
 }
 
 pub async fn run(recording: &Path, script: Option<&Path>, progress: bool) -> Result<()> {
     let mut signals = super::ShutdownSignals::install();
+    let tape = ReplayTape::load(recording, OnMiss::Fail)
+        .with_context(|| format!("loading recording `{}`", recording.display()))?;
+    let run_id = tape.header().run_id.clone();
+    let streaming_sink = Arc::new(StreamingSink::stdout());
+    let sink = with_progress(streaming_sink.clone(), progress);
     let Prepared {
         tape,
         loaded,
         plan_value,
         spec,
-    } = prepare(recording, script).await?;
-    let header = tape.header().clone();
-    let redactor = Arc::new(Redactor::new(&loaded.spec.literal_credentials()));
-    loaded.vm.admit_console_async(&loaded.spec, &redactor).await;
+        redactor,
+    } = tokio::select! {
+        biased;
+        sig = signals.recv() => {
+            emit_interrupted(&sink, &run_id, false, Vec::new()).await;
+            return Err(Interrupted(sig).into());
+        }
+        result = prepare(tape, recording, script) => result?,
+    };
 
-    let streaming_sink = Arc::new(StreamingSink::stdout());
-    let sink = with_progress(streaming_sink.clone(), progress);
     for event in tape.run_events(TapePhase::Before) {
         sink.record(event.clone()).await;
     }
@@ -97,10 +106,10 @@ pub async fn run(recording: &Path, script: Option<&Path>, progress: bool) -> Res
         RunnerConfig::default(),
     );
     let inputs = ScriptRunInputs {
-        run_id: header.run_id.clone(),
+        run_id: run_id.clone(),
         spec: Arc::new(spec),
         env: loaded.env,
-        clock_ms: header.clock_ms,
+        clock_ms: tape.header().clock_ms,
         plan_value,
         tape: ScriptTape {
             recorder: None,
@@ -108,19 +117,16 @@ pub async fn run(recording: &Path, script: Option<&Path>, progress: bool) -> Res
         },
         started_at: tokio::time::Instant::now(),
     };
-    let started = Cell::new(false);
-    let run = async {
-        started.set(true);
-        runner.run(&loaded.vm, inputs).await
-    };
-    let outcome = tokio::select! {
-        biased;
-        sig = signals.recv() => {
-            super::emit_interrupted(&sink, &header.run_id, started.get(), Vec::new()).await;
+    let outcome = match runner
+        .run_admitted_with_interrupt(&loaded.vm, inputs, signals.recv())
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(sig) => {
+            emit_interrupted(&sink, &run_id, true, Vec::new()).await;
             loaded.vm.cancel();
-            return Err(super::Interrupted(sig).into());
-        }
-        outcome = run => outcome,
+            return Err(Interrupted(sig).into());
+        },
     };
     for event in after {
         sink.record(event).await;
