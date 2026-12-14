@@ -46,9 +46,11 @@ jobs:
       - name: Require a dated CHANGELOG entry
         env:
           TAG: ${{ github.ref_name }}
+          NOTES: ${{ runner.temp }}/release-notes.md
         run: |
           set -euo pipefail
           version="${TAG#v}"
+          : > "$NOTES"
           if [[ "$version" == *-* ]]; then
             echo "Prerelease $version: skipping the CHANGELOG date check"
             exit 0
@@ -58,6 +60,12 @@ jobs:
             echo "error: CHANGELOG.md has no '## $version - YYYY-MM-DD' heading" >&2
             exit 1
           fi
+          # The version's section is the release body; its relative links would
+          # not resolve from the release page.
+          awk -v heading="## $version - " \
+            'index($0, heading) == 1 { found = 1; next } found && /^## / { exit } found' \
+            CHANGELOG.md |
+            sed -E "s#\]\((docs|examples)/#](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/\1/#g" > "$NOTES"
       - name: Create GitHub Release (draft)
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
@@ -65,7 +73,8 @@ jobs:
           # assets have not finished uploading yet (see publish-release below).
           draft: true
           prerelease: ${{ contains(github.ref, '-') }}
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/release-notes.md
+          generate_release_notes: ${{ contains(github.ref_name, '-') }}
 
   upload-assets:
     name: upload (${{ matrix.target }})
@@ -136,7 +145,13 @@ jobs:
           # Flip draft to false only after every matrix asset has uploaded.
           # Until this step runs, install.sh's "latest release" lookup will
           # not see the tag, so users cannot pull an incomplete release.
-          gh release edit "$TAG" --draft=false --repo "$REPO"
+          flags=(--draft=false)
+          # 2.x action refs install whatever GitHub calls Latest when `version`
+          # is omitted, so only a 2.x release may take that pointer.
+          if [[ "$TAG" != v2.* ]]; then
+            flags+=(--latest=false)
+          fi
+          gh release edit "$TAG" "${flags[@]}" --repo "$REPO"
 
   package-npm:
     name: Package npm artifacts
