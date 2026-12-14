@@ -88,7 +88,7 @@ describe("packageBinaries", () => {
       assert.deepEqual(manifest.os, [os]);
       assert.deepEqual(manifest.cpu, [cpu]);
       assert.equal(manifest.libc, undefined);
-      assert.match(readEntry("LICENSE"), /GNU AFFERO GENERAL PUBLIC LICENSE/);
+      assert.match(readEntry("LICENSE"), /MIT License/);
       assert.match(readEntry("README.md"), new RegExp(`# @doctormozg/orno-${os}-${cpu}\\n`));
       assert.match(readEntry("README.md"), /npm install @doctormozg\/orno/);
       assert.equal(readEntry(binary), os === "win32" ? "windows binary" : executable);

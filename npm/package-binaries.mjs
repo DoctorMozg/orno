@@ -160,7 +160,7 @@ export function packageBinaries({ tag, releaseDir, outputDir, repoRoot = DEFAULT
         name: `@doctormozg/${name}`,
         version,
         description: `Orno executable for ${os} ${cpu}`,
-        license: "AGPL-3.0-only",
+        license: "MIT",
         repository: { type: "git", url: "git+https://github.com/DoctorMozg/orno.git" },
         os: [os],
         cpu: [cpu],

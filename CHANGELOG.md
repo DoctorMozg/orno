@@ -5,6 +5,12 @@ one line per change under Features, Improvements, Changes, Fixes and Breaking
 changes, with a link to its PR or commit.
 The project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changes
+
+- Relicense from AGPL-3.0-only to MIT and drop the commercial license and CLA ([#82](https://github.com/DoctorMozg/orno/pull/82))
+
 ## 3.0.0 - 2026-12-10
 
 Upgrading from 2.x: [How to upgrade from 2.3 to 3.0](docs/how-to/upgrade-to-3.md).
