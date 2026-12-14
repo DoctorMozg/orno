@@ -383,7 +383,7 @@ jobs:
             echo "error: CHANGELOG.md has no '## $version - YYYY-MM-DD' heading" >&2
             exit 1
           fi
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
       - name: Install wheel build tools
