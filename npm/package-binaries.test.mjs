@@ -7730,17 +7730,17 @@ test("verifyTarGzRegularMember validates ustar, PAX, and GNU LongLink regular me
     ],
     [
       "truncated-gzip-stream",
-      /truncat|unexpected|end|gzip|zlib|corrupt|invalid|eof/i,
+      /truncated|unexpected|end|gzip|zlib|corrupt|invalid|eof/i,
       validGzBytes.subarray(0, validGzBytes.length - 4),
     ],
     [
       "truncated-tar-header",
-      /truncat|header|512|short|unexpected|incomplete|invalid|eof/i,
+      /truncated|header|512|short|unexpected|incomplete|invalid|eof/i,
       gzipSync(Buffer.alloc(256, 0x41)),
     ],
     [
       "truncated-tar-payload",
-      /truncat|payload|eof|unexpected|short|incomplete|size|invalid/i,
+      /truncated|payload|eof|unexpected|short|incomplete|size|invalid/i,
       createTarGzBuffer(
         [{ name: "orno", typeflag: "0", data: Buffer.from("short"), declaredSize: 1024 }],
         { eofBlocks: 0 },
