@@ -6528,8 +6528,7 @@ test(
 test(
   "packageBinaries accommodates > 1 MiB stderr output from tar, unzip, and npm pack",
   { skip: POSIX_SKIP },
-  async (t) => {
-    const mod = await import("./package-binaries.mjs");
+  (t) => {
     const dir = mkdtempSync(join(tmpdir(), "orno-npm-maxbuffer-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -6570,14 +6569,30 @@ test(
     installNoisyWrapper("unzip", REAL_UNZIP);
     installNoisyWrapper("npm", realNpm);
 
-    const prevPath = process.env.PATH;
-    process.env.PATH = `${binDir}${delimiter}${prevPath ?? ""}`;
+    // Keep inherited npm stderr in a real file so the test runner never receives the payload.
+    const stderrPath = join(dir, "packager.stderr");
+    const stderr = openSync(stderrPath, "w");
+    let result;
     try {
-      mod.packageBinaries({ tag, releaseDir, outputDir, warn: () => {} });
+      result = runPackager(
+        REAL_SCRIPT,
+        tag,
+        releaseDir,
+        outputDir,
+        { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}` },
+        { stdio: ["ignore", "pipe", stderr] },
+      );
     } finally {
-      if (prevPath === undefined) delete process.env.PATH;
-      else process.env.PATH = prevPath;
+      closeSync(stderr);
     }
+    assert.ifError(result.error);
+    if (result.status !== 0) {
+      assert.fail(`packager failed (${result.signal ?? result.status}): ${readFileSync(stderrPath, "utf8").slice(-1024)}`);
+    }
+    assert.ok(
+      statSync(stderrPath).size >= RELEASE_TARGETS.length * 2 * 1024 * 1024,
+      "expected the caller to receive every noisy npm stderr payload",
+    );
 
     const calls = readFileSync(logFile, "utf8")
       .split(/\r?\n/)
