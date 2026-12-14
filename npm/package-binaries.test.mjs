@@ -112,7 +112,7 @@ describe("packageBinaries", () => {
     const base = `orno-${TAG}-x86_64-unknown-linux-musl`;
     const digest = "a".repeat(64);
     writeFileSync(join(release, `${base}.sha256`), `${digest}  orno-other.tar.gz\n`);
-    assert.throws(pack, /sidecar names orno-other\.tar\.gz, expected/);
+    assert.throws(pack, /sidecar refers to orno-other\.tar\.gz, expected/);
   });
 
   test("rejects a tag that disagrees with Cargo.toml", () => {
@@ -140,6 +140,10 @@ describe("parseSha256Sidecar", () => {
     const digest = "0".repeat(64);
     assert.equal(parseSha256Sidecar(`${digest}  a.zip\n`, "a.zip"), digest);
     assert.equal(parseSha256Sidecar(`${digest} *a.zip`, "a.zip"), digest);
+  });
+
+  test("accepts an uppercase digest and returns it in lowercase", () => {
+    assert.equal(parseSha256Sidecar(`${"AB".repeat(32)}  a.zip`, "a.zip"), "ab".repeat(32));
   });
 
   test("rejects malformed content", () => {

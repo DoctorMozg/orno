@@ -72,14 +72,14 @@ export function verifyRepoManifests(version, repoRoot) {
 }
 
 export function parseSha256Sidecar(content, archiveName) {
-  const match = content.trim().match(/^([0-9a-f]{64}) [ *]?(\S+)$/);
+  const match = content.trim().match(/^([0-9a-fA-F]{64}) [ *]?(\S+)$/);
   if (!match) {
     throw new Error(`malformed SHA-256 sidecar for ${archiveName}`);
   }
   if (match[2] !== archiveName) {
-    throw new Error(`SHA-256 sidecar names ${match[2]}, expected ${archiveName}`);
+    throw new Error(`SHA-256 sidecar refers to ${match[2]}, expected ${archiveName}`);
   }
-  return match[1];
+  return match[1].toLowerCase();
 }
 
 // Hashing and extracting the same private copy means a swapped release file cannot slip in between.
@@ -134,21 +134,22 @@ export function packageBinaries({ tag, releaseDir, outputDir, repoRoot = DEFAULT
     const archives = join(temp, "archives");
     mkdirSync(archives);
     // Verify every archive before packing any, so a bad release leaves no partial output.
-    const staged = releaseTargets.map(({ target, os }) => {
-      const base = `orno-${tag}-${target}`;
-      const archiveName = `${base}.${os === "win32" ? "zip" : "tar.gz"}`;
-      return stageVerifiedArchive(releaseDir, archiveName, `${base}.sha256`, archives);
+    const verified = releaseTargets.map((release) => {
+      const base = `orno-${tag}-${release.target}`;
+      const archiveName = `${base}.${release.os === "win32" ? "zip" : "tar.gz"}`;
+      const archive = stageVerifiedArchive(releaseDir, archiveName, `${base}.sha256`, archives);
+      return { ...release, archive };
     });
 
     mkdirSync(output, { recursive: true });
-    releaseTargets.forEach(({ os, cpu }, index) => {
+    for (const { os, cpu, archive } of verified) {
       const name = `orno-${os}-${cpu}`;
       const stage = join(temp, name);
       mkdirSync(stage);
       const windows = os === "win32";
       const binary = windows ? "orno.exe" : "orno";
       const executable = join(stage, binary);
-      extractMember(staged[index], binary, executable, windows);
+      extractMember(archive, binary, executable, windows);
       if (os === process.platform && cpu === process.arch) {
         verifyHostBinaryVersion(executable, version);
       }
@@ -169,7 +170,7 @@ export function packageBinaries({ tag, releaseDir, outputDir, repoRoot = DEFAULT
       execFileSync("npm", ["pack", stage, "--ignore-scripts", "--pack-destination", output], {
         stdio: "inherit",
       });
-    });
+    }
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
