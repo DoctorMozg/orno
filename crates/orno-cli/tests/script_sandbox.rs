@@ -127,3 +127,49 @@ fn sandbox_paths_resolve_against_the_working_directory() {
         "hello\n"
     );
 }
+
+#[test]
+fn sandboxed_command_uses_a_private_tmpdir_instead_of_the_host_setting() {
+    check_sandboxed_tmpdir(None, "/tmp");
+}
+
+#[test]
+fn sandboxed_command_honors_an_explicit_tmpdir() {
+    check_sandboxed_tmpdir(Some("/tmp/configured"), "/tmp/configured");
+}
+
+fn check_sandboxed_tmpdir(configured: Option<&str>, expected: &str) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("pipeline.js");
+    let spec = serde_json::json!({
+        "budget": { "max_agent_calls": 1, "max_cmd_calls": 1, "timeout_secs": 30 },
+        "commands": { "probe": {
+            "argv": ["sh", "-c", "printf '<%s>' \"$TMPDIR\""],
+            "sandbox": { "ro": ["."], "rw": [], "network": false },
+            "env": configured.map_or_else(|| serde_json::json!({}), |value| serde_json::json!({"TMPDIR": value})),
+        }},
+    });
+    std::fs::write(
+        &script,
+        format!(
+            "export function plan() {{ return {spec}; }}\n\
+             export async function run(ctx) {{ return (await ctx.cmd.probe()).stdout; }}"
+        ),
+    )
+    .expect("write script");
+
+    let output = orno()
+        .args(["run", "pipeline.js"])
+        .current_dir(dir.path())
+        .env("TMPDIR", dir.path())
+        .output()
+        .expect("run");
+    let stdout = String::from_utf8(output.stdout).expect("utf8");
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let last: Value = serde_json::from_str(stdout.lines().last().expect("event")).expect("json");
+    assert_eq!(last["event"]["output"], format!("<{expected}>"));
+}

@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 
 use tokio::process::Command;
 
+use super::child_env;
 use super::child_guard::{ChildGuard, Finished};
 use crate::error::WorktreeError;
-use crate::node::shell::SAFE_ENV_VARS;
 
 /// Enough for any git message these calls produce.
 const CAPTURE_BYTES: usize = 1024 * 1024;
@@ -85,15 +85,9 @@ pub(crate) async fn run(at: impl Into<At<'_>>, args: &[&str]) -> std::io::Result
     cmd.args(["-c", "core.hooksPath=/dev/null"])
         .args(["-c", "core.fsmonitor=false"])
         .args(["-c", "diff.ignoreSubmodules=dirty"])
-        .args(args)
-        .env_clear();
-    // `GIT_DIR` and friends from an outer hook would redirect git, so the
-    // environment is rebuilt from the same allowlist commands get.
-    for name in SAFE_ENV_VARS {
-        if let Ok(value) = std::env::var(name) {
-            cmd.env(name, value);
-        }
-    }
+        .args(args);
+    // `GIT_DIR` and friends from an outer hook would redirect git.
+    child_env::scrub(&mut cmd, false);
     let finished = ChildGuard::spawn(&mut cmd, None)?
         .run_capped_within(CAPTURE_BYTES, None)
         .await?;

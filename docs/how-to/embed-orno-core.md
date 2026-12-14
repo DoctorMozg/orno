@@ -112,7 +112,7 @@ All four features are on by default. Turn them off with `default-features = fals
 | `script`   | The JS VM (`rquickjs`), `orno_core::script`, `execution::script_run` | No pipelines. The agent loop, tools and transport are unaffected.                                |
 | `mcp`      | `RmcpClient` (rmcp, process-wrap)                                    | `McpClient`, `McpTool` and `McpToolHandler` stay, so a custom client still works.                |
 | `mcp-auth` | OAuth client credentials for http MCP servers, pulling in `oauth2` and `chrono`. Implies `mcp`. | `RmcpClient::new_http` refuses `oauth_client_secret` and `oauth_private_key_jwt` servers with a `McpError::HandshakeFailed` that names `mcp-auth`. Bearer, basic and header auth keep working. |
-| `sandbox`  | The bubblewrap runtime. In a direct embed, pass a located `Bwrap` to `builtin_handlers` (see [tools](#register-tools-on-the-agent-allow-them-per-request)). | `SandboxSpec` still parses. A spec that declares a sandbox fails at run start, and a sandboxed `Bash` call in a direct embed is denied. With the feature on but `None` for `bwrap`, every sandboxed `Bash` call is denied too. |
+| `sandbox`  | The bubblewrap runtime. In a direct embed, pass a backend to `builtin_handlers` (see [tools](#register-tools-on-the-agent-allow-them-per-request)). | `SandboxSpec` still parses. A spec that declares a sandbox fails at run start, and a sandboxed `Bash` call in a direct embed is denied. With the feature on but no backend, every sandboxed `Bash` call is denied too. |
 
 A loop with host-owned MCP servers over stdio pipes needs only `mcp`:
 
@@ -161,13 +161,14 @@ Error text from the transport is redacted for every secrets-map value and every 
 `LoopAgentConfig.tools` is every handler the agent can dispatch to. `AgentRequest.allowed_tools` is the subset this call exposes to the model.
 
 ```rust
-use orno_core::sandbox::Bwrap;
+use orno_core::sandbox::{Bwrap, SandboxBackend};
 use orno_core::tool::{ToolHandler, builtin_handlers};
 
 let redactor = Arc::new(Redactor::new(&secrets));
-// Without a Bwrap, every sandboxed Bash call is denied.
-let bwrap = Bwrap::locate().ok().map(Arc::new);
-let mut tools: Vec<Arc<dyn ToolHandler>> = builtin_handlers(&redactor, 2048, bwrap);
+let backend = Bwrap::locate()
+    .ok()
+    .map(|backend| Arc::new(backend) as Arc<dyn SandboxBackend>);
+let mut tools: Vec<Arc<dyn ToolHandler>> = builtin_handlers(&redactor, 2048, backend);
 tools.push(Arc::new(ApproveRender { approvals: approvals_tx }));   // defined below
 
 let agent = LoopAgent::new(LoopAgentConfig {
@@ -181,7 +182,7 @@ let agent = LoopAgent::new(LoopAgentConfig {
 req.allowed_tools = vec!["Read".into(), "approve_render".into()];
 ```
 
-`Bwrap::locate()` looks for `bwrap` on `PATH` and returns a `SandboxError` without the `sandbox` feature, off Linux, or when `bwrap` is missing. With `None` in its place, every `Bash` call under a `policy.sandbox` is denied, even with the feature on.
+`Bwrap::locate()` looks for `bwrap` on `PATH` and returns a `SandboxError` without the `sandbox` feature, off Linux, or when `bwrap` is missing. Embedders can supply their own `SandboxBackend`. Every `Bash` call under a `policy.sandbox` requires an available backend and the `sandbox` feature.
 
 The call fails before any model request when the request is inconsistent:
 
@@ -288,13 +289,13 @@ let site = SandboxSite {
     spec: policy.sandbox.as_mut().expect("set above"),
     roots: Some(policy.roots.as_slice()),
 };
-let bwrap = prepare([site], Path::new("/srv/renders"), Bwrap::locate)?;
-let tools = builtin_handlers(&redactor, 2048, bwrap);
+let backend = prepare([site], Path::new("/srv/renders"), Bwrap::locate)?;
+let tools = builtin_handlers(&redactor, 2048, backend);
 ```
 
 - `SandboxSpec::check(at, &mut errors)` reports shape problems without touching the file system. `at` prefixes each message.
 - `SandboxSpec::rw_within(&roots)` is `true` when every `rw` path is absolute and lexically inside one of `roots`.
-- `sandbox::prepare(sites, base, locate)` is the run-start step of a pipeline. It finds `bwrap` through `locate`, resolves relative paths against `base`, canonicalizes them, and rechecks `rw` against the roots once symlinks are followed. It fails with `SandboxError::FeatureDisabled` without the `sandbox` feature, and with a `SandboxError` when `bwrap` is missing or a path does not resolve. If you skip it, the paths stay unresolved and `rw` is never checked against the real directories. Either way the shell does not run unconfined: without a `Bwrap`, every sandboxed `Bash` call is denied.
+- `sandbox::prepare(sites, base, locate)` is the run-start step of a pipeline. It obtains a backend through `locate`, resolves relative paths against `base`, canonicalizes them, and rechecks `rw` against the roots once symlinks are followed. It fails with `SandboxError::FeatureDisabled` without the `sandbox` feature, and with a `SandboxError` when `bwrap` is missing or a path does not resolve. Call it before running the pipeline so mounts are checked against the real directories. A sandboxed `Bash` call requires a backend.
 
 ## Carry history across calls
 

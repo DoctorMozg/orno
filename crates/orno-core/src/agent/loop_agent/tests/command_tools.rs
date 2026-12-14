@@ -27,7 +27,11 @@ use crate::middleware::privacy::{
 };
 use crate::node::shell::ShellExecutor;
 use crate::pipeline::{AgentConfig, AgentPolicy, CommandSpec, Root};
-use crate::sandbox::Bwrap;
+#[cfg(unix)]
+use crate::sandbox::probe_test::{Probe, with_heartbeat};
+use crate::sandbox::{Bwrap, SandboxBackend};
+#[cfg(unix)]
+use crate::tool::BashHandler;
 use crate::tool::command::command_tool_handlers;
 use crate::tool::subagent::SubagentHandler;
 use crate::tool::{CommandToolHandler, ToolEffect, ToolHandler, ToolInvocation};
@@ -74,7 +78,7 @@ fn here() -> PathBuf {
     clippy::print_stderr,
     reason = "a skipped sandbox test must say so in the test output"
 )]
-fn bwrap_or_skip(test: &str) -> Option<Arc<Bwrap>> {
+fn bwrap_or_skip(test: &str) -> Option<Arc<dyn SandboxBackend>> {
     let bwrap = match Bwrap::locate() {
         Ok(bwrap) => bwrap,
         Err(err) => {
@@ -1247,18 +1251,18 @@ async fn unbound_command_tool_still_runs_in_the_process_cwd() {
     assert_eq!(printed_dir(&out), here());
 }
 
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
 #[tokio::test]
 async fn workspace_bound_sandboxed_read_only_command_tool_cannot_write_the_worktree() {
-    let Some(bwrap) =
-        bwrap_or_skip("workspace_bound_sandboxed_read_only_command_tool_cannot_write_the_worktree")
-    else {
-        return;
-    };
+    let bwrap = Arc::new(Bwrap::locate().expect("bubblewrap required"));
     let (_wt, dir) = worktree();
+    let sentinel = dir.join("sentinel");
+    std::fs::write(&sentinel, "original").expect("sentinel");
     let h = handler_with(
         "probe",
         json!({
-            "argv": ["sh", "-c", "pwd; touch probe.txt 2>/dev/null || echo write-refused"],
+            "argv": ["sh", "-c", "test \"$(cat sentinel)\" = original || exit 2; \
+                pwd; (printf changed > sentinel) 2>/dev/null || echo write-refused"],
             "sandbox": { "ro": [here()], "rw": [], "network": false },
             "tool": tool_block("read_only", false),
         }),
@@ -1272,82 +1276,102 @@ async fn workspace_bound_sandboxed_read_only_command_tool_cannot_write_the_workt
 
     assert_eq!(printed_dir(&out), dir);
     assert!(out.contains("write-refused"), "{out}");
-    assert!(
-        !dir.join("probe.txt").exists(),
-        "a read_only command wrote its worktree"
+    assert_eq!(
+        std::fs::read_to_string(sentinel).expect("sentinel"),
+        "original"
     );
 }
 
 // `rw` names orno's own cwd, the "main checkout" a bound call must move off, as ctx.cmd's
 // rebase does; bwrap needs absolute mounts, so `"."` is spelled as that absolute path.
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
 #[tokio::test]
 async fn workspace_bound_sandboxed_mutations_command_tool_writes_the_worktree_not_the_main_dir() {
-    const FILE: &str = "command-tools-sandboxed-relative-write.txt";
-    let Some(bwrap) = bwrap_or_skip(
-        "workspace_bound_sandboxed_mutations_command_tool_writes_the_worktree_not_the_main_dir",
-    ) else {
-        return;
-    };
+    let bwrap = Arc::new(Bwrap::locate().expect("bubblewrap required"));
     let (_wt, dir) = worktree();
-    let stray = RemoveOnDrop(here().join(FILE));
+    let file = dir
+        .file_name()
+        .expect("unique name")
+        .to_str()
+        .expect("UTF-8 name");
+    let stray = RemoveOnDrop(here().join(file));
     let h = handler_with(
         "write",
         json!({
-            "argv": ["sh", "-c", format!("echo x > {FILE}")],
+            "argv": ["sh", "-c", "pwd; printf written > \"$1\"", "probe", file],
             "sandbox": { "ro": [], "rw": [here()], "network": false },
             "tool": tool_block("mutations", false),
         }),
         ShellExecutor::default().with_sandbox(Some(bwrap)),
     );
 
-    h.invoke(bound_to(&dir), json!({}))
+    let output = h
+        .invoke(bound_to(&dir), json!({}))
         .await
         .expect("the worktree is writable");
 
-    assert!(dir.join(FILE).exists(), "the file is not in the worktree");
+    assert_eq!(printed_dir(&output), dir);
+    assert_eq!(
+        std::fs::read_to_string(dir.join(file)).expect("worktree output"),
+        "written"
+    );
     assert!(!stray.0.exists(), "the main dir was written");
 }
 
 // The unmoved `rw` (orno's cwd) is clear of `dir/vendor`; only the sandbox rebased onto the
 // worktree overlaps it. The denial precedes bwrap, so none is needed.
 #[cfg(unix)]
-#[tokio::test]
-async fn workspace_bound_sandbox_rw_moved_over_an_ro_root_is_denied_without_running() {
+#[rstest]
+#[case::ordinary_denial(None)]
+#[case::mount_rebase(Some(Probe::RebaseMount))]
+#[case::old_root(Some(Probe::RebaseOldRoot))]
+#[case::current_dir(Some(Probe::RebaseCurrentDir))]
+#[case::overlap_writable_mount(Some(Probe::CommandOverlapMount))]
+#[case::overlap_read_only_root(Some(Probe::CommandOverlapRoot))]
+#[tokio::test(flavor = "current_thread")]
+async fn workspace_bound_sandbox_rw_moved_over_an_ro_root_is_denied_without_running(
+    #[case] probe: Option<Probe>,
+) {
     let (_wt, dir) = worktree();
-    std::fs::create_dir(dir.join("vendor")).expect("mkdir vendor");
-    let roots = vec![Root::rw(&dir), Root::ro(dir.join("vendor"))];
+    let relative = dir.file_name().expect("unique name");
+    let source_mount = here().join(relative);
+    let ro_root = dir.join(relative);
+    std::fs::create_dir(&ro_root).expect("mkdir read-only root");
+    let roots = [Root::rw(&dir), Root::ro(&ro_root)];
     let marker = dir.join("ran");
     let h = handler(
         "touch",
         json!({
             "argv": ["touch", marker],
-            "sandbox": { "ro": [], "rw": [here()], "network": false },
+            "sandbox": { "ro": [], "rw": [source_mount], "network": false },
             "tool": tool_block("mutations", false),
         }),
     );
 
-    let got = h
-        .invoke(
-            ToolInvocation {
-                workspace: Some(&dir),
-                ..ToolInvocation::for_test_with_roots("c1", &roots)
-            },
-            json!({}),
-        )
-        .await;
+    let invoke = h.invoke(
+        ToolInvocation {
+            workspace: Some(&dir),
+            ..ToolInvocation::for_test_with_roots("c1", &roots)
+        },
+        json!({}),
+    );
+    let got = match probe {
+        Some(probe @ (Probe::CommandOverlapMount | Probe::CommandOverlapRoot)) => {
+            with_heartbeat(probe, &ro_root, invoke).await
+        },
+        Some(probe) => with_heartbeat(probe, &dir, invoke).await,
+        None => invoke.await,
+    };
 
     assert_read_only_root_denial(&got);
     assert!(!marker.exists(), "the command ran over an ro root");
 }
 
 // A read_only command keeps the worktree out of `rw`, so an `ro` root inside it is no conflict.
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
 #[tokio::test]
 async fn workspace_bound_sandboxed_read_only_command_tool_runs_beside_an_ro_root() {
-    let Some(bwrap) =
-        bwrap_or_skip("workspace_bound_sandboxed_read_only_command_tool_runs_beside_an_ro_root")
-    else {
-        return;
-    };
+    let bwrap = Arc::new(Bwrap::locate().expect("bubblewrap required"));
     let (_wt, dir) = worktree();
     std::fs::create_dir(dir.join("vendor")).expect("mkdir vendor");
     let roots = vec![Root::rw(&dir), Root::ro(dir.join("vendor"))];
@@ -1492,4 +1516,338 @@ async fn secret_in_command_tools_args_is_privacy_blocked_before_running(
         other => panic!("expected an identity privacy block, got {other:?}"),
     }
     assert!(!marker.exists(), "the command ran with substituted args");
+}
+
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+#[tokio::test]
+#[expect(
+    clippy::print_stdout,
+    reason = "the Linux gate checks real sandbox execution"
+)]
+async fn workspace_bound_agent_bash_cannot_change_a_read_only_sentinel() {
+    use crate::node::agent::AgentExecutor;
+    use crate::node::{AgentNodeRequest, NodeExecutor, NodeRequest};
+
+    let (main, main_dir) = worktree();
+    let (_wt, dir) = worktree();
+    for path in [main.path(), &dir] {
+        std::fs::write(path.join("sentinel"), "original").expect("sentinel");
+    }
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_calls_response(&[(
+            "c1",
+            "Bash",
+            json!({ "command": "test \"$(cat sentinel)\" = original || exit 2; \
+                (printf changed > sentinel) 2>/dev/null && echo wrote || echo refused" }),
+        )]),
+        text_response("done"),
+    ]));
+    let bwrap = Arc::new(Bwrap::locate().expect("bubblewrap required"));
+    let tools: Vec<Arc<dyn ToolHandler>> = vec![Arc::new(BashHandler::with_sandbox(Some(bwrap)))];
+    let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), tools);
+    let mut config = child_agent_config();
+    config.allowed_tools = vec!["Bash".into()];
+    config.policy.max_iterations = 3;
+    config.policy.max_tool_calls = 2;
+    config.policy.allow_mutations = true;
+    config.policy.allow_network = true;
+    config.policy.roots = vec![Root::rw(&main_dir)];
+    config.policy.sandbox = Some(crate::sandbox::SandboxSpec {
+        ro: vec![main_dir],
+        rw: vec![],
+        network: false,
+    });
+    let mut request =
+        AgentNodeRequest::for_call("coder", "probe".into(), &config, None).expect("agent request");
+    request.bind_workspace(&dir);
+
+    AgentExecutor::from_agent(Arc::new(agent))
+        .execute("run_test", "n", NodeRequest::Agent(Box::new(request)))
+        .await
+        .expect("the probe ran to completion");
+
+    let result = last_tool_result(&transport, 1);
+    assert!(result.contains("refused"), "{result}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("sentinel")).expect("worktree sentinel"),
+        "original"
+    );
+    assert_eq!(
+        std::fs::read_to_string(main.path().join("sentinel")).expect("main sentinel"),
+        "original"
+    );
+    println!("bwrap_executed: workspace_agent_bash");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_stops_a_running_child_at_the_callers_deadline() {
+    let started = Instant::now();
+    let inv = ToolInvocation {
+        deadline: Some(started + Duration::from_millis(400)),
+        ..ToolInvocation::for_test("c1")
+    };
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        BashHandler::default().invoke(
+            inv,
+            json!({ "command": "printf started; exec sleep 8", "timeout_secs": 10 }),
+        ),
+    )
+    .await
+    .expect("the caller deadline must end Bash before the requested timeout");
+
+    assert!(
+        matches!(result, Err(ToolError::Recoverable {
+            kind: RecoverableKind::Timeout, ref message, ..
+        }) if message.contains("started")),
+        "{result:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_does_not_spawn_a_child_after_the_callers_deadline() {
+    let (_root, root) = worktree();
+    let roots = [Root::rw(&root)];
+    let inv = ToolInvocation {
+        roots: &roots,
+        deadline: Some(Instant::now()),
+        ..ToolInvocation::for_test("c1")
+    };
+
+    let result = BashHandler::default()
+        .invoke(
+            inv,
+            json!({ "command": "touch marker", "timeout_secs": 60 }),
+        )
+        .await;
+
+    assert!(
+        matches!(result, Err(ToolError::Recoverable { kind: RecoverableKind::Timeout, ref message, .. })
+            if message.contains("deadline")),
+        "{result:?}"
+    );
+    assert!(
+        !root.join("marker").exists(),
+        "Bash launched an expired call"
+    );
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case::resolved_workdir(false)]
+#[case::escaped_workdir_diagnostic(true)]
+#[tokio::test]
+async fn bash_checks_resolved_workdir_identities_with_a_secret_only_redactor(
+    #[case] escapes: bool,
+) {
+    const SECRET: &str = "test-bash-private-directory";
+    let (_root, root) = worktree();
+    let (_other, other) = worktree();
+    let hidden = if escapes { other } else { root.clone() }.join(SECRET);
+    std::fs::create_dir(&hidden).expect("hidden directory");
+    std::os::unix::fs::symlink(&hidden, root.join("alias")).expect("test alias");
+    let redactor = Redactor::new(&BTreeMap::from([("FIXTURE".into(), SECRET.into())]));
+    let roots = [Root::rw(&root)];
+    let inv = ToolInvocation {
+        redactor: Some(&redactor),
+        roots: &roots,
+        ..ToolInvocation::for_test("c1")
+    };
+
+    let result = BashHandler::default()
+        .invoke(inv, json!({ "cwd": "alias", "command": "touch marker" }))
+        .await;
+
+    if escapes {
+        assert!(
+            matches!(
+                result,
+                Err(ToolError::Denied {
+                    code: ToolDenialCode::OutsideRoots,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert!(
+            !format!("{result:?}").contains(SECRET),
+            "jail diagnostic quoted the secret"
+        );
+    } else {
+        assert!(
+            matches!(result, Err(ToolError::PrivacyBlocked { .. })),
+            "resolved workdir must be privacy blocked"
+        );
+    }
+    assert!(!hidden.join("marker").exists());
+}
+
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+#[rstest]
+#[case::resolved_mount_identity(true)]
+#[case::failed_mount_diagnostic(false)]
+#[tokio::test]
+async fn bash_protects_sandbox_mounts_and_errors_with_a_secret_only_redactor(#[case] exists: bool) {
+    use std::io::{Read as _, Seek as _};
+    use tracing::instrument::WithSubscriber as _;
+
+    const SECRET: &str = "test-bash-private-mount";
+    let (_root, root) = worktree();
+    let (_other, other) = worktree();
+    let hidden = other.join(SECRET);
+    if exists {
+        std::fs::create_dir(&hidden).expect("hidden directory");
+    }
+    let redactor = Redactor::new(&BTreeMap::from([("FIXTURE".into(), SECRET.into())]));
+    let roots = [Root::rw(&root), Root::ro(&hidden)];
+    let sandbox = crate::sandbox::SandboxSpec {
+        ro: vec![],
+        rw: vec![root.clone()],
+        network: false,
+    };
+    let inv = ToolInvocation {
+        roots: &roots,
+        sandbox: Some(&sandbox),
+        redactor: Some(&redactor),
+        ..ToolInvocation::for_test("c1")
+    };
+    let bwrap = Arc::new(Bwrap::locate().expect("bubblewrap required"));
+    let mut trace = tempfile::tempfile().expect("trace file");
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(trace.try_clone().expect("trace writer"))
+        .finish();
+
+    let result = async {
+        tracing::trace!("capturing sandbox diagnostics");
+        BashHandler::with_sandbox(Some(bwrap))
+            .invoke(inv, json!({ "command": "touch marker" }))
+            .await
+    }
+    .with_subscriber(subscriber)
+    .await;
+
+    if exists {
+        assert!(
+            matches!(result, Err(ToolError::PrivacyBlocked { .. })),
+            "resolved mount must be privacy blocked"
+        );
+    } else {
+        assert!(matches!(
+            result,
+            Err(ToolError::Denied {
+                code: ToolDenialCode::SandboxUnavailable,
+                ..
+            })
+        ));
+        assert!(
+            !format!("{result:?}").contains(SECRET),
+            "sandbox diagnostic quoted the secret"
+        );
+    }
+    trace.rewind().expect("rewind traces");
+    let mut traces = String::new();
+    trace.read_to_string(&mut traces).expect("read traces");
+    assert!(traces.contains("capturing sandbox diagnostics"));
+    assert!(
+        !traces.contains(SECRET),
+        "a trace quoted the sandbox secret"
+    );
+    assert!(!root.join("marker").exists());
+}
+
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+#[rstest]
+#[case::default(None, "/tmp")]
+#[case::explicit(Some("/tmp/explicit"), "/tmp/explicit")]
+#[tokio::test]
+async fn sandboxed_bash_uses_a_tmpdir_default_and_honors_explicit_overrides(
+    #[case] configured: Option<&str>,
+    #[case] expected: &str,
+) {
+    let (_root, root) = worktree();
+    let roots = [Root::ro(&root)];
+    let sandbox = crate::sandbox::SandboxSpec {
+        ro: vec![root],
+        rw: vec![],
+        network: false,
+    };
+    let mut bash_env = crate::pipeline::BashEnv::default();
+    if let Some(value) = configured {
+        bash_env.set.insert(
+            "TMPDIR".into(),
+            crate::pipeline::SecretString::Literal(value.into()),
+        );
+    }
+    let inv = ToolInvocation {
+        roots: &roots,
+        sandbox: Some(&sandbox),
+        bash_env: &bash_env,
+        ..ToolInvocation::for_test("c1")
+    };
+    let bwrap = Arc::new(Bwrap::locate().expect("bubblewrap required"));
+
+    let result = BashHandler::with_sandbox(Some(bwrap))
+        .invoke(
+            inv,
+            json!({ "command": "printf 'tmpdir=<%s>' \"$TMPDIR\"" }),
+        )
+        .await
+        .expect("probe ran inside bubblewrap");
+
+    assert!(result.contains(&format!("tmpdir=<{expected}>")), "{result}");
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the lock serializes global trace capture readers"
+)]
+#[tokio::test(flavor = "current_thread")]
+async fn unsandboxed_bash_does_not_quote_a_secret_root_in_its_denial_or_warning() {
+    use crate::util::trace_capture::{TRACE_CAPTURE_LOCK, capture_drain, install_global_capture};
+
+    const SECRET: &str = "test-bash-private-readonly-root";
+    let (_root, root) = worktree();
+    let (_other, other) = worktree();
+    let hidden = other.join(SECRET);
+    std::fs::create_dir(&hidden).expect("hidden directory");
+    let redactor = Redactor::new(&BTreeMap::from([("FIXTURE".into(), SECRET.into())]));
+    let roots = [Root::rw(&root), Root::ro(&hidden)];
+    let inv = ToolInvocation {
+        roots: &roots,
+        redactor: Some(&redactor),
+        ..ToolInvocation::for_test("c1")
+    };
+
+    let _capture = TRACE_CAPTURE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let buffer = install_global_capture();
+    let result = BashHandler::default()
+        .invoke(inv, json!({ "command": "touch marker" }))
+        .await;
+
+    assert!(
+        !capture_drain(&buffer).contains(SECRET),
+        "warning quoted a secret root"
+    );
+    assert!(
+        matches!(
+            result,
+            Err(ToolError::Denied {
+                code: ToolDenialCode::ReadOnlyRoot,
+                ..
+            } | ToolError::PrivacyBlocked { .. })
+        ),
+        "the Bash invocation must be refused"
+    );
+    assert!(
+        !format!("{result:?}").contains(SECRET),
+        "denial quoted a secret root"
+    );
+    assert!(!root.join("marker").exists());
 }

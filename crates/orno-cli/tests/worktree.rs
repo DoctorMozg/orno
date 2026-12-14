@@ -376,3 +376,54 @@ fn parallel_worktrees_example_merges_every_branch_and_spares_the_checkout() {
     assert_eq!(git(repo.path(), &["status", "--porcelain"]), "");
     assert!(!repo.path().join("docs").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_workspace_command_leaves_a_read_only_tracked_file_unchanged() {
+    let fx = Fixture::new("");
+    std::fs::write(
+        fx.script(),
+        r#"
+export function plan() {
+  return {
+    budget: { max_agent_calls: 1, max_cmd_calls: 2, timeout_secs: 30 },
+    git: { repo: ".", max_worktrees: 1 },
+    commands: {
+      check: {
+        argv: ["sh", "-c", "test \"$(cat a.txt)\" = one || exit 2; (printf changed > a.txt) 2>/dev/null && echo wrote || echo refused"],
+        sandbox: { ro: [], rw: [], network: false },
+      },
+      read: { argv: ["cat", "a.txt"] },
+    },
+  };
+}
+export async function run(ctx) {
+  const workspace = await ctx.worktree.create({ name: "read-only" });
+  const check = await ctx.cmd.check([], { workspace });
+  const read = await ctx.cmd.read([], { workspace });
+  return [check.exit_code, check.stdout, read.stdout];
+}
+"#,
+    )
+    .expect("write probe");
+
+    let output = orno(fx.repo.path())
+        .arg("run")
+        .arg(fx.script())
+        .output()
+        .expect("run");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = events(&output.stdout);
+    assert_eq!(
+        events.last().expect("run_finished")["event"]["output"],
+        serde_json::json!([0, "refused\n", "one\n"])
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.path().join("a.txt")).expect("checkout sentinel"),
+        "one\n"
+    );
+}

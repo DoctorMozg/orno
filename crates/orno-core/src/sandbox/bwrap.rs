@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use tokio::process::Command;
 use tracing::debug;
 
-use super::SandboxSpec;
+#[cfg(test)]
+use super::probe_test::Probe;
+use super::{SandboxBackend, SandboxSpec, probe_fs};
 use crate::error::SandboxError;
 
 /// Host paths that make up the read-only system view. A symlink on the host
@@ -16,6 +18,11 @@ use crate::error::SandboxError;
 const SYSTEM_DIRS: &[&str] = &[
     "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc",
 ];
+
+#[cfg(all(test, feature = "sandbox", target_os = "linux"))]
+pub(super) fn has_system_symlink() -> bool {
+    SYSTEM_DIRS.iter().any(|dir| Path::new(dir).is_symlink())
+}
 
 /// Where `resolv.conf` points on systemd-resolved hosts; without it a
 /// networked sandbox has a dangling `/etc/resolv.conf`.
@@ -42,12 +49,12 @@ impl Bwrap {
     ///
     /// Errors: as [`Bwrap::locate`], including `SandboxError::FeatureDisabled`
     /// in a build without the `sandbox` feature.
-    pub fn locate_in(path_var: Option<&OsStr>) -> Result<Self, SandboxError> {
+    pub(super) fn locate_in(path_var: Option<&OsStr>) -> Result<Self, SandboxError> {
         require_backend()?;
         let found = path_var.and_then(|paths| {
             std::env::split_paths(paths)
                 .map(|dir| dir.join("bwrap"))
-                .find(|candidate| candidate.is_file())
+                .find(|candidate| is_executable(candidate))
         });
         found
             .map(|program| Self { program })
@@ -62,13 +69,13 @@ impl Bwrap {
     /// `SandboxError::FeatureDisabled` in a build without the `sandbox` feature.
     pub fn at(program: &Path) -> Result<Self, SandboxError> {
         require_backend()?;
-        if program.is_file() {
+        if is_executable(program) {
             Ok(Self {
                 program: program.to_path_buf(),
             })
         } else {
             Err(SandboxError::BwrapNotFound {
-                searched: format!("no file at `{}`", program.display()),
+                searched: format!("no executable file at `{}`", program.display()),
             })
         }
     }
@@ -104,10 +111,13 @@ impl Bwrap {
         args: &[String],
     ) -> Result<Command, SandboxError> {
         super::require_feature()?;
-        let cwd = cwd.canonicalize().map_err(|source| SandboxError::Workdir {
-            cwd: cwd.display().to_string(),
-            source,
-        })?;
+        let cwd =
+            probe_fs!(Probe::BwrapCwd, in Some(sandbox), cwd.canonicalize()).map_err(|source| {
+                SandboxError::Workdir {
+                    cwd: cwd.display().to_string(),
+                    source,
+                }
+            })?;
         let mut cmd = Command::new(&self.program);
         cmd.args(sandbox_args(sandbox, &cwd)?);
         cmd.arg("--").arg(program).args(args);
@@ -120,6 +130,30 @@ impl Bwrap {
         );
         Ok(cmd)
     }
+}
+
+impl SandboxBackend for Bwrap {
+    fn wrap(
+        &self,
+        sandbox: &SandboxSpec,
+        cwd: &Path,
+        program: &str,
+        args: &[String],
+    ) -> Result<Command, SandboxError> {
+        Bwrap::wrap(self, sandbox, cwd, program, args)
+    }
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
 }
 
 fn require_backend() -> Result<(), SandboxError> {
@@ -176,9 +210,16 @@ pub(super) fn sandbox_args(
         args.push("--share-net".into());
     }
     for dir in SYSTEM_DIRS {
-        system_mount(Path::new(dir), &mut args);
+        system_mount(
+            Path::new(dir),
+            &mut args,
+            #[cfg(test)]
+            sandbox,
+        );
     }
-    if sandbox.network && Path::new(RESOLVED_DIR).is_dir() {
+    if sandbox.network
+        && probe_fs!(Probe::BwrapNetworkDir, in Some(sandbox), Path::new(RESOLVED_DIR).is_dir())
+    {
         bind("--ro-bind", Path::new(RESOLVED_DIR), &mut args);
     }
     args.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"].map(OsString::from));
@@ -249,12 +290,20 @@ fn bind(flag: &str, path: &Path, args: &mut Vec<OsString>) {
 /// Mount one system path read-only, recreate it as a symlink when the host
 /// has a symlink, or leave it out when the host lacks it.
 #[cfg(feature = "sandbox")]
-fn system_mount(path: &Path, args: &mut Vec<OsString>) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+fn system_mount(path: &Path, args: &mut Vec<OsString>, #[cfg(test)] sandbox: &SandboxSpec) {
+    let Ok(meta) = probe_fs!(
+        Probe::BwrapSystemMetadata,
+        in Some(sandbox),
+        std::fs::symlink_metadata(path),
+    ) else {
         return;
     };
     if meta.file_type().is_symlink() {
-        if let Ok(target) = std::fs::read_link(path) {
+        if let Ok(target) = probe_fs!(
+            Probe::BwrapSystemReadLink,
+            in Some(sandbox),
+            std::fs::read_link(path),
+        ) {
             args.extend([
                 OsString::from("--symlink"),
                 target.into_os_string(),

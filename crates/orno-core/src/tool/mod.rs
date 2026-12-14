@@ -24,7 +24,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -37,7 +37,7 @@ use crate::llm::ImagePart;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{self, BlockReason, Boundary, Decision, Disposition, Payload};
 use crate::pipeline::{BashEnv, Root, SearchPolicy};
-use crate::sandbox::{Bwrap, SandboxSpec};
+use crate::sandbox::{SandboxBackend, SandboxSpec};
 use net_guard::DomainRules;
 
 pub use bash::BashHandler;
@@ -123,7 +123,7 @@ pub fn builtin_effect(name: &str) -> Option<ToolEffect> {
         .map(|(_, effect)| *effect)
 }
 
-/// One handler per [`BUILTIN_TOOLS`] entry. `bwrap` is what a sandboxed
+/// One handler per [`BUILTIN_TOOLS`] entry. The backend is what a sandboxed
 /// `Bash` call runs through; without it, or without the `sandbox` feature,
 /// such a call is denied. `SetState` shares the run-level redactor so secret
 /// leaves are scrubbed before state reaches the wire.
@@ -131,10 +131,10 @@ pub fn builtin_effect(name: &str) -> Option<ToolEffect> {
 pub fn builtin_handlers(
     redactor: &Arc<Redactor>,
     body_excerpt_max_bytes: usize,
-    bwrap: Option<Arc<Bwrap>>,
+    backend: Option<Arc<dyn SandboxBackend>>,
 ) -> Vec<Arc<dyn ToolHandler>> {
     vec![
-        Arc::new(BashHandler::with_sandbox(bwrap)),
+        Arc::new(BashHandler::with_sandbox(backend)),
         Arc::new(ReadHandler),
         Arc::new(WriteHandler),
         Arc::new(EditHandler),
@@ -230,6 +230,23 @@ impl fmt::Debug for ToolInvocation<'_> {
 }
 
 impl ToolInvocation<'_> {
+    /// Cap the tool timeout by the time left on the calling agent's deadline.
+    /// An expired deadline returns a recoverable timeout before launch.
+    pub fn effective_timeout(
+        &self,
+        name: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Duration>, ToolError> {
+        let left = self
+            .deadline
+            .map(|end| end.saturating_duration_since(Instant::now()));
+        match (timeout, left) {
+            (_, Some(Duration::ZERO)) => Err(deadline_expired(name)),
+            (Some(own), Some(left)) => Ok(Some(own.min(left))),
+            (own, left) => Ok(own.or(left)),
+        }
+    }
+
     fn pii_policy(&self) -> Option<&ResolvedMiddleware> {
         self.middleware.filter(|policy| policy.pii.is_some())
     }
@@ -261,6 +278,14 @@ impl ToolInvocation<'_> {
             return Err(ToolError::PrivacyBlocked { decision });
         }
         Ok(())
+    }
+}
+
+fn deadline_expired(name: &str) -> ToolError {
+    ToolError::Recoverable {
+        name: name.to_string(),
+        kind: crate::error::RecoverableKind::Timeout,
+        message: "not started: the calling agent's deadline has passed".to_string(),
     }
 }
 
@@ -307,6 +332,21 @@ fn protect_jail_diagnostic(inv: &ToolInvocation<'_>, error: ToolError) -> ToolEr
                 source
             };
             ToolError::Invocation { name, source }
+        },
+        ToolError::Recoverable {
+            name,
+            kind,
+            message,
+        } => ToolError::Recoverable {
+            name,
+            kind,
+            message: if protect_all {
+                "file path resolution failed".into()
+            } else if let Some(redactor) = inv.redactor {
+                redactor.redact(&message).into_owned()
+            } else {
+                message
+            },
         },
         other => other,
     }

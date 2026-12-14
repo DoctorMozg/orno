@@ -15,15 +15,31 @@ use tokio::process::Command;
 use tracing::subscriber::{NoSubscriber, with_default};
 use tracing::{debug, instrument, warn};
 
-use super::path_guard::{Access, jail_path};
-use super::{ToolEffect, ToolHandler, ToolInvocation};
+use super::fs_util::run_blocking;
+use super::path_guard::{Access, resolve_in_roots};
+use super::{ToolEffect, ToolHandler, ToolInvocation, deadline_expired, protect_jail_diagnostic};
 use crate::error::{RecoverableKind, SandboxError, ToolError};
 use crate::events::{Redactor, ToolDenialCode, truncate_excerpt};
 use crate::middleware::command::{self, CapturedOutput, CommandIdentity, Termination};
 use crate::middleware::privacy::{self, Boundary, Disposition, Payload};
-use crate::pipeline::{BashEnv, Root, RootMode};
-use crate::sandbox::{Bwrap, SandboxSpec, missing_bwrap};
-use crate::util::child_guard::{CaptureOptions, ChildGuard, Collected, Finished, StreamCapture};
+#[cfg(all(test, unix))]
+use crate::pipeline::Root;
+use crate::pipeline::{BashEnv, RootMode};
+#[cfg(all(
+    test,
+    any(
+        all(unix, not(feature = "sandbox")),
+        all(target_os = "linux", feature = "sandbox")
+    )
+))]
+use crate::sandbox::Bwrap;
+#[cfg(test)]
+use crate::sandbox::probe_test::Probe;
+use crate::sandbox::{SandboxBackend, SandboxSpec, probe_fs, require_prepared};
+use crate::util::child_env;
+use crate::util::child_guard::{
+    CaptureOptions, ChildGuard, Collected, Finished, StreamCapture, signal_from_status,
+};
 
 /// Default `timeout_secs` when the caller omits the field.
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
@@ -47,13 +63,6 @@ const MAX_TIMEOUT_SECS: u64 = 600;
 const MAX_OUTPUT_BYTES_PER_STREAM: usize = 256 * 1024;
 const PROJECTION_TAIL_BYTES_PER_STREAM: usize = 32 * 1024;
 
-/// Allowlist of environment variables the spawned shell inherits.
-/// Everything outside this list and the agent's `bash_env` is dropped via
-/// `Command::env_clear` so the agent cannot leak provider API keys or other
-/// host secrets into a child process. Each entry is a name the host process may
-/// or may not have set; missing entries are silently skipped.
-const SAFE_ENV_VARS: &[&str] = &["PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL", "TERM"];
-
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct BashArgs {
@@ -67,38 +76,35 @@ struct BashArgs {
     cwd: Option<String>,
 }
 
-/// The `Bash` builtin. Calls run in the agent's `sandbox` when its policy
-/// sets one, which needs the `bwrap` this handler was built with.
+/// The `Bash` builtin runs sandboxed calls through its configured backend.
 #[derive(Debug, Default, Clone)]
 pub struct BashHandler {
-    bwrap: Option<Arc<Bwrap>>,
+    backend: Option<Arc<dyn SandboxBackend>>,
 }
 
 impl BashHandler {
-    /// A handler whose sandboxed calls run through `bwrap`.
+    /// A handler that uses this backend when the agent requires a sandbox.
     #[must_use]
-    pub fn with_sandbox(bwrap: Option<Arc<Bwrap>>) -> Self {
-        Self { bwrap }
+    pub fn with_sandbox(backend: Option<Arc<dyn SandboxBackend>>) -> Self {
+        Self { backend }
     }
 
-    /// The command for one call: `/bin/sh -c`, wrapped in bubblewrap when the
-    /// agent's policy sets a sandbox. A sandbox without `bwrap` is denied
-    /// rather than run unconfined.
-    fn command(
+    async fn command(
         &self,
         inv: &ToolInvocation<'_>,
         script: &str,
-        workdir: Option<&Path>,
+        cwd: Option<&str>,
     ) -> Result<Command, ToolError> {
+        let workdir = bash_workdir(inv, cwd).await?;
+        if let Some(path) = &workdir {
+            check_workdir_identity(inv, cwd, path)?;
+        }
         if let Some(spec) = inv.sandbox {
-            return self.sandboxed_command(spec, inv, script, workdir);
+            return self.sandboxed_command(spec, inv, script, workdir).await;
         }
         // Validation already demands a sandbox here; a code-built policy must not bypass it.
         if let Some(ro) = inv.roots.iter().find(|root| root.mode() == RootMode::Ro) {
-            warn!(
-                root.path = %ro.path().display(),
-                "refusing unsandboxed Bash next to a read-only root"
-            );
+            warn!("refusing unsandboxed Bash next to a read-only root");
             return Err(ToolError::Denied {
                 code: ToolDenialCode::ReadOnlyRoot,
                 reason: format!(
@@ -115,46 +121,98 @@ impl BashHandler {
         Ok(cmd)
     }
 
-    fn sandboxed_command(
+    async fn sandboxed_command(
         &self,
         spec: &SandboxSpec,
         inv: &ToolInvocation<'_>,
         script: &str,
-        workdir: Option<&Path>,
+        workdir: Option<PathBuf>,
     ) -> Result<Command, ToolError> {
-        let bwrap = self
-            .bwrap
-            .as_ref()
-            .ok_or_else(|| sandbox_denied(&missing_bwrap()))?;
-        // A sandbox must start somewhere it mounts: the agent's first root
-        // is the one place its policy already points at.
-        let start = match workdir.or_else(|| inv.roots.first().map(Root::path)) {
-            Some(dir) => dir.to_path_buf(),
-            None => std::env::current_dir().map_err(|e| ToolError::from_io("Bash", "cwd", e))?,
-        };
-        // Bash writes are confined by the mounts alone, so roots the sandbox
-        // omits are bound with their own mode instead of staying invisible.
-        let spec = spec
-            .with_root_binds(inv.roots)
-            .map_err(|e| sandbox_denied(&e))?;
-        debug!(
-            sandbox.ro = spec.ro.len(),
-            sandbox.rw = spec.rw.len(),
-            roots = inv.roots.len(),
-            "sandbox binds derived from roots"
-        );
-        // The wrapper logs its resolved cwd. Keep that trace out of Bash
-        // diagnostics, including legacy calls that can use a credential as cwd.
-        with_default(NoSubscriber::default(), || {
-            bwrap.wrap(
-                &spec,
-                &start,
-                "/bin/sh",
-                &["-c".to_string(), script.to_string()],
-            )
+        let backend = require_prepared(self.backend.as_ref()).map_err(|e| sandbox_denied(&e))?;
+        let spec = spec.clone();
+        let roots = inv.roots.to_vec();
+        let check_paths = inv.has_identity_protection();
+        let args = ["-c".to_string(), script.to_string()];
+        let prepared = run_blocking("Bash", move || {
+            with_default(NoSubscriber::default(), || {
+                let start = match workdir.or_else(|| roots.first().map(|root| root.path().into())) {
+                    Some(dir) => dir,
+                    None => {
+                        probe_fs!(Probe::BashCwdFallback, in Some(&spec), std::env::current_dir())
+                            .map_err(|e| ToolError::from_io("Bash", "cwd", e))?
+                    },
+                };
+                let spec = spec
+                    .with_root_binds(&roots)
+                    .map_err(|e| sandbox_denied(&e))?;
+                if !check_paths {
+                    return backend
+                        .wrap(&spec, &start, "/bin/sh", &args)
+                        .map(PreparedBash::Command)
+                        .map_err(|e| sandbox_denied(&e));
+                }
+                let resolved = canonical_mounts(&spec)?;
+                Ok(PreparedBash::CheckMounts {
+                    spec,
+                    start,
+                    resolved,
+                    backend,
+                    args,
+                })
+            })
         })
-        .map_err(|e| sandbox_denied(&e))
+        .await?;
+
+        match prepared {
+            PreparedBash::Command(cmd) => Ok(cmd),
+            PreparedBash::CheckMounts {
+                spec,
+                start,
+                resolved,
+                backend,
+                args,
+            } => {
+                for path in spec.ro.iter().chain(&spec.rw).chain(&resolved) {
+                    inv.check_effect_identity(&path.to_string_lossy())?;
+                }
+                // Only the handler borrows the live redactor, so check resolved paths before wrapping.
+                run_blocking("Bash", move || {
+                    with_default(NoSubscriber::default(), || {
+                        backend.wrap(&spec, &start, "/bin/sh", &args)
+                    })
+                    .map_err(|e| sandbox_denied(&e))
+                })
+                .await
+            },
+        }
     }
+}
+
+enum PreparedBash {
+    Command(Command),
+    CheckMounts {
+        spec: SandboxSpec,
+        start: PathBuf,
+        resolved: Vec<PathBuf>,
+        backend: Arc<dyn SandboxBackend>,
+        args: [String; 2],
+    },
+}
+
+fn canonical_mounts(spec: &SandboxSpec) -> Result<Vec<PathBuf>, ToolError> {
+    spec.ro
+        .iter()
+        .chain(&spec.rw)
+        .map(|path| {
+            path.canonicalize().map_err(|source| {
+                sandbox_denied(&SandboxError::InvalidPath {
+                    path: path.display().to_string(),
+                    field: "mount",
+                    reason: format!("cannot be resolved ({source})"),
+                })
+            })
+        })
+        .collect()
 }
 
 fn sandbox_denied(e: &SandboxError) -> ToolError {
@@ -227,63 +285,70 @@ impl BashHandler {
             message: e.to_string(),
         })?;
 
-        if let Some(secs) = timeout_secs
-            && !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&secs)
+        let requested = requested_timeout(timeout_secs)?;
+        inv.effective_timeout("Bash", Some(requested))?;
+
+        let private_capture = inv.pii_policy().is_some();
+        if private_capture {
+            inv.check_effect_identity(&command)?;
+        }
+        if let Some(cwd) = &cwd
+            && (private_capture || inv.sandbox.is_some())
         {
-            return Err(ToolError::Invocation {
-                name: "Bash".to_string(),
-                source: Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "timeout_secs must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS}",
-                    ),
-                )),
-            });
+            inv.check_effect_identity(cwd)?;
         }
-        let timeout_secs = timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS);
-
-        check_bash_identity(&inv, &command)?;
-        if let Some(cwd) = &cwd {
-            check_bash_identity(&inv, cwd)?;
+        let prepare = self.command(&inv, &command, cwd.as_deref());
+        let mut cmd = match inv.deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline.into(), prepare)
+                .await
+                .map_err(|_| deadline_expired("Bash"))?,
+            None => prepare.await,
         }
-        let workdir = bash_workdir(&inv, cwd.as_deref()).await?;
-        if let Some(path) = &workdir {
-            check_bash_identity(&inv, &path.to_string_lossy())?;
-        }
-        let mut cmd = self.command(&inv, &command, workdir.as_deref())?;
-        apply_child_env(&mut cmd, inv.bash_env)?;
-
-        debug!(
-            timeout_secs,
-            sandboxed = inv.sandbox.is_some(),
-            "invoking shell command",
-        );
+        .map_err(|error| protect_jail_diagnostic(&inv, error))?;
+        apply_child_env(&mut cmd, inv.bash_env, inv.sandbox.is_some())?;
 
         let identity = enable_projection
             .then(|| CommandIdentity::identify(&command))
             .flatten();
-        let mut captured =
-            capture_command(&mut cmd, timeout_secs, identity, inv.pii_policy().is_some()).await?;
+        let timeout = inv
+            .effective_timeout("Bash", Some(requested))?
+            .expect("Bash always has a timeout");
+        debug!(
+            timeout_secs = timeout.as_secs_f64(),
+            sandboxed = inv.sandbox.is_some(),
+            "invoking shell command",
+        );
+        let mut captured = capture_command_for(&mut cmd, timeout, identity, private_capture)
+            .await
+            .map_err(|error| protect_jail_diagnostic(&inv, error))?;
         captured.protect_streams(&inv)?;
         captured.trace_completion();
         Ok(captured)
     }
 }
 
+fn requested_timeout(timeout_secs: Option<u64>) -> Result<Duration, ToolError> {
+    if let Some(secs) = timeout_secs
+        && !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&secs)
+    {
+        return Err(ToolError::Invocation {
+            name: "Bash".to_string(),
+            source: Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("timeout_secs must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS}"),
+            )),
+        });
+    }
+    Ok(Duration::from_secs(
+        timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS),
+    ))
+}
+
 /// The child sees the safe allowlist, then `bash_env.pass` copied from the host, then
 /// `bash_env.set`, so `set` wins. Nothing else of the host environment reaches it.
-fn apply_child_env(cmd: &mut Command, env: &BashEnv) -> Result<(), ToolError> {
-    // Provider keys live in orno's own environment; a prompt-injected `env` must not see them.
-    cmd.env_clear();
-    for name in SAFE_ENV_VARS
-        .iter()
-        .copied()
-        .chain(env.pass.iter().map(String::as_str))
-    {
-        if let Ok(val) = std::env::var(name) {
-            cmd.env(name, val);
-        }
-    }
+fn apply_child_env(cmd: &mut Command, env: &BashEnv, sandboxed: bool) -> Result<(), ToolError> {
+    child_env::scrub(cmd, sandboxed);
+    child_env::inherit(cmd, env.pass.iter().map(String::as_str));
     for (name, value) in &env.set {
         let value = value.expose().map_err(|e| ToolError::Invocation {
             name: "Bash".to_string(),
@@ -302,11 +367,28 @@ fn apply_child_env(cmd: &mut Command, env: &BashEnv) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn check_bash_identity(inv: &ToolInvocation<'_>, value: &str) -> Result<(), ToolError> {
-    if inv.pii_policy().is_some() {
-        inv.check_effect_identity(value)?;
+fn check_workdir_identity(
+    inv: &ToolInvocation<'_>,
+    requested: Option<&str>,
+    resolved: &Path,
+) -> Result<(), ToolError> {
+    let resolved_text = resolved.to_string_lossy();
+    if inv.pii_policy().is_none()
+        && inv.sandbox.is_none()
+        && let (Some(requested), Some(root), Some(redactor)) =
+            (requested, inv.roots.first(), inv.redactor)
+    {
+        // A literal cwd can carry credentials in legacy unconfined calls. A resolution must
+        // keep the supplied path and may not introduce any additional redacted content.
+        let redacted = redactor.redact(requested);
+        if root.path().join(requested) == resolved
+            && root.path().join(redacted.as_ref()).to_string_lossy()
+                == redactor.redact(&resolved_text)
+        {
+            return Ok(());
+        }
     }
-    Ok(())
+    inv.check_effect_identity(&resolved_text)
 }
 
 async fn bash_workdir(
@@ -317,15 +399,26 @@ async fn bash_workdir(
     // overrides must stay within that root, which serves as the path jail.
     let root = inv.roots.first();
     let Some(dir) = cwd else {
-        if inv.pii_policy().is_some() {
+        if inv.has_identity_protection() {
             // Check the same resolved directory the child will receive.
-            let resolved = match root {
-                Some(root) => tokio::fs::canonicalize(root.path()).await,
-                None => std::env::current_dir(),
+            let resolved = if let Some(root) = root {
+                tokio::fs::canonicalize(root.path())
+                    .await
+                    .map_err(|e| ToolError::from_io("Bash", "cwd", e))?
+            } else {
+                #[cfg(test)]
+                let sandbox = inv.sandbox.cloned();
+                run_blocking("Bash", move || {
+                    probe_fs!(
+                        Probe::BashPrivateCwdFallback,
+                        in sandbox.as_ref(),
+                        std::env::current_dir(),
+                    )
+                    .map_err(|e| ToolError::from_io("Bash", "cwd", e))
+                })
+                .await?
             };
-            return resolved
-                .map(Some)
-                .map_err(|e| ToolError::from_io("Bash", "cwd", e));
+            return Ok(Some(resolved));
         }
         return Ok(root.map(|root| root.path().to_path_buf()));
     };
@@ -335,22 +428,26 @@ async fn bash_workdir(
                  no jail boundary is configured for this agent"
             .to_string(),
     })?;
-    jail_path(std::slice::from_ref(root), dir, Access::Read)
-        .await
-        .map(Some)
+    let (root, dir) = (root.clone(), dir.to_string());
+    run_blocking("path_guard", move || {
+        with_default(NoSubscriber::default(), || {
+            resolve_in_roots(&[root], &dir, Access::Read).map(Some)
+        })
+    })
+    .await
 }
 
 pub(crate) struct BashCapture {
     pub(crate) finished: Finished<StreamCapture>,
     pub(crate) identity: Option<CommandIdentity>,
-    timeout_secs: u64,
+    timeout: Duration,
     stdout_omitted: bool,
     stderr_omitted: bool,
 }
 
-async fn capture_command(
+async fn capture_command_for(
     cmd: &mut Command,
-    timeout_secs: u64,
+    timeout: Duration,
     identity: Option<CommandIdentity>,
     require_natural_eof: bool,
 ) -> Result<BashCapture, ToolError> {
@@ -365,7 +462,7 @@ async fn capture_command(
         ChildGuard::spawn(cmd, None)?
             .run_with_capture(
                 MAX_OUTPUT_BYTES_PER_STREAM,
-                Some(Duration::from_secs(timeout_secs)),
+                Some(timeout),
                 CaptureOptions {
                     tail_cap,
                     stderr_line_classifier,
@@ -381,7 +478,7 @@ async fn capture_command(
     Ok(BashCapture {
         finished,
         identity,
-        timeout_secs,
+        timeout,
         stdout_omitted: false,
         stderr_omitted: false,
     })
@@ -492,13 +589,16 @@ impl BashCapture {
         } = match &self.finished {
             Finished::Exited(collected) => collected,
             Finished::TimedOut { stdout, stderr } => {
-                let timeout_secs = self.timeout_secs;
-                warn!(timeout_secs, "shell command timed out");
+                let timeout = self.timeout;
+                warn!(
+                    timeout_secs = timeout.as_secs_f64(),
+                    "shell command timed out"
+                );
                 return Err(ToolError::Recoverable {
                     name: "Bash".to_string(),
                     kind: RecoverableKind::Timeout,
                     message: format!(
-                        "command timed out after {timeout_secs}s\nstdout:\n{}\nstderr:\n{}",
+                        "command timed out after {timeout:?}\nstdout:\n{}\nstderr:\n{}",
                         render_stream(stdout, self.stdout_omitted, "stdout"),
                         render_stream(stderr, self.stderr_omitted, "stderr"),
                     ),
@@ -635,15 +735,20 @@ fn format_status(status: std::process::ExitStatus) -> (String, String) {
     }
 }
 
-#[cfg(unix)]
-fn signal_from_status(status: std::process::ExitStatus) -> Option<i32> {
-    use std::os::unix::process::ExitStatusExt as _;
-    status.signal()
-}
-
-#[cfg(not(unix))]
-fn signal_from_status(_status: std::process::ExitStatus) -> Option<i32> {
-    None
+#[cfg(all(test, unix))]
+async fn capture_command(
+    cmd: &mut Command,
+    timeout_secs: u64,
+    identity: Option<CommandIdentity>,
+    require_natural_eof: bool,
+) -> Result<BashCapture, ToolError> {
+    capture_command_for(
+        cmd,
+        Duration::from_secs(timeout_secs),
+        identity,
+        require_natural_eof,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1333,9 +1438,9 @@ mod tests {
             rw: vec![dir.path().to_path_buf()],
             network: false,
         };
-        let handler = BashHandler::with_sandbox(
-            has_bwrap.then(|| Arc::new(Bwrap::for_test(Path::new("/nonexistent/bwrap")))),
-        );
+        let handler = BashHandler::with_sandbox(has_bwrap.then(|| {
+            Arc::new(Bwrap::for_test(Path::new("/nonexistent/bwrap"))) as Arc<dyn SandboxBackend>
+        }));
 
         let err = handler
             .invoke(

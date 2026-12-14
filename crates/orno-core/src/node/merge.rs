@@ -26,7 +26,7 @@ use crate::util::git::{self, GitOutput, Tree};
 use super::worktree::{WorktreeExecutor, branch_of};
 use super::{
     MergeBranch, MergeNodeRequest, NodeExecutor, NodeRequest, NodeResponse, ShellNodeRequest,
-    move_sandbox_into,
+    move_sandbox_from_current_dir,
 };
 
 /// What [`MergeExecutor`] borrows from the rest of the run.
@@ -331,20 +331,7 @@ impl Pass<'_> {
         let Some(template) = self.verify else {
             return Ok(Step::merged(self.head().await?));
         };
-        let mut request = template.clone();
-        request.cwd = Some(self.staging.work.clone());
-        if let Some(sandbox) = request.sandbox.as_mut() {
-            // Verify runs the merged code, so its mounts under orno's working
-            // directory move into the staging tree, as for a bound command.
-            let here = std::env::current_dir().ok();
-            move_sandbox_into(sandbox, here.as_deref(), &self.staging.work);
-        }
-        let ran = self
-            .exec
-            .deps
-            .shell
-            .execute(self.run_id, self.id, NodeRequest::Shell(request))
-            .await;
+        let ran = self.run_verify(template.clone()).await;
         let failure = match &ran {
             Err(error) => Some(format!("verify could not run: {error}")),
             Ok(response) => {
@@ -372,6 +359,29 @@ impl Pass<'_> {
             MergeStatus::VerifyFailed,
             self.exec.tail(&stderr),
         ))
+    }
+
+    async fn run_verify(&self, mut request: ShellNodeRequest) -> Result<NodeResponse, NodeError> {
+        let dir = self.staging.work.clone();
+        request.cwd = Some(dir.clone());
+        if let Some(mut sandbox) = request.sandbox.take() {
+            // Verify runs the merged code, so its mounts move into the staging tree.
+            let rebased = tokio::task::spawn_blocking(move || {
+                move_sandbox_from_current_dir(&mut sandbox, &dir);
+                sandbox
+            })
+            .await
+            .map_err(|source| NodeError::Execution {
+                id: self.id.to_string(),
+                source: Box::new(source),
+            })?;
+            request.sandbox = Some(rebased);
+        }
+        self.exec
+            .deps
+            .shell
+            .execute(self.run_id, self.id, NodeRequest::Shell(request))
+            .await
     }
 
     /// Put the staging tree at `sha`, dropping what verify left behind.

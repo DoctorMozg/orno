@@ -19,6 +19,18 @@ use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tracing::warn;
 
+/// The terminating signal, when the platform reports one.
+#[cfg(unix)]
+pub(crate) fn signal_from_status(status: ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt as _;
+    status.signal()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn signal_from_status(_status: ExitStatus) -> Option<i32> {
+    None
+}
+
 /// Pipe drain buffer size. Fits a typical pipe buffer (64 KiB on Linux,
 /// 16 KiB on macOS) so the child rarely blocks waiting for the reader.
 const READ_CHUNK_BYTES: usize = 16 * 1024;

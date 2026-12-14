@@ -5,20 +5,23 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tracing::{debug, instrument, warn};
 
+use super::fs_util::run_blocking;
 use super::{ToolEffect, ToolHandler, ToolInvocation};
 use crate::error::{NodeError, PipelineError, RecoverableKind, SandboxError, ToolError};
 use crate::events::{ToolDenialCode, truncate_tail};
 use crate::execution::RunnerConfig;
 use crate::node::shell::ShellExecutor;
-use crate::node::{NodeExecutor, NodeRequest, ShellNodeRequest, move_sandbox_into};
-use crate::pipeline::{CommandSpec, Root, RootMode};
-use crate::sandbox::{SandboxSpec, overlaps_ro_root};
+use crate::node::{NodeExecutor, NodeRequest, ShellNodeRequest, move_sandbox_from_current_dir};
+use crate::pipeline::{CommandSpec, RootMode};
+#[cfg(test)]
+use crate::sandbox::probe_test::Probe;
+use crate::sandbox::{SandboxSpec, canonical_or_absolute, overlaps_ro_root, probe_fs};
 
 /// A declared command as the agent tool `cmd.<name>`. Arguments the model
 /// supplies are appended to the fixed `argv`; no shell is interposed.
@@ -123,45 +126,50 @@ impl CommandToolHandler {
     /// Bash's read-only-root rule: an unconfined command could write anywhere, and a sandboxed
     /// one writes through its `rw` mounts, which must stay clear of every caller and ancestor `ro` root.
     fn check_ro_roots(
-        &self,
-        inv: &ToolInvocation<'_>,
+        tool_name: &str,
+        ro_roots: &[PathBuf],
         sandbox: Option<&SandboxSpec>,
     ) -> Result<(), ToolError> {
-        let mut ro_roots = inv
-            .roots
-            .iter()
-            .chain(inv.ancestor_roots.iter().flat_map(|roots| roots.iter()))
-            .filter(|root| root.mode() == RootMode::Ro)
-            .map(Root::path);
         let Some(sandbox) = sandbox else {
-            return match ro_roots.next() {
-                Some(ro) => Err(self.ro_root_denial(
+            return match ro_roots.first() {
+                Some(ro) => Err(Self::ro_root_denial(
+                    tool_name,
                     ro,
                     format!(
-                        "`{}` needs a `sandbox` to keep the read-only root `{}` read-only",
-                        self.tool_name,
+                        "`{tool_name}` needs a `sandbox` to keep the read-only root `{}` read-only",
                         ro.display(),
                     ),
                 )),
                 None => Ok(()),
             };
         };
-        if sandbox.rw.is_empty() {
+        if sandbox.rw.is_empty() || ro_roots.is_empty() {
             return Ok(());
         }
         let rw: Vec<(&Path, PathBuf)> = sandbox
             .rw
             .iter()
-            .map(|path| (path.as_path(), located(path)))
+            .map(|path| {
+                let resolved = located(
+                    path,
+                    #[cfg(test)]
+                    Probe::CommandOverlapMount,
+                );
+                (path.as_path(), resolved)
+            })
             .collect();
         for ro in ro_roots {
-            let ro_at = located(ro);
+            let ro_at = located(
+                ro,
+                #[cfg(test)]
+                Probe::CommandOverlapRoot,
+            );
             if let Some((declared, _)) = rw.iter().find(|(_, at)| overlaps_ro_root(at, &ro_at)) {
-                return Err(self.ro_root_denial(
+                return Err(Self::ro_root_denial(
+                    tool_name,
                     ro,
                     format!(
-                        "`{}` sandbox `rw` path `{}` overlaps the read-only root `{}`",
-                        self.tool_name,
+                        "`{tool_name}` sandbox `rw` path `{}` overlaps the read-only root `{}`",
                         declared.display(),
                         ro.display(),
                     ),
@@ -171,9 +179,9 @@ impl CommandToolHandler {
         Ok(())
     }
 
-    fn ro_root_denial(&self, ro: &Path, reason: String) -> ToolError {
+    fn ro_root_denial(tool_name: &str, ro: &Path, reason: String) -> ToolError {
         warn!(
-            tool.name = %self.tool_name,
+            tool.name = %tool_name,
             root.path = %ro.display(),
             "refusing a command tool that could write into a read-only root"
         );
@@ -183,23 +191,28 @@ impl CommandToolHandler {
         }
     }
 
-    /// The declared sandbox, its mounts moved into `workspace` as `ctx.cmd` moves them. A
-    /// sandbox without `rw` mounts keeps the worktree read-only instead of gaining it as `rw`.
-    fn sandbox_in(&self, workspace: Option<&Path>) -> Option<SandboxSpec> {
-        let mut sandbox = self.sandbox.clone()?;
-        let Some(dir) = workspace else {
-            return Some(sandbox);
+    async fn sandbox_in(&self, inv: &ToolInvocation<'_>) -> Result<Option<SandboxSpec>, ToolError> {
+        let ro_roots: Vec<_> = inv
+            .roots
+            .iter()
+            .chain(inv.ancestor_roots.iter().flat_map(|roots| roots.iter()))
+            .filter(|root| root.mode() == RootMode::Ro)
+            .map(|root| root.path().to_path_buf())
+            .collect();
+        let Some(mut sandbox) = self.sandbox.clone() else {
+            Self::check_ro_roots(&self.tool_name, &ro_roots, None)?;
+            return Ok(None);
         };
-        let read_only = sandbox.rw.is_empty();
-        let here = std::env::current_dir().ok();
-        move_sandbox_into(&mut sandbox, here.as_deref(), dir);
-        if read_only {
-            sandbox.rw.retain(|path| path != dir);
-            if !sandbox.ro.iter().any(|path| path == dir) {
-                sandbox.ro.push(dir.to_path_buf());
+        let workspace = inv.workspace.map(Path::to_path_buf);
+        let tool_name = self.tool_name.clone();
+        run_blocking("command tool", move || {
+            if let Some(dir) = workspace {
+                move_sandbox_from_current_dir(&mut sandbox, &dir);
             }
-        }
-        Some(sandbox)
+            Self::check_ro_roots(&tool_name, &ro_roots, Some(&sandbox))?;
+            Ok(Some(sandbox))
+        })
+        .await
     }
 
     /// A sandbox that cannot start is denied like Bash's; any other executor failure is an
@@ -228,21 +241,6 @@ impl CommandToolHandler {
             name: self.tool_name.clone(),
             source: Box::new(error),
         }
-    }
-
-    /// The command's own `timeout_secs`, capped by what is left of the calling agent's call.
-    fn time_limit(&self, deadline: Option<Instant>) -> Result<Option<Duration>, ToolError> {
-        let left = deadline.map(|end| end.saturating_duration_since(Instant::now()));
-        if left == Some(Duration::ZERO) {
-            return Err(self.recoverable(
-                RecoverableKind::Timeout,
-                "not started: the calling agent's deadline has passed".to_string(),
-            ));
-        }
-        Ok(match (self.timeout, left) {
-            (Some(own), Some(left)) => Some(own.min(left)),
-            (own, left) => own.or(left),
-        })
     }
 
     fn recoverable(&self, kind: RecoverableKind, message: String) -> ToolError {
@@ -299,10 +297,8 @@ impl CommandToolHandler {
 }
 
 /// `path` canonicalized when it exists, else made absolute as written.
-fn located(path: &Path) -> PathBuf {
-    path.canonicalize()
-        .or_else(|_| std::path::absolute(path))
-        .unwrap_or_else(|_| path.to_path_buf())
+fn located(path: &Path, #[cfg(test)] probe: Probe) -> PathBuf {
+    canonical_or_absolute(path, probe_fs!(probe, at path, path.canonicalize()))
 }
 
 #[async_trait]
@@ -335,9 +331,8 @@ impl ToolHandler for CommandToolHandler {
     )]
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
         let extra = self.parse_args(args)?;
-        let sandbox = self.sandbox_in(inv.workspace);
-        self.check_ro_roots(&inv, sandbox.as_ref())?;
-        let limit = self.time_limit(inv.deadline)?;
+        let sandbox = self.sandbox_in(&inv).await?;
+        let limit = inv.effective_timeout(&self.tool_name, self.timeout)?;
         debug!(
             args = extra.len(),
             timeout_ms = limit.map(|limit| limit.as_millis()),

@@ -12,6 +12,7 @@
 //! buffer (the overflow is drained to `/dev/null`). This is the only
 //! built-in defense against a node that prints unbounded output.
 
+#[cfg(all(test, unix, not(feature = "sandbox")))]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -22,20 +23,21 @@ use tracing::{instrument, warn};
 
 use crate::error::{NodeError, SandboxError};
 use crate::events::{Event, EventSink, Redactor};
-use crate::sandbox::{Bwrap, SandboxSpec, missing_bwrap};
-use crate::util::child_guard::{CaptureOptions, ChildGuard, Collected, Finished, StreamCapture};
+#[cfg(all(test, unix, not(feature = "sandbox")))]
+use crate::sandbox::Bwrap;
+#[cfg(test)]
+use crate::sandbox::probe_test::Probe;
+use crate::sandbox::{SandboxBackend, SandboxSpec, probe_fs, require_prepared};
+use crate::util::child_env;
+use crate::util::child_guard::{
+    CaptureOptions, ChildGuard, Collected, Finished, StreamCapture, signal_from_status,
+};
 
 use super::{NodeExecutor, NodeRequest, NodeResponse, ShellNodeRequest};
 
 /// Default per-stream capture cap; `RunnerConfig::default()` reuses it so a
 /// `ShellExecutor` built without a config matches a configured run.
 pub const DEFAULT_MAX_NODE_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
-
-/// Allowlist of environment variable names propagated from the orno
-/// process into a shell node child. Everything else is stripped by
-/// `env_clear()` to prevent API keys and MCP bearer tokens from leaking.
-pub(crate) const SAFE_ENV_VARS: &[&str] =
-    &["PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL", "TERM"];
 
 /// [`NodeExecutor`] for shell calls: runs the command with a
 /// scrubbed environment and captures each output stream up to a cap.
@@ -58,7 +60,7 @@ pub struct ShellExecutor {
     private_capture: bool,
     /// Wraps requests that carry a `sandbox`. `None`, or a build without the
     /// `sandbox` feature, makes such a request fail instead of running unconfined.
-    bwrap: Option<Arc<Bwrap>>,
+    backend: Option<Arc<dyn SandboxBackend>>,
 }
 
 impl std::fmt::Debug for ShellExecutor {
@@ -79,7 +81,7 @@ impl Default for ShellExecutor {
             sink: Arc::new(crate::events::InMemorySink::new()),
             redactor: Arc::new(Redactor::default()),
             private_capture: false,
-            bwrap: None,
+            backend: None,
         }
     }
 }
@@ -95,14 +97,14 @@ impl ShellExecutor {
             sink,
             redactor,
             private_capture: false,
-            bwrap: None,
+            backend: None,
         }
     }
 
-    /// Let requests that carry a `sandbox` run through `bwrap`.
+    /// Let requests that carry a `sandbox` run through this backend.
     #[must_use]
-    pub fn with_sandbox(mut self, bwrap: Option<Arc<Bwrap>>) -> Self {
-        self.bwrap = bwrap;
+    pub fn with_sandbox(mut self, backend: Option<Arc<dyn SandboxBackend>>) -> Self {
+        self.backend = backend;
         self
     }
 
@@ -136,28 +138,38 @@ impl ShellExecutor {
         }
     }
 
-    /// The command wrapped in `bwrap`, starting in `cwd` or else the
-    /// process's working directory, which must be inside a mounted path.
-    fn sandboxed_command(
+    /// A sandboxed child starts in its declared cwd or the process's cwd.
+    async fn sandboxed_command(
         &self,
         id: &str,
-        spec: &SandboxSpec,
-        launch: Launch<'_>,
+        spec: SandboxSpec,
+        launch: Launch,
     ) -> Result<Command, NodeError> {
         let fail = |source: SandboxError| NodeError::Execution {
             id: id.to_string(),
             source: Box::new(source),
         };
-        let bwrap = self.bwrap.as_ref().ok_or_else(|| fail(missing_bwrap()))?;
-        let Launch { command, args, cwd } = launch;
-        let cwd = match cwd {
-            Some(dir) => dir.to_path_buf(),
-            None => std::env::current_dir().map_err(|e| NodeError::Execution {
-                id: id.to_string(),
-                source: Box::new(e),
-            })?,
-        };
-        bwrap.wrap(spec, &cwd, command, args).map_err(fail)
+        let backend = require_prepared(self.backend.as_ref()).map_err(fail)?;
+        tokio::task::spawn_blocking(move || {
+            let cwd = match launch.cwd {
+                Some(dir) => dir,
+                None => {
+                    probe_fs!(Probe::ShellCwdFallback, in Some(&spec), std::env::current_dir())?
+                },
+            };
+            backend
+                .wrap(&spec, &cwd, &launch.command, &launch.args)
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+        })
+        .await
+        .map_err(|source| NodeError::Execution {
+            id: id.to_string(),
+            source: Box::new(source),
+        })?
+        .map_err(|source| NodeError::Execution {
+            id: id.to_string(),
+            source,
+        })
     }
 
     /// Warn and emit one `NodeOutputTruncated` for an overflowed pipe.
@@ -184,11 +196,10 @@ impl ShellExecutor {
 }
 
 /// What a sandboxed child runs, and where it starts.
-#[derive(Clone, Copy)]
-struct Launch<'a> {
-    command: &'a str,
-    args: &'a [String],
-    cwd: Option<&'a Path>,
+struct Launch {
+    command: String,
+    args: Vec<String>,
+    cwd: Option<std::path::PathBuf>,
 }
 
 #[async_trait]
@@ -230,16 +241,10 @@ impl NodeExecutor for ShellExecutor {
             id: id.to_string(),
             source: Box::new(e),
         };
-        let mut cmd = if let Some(spec) = &sandbox {
-            self.sandboxed_command(
-                id,
-                spec,
-                Launch {
-                    command: &command,
-                    args: &args,
-                    cwd: cwd.as_deref(),
-                },
-            )?
+        let sandboxed = sandbox.is_some();
+        let mut cmd = if let Some(spec) = sandbox {
+            self.sandboxed_command(id, spec, Launch { command, args, cwd })
+                .await?
         } else {
             let mut plain = Command::new(&command);
             plain.args(&args);
@@ -249,20 +254,7 @@ impl NodeExecutor for ShellExecutor {
             plain
         };
 
-        // Defense against secret leakage: a child inheriting the orno
-        // process's full environment can see API keys, MCP bearer
-        // tokens, and any other credential the runner pulled in. Clear
-        // it, restore a small allowlist of variables a generic shell
-        // node legitimately needs (PATH for binaries, HOME / USER for
-        // tools that read them, locale and TERM for output), then
-        // apply per-node overrides on top so a node can shadow any of
-        // those values without being exposed to the rest.
-        cmd.env_clear();
-        for name in SAFE_ENV_VARS {
-            if let Ok(val) = std::env::var(name) {
-                cmd.env(name, val);
-            }
-        }
+        child_env::scrub(&mut cmd, sandboxed);
         for (k, v) in &env {
             cmd.env(k, v);
         }
@@ -355,23 +347,6 @@ impl NodeExecutor for ShellExecutor {
             }),
         })
     }
-}
-
-/// Extract the terminating signal number from a child process exit
-/// status. Returns `None` on non-Unix targets and on Unix when the
-/// child exited normally (with a code, not a signal). Mirrors the
-/// `signal: Option<i32>` field on
-/// [`crate::events::NodeFailure::NodePayloadFailure`] so the JSON
-/// `"signal"` key and the wire envelope agree.
-#[cfg(unix)]
-fn signal_from_status(status: std::process::ExitStatus) -> Option<i32> {
-    use std::os::unix::process::ExitStatusExt as _;
-    status.signal()
-}
-
-#[cfg(not(unix))]
-fn signal_from_status(_status: std::process::ExitStatus) -> Option<i32> {
-    None
 }
 
 #[cfg(test)]
@@ -946,7 +921,9 @@ mod tests {
     async fn without_the_feature_a_sandboxed_command_is_refused(#[case] has_bwrap: bool) {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("ran");
-        let bwrap = has_bwrap.then(|| Arc::new(Bwrap::for_test(Path::new("/nonexistent/bwrap"))));
+        let bwrap: Option<Arc<dyn SandboxBackend>> = has_bwrap.then(|| {
+            Arc::new(Bwrap::for_test(Path::new("/nonexistent/bwrap"))) as Arc<dyn SandboxBackend>
+        });
         let exec = ShellExecutor::default().with_sandbox(bwrap);
         let req = NodeRequest::Shell(ShellNodeRequest {
             command: "touch".into(),
