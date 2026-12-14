@@ -150,6 +150,7 @@ describe("parseSha256Sidecar", () => {
     assert.throws(() => parseSha256Sidecar("", "a.zip"), /malformed/);
     assert.throws(() => parseSha256Sidecar(`${"0".repeat(63)}  a.zip`, "a.zip"), /malformed/);
     assert.throws(() => parseSha256Sidecar(`${"0".repeat(64)}  a.zip\nextra`, "a.zip"), /malformed/);
+    assert.throws(() => parseSha256Sidecar(`${"0".repeat(64)}a.zip`, "a.zip"), /malformed/);
   });
 });
 

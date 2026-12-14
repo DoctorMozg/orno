@@ -26,6 +26,7 @@ export const releaseTargets = [
 
 const MAX_ARCHIVE_BYTES = 256 * 1024 * 1024;
 const VERSION_TIMEOUT_MS = 10_000;
+const SUBPROCESS_TIMEOUT_MS = 120_000;
 const DEFAULT_REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 // Platform packages are installed through the SDK's optionalDependencies, so
@@ -72,7 +73,7 @@ export function verifyRepoManifests(version, repoRoot) {
 }
 
 export function parseSha256Sidecar(content, archiveName) {
-  const match = content.trim().match(/^([0-9a-fA-F]{64}) [ *]?(\S+)$/);
+  const match = content.trim().match(/^([0-9a-fA-F]{64}) [ *](\S+)$/);
   if (!match) {
     throw new Error(`malformed SHA-256 sidecar for ${archiveName}`);
   }
@@ -104,7 +105,7 @@ function extractMember(archive, member, destination, windows) {
   try {
     const command = windows ? "unzip" : "tar";
     const args = [windows ? "-p" : "-xOzf", archive, member];
-    execFileSync(command, args, { stdio: ["ignore", fd, "inherit"] });
+    execFileSync(command, args, { stdio: ["ignore", fd, "inherit"], timeout: SUBPROCESS_TIMEOUT_MS });
   } finally {
     closeSync(fd);
   }
@@ -169,6 +170,7 @@ export function packageBinaries({ tag, releaseDir, outputDir, repoRoot = DEFAULT
       writeFileSync(join(stage, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
       execFileSync("npm", ["pack", stage, "--ignore-scripts", "--pack-destination", output], {
         stdio: "inherit",
+        timeout: SUBPROCESS_TIMEOUT_MS,
       });
     }
   } finally {
