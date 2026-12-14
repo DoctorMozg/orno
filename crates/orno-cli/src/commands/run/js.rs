@@ -482,9 +482,10 @@ async fn run_prepared(
         },
     };
 
+    // File runs have already published RunFinished. The SDK still owes its final frame.
     tokio::select! {
         biased;
-        sig = signals.recv() => return Err(Interrupted(sig).into()),
+        sig = signals.recv(), if streaming_sink.is_none() => return Err(Interrupted(sig).into()),
         () = drain_mcp_servers(&sink, &run_id, &mcp_clients) => {},
     }
     if let Some(recorder) = &recorder {

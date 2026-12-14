@@ -120,8 +120,8 @@ impl ScriptRunner {
         self.run_with(inputs, |params| vm.run(params)).await
     }
 
-    /// Run a VM whose console policy is already admitted.
-    /// An interrupted run has published its start. The caller publishes its terminal event.
+    /// Run an admitted VM, committing its outcome when `RunFinished` publication starts.
+    /// On `Err`, `RunStarted` is already recorded and the caller publishes the terminal event.
     #[instrument(skip_all, fields(pipeline.run_id = %inputs.run_id))]
     pub async fn run_admitted_with_interrupt<T>(
         &self,
@@ -137,7 +137,7 @@ impl ScriptRunner {
             interrupted = interrupt => return Err(interrupted),
             result = self.drive_started(&mut driver, &inputs, |params| vm.run(params)) => result,
         };
-        // Once the terminal write starts, the interrupt path no longer owns the stream.
+        // A sink can queue an irreversible write before its record future completes.
         self.record_run_finished(&inputs.run_id, &outcome, usage)
             .await;
         Ok(outcome)
