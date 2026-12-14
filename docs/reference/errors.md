@@ -184,7 +184,7 @@ Serialized as snake_case. A recording stores it, so a replayed recoverable failu
 | Kind            | Raised by                                                                                       |
 | --------------- | ----------------------------------------------------------------------------------------------- |
 | `not_found`     | A path the model named does not exist (`Read`, `Edit`).                                         |
-| `invalid_data`  | A file exists but its content cannot be used as asked.                                          |
+| `invalid_data`  | A path exists but cannot be used as asked.                                          |
 | `timeout`       | `Bash` hit its `timeout_secs` (the message includes partial output), `WebFetch` timed out, or an MCP call ran past its limit (`McpError::CallTimedOut`). |
 | `no_match`      | `Edit`'s `old_string` matched zero or several places.                                           |
 | `tool_reported` | An MCP tool returned `isError: true`.                                                           |
