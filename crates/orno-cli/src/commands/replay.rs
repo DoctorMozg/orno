@@ -15,10 +15,11 @@ use anyhow::{Context, Result, bail, ensure};
 use orno_core::events::{Redactor, StreamingSink};
 use orno_core::execution::{
     OnMiss, ReplayTape, RunnerConfig, ScriptRunInputs, ScriptRunner, ScriptTape, TapeHeader,
-    TapePhase, digest_of,
+    TapePhase,
 };
 use orno_core::node::NodeRegistry;
 use orno_core::pipeline::PipelineSpec;
+use orno_core::script::ScriptEntry;
 use serde_json::Value;
 
 use super::progress::with_progress;
@@ -33,12 +34,13 @@ struct Prepared {
     spec: PipelineSpec,
 }
 
-fn prepare(recording: &Path, script: Option<&Path>) -> Result<Prepared> {
+async fn prepare(recording: &Path, script: Option<&Path>) -> Result<Prepared> {
     let tape = ReplayTape::load(recording, OnMiss::Fail)
         .with_context(|| format!("loading recording `{}`", recording.display()))?;
     let header = tape.header();
     let path = script.map_or_else(|| header.script.resolve(recording), Path::to_path_buf);
-    let found = digest_of(&path)?;
+    let entry = ScriptEntry::read_async(&path).await?;
+    let found = entry.blake3();
     if found != header.script.blake3 {
         bail!(
             "`{}` changed since it was recorded (recorded {}, found {}); \
@@ -48,7 +50,7 @@ fn prepare(recording: &Path, script: Option<&Path>) -> Result<Prepared> {
             found,
         );
     }
-    let loaded = tokio::task::block_in_place(|| load_script_recorded(&path, &header.env))?;
+    let loaded = load_script_recorded(entry, &header.env).await?;
     ensure!(
         header.policy_digest == TapeHeader::policy_digest(&loaded.spec),
         "recording middleware policy does not match the pipeline"
@@ -76,10 +78,10 @@ pub async fn run(recording: &Path, script: Option<&Path>, progress: bool) -> Res
         loaded,
         plan_value,
         spec,
-    } = prepare(recording, script)?;
+    } = prepare(recording, script).await?;
     let header = tape.header().clone();
     let redactor = Arc::new(Redactor::new(&loaded.spec.literal_credentials()));
-    loaded.vm.admit_console(&loaded.spec, &redactor);
+    loaded.vm.admit_console_async(&loaded.spec, &redactor).await;
 
     let streaming_sink = Arc::new(StreamingSink::stdout());
     let sink = with_progress(streaming_sink.clone(), progress);

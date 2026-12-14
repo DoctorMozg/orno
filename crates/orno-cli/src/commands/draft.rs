@@ -103,7 +103,7 @@ async fn generate(
             "discarded draft containing a provider credential"
         );
         fs::write(staged, source).context("writing staged draft")?;
-        match load_draft_spec(staged) {
+        match load_draft_spec(staged).await {
             Ok(spec) => return Ok((round, spec)),
             Err(err) if round == MAX_ATTEMPTS => {
                 return Err(err).context(format!(

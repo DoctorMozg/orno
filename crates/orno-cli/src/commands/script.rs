@@ -11,7 +11,7 @@ use orno_core::events::Redactor;
 use orno_core::execution::masked_secrets;
 use orno_core::middleware::privacy::{self, Boundary, Disposition, Payload};
 use orno_core::pipeline::PipelineSpec;
-use orno_core::script::{ScriptLimits, ScriptVm};
+use orno_core::script::{ScriptEntry, ScriptLimits, ScriptVm};
 
 use super::run::RunFlags;
 use super::run::secrets::{redaction_values, resolve_declared};
@@ -20,6 +20,7 @@ use super::run::secrets::{redaction_values, resolve_declared};
 /// its `plan()` returned, and the values of its declared names.
 pub struct LoadedScript {
     pub vm: ScriptVm,
+    pub entry_blake3: String,
     /// Still carries `$secret` handles; see `PipelineSpec::resolve_secrets`.
     pub spec: PipelineSpec,
     /// Exactly the names in `export const env`.
@@ -63,19 +64,19 @@ impl LoadedScript {
 ///
 /// `flags` supplies the values of the names the script declares in
 /// `export const env`: the process environment, then `--env-file`, then `-e`.
-pub fn load_script(path: &Path, flags: &RunFlags) -> Result<LoadedScript> {
-    let loaded = load_script_deferred(path, flags)?;
+pub async fn load_script(path: &Path, flags: &RunFlags) -> Result<LoadedScript> {
+    let loaded = load_script_deferred(path, flags).await?;
     let redactor = Arc::new(Redactor::new(&redaction_values(
         &loaded.spec,
         &loaded.secrets,
     )));
-    loaded.vm.admit_console(&loaded.spec, &redactor);
+    loaded.vm.admit_console_async(&loaded.spec, &redactor).await;
     Ok(loaded)
 }
 
 /// Keep load and plan diagnostics pending while run admission is in progress.
-pub fn load_script_deferred(path: &Path, flags: &RunFlags) -> Result<LoadedScript> {
-    let vm = load_vm(path)?;
+pub async fn load_script_deferred(path: &Path, flags: &RunFlags) -> Result<LoadedScript> {
+    let vm = load_vm(path).await?;
     let declared = vm.declared();
 
     let resolved = resolve_declared(&declared.env, &declared.secrets, flags)?;
@@ -93,24 +94,31 @@ pub fn load_script_deferred(path: &Path, flags: &RunFlags) -> Result<LoadedScrip
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
 
-    plan_loaded(vm, env, resolved.secrets)
+    plan_loaded(vm, env, resolved.secrets).await
 }
 
 /// Validate a model-generated draft without binding any process inputs.
-pub(super) fn load_draft_spec(path: &Path) -> Result<PipelineSpec> {
-    let vm = load_vm(path)?;
+pub(super) async fn load_draft_spec(path: &Path) -> Result<PipelineSpec> {
+    let vm = load_vm(path).await?;
     let declared = vm.declared();
     ensure!(
         declared.env.is_empty() && declared.secrets.is_empty(),
         "add environment and secret declarations after reviewing the draft"
     );
-    Ok(plan_loaded(vm, BTreeMap::new(), BTreeMap::new())?.spec)
+    Ok(plan_loaded(vm, BTreeMap::new(), BTreeMap::new())
+        .await?
+        .spec)
 }
 
 /// `load_script` for a replay: `env` comes from the recording and every
 /// secret is a mask, since a replay never reads the process environment.
-pub fn load_script_recorded(path: &Path, env: &BTreeMap<String, String>) -> Result<LoadedScript> {
-    let vm = load_vm(path)?;
+pub(crate) async fn load_script_recorded(
+    entry: ScriptEntry,
+    env: &BTreeMap<String, String>,
+) -> Result<LoadedScript> {
+    let vm = ScriptVm::load_entry_async(entry, &ScriptLimits::default())
+        .await
+        .map_err(|error| startup_failure("module load", &error))?;
     let declared = vm.declared();
     let env = declared
         .env
@@ -123,11 +131,12 @@ pub fn load_script_recorded(path: &Path, env: &BTreeMap<String, String>) -> Resu
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     let secrets = masked_secrets(&declared.secrets);
-    plan_loaded(vm, env, secrets)
+    plan_loaded(vm, env, secrets).await
 }
 
-fn load_vm(path: &Path) -> Result<ScriptVm> {
-    ScriptVm::load(path, &ScriptLimits::default())
+async fn load_vm(path: &Path) -> Result<ScriptVm> {
+    ScriptVm::load_async(path, &ScriptLimits::default())
+        .await
         .map_err(|error| startup_failure("module load", &error))
 }
 
@@ -151,14 +160,15 @@ fn startup_failure(phase: &str, error: &ScriptError) -> anyhow::Error {
     anyhow!("pipeline {phase} failed ({category})")
 }
 
-fn plan_loaded(
+async fn plan_loaded(
     vm: ScriptVm,
     env: BTreeMap<String, String>,
     secrets: BTreeMap<String, String>,
 ) -> Result<LoadedScript> {
     let declared = vm.declared().clone();
     let value = vm
-        .plan(env.clone())
+        .plan_async(env.clone())
+        .await
         .map_err(|error| startup_failure("plan()", &error))?;
     // An invalid plan cannot establish which details may be printed.
     let spec = PipelineSpec::from_plan_value(value, &declared.secrets).map_err(|_| {
@@ -172,6 +182,7 @@ fn plan_loaded(
         );
     }
     Ok(LoadedScript {
+        entry_blake3: vm.entry_blake3().to_owned(),
         vm,
         spec,
         env,
@@ -180,6 +191,6 @@ fn plan_loaded(
 }
 
 /// `load_script` for callers that only want the spec.
-pub fn load_spec(path: &Path, flags: &RunFlags) -> Result<PipelineSpec> {
-    Ok(load_script(path, flags)?.spec)
+pub async fn load_spec(path: &Path, flags: &RunFlags) -> Result<PipelineSpec> {
+    Ok(load_script(path, flags).await?.spec)
 }
