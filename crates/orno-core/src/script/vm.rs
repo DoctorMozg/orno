@@ -17,7 +17,7 @@ use serde_json::Value as Json;
 use crate::error::ScriptError;
 use crate::pipeline::spec::is_secret_name;
 
-use super::host::{HostState, ScriptConsole, build_orno_host, build_prelude_host};
+use super::host::{ConsolePolicy, HostState, ScriptConsole, build_orno_host, build_prelude_host};
 use super::jail::PipelineDir;
 use super::modules::{
     JailLoader, JailResolver, MakeRejectionSlot, ORNO_SOURCE, ORNO_SPECIFIER, Rejection,
@@ -25,7 +25,7 @@ use super::modules::{
 };
 use super::run::{RunParams, RunRequest, Thrown};
 use super::watchdog::Watchdog;
-use super::{Declared, Request, Response, ScriptLimits};
+use super::{Declared, Request, Response, ScriptLimits, trace_admission};
 
 /// The native stack of the VM thread. The engine is capped at 1 MiB, but
 /// native callbacks and the regexp engine need room beyond that.
@@ -42,6 +42,7 @@ const PRELUDE: &str = include_str!("prelude.js");
 pub(crate) struct Boot {
     pub(crate) jail: PipelineDir,
     pub(crate) main: PathBuf,
+    pub(crate) file: PathBuf,
     pub(crate) source: String,
     pub(crate) limits: ScriptLimits,
     pub(crate) cancel: Arc<AtomicBool>,
@@ -695,6 +696,24 @@ impl ServeState {
         (observed.result, observed.clean)
     }
 
+    fn admit_console(&self, policy: Box<ConsolePolicy>, subscriber: &tracing::Dispatch) {
+        if self.realm.is_none() || self.rebuild_failure.is_some() {
+            return;
+        }
+        let hide_path = policy.metadata_only || policy.middleware.pii.is_some();
+        let redactor = Arc::clone(&policy.redactor);
+        if self.console.borrow_mut().admit(policy, subscriber) {
+            tracing::dispatcher::with_default(subscriber, || {
+                trace_admission(
+                    &self.boot.file,
+                    &self.initial_declared,
+                    hide_path,
+                    &redactor,
+                );
+            });
+        }
+    }
+
     fn handle_request(&mut self, inbox: &Receiver<Request>, request: Request) -> bool {
         match request {
             Request::Plan { env, reply } => {
@@ -711,10 +730,8 @@ impl ServeState {
                 subscriber,
                 reply,
             } => {
-                let admitted = self.realm.is_some()
-                    && self.rebuild_failure.is_none()
-                    && self.console.borrow_mut().admit(policy, &subscriber);
-                if reply.send(admitted).is_err() {
+                self.admit_console(policy, &subscriber);
+                if reply.send(()).is_err() {
                     tracing::debug!("console admission caller stopped waiting");
                 }
             },
@@ -1511,7 +1528,7 @@ fn handle_run_request(
             None
         },
         Request::AdmitConsole { reply, .. } => {
-            if reply.send(false).is_err() {
+            if reply.send(()).is_err() {
                 tracing::debug!("console admission caller stopped waiting");
             }
             None

@@ -39,7 +39,10 @@ use super::{
     ExcerptPolicy, McpLaunch, RunFlags, drain_mcp_servers, referenced_servers, runner_config,
     secrets, spawn_mcp_servers,
 };
-use crate::commands::{ShutdownSignals, progress::with_progress, script::load_script_deferred};
+use crate::commands::{
+    Interrupted, ShutdownSignals, emit_interrupted, progress::with_progress,
+    script::load_script_deferred,
+};
 
 /// The SDK and file runner both fail when their output stream loses frames.
 pub(super) const STREAM_WRITE_FAILED: &str =
@@ -66,8 +69,16 @@ pub(crate) fn refuse_callback_tools(spec: &PipelineSpec) -> Result<()> {
 }
 
 pub async fn run_script(path: &Path, flags: RunFlags) -> Result<()> {
-    let signals = ShutdownSignals::install();
-    let loaded = load_script_deferred(path, &flags).await?;
+    let mut signals = ShutdownSignals::install();
+    let loaded = tokio::select! {
+        biased;
+        sig = signals.recv() => {
+            let sink = with_progress(Arc::new(StreamingSink::stdout()), flags.progress);
+            emit_interrupted(&sink, &new_run_id(), false, Vec::new()).await;
+            return Err(Interrupted(sig).into());
+        }
+        result = load_script_deferred(path, &flags) => result?,
+    };
     refuse_callback_tools(&loaded.spec)?;
     let spec = loaded
         .spec
@@ -114,7 +125,7 @@ async fn run_sdk_session(out: SdkOut) -> Result<()> {
     let (callbacks, callback_calls) = CallbackHub::new();
     let (mut session, request) = tokio::select! {
         biased;
-        sig = signals.recv() => return Err(crate::commands::Interrupted(sig).into()),
+        sig = signals.recv() => return Err(Interrupted(sig).into()),
         result = sdk::Session::open(out, Arc::clone(&callbacks), callback_calls) => result?,
     };
     ensure!(
@@ -268,9 +279,6 @@ async fn run_prepared(
     } else {
         None
     };
-    if let Some(vm) = vm {
-        vm.admit_console_async(&plan, &redactor).await;
-    }
     let sink: Arc<dyn EventSink> = match &recorder {
         Some(recorder) => recorder.clone(),
         None => event_sink,
@@ -282,6 +290,17 @@ async fn run_prepared(
     } else {
         sink
     };
+    if let Some(vm) = vm {
+        tokio::select! {
+            biased;
+            sig = signals.recv() => {
+                emit_interrupted(&sink, &run_id, false, Vec::new()).await;
+                vm.cancel();
+                return Err(Interrupted(sig).into());
+            }
+            () = vm.admit_console_async(&plan, &redactor) => {},
+        }
+    }
 
     let git = git_setup.map(|(repo, spec)| GitRun {
         worktrees: Arc::new(WorktreeExecutor::new(repo, sink.clone())),
@@ -335,8 +354,8 @@ async fn run_prepared(
         biased;
         sig = signals.recv() => {
             let kept = kept_worktrees(git.as_ref(), &run_id).await;
-            crate::commands::emit_interrupted(&sink, &run_id, false, kept).await;
-            return Err(crate::commands::Interrupted(sig).into());
+            emit_interrupted(&sink, &run_id, false, kept).await;
+            return Err(Interrupted(sig).into());
         }
         () = disconnected => bail!("SDK client disconnected before the callback started"),
         res = spawn => res?,
@@ -392,12 +411,11 @@ async fn run_prepared(
         },
         started_at,
     };
-    // A signal that wins before the first poll leaves the runner without a
-    // `RunStarted`, which the interrupt path then owes.
+    // SDK callbacks mark the start after its writer receipt.
     let runner_started = Cell::new(false);
-    let on_signal = async |signals: &mut ShutdownSignals, sig| {
+    let on_signal = async |signals: &mut ShutdownSignals, sig, started| {
         let kept = kept_worktrees(git.as_ref(), &run_id).await;
-        crate::commands::emit_interrupted(&sink, &run_id, runner_started.get(), kept).await;
+        emit_interrupted(&sink, &run_id, started, kept).await;
         if let Some(vm) = vm {
             vm.cancel();
         }
@@ -408,25 +426,22 @@ async fn run_prepared(
                 "second signal; skipping graceful shutdown"
             ),
         }
-        Err(crate::commands::Interrupted(sig).into())
+        Err(Interrupted(sig).into())
     };
     let outcome = match runtime {
         Runtime::File { vm, .. } => {
-            let run = async {
-                runner_started.set(true);
-                runner.run(vm, inputs).await
-            };
-            tokio::pin!(run);
-            tokio::select! {
-                biased;
-                sig = signals.recv() => return on_signal(&mut signals, sig).await,
-                outcome = &mut run => outcome,
+            match runner
+                .run_admitted_with_interrupt(vm, inputs, signals.recv())
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(sig) => return on_signal(&mut signals, sig, true).await,
             }
         },
         Runtime::Sdk(session) => {
             tokio::select! {
                 biased;
-                sig = signals.recv() => return on_signal(&mut signals, sig).await,
+                sig = signals.recv() => return on_signal(&mut signals, sig, false).await,
                 () = std::future::ready(()) => {},
             }
             let mut bridge = JoinSet::new();
@@ -455,11 +470,11 @@ async fn run_prepared(
             .await;
             let mut outcome = match result {
                 Ok(outcome) => outcome,
-                Err(sig) => return on_signal(&mut signals, sig).await,
+                Err(sig) => return on_signal(&mut signals, sig, runner_started.get()).await,
             };
             tokio::select! {
                 biased;
-                sig = signals.recv() => return on_signal(&mut signals, sig).await,
+                sig = signals.recv() => return on_signal(&mut signals, sig, runner_started.get()).await,
                 () = bridge.shutdown() => {},
             }
             outcome.failed_nodes = sdk_sink.failed_nodes();
@@ -469,7 +484,7 @@ async fn run_prepared(
 
     tokio::select! {
         biased;
-        sig = signals.recv() => return Err(crate::commands::Interrupted(sig).into()),
+        sig = signals.recv() => return Err(Interrupted(sig).into()),
         () = drain_mcp_servers(&sink, &run_id, &mcp_clients) => {},
     }
     if let Some(recorder) = &recorder {

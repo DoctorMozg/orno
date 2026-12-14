@@ -5,13 +5,14 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use orno_core::error::ScriptError;
 use orno_core::events::Redactor;
 use orno_core::execution::masked_secrets;
 use orno_core::middleware::privacy::{self, Boundary, Disposition, Payload};
 use orno_core::pipeline::PipelineSpec;
 use orno_core::script::{ScriptEntry, ScriptLimits, ScriptVm};
+use tokio::sync::oneshot;
 
 use super::run::RunFlags;
 use super::run::secrets::{redaction_values, resolve_declared};
@@ -79,7 +80,28 @@ pub async fn load_script_deferred(path: &Path, flags: &RunFlags) -> Result<Loade
     let vm = load_vm(path).await?;
     let declared = vm.declared();
 
-    let resolved = resolve_declared(&declared.env, &declared.secrets, flags)?;
+    let names = declared.clone();
+    let bindings = RunFlags {
+        inline_env: flags.inline_env.clone(),
+        env_files: flags.env_files.clone(),
+        secrets_files: flags.secrets_files.clone(),
+        ..RunFlags::default()
+    };
+    let subscriber = tracing::dispatcher::get_default(Clone::clone);
+    let (reply, answer) = oneshot::channel();
+    // A FIFO may block indefinitely, and Tokio waits for its blocking pool on shutdown.
+    drop(
+        std::thread::Builder::new()
+            .name("orno-bindings".into())
+            .spawn(move || {
+                let resolved = tracing::dispatcher::with_default(&subscriber, || {
+                    resolve_declared(&names.env, &names.secrets, &bindings)
+                });
+                drop(reply.send(resolved));
+            })
+            .context("starting the script binding reader")?,
+    );
+    let resolved = answer.await.context("script binding reader stopped")??;
     let env = declared
         .env
         .iter()

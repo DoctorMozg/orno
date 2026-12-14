@@ -225,7 +225,7 @@ pub(crate) enum Request {
     AdmitConsole {
         policy: Box<ConsolePolicy>,
         subscriber: tracing::Dispatch,
-        reply: Response<bool>,
+        reply: Response<()>,
     },
     Run(Box<RunRequest>),
     /// An answer to a host call of the running `run()`.
@@ -252,7 +252,6 @@ pub struct ScriptVm {
     cancel: Arc<AtomicBool>,
     next_epoch: AtomicU64,
     declared: Declared,
-    file: PathBuf,
     entry_blake3: String,
 }
 
@@ -312,6 +311,7 @@ impl ScriptVm {
         let boot = vm::Boot {
             jail: entry.jail,
             main: entry.main,
+            file: entry.file,
             source: entry.source,
             limits: limits.clone(),
             cancel: Arc::clone(&cancel),
@@ -328,7 +328,6 @@ impl ScriptVm {
             cancel,
             next_epoch: AtomicU64::new(0),
             declared: Declared::default(),
-            file: entry.file,
             entry_blake3: entry.blake3,
         })
     }
@@ -345,11 +344,8 @@ impl ScriptVm {
     /// If the deferred buffer fills, admission reports the number of later records omitted.
     pub fn admit_console(&self, spec: &PipelineSpec, redactor: &Arc<Redactor>) {
         let (reply, answer) = mpsc::channel();
-        if let Some(hide_path) =
-            self.request_console_admission(spec, redactor, Response::Sync(reply))
-            && answer.recv().unwrap_or(false)
-        {
-            self.trace_admission(hide_path, redactor);
+        if self.request_console_admission(spec, redactor, Response::Sync(reply)) {
+            let _ = answer.recv();
         }
     }
 
@@ -357,11 +353,8 @@ impl ScriptVm {
     #[tracing::instrument(skip_all)]
     pub async fn admit_console_async(&self, spec: &PipelineSpec, redactor: &Arc<Redactor>) {
         let (reply, answer) = oneshot::channel();
-        if let Some(hide_path) =
-            self.request_console_admission(spec, redactor, Response::Async(reply))
-            && answer.await.unwrap_or(false)
-        {
-            self.trace_admission(hide_path, redactor);
+        if self.request_console_admission(spec, redactor, Response::Async(reply)) {
+            let _ = answer.await;
         }
     }
 
@@ -369,9 +362,11 @@ impl ScriptVm {
         &self,
         spec: &PipelineSpec,
         redactor: &Arc<Redactor>,
-        reply: Response<bool>,
-    ) -> Option<bool> {
-        let requests = self.requests.as_ref()?;
+        reply: Response<()>,
+    ) -> bool {
+        let Some(requests) = &self.requests else {
+            return false;
+        };
         let middleware = spec.middleware.resolve(None);
         let metadata_only = middleware.pii.is_none()
             && spec.agents.values().any(|agent| {
@@ -380,7 +375,6 @@ impl ScriptVm {
                     .pii
                     .is_some()
             });
-        let hide_path = metadata_only || middleware.pii.is_some();
         let policy = ConsolePolicy {
             middleware,
             redactor: Arc::clone(redactor),
@@ -391,19 +385,7 @@ impl ScriptVm {
             subscriber: tracing::dispatcher::get_default(Clone::clone),
             reply,
         };
-        requests.send(request).ok()?;
-        Some(hide_path)
-    }
-
-    fn trace_admission(&self, hide_path: bool, redactor: &Redactor) {
-        let env = self.declared.env.len();
-        let secrets = self.declared.secrets.len();
-        if hide_path {
-            tracing::debug!(env, secrets, "pipeline module loaded");
-        } else {
-            let file = self.file.to_string_lossy();
-            tracing::debug!(file = %redactor.redact(&file), env, secrets, "pipeline module loaded");
-        }
+        requests.send(request).is_ok()
     }
 
     /// Declared `env` / `secrets` exports and whether the module exports `run`.
@@ -514,6 +496,17 @@ impl Drop for ScriptVm {
 fn join(thread: JoinHandle<()>) {
     if thread.join().is_err() {
         tracing::error!("the JS VM thread panicked");
+    }
+}
+
+fn trace_admission(file: &Path, declared: &Declared, hide_path: bool, redactor: &Redactor) {
+    let env = declared.env.len();
+    let secrets = declared.secrets.len();
+    if hide_path {
+        tracing::debug!(env, secrets, "pipeline module loaded");
+    } else {
+        let file = file.to_string_lossy();
+        tracing::debug!(file = %redactor.redact(&file), env, secrets, "pipeline module loaded");
     }
 }
 
