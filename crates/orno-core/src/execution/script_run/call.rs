@@ -510,7 +510,7 @@ impl CallEnv {
     /// checked against the worktrees this run created.
     async fn merge_request(&self, call: &HostCall) -> Result<MergeNodeRequest, NodeFailure> {
         let verify = match call.payload["verify"].as_str() {
-            Some(name) => Some(self.shell_request(name, &Value::Null, None)?.0),
+            Some(name) => Some(self.shell_request(name, &Value::Null, None).await?.0),
             None => None,
         };
         let mut branches = Vec::new();
@@ -593,11 +593,10 @@ impl CallEnv {
                 },
             };
         request.controls = call.controls.clone();
-        match self.workspace_of(call).await {
-            Ok(Some(dir)) => request.bind_workspace(&dir),
-            Ok(None) => {},
+        let request = match self.bind_agent_workspace(call, request).await {
+            Ok(request) => request,
             Err(failure) => return CallOutput::rejected(failure),
-        }
+        };
         let request = NodeRequest::Agent(Box::new(request));
 
         let result = self
@@ -628,6 +627,24 @@ impl CallEnv {
             Err(err) => return Self::reject_agent_error(err).await,
         };
         CallOutput::rejected(failure)
+    }
+
+    async fn bind_agent_workspace(
+        &self,
+        call: &HostCall,
+        mut request: AgentNodeRequest,
+    ) -> Result<AgentNodeRequest, NodeFailure> {
+        let Some(dir) = self.workspace_of(call).await? else {
+            return Ok(request);
+        };
+        tokio::task::spawn_blocking(move || {
+            request.bind_workspace(&dir);
+            request
+        })
+        .await
+        .map_err(|error| NodeFailure::ExecutorError {
+            error: format!("agent workspace binding failed: {error}"),
+        })
     }
 
     /// Admit active, structured input before a tape hit can settle the call.
@@ -738,7 +755,7 @@ impl CallEnv {
 
     /// The shell request for declared command `name` called with `payload`,
     /// and the limit it runs under.
-    fn shell_request(
+    async fn shell_request(
         &self,
         name: &str,
         payload: &Value,
@@ -768,12 +785,21 @@ impl CallEnv {
             }
         }
         let limit = timeout_of(payload).or(spec.timeout_secs.map(Duration::from_secs));
-        let mut sandbox = spec.sandbox.clone();
-        if let (Some(sandbox), Some(dir)) = (sandbox.as_mut(), &cwd) {
-            // An unbound command works in orno's directory; its mounts there move.
-            let here = std::env::current_dir().ok();
-            crate::node::move_sandbox_into(sandbox, here.as_deref(), dir);
-        }
+        let sandbox = match (&spec.sandbox, &cwd) {
+            (Some(sandbox), Some(dir)) => {
+                let (mut sandbox, dir) = (sandbox.clone(), dir.clone());
+                let rebased = tokio::task::spawn_blocking(move || {
+                    crate::node::move_sandbox_from_current_dir(&mut sandbox, &dir);
+                    sandbox
+                })
+                .await
+                .map_err(|error| NodeFailure::ExecutorError {
+                    error: format!("command workspace binding failed: {error}"),
+                })?;
+                Some(rebased)
+            },
+            (sandbox, _) => sandbox.clone(),
+        };
         let request = ShellNodeRequest {
             sandbox,
             cwd,
@@ -831,7 +857,7 @@ impl CallEnv {
             Ok(dir) => dir,
             Err(failure) => return CallOutput::rejected(failure),
         };
-        let (request, limit) = match self.shell_request(&call.name, &call.payload, cwd) {
+        let (request, limit) = match self.shell_request(&call.name, &call.payload, cwd).await {
             Ok((request, limit)) => (NodeRequest::Shell(request), limit),
             Err(failure) => return CallOutput::rejected(failure),
         };

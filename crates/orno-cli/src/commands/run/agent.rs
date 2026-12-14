@@ -16,7 +16,7 @@ use orno_core::node::agent::AgentExecutor;
 use orno_core::node::shell::ShellExecutor;
 use orno_core::node::{NodeExecutor, NodeRegistry};
 use orno_core::pipeline::{CallbackToolSpec, CommandSpec, PipelineSpec};
-use orno_core::sandbox::{self, Bwrap};
+use orno_core::sandbox::{self, Bwrap, SandboxBackend};
 use orno_core::tool::{
     CallbackHub, SubagentHandler, ToolHandler, builtin_handlers, callback_tool_handlers,
     command_tool_handlers,
@@ -28,7 +28,7 @@ pub(super) struct ToolAssembly<'a> {
     /// The run's `--stderr-tail-bytes`: caps `SetState` excerpts and `cmd.*` failure tails.
     pub body_excerpt_max_bytes: usize,
     pub mcp_tools: Vec<Arc<dyn ToolHandler>>,
-    pub bwrap: Option<Arc<Bwrap>>,
+    pub sandbox_backend: Option<Arc<dyn SandboxBackend>>,
     pub commands: &'a BTreeMap<String, CommandSpec>,
     /// The run's shell executor, shared with `ctx.cmd` so command tools get the same caps.
     pub shell: &'a ShellExecutor,
@@ -51,13 +51,13 @@ pub(super) fn assemble_builtin_tools(args: ToolAssembly<'_>) -> Result<Vec<Arc<d
         redactor,
         body_excerpt_max_bytes,
         mcp_tools,
-        bwrap,
+        sandbox_backend,
         commands,
         shell,
         callback_tools,
         callbacks,
     } = args;
-    let mut tools = builtin_handlers(redactor, body_excerpt_max_bytes, bwrap);
+    let mut tools = builtin_handlers(redactor, body_excerpt_max_bytes, sandbox_backend);
     tools.extend(mcp_tools);
     tools.extend(
         command_tool_handlers(commands, shell, body_excerpt_max_bytes)
@@ -72,7 +72,9 @@ pub(super) fn assemble_builtin_tools(args: ToolAssembly<'_>) -> Result<Vec<Arc<d
 /// Resolve every sandbox of a pipeline against the working directory, as
 /// `roots` and command paths are, and locate `bwrap`. `None` when the spec
 /// declares no sandbox.
-pub(super) fn prepare_sandboxes(spec: &mut PipelineSpec) -> Result<Option<Arc<Bwrap>>> {
+pub(super) fn prepare_sandboxes(
+    spec: &mut PipelineSpec,
+) -> Result<Option<Arc<dyn SandboxBackend>>> {
     sandbox::prepare(spec.sandbox_sites(), Path::new("."), Bwrap::locate)
         .context("the run needs a sandbox it cannot set up")
 }
@@ -374,7 +376,7 @@ mod tests {
             redactor: &redactor,
             body_excerpt_max_bytes: 256,
             mcp_tools: Vec::new(),
-            bwrap: None,
+            sandbox_backend: None,
             commands: &spec.commands,
             shell: &ShellExecutor::default(),
             callback_tools: &spec.callback_tools,

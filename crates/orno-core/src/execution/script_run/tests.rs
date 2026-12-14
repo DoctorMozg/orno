@@ -199,7 +199,7 @@ pub(super) struct TapeSetup {
     pub(super) record_to: Option<std::path::PathBuf>,
     pub(super) replay: Option<ReplayTape>,
     pub(super) redactor: Option<Arc<Redactor>>,
-    pub(super) bwrap: Option<Arc<crate::sandbox::Bwrap>>,
+    pub(super) bwrap: Option<Arc<dyn crate::sandbox::SandboxBackend>>,
     pub(super) agent_executor: Option<Arc<dyn NodeExecutor>>,
     pub(super) shell_executor: Option<Arc<dyn NodeExecutor>>,
     /// Registers a worktree executor over this repository.

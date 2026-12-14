@@ -26,7 +26,9 @@ use crate::agent::{BudgetScope, CancelSignal};
 use crate::error::{NodeError, PipelineError};
 use crate::llm::{Effort, EndpointOverride, OrnoChatMessage, StreamObserver};
 use crate::pipeline::schema::{AgentConfig, AgentPolicy, Price, Root};
-use crate::sandbox::SandboxSpec;
+#[cfg(test)]
+use crate::sandbox::probe_test::Probe;
+use crate::sandbox::{SandboxSpec, canonical_or_absolute, probe_fs};
 
 /// Input to a node. `#[non_exhaustive]` so the variant list can grow.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,7 +159,7 @@ impl AgentNodeRequest {
 
     /// Point the call at a worktree: it becomes the working root, the
     /// `workspace` its `cmd.*` tools start in and, when the agent has a
-    /// sandbox, a writable mount. Any other roots stay. Sandbox mounts under
+    /// sandbox, a mount with its existing write policy. Other roots stay. Mounts under
     /// the old working root move to the same relative path in the worktree,
     /// so the call cannot write the main checkout.
     pub fn bind_workspace(&mut self, dir: &Path) {
@@ -174,22 +176,34 @@ impl AgentNodeRequest {
     }
 }
 
-/// Make `dir` the sandbox's writable working tree. Mounts under `old_root`
+/// Rebase a command sandbox from the process directory into its worktree.
+pub(crate) fn move_sandbox_from_current_dir(sandbox: &mut SandboxSpec, dir: &Path) {
+    let here = probe_fs!(Probe::RebaseCurrentDir, at dir, std::env::current_dir()).ok();
+    move_sandbox_into(sandbox, here.as_deref(), dir);
+}
+
+/// Make `dir` the sandbox's working tree. Mounts under `old_root`
 /// (the directory the call would otherwise work in) move to the same
 /// relative path in `dir`, so a bound call cannot write the main checkout.
 pub(crate) fn move_sandbox_into(sandbox: &mut SandboxSpec, old_root: Option<&Path>, dir: &Path) {
+    let read_only = sandbox.rw.is_empty();
     if let Some(old_root) = old_root {
         // Mounts were canonicalized at run start; a root may still be relative.
-        let old_root = old_root
-            .canonicalize()
-            .or_else(|_| std::path::absolute(old_root))
-            .unwrap_or_else(|_| old_root.to_path_buf());
+        let old_root = canonical_or_absolute(
+            old_root,
+            probe_fs!(Probe::RebaseOldRoot, at dir, old_root.canonicalize()),
+        );
         sandbox.rw = rebase_mounts(&sandbox.rw, &old_root, dir);
         sandbox.ro = rebase_mounts(&sandbox.ro, &old_root, dir);
     }
-    sandbox.ro.retain(|path| path != dir);
-    if !sandbox.rw.iter().any(|path| path == dir) {
-        sandbox.rw.push(dir.to_path_buf());
+    let mounts = if read_only {
+        &mut sandbox.ro
+    } else {
+        sandbox.ro.retain(|path| path != dir);
+        &mut sandbox.rw
+    };
+    if !mounts.iter().any(|path| path == dir) {
+        mounts.push(dir.to_path_buf());
     }
 }
 
@@ -200,7 +214,8 @@ fn rebase_mounts(mounts: &[PathBuf], old_root: &Path, dir: &Path) -> Vec<PathBuf
         .iter()
         .filter_map(|path| match path.strip_prefix(old_root) {
             Ok(rel) if rel.as_os_str().is_empty() => Some(dir.to_path_buf()),
-            Ok(rel) => Some(dir.join(rel)).filter(|moved| moved.exists()),
+            Ok(rel) => Some(dir.join(rel))
+                .filter(|moved| probe_fs!(Probe::RebaseMount, at moved, moved.exists())),
             Err(_) => Some(path.clone()),
         })
         .collect()

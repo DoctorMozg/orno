@@ -11,6 +11,7 @@ use super::tests::{
 };
 use super::worktree_tests::Fixture;
 use super::*;
+use crate::sandbox::probe_test::{Probe, with_heartbeat};
 use crate::util::git::test_repo;
 
 /// Helpers every script gets: `put` writes a file inside a worktree through
@@ -22,6 +23,10 @@ const into = "orno/integrate";
 "#;
 
 fn merge_script(body: &str) -> Script {
+    merge_script_with_check(body, None)
+}
+
+fn merge_script_with_check(body: &str, check: Option<Value>) -> Script {
     let mut spec = spec_json(&json!({
         "max_agent_calls": 1, "max_cmd_calls": 32, "timeout_secs": 60
     }));
@@ -29,7 +34,8 @@ fn merge_script(body: &str) -> Script {
     spec["commands"]["git"] = json!({ "argv": ["git"] });
     spec["commands"]["sh"] = json!({ "argv": ["sh", "-c"] });
     // Fails on any merged tree that holds a file named BAD.
-    spec["commands"]["check"] = json!({ "argv": ["sh", "-c", "test ! -e BAD"] });
+    spec["commands"]["check"] =
+        check.unwrap_or_else(|| json!({ "argv": ["sh", "-c", "test ! -e BAD"] }));
     // Notes where the target stood while verify ran.
     spec["commands"]["seen"] = json!({ "argv": ["sh", "-c",
         "git rev-parse refs/heads/orno/integrate > \"$(git rev-parse --git-common-dir)/seen\""] });
@@ -244,6 +250,76 @@ async fn a_failed_verify_undoes_that_merge_and_later_branches_still_merge() {
     let files = files_in(&fx, "orno/integrate");
     assert!(!files.contains(&"BAD".to_string()));
     assert!(files.contains(&"fa.txt".to_string()) && files.contains(&"fc.txt".to_string()));
+}
+
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+#[rstest]
+#[case::read_only(false)]
+#[case::writable_sibling(true)]
+#[tokio::test]
+async fn merge_verify_respects_read_only_and_writable_mounts(#[case] writable: bool) {
+    let fx = Fixture::new();
+    let here = std::env::current_dir()
+        .and_then(|dir| dir.canonicalize())
+        .expect("current dir");
+    let (ro, rw) = if writable {
+        (vec![here.join("a.txt")], vec![here.join("scratch")])
+    } else {
+        (vec![], vec![])
+    };
+    let mut probe = "test \"$(cat a.txt)\" = one || exit 2; \
+        if (printf replaced > a.txt) 2>/dev/null; then exit 1; fi;"
+        .to_string();
+    if writable {
+        probe.push_str(" printf written > scratch/out && test \"$(cat scratch/out)\" = written");
+    }
+    let check = json!({
+        "argv": ["sh", "-c", probe],
+        "sandbox": { "ro": ro, "rw": rw, "network": false },
+    });
+    let s = merge_script_with_check(
+        r#"const a = await mk("a");
+           await ctx.cmd.sh(["mkdir scratch && echo kept > scratch/input"], { workspace: a });
+           return await ctx.merge({ into, branches: [a], verify: "check" });"#,
+        Some(check),
+    );
+    let setup = TapeSetup {
+        repo: Some(fx.path()),
+        bwrap: Some(Arc::new(
+            crate::sandbox::Bwrap::locate().expect("bubblewrap required"),
+        )),
+        ..TapeSetup::default()
+    };
+
+    let done = run_script_with(&s, FakeTransport::echo(), 1, setup).await;
+
+    assert_eq!(statuses(&output(&done)), pairs(&[("a", "merged")]));
+    assert_eq!(fx.git(&["show", "orno/integrate:a.txt"]), "one");
+}
+
+#[rstest]
+#[case::mount(Probe::RebaseMount)]
+#[case::old_root(Probe::RebaseOldRoot)]
+#[case::current_dir(Probe::RebaseCurrentDir)]
+#[tokio::test(flavor = "current_thread")]
+async fn merge_verify_leaves_the_runtime_free_during_mount_rebasing(#[case] probe: Probe) {
+    let fx = Fixture::new();
+    let here = std::env::current_dir()
+        .and_then(|dir| dir.canonicalize())
+        .expect("current dir");
+    let mount = here.join(fx.path().file_name().expect("unique repo name"));
+    let s = merge_script_with_check(
+        r#"const a = await mk("a"); await put(a, "feature.txt", "feature");
+           return await ctx.merge({ into, branches: [a], verify: "check" });"#,
+        Some(json!({
+            "argv": ["true"],
+            "sandbox": { "ro": [mount], "rw": [], "network": false },
+        })),
+    );
+
+    let done = with_heartbeat(probe, &fx.run_dir(), run(&fx, &s)).await;
+
+    assert_eq!(statuses(&output(&done)), pairs(&[("a", "verify_failed")]));
 }
 
 #[tokio::test]

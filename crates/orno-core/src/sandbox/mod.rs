@@ -1,24 +1,40 @@
 //! Filesystem and network confinement for commands and the `Bash` tool.
 //!
-//! A [`SandboxSpec`] declares what a child may touch; [`Bwrap`] turns it into
-//! a bubblewrap invocation. Bubblewrap on Linux is the only backend, so a
-//! configured sandbox on any other platform, without `bwrap` installed, or
-//! in a build without the `sandbox` feature, stops the run at start-up
-//! ([`prepare`]) instead of running unconfined.
+//! A [`SandboxSpec`] declares what a child may touch. A [`SandboxBackend`] enforces
+//! that policy, with Linux Bubblewrap as the built-in backend. [`prepare`]
+//! refuses configured sandboxes without the `sandbox` feature.
 
 mod bwrap;
 
+use std::fmt::Debug;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use tokio::process::Command;
 use tracing::{debug, info, warn};
 
 pub use bwrap::Bwrap;
 
+#[cfg(test)]
+use probe_test::Probe;
+
 use crate::error::SandboxError;
 use crate::pipeline::{Root, RootMode};
+
+/// Builds a command that enforces a sandbox's filesystem and network policy.
+pub trait SandboxBackend: Send + Sync + Debug {
+    /// Prepare a child invocation. The caller applies its environment and spawns it.
+    /// Return a sandbox error if the requested confinement cannot be provided.
+    fn wrap(
+        &self,
+        sandbox: &SandboxSpec,
+        cwd: &Path,
+        program: &str,
+        args: &[String],
+    ) -> Result<Command, SandboxError>;
+}
 
 /// What a sandboxed child can reach. The system directories (`/usr`, `/etc`,
 /// `/bin`, `/lib*`) are always mounted read-only; everything else on the host
@@ -90,8 +106,7 @@ impl SandboxSpec {
         let locations = roots
             .iter()
             .map(|root| {
-                root.path()
-                    .canonicalize()
+                probe_fs!(Probe::BashRoot, at root.path(), root.path().canonicalize())
                     .map(|location| vec![location])
                     .map_err(|e| invalid_root(root.path(), &format!("cannot be resolved ({e})")))
             })
@@ -156,8 +171,7 @@ impl SandboxSpec {
     ) -> Result<(), SandboxError> {
         let located = || roots.iter().zip(locations).zip(modes);
         for listed in &self.rw {
-            let resolved = listed
-                .canonicalize()
+            let resolved = probe_fs!(Probe::BashRwMount, at listed, listed.canonicalize())
                 .map_err(|e| invalid_rw(listed, &format!("cannot be resolved ({e})")))?;
             let declared = declared_path(listed);
             let holds_resolved =
@@ -230,7 +244,12 @@ impl SandboxSpec {
             let (Component::Normal(name), Some(parent)) = (component, prefix.parent()) else {
                 continue;
             };
-            let meta = prefix.symlink_metadata().map_err(|e| {
+            let meta = probe_fs!(
+                Probe::BashRootMetadata,
+                at & prefix,
+                prefix.symlink_metadata()
+            )
+            .map_err(|e| {
                 invalid_root(
                     root,
                     &format!("cannot inspect `{}` ({e})", prefix.display()),
@@ -239,8 +258,7 @@ impl SandboxSpec {
             if !meta.file_type().is_symlink() {
                 continue;
             }
-            let location = parent
-                .canonicalize()
+            let location = probe_fs!(Probe::BashLinkParent, at parent, parent.canonicalize())
                 .map_err(|e| {
                     invalid_root(
                         root,
@@ -348,10 +366,8 @@ pub struct SandboxSite<'a> {
     pub roots: Option<&'a [Root]>,
 }
 
-/// Run-start check for every configured sandbox: find `bwrap` through
-/// `locate`, then resolve each spec's paths against `base`. Returns `None`
-/// without calling `locate` when `sites` is empty, so a run without sandboxes
-/// never needs bubblewrap.
+/// Locate the backend and resolve each configured sandbox against `base`.
+/// Returns `None` without calling `locate` when `sites` is empty.
 ///
 /// Embedders must call this before `ScriptRunner::run`: it alone canonicalizes
 /// the paths and checks `rw` against the roots. Skipping it leaves paths
@@ -362,17 +378,21 @@ pub struct SandboxSite<'a> {
 /// feature; otherwise `SandboxError` when `bwrap` is missing or unsupported, a
 /// path does not resolve, or an `rw` path leaves its agent's roots or overlaps
 /// an `ro` root once symlinks are followed.
-pub fn prepare<'a>(
+pub fn prepare<'a, F, B>(
     sites: impl IntoIterator<Item = SandboxSite<'a>>,
     base: &Path,
-    locate: impl FnOnce() -> Result<Bwrap, SandboxError>,
-) -> Result<Option<Arc<Bwrap>>, SandboxError> {
+    locate: F,
+) -> Result<Option<Arc<dyn SandboxBackend>>, SandboxError>
+where
+    F: FnOnce() -> Result<B, SandboxError>,
+    B: SandboxBackend + 'static,
+{
     let mut sites = sites.into_iter().peekable();
     if sites.peek().is_none() {
         return Ok(None);
     }
     require_feature()?;
-    let bwrap = locate()?;
+    let backend = locate()?;
     let mut count = 0_usize;
     for SandboxSite { spec, roots } in sites {
         let declared = spec.rw.clone();
@@ -382,12 +402,8 @@ pub fn prepare<'a>(
         }
         count += 1;
     }
-    info!(
-        sandbox.count = count,
-        sandbox.bwrap = %bwrap.program().display(),
-        "sandboxes ready"
-    );
-    Ok(Some(Arc::new(bwrap)))
+    info!(sandbox.count = count, "sandboxes ready");
+    Ok(Some(Arc::new(backend)))
 }
 
 /// Refuses in a build without the `sandbox` feature, before any host lookup.
@@ -399,12 +415,19 @@ fn require_feature() -> Result<(), SandboxError> {
     }
 }
 
-/// The refusal for a sandboxed call reaching an executor that holds no `Bwrap`.
-pub(crate) fn missing_bwrap() -> SandboxError {
-    match require_feature() {
-        Ok(()) => SandboxError::NotPrepared,
-        Err(disabled) => disabled,
-    }
+/// Refuse sandboxed calls when the feature or an executor's backend is unavailable.
+pub(crate) fn require_prepared(
+    backend: Option<&Arc<dyn SandboxBackend>>,
+) -> Result<Arc<dyn SandboxBackend>, SandboxError> {
+    require_feature()?;
+    backend.cloned().ok_or(SandboxError::NotPrepared)
+}
+
+/// Use the result of a canonicalization, keeping the absolute spelling for missing paths.
+pub(crate) fn canonical_or_absolute(path: &Path, resolved: std::io::Result<PathBuf>) -> PathBuf {
+    resolved
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Whether a writable `path` equals, contains or lies under `ro_root`, compared by whole
@@ -536,5 +559,146 @@ pub(crate) fn root_write_modes(
         .collect()
 }
 
+// Keep the operation in the same synchronous call as the test observer.
+macro_rules! probe_fs {
+    ($probe:expr, at $path:expr, $operation:expr $(,)?) => {{
+        #[cfg(test)]
+        let result = $crate::sandbox::probe_test::observe($probe, $path, || $operation);
+        #[cfg(not(test))]
+        let result = $operation;
+        result
+    }};
+    ($probe:expr, in $sandbox:expr, $operation:expr $(,)?) => {{
+        #[cfg(test)]
+        let result =
+            $crate::sandbox::probe_test::observe_for_sandbox($probe, $sandbox, || $operation);
+        #[cfg(not(test))]
+        let result = $operation;
+        result
+    }};
+}
+
+pub(crate) use probe_fs;
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) mod probe_test {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
+    /// Distinguishes probes when several filesystem operations visit one path.
+    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+    pub(crate) enum Probe {
+        RebaseCurrentDir,
+        RebaseOldRoot,
+        RebaseMount,
+        BashRoot,
+        BashRwMount,
+        BashRootMetadata,
+        BashLinkParent,
+        BashCwdFallback,
+        BashPrivateCwdFallback,
+        ShellCwdFallback,
+        BwrapCwd,
+        #[cfg(feature = "sandbox")]
+        BwrapSystemMetadata,
+        #[cfg(feature = "sandbox")]
+        BwrapSystemReadLink,
+        #[cfg(feature = "sandbox")]
+        BwrapNetworkDir,
+        CommandOverlapMount,
+        CommandOverlapRoot,
+    }
+
+    type Callback = Box<dyn FnOnce() + Send>;
+    static OBSERVERS: Mutex<BTreeMap<(Probe, PathBuf), Callback>> = Mutex::new(BTreeMap::new());
+
+    fn wait_for_heartbeat(probe: Probe, path: &Path) {
+        let observer = {
+            let mut observers = OBSERVERS.lock().expect("probe registry");
+            match probe {
+                // A rebase observer can register the unique fixture containing its destination.
+                Probe::RebaseCurrentDir | Probe::RebaseOldRoot | Probe::RebaseMount => path
+                    .ancestors()
+                    .find_map(|dir| observers.remove(&(probe, dir.to_path_buf()))),
+                _ => observers.remove(&(probe, path.to_path_buf())),
+            }
+        };
+        if let Some(observer) = observer {
+            observer();
+        }
+    }
+
+    /// Waits outside the registry lock before the filesystem operation runs on this thread.
+    pub(crate) fn observe<T>(probe: Probe, path: &Path, operation: impl FnOnce() -> T) -> T {
+        wait_for_heartbeat(probe, path);
+        operation()
+    }
+
+    /// Uses the invocation's private mount to identify a lookup of a shared host path.
+    pub(crate) fn observe_for_sandbox<T>(
+        probe: Probe,
+        spec: Option<&super::SandboxSpec>,
+        operation: impl FnOnce() -> T,
+    ) -> T {
+        if let Some(spec) = spec {
+            for mount in spec.ro.iter().chain(&spec.rw) {
+                wait_for_heartbeat(probe, mount);
+            }
+        }
+        operation()
+    }
+
+    /// Holds a worker probe until a sibling on the current-thread runtime advances.
+    pub(crate) fn with_heartbeat<T>(
+        probe: Probe,
+        path: &Path,
+        run: impl Future<Output = T>,
+    ) -> impl Future<Output = T> {
+        let run = Box::pin(run);
+        async move {
+            let runtime = thread::current().id();
+            let (entered, waiting) = tokio::sync::oneshot::channel();
+            let (beat, acknowledge) = mpsc::channel();
+            let observer = Box::new(move || {
+                let on_worker = thread::current().id() != runtime;
+                entered.send(on_worker).expect("heartbeat receiver");
+                if on_worker {
+                    acknowledge
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("runtime heartbeat while the probe is pending");
+                }
+            });
+            let key = (probe, path.to_path_buf());
+            let previous = OBSERVERS
+                .lock()
+                .expect("probe registry")
+                .insert(key.clone(), observer);
+            assert!(
+                previous.is_none(),
+                "duplicate {probe:?} observer at {path:?}"
+            );
+
+            let joined = tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::join!(run, async {
+                    let on_worker = waiting.await.expect("probe observer");
+                    if on_worker {
+                        beat.send(()).expect("probe still waiting");
+                    }
+                    on_worker
+                })
+            })
+            .await;
+            OBSERVERS.lock().expect("probe registry").remove(&key);
+            let (result, on_worker) = joined
+                .unwrap_or_else(|_| panic!("{probe:?} at {path:?} or its operation timed out"));
+            assert!(on_worker, "{probe:?} ran on the async runtime thread");
+            result
+        }
+    }
+}

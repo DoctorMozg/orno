@@ -77,6 +77,46 @@ async fn cmd_writes_inside_its_rw_path_only() {
 }
 
 #[tokio::test]
+async fn cmd_can_write_a_sibling_without_changing_a_read_only_sentinel() {
+    let fixture = tempfile::tempdir().expect("tempdir");
+    let readonly = fixture.path().join("readonly");
+    let writable = fixture.path().join("writable");
+    let sentinel = readonly.join("sentinel");
+    let target = writable.join("created");
+    for directory in [&readonly, &writable] {
+        std::fs::create_dir(directory).expect("mount directory");
+    }
+    std::fs::write(&sentinel, "original").expect("sentinel");
+    let mut spec = spec_with_sandboxed_writer(&writable, false);
+    spec["commands"]["write"]["sandbox"]["ro"] = json!([here(), readonly]);
+    let s = script(
+        &spec,
+        &format!(
+            r"const denied = await ctx.cmd.write([{sentinel:?}]);
+               const allowed = await ctx.cmd.write([{target:?}]);
+               return [denied.exit_code, allowed.exit_code];",
+            sentinel = sentinel.display().to_string(),
+            target = target.display().to_string(),
+        ),
+    );
+
+    let done = run_with_bwrap(&s).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    let codes = done.outcome.output.expect("exit codes");
+    assert_ne!(codes[0], 0);
+    assert_eq!(codes[1], 0);
+    assert_eq!(
+        std::fs::read_to_string(sentinel).expect("sentinel"),
+        "original"
+    );
+    assert_eq!(
+        std::fs::read_to_string(target).expect("new file"),
+        "sandboxed\n"
+    );
+}
+
+#[tokio::test]
 async fn cmd_with_a_sandbox_fails_the_call_when_no_bwrap_was_prepared() {
     let rw = tempfile::tempdir().expect("tempdir");
     let target = rw.path().join("ran.txt");

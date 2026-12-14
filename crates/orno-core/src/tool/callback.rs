@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -464,21 +464,6 @@ impl CallbackToolHandler {
         }
     }
 
-    /// The tool's own `timeout_secs`, capped by what is left of the calling agent's call.
-    fn time_limit(&self, deadline: Option<Instant>) -> Result<Option<Duration>, ToolError> {
-        let left = deadline.map(|end| end.saturating_duration_since(Instant::now()));
-        if left == Some(Duration::ZERO) {
-            return Err(self.recoverable(
-                RecoverableKind::Timeout,
-                "not started: the calling agent's deadline has passed".to_string(),
-            ));
-        }
-        Ok(match (self.timeout, left) {
-            (Some(own), Some(left)) => Some(own.min(left)),
-            (own, left) => own.or(left),
-        })
-    }
-
     fn recoverable(&self, kind: RecoverableKind, message: String) -> ToolError {
         ToolError::Recoverable {
             name: self.tool_name.clone(),
@@ -547,7 +532,7 @@ impl ToolHandler for CallbackToolHandler {
                 message: "arguments must be a JSON object".to_string(),
             });
         }
-        let limit = self.time_limit(inv.deadline)?;
+        let limit = inv.effective_timeout(&self.tool_name, self.timeout)?;
         let call = CallbackCall {
             id: 0,
             tool: self.bare_name.clone(),

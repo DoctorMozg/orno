@@ -230,7 +230,7 @@ async fn run_prepared(
 
     // Before any recording, server or call: a run that needs a sandbox it
     // cannot get must not start.
-    let bwrap = prepare_sandboxes(&mut spec)?;
+    let sandbox_backend = prepare_sandboxes(&mut spec)?;
     let git_setup = spec
         .git
         .as_ref()
@@ -371,13 +371,13 @@ async fn run_prepared(
             Arc::clone(&redactor),
         )
         .with_private_capture(spec.middleware.resolve(None).pii.is_some())
-        .with_sandbox(bwrap.clone()),
+        .with_sandbox(sandbox_backend.clone()),
     );
     let builtin_tools = assemble_builtin_tools(ToolAssembly {
         redactor: &redactor,
         body_excerpt_max_bytes,
         mcp_tools,
-        bwrap,
+        sandbox_backend,
         commands: &spec.commands,
         shell: &shell,
         callback_tools: &spec.callback_tools,
