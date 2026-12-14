@@ -3,7 +3,7 @@
   "version": "3.0.0",
   "description": "Run Orno pipelines from JavaScript or TypeScript",
   "type": "module",
-  "license": "AGPL-3.0-only",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/DoctorMozg/orno.git",
