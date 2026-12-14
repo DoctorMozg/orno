@@ -72,7 +72,7 @@ A tool failure the model can act on is **recoverable**: the loop feeds it back a
 
 | Recoverable (returned to the model)                                              | Terminal (node fails)                                                              |
 | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| A missing file (`not_found`) or non-UTF-8 content a tool cannot use (`invalid_data`) | Path-jail and policy denials from inside a handler, `WebFetch` URL and redirect checks included (`ToolError::Denied`) |
+| A missing file (`not_found`), or a directory given to `Read` or non-UTF-8 content a tool cannot use (`invalid_data`) | Path-jail and policy denials from inside a handler, `WebFetch` URL and redirect checks included (`ToolError::Denied`) |
 | `Bash`, `WebFetch`, `cmd.<name>`, `callback.<name>` or MCP call timeout (`timeout`), where the `Bash` and `cmd.<name>` messages include partial output | Internal failures (`ToolError::Invocation`): spawn errors, connect-time address refusals, an MCP connection dropped mid-call, an SDK host gone while a `callback.<name>` call waits |
 | `Edit` with zero or several matches (`no_match`)                                  | Oversize `SetState` (`ToolError::StateTooLarge`)                                    |
 | MCP result with `isError: true`, a `cmd.<name>` that exits non-zero or is killed, or a `callback.<name>` function that raises (`tool_reported`) | Malformed arguments (`ToolError::InvalidArgs`), unless `max_parse_retries` feeds it back (the allowance is per agent run, and the parse error after it terminates with `ParseFailed`) |
