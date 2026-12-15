@@ -1,6 +1,6 @@
 """Public pipeline configuration and result types."""
 
-import math
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import (
@@ -352,12 +352,12 @@ def is_run_usage(value: object) -> TypeGuard[RunUsage]:
         for key in ("cache_read_tokens", "cache_write_tokens")
     ):
         return False
-    cost = value.get("cost_usd")
+    cost: object = value.get("cost_usd")
     if cost is None:
         return True
     if isinstance(cost, bool) or not isinstance(cost, int | float):
         return False
-    return math.isfinite(cost) and cost >= 0
+    return 0 <= cost <= sys.float_info.max
 
 
 class ImagePart(TypedDict):
