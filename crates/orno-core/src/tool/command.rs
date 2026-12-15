@@ -16,8 +16,7 @@ use super::{ToolEffect, ToolHandler, ToolInvocation, deadline_expired};
 use crate::error::{NodeError, PipelineError, RecoverableKind, SandboxError, ToolError};
 use crate::events::{ToolDenialCode, truncate_tail};
 use crate::execution::RunnerConfig;
-use crate::node::shell::ShellExecutor;
-use crate::node::{ShellNodeRequest, move_sandbox_from_current_dir};
+use crate::node::{ShellExecutor, ShellNodeRequest, ShellOutput, move_sandbox_from_current_dir};
 use crate::pipeline::{CommandSpec, RootMode};
 #[cfg(test)]
 use crate::sandbox::probe_test::Probe;
@@ -251,21 +250,20 @@ impl CommandToolHandler {
         }
     }
 
-    /// The executor's `{stdout, stderr, exit_code, signal, timed_out}` as a tool result:
-    /// exit 0 is the output, anything else a recoverable failure with the streams' tails.
-    fn render(&self, output: &Value, limit: Option<Duration>) -> Result<String, ToolError> {
-        let stdout = output["stdout"].as_str().unwrap_or_default();
-        let stderr = output["stderr"].as_str().unwrap_or_default();
-        let (kind, headline) = if output["timed_out"].as_bool() == Some(true) {
+    /// A successful exit returns the output. Recoverable failures carry the streams' tails.
+    fn render(&self, output: &ShellOutput, limit: Option<Duration>) -> Result<String, ToolError> {
+        let stdout = output.stdout.as_str();
+        let stderr = output.stderr.as_str();
+        let (kind, headline) = if output.timed_out {
             let after = limit.map_or_else(String::new, |limit| format!(" after {limit:.1?}"));
             (RecoverableKind::Timeout, format!("timed out{after}"))
-        } else if let Some(signal) = output["signal"].as_i64() {
+        } else if let Some(signal) = output.signal {
             (
                 RecoverableKind::ToolReported,
                 format!("killed by signal {signal}"),
             )
         } else {
-            match output["exit_code"].as_i64() {
+            match output.exit_code {
                 Some(0) => {
                     let mut text = format!("exit_code: 0\nstdout:\n{stdout}");
                     if !stderr.is_empty() {
@@ -364,12 +362,12 @@ impl ToolHandler for CommandToolHandler {
         let mut prepared = prepared?;
         prepared.timeout = limit;
         // The caller's ids, so truncation envelopes attribute the output to the agent call.
-        let response = self
+        let output = self
             .shell
             .run_prepared(inv.run_id, inv.node_id, prepared)
             .await
             .map_err(|error| self.launch_failure(error))?;
-        self.render(&response.output, limit)
+        self.render(&output, limit)
     }
 }
 

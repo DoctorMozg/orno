@@ -10,15 +10,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 
 use orno_core::agent::loop_agent::LoopHooks;
-use orno_core::events::sink::GitEventSink;
-use orno_core::events::{EventSink, Redactor, StreamingSink};
+use orno_core::events::{EventSink, GitEventSink, Redactor, StreamingSink};
 use orno_core::execution::{
     RunnerConfig, ScriptRunInputs, ScriptRunOutcome, ScriptRunner, ScriptTape, TapeHeader,
     new_run_id,
 };
-use orno_core::node::merge::{MergeDeps, MergeExecutor};
-use orno_core::node::shell::ShellExecutor;
-use orno_core::node::worktree::WorktreeExecutor;
+use orno_core::node::{MergeDeps, MergeExecutor, ShellExecutor, WorktreeExecutor};
 use orno_core::pipeline::checks::check_endpoint;
 use orno_core::pipeline::{GitSpec, PipelineSpec, expand_agent_wildcards};
 use orno_core::script::ScriptVm;
@@ -283,12 +280,22 @@ async fn run_prepared(
         Some(recorder) => recorder.clone(),
         None => event_sink,
     };
-    let defaults = plan.middleware.resolve(None);
-    let private_git = defaults.pii.is_some() || !redactor.is_noop();
-    let sink: Arc<dyn EventSink> = if git_setup.is_some() && private_git {
-        Arc::new(GitEventSink::new(sink, defaults, Arc::clone(&redactor)))
+    let (git, sink) = if let Some((repo, spec)) = git_setup {
+        let defaults = plan.middleware.resolve(None);
+        let private = defaults.pii.is_some() || !redactor.is_noop();
+        let sink: Arc<dyn EventSink> = if private {
+            Arc::new(GitEventSink::new(sink, defaults, Arc::clone(&redactor)))
+        } else {
+            sink
+        };
+        let git = GitRun {
+            worktrees: Arc::new(WorktreeExecutor::new(repo, Arc::clone(&sink))),
+            spec,
+            private,
+        };
+        (Some(git), sink)
     } else {
-        sink
+        (None, sink)
     };
     if let Some(vm) = vm {
         tokio::select! {
@@ -302,11 +309,6 @@ async fn run_prepared(
         }
     }
 
-    let git = git_setup.map(|(repo, spec)| GitRun {
-        worktrees: Arc::new(WorktreeExecutor::new(repo, sink.clone())),
-        spec,
-        private: private_git,
-    });
     let providers = spec.agents.values().map(|agent| agent.provider.as_str());
     let transport = build_transport(providers, &secrets)?;
 

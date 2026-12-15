@@ -1091,18 +1091,13 @@ async fn record_with_git_sink(
 }
 
 #[tokio::test]
-async fn git_event_sink_is_exported_from_events_git_sink_and_sink_alias() {
+async fn git_event_sink_is_exported_from_events_and_git_sink() {
     use orno_core::events::GitEventSink as FacadeGitEventSink;
     use orno_core::events::git_sink::GitEventSink as ModuleGitEventSink;
-    use orno_core::events::sink::GitEventSink as SinkAliasGitEventSink;
 
     assert_eq!(
         TypeId::of::<FacadeGitEventSink>(),
         TypeId::of::<ModuleGitEventSink>()
-    );
-    assert_eq!(
-        TypeId::of::<FacadeGitEventSink>(),
-        TypeId::of::<SinkAliasGitEventSink>()
     );
 
     let inner = InMemorySink::new();
@@ -1116,11 +1111,6 @@ async fn git_event_sink_is_exported_from_events_git_sink_and_sink_alias() {
     let module_sink = ModuleGitEventSink::new(
         Arc::new(inner.clone()),
         ResolvedMiddleware::default(),
-        Arc::clone(&redactor),
-    );
-    let alias_sink = SinkAliasGitEventSink::new(
-        Arc::new(inner.clone()),
-        ResolvedMiddleware::default(),
         redactor,
     );
 
@@ -1130,11 +1120,8 @@ async fn git_event_sink_is_exported_from_events_git_sink_and_sink_alias() {
     module_sink
         .record(sample_worktree("b", "/tmp/b", "orno/run_1/b", "HEAD"))
         .await;
-    alias_sink
-        .record(sample_worktree("c", "/tmp/c", "orno/run_1/c", "HEAD"))
-        .await;
 
-    assert_eq!(inner.snapshot().len(), 3);
+    assert_eq!(inner.snapshot().len(), 2);
 }
 
 #[tokio::test]

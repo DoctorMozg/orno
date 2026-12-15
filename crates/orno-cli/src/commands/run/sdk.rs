@@ -3903,14 +3903,152 @@ pub(in crate::commands::run) mod tests {
             id: &str,
             request: orno_core::node::NodeRequest,
         ) -> Result<orno_core::node::NodeResponse, orno_core::error::NodeError> {
-            if matches!(&request, orno_core::node::NodeRequest::Shell(_)) {
-                return Ok(orno_core::node::NodeResponse {
-                    node_id: id.into(),
-                    output: json!({"exit_code": 3, "stderr": SETTLEMENT_STDERR}),
-                });
-            }
             SettlementFixture.execute(run_id, id, request).await
         }
+
+        async fn run_shell(
+            &self,
+            _run_id: &str,
+            _id: &str,
+            _request: orno_core::node::ShellNodeRequest,
+        ) -> Result<orno_core::node::ShellOutput, orno_core::error::NodeError> {
+            Ok(orno_core::node::ShellOutput {
+                stdout: String::new(),
+                stderr: SETTLEMENT_STDERR.into(),
+                exit_code: Some(3),
+                signal: None,
+                timed_out: false,
+            })
+        }
+    }
+
+    const SDK_TIMEOUT_LIMIT_SECS: u64 = 3;
+    const SDK_TIMEOUT_STDOUT: &str = "partial-out";
+    const SDK_TIMEOUT_STDERR: &str = "partial-err";
+
+    struct TimeoutSettlementFixture;
+
+    #[async_trait::async_trait]
+    impl orno_core::node::NodeExecutor for TimeoutSettlementFixture {
+        async fn execute(
+            &self,
+            _run_id: &str,
+            _id: &str,
+            _request: orno_core::node::NodeRequest,
+        ) -> Result<orno_core::node::NodeResponse, orno_core::error::NodeError> {
+            panic!("expected a typed SDK command");
+        }
+
+        async fn run_shell(
+            &self,
+            _run_id: &str,
+            _id: &str,
+            request: orno_core::node::ShellNodeRequest,
+        ) -> Result<orno_core::node::ShellOutput, orno_core::error::NodeError> {
+            assert_eq!(
+                request.timeout,
+                Some(Duration::from_secs(SDK_TIMEOUT_LIMIT_SECS))
+            );
+            Ok(orno_core::node::ShellOutput {
+                stdout: SDK_TIMEOUT_STDOUT.into(),
+                stderr: SDK_TIMEOUT_STDERR.into(),
+                exit_code: None,
+                signal: None,
+                timed_out: true,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_settlement_preserves_captured_timeout_output() {
+        let captured = CapturedFrames::default();
+        let out = SdkOut::new(captured.clone(), 4096).expect("start writer");
+        let sink = super::event_sink(out.clone());
+        let redactor = Arc::new(Redactor::default());
+        let (runner, inputs) = settlement_repair_runner(
+            sink.clone(),
+            redactor.clone(),
+            &json!({"max_agent_calls": 1, "timeout_secs": 10}),
+            Arc::new(TimeoutSettlementFixture),
+        );
+        let (events, incoming) = mpsc::unbounded_channel();
+        let (settlement, mut candidates) = mpsc::unbounded_channel();
+        let (mut call, mut in_flight) = prepare_failed_command(41, 1, settlement);
+        call.payload["timeout_secs"] = json!(SDK_TIMEOUT_LIMIT_SECS);
+        events.send(ScriptEvent::Call(call)).expect("send call");
+        let mut run = std::pin::pin!(
+            runner.run_with(inputs, |_| { Ok(super::ScriptRun::external(incoming)) })
+        );
+
+        let candidate = beside(run.as_mut(), "run", candidates.recv())
+            .await
+            .expect("timeout completed");
+        let slot = settlement_slot(&sink).await;
+        in_flight
+            .commit_reply(slot, &redactor, candidate)
+            .expect("admit timed-out command");
+        wait_for_settlement_reply(&mut in_flight).await;
+        events
+            .send(ScriptEvent::Finished(Ok(None)))
+            .expect("finish after reply");
+        let outcome = tokio::time::timeout(STEP_BOUND, run)
+            .await
+            .expect("finish run");
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(outcome.failed_nodes, ["failed#1"]);
+        assert_timeout_settlement_frames(&drain_captured_frames(&out, &captured));
+    }
+
+    fn assert_timeout_settlement_frames(frames: &[Value]) {
+        let ordered: Vec<_> = frames
+            .iter()
+            .filter(|frame| {
+                frame["type"] == "reply"
+                    || matches!(
+                        frame["event"]["event"]["type"].as_str(),
+                        Some("node_timed_out" | "node_finished" | "run_finished")
+                    )
+            })
+            .collect();
+        let [timeout, terminal, reply, summary] = ordered.as_slice() else {
+            panic!("expected one timeout, terminal event, reply and run summary: {ordered:?}");
+        };
+        let timeout = &timeout["event"]["event"];
+        assert_eq!(timeout["type"], "node_timed_out");
+        assert_eq!(timeout["node_id"], "failed#1");
+        assert_eq!(timeout["limit_secs"], SDK_TIMEOUT_LIMIT_SECS);
+        let terminal = &terminal["event"]["event"];
+        assert_eq!(terminal["type"], "node_finished");
+        assert_eq!(terminal["node_id"], "failed#1");
+        assert_eq!(terminal["node_kind"], "cmd");
+        assert_eq!(terminal["ok"], false);
+        assert_eq!(
+            terminal["failure"],
+            json!({
+                "kind": "timed_out",
+                "limit_secs": SDK_TIMEOUT_LIMIT_SECS,
+                "stderr_tail": SDK_TIMEOUT_STDERR,
+            })
+        );
+        assert_eq!(
+            **reply,
+            json!({
+                "type": "reply",
+                "id": 41,
+                "ok": true,
+                "value": {
+                    "ok": false,
+                    "exit_code": null,
+                    "signal": null,
+                    "timed_out": true,
+                    "stdout": SDK_TIMEOUT_STDOUT,
+                    "stderr": SDK_TIMEOUT_STDERR,
+                },
+            })
+        );
+        let summary = &summary["event"]["event"];
+        assert_eq!(summary["type"], "run_finished");
+        assert_eq!(summary["failed_nodes"], json!(["failed#1"]));
     }
 
     fn settlement_repair_runner(

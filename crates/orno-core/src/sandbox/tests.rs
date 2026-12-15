@@ -422,8 +422,7 @@ mod linux {
     use super::*;
     use crate::error::{NodeError, ToolError};
     use crate::events::{Redactor, ToolDenialCode};
-    use crate::node::shell::ShellExecutor;
-    use crate::node::{NodeExecutor, NodeRequest, ShellNodeRequest};
+    use crate::node::{NodeExecutor, NodeRequest, ShellExecutor, ShellNodeRequest};
     use crate::sandbox::probe_test::{Probe, with_heartbeat};
     use crate::tool::{BashHandler, ToolHandler, ToolInvocation, WriteHandler};
 
@@ -1050,7 +1049,7 @@ mod linux {
                 .expect("command tool ran in bubblewrap");
             assert_eq!(result.trim(), "exit_code: 0\nstdout:\nconfined");
         } else {
-            let request = NodeRequest::Shell(ShellNodeRequest {
+            let request = ShellNodeRequest {
                 command: "sh".into(),
                 args: vec!["-c".into(), "printf confined".into()],
                 stdin: None,
@@ -1058,16 +1057,16 @@ mod linux {
                 timeout: None,
                 sandbox: Some(sandbox),
                 cwd: workspace.map(Path::to_path_buf),
-            });
+            };
             let result = with_heartbeat(
                 probe,
                 &fixture,
-                shell.execute("run_test", "shell#1", request),
+                shell.run_shell("run_test", "shell#1", request),
             )
             .await
             .expect("shell ran in bubblewrap");
-            assert_eq!(result.output["exit_code"], 0);
-            assert_eq!(result.output["stdout"], "confined");
+            assert_eq!(result.exit_code, Some(0));
+            assert_eq!(result.stdout, "confined");
         }
     }
 

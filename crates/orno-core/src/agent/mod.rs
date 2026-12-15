@@ -5,7 +5,7 @@
 //! contract.
 //!
 //! The seam lives in its own module so `NodeExecutor` stays focused on
-//! kind dispatch. `AgentExecutor` (`crate::node::agent`) is the adapter
+//! kind dispatch. [`crate::node::AgentExecutor`] is the adapter
 //! that converts `NodeRequest::Agent` into [`AgentRequest`] and an
 //! [`AgentOutput`] back into `NodeResponse` JSON.
 
