@@ -12,12 +12,12 @@ use serde_json::{Value, json};
 use tracing::{debug, instrument, warn};
 
 use super::fs_util::run_blocking;
-use super::{ToolEffect, ToolHandler, ToolInvocation};
+use super::{ToolEffect, ToolHandler, ToolInvocation, deadline_expired};
 use crate::error::{NodeError, PipelineError, RecoverableKind, SandboxError, ToolError};
 use crate::events::{ToolDenialCode, truncate_tail};
 use crate::execution::RunnerConfig;
 use crate::node::shell::ShellExecutor;
-use crate::node::{NodeExecutor, NodeRequest, ShellNodeRequest, move_sandbox_from_current_dir};
+use crate::node::{ShellNodeRequest, move_sandbox_from_current_dir};
 use crate::pipeline::{CommandSpec, RootMode};
 #[cfg(test)]
 use crate::sandbox::probe_test::Probe;
@@ -331,28 +331,42 @@ impl ToolHandler for CommandToolHandler {
     )]
     async fn invoke(&self, inv: ToolInvocation<'_>, args: Value) -> Result<String, ToolError> {
         let extra = self.parse_args(args)?;
-        let sandbox = self.sandbox_in(&inv).await?;
+        inv.effective_timeout(&self.tool_name, self.timeout)?;
+        let prepare = async {
+            let sandbox = self.sandbox_in(&inv).await?;
+            debug!(
+                args = extra.len(),
+                sandboxed = sandbox.is_some(),
+                workspace = inv.workspace.map(|dir| dir.display().to_string()),
+                "preparing command tool"
+            );
+            let request = ShellNodeRequest {
+                command: self.program.clone(),
+                args: self.fixed_args.iter().cloned().chain(extra).collect(),
+                stdin: None,
+                env: self.env.clone(),
+                timeout: self.timeout,
+                sandbox,
+                cwd: inv.workspace.map(Path::to_path_buf),
+            };
+            self.shell
+                .prepare(inv.node_id, request)
+                .await
+                .map_err(|error| self.launch_failure(error))
+        };
+        let prepared = match inv.deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline.into(), prepare)
+                .await
+                .map_err(|_| deadline_expired(&self.tool_name))?,
+            None => prepare.await,
+        };
         let limit = inv.effective_timeout(&self.tool_name, self.timeout)?;
-        debug!(
-            args = extra.len(),
-            timeout_ms = limit.map(|limit| limit.as_millis()),
-            sandboxed = sandbox.is_some(),
-            workspace = inv.workspace.map(|dir| dir.display().to_string()),
-            "running command tool"
-        );
-        let request = NodeRequest::Shell(ShellNodeRequest {
-            command: self.program.clone(),
-            args: self.fixed_args.iter().cloned().chain(extra).collect(),
-            stdin: None,
-            env: self.env.clone(),
-            timeout: limit,
-            sandbox,
-            cwd: inv.workspace.map(Path::to_path_buf),
-        });
+        let mut prepared = prepared?;
+        prepared.timeout = limit;
         // The caller's ids, so truncation envelopes attribute the output to the agent call.
         let response = self
             .shell
-            .execute(inv.run_id, inv.node_id, request)
+            .run_prepared(inv.run_id, inv.node_id, prepared)
             .await
             .map_err(|error| self.launch_failure(error))?;
         self.render(&response.output, limit)
