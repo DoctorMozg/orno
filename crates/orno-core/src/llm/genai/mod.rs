@@ -455,6 +455,8 @@ fn chat_response_to_llm_response(
         .map(StopReason::raw)
         .map(str::to_string);
     let mut reply = LlmResponse {
+        // genai filters text parts in order, even across tool calls. Capture
+        // them before into_tool_calls consumes the reply and discards the prose.
         content: response.texts().concat(),
         finish_reason,
         usage: convert_usage(&response.usage),

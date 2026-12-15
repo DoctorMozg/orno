@@ -867,6 +867,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tool_only_replies_keep_calls_without_inventing_prose() {
+        let mut frames = vec![message_start(
+            json!({"input_tokens": 5, "output_tokens": 1}),
+        )];
+        frames.extend(tool_block(0, "c1", "Read", &[r#"{"path":"a"}"#]));
+        frames.extend(message_end("tool_use", json!({"output_tokens": 2})));
+        let (stream_reply, texts) = streamed(sse(&frames)).await;
+        let complete_reply = completed(json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude",
+            "content": [{"type": "tool_use", "id": "c1", "name": "Read", "input": {"path": "a"}}],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 5, "output_tokens": 2},
+        }))
+        .await;
+
+        assert!(texts.is_empty());
+        for reply in [stream_reply, complete_reply] {
+            assert!(reply.content.is_empty());
+            assert_eq!(
+                tool_calls_json(&reply),
+                json!([{"call_id": "c1", "fn_name": "Read", "fn_arguments": {"path": "a"}}])
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn streamed_thinking_yields_the_same_reasoning_as_the_complete_path() {
         let mut frames = vec![message_start(
             json!({"input_tokens": 5, "output_tokens": 1}),
