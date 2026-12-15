@@ -56,6 +56,8 @@ pub struct ReplayTape {
     header: TapeHeader,
     /// Keyed by node id, with each entry's line order for tie-breaking.
     calls: HashMap<String, (usize, CallEntry)>,
+    /// Built on the first hash fallback from the remaining reply-bearing calls.
+    fallback: Option<HashMap<String, VecDeque<String>>>,
     run_events: Vec<(TapePhase, Event)>,
     publications: VecDeque<Publication>,
     on_miss: OnMiss,
@@ -118,6 +120,7 @@ impl ReplayTape {
         Ok(Self {
             header,
             calls,
+            fallback: None,
             run_events,
             publications,
             on_miss,
@@ -165,6 +168,32 @@ impl ReplayTape {
         std::mem::take(&mut self.publications)
     }
 
+    fn fallback_id(&mut self, hash: &str) -> Option<String> {
+        let queues = self.fallback.get_or_insert_with(|| {
+            let mut replies: Vec<_> = self
+                .calls
+                .values()
+                .filter(|(_, entry)| entry.result.has_reply())
+                .collect();
+            replies.sort_unstable_by_key(|(order, _)| *order);
+            let mut queues = HashMap::<_, VecDeque<_>>::new();
+            for (_, entry) in replies {
+                queues
+                    .entry(entry.request_hash.clone())
+                    .or_default()
+                    .push_back(entry.node_id.clone());
+            }
+            queues
+        });
+        let queue = queues.get_mut(hash)?;
+        while let Some(id) = queue.pop_front() {
+            if self.calls.contains_key(&id) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
     /// Decide how to answer the call `node_id` with request `hash`.
     pub(crate) fn decide(
         &mut self,
@@ -193,11 +222,7 @@ impl ReplayTape {
         } else if ordered_node.is_some() || lacks_reply {
             None
         } else {
-            self.calls
-                .iter()
-                .filter(|(_, (_, entry))| entry.request_hash == hash && entry.result.has_reply())
-                .min_by_key(|(_, (order, _))| *order)
-                .map(|(id, _)| id.clone())
+            self.fallback_id(hash)
         };
         if let Some((_, mut entry)) = key.and_then(|k| self.calls.remove(&k)) {
             if entry.node_id != node_id {
@@ -240,5 +265,92 @@ fn header_error(path: &str, reason: impl Into<String>) -> TapeError {
         path: path.to_string(),
         expected: TAPE_FORMAT_VERSION,
         reason: reason.into(),
+    }
+}
+
+#[cfg(test)]
+mod tape_tests {
+    use serde_json::json;
+
+    use super::super::{CallLine, CallResult, ScriptRef};
+    use super::*;
+
+    fn load_tape(on_miss: OnMiss, replyless_first: bool) -> ReplayTape {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.ndjson");
+        let header = TapeLine::Header(TapeHeader {
+            format_version: TAPE_FORMAT_VERSION,
+            script: ScriptRef {
+                path: "pipeline.js".to_string(),
+                blake3: "test".to_string(),
+            },
+            run_id: "test".to_string(),
+            clock_ms: 0.0,
+            env: Default::default(),
+            policy_digest: Some("test".to_string()),
+        });
+        let mut lines = vec![header];
+        for (ordinal, hash) in [(1, "H"), (2, "K"), (3, "H"), (4, "H")] {
+            let start = (ordinal - 1) * 2;
+            lines.push(TapeLine::Call(CallLine {
+                entry: CallEntry {
+                    node_id: format!("cmd#{ordinal}"),
+                    metadata: Default::default(),
+                    request_hash: hash.to_string(),
+                    failure: None,
+                    result: if ordinal == 1 && replyless_first {
+                        CallResult::Unsettled
+                    } else {
+                        CallResult::Resolved(json!(ordinal))
+                    },
+                    usage: Default::default(),
+                    events: Vec::new(),
+                },
+                order: Some(vec![start, start + 1]),
+            }));
+        }
+        let contents = lines
+            .iter()
+            .map(|line| serde_json::to_string(line).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, contents + "\n").unwrap();
+        ReplayTape::load(&path, on_miss).unwrap()
+    }
+
+    #[test]
+    fn exact_match_takes_priority_then_fallback_uses_remaining_tape_order() {
+        let mut tape = load_tape(OnMiss::GoLive, false);
+        for (id, expected) in [("cmd#3", 3), ("cmd#5", 1), ("cmd#6", 4)] {
+            let Decision::Replay(entry) = tape.decide(id, "H", None) else {
+                panic!("expected a recorded reply for {id}");
+            };
+            assert_eq!(entry.node_id, id);
+            assert!(
+                matches!(entry.result, CallResult::Resolved(value) if value == json!(expected))
+            );
+        }
+        assert_eq!(tape.unused(), 1);
+    }
+
+    #[test]
+    fn exact_replyless_match_closes_resume_even_when_fallback_has_a_reply() {
+        let mut tape = load_tape(OnMiss::GoLive, true);
+        assert!(matches!(tape.decide("cmd#1", "H", None), Decision::Live));
+        assert!(matches!(tape.decide("cmd#3", "H", None), Decision::Live));
+    }
+
+    #[test]
+    fn ordered_match_does_not_fall_back_across_positions() {
+        let mut tape = load_tape(OnMiss::Fail, true);
+        assert_eq!(tape.take_publications().len(), 8);
+        let Decision::Replay(entry) = tape.decide("cmd#1", "H", Some("cmd#1")) else {
+            panic!("expected the ordered reply-less entry");
+        };
+        assert!(matches!(entry.result, CallResult::Unsettled));
+        assert!(matches!(
+            tape.decide("cmd#2", "H", Some("cmd#2")),
+            Decision::Miss(_)
+        ));
     }
 }
