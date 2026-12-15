@@ -639,6 +639,71 @@ async fn caller_deadline_caps_the_command_timeout(#[case] left: Duration) {
     );
 }
 
+#[cfg(all(unix, feature = "sandbox"))]
+#[derive(Debug)]
+struct DelayedSandbox {
+    release_at: Instant,
+    entered_at: std::sync::OnceLock<Instant>,
+}
+
+#[cfg(all(unix, feature = "sandbox"))]
+impl SandboxBackend for DelayedSandbox {
+    fn wrap(
+        &self,
+        _sandbox: &crate::sandbox::SandboxSpec,
+        cwd: &Path,
+        program: &str,
+        args: &[String],
+    ) -> Result<tokio::process::Command, crate::error::SandboxError> {
+        self.entered_at.get_or_init(Instant::now);
+        std::thread::sleep(self.release_at.saturating_duration_since(Instant::now()));
+        let mut command = tokio::process::Command::new(program);
+        command.current_dir(cwd).args(args);
+        Ok(command)
+    }
+}
+
+#[cfg(all(unix, feature = "sandbox"))]
+#[tokio::test]
+async fn command_tool_expires_before_launch_if_sandbox_preparation_crosses_the_deadline() {
+    let (_temp, workspace) = worktree();
+    let marker = workspace.join("launched");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let backend = Arc::new(DelayedSandbox {
+        release_at: deadline + Duration::from_millis(25),
+        entered_at: std::sync::OnceLock::new(),
+    });
+    let h = handler_with(
+        "marker",
+        json!({
+            "argv": ["/bin/sh", "-c", "printf launched > launched"],
+            "sandbox": { "rw": [&workspace], "network": false },
+            "tool": tool_block("mutations", false),
+        }),
+        ShellExecutor::default().with_sandbox(Some(backend.clone())),
+    );
+
+    let result = h
+        .invoke(
+            ToolInvocation {
+                deadline: Some(deadline),
+                ..bound_to(&workspace)
+            },
+            json!({}),
+        )
+        .await;
+
+    let entered_at = backend.entered_at.get().expect("preparation started");
+    assert!(*entered_at < deadline, "preparation started too late");
+    assert!(!marker.exists(), "the command launched: {result:?}");
+    let (kind, message) = expect_recoverable(result);
+    assert_eq!(kind, RecoverableKind::Timeout);
+    assert_eq!(
+        message,
+        "not started: the calling agent's deadline has passed"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn command_timeout_still_applies_under_a_later_caller_deadline() {
@@ -1577,6 +1642,49 @@ async fn workspace_bound_agent_bash_cannot_change_a_read_only_sentinel() {
         "original"
     );
     println!("bwrap_executed: workspace_agent_bash");
+}
+
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+#[tokio::test]
+async fn workspace_bound_agent_bash_keeps_an_aliased_workspace_mount_read_only() {
+    use crate::node::agent::AgentExecutor;
+    use crate::node::{AgentNodeRequest, NodeExecutor, NodeRequest};
+
+    let (_main, main) = worktree();
+    let (_workspace, workspace) = worktree();
+    let aliases = tmp();
+    let alias = aliases.path().join("workspace");
+    std::os::unix::fs::symlink(&workspace, &alias).expect("workspace alias");
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_calls_response(&[("c1", "Bash", json!({ "command": "true" }))]),
+        text_response("done"),
+    ]));
+    let echo = Arc::new(Bwrap::at(Path::new("/bin/echo")).expect("echo is executable"));
+    let tools: Vec<Arc<dyn ToolHandler>> = vec![Arc::new(BashHandler::with_sandbox(Some(echo)))];
+    let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), tools);
+    let mut config = child_calling("Bash");
+    config.policy.allow_mutations = true;
+    config.policy.allow_network = true;
+    config.policy.roots = vec![Root::rw(&main)];
+    config.policy.sandbox = Some(crate::sandbox::SandboxSpec {
+        ro: vec![main],
+        rw: vec![],
+        network: false,
+    });
+    let mut request = AgentNodeRequest::for_call("agent", "inspect mounts".into(), &config, None)
+        .expect("agent request");
+    request.bind_workspace(&alias);
+
+    AgentExecutor::from_agent(Arc::new(agent))
+        .execute("run_test", "n", NodeRequest::Agent(Box::new(request)))
+        .await
+        .expect("the probe ran to completion");
+
+    let result = last_tool_result(&transport, 1);
+    let writable = format!(" --bind {0} {0} ", workspace.display());
+    let read_only = format!(" --ro-bind {0} {0} ", workspace.display());
+    assert!(!result.contains(&writable), "{result}");
+    assert!(result.contains(&read_only), "{result}");
 }
 
 #[cfg(unix)]

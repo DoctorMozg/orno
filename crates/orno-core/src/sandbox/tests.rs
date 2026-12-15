@@ -720,6 +720,31 @@ mod linux {
     }
 
     #[test]
+    fn bwrap_lookup_skips_a_file_its_owner_cannot_execute() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let first = tmp();
+        let second = tmp();
+        let denied = first.path().join("bwrap");
+        let executable = second.path().join("bwrap");
+        for (path, mode) in [(&denied, 0o655), (&executable, 0o755)] {
+            std::fs::write(path, b"#!/bin/sh\nexit 0\n").expect("write fixture");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .expect("set fixture mode");
+        }
+        let path = std::env::join_paths([first.path(), second.path()]).expect("PATH");
+
+        let found = Bwrap::locate_in(Some(&path)).expect("the second candidate is executable");
+
+        assert_eq!(found.program(), executable);
+        assert!(matches!(
+            Bwrap::at(&denied),
+            Err(SandboxError::BwrapNotFound { .. })
+        ));
+    }
+
+    #[test]
     fn a_missing_bwrap_stops_the_run_with_a_typed_error() {
         let dir = tmp();
         let mut sandbox = spec(&[], &[dir.path()], false);

@@ -187,6 +187,13 @@ pub(crate) fn move_sandbox_from_current_dir(sandbox: &mut SandboxSpec, dir: &Pat
 /// relative path in `dir`, so a bound call cannot write the main checkout.
 pub(crate) fn move_sandbox_into(sandbox: &mut SandboxSpec, old_root: Option<&Path>, dir: &Path) {
     let read_only = sandbox.rw.is_empty();
+    // Match the canonical identity Bash uses when it derives policy-root binds.
+    let canonical_dir = if read_only {
+        dir.canonicalize().ok()
+    } else {
+        None
+    };
+    let dir = canonical_dir.as_deref().unwrap_or(dir);
     if let Some(old_root) = old_root {
         // Mounts were canonicalized at run start; a root may still be relative.
         let old_root = canonical_or_absolute(

@@ -144,14 +144,14 @@ impl SandboxBackend for Bwrap {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt as _;
-    path.metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    use rustix::fs::{Access, AtFlags, CWD, accessat};
+
+    path.is_file() && accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn is_executable(path: &Path) -> bool {
     path.is_file()
 }

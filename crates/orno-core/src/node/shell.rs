@@ -202,6 +202,12 @@ struct Launch {
     cwd: Option<std::path::PathBuf>,
 }
 
+pub(crate) struct PreparedShell {
+    cmd: Command,
+    stdin: Option<String>,
+    pub(crate) timeout: Option<std::time::Duration>,
+}
+
 #[async_trait]
 impl NodeExecutor for ShellExecutor {
     #[instrument(
@@ -214,16 +220,7 @@ impl NodeExecutor for ShellExecutor {
         id: &str,
         req: NodeRequest,
     ) -> Result<NodeResponse, NodeError> {
-        let NodeRequest::Shell(ShellNodeRequest {
-            command,
-            args,
-            stdin,
-            env,
-            timeout,
-            sandbox,
-            cwd,
-        }) = req
-        else {
+        let NodeRequest::Shell(req) = req else {
             return Err(NodeError::Execution {
                 id: id.to_string(),
                 source: std::io::Error::new(
@@ -234,13 +231,26 @@ impl NodeExecutor for ShellExecutor {
             });
         };
 
-        // stdin is null unless the node declares a payload, so a child
-        // reading stdin cannot hang the pipeline in CI. `ChildGuard` owns
-        // process-group cleanup and the output readers.
-        let to_node_err = |e: std::io::Error| NodeError::Execution {
-            id: id.to_string(),
-            source: Box::new(e),
-        };
+        let prepared = self.prepare(id, req).await?;
+        self.run_prepared(run_id, id, prepared).await
+    }
+}
+
+impl ShellExecutor {
+    pub(crate) async fn prepare(
+        &self,
+        id: &str,
+        req: ShellNodeRequest,
+    ) -> Result<PreparedShell, NodeError> {
+        let ShellNodeRequest {
+            command,
+            args,
+            stdin,
+            env,
+            timeout,
+            sandbox,
+            cwd,
+        } = req;
         let sandboxed = sandbox.is_some();
         let mut cmd = if let Some(spec) = sandbox {
             self.sandboxed_command(id, spec, Launch { command, args, cwd })
@@ -259,6 +269,30 @@ impl NodeExecutor for ShellExecutor {
             cmd.env(k, v);
         }
 
+        Ok(PreparedShell {
+            cmd,
+            stdin,
+            timeout,
+        })
+    }
+
+    pub(crate) async fn run_prepared(
+        &self,
+        run_id: &str,
+        id: &str,
+        PreparedShell {
+            mut cmd,
+            stdin,
+            timeout,
+        }: PreparedShell,
+    ) -> Result<NodeResponse, NodeError> {
+        // stdin is null unless the node declares a payload, so a child
+        // reading stdin cannot hang the pipeline in CI. `ChildGuard` owns
+        // process-group cleanup and the output readers.
+        let to_node_err = |e: std::io::Error| NodeError::Execution {
+            id: id.to_string(),
+            source: Box::new(e),
+        };
         let cap = self.cap;
         // Capture past the cap by the longest secret pattern so a secret
         // starting before the cap is seen whole when the stream is redacted.
@@ -296,55 +330,27 @@ impl NodeExecutor for ShellExecutor {
             },
             Finished::TimedOut { stdout, stderr } => (None, stdout, stderr),
         };
-        let stdout_total = stdout.prefix.total;
-        let stderr_total = stderr.prefix.total;
-
-        // Emit one envelope per truncated stream. The cap is reported
-        // alongside the captured total so a downstream tool can
-        // surface "captured / cap" without a follow-up query.
-        if stdout_total > cap {
-            self.emit_truncation(run_id, id, "stdout", stdout_total)
-                .await;
-        }
-        if stderr_total > cap {
-            self.emit_truncation(run_id, id, "stderr", stderr_total)
-                .await;
+        for (stream, captured) in [("stdout", &stdout), ("stderr", &stderr)] {
+            let total = captured.prefix.total;
+            if total > cap {
+                self.emit_truncation(run_id, id, stream, total).await;
+            }
         }
 
-        let stdout = self.finish_stream(&stdout);
-        let stderr = self.finish_stream(&stderr);
-        // exit_code is `None` exactly when the child was killed by a
-        // signal on Unix; the matching `signal` value is populated
-        // on the same path. The two fields are mutually exclusive in
-        // practice — at most one is `Some` per terminated process —
-        // but the JSON emits both keys uniformly so scripts
-        // can pattern-match without a presence check.
-        let Some(status) = status else {
-            // The script runner turns `timed_out` into `NodeTimedOut`; the
-            // captured prefix still lands in the context.
+        let mut output = json!({
+            "stdout": self.finish_stream(&stdout),
+            "stderr": self.finish_stream(&stderr),
+            "exit_code": status.and_then(|status| status.code()).map(i64::from),
+            "signal": status.and_then(signal_from_status),
+        });
+        if status.is_none() {
+            // The runner reports the timeout while keeping the captured output.
             warn!(node.id = %id, "shell node timed out; returning captured output");
-            return Ok(NodeResponse {
-                node_id: id.to_string(),
-                output: json!({
-                    "stdout": stdout,
-                    "stderr": stderr,
-                    "exit_code": null,
-                    "signal": null,
-                    "timed_out": true,
-                }),
-            });
-        };
-        let exit_code: Option<i64> = status.code().map(i64::from);
-        let signal: Option<i32> = signal_from_status(status);
-
+            output["timed_out"] = json!(true);
+        }
         Ok(NodeResponse {
             node_id: id.to_string(),
-            output: json!({
-                "stdout": stdout,
-                "stderr": stderr,
-                "exit_code": exit_code,
-                "signal": signal,
-            }),
+            output,
         })
     }
 }
