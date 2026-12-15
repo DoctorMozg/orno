@@ -455,6 +455,7 @@ fn chat_response_to_llm_response(
         .map(StopReason::raw)
         .map(str::to_string);
     let mut reply = LlmResponse {
+        content: response.texts().concat(),
         finish_reason,
         usage: convert_usage(&response.usage),
         reported_usage,
@@ -463,8 +464,6 @@ fn chat_response_to_llm_response(
     };
 
     if !response.tool_calls().is_empty() {
-        // Models often explain a tool call in prose; keep it.
-        reply.content = response.first_text().unwrap_or_default().to_string();
         reply.reasoning = reasoning_from_genai(&response);
         reply.tool_calls = response
             .into_tool_calls()
@@ -475,12 +474,10 @@ fn chat_response_to_llm_response(
                 fn_arguments: c.fn_arguments,
             })
             .collect();
-        return Ok(reply);
     }
 
     // An empty reply is still billed, so it reaches the loop, which charges
     // it before deciding whether to correct the model or fail.
-    reply.content = response.into_first_text().unwrap_or_default();
     Ok(reply)
 }
 
@@ -2398,10 +2395,38 @@ mod reasoning_tests {
         ]
     }
 
+    #[rstest]
+    #[case::split(
+        json!([{"type": "text", "text": "{\"x\":"}, {"type": "text", "text": "1}"}]),
+        "{\"x\":1}"
+    )]
+    #[case::empty(json!([]), "")]
+    #[tokio::test]
+    async fn anthropic_response_keeps_text_and_usage(
+        #[case] content: Value,
+        #[case] expected: &str,
+    ) {
+        let response = anthropic_response(&content, "end_turn").await;
+
+        assert_eq!(response.content, expected);
+        assert_eq!(response.finish_reason.as_deref(), Some("end_turn"));
+        assert!(response.tool_calls.is_empty());
+        let usage = response.usage.expect("Anthropic reports usage");
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens, usage.total_tokens),
+            (5, 2, 7)
+        );
+    }
+
     #[tokio::test]
     async fn unknown_anthropic_blocks_are_kept_verbatim() {
         let response = anthropic_response(
-            &json!([server_tool_use(), search_result(), {"type": "text", "text": "Found it."}]),
+            &json!([
+                {"type": "text", "text": "Found "},
+                server_tool_use(),
+                search_result(),
+                {"type": "text", "text": "it."},
+            ]),
             "end_turn",
         )
         .await;
@@ -2421,13 +2446,21 @@ mod reasoning_tests {
                 {"type": "thinking", "thinking": "search first", "signature": "sig"},
                 redacted.clone(),
                 server_tool_use(),
+                {"type": "text", "text": "first "},
                 {"type": "tool_use", "id": "c1", "name": "Read", "input": {"path": "a"}},
+                {"type": "text", "text": "second"},
             ]),
             "tool_use",
         )
         .await;
 
         assert_eq!(response.tool_calls.len(), 1, "{response:?}");
+        let call = &response.tool_calls[0];
+        assert_eq!(call.call_id, "c1");
+        assert_eq!(call.fn_name, "Read");
+        assert_eq!(call.fn_arguments, json!({"path": "a"}));
+        assert_eq!(response.finish_reason.as_deref(), Some("tool_use"));
+        assert_eq!(response.content, "first second");
         assert_eq!(response.raw_blocks, [raw(server_tool_use())]);
         assert!(
             response.reasoning.contains(&ReasoningPart::Text {

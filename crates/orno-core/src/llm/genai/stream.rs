@@ -794,12 +794,37 @@ mod tests {
         assert!(response.tool_calls.is_empty());
     }
 
+    #[rstest]
+    #[case::split(&["{\"x\":", "1}"], "{\"x\":1}")]
+    #[case::empty(&[], "")]
+    #[tokio::test]
+    async fn streamed_anthropic_response_keeps_text_and_usage(
+        #[case] chunks: &[&str],
+        #[case] expected: &str,
+    ) {
+        let mut frames = vec![message_start(
+            json!({"input_tokens": 12, "output_tokens": 1}),
+        )];
+        for (index, &chunk) in (0..).zip(chunks) {
+            frames.extend(text_block(index, &[chunk]));
+        }
+        frames.extend(message_end("end_turn", json!({"output_tokens": 5})));
+
+        let (response, texts) = streamed(sse(&frames)).await;
+
+        assert_eq!(texts, chunks);
+        assert_eq!(response.content, expected);
+        assert_eq!(usage_counts(&response), Some((12, 5, 17, None, None, None)));
+        assert_eq!(response.finish_reason.as_deref(), Some("end_turn"));
+        assert!(response.tool_calls.is_empty());
+    }
+
     #[tokio::test]
     async fn streamed_tool_calls_arrive_with_parsed_arguments_after_the_prose() {
         let mut frames = vec![message_start(
             json!({"input_tokens": 9, "output_tokens": 1}),
         )];
-        frames.extend(text_block(0, &["Let me ", "look."]));
+        frames.extend(text_block(0, &["first", " "]));
         frames.extend(tool_block(
             1,
             "toolu_1",
@@ -812,6 +837,7 @@ mod tests {
         ));
         // A call without input deltas still has object arguments, not a string.
         frames.extend(tool_block(2, "toolu_2", "Respond", &[]));
+        frames.extend(text_block(3, &["second"]));
         frames.extend(message_end("tool_use", json!({"output_tokens": 20})));
 
         let (response, texts) = streamed(sse(&frames)).await;
@@ -828,8 +854,8 @@ mod tests {
             ])
         );
         assert_eq!(response.finish_reason.as_deref(), Some("tool_use"));
-        assert_eq!(response.content, "Let me look.");
-        assert_eq!(texts, ["Let me ", "look."]);
+        assert_eq!(response.content, "first second");
+        assert_eq!(texts, ["first", " ", "second"]);
     }
 
     #[tokio::test]
@@ -859,14 +885,18 @@ mod tests {
             json!({"type": "redacted_thinking", "data": "opaque-blob"}),
         ));
         frames.push(block_stop(1));
-        frames.extend(tool_block(2, "c1", "Read", &["{\"path\":", "\"a\"}"]));
+        frames.extend(text_block(2, &["first "]));
+        frames.extend(tool_block(3, "c1", "Read", &["{\"path\":", "\"a\"}"]));
+        frames.extend(text_block(4, &["second"]));
         frames.extend(message_end("tool_use", json!({"output_tokens": 2})));
         let equivalent = json!({
             "id": "msg_1", "type": "message", "role": "assistant", "model": "claude",
             "content": [
                 {"type": "thinking", "thinking": "read it first", "signature": "sig"},
                 {"type": "redacted_thinking", "data": "opaque-blob"},
+                {"type": "text", "text": "first "},
                 {"type": "tool_use", "id": "c1", "name": "Read", "input": {"path": "a"}},
+                {"type": "text", "text": "second"},
             ],
             "stop_reason": "tool_use",
             "usage": {"input_tokens": 5, "output_tokens": 2},
@@ -886,6 +916,8 @@ mod tests {
             complete_reply.reasoning
         );
         assert_eq!(stream_reply.reasoning, complete_reply.reasoning);
+        assert_eq!(stream_reply.content, "first second");
+        assert_eq!(complete_reply.content, "first second");
         assert_eq!(
             tool_calls_json(&stream_reply),
             tool_calls_json(&complete_reply)
@@ -898,21 +930,22 @@ mod tests {
         let mut frames = vec![message_start(
             json!({"input_tokens": 5, "output_tokens": 1}),
         )];
+        frames.extend(text_block(0, &["Found "]));
         frames.push(block_start(
-            0,
+            1,
             json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}),
         ));
         frames.push(block_delta(
-            0,
+            1,
             json!({"type": "input_json_delta", "partial_json": "{\"query\": \"q\"}"}),
         ));
-        frames.push(block_stop(0));
+        frames.push(block_stop(1));
         frames.push(block_start(
-            1,
+            2,
             json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []}),
         ));
-        frames.push(block_stop(1));
-        frames.extend(text_block(2, &["Found ", "it."]));
+        frames.push(block_stop(2));
+        frames.extend(text_block(3, &["it."]));
         frames.extend(message_end("end_turn", json!({"output_tokens": 4})));
 
         let (response, texts) = streamed(sse(&frames)).await;
