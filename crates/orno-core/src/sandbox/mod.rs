@@ -94,9 +94,17 @@ impl SandboxSpec {
     /// This spec plus root binds by [`root_write_modes`]: read-only roots bound read-only, skipped ones not
     /// at all, writable ones not when in a listed path, read-only when holding one, else writable.
     ///
+    /// `bound_workspace` is the root of a worktree-bound call under a read-only sandbox: it never
+    /// gets a writable bind wherever it resolves.
+    ///
     /// Errors: `SandboxError::InvalidPath` for an unresolvable root or `rw` path, an `rw` path overlapping
-    /// an `ro` root, or an `ro` root behind a symlink Bash could replace in a writable mount.
-    pub(crate) fn with_root_binds(&self, roots: &[Root]) -> Result<Self, SandboxError> {
+    /// an `ro` root, an `ro` root behind a symlink Bash could replace in a writable mount, or a bound
+    /// workspace mounted under its given path that now resolves elsewhere.
+    pub(crate) fn with_root_binds(
+        &self,
+        roots: &[Root],
+        bound_workspace: Option<&Path>,
+    ) -> Result<Self, SandboxError> {
         self.refuse_dotdot()?;
         if let Some(root) = roots.iter().find(|root| has_dotdot(root.path())) {
             return Err(invalid_root(root.path(), DOTDOT_REASON));
@@ -115,9 +123,11 @@ impl SandboxSpec {
         self.check_rw_clear_of_ro_roots(roots, &locations, &modes)?;
         for ((root, location), mode) in roots.iter().zip(locations).zip(modes) {
             let path = location.into_iter().next().expect("every root was located");
-            if mode == Some(RootMode::Rw) {
-                self.refuse_moved_read_only_root(root.path(), &path)?;
+            let bound = mode.is_some() && bound_workspace == Some(root.path());
+            if bound {
+                self.refuse_moved_workspace(root.path(), &path)?;
             }
+            let mode = if bound { Some(RootMode::Ro) } else { mode };
             let bind = match mode {
                 None => None,
                 Some(RootMode::Ro) if self.ro.contains(&path) => None,
@@ -149,13 +159,9 @@ impl SandboxSpec {
         Ok(spec)
     }
 
-    /// Refuses a writable root that `ro` lists under its declared path but that now resolves
-    /// elsewhere: the read-only workspace binding no longer names the directory Bash would open.
-    fn refuse_moved_read_only_root(
-        &self,
-        root: &Path,
-        resolved: &Path,
-    ) -> Result<(), SandboxError> {
+    /// Refuses a bound workspace that `ro` lists under its given path but that now resolves
+    /// elsewhere: the read-only binding no longer names the directory Bash would open.
+    fn refuse_moved_workspace(&self, root: &Path, resolved: &Path) -> Result<(), SandboxError> {
         let declared = declared_path(root);
         if declared != resolved
             && self
@@ -166,7 +172,7 @@ impl SandboxSpec {
             warn!(
                 root.path = %root.display(),
                 root.resolved = %resolved.display(),
-                "read-only root resolves elsewhere than when it was bound"
+                "read-only workspace resolves elsewhere than when it was bound"
             );
             return Err(invalid_root(
                 root,

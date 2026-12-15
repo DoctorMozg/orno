@@ -164,20 +164,14 @@ impl AgentNodeRequest {
     /// so the call cannot write the main checkout.
     pub fn bind_workspace(&mut self, dir: &Path) {
         self.workspace = Some(dir.to_path_buf());
-        let old_root = self
-            .policy
-            .roots
-            .first()
-            .map(|root| root.path().to_path_buf());
-        // A read-only sandbox mounts the workspace by its resolved identity, so the
-        // policy root takes that identity too and Bash derives the same mount later.
-        let root = match self.policy.sandbox.as_mut() {
-            Some(sandbox) => move_sandbox_into(sandbox, old_root.as_deref(), dir),
-            None => dir.to_path_buf(),
+        let old_root = if let Some(first) = self.policy.roots.first_mut() {
+            Some(std::mem::replace(first, Root::rw(dir)))
+        } else {
+            self.policy.roots.push(Root::rw(dir));
+            None
         };
-        match self.policy.roots.first_mut() {
-            Some(first) => *first = Root::rw(root),
-            None => self.policy.roots.push(Root::rw(root)),
+        if let Some(sandbox) = self.policy.sandbox.as_mut() {
+            move_sandbox_into(sandbox, old_root.as_ref().map(Root::path), dir);
         }
     }
 }
@@ -191,13 +185,8 @@ pub(crate) fn move_sandbox_from_current_dir(sandbox: &mut SandboxSpec, dir: &Pat
 /// Make `dir` the sandbox's working tree. Mounts under `old_root`
 /// (the directory the call would otherwise work in) move to the same
 /// relative path in `dir`, so a bound call cannot write the main checkout.
-/// Returns the path the sandbox mounts for `dir`: its resolved identity when the
-/// sandbox is read-only and resolution succeeds, else `dir` itself.
-pub(crate) fn move_sandbox_into(
-    sandbox: &mut SandboxSpec,
-    old_root: Option<&Path>,
-    dir: &Path,
-) -> PathBuf {
+/// A read-only sandbox mounts `dir` by its resolved identity when resolution succeeds.
+pub(crate) fn move_sandbox_into(sandbox: &mut SandboxSpec, old_root: Option<&Path>, dir: &Path) {
     let read_only = sandbox.rw.is_empty();
     // Match the canonical identity Bash uses when it derives policy-root binds.
     let canonical_dir = if read_only {
@@ -224,7 +213,6 @@ pub(crate) fn move_sandbox_into(
     if !mounts.iter().any(|path| path == dir) {
         mounts.push(dir.to_path_buf());
     }
-    dir.to_path_buf()
 }
 
 /// Moves mounts under `old_root` to the same place in `dir`, dropping those

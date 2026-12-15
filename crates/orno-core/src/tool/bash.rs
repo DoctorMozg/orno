@@ -131,6 +131,7 @@ impl BashHandler {
         let backend = require_prepared(self.backend.as_ref()).map_err(|e| sandbox_denied(&e))?;
         let spec = spec.clone();
         let roots = inv.roots.to_vec();
+        let bound = read_only_workspace(inv, &spec);
         let check_paths = inv.has_identity_protection();
         let args = ["-c".to_string(), script.to_string()];
         let prepared = run_blocking("Bash", move || {
@@ -143,7 +144,7 @@ impl BashHandler {
                     },
                 };
                 let spec = spec
-                    .with_root_binds(&roots)
+                    .with_root_binds(&roots, bound.as_deref())
                     .map_err(|e| sandbox_denied(&e))?;
                 if !check_paths {
                     return backend
@@ -197,6 +198,13 @@ enum PreparedBash {
         backend: Arc<dyn SandboxBackend>,
         args: [String; 2],
     },
+}
+
+/// A read-only sandbox keeps the bound worktree read-only wherever it resolves.
+fn read_only_workspace(inv: &ToolInvocation<'_>, spec: &SandboxSpec) -> Option<PathBuf> {
+    inv.workspace
+        .filter(|_| spec.rw.is_empty())
+        .map(Path::to_path_buf)
 }
 
 fn canonical_mounts(spec: &SandboxSpec) -> Result<Vec<PathBuf>, ToolError> {

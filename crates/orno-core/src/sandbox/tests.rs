@@ -319,7 +319,7 @@ fn with_root_binds_never_widens_the_listed_sandbox(
         network: false,
     };
 
-    let got = listed.with_root_binds(&roots).expect("roots resolve");
+    let got = listed.with_root_binds(&roots, None).expect("roots resolve");
 
     assert_eq!(got.ro, all_at(&w, &[listed_ro, added_ro].concat()), "ro");
     assert_eq!(got.rw, all_at(&w, &[listed_rw, added_rw].concat()), "rw");
@@ -353,7 +353,7 @@ fn with_root_binds_refuses_an_ro_root_behind_a_link_in_a_writable_mount(
     let roots = vec![Root::rw(&w), Root::ro(w.join(ro_root))];
 
     let err = spec(&[], &[], false)
-        .with_root_binds(&roots)
+        .with_root_binds(&roots, None)
         .expect_err("Bash could replace the link");
 
     let SandboxError::InvalidPath { field, reason, .. } = err else {
@@ -371,7 +371,7 @@ fn with_root_binds_keeps_an_ro_root_behind_a_link_outside_every_writable_mount()
     let roots = vec![Root::rw(w.join("work")), Root::ro(w.join("link_to_ro"))];
 
     let got = spec(&[], &[], false)
-        .with_root_binds(&roots)
+        .with_root_binds(&roots, None)
         .expect("the link is not mounted writable");
 
     assert_eq!(got.ro, vec![w.join("ro_dir")]);
@@ -386,7 +386,7 @@ fn with_root_binds_keeps_an_ro_root_behind_a_link_under_a_read_only_mount() {
     let listed = spec(&[&w.join("sealed")], &[&w.join("target")], false);
 
     let got = listed
-        .with_root_binds(&roots)
+        .with_root_binds(&roots, None)
         .expect("a read-only mount sits over the link");
 
     assert!(got.ro.contains(&w.join("sealed/real")), "{got:?}");
