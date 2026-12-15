@@ -443,7 +443,8 @@ impl OrnoChatMessage {
 /// A model reply.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LlmResponse {
-    /// Text of the reply; empty when the turn is only tool calls.
+    /// All text blocks in provider order, including prose around tool calls.
+    /// No separators are inserted because blocks can split a single JSON value.
     pub content: String,
     /// Provider-reported stop reason, when given.
     #[serde(default)]
