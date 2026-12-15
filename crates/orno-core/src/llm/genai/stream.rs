@@ -819,12 +819,18 @@ mod tests {
         assert!(response.tool_calls.is_empty());
     }
 
+    #[rstest]
+    #[case::before(&["Let me ", "look."], "Let me look.")]
+    #[case::around(&["first", " ", "second"], "first second")]
     #[tokio::test]
-    async fn streamed_tool_calls_arrive_with_parsed_arguments_after_the_prose() {
+    async fn streamed_tool_calls_preserve_prose_and_arguments(
+        #[case] chunks: &[&str],
+        #[case] expected: &str,
+    ) {
         let mut frames = vec![message_start(
             json!({"input_tokens": 9, "output_tokens": 1}),
         )];
-        frames.extend(text_block(0, &["first", " "]));
+        frames.extend(text_block(0, &chunks[..2]));
         frames.extend(tool_block(
             1,
             "toolu_1",
@@ -837,7 +843,9 @@ mod tests {
         ));
         // A call without input deltas still has object arguments, not a string.
         frames.extend(tool_block(2, "toolu_2", "Respond", &[]));
-        frames.extend(text_block(3, &["second"]));
+        if !chunks[2..].is_empty() {
+            frames.extend(text_block(3, &chunks[2..]));
+        }
         frames.extend(message_end("tool_use", json!({"output_tokens": 20})));
 
         let (response, texts) = streamed(sse(&frames)).await;
@@ -854,8 +862,8 @@ mod tests {
             ])
         );
         assert_eq!(response.finish_reason.as_deref(), Some("tool_use"));
-        assert_eq!(response.content, "first second");
-        assert_eq!(texts, ["first", " ", "second"]);
+        assert_eq!(response.content, expected);
+        assert_eq!(texts, chunks);
     }
 
     #[tokio::test]
