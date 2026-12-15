@@ -114,13 +114,58 @@ describe("run_finished protocol", () => {
     ["a negative cost", JSON.stringify({ ...validUsage, cost_usd: -0.5 })],
   ];
 
-  function runWith(settings) {
+  function runWith(settings, onEvent) {
     const events = [];
     const outcome = orno.run(() => ({ budget }), () => "done", {
       workerEnv: { ...process.env, ...settings },
-      onEvent: ({ event }) => events.push(event.type),
+      onEvent: (envelope) => {
+        events.push(envelope.event.type);
+        onEvent?.(envelope);
+      },
     });
     return { outcome, events };
+  }
+
+  test("run result usage is isolated from event callback mutation", async () => {
+    const zeroUsage = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+    let finished;
+    const { outcome } = runWith({ ORNO_TEST_RUN_USAGE: JSON.stringify(zeroUsage) }, (envelope) => {
+      if (envelope.event.type !== "run_finished") return;
+      finished = envelope;
+      Object.assign(envelope.event.usage, { input_tokens: 42, output_tokens: 42, total_tokens: 42 });
+    });
+    const result = await outcome;
+
+    assert.ok(finished);
+    assert.deepEqual(finished.event.usage, { input_tokens: 42, output_tokens: 42, total_tokens: 42 });
+    assert.deepEqual(result.usage, zeroUsage);
+    finished.event.usage.total_tokens = 84;
+    assert.deepEqual(result.usage, zeroUsage);
+  });
+
+  for (const [mode, kind] of [["ok", "protocol"], ["failed", "budget_exceeded"]]) {
+    test(`onEvent cannot repair invalid usage on a run in ${mode} mode`, async () => {
+      const originalTotals = [];
+      const { outcome } = runWith({
+        ORNO_TEST_RUN_FINISHED: mode,
+        ORNO_TEST_RUN_USAGE: JSON.stringify({ ...validUsage, total_tokens: -1 }),
+      }, ({ event }) => {
+        if (event.type !== "run_finished") return;
+        originalTotals.push(event.usage.total_tokens);
+        event.usage.total_tokens = 23;
+      });
+
+      await assert.rejects(outcome, (error) => {
+        assert.ok(error instanceof orno.OrnoError, String(error));
+        assert.equal(error.kind, kind);
+        assert.match(error.message, /usage/);
+        if (mode === "failed") {
+          assert.deepEqual(error.details, { kind: "budget_exceeded", budget_kind: "tokens" });
+        }
+        return true;
+      });
+      assert.deepEqual(originalTotals, [-1]);
+    });
   }
 
   test("a run without run_finished is a protocol error, not a warning", async () => {

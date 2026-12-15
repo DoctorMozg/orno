@@ -629,7 +629,7 @@ class _Session:
 
     async def _start(
         self, plan: Plan, options: _Options
-    ) -> tuple[RunContext, _RunDeadline]:
+    ) -> tuple[RunContext, dict[str, object], _RunDeadline]:
         try:
             async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
                 frame = await self._worker.read()
@@ -674,17 +674,16 @@ class _Session:
         }
         if options.hooks:
             start_frame["hooks"] = list(options.hooks)
-        await self._worker.send(start_frame)
         context = create_run_context(base, spec, self._dispatch)
         run_deadline = _RunDeadline.arm(
             spec, options.timeout_secs, self._worker.elapsed()
         )
-        return context, run_deadline
+        return context, start_frame, run_deadline
 
     async def run(
         self, plan: Plan, callback: RunCallback[OutputT], options: _Options
     ) -> RunResult[OutputT]:
-        ctx, run_deadline = await self._start(plan, options)
+        ctx, start_frame, run_deadline = await self._start(plan, options)
         invocation: asyncio.Task[tuple[OutputT] | None] | None = None
         terminal: Finished | None = None
         failure_details: dict[str, JsonValue] | None = None
@@ -693,21 +692,26 @@ class _Session:
         try:
             try:
                 async with deadline:
+                    await self._worker.send(start_frame)
                     while frame := await self._worker.read():
                         match frame["type"]:
                             case "event":
                                 event = frame["event"]["event"]
-                                finished = event.get("type") == "run_finished"
-                                if finished:
+                                usage_error = None
+                                if event.get("type") == "run_finished":
                                     details = event.get("error")
                                     if isinstance(details, dict):
                                         failure_details = details.copy()
-                                _deliver_event(options, frame["event"])
-                                if finished:
                                     usage = event.get("usage")
-                                    if not is_run_usage(usage):
-                                        raise _invalid_usage(event, failure_details)
-                                    run_usage = usage.copy()
+                                    if is_run_usage(usage):
+                                        run_usage = usage.copy()
+                                    else:
+                                        usage_error = _invalid_usage(
+                                            event, failure_details
+                                        )
+                                _deliver_event(options, frame["event"])
+                                if usage_error is not None:
+                                    raise usage_error
                             case "started" if invocation is None:
                                 invocation = asyncio.create_task(
                                     self._invoke(callback, ctx)
