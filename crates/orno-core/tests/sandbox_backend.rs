@@ -18,12 +18,52 @@ use orno_core::agent::{Agent, AgentRequest, AgentRun};
 use orno_core::events::{InMemorySink, Redactor, ToolDenialCode};
 use orno_core::llm::{OrnoChatMessage, ScriptedTransport};
 #[cfg(feature = "sandbox")]
-use orno_core::node::{NodeExecutor, NodeRequest, ShellNodeRequest, shell::ShellExecutor};
+use orno_core::node::NodeRequest;
+use orno_core::node::{
+    AgentExecutor, DEFAULT_MAX_NODE_OUTPUT_BYTES, MergeDeps, MergeExecutor, ShellExecutor,
+    ShellNodeRequest, ShellOutput, WorktreeExecutor,
+};
 use orno_core::sandbox::{Bwrap, SandboxBackend, SandboxSite, SandboxSpec, prepare};
 use orno_core::tool::{ToolHandler, builtin_handlers};
 use serde_json::json;
 #[cfg(feature = "sandbox")]
 use tokio::process::Command;
+
+#[test]
+fn public_node_facade_exposes_executors_and_typed_shell() {
+    type ShellFields = (String, String, Option<i64>, Option<i32>, bool);
+
+    fn assert_executor<T: orno_core::node::NodeExecutor>() {}
+    fn typed_output(_: &impl Future<Output = Result<ShellOutput, orno_core::error::NodeError>>) {}
+
+    assert_executor::<AgentExecutor>();
+    assert_executor::<WorktreeExecutor>();
+    assert_executor::<MergeExecutor>();
+    assert_executor::<ShellExecutor>();
+    let _: fn(MergeDeps) -> Result<MergeExecutor, orno_core::PipelineError> = MergeExecutor::new;
+    let _: usize = DEFAULT_MAX_NODE_OUTPUT_BYTES;
+
+    let request = ShellNodeRequest {
+        command: "true".into(),
+        args: Vec::new(),
+        stdin: None,
+        env: Default::default(),
+        timeout: None,
+        sandbox: None,
+        cwd: None,
+    };
+    typed_output(&ShellExecutor::default().run_shell("run_test", "shell#1", request));
+
+    let _: fn(ShellOutput) -> ShellFields = |output| {
+        (
+            output.stdout,
+            output.stderr,
+            output.exit_code,
+            output.signal,
+            output.timed_out,
+        )
+    };
+}
 
 fn sandbox(root: &Path) -> SandboxSpec {
     SandboxSpec {
@@ -189,6 +229,8 @@ impl SandboxBackend for TestBackend {
 #[cfg(feature = "sandbox")]
 #[tokio::test(flavor = "current_thread")]
 async fn prepare_accepts_an_injected_backend_used_by_bash_and_shell() {
+    use orno_core::node::NodeExecutor;
+
     let dir = tempfile::tempdir().expect("tempdir");
     let base = dir.path().canonicalize().expect("tempdir path");
     let mut spec = sandbox(Path::new("."));

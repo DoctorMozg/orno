@@ -17,9 +17,10 @@ use super::*;
 use crate::error::{LlmError, NodeError, TapeError};
 use crate::events::InMemorySink;
 use crate::llm::{OrnoChatMessage, OrnoChatToolCall};
-use crate::node::shell::ShellExecutor;
-use crate::node::worktree::WorktreeExecutor;
-use crate::node::{NodeExecutor, NodeRequest, NodeResponse};
+use crate::node::{
+    NodeExecutor, NodeRequest, NodeResponse, ShellExecutor, ShellNodeRequest, ShellOutput,
+    WorktreeExecutor,
+};
 use crate::pipeline::Root;
 
 /// Three agent calls, each fed the previous answer.
@@ -2015,13 +2016,22 @@ struct ShellSpawnFixture {
 impl NodeExecutor for ShellSpawnFixture {
     async fn execute(
         &self,
-        run_id: &str,
-        id: &str,
+        _run_id: &str,
+        _id: &str,
         request: NodeRequest,
     ) -> Result<NodeResponse, NodeError> {
+        panic!("unexpected untyped command dispatch: {request:?}");
+    }
+
+    async fn run_shell(
+        &self,
+        run_id: &str,
+        id: &str,
+        request: ShellNodeRequest,
+    ) -> Result<ShellOutput, NodeError> {
         self.attempts.fetch_add(1, Ordering::Relaxed);
         let error = ShellExecutor::default()
-            .execute(run_id, id, request)
+            .run_shell(run_id, id, request)
             .await
             .expect_err("fixture command does not exist");
         let NodeError::Execution { source, .. } = &error else {

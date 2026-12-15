@@ -23,17 +23,17 @@ use crate::events::{Event, EventSink, MergeStatus, Redactor};
 use crate::pipeline::GitSpec;
 use crate::util::git::{self, GitOutput, Tree};
 
-use super::worktree::{WorktreeExecutor, branch_of};
+use super::worktree::branch_of;
 use super::{
     MergeBranch, MergeNodeRequest, NodeExecutor, NodeRequest, NodeResponse, ShellNodeRequest,
-    move_sandbox_from_current_dir,
+    ShellOutput, WorktreeExecutor, move_sandbox_from_current_dir,
 };
 
 /// What [`MergeExecutor`] borrows from the rest of the run.
 pub struct MergeDeps {
     /// Owns the run directory and the lock `git worktree add` needs.
     pub worktrees: Arc<WorktreeExecutor>,
-    /// Runs the verify command.
+    /// Runs the verify command through [`NodeExecutor::run_shell`].
     pub shell: Arc<dyn NodeExecutor>,
     pub sink: Arc<dyn EventSink>,
     pub redactor: Arc<Redactor>,
@@ -331,22 +331,10 @@ impl Pass<'_> {
         let Some(template) = self.verify else {
             return Ok(Step::merged(self.head().await?));
         };
-        let ran = self.run_verify(template.clone()).await;
-        let failure = match &ran {
+        let failure = match self.run_verify(template.clone()).await {
+            Ok(output) if !output.timed_out && output.exit_code == Some(0) => None,
+            Ok(output) => Some(output.stderr),
             Err(error) => Some(format!("verify could not run: {error}")),
-            Ok(response) => {
-                let output = &response.output;
-                let timed_out = output.get("timed_out").and_then(Value::as_bool) == Some(true);
-                let passed =
-                    !timed_out && output.get("exit_code").and_then(Value::as_i64) == Some(0);
-                (!passed).then(|| {
-                    output
-                        .get("stderr")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string()
-                })
-            },
         };
         let Some(stderr) = failure else {
             let merged = self.head().await?;
@@ -361,7 +349,7 @@ impl Pass<'_> {
         ))
     }
 
-    async fn run_verify(&self, mut request: ShellNodeRequest) -> Result<NodeResponse, NodeError> {
+    async fn run_verify(&self, mut request: ShellNodeRequest) -> Result<ShellOutput, NodeError> {
         let dir = self.staging.work.clone();
         request.cwd = Some(dir.clone());
         if let Some(mut sandbox) = request.sandbox.take() {
@@ -380,7 +368,7 @@ impl Pass<'_> {
         self.exec
             .deps
             .shell
-            .execute(self.run_id, self.id, NodeRequest::Shell(request))
+            .run_shell(self.run_id, self.id, request)
             .await
     }
 

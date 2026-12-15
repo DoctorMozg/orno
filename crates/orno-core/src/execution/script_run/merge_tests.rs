@@ -1,16 +1,19 @@
 //! `ctx.merge` through the runner, against real git in a scratch repository.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rstest::rstest;
 use serde_json::{Value, json};
 
 use super::tests::{
-    FakeTransport, Finished, Script, TapeSetup, run_script_with, script, spec_json,
-    without_kept_worktrees,
+    FakeTransport, Finished, GenericOnlyShell, Script, TapeSetup, run_script_with, script,
+    spec_json, without_kept_worktrees,
 };
 use super::worktree_tests::Fixture;
 use super::*;
+use crate::error::NodeError;
+use crate::node::{NodeExecutor, NodeRequest, NodeResponse, ShellNodeRequest, ShellOutput};
 use crate::sandbox::probe_test::{Probe, with_heartbeat};
 use crate::util::git::test_repo;
 
@@ -643,6 +646,190 @@ async fn the_target_moves_only_after_verify_passes() {
     );
 }
 
+const EXISTING_TARGET: &str = "refs/heads/orno/integrate";
+const TYPED_VERIFY_DIAGNOSTIC: &str = "typed verifier rejected staged change";
+const VERIFY_LIMIT_SECS: u64 = 30;
+
+struct TypedMergeVerifier {
+    exit_code: Option<i64>,
+    signal: Option<i32>,
+    timed_out: bool,
+    typed_calls: AtomicUsize,
+    generic_calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl NodeExecutor for TypedMergeVerifier {
+    async fn execute(
+        &self,
+        _run_id: &str,
+        id: &str,
+        _request: NodeRequest,
+    ) -> Result<NodeResponse, NodeError> {
+        self.generic_calls.fetch_add(1, Ordering::Relaxed);
+        Err(NodeError::Execution {
+            id: id.to_string(),
+            source: std::io::Error::other("merge verify called generic execute").into(),
+        })
+    }
+
+    async fn run_shell(
+        &self,
+        run_id: &str,
+        id: &str,
+        request: ShellNodeRequest,
+    ) -> Result<ShellOutput, NodeError> {
+        assert_eq!(run_id, "run_test");
+        assert_eq!(id, "merge#1");
+        assert_eq!(
+            request.timeout,
+            Some(Duration::from_secs(VERIFY_LIMIT_SECS))
+        );
+        let cwd = request.cwd.expect("verification has a staging directory");
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("fa.txt")).expect("staging contains the change"),
+            "A\n"
+        );
+        self.typed_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(ShellOutput {
+            stdout: String::new(),
+            stderr: TYPED_VERIFY_DIAGNOSTIC.to_string(),
+            exit_code: self.exit_code,
+            signal: self.signal,
+            timed_out: self.timed_out,
+        })
+    }
+}
+
+fn existing_target_merge_script(real_exit_code: i64) -> Script {
+    merge_script_with_check(
+        r#"const a = await mk("a"); await put(a, "fa.txt", "A");
+           return await ctx.merge({ into, branches: [a], verify: "check" });"#,
+        Some(json!({
+            "argv": ["sh", "-c", format!("echo configured verifier >&2; exit {real_exit_code}")],
+            "timeout_secs": VERIFY_LIMIT_SECS,
+        })),
+    )
+}
+
+#[rstest]
+#[case::success(0)]
+#[case::failure(7)]
+#[tokio::test]
+async fn real_verify_controls_publication_of_an_existing_target(#[case] exit_code: i64) {
+    let fx = Fixture::new();
+    let before = fx.git(&["rev-parse", "HEAD"]);
+    fx.git(&["branch", "orno/integrate", &before]);
+
+    let done = run(&fx, &existing_target_merge_script(exit_code)).await;
+
+    let result = output(&done);
+    let tip = fx.git(&["rev-parse", EXISTING_TARGET]);
+    assert_eq!(result["head_sha"], tip);
+    if exit_code == 0 {
+        assert_eq!(statuses(&result), pairs(&[("a", "merged")]));
+        assert_ne!(tip, before);
+        assert_eq!(fx.git(&["show", "orno/integrate:fa.txt"]), "A");
+    } else {
+        assert_eq!(statuses(&result), pairs(&[("a", "verify_failed")]));
+        assert_eq!(tip, before);
+        assert_eq!(result["results"][0]["stderr_tail"], "configured verifier");
+    }
+}
+
+#[rstest]
+#[case::success(Some(0), None, false, true)]
+#[case::failure(Some(7), None, false, false)]
+#[case::signal(None, Some(15), false, false)]
+#[case::timeout(None, None, true, false)]
+#[tokio::test]
+async fn typed_verify_controls_publication_of_an_existing_target(
+    #[case] typed_exit_code: Option<i64>,
+    #[case] signal: Option<i32>,
+    #[case] timed_out: bool,
+    #[case] should_publish: bool,
+) {
+    let fx = Fixture::new();
+    let before = fx.git(&["rev-parse", "HEAD"]);
+    fx.git(&["branch", "orno/integrate", &before]);
+    let verifier = Arc::new(TypedMergeVerifier {
+        exit_code: typed_exit_code,
+        signal,
+        timed_out,
+        typed_calls: AtomicUsize::new(0),
+        generic_calls: AtomicUsize::new(0),
+    });
+    let real_exit_code = if should_publish { 7 } else { 0 };
+
+    let done = run_script_with(
+        &existing_target_merge_script(real_exit_code),
+        FakeTransport::echo(),
+        4,
+        TapeSetup {
+            repo: Some(fx.path()),
+            merge_shell_executor: Some(verifier.clone()),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+
+    let result = output(&done);
+    let tip = fx.git(&["rev-parse", EXISTING_TARGET]);
+    assert_eq!(result["head_sha"], tip);
+    if should_publish {
+        assert_ne!(tip, before, "typed success advances the existing ref");
+        assert_eq!(
+            fx.git(&["rev-parse", "orno/integrate^1"]),
+            before,
+            "the published merge advances from the existing tip"
+        );
+        assert_eq!(fx.git(&["show", "orno/integrate:fa.txt"]), "A");
+        assert_eq!(statuses(&result), pairs(&[("a", "merged")]));
+        assert_eq!(result["results"][0]["sha"], tip);
+    } else {
+        assert_eq!(tip, before, "typed failure preserves the exact target SHA");
+        assert_eq!(statuses(&result), pairs(&[("a", "verify_failed")]));
+        assert!(result["results"][0].get("sha").is_none());
+        assert_eq!(result["results"][0]["stderr_tail"], TYPED_VERIFY_DIAGNOSTIC);
+    }
+    assert_eq!(verifier.typed_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(verifier.generic_calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn merge_verify_refuses_an_executor_without_typed_shell_support() {
+    let fx = Fixture::new();
+    let before = fx.git(&["rev-parse", "HEAD"]);
+    fx.git(&["branch", "orno/integrate", &before]);
+    let verifier = Arc::new(GenericOnlyShell::default());
+
+    let done = run_script_with(
+        &existing_target_merge_script(0),
+        FakeTransport::echo(),
+        4,
+        TapeSetup {
+            repo: Some(fx.path()),
+            merge_shell_executor: Some(verifier.clone()),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+
+    let result = output(&done);
+    assert_eq!(statuses(&result), pairs(&[("a", "verify_failed")]));
+    assert_eq!(result["head_sha"], before);
+    assert_eq!(fx.git(&["rev-parse", EXISTING_TARGET]), before);
+    assert!(result["results"][0].get("sha").is_none());
+    let diagnostic = result["results"][0]["stderr_tail"]
+        .as_str()
+        .expect("verify failure diagnostic");
+    assert!(
+        diagnostic.starts_with("verify could not run:"),
+        "{diagnostic}"
+    );
+    assert_eq!(verifier.calls.load(Ordering::Relaxed), 0);
+}
+
 #[tokio::test]
 async fn a_verify_that_rewrites_tracked_files_does_not_spoil_the_next_merge() {
     let fx = Fixture::new();
@@ -659,6 +846,60 @@ async fn a_verify_that_rewrites_tracked_files_does_not_spoil_the_next_merge() {
         pairs(&[("a", "merged"), ("b", "merged")])
     );
     assert_eq!(fx.git(&["show", "orno/integrate:a.txt"]), "B");
+}
+
+#[tokio::test]
+async fn git_merge_diagnostics_are_protected_in_both_the_step_event_and_result() {
+    let fx = Fixture::new();
+    let source = "merge-private@example.invalid";
+    std::fs::write(fx.path().join("verify.txt"), source).expect("write fixture");
+    fx.git(&["add", "verify.txt"]);
+    fx.git(&["commit", "-qm", "add verify fixture"]);
+    let mut plan = spec_json(&json!({"max_agent_calls": 1, "timeout_secs": 30}));
+    plan["git"] = json!({ "repo": ".", "max_worktrees": 1, "merge_into": ["orno/*"] });
+    plan["middleware"]["pii"] = tests::email_pii("redact");
+    plan["commands"]["sh"] = json!({"argv": ["sh", "-c"]});
+    plan["commands"]["verify"] = json!({
+        "argv": ["sh", "-c", r#"
+            test -e staged.txt &&
+            test "$(git rev-parse --abbrev-ref HEAD)" = HEAD &&
+            test -s verify.txt && cat verify.txt >&2 &&
+            printf 'emitted\n' > "$(git rev-parse --git-common-dir)/verify-emitted"
+            exit 1
+        "#]
+    });
+    let s = script(
+        &plan,
+        r#"const a = await ctx.worktree.create({ name: "a" });
+           const staged = await ctx.cmd.sh(["echo stage > staged.txt"], {workspace: a});
+           if (!staged.ok) throw new Error(staged.stderr);
+           return await ctx.merge({ into: "orno/integrate", branches: [a], verify: "verify" });"#,
+    );
+
+    let done = run(&fx, &s).await;
+
+    let result = output(&done);
+    assert_eq!(
+        std::fs::read_to_string(fx.path().join(".git/verify-emitted"))
+            .expect("verifier acknowledgement"),
+        "emitted\n"
+    );
+    let merge_steps = steps(&done);
+    let [step] = merge_steps.as_slice() else {
+        panic!("one typed merge event: {merge_steps:?}");
+    };
+    assert_eq!(step["node_id"], "merge#1");
+    assert_eq!(step["status"], "verify_failed");
+    assert_eq!(
+        step["stderr_tail"],
+        "[output omitted: incomplete git diagnostic]"
+    );
+    assert_eq!(result["results"][0]["stderr_tail"], step["stderr_tail"]);
+    assert!(
+        !serde_json::to_string(&done.events)
+            .expect("events JSON")
+            .contains(source)
+    );
 }
 
 #[tokio::test]

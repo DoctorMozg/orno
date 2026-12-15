@@ -175,6 +175,86 @@ fn derived_worktree_identity_is_checked_before_git_mutation() {
 }
 
 #[test]
+fn merge_step_omits_private_verify_stderr_on_the_cli() {
+    const DIAGNOSTIC: &str = "cli-merge-private@example.invalid";
+    let fx = Fixture::new("");
+    std::fs::write(fx.repo.path().join("verify.txt"), DIAGNOSTIC).expect("write diagnostic");
+    git(fx.repo.path(), &["add", "verify.txt"]);
+    git(fx.repo.path(), &["commit", "-qm", "add verify fixture"]);
+    let original = git(fx.repo.path(), &["rev-parse", "HEAD"]);
+    git(fx.repo.path(), &["branch", "orno/integrate", &original]);
+    std::fs::write(
+        fx.script(),
+        r#"
+export function plan() {
+  return {
+    budget: { max_agent_calls: 1, max_cmd_calls: 1, timeout_secs: 30 },
+    git: { repo: ".", max_worktrees: 1, merge_into: ["orno/*"] },
+    middleware: { pii: { recognizers: [{ kind: "email", id: "contact", action: "redact" }] } },
+    commands: {
+      stage: { argv: ["sh", "-c", "printf staged > staged.txt"] },
+      verify: { argv: ["sh", "-c", `
+        test -f staged.txt &&
+        test "$(git rev-parse --abbrev-ref HEAD)" = HEAD &&
+        test -s verify.txt && cat verify.txt >&2 &&
+        printf emitted > "$(git rev-parse --git-common-dir)/verify-emitted"
+        exit 1
+      `] },
+    },
+  };
+}
+export async function run(ctx) {
+  const branch = await ctx.worktree.create({ name: "change" });
+  const staged = await ctx.cmd.stage([], { workspace: branch });
+  if (!staged.ok) throw new Error(staged.stderr);
+  return await ctx.merge({ into: "orno/integrate", branches: [branch], verify: "verify" });
+}
+"#,
+    )
+    .expect("write pipeline");
+
+    let run = orno(fx.repo.path())
+        .timeout(std::time::Duration::from_secs(45))
+        .env_remove("RUST_LOG")
+        .args(["run", "--verbose"])
+        .arg(fx.script())
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(fx.git_dir().join("verify-emitted"))
+            .expect("verifier emitted text"),
+        "emitted"
+    );
+    assert_eq!(
+        git(fx.repo.path(), &["rev-parse", "refs/heads/orno/integrate"]),
+        original
+    );
+    let stdout = &run.get_output().stdout;
+    let stream = events(stdout);
+    let steps: Vec<_> = stream
+        .iter()
+        .map(|row| &row["event"])
+        .filter(|event| event["type"] == "merge_step")
+        .collect();
+    let [step] = steps.as_slice() else {
+        panic!("expected one merge step: {steps:?}");
+    };
+    assert_eq!(step["node_id"], "merge#1");
+    assert_eq!(step["status"], "verify_failed");
+    assert_eq!(
+        step["stderr_tail"],
+        "[output omitted: incomplete git diagnostic]"
+    );
+    assert!(
+        !std::str::from_utf8(stdout)
+            .expect("NDJSON")
+            .contains(DIAGNOSTIC)
+    );
+    let stderr = std::str::from_utf8(&run.get_output().stderr).expect("tracing stderr");
+    assert!(!stderr.contains(DIAGNOSTIC));
+}
+
+#[test]
 fn a_successful_run_leaves_no_worktree_behind() {
     let fx = Fixture::new("return (await ctx.worktree.create({ name: \"t1\" })).branch;");
 

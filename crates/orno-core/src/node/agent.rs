@@ -14,10 +14,15 @@ use async_trait::async_trait;
 use serde_json::json;
 use tracing::instrument;
 
-use crate::agent::{Agent, AgentOutput, AgentRequest, LoopAgent, LoopAgentConfig};
+#[cfg(test)]
+use crate::agent::LoopAgent;
+use crate::agent::{Agent, AgentOutput, AgentRequest};
 use crate::error::{AgentError, NodeError};
+#[cfg(test)]
 use crate::events::EventSink;
-use crate::llm::{LlmTransport, OrnoChatMessage};
+#[cfg(test)]
+use crate::llm::LlmTransport;
+use crate::llm::OrnoChatMessage;
 use crate::middleware::ResolvedMiddleware;
 use crate::pipeline::RetryPolicy;
 
@@ -70,24 +75,13 @@ impl AgentExecutor {
         self
     }
 
-    /// Construct an adapter backed by a fresh [`LoopAgent`] built from
-    /// the supplied [`LoopAgentConfig`]. The CLI hands transport, sink,
-    /// redactor, body-excerpt cap, and the registered tool-handler
-    /// set; the executor wires them into the default agent. The
-    /// redactor is shared with the runner so secret values redact
-    /// consistently across agent-emitted `LlmRequestStarted` excerpts
-    /// and runner-emitted `NodeFailure` tails.
+    /// Construct a test adapter with the default body-excerpt cap.
+    #[cfg(test)]
     #[must_use]
-    pub fn new(config: LoopAgentConfig) -> Self {
-        Self::from_agent(Arc::new(LoopAgent::new(config)))
-    }
-
-    /// Construct an adapter backed by a [`LoopAgent`] with the default
-    /// body-excerpt cap. Mirrors `LoopAgent::with_defaults` so embedders
-    /// that don't thread an `RunnerConfig` get the same truncation
-    /// policy the CLI threads through.
-    #[must_use]
-    pub fn with_defaults(transport: Arc<dyn LlmTransport>, sink: Arc<dyn EventSink>) -> Self {
+    pub(crate) fn with_defaults(
+        transport: Arc<dyn LlmTransport>,
+        sink: Arc<dyn EventSink>,
+    ) -> Self {
         Self::from_agent(Arc::new(LoopAgent::with_defaults(transport, sink)))
     }
 }

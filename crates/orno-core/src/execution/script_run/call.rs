@@ -21,7 +21,7 @@ use crate::middleware::privacy::{Boundary, FieldRule};
 use crate::node::worktree::{CreateError, with_worktree_privacy};
 use crate::node::{
     AgentNodeRequest, MergeBranch, MergeNodeRequest, NodeExecutor, NodeRegistry, NodeRequest,
-    NodeResponse, ShellNodeRequest, WorktreeNodeRequest,
+    NodeResponse, ShellNodeRequest, ShellOutput, WorktreeNodeRequest,
 };
 use crate::pipeline::PipelineSpec;
 use crate::script::{HostCall, HostKind};
@@ -858,28 +858,23 @@ impl CallEnv {
             Err(failure) => return CallOutput::rejected(failure),
         };
         let (request, limit) = match self.shell_request(&call.name, &call.payload, cwd).await {
-            Ok((request, limit)) => (NodeRequest::Shell(request), limit),
+            Ok(prepared) => prepared,
             Err(failure) => return CallOutput::rejected(failure),
         };
 
         let started = Instant::now();
-        let resp = match exec.execute(&self.run_id, node_id, request).await {
-            Ok(resp) => resp,
+        let ShellOutput {
+            stdout,
+            stderr,
+            exit_code,
+            signal,
+            timed_out,
+        } = match exec.run_shell(&self.run_id, node_id, request).await {
+            Ok(output) => output,
             Err(err) => {
                 return CallOutput::rejected(Self::executor_failure(&err));
             },
         };
-        let output = &resp.output;
-        let timed_out = output.get("timed_out").and_then(Value::as_bool) == Some(true);
-        let exit_code = output.get("exit_code").and_then(Value::as_i64);
-        let signal = output
-            .get("signal")
-            .and_then(Value::as_i64)
-            .and_then(|s| i32::try_from(s).ok());
-        let stderr = output
-            .get("stderr")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
         let failure = if timed_out {
             let limit = limit.unwrap_or_default();
             self.record_timeout(node_id, limit, started).await;
@@ -901,7 +896,7 @@ impl CallEnv {
             "exit_code": exit_code,
             "signal": signal,
             "timed_out": timed_out,
-            "stdout": output.get("stdout").cloned().unwrap_or_else(|| json!("")),
+            "stdout": stdout,
             "stderr": stderr,
         });
         CallOutput {

@@ -11,10 +11,6 @@ use async_trait::async_trait;
 
 use super::Event;
 
-/// Temporary re-export of [`super::git_sink::GitEventSink`] for callers
-/// migrating to [`crate::events::GitEventSink`].
-pub use super::git_sink::GitEventSink;
-
 /// Append-only lifecycle event consumer.
 ///
 /// Implementations own sequence numbering and timestamps so events emitted

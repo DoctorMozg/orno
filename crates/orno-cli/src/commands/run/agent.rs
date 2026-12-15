@@ -12,9 +12,7 @@ use orno_core::agent::loop_agent::LoopHooks;
 use orno_core::agent::{LoopAgent, LoopAgentConfig};
 use orno_core::events::{EventSink, Redactor};
 use orno_core::llm::LlmTransport;
-use orno_core::node::agent::AgentExecutor;
-use orno_core::node::shell::ShellExecutor;
-use orno_core::node::{NodeExecutor, NodeRegistry};
+use orno_core::node::{AgentExecutor, NodeExecutor, NodeRegistry, ShellExecutor};
 use orno_core::pipeline::{CallbackToolSpec, CommandSpec, PipelineSpec};
 use orno_core::sandbox::{self, Bwrap, SandboxBackend};
 use orno_core::tool::{
@@ -197,7 +195,6 @@ mod tests {
     use orno_core::error::LlmError;
     use orno_core::events::InMemorySink;
     use orno_core::llm::{LlmRequest, LlmResponse, OrnoChatMessage, OrnoChatToolCall};
-    use orno_core::node::shell::ShellExecutor;
     use orno_core::node::{AgentNodeRequest, NodeRequest};
     use orno_core::pipeline::RetryPolicy;
     use serde_json::{Value, json};

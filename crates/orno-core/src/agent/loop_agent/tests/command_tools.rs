@@ -25,7 +25,7 @@ use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{
     BlockReason, Disposition, PiiSettings, PrivacyAction, Recognizer,
 };
-use crate::node::shell::ShellExecutor;
+use crate::node::ShellExecutor;
 use crate::pipeline::{AgentConfig, AgentPolicy, CommandSpec, Root};
 #[cfg(all(feature = "sandbox", target_os = "linux"))]
 use crate::sandbox::probe_test::with_action;

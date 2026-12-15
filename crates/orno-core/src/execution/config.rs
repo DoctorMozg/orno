@@ -1,6 +1,6 @@
 //! Tunables of a script run.
 
-use crate::node::shell::DEFAULT_MAX_NODE_OUTPUT_BYTES;
+use crate::node::DEFAULT_MAX_NODE_OUTPUT_BYTES;
 
 /// Default for [`RunnerConfig::max_parallel_calls`]: enough to fan out a
 /// handful of lenses without opening a flood of provider connections.

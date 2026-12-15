@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -6,11 +7,12 @@ use tempfile::TempDir;
 use super::*;
 use crate::agent::loop_agent::{LoopAgent, LoopAgentConfig};
 use crate::error::{AgentError, LlmError, NodeError};
-use crate::events::InMemorySink;
+use crate::events::{GitEventSink, InMemorySink};
 use crate::llm::{LlmRequest, LlmResponse, LlmTransport, Usage};
-use crate::node::agent::AgentExecutor;
-use crate::node::shell::ShellExecutor;
-use crate::node::{NodeExecutor, NodeRequest, NodeResponse};
+use crate::node::{
+    AgentExecutor, MergeDeps, MergeExecutor, NodeExecutor, NodeRequest, NodeResponse,
+    ShellExecutor, WorktreeExecutor,
+};
 use crate::script::{CallRequest, ExternalReply, ExternalSettlement, ScriptLimits};
 use crate::tool::SubagentHandler;
 use crate::util::read_tape;
@@ -202,6 +204,7 @@ pub(super) struct TapeSetup {
     pub(super) bwrap: Option<Arc<dyn crate::sandbox::SandboxBackend>>,
     pub(super) agent_executor: Option<Arc<dyn NodeExecutor>>,
     pub(super) shell_executor: Option<Arc<dyn NodeExecutor>>,
+    pub(super) merge_shell_executor: Option<Arc<dyn NodeExecutor>>,
     /// Registers a worktree executor over this repository.
     pub(super) repo: Option<std::path::PathBuf>,
     /// Gives agents the builtin tools; without it they can only converse.
@@ -248,17 +251,20 @@ fn test_registry(
     });
     registry.register("agent", agent);
     if let Some(repo) = setup.repo.clone() {
-        let worktrees = Arc::new(crate::node::worktree::WorktreeExecutor::new(
-            repo,
+        let redactor = setup.redactor.clone().unwrap_or_default();
+        let git_sink = Arc::new(GitEventSink::new(
             Arc::clone(sink),
+            spec.middleware.resolve(None),
+            redactor.clone(),
         ));
+        let worktrees = Arc::new(WorktreeExecutor::new(repo, git_sink.clone()));
         registry.register("worktree", worktrees.clone());
         if let Some(git) = &spec.git {
-            let merge = crate::node::merge::MergeExecutor::new(crate::node::merge::MergeDeps {
+            let merge = MergeExecutor::new(MergeDeps {
                 worktrees,
-                shell,
-                sink: Arc::clone(sink),
-                redactor: Arc::new(Redactor::default()),
+                shell: setup.merge_shell_executor.clone().unwrap_or(shell),
+                sink: git_sink,
+                redactor,
                 git: git.clone(),
                 max_output_bytes: 2048,
             })
@@ -609,6 +615,60 @@ async fn a_failing_command_resolves_with_its_exit_code() {
     assert_eq!(output["exit_code"], 3);
     assert_eq!(output["stderr"], "oops\n");
     insta::assert_yaml_snapshot!(with_redacted_orno_version(&done.events));
+}
+
+#[derive(Default)]
+pub(super) struct GenericOnlyShell {
+    pub(super) calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl NodeExecutor for GenericOnlyShell {
+    async fn execute(
+        &self,
+        _run_id: &str,
+        id: &str,
+        request: NodeRequest,
+    ) -> Result<NodeResponse, NodeError> {
+        assert!(matches!(request, NodeRequest::Shell(_)));
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(NodeResponse {
+            node_id: id.to_string(),
+            output: json!({
+                "stdout": "generic shell success",
+                "stderr": "",
+                "exit_code": 0,
+                "signal": null,
+                "timed_out": false,
+            }),
+        })
+    }
+}
+
+#[tokio::test]
+async fn registry_command_refuses_an_executor_without_typed_shell_support() {
+    let shell = Arc::new(GenericOnlyShell::default());
+    let s = script(
+        &spec_json(&budget(1, 30)),
+        "try { await ctx.cmd.echo(); return 'resolved'; }
+         catch (error) { return error.kind; }",
+    );
+
+    let done = run_script_with(
+        &s,
+        FakeTransport::echo(),
+        1,
+        TapeSetup {
+            shell_executor: Some(shell.clone()),
+            ..TapeSetup::default()
+        },
+    )
+    .await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    assert_eq!(done.outcome.output, Some(json!("executor_error")));
+    assert_eq!(done.outcome.failed_nodes, ["echo#1"]);
+    assert_eq!(shell.calls.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -3058,4 +3118,59 @@ async fn run_finished_usage_omits_cache_counts_when_pii_is_active(
             "total_tokens": 15 * calls,
         })
     );
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn runner_preserves_shell_timeout_reply_and_terminal_failure() {
+    use crate::node::shell::tests::{SHELL_DEADLINE_FIXTURE, run_past_shell_deadline};
+
+    let dir = TempDir::new().expect("timeout fixture");
+    let limit = Duration::from_secs(1);
+    let mut spec = spec_json(&budget(1, 15));
+    spec["commands"]["slow"] = json!({
+        "argv": ["sh", "-c", SHELL_DEADLINE_FIXTURE, "sh", dir.path()],
+        "timeout_secs": limit.as_secs(),
+    });
+    let s = script(&spec, "return await ctx.cmd.slow();");
+
+    let run = Box::pin(run_script(&s, FakeTransport::echo(), 1));
+    let done = run_past_shell_deadline(dir.path(), limit, run).await;
+
+    assert!(done.outcome.ok, "{:?}", done.outcome);
+    assert_eq!(done.outcome.failed_nodes, ["slow#1"]);
+    assert_eq!(
+        done.outcome.output,
+        Some(json!({
+            "stdout": "partial-out\n",
+            "stderr": "partial-err\n",
+            "exit_code": null,
+            "signal": null,
+            "timed_out": true,
+            "ok": false,
+        }))
+    );
+    let terminal: Vec<_> = done
+        .events
+        .iter()
+        .map(|envelope| &envelope["event"])
+        .filter(|event| {
+            matches!(
+                event["type"].as_str(),
+                Some("node_timed_out" | "node_finished")
+            )
+        })
+        .collect();
+    let [timeout, finished] = terminal.as_slice() else {
+        panic!("expected one timeout and one terminal event: {terminal:?}");
+    };
+    assert_eq!(timeout["node_id"], "slow#1");
+    assert_eq!(timeout["type"], "node_timed_out");
+    assert_eq!(timeout["limit_secs"], 1);
+    assert_eq!(finished["node_id"], "slow#1");
+    assert_eq!(finished["type"], "node_finished");
+    assert_eq!(finished["ok"], false);
+    assert_eq!(finished["failure"]["kind"], "timed_out");
+    assert_eq!(finished["failure"]["limit_secs"], 1);
+    assert_eq!(finished["failure"]["stderr_tail"], "partial-err\n");
 }

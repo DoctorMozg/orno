@@ -5,13 +5,17 @@
 //! future subprocess plugin transport would reuse the same wire format
 //! rather than add a sibling kind.
 
-pub mod agent;
-pub mod merge;
+pub(crate) mod agent;
+mod merge;
 pub mod registry;
-pub mod shell;
-pub mod worktree;
+pub(crate) mod shell;
+pub(crate) mod worktree;
 
+pub use agent::AgentExecutor;
+pub use merge::{MergeDeps, MergeExecutor};
 pub use registry::NodeRegistry;
+pub use shell::{DEFAULT_MAX_NODE_OUTPUT_BYTES, ShellExecutor, ShellOutput};
+pub use worktree::WorktreeExecutor;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -310,6 +314,24 @@ pub trait NodeExecutor: Send + Sync {
         id: &str,
         req: NodeRequest,
     ) -> Result<NodeResponse, NodeError>;
+
+    /// Run a shell request and return its captured output and status.
+    /// Executors without typed shell support return an execution error.
+    async fn run_shell(
+        &self,
+        _run_id: &str,
+        id: &str,
+        _request: ShellNodeRequest,
+    ) -> Result<ShellOutput, NodeError> {
+        Err(NodeError::Execution {
+            id: id.to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this executor does not support typed shell execution",
+            )
+            .into(),
+        })
+    }
 
     /// Called once when a run ends, after every call has settled. An
     /// executor that leaves things behind (worktrees) cleans up after a run
