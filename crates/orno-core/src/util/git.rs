@@ -81,6 +81,9 @@ pub(crate) async fn run(at: impl Into<At<'_>>, args: &[&str]) -> std::io::Result
                 .arg(&tree.work);
         },
     }
+    if matches!(at, At::TreeWithIndex(..)) {
+        cmd.args(["-c", "core.splitIndex=false"]);
+    }
     // Worktrees hold files an agent wrote, so nothing in them may make git run
     // a program: hooks (a relative `core.hooksPath` points into the tree), an
     // fsmonitor, or a status run inside an embedded repository's config.
@@ -131,6 +134,17 @@ pub(crate) async fn checked(at: impl Into<At<'_>>, args: &[&str]) -> Result<Stri
         });
     }
     Ok(out.stdout.trim().to_string())
+}
+
+/// Restore staging without updating its current branch if verification attached HEAD.
+pub(crate) async fn restore_detached(tree: &Tree, sha: &str) -> Result<(), WorktreeError> {
+    checked(
+        tree,
+        &["checkout", "--detach", "--force", "--quiet", sha, "--"],
+    )
+    .await?;
+    checked(tree, &["clean", "-fdq"]).await?;
+    Ok(())
 }
 
 /// A scratch repository with one commit, for tests that run real git.

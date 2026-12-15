@@ -27,6 +27,8 @@ use crate::util::git::{self, Tree};
 
 use super::{NodeExecutor, NodeRequest, NodeResponse, WorktreeNodeRequest};
 
+pub(super) const SOURCE_INDEX_PENDING: &str = "orno-source-index";
+
 tokio::task_local! {
     static IDENTITY_POLICY: IdentityPolicy;
 }
@@ -335,6 +337,16 @@ impl WorktreeExecutor {
         let branch = branch_of(run_id, name);
         let checked = async {
             let tree = self.tree(path).await?;
+            let pending = tree.admin.join(SOURCE_INDEX_PENDING);
+            if pending.try_exists().map_err(|source| WorktreeError::Io {
+                context: format!(
+                    "cannot check for source index recovery at {}",
+                    pending.display()
+                ),
+                source,
+            })? {
+                return Ok(true);
+            }
             if !git::checked(&tree, &["--no-optional-locks", "status", "--porcelain"])
                 .await?
                 .is_empty()
@@ -406,14 +418,7 @@ impl WorktreeExecutor {
         }
         // A run cut off mid-merge or mid-verify left the staging anywhere.
         let tree = self.tree(&path).await?;
-        if git::attempt(&tree, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
-            .await?
-            .success
-        {
-            git::checked(&tree, &["merge", "--abort"]).await?;
-        }
-        git::checked(&tree, &["reset", "--hard", "-q", tip]).await?;
-        git::checked(&tree, &["clean", "-fdq"]).await?;
+        git::restore_detached(&tree, tip).await?;
         Ok((tree, target))
     }
 
