@@ -15,7 +15,7 @@ use crate::error::{AgentError, NodeError, ToolError};
 use crate::events::{
     CallMetadata, Event, EventSink, NodeFailure, Redactor, truncate_excerpt, truncate_tail,
 };
-use crate::llm::{Effort, OrnoChatMessage};
+use crate::llm::OrnoChatMessage;
 use crate::middleware::ResolvedMiddleware;
 use crate::middleware::privacy::{Boundary, FieldRule};
 use crate::node::worktree::{CreateError, with_worktree_privacy};
@@ -100,9 +100,7 @@ pub(super) struct CallEnv {
     pub(super) redactor: Arc<Redactor>,
     pub(super) budget: Arc<BudgetScope>,
     pub(super) max_output_bytes: usize,
-    /// The spec as `plan()` returned it, secrets still handles. A call's
-    /// request hash covers its agent or command entry and any effort set
-    /// on reachable subagents, so a changed model or argv is a different request.
+    /// The unresolved spec from `plan()`, used to hash declarations without resolved secrets.
     pub(super) plan_value: Value,
     pub(super) recorder: Option<Arc<TapeRecorder>>,
 }
@@ -162,12 +160,12 @@ impl CallEnv {
         let config = match call.kind {
             HostKind::Agent => {
                 let config = &self.plan_value["agents"][&call.name];
-                let subagent_efforts = self.subagent_efforts(&call.name);
-                // Keep the old hash when no child sets effort so existing tapes match.
-                if subagent_efforts.is_empty() {
+                let subagents = self.subagent_declarations(&call.name);
+                // Preserve the tape identity of callers with no subagents.
+                if subagents.is_empty() {
                     config.clone()
                 } else {
-                    json!([config, subagent_efforts])
+                    json!([config, subagents])
                 }
             },
             HostKind::Cmd => self.plan_value["commands"][&call.name].clone(),
@@ -194,30 +192,27 @@ impl CallEnv {
             .to_string()
     }
 
-    fn subagent_efforts<'a>(&'a self, root: &'a str) -> BTreeMap<&'a str, Effort> {
-        let mut seen = BTreeSet::new();
+    fn subagent_declarations<'a>(&'a self, root: &'a str) -> BTreeMap<&'a str, &'a Value> {
+        let mut seen = BTreeSet::from([root]);
         let mut pending = vec![root];
-        let mut efforts = BTreeMap::new();
+        let mut declarations = BTreeMap::new();
+        let agents = &self.plan_value["agents"];
         while let Some(name) = pending.pop() {
             let Some(config) = self.spec.agents.get(name) else {
                 continue;
             };
-            if !seen.insert(name) {
-                continue;
-            }
-            if name != root
-                && let Some(effort) = config.effort
+            for child in config
+                .allowed_tools
+                .iter()
+                .filter_map(|tool| tool.strip_prefix("subagent."))
             {
-                efforts.insert(name, effort);
+                if seen.insert(child) {
+                    declarations.insert(child, &agents[child]);
+                    pending.push(child);
+                }
             }
-            pending.extend(
-                config
-                    .allowed_tools
-                    .iter()
-                    .filter_map(|tool| tool.strip_prefix("subagent.")),
-            );
         }
-        efforts
+        declarations
     }
 
     /// Re-emit what a recorded call emitted and spend what it spent.
