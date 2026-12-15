@@ -27,6 +27,8 @@ use crate::middleware::privacy::{
 };
 use crate::node::shell::ShellExecutor;
 use crate::pipeline::{AgentConfig, AgentPolicy, CommandSpec, Root};
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+use crate::sandbox::probe_test::with_action;
 #[cfg(unix)]
 use crate::sandbox::probe_test::{Probe, with_heartbeat};
 use crate::sandbox::{Bwrap, SandboxBackend};
@@ -1685,6 +1687,121 @@ async fn workspace_bound_agent_bash_keeps_an_aliased_workspace_mount_read_only()
     let read_only = format!(" --ro-bind {0} {0} ", workspace.display());
     assert!(!result.contains(&writable), "{result}");
     assert!(result.contains(&read_only), "{result}");
+}
+
+/// Runs agent Bash under an echoing backend that prints the mounts it was asked for.
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+async fn mounts_bash_receives(
+    main: PathBuf,
+    bind: impl FnOnce(&mut crate::node::AgentNodeRequest),
+) -> Result<String, String> {
+    use crate::node::agent::AgentExecutor;
+    use crate::node::{AgentNodeRequest, NodeExecutor, NodeRequest};
+
+    let transport = Arc::new(RecordingScriptedTransport::new(vec![
+        tool_calls_response(&[("c1", "Bash", json!({ "command": "true" }))]),
+        text_response("done"),
+    ]));
+    let echo = Arc::new(Bwrap::at(Path::new("/bin/echo")).expect("echo is executable"));
+    let tools: Vec<Arc<dyn ToolHandler>> = vec![Arc::new(BashHandler::with_sandbox(Some(echo)))];
+    let agent = agent_with_tools(transport.clone(), Arc::new(InMemorySink::new()), tools);
+    let mut config = child_calling("Bash");
+    config.policy.allow_mutations = true;
+    config.policy.allow_network = true;
+    config.policy.roots = vec![Root::rw(&main)];
+    config.policy.sandbox = Some(crate::sandbox::SandboxSpec {
+        ro: vec![main],
+        rw: vec![],
+        network: false,
+    });
+    let mut request = AgentNodeRequest::for_call("agent", "inspect mounts".into(), &config, None)
+        .expect("agent request");
+    bind(&mut request);
+
+    AgentExecutor::from_agent(Arc::new(agent))
+        .execute("run_test", "n", NodeRequest::Agent(Box::new(request)))
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(last_tool_result(&transport, 1))
+}
+
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+fn relink(link: &Path, target: &Path) {
+    std::fs::remove_file(link).expect("remove link");
+    std::os::unix::fs::symlink(target, link).expect("relink");
+}
+
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+fn plant_sentinel(dir: &Path) -> PathBuf {
+    let sentinel = dir.join("sentinel");
+    std::fs::write(&sentinel, "original").expect("sentinel");
+    sentinel
+}
+
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+#[tokio::test]
+async fn workspace_link_retargeted_after_binding_never_gets_a_writable_mount() {
+    let (_main, main) = worktree();
+    let (_first, first) = worktree();
+    let (_second, second) = worktree();
+    let sentinels = [plant_sentinel(&first), plant_sentinel(&second)];
+    let links = tmp();
+    let link = links.path().join("workspace");
+    std::os::unix::fs::symlink(&first, &link).expect("workspace link");
+
+    let result = mounts_bash_receives(main, |request| {
+        request.bind_workspace(&link);
+        relink(&link, &second);
+    })
+    .await
+    .expect("the retargeted workspace stays read-only");
+
+    for dir in [&first, &second] {
+        let writable = format!(" --bind {0} {0} ", dir.display());
+        assert!(!result.contains(&writable), "{result}");
+    }
+    let read_only = format!(" --ro-bind {0} {0} ", first.display());
+    assert!(result.contains(&read_only), "{result}");
+    for sentinel in sentinels {
+        assert_eq!(
+            std::fs::read_to_string(sentinel).expect("sentinel"),
+            "original"
+        );
+    }
+}
+
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+#[tokio::test]
+async fn workspace_unresolvable_when_bound_is_refused_once_it_resolves_elsewhere() {
+    let (_main, main) = worktree();
+    let (_first, first) = worktree();
+    let (_second, second) = worktree();
+    let sentinels = [plant_sentinel(&first), plant_sentinel(&second)];
+    let links = tmp();
+    let link = links.path().join("workspace");
+    std::os::unix::fs::symlink(&first, &link).expect("workspace link");
+
+    let result = mounts_bash_receives(main, |request| {
+        let gone = link.clone();
+        with_action(
+            Probe::RebaseWorkspace,
+            &link,
+            move || std::fs::remove_file(&gone).expect("drop the link at bind time"),
+            || request.bind_workspace(&link),
+        );
+        std::os::unix::fs::symlink(&second, &link).expect("link appears later");
+    })
+    .await
+    .expect_err("the moved workspace is refused");
+
+    assert!(result.contains("SandboxUnavailable"), "{result}");
+    assert!(result.contains("bound read-only"), "{result}");
+    for sentinel in sentinels {
+        assert_eq!(
+            std::fs::read_to_string(sentinel).expect("sentinel"),
+            "original"
+        );
+    }
 }
 
 #[cfg(unix)]

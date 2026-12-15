@@ -115,6 +115,9 @@ impl SandboxSpec {
         self.check_rw_clear_of_ro_roots(roots, &locations, &modes)?;
         for ((root, location), mode) in roots.iter().zip(locations).zip(modes) {
             let path = location.into_iter().next().expect("every root was located");
+            if mode == Some(RootMode::Rw) {
+                self.refuse_moved_read_only_root(root.path(), &path)?;
+            }
             let bind = match mode {
                 None => None,
                 Some(RootMode::Ro) if self.ro.contains(&path) => None,
@@ -144,6 +147,36 @@ impl SandboxSpec {
             spec.refuse_replaceable_link(root.path())?;
         }
         Ok(spec)
+    }
+
+    /// Refuses a writable root that `ro` lists under its declared path but that now resolves
+    /// elsewhere: the read-only workspace binding no longer names the directory Bash would open.
+    fn refuse_moved_read_only_root(
+        &self,
+        root: &Path,
+        resolved: &Path,
+    ) -> Result<(), SandboxError> {
+        let declared = declared_path(root);
+        if declared != resolved
+            && self
+                .ro
+                .iter()
+                .any(|listed| declared_path(listed) == declared)
+        {
+            warn!(
+                root.path = %root.display(),
+                root.resolved = %resolved.display(),
+                "read-only root resolves elsewhere than when it was bound"
+            );
+            return Err(invalid_root(
+                root,
+                &format!(
+                    "was bound read-only but now resolves to `{}`",
+                    resolved.display()
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Refuses a listed path with `..` before any depth sort or overlap check, which compare
@@ -596,6 +629,7 @@ pub(crate) mod probe_test {
     pub(crate) enum Probe {
         RebaseCurrentDir,
         RebaseOldRoot,
+        RebaseWorkspace,
         RebaseMount,
         BashRoot,
         BashRwMount,
@@ -623,7 +657,10 @@ pub(crate) mod probe_test {
             let mut observers = OBSERVERS.lock().expect("probe registry");
             match probe {
                 // A rebase observer can register the unique fixture containing its destination.
-                Probe::RebaseCurrentDir | Probe::RebaseOldRoot | Probe::RebaseMount => path
+                Probe::RebaseCurrentDir
+                | Probe::RebaseOldRoot
+                | Probe::RebaseWorkspace
+                | Probe::RebaseMount => path
                     .ancestors()
                     .find_map(|dir| observers.remove(&(probe, dir.to_path_buf()))),
                 _ => observers.remove(&(probe, path.to_path_buf())),
@@ -652,6 +689,29 @@ pub(crate) mod probe_test {
             }
         }
         operation()
+    }
+
+    #[cfg(all(feature = "sandbox", target_os = "linux"))]
+    /// Runs `action` just before the probed operation reaches `path`, so a test can
+    /// change the filesystem at one exact point of a synchronous call.
+    pub(crate) fn with_action<T>(
+        probe: Probe,
+        path: &Path,
+        action: impl FnOnce() + Send + 'static,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        let key = (probe, path.to_path_buf());
+        let previous = OBSERVERS
+            .lock()
+            .expect("probe registry")
+            .insert(key.clone(), Box::new(action));
+        assert!(
+            previous.is_none(),
+            "duplicate {probe:?} observer at {path:?}"
+        );
+        let result = run();
+        OBSERVERS.lock().expect("probe registry").remove(&key);
+        result
     }
 
     /// Holds a worker probe until a sibling on the current-thread runtime advances.
